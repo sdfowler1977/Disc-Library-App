@@ -1455,6 +1455,10 @@ impl Studio {
             let out_dir = home().join("captures");
             fs::create_dir_all(&out_dir).s()?;
             let mut settings = st.settings.clone();
+            settings.basic.focus = crate::screen_capture::config::MonitorFocus::AutoDetect;
+            settings.basic.capture_region = None;
+            settings.basic.region_mode = "manual".to_owned();
+            settings.basic.dpi_framing = true;
             settings.studio.encoder = match st.profile.preference.as_str() {
                 "software" => EncoderPreference::Software,
                 "hardware" => EncoderPreference::Hardware,
@@ -1552,6 +1556,10 @@ impl Studio {
                 return Err("A stream is already running".into());
             }
             let mut settings = st.settings.clone();
+            settings.basic.focus = crate::screen_capture::config::MonitorFocus::AutoDetect;
+            settings.basic.capture_region = None;
+            settings.basic.region_mode = "manual".to_owned();
+            settings.basic.dpi_framing = true;
             settings.studio.encoder = match st.profile.preference.as_str() {
                 "software" => EncoderPreference::Software,
                 "hardware" => EncoderPreference::Hardware,
@@ -3378,6 +3386,8 @@ impl State {
         // the server takes a single command.
         crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
+        crate::dazzle_monitor_picker::validate_shipped_declaration()
+            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
         let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
         let c = Config::load();
         if !c.mcp {
@@ -3660,9 +3670,9 @@ impl App for Desktop {
  tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
  tool("display_list","List every display the desktop reports: position in the virtual desktop, reported and physical size, scale, density and the primary flag. A layout path reads a described desktop instead of the live one.","layout?"),
  tool("window_list","List every window the desktop reports with bounds, title, owning display index and visibility.",""),
- tool("capture_select_source","Choose the capture source: auto, primary, all, a display index or a comma list, monitor:N, monitor:ID, monitors:N,M or window:ID. The optional region x,y,w,h frames the selection in physical pixels and persists with the choice.","source region?"),
- tool("capture_region_detect","Measure the content region the selection carries. The measured crop removes black borders and stands on its own; with ai standing the adviser tightens it and the proposal stays advisory.","source? ai?:b"),
- tool("capture_region_set","Set the manual capture region as x,y,w,h in physical pixels. An empty region clears it and the selection frames itself.","region"),
+ tool("capture_select_source","Choose the capture source: auto, primary, all, a display index or a comma list, monitor:N, monitor:ID, monitors:N,M or window:ID. The optional region x,y,w,h frames the selection in physical pixels and persists with the choice.","source region? layout?"),
+ tool("capture_region_detect","Measure the content region the selection carries. The measured crop removes black borders and stands on its own; with ai standing the adviser tightens it and the proposal stays advisory.","source? ai?:b layout?"),
+ tool("capture_region_set","Set the manual capture region as x,y,w,h in physical pixels. An empty region clears it and the selection frames itself.","region layout?"),
  tool("capture_settings","Read the capture settings the product runs with - source, region, region mode, DPI-aware framing - and the command-line, environment, config or GUI layer each came from.",""),
  tool("capture_display","Capture the selected display, monitor set, or window to an output file using the saved or overridden source, region, region mode, and DPI-aware framing. Output format strictly matches the file extension.","out source? region? ai?:b dpi_framing?:b layout?"),
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
@@ -3688,6 +3698,13 @@ impl App for Desktop {
                 let props = &mut entry["inputSchema"]["properties"];
                 props["vars"] = json!({"type":["object","array"]});
                 props["variables"] = json!({"type":["object","array"]});
+            }
+            if matches!(
+                entry["name"].as_str(),
+                Some("capture_region_set" | "capture_select_source" | "capture_display")
+            ) {
+                entry["inputSchema"]["properties"]["region"] =
+                    json!({"type":"string","minLength":0});
             }
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
                 device["enum"] = choices.clone();
@@ -4147,45 +4164,34 @@ impl App for Desktop {
             "capture_select_source" => {
                 let source_raw = field(x, "source")?;
                 let mut registry = crate::capture_select::load_registry()?;
-                // Validate both source and optional region atomically BEFORE mutating saved state.
-                let validated_source = crate::capture_select::validate_capture_setting_live(
-                    crate::capture_select::SOURCE_KEY,
-                    source_raw,
-                )?;
-                let validated_region = match x["region"]
+                let mut updates: Vec<(&str, &str)> =
+                    vec![(crate::capture_select::SOURCE_KEY, source_raw)];
+                let region_opt = x.get("region").and_then(V::as_str).map(str::trim);
+                if let Some(region_raw) = region_opt {
+                    updates.push((crate::capture_select::REGION_KEY, region_raw));
+                }
+                let updated = if let Some(layout_path) = x["layout"]
                     .as_str()
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                 {
-                    Some(region) => Some(crate::capture_select::validate_capture_setting_live(
-                        crate::capture_select::REGION_KEY,
-                        region,
-                    )?),
-                    None => None,
+                    let displays =
+                        crate::capture_select::read_layout(std::path::Path::new(layout_path))?;
+                    let windows = crate::capture_select::list_windows();
+                    crate::capture_select::apply_capture_updates_with_desktop(
+                        &registry,
+                        &updates,
+                        crate::settings_registry::Origin::Profile,
+                        &displays,
+                        &windows,
+                    )?
+                } else {
+                    crate::capture_select::apply_capture_updates_live(
+                        &registry,
+                        &updates,
+                        crate::settings_registry::Origin::Profile,
+                    )?
                 };
-                let mut updated = registry.clone();
-                updated
-                    .set_session(crate::capture_select::SOURCE_KEY, validated_source.clone())
-                    .map_err(|e| e.to_string())?;
-                updated
-                    .set_profile(crate::capture_select::SOURCE_KEY, validated_source)
-                    .map_err(|e| e.to_string())?;
-                updated.clear_layer(
-                    crate::settings_registry::Origin::UserOverride,
-                    crate::capture_select::SOURCE_KEY,
-                );
-                if let Some(region_val) = validated_region {
-                    updated
-                        .set_session(crate::capture_select::REGION_KEY, region_val.clone())
-                        .map_err(|e| e.to_string())?;
-                    updated
-                        .set_profile(crate::capture_select::REGION_KEY, region_val)
-                        .map_err(|e| e.to_string())?;
-                    updated.clear_layer(
-                        crate::settings_registry::Origin::UserOverride,
-                        crate::capture_select::REGION_KEY,
-                    );
-                }
                 crate::capture_select::save_registry(&updated)?;
                 registry = updated;
                 Ok(crate::capture_select::load_capture_settings(&registry)?.to_json())
@@ -4199,7 +4205,11 @@ impl App for Desktop {
                     None => settings.source.clone(),
                 };
                 let assist = x["ai"].as_bool().unwrap_or(true);
-                let displays = crate::capture_select::list_displays();
+                let layout_path = x["layout"].as_str().map(str::trim).filter(|v| !v.is_empty());
+                let displays = match layout_path {
+                    Some(path) => crate::capture_select::read_layout(std::path::Path::new(path))?,
+                    None => crate::capture_select::list_displays(),
+                };
                 let windows = crate::capture_select::list_windows();
                 let resolved = crate::capture_select::resolve_selection(
                     &selection,
@@ -4208,20 +4218,43 @@ impl App for Desktop {
                     settings.region,
                     settings.dpi_framing,
                 )?;
-                let frame = crate::capture_select::grab_frame(&resolved.grab)?;
+                let layout_ctx = layout_path.map(|_| (displays.as_slice(), settings.dpi_framing));
+                let (frame, layout_synthesized) =
+                    crate::capture_select::grab_frame_for_desktop_with_provenance(
+                        &resolved.grab,
+                        layout_ctx,
+                    )?;
                 let detection = crate::capture_select::detect_region(&frame, assist)?;
                 let mut value = detection.to_json();
                 value["resolved"] = resolved.to_json();
+                value["layout_synthesized"] = serde_json::Value::Bool(layout_synthesized);
                 Ok(value)
             }
             "capture_region_set" => {
                 let region = x["region"].as_str().unwrap_or("").trim();
                 let mut registry = crate::capture_select::load_registry()?;
-                crate::capture_select::set_setting(
-                    &mut registry,
-                    crate::capture_select::REGION_KEY,
-                    region,
-                )?;
+                if let Some(layout_path) = x["layout"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    let displays =
+                        crate::capture_select::read_layout(std::path::Path::new(layout_path))?;
+                    let windows = crate::capture_select::list_windows();
+                    crate::capture_select::set_setting_with_desktop(
+                        &mut registry,
+                        crate::capture_select::REGION_KEY,
+                        region,
+                        &displays,
+                        &windows,
+                    )?;
+                } else {
+                    crate::capture_select::set_setting(
+                        &mut registry,
+                        crate::capture_select::REGION_KEY,
+                        region,
+                    )?;
+                }
                 Ok(crate::capture_select::load_capture_settings(&registry)?.to_json())
             }
             "capture_settings" => {
@@ -4268,6 +4301,7 @@ impl App for Desktop {
                     "width": outcome.resolved.width,
                     "height": outcome.resolved.height,
                     "dpi_framing": dpi_framing,
+                    "layout_synthesized": outcome.layout_synthesized,
                     "resolved": outcome.resolved.to_json(),
                     "detection": outcome.detection.as_ref().map(|d| d.to_json()),
                 }))

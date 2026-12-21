@@ -179,7 +179,18 @@ pub fn apply_studio(
             continue;
         }
         let (value, origin) = registry.get_with_origin(key).map_err(|e| e.to_string())?;
-        if !matches!(origin, Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession) {continue}
+        let always_sync = matches!(
+            key,
+            "capture.region" | "capture.region_mode" | "capture.dpi_framing"
+        );
+        if !always_sync
+            && !matches!(
+                origin,
+                Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession
+            )
+        {
+            continue;
+        }
         let pixels_or_rate = |n:i64| u32::try_from(n).map_err(|_|format!("studio.json: {key} exceeds the encoder field range"));
         match (key, value) {
             ("capture.source", SettingValue::Text(v)) => {

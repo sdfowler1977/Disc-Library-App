@@ -97,8 +97,8 @@ struct App {
     cap_region_text: String,
     /// The region the assistant proposed for the chosen source, as scope-relative x,y,w,h text.
     cap_ai_text: String,
-    /// Validated declaration bound from `dazzle_monitor_picker::validate()`.
-    cap_picker_decl: Option<crate::dazzle_monitor_picker::Declaration>,
+    /// Validated declaration bound from `dazzle_monitor_picker::validate_shipped_declaration()`.
+    cap_picker_decl: crate::dazzle_monitor_picker::Declaration,
     /// Live monitor picker widget state (`focus`, `crop`, `assist`).
     cap_picker: crate::dazzle_monitor_picker::PickerState,
     /// Whether DPI-aware physical-pixel framing is enabled in the Capture tab.
@@ -191,7 +191,8 @@ impl App {
         let cap_displays = crate::capture_select::list_displays();
         let cap_picks = vec![false; cap_displays.len()];
         let cap_windows = crate::capture_select::list_windows();
-        let cap_picker_decl = crate::dazzle_monitor_picker::validate().ok();
+        let cap_picker_decl = crate::dazzle_monitor_picker::validate_shipped_declaration()
+            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -2079,9 +2080,10 @@ mod ui_tests {
         let mut c = Canvas::new(1200, 750);
         a.page = Page::Capture;
 
-        // Bound declaration from dazzle_monitor_picker::validate().
-        assert!(
-            a.cap_picker_decl.is_some(),
+        // Bound declaration from dazzle_monitor_picker::validate_shipped_declaration().
+        assert_eq!(
+            a.cap_picker_decl.id,
+            crate::dazzle_monitor_picker::WIDGET_ID,
             "Capture tab must validate and bind monitor picker declaration"
         );
 
@@ -2257,6 +2259,116 @@ mod ui_tests {
             assert_eq!(re_resolved.width, resolved.width - 160);
             assert_eq!(re_resolved.height, resolved.height - 120);
         }
+
+        // G5: live .dzv3-driven crop overlay preview, multi-size zero-overlap check,
+        // and complete keyboard operation (Tab, Enter apply, Escape/Ctrl+R reset,
+        // Arrow move, Shift+Arrow resize, and pointer drag).
+        for (cw, ch) in [(920, 610), (1200, 750), (1920, 1080)] {
+            let mut canvas = Canvas::new(cw, ch);
+            a.draw(&mut canvas);
+            assert_no_hitbox_overlap(&a.hits, "multi-resolution capture picker");
+            let overlay_hit = a
+                .hits
+                .iter()
+                .find(|h| h.action == "cap_overlay_preview")
+                .expect("crop overlay preview hitbox is rendered from declaration");
+            assert_eq!((overlay_hit.w, overlay_hit.h), (96, 41));
+        }
+
+        // Keyboard Enter in region text input applies crop; Escape resets crop without leaving Capture tab.
+        a.draw(&mut c);
+        a.action("capedit:region").unwrap();
+        a.all = true;
+        a.input("20,30,640,360");
+        assert!(a.handle_capture_key(13, false, false));
+        assert!(a.page == Page::Capture);
+        assert_eq!(a.cap_region_text, "20,30,640,360");
+        let saved_after_enter = crate::capture_select::load_capture_settings(
+            &crate::capture_select::load_registry().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved_after_enter.region, Some((20, 30, 640, 360)));
+
+        // Keyboard Escape while editing region resets crop and stays on Capture page.
+        assert!(a.handle_capture_key(27, false, false));
+        assert!(a.page == Page::Capture);
+        assert!(a.cap_region_text.is_empty());
+        assert_eq!(a.cap_picker.crop, None);
+        let saved_after_esc = crate::capture_select::load_capture_settings(
+            &crate::capture_select::load_registry().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved_after_esc.region, None);
+
+        // Focus crop overlay preview via click/Tab, adjust crop with Shift+Arrows and Arrows,
+        // apply with Enter, and reset with Ctrl+R.
+        a.cap_region_text = "10,10,400,300".into();
+        a.action("cap_crop_apply").unwrap();
+        a.draw(&mut c);
+        a.action("cap_overlay_preview").unwrap();
+        assert_eq!(
+            a.hits.get(a.focus).map(|h| h.action.as_str()),
+            Some("cap_overlay_preview")
+        );
+        // Right arrow (+2 px x) and Down arrow (+2 px y)
+        assert!(a.handle_capture_key(39, false, false));
+        assert!(a.handle_capture_key(40, false, false));
+        assert_eq!(a.cap_region_text, "12,12,400,300");
+        // Shift+Right (+2 px width) and Shift+Up (-2 px height)
+        assert!(a.handle_capture_key(39, false, true));
+        assert!(a.handle_capture_key(38, false, true));
+        assert_eq!(a.cap_region_text, "12,12,402,298");
+        // Enter on focused overlay applies crop; Ctrl+R resets crop.
+        assert!(a.handle_capture_key(13, false, false));
+        assert_eq!(a.status, "Crop applied.");
+        assert!(a.handle_capture_key(82, true, false));
+        assert!(a.cap_region_text.is_empty());
+        assert_eq!(a.cap_picker.crop, None);
+
+        // Tab navigation reaches Apply crop and Reset crop buttons and activates them via Space/Enter.
+        a.cap_region_text = "16,16,320,240".into();
+        a.draw(&mut c);
+        a.focus = usize::MAX;
+        for _ in 0..a.hits.len() {
+            assert!(a.handle_capture_key(9, false, false));
+            if a.hits.get(a.focus).map(|h| h.action.as_str()) == Some("cap_crop_apply") {
+                break;
+            }
+        }
+        assert_eq!(
+            a.hits.get(a.focus).map(|h| h.action.as_str()),
+            Some("cap_crop_apply")
+        );
+        assert!(a.handle_capture_key(32, false, false));
+        assert_eq!(a.cap_region_text, "16,16,320,240");
+        assert_eq!(
+            a.hits.get(a.focus).map(|h| h.action.as_str()),
+            Some("cap_crop_apply")
+        );
+
+        // B1 GUI refusal: out-of-bounds region is refused visibly with studio.json byte-identical.
+        let before_studio_bytes = fs::read(home().join("studio.json")).unwrap();
+        a.cap_region_text = "99999,99999,5,5".into();
+        a.action("cap_crop_apply").unwrap();
+        assert!(
+            a.status.contains("no picture"),
+            "GUI must visibly refuse out-of-bounds region: {}",
+            a.status
+        );
+        assert_eq!(
+            fs::read(home().join("studio.json")).unwrap(),
+            before_studio_bytes,
+            "GUI cap_crop_apply refusal must leave studio.json byte-identical"
+        );
+        assert!(
+            a.apply().is_err(),
+            "App::apply on Capture tab must refuse out-of-bounds region"
+        );
+        assert_eq!(
+            fs::read(home().join("studio.json")).unwrap(),
+            before_studio_bytes,
+            "App::apply refusal must leave studio.json byte-identical"
+        );
     }
 
     /// True when s contains a digit.digit run that is not an IPv4 dotted quad.

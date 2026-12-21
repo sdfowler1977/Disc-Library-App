@@ -39,256 +39,578 @@ impl App {
         );
     }
 
-    /// The monitor picker bound to `dazzle_monitor_picker`: paginated displays
-    /// (never overlapping even with 6+ displays), restored `cap_src:i` capture
-    /// source list, window selector, manual crop region + Reset/Apply,
-    /// Detect/Use proposed, and live DPI framing and region mode controls.
+    /// Render the capture monitor picker directly from the validated `.dzv3`
+    /// declaration (`self.cap_picker_decl`): every section, label, placeholder,
+    /// empty-state message, pagination page size, layout dimension, action
+    /// binding, status readout, and live crop-overlay preview comes from the
+    /// `.dzv3` object tree.
     fn draw_monitor_picker(&mut self, c: &mut Canvas, top: i32, lw: i32) {
-        const DISPLAYS_PER_PAGE: usize = 3;
-        const SOURCES_PER_PAGE: usize = 4;
+        const PANEL_ID: &str = "decoration.disc-library.capture-monitor-picker.panel";
+        const FOCUS_BOTH_ID: &str = "control.disc-library.capture-monitor-picker.focus-both";
+        const DISPLAY_LIST_ID: &str = "control.disc-library.capture-monitor-picker.display-list";
+        const SOURCE_LIST_ID: &str = "control.disc-library.capture-monitor-picker.source-list";
+        const WIN_SEL_ID: &str = "control.disc-library.capture-monitor-picker.window-selector";
+        const REGION_INPUT_ID: &str = "control.disc-library.capture-monitor-picker.region-input";
+        const DPI_SWITCH_ID: &str = "control.disc-library.capture-monitor-picker.dpi-framing";
+        const MODE_MANUAL_ID: &str = "control.disc-library.capture-monitor-picker.mode-manual";
+        const MODE_AI_ID: &str = "control.disc-library.capture-monitor-picker.mode-ai";
+        const OVERLAY_ID: &str = "overlays.disc-library.capture-monitor-picker.crop";
+        const STATUS_ID: &str = "status.disc-library.capture-monitor-picker.state";
 
-        let left_x = 40;
-        let left_w = 244;
-        let right_x = left_x + left_w + 12;
-        let right_w = (24 + lw - 16) - right_x;
-
-        // Displays header + All toggle + pagination when more than 3 displays exist.
-        let total_displays = self.cap_displays.len();
-        let display_pages = total_displays.div_ceil(DISPLAYS_PER_PAGE).max(1);
-        if self.cap_display_page >= display_pages {
-            self.cap_display_page = display_pages - 1;
-        }
-        let all_selected =
-            !self.cap_picks.is_empty() && self.cap_picks.iter().all(|on| *on) && self.cap_win_idx.is_none();
-        c.txt(left_x, top + 27, 64, "Displays", 12, true, SOFT);
-        self.btn(
-            c,
-            left_x + 68,
-            top + 26,
-            38,
-            16,
-            "cap_mon_all",
-            "All",
-            if all_selected { 2 } else { 0 },
-        );
-        if total_displays > DISPLAYS_PER_PAGE {
-            let page_text = format!("{}/{}", self.cap_display_page + 1, display_pages);
-            self.btn(c, left_x + left_w - 82, top + 26, 20, 16, "cap_mon_prev", "<", 0);
-            c.txt(left_x + left_w - 58, top + 28, 34, &page_text, 11, false, MUTED);
-            self.btn(c, left_x + left_w - 20, top + 26, 20, 16, "cap_mon_next", ">", 0);
-        }
-
-        let start = self.cap_display_page * DISPLAYS_PER_PAGE;
-        let end = (start + DISPLAYS_PER_PAGE).min(total_displays);
-        let rows: Vec<(usize, String, bool)> = self.cap_displays[start..end]
-            .iter()
-            .map(|display| {
-                let (pw, ph) = display.physical_size(self.cap_dpi_framing);
-                let label: String = format!(
-                    "D{} {} {}x{}",
-                    display.index, display.name, pw, ph
-                )
-                .chars()
-                .take(30)
-                .collect();
-                let on = self.cap_picks.get(display.index).copied().unwrap_or(false);
-                (display.index, label, on)
-            })
+        let decl = self.cap_picker_decl.clone();
+        let pad = decl.token(PANEL_ID, "inner_padding_dip", 16) as i32;
+        let left_x = 24 + pad;
+        let left_w = decl.token(PANEL_ID, "left_column_width_dip", 244) as i32;
+        let col_gap = decl.token(PANEL_ID, "column_gap_dip", 12) as i32;
+        let right_x = left_x + left_w + col_gap;
+        let right_w = (24 + lw - pad) - right_x;
+        let row_h = decl.token(PANEL_ID, "row_height_dip", 16) as i32;
+        let ctrl_h = decl.token(PANEL_ID, "control_height_dip", 18) as i32;
+        let row_gap = decl.token(PANEL_ID, "row_gap_dip", 2) as i32;
+        let preview_w = decl.token(PANEL_ID, "preview_width_dip", 96) as i32;
+        let preview_h = decl.token(PANEL_ID, "preview_height_dip", 41) as i32;
+        let content_groups: Vec<String> = decl
+            .slot_children("content")
+            .into_iter()
+            .map(|n| n.id.clone())
             .collect();
-        for (slot, (index, label, on)) in rows.iter().enumerate() {
-            let row_y = top + 44 + slot as i32 * 17;
-            self.btn(
-                c,
-                left_x,
-                row_y,
-                left_w,
-                16,
-                &format!("cap_mon:{index}"),
-                label,
-                if *on { 2 } else { 0 },
-            );
-        }
-        if total_displays == 0 {
-            c.txt(left_x, top + 48, left_w, "No displays found. Press Refresh.", 12, false, MUTED);
-        }
 
-        // Restored Capture source list (`cap_src:i`), paginated so it never overlaps Mode.
-        let total_sources = self.cap_sources.len();
-        let src_pages = total_sources.div_ceil(SOURCES_PER_PAGE).max(1);
-        if self.cap_src_page >= src_pages {
-            self.cap_src_page = src_pages - 1;
-        }
-        c.txt(left_x, top + 97, 110, "Capture source", 12, true, SOFT);
-        if total_sources > SOURCES_PER_PAGE {
-            let page_text = format!("{}/{}", self.cap_src_page + 1, src_pages);
-            self.btn(c, left_x + left_w - 82, top + 96, 20, 16, "cap_src_prev", "<", 0);
-            c.txt(left_x + left_w - 58, top + 98, 34, &page_text, 11, false, MUTED);
-            self.btn(c, left_x + left_w - 20, top + 96, 20, 16, "cap_src_next", ">", 0);
-        }
-        let src_start = self.cap_src_page * SOURCES_PER_PAGE;
-        let src_end = (src_start + SOURCES_PER_PAGE).min(total_sources);
-        let visible_sources: Vec<(usize, String)> = self.cap_sources[src_start..src_end]
-            .iter()
-            .enumerate()
-            .map(|(offset, src)| {
-                let idx = src_start + offset;
-                let label: String = src.label.chars().take(16).collect();
-                (idx, label)
-            })
-            .collect();
-        if visible_sources.is_empty() {
-            c.txt(left_x, top + 116, left_w, "No capture sources. Press Refresh.", 11, false, MUTED);
-        } else {
-            let btn_w = (left_w - 4) / 2;
-            for (slot, (idx, label)) in visible_sources.iter().enumerate() {
-                let col = (slot % 2) as i32;
-                let row = (slot / 2) as i32;
-                self.btn(
-                    c,
-                    left_x + col * (btn_w + 4),
-                    top + 114 + row * 17,
-                    btn_w,
-                    16,
-                    &format!("cap_src:{idx}"),
-                    label,
-                    if *idx == self.cap_idx { 2 } else { 0 },
-                );
+        for group_id in content_groups {
+            match group_id.as_str() {
+                "content.disc-library.capture-monitor-picker.focus" => {
+                    let Some(list_node) = decl.node(DISPLAY_LIST_ID) else {
+                        continue;
+                    };
+                    let displays_per_page = list_node
+                        .number("displays_per_page")
+                        .unwrap_or(3)
+                        .max(1) as usize;
+                    let header_label = list_node.text("label").unwrap_or("Displays");
+                    let both_node = decl.node(FOCUS_BOTH_ID);
+                    let all_binding = both_node
+                        .and_then(|n| n.text("binding"))
+                        .or_else(|| list_node.text("all_binding"))
+                        .unwrap_or("cap_mon_all");
+                    let all_text = both_node
+                        .and_then(|n| n.text("short_text"))
+                        .or_else(|| list_node.text("all_text"))
+                        .unwrap_or("All");
+                    let all_w = decl.token(FOCUS_BOTH_ID, "minimum_width_dip", 38) as i32;
+                    let prev_binding = list_node.text("prev_binding").unwrap_or("cap_mon_prev");
+                    let next_binding = list_node.text("next_binding").unwrap_or("cap_mon_next");
+                    let item_binding = list_node.text("binding").unwrap_or("cap_mon");
+                    let empty_state = list_node
+                        .text("empty_state")
+                        .unwrap_or("No displays found. Press Refresh.");
+
+                    let total_displays = self.cap_displays.len();
+                    let display_pages = total_displays.div_ceil(displays_per_page).max(1);
+                    if self.cap_display_page >= display_pages {
+                        self.cap_display_page = display_pages - 1;
+                    }
+                    let all_selected = !self.cap_picks.is_empty()
+                        && self.cap_picks.iter().all(|on| *on)
+                        && self.cap_win_idx.is_none();
+                    c.txt(left_x, top + 27, 64, header_label, 12, true, SOFT);
+                    self.btn(
+                        c,
+                        left_x + 68,
+                        top + 26,
+                        all_w,
+                        row_h,
+                        all_binding,
+                        all_text,
+                        if all_selected { 2 } else { 0 },
+                    );
+                    if total_displays > displays_per_page {
+                        let page_text =
+                            format!("{}/{}", self.cap_display_page + 1, display_pages);
+                        self.btn(
+                            c,
+                            left_x + left_w - 82,
+                            top + 26,
+                            20,
+                            row_h,
+                            prev_binding,
+                            "<",
+                            0,
+                        );
+                        c.txt(left_x + left_w - 58, top + 28, 34, &page_text, 11, false, MUTED);
+                        self.btn(
+                            c,
+                            left_x + left_w - 20,
+                            top + 26,
+                            20,
+                            row_h,
+                            next_binding,
+                            ">",
+                            0,
+                        );
+                    }
+
+                    let start = self.cap_display_page * displays_per_page;
+                    let end = (start + displays_per_page).min(total_displays);
+                    let rows: Vec<(usize, String, bool)> = self.cap_displays[start..end]
+                        .iter()
+                        .map(|display| {
+                            let (pw, ph) = display.physical_size(self.cap_dpi_framing);
+                            let label: String = format!(
+                                "D{} {} {}x{}",
+                                display.index, display.name, pw, ph
+                            )
+                            .chars()
+                            .take(30)
+                            .collect();
+                            let on = self.cap_picks.get(display.index).copied().unwrap_or(false);
+                            (display.index, label, on)
+                        })
+                        .collect();
+                    for (slot, (index, label, on)) in rows.iter().enumerate() {
+                        let row_y = top + 44 + slot as i32 * (row_h + 1);
+                        self.btn(
+                            c,
+                            left_x,
+                            row_y,
+                            left_w,
+                            row_h,
+                            &format!("{item_binding}:{index}"),
+                            label,
+                            if *on { 2 } else { 0 },
+                        );
+                    }
+                    if total_displays == 0 {
+                        c.txt(left_x, top + 48, left_w, empty_state, 12, false, MUTED);
+                    }
+                }
+                "content.disc-library.capture-monitor-picker.sources" => {
+                    if let Some(src_node) = decl.node(SOURCE_LIST_ID) {
+                        let sources_per_page = src_node
+                            .number("sources_per_page")
+                            .unwrap_or(4)
+                            .max(1) as usize;
+                        let src_label = src_node.text("label").unwrap_or("Capture source");
+                        let prev_binding = src_node.text("prev_binding").unwrap_or("cap_src_prev");
+                        let next_binding = src_node.text("next_binding").unwrap_or("cap_src_next");
+                        let item_binding = src_node.text("binding").unwrap_or("cap_src");
+                        let empty_state = src_node
+                            .text("empty_state")
+                            .unwrap_or("No capture sources. Press Refresh.");
+
+                        let total_sources = self.cap_sources.len();
+                        let src_pages = total_sources.div_ceil(sources_per_page).max(1);
+                        if self.cap_src_page >= src_pages {
+                            self.cap_src_page = src_pages - 1;
+                        }
+                        c.txt(left_x, top + 97, 110, src_label, 12, true, SOFT);
+                        if total_sources > sources_per_page {
+                            let page_text = format!("{}/{}", self.cap_src_page + 1, src_pages);
+                            self.btn(
+                                c,
+                                left_x + left_w - 82,
+                                top + 96,
+                                20,
+                                row_h,
+                                prev_binding,
+                                "<",
+                                0,
+                            );
+                            c.txt(left_x + left_w - 58, top + 98, 34, &page_text, 11, false, MUTED);
+                            self.btn(
+                                c,
+                                left_x + left_w - 20,
+                                top + 96,
+                                20,
+                                row_h,
+                                next_binding,
+                                ">",
+                                0,
+                            );
+                        }
+                        let src_start = self.cap_src_page * sources_per_page;
+                        let src_end = (src_start + sources_per_page).min(total_sources);
+                        let visible_sources: Vec<(usize, String)> = self.cap_sources
+                            [src_start..src_end]
+                            .iter()
+                            .enumerate()
+                            .map(|(offset, src)| {
+                                let idx = src_start + offset;
+                                let label: String = src.label.chars().take(16).collect();
+                                (idx, label)
+                            })
+                            .collect();
+                        if visible_sources.is_empty() {
+                            c.txt(left_x, top + 116, left_w, empty_state, 11, false, MUTED);
+                        } else {
+                            let btn_w = (left_w - 4) / 2;
+                            for (slot, (idx, label)) in visible_sources.iter().enumerate() {
+                                let col = (slot % 2) as i32;
+                                let row = (slot / 2) as i32;
+                                self.btn(
+                                    c,
+                                    left_x + col * (btn_w + 4),
+                                    top + 114 + row * (row_h + 1),
+                                    btn_w,
+                                    row_h,
+                                    &format!("{item_binding}:{idx}"),
+                                    label,
+                                    if *idx == self.cap_idx { 2 } else { 0 },
+                                );
+                            }
+                        }
+                    }
+
+                    if let Some(win_node) = decl.node(WIN_SEL_ID) {
+                        let win_empty = win_node.text("empty_state").unwrap_or("No windows");
+                        let toggle_binding = win_node.text("binding").unwrap_or("cap_win_toggle");
+                        let prev_binding = win_node.text("prev_binding").unwrap_or("cap_win_prev");
+                        let next_binding = win_node.text("next_binding").unwrap_or("cap_win_next");
+                        let standing = self.cap_win_idx.unwrap_or(0);
+                        let title: String = self
+                            .cap_windows
+                            .get(standing)
+                            .map(|window| window.title.as_str())
+                            .unwrap_or(win_empty)
+                            .chars()
+                            .take(24)
+                            .collect();
+                        let row_win = top + 26;
+                        self.btn(c, right_x, row_win, 24, ctrl_h, prev_binding, "@back", 0);
+                        self.btn(
+                            c,
+                            right_x + 28,
+                            row_win,
+                            right_w - 56,
+                            ctrl_h,
+                            toggle_binding,
+                            &title,
+                            if self.cap_win_idx.is_some() { 2 } else { 0 },
+                        );
+                        self.btn(
+                            c,
+                            right_x + right_w - 24,
+                            row_win,
+                            24,
+                            ctrl_h,
+                            next_binding,
+                            "@go",
+                            0,
+                        );
+                    }
+                }
+                "content.disc-library.capture-monitor-picker.region" => {
+                    let region_y = top + 26 + ctrl_h + row_gap;
+                    let region = self.cap_region_text.clone();
+                    let region_node = decl.node(REGION_INPUT_ID);
+                    let region_binding = region_node
+                        .and_then(|n| n.text("binding"))
+                        .unwrap_or("capedit:region");
+                    let region_hint = region_node
+                        .and_then(|n| n.text("hint_text"))
+                        .unwrap_or("Region (whole selection)");
+                    let reset_node = decl.action_node("reset_crop");
+                    let reset_binding = reset_node
+                        .and_then(|n| n.text("binding"))
+                        .unwrap_or("cap_region_clear");
+                    let reset_label = reset_node
+                        .and_then(|n| n.text("short_text").or_else(|| n.text("label")))
+                        .unwrap_or("Reset");
+                    let reset_w = reset_node
+                        .map(|n| decl.token(&n.id, "minimum_width_dip", 50) as i32)
+                        .unwrap_or(50);
+                    self.cap_field(
+                        c,
+                        right_x,
+                        region_y,
+                        right_w - (reset_w + 4),
+                        ctrl_h,
+                        region_binding,
+                        &region,
+                        region_hint,
+                    );
+                    self.btn(
+                        c,
+                        right_x + right_w - reset_w,
+                        region_y,
+                        reset_w,
+                        ctrl_h,
+                        reset_binding,
+                        reset_label,
+                        0,
+                    );
+
+                    let ai_y = region_y + ctrl_h + row_gap;
+                    let third_w = (right_w - 8) / 3;
+                    if let Some(detect_node) = decl.action_node("detect_crop") {
+                        self.btn(
+                            c,
+                            right_x,
+                            ai_y,
+                            third_w,
+                            ctrl_h,
+                            detect_node.text("binding").unwrap_or("cap_ai_detect"),
+                            detect_node.text("label").unwrap_or("Detect crop"),
+                            0,
+                        );
+                    }
+                    if let Some(accept_node) = decl.action_node("accept_crop") {
+                        self.btn(
+                            c,
+                            right_x + third_w + 4,
+                            ai_y,
+                            third_w,
+                            ctrl_h,
+                            accept_node.text("binding").unwrap_or("cap_ai_accept"),
+                            accept_node.text("label").unwrap_or("Use proposed"),
+                            0,
+                        );
+                    }
+                    if let Some(apply_node) = decl.action_node("apply_crop") {
+                        self.btn(
+                            c,
+                            right_x + (third_w + 4) * 2,
+                            ai_y,
+                            right_w - (third_w + 4) * 2,
+                            ctrl_h,
+                            apply_node.text("binding").unwrap_or("cap_crop_apply"),
+                            apply_node.text("label").unwrap_or("Apply crop"),
+                            if self.cap_picker.crop.is_some() { 2 } else { 0 },
+                        );
+                    }
+
+                    let opts_y = ai_y + ctrl_h + row_gap;
+                    let dpi_w = decl.token(DPI_SWITCH_ID, "minimum_width_dip", 132) as i32;
+                    let mode_w = (right_w - dpi_w - 8) / 2;
+                    if let Some(dpi_node) = decl.node(DPI_SWITCH_ID) {
+                        let dpi_label = if self.cap_dpi_framing {
+                            dpi_node.text("on_state").unwrap_or("DPI framing: On")
+                        } else {
+                            dpi_node.text("off_state").unwrap_or("DPI framing: Off")
+                        };
+                        self.btn(
+                            c,
+                            right_x,
+                            opts_y,
+                            dpi_w,
+                            ctrl_h,
+                            dpi_node.text("binding").unwrap_or("cap_dpi_framing"),
+                            dpi_label,
+                            if self.cap_dpi_framing { 2 } else { 0 },
+                        );
+                    }
+                    if let Some(manual_node) = decl.node(MODE_MANUAL_ID) {
+                        self.btn(
+                            c,
+                            right_x + dpi_w + 4,
+                            opts_y,
+                            mode_w,
+                            ctrl_h,
+                            manual_node
+                                .text("binding")
+                                .unwrap_or("cap_region_mode:manual"),
+                            manual_node.text("label").unwrap_or("Manual"),
+                            if self.cap_region_mode == crate::capture_select::RegionMode::Manual {
+                                2
+                            } else {
+                                0
+                            },
+                        );
+                    }
+                    if let Some(ai_node) = decl.node(MODE_AI_ID) {
+                        self.btn(
+                            c,
+                            right_x + dpi_w + 4 + mode_w + 4,
+                            opts_y,
+                            right_w - (dpi_w + 4 + mode_w + 4),
+                            ctrl_h,
+                            ai_node.text("binding").unwrap_or("cap_region_mode:ai"),
+                            ai_node.text("label").unwrap_or("AI crop"),
+                            if self.cap_region_mode == crate::capture_select::RegionMode::Ai {
+                                2
+                            } else {
+                                0
+                            },
+                        );
+                    }
+                }
+                "content.disc-library.capture-monitor-picker.overlay" => {
+                    let overlay_y = top + 26 + (ctrl_h + row_gap) * 4;
+                    let overlay_node = decl.node(OVERLAY_ID);
+                    let overlay_binding = overlay_node
+                        .and_then(|n| n.text("binding"))
+                        .unwrap_or("cap_overlay_preview");
+                    let drag_handles = overlay_node
+                        .and_then(|n| n.number("drag_handles"))
+                        .unwrap_or(8);
+                    let hot = self.draw_crop_overlay_preview(
+                        c,
+                        right_x,
+                        overlay_y,
+                        preview_w,
+                        preview_h,
+                        overlay_binding,
+                        drag_handles,
+                    );
+
+                    let status_x = right_x + preview_w + 8;
+                    let status_w = (right_x + right_w - status_x).max(40);
+                    let crop_line = self.cap_crop_line();
+                    c.txt(status_x, overlay_y + 1, status_w, &crop_line, 11, false, SOFT);
+                    let status_node = decl.node(STATUS_ID);
+                    if !self.cap_ai_text.is_empty() {
+                        c.txt(
+                            status_x,
+                            overlay_y + 15,
+                            status_w,
+                            &format!("Proposal {} · advisory", self.cap_ai_text),
+                            10,
+                            false,
+                            AMBER,
+                        );
+                    } else if let Some(kb_hint) = status_node.and_then(|n| n.text("keyboard_hint"))
+                    {
+                        c.txt(status_x, overlay_y + 15, status_w, kb_hint, 10, false, MUTED);
+                    }
+                    if let Some(move_hint) = status_node.and_then(|n| n.text("move_hint")) {
+                        c.txt(
+                            status_x,
+                            overlay_y + 28,
+                            status_w,
+                            move_hint,
+                            10,
+                            false,
+                            if hot { CYAN } else { MUTED },
+                        );
+                    }
+                }
+                _ => {}
             }
         }
+    }
 
-        // Right sub-column: window picker, manual crop region + Reset, Detect/Use/Apply,
-        // live DPI framing toggle and region mode switch, and physical crop overlay summary.
-        let standing = self.cap_win_idx.unwrap_or(0);
-        let title: String = self
-            .cap_windows
-            .get(standing)
-            .map(|window| window.title.as_str())
-            .unwrap_or("No windows")
-            .chars()
-            .take(24)
-            .collect();
-        let row_win = top + 26;
-        self.btn(c, right_x, row_win, 24, 18, "cap_win_prev", "@back", 0);
-        self.btn(
-            c,
-            right_x + 28,
-            row_win,
-            right_w - 56,
-            18,
-            "cap_win_toggle",
-            &title,
-            if self.cap_win_idx.is_some() { 2 } else { 0 },
-        );
-        self.btn(c, right_x + right_w - 24, row_win, 24, 18, "cap_win_next", "@go", 0);
+    /// Draw the live crop overlay rectangle over the focused monitor/window
+    /// preview as declared by `overlays.disc-library.capture-monitor-picker.crop`.
+    fn draw_crop_overlay_preview(
+        &mut self,
+        c: &mut Canvas,
+        px: i32,
+        py: i32,
+        pw: i32,
+        ph: i32,
+        binding: &str,
+        drag_handles: i64,
+    ) -> bool {
+        let hot = self.hit(c, px, py, pw, ph, binding);
+        c.panel(px, py, pw, ph, 6, DARK, if hot { CYAN } else { 0x30485e });
 
-        let region_y = top + 46;
-        let region = self.cap_region_text.clone();
-        self.cap_field(
-            c,
-            right_x,
-            region_y,
-            right_w - 54,
-            18,
-            "capedit:region",
-            &region,
-            "Region (whole selection)",
-        );
-        self.btn(
-            c,
-            right_x + right_w - 50,
-            region_y,
-            50,
-            18,
-            "cap_region_clear",
-            "Reset",
-            0,
-        );
+        let (vx, vy, vw, vh) = self.cap_overlay_virtual_bounds();
+        let (ox, oy, draw_w, draw_h) = Self::cap_overlay_projection(px, py, pw, ph, vw, vh);
+        let project = |rx: i32, ry: i32, rw: i32, rh: i32| -> (i32, i32, i32, i32) {
+            let x0 = ox + (((rx - vx) as f64 / vw as f64) * draw_w as f64).round() as i32;
+            let y0 = oy + (((ry - vy) as f64 / vh as f64) * draw_h as f64).round() as i32;
+            let x1 = ox + ((((rx + rw) - vx) as f64 / vw as f64) * draw_w as f64).round() as i32;
+            let y1 = oy + ((((ry + rh) - vy) as f64 / vh as f64) * draw_h as f64).round() as i32;
+            let dx = x0.clamp(ox, (ox + draw_w - 2).max(ox));
+            let dy = y0.clamp(oy, (oy + draw_h - 2).max(oy));
+            let dw = (x1 - dx).max(2).min((ox + draw_w - dx).max(2));
+            let dh = (y1 - dy).max(2).min((oy + draw_h - dy).max(2));
+            (dx, dy, dw, dh)
+        };
 
-        let ai_y = top + 66;
-        let third_w = (right_w - 8) / 3;
-        self.btn(c, right_x, ai_y, third_w, 18, "cap_ai_detect", "Detect crop", 0);
-        self.btn(
-            c,
-            right_x + third_w + 4,
-            ai_y,
-            third_w,
-            18,
-            "cap_ai_accept",
-            "Use proposed",
-            0,
-        );
-        self.btn(
-            c,
-            right_x + (third_w + 4) * 2,
-            ai_y,
-            right_w - (third_w + 4) * 2,
-            18,
-            "cap_crop_apply",
-            "Apply crop",
-            if self.cap_picker.crop.is_some() { 2 } else { 0 },
-        );
-
-        // Live GUI controls for DPI framing and region mode.
-        let opts_y = top + 86;
-        let dpi_w = 132;
-        let mode_w = (right_w - dpi_w - 8) / 2;
-        self.btn(
-            c,
-            right_x,
-            opts_y,
-            dpi_w,
-            18,
-            "cap_dpi_framing",
-            if self.cap_dpi_framing {
-                "DPI framing: On"
-            } else {
-                "DPI framing: Off"
-            },
-            if self.cap_dpi_framing { 2 } else { 0 },
-        );
-        self.btn(
-            c,
-            right_x + dpi_w + 4,
-            opts_y,
-            mode_w,
-            18,
-            "cap_region_mode:manual",
-            "Manual",
-            if self.cap_region_mode == crate::capture_select::RegionMode::Manual {
-                2
-            } else {
-                0
-            },
-        );
-        self.btn(
-            c,
-            right_x + dpi_w + 4 + mode_w + 4,
-            opts_y,
-            right_w - (dpi_w + 4 + mode_w + 4),
-            18,
-            "cap_region_mode:ai",
-            "AI crop",
-            if self.cap_region_mode == crate::capture_select::RegionMode::Ai {
-                2
-            } else {
-                0
-            },
-        );
-
-        // Physical crop readout resolved through `dazzle_monitor_picker::crop_overlay`.
-        let crop_line = self.cap_crop_line();
-        c.txt(right_x, top + 108, right_w, &crop_line, 11, false, SOFT);
-        if !self.cap_ai_text.is_empty() {
-            c.txt(
-                right_x,
-                top + 122,
-                right_w,
-                &format!("Proposal {} · advisory", self.cap_ai_text),
-                11,
-                false,
-                AMBER,
+        let any_picked = self.cap_picks.iter().any(|on| *on);
+        for display in &self.cap_displays {
+            let b = display.physical_bounds(self.cap_dpi_framing);
+            let (dx, dy, dw, dh) = project(b.x, b.y, b.width as i32, b.height as i32);
+            let active = self.cap_win_idx.is_none()
+                && (self.cap_picks.get(display.index).copied().unwrap_or(false)
+                    || (!any_picked && (display.primary || display.index == 0)));
+            c.panel(
+                dx,
+                dy,
+                dw,
+                dh,
+                2,
+                if active { 0x152c40 } else { 0x0b1724 },
+                if active { SOFT } else { 0x2b4056 },
             );
         }
+
+        let sel = self.cap_selection();
+        let region = match crate::capture_select::parse_region(self.cap_region_text.trim()) {
+            Ok(region) => Some(region),
+            Err(_) => self
+                .cap_picker
+                .crop
+                .map(|crop| (crop.left, crop.top, crop.width(), crop.height())),
+        };
+        if let Ok(resolved) = crate::capture_select::resolve_selection(
+            &sel,
+            &self.cap_displays,
+            &self.cap_windows,
+            region,
+            self.cap_dpi_framing,
+        ) {
+            if self.cap_win_idx.is_some() || self.cap_displays.is_empty() {
+                let (sx, sy, sw, sh) = project(
+                    resolved.scope.x,
+                    resolved.scope.y,
+                    resolved.scope.width as i32,
+                    resolved.scope.height as i32,
+                );
+                c.panel(sx, sy, sw, sh, 2, 0x152c40, SOFT);
+            }
+
+            if !self.cap_ai_text.trim().is_empty() {
+                if let Ok((ax, ay, aw, ah)) =
+                    crate::capture_select::parse_region(self.cap_ai_text.trim())
+                {
+                    let (adx, ady, adw, adh) = project(
+                        resolved.scope.x + ax,
+                        resolved.scope.y + ay,
+                        aw as i32,
+                        ah as i32,
+                    );
+                    c.panel(adx, ady, adw, adh, 2, mix(0x152c40, AMBER, 0.14), AMBER);
+                }
+            }
+
+            let layout = self.cap_picker_layout();
+            let overlay = self.cap_picker.crop.and_then(|crop| {
+                crate::dazzle_monitor_picker::crop_overlay(&layout, self.cap_picker.focus, &crop)
+                    .ok()
+            });
+            let (gx, gy, gw, gh) = if let Some(crop) = overlay.filter(|_| region.is_none()) {
+                (
+                    resolved.scope.x + crop.left,
+                    resolved.scope.y + crop.top,
+                    crop.width() as i32,
+                    crop.height() as i32,
+                )
+            } else {
+                (
+                    resolved.grab.x,
+                    resolved.grab.y,
+                    resolved.width as i32,
+                    resolved.height as i32,
+                )
+            };
+            let (cx, cy, cw, ch) = project(gx, gy, gw, gh);
+            c.panel(cx, cy, cw, ch, 2, mix(0x152c40, CYAN, 0.24), CYAN);
+            let x1 = cx + cw - 1;
+            let y1 = cy + ch - 1;
+            let xm = cx + cw / 2;
+            let ym = cy + ch / 2;
+            if drag_handles >= 4 {
+                for (hx, hy) in [(cx, cy), (x1, cy), (cx, y1), (x1, y1)] {
+                    c.dot(hx, hy, 1, CYAN);
+                }
+            }
+            if drag_handles >= 8 && cw >= 6 && ch >= 6 {
+                for (hx, hy) in [(xm, cy), (xm, y1), (cx, ym), (x1, ym)] {
+                    c.dot(hx, hy, 1, CYAN);
+                }
+            }
+        }
+        hot
     }
 
     /// The physical crop the picker's selection, region, and DPI framing
@@ -430,13 +752,32 @@ impl App {
         let rw = w - rx - 24;
         // Left column: the monitor picker, capture sources, title, library and record control.
         c.panel(24, top, lw, ph, 14, PANEL, LINE);
-        let picker_title = self
-            .cap_picker_decl
-            .as_ref()
-            .map(|decl| decl.title.clone())
-            .unwrap_or_else(|| "Capture monitor picker".to_owned());
+        let picker_title = self.cap_picker_decl.title.clone();
         c.txt(40, top + 6, 300, &picker_title, 14, true, WHITE);
-        self.btn(c, 24 + lw - 92, top + 4, 76, 20, "capture_refresh", "Refresh", 0);
+        let (refresh_binding, refresh_label, refresh_w, refresh_h) = self
+            .cap_picker_decl
+            .action_node("refresh_sources")
+            .map(|n| {
+                (
+                    n.text("binding").unwrap_or("capture_refresh").to_owned(),
+                    n.text("label").unwrap_or("Refresh").to_owned(),
+                    self.cap_picker_decl
+                        .token(&n.id, "minimum_width_dip", 76) as i32,
+                    self.cap_picker_decl
+                        .token(&n.id, "minimum_height_dip", 20) as i32,
+                )
+            })
+            .unwrap_or_else(|| ("capture_refresh".to_owned(), "Refresh".to_owned(), 76, 20));
+        self.btn(
+            c,
+            24 + lw - 16 - refresh_w,
+            top + 4,
+            refresh_w,
+            refresh_h,
+            &refresh_binding,
+            &refresh_label,
+            0,
+        );
         self.draw_monitor_picker(c, top, lw);
         // Capture-engine mode: what the recording engine follows.
         c.txt(40, top + 152, 86, "Mode", 13, true, WHITE);

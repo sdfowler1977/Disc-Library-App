@@ -3195,6 +3195,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
         }
         _ => {}
     }
+    let before_settings = settings.clone();
     let value = match cli_dispatch(args, &mut settings) {
         CliOutcome::Described(rows) => {
             for (key, _, _) in OPERATIONS {
@@ -3238,14 +3239,11 @@ pub fn settings_command(args: &[String]) -> R<String> {
                     .and_then(|pair| pair.split_once('='))
                     .map(|(_, value)| value)
                     .unwrap_or_default();
-                let validated = crate::capture_select::validate_capture_setting_live(row.key, raw)?;
-                settings
-                    .set_session(row.key, validated.clone())
-                    .map_err(|e| e.to_string())?;
-                settings
-                    .set_profile(row.key, validated)
-                    .map_err(|e| e.to_string())?;
-                settings.clear_layer(crate::settings_registry::Origin::UserOverride, row.key);
+                settings = crate::capture_select::apply_capture_updates_live(
+                    &before_settings,
+                    &[(row.key, raw)],
+                    crate::settings_registry::Origin::Profile,
+                )?;
                 settings.view(row.key).map_err(|e| e.to_string())?
             } else {
                 settings

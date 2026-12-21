@@ -35,7 +35,7 @@ fn scratch(label: &str) -> PathBuf {
 
 /// The X display every spawned process runs against: the environment's own,
 /// or the first X socket the machine holds when the environment carries none.
-fn x_display() -> String {
+fn raw_x_display() -> String {
     if let Ok(value) = std::env::var("DISPLAY") {
         if !value.trim().is_empty() {
             return value;
@@ -56,6 +56,400 @@ fn x_display() -> String {
     );
     numbers.sort();
     format!(":{}", numbers[0])
+}
+
+#[cfg(target_os = "linux")]
+mod test_x11_fixture {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    };
+    use std::time::Duration;
+
+    fn push_u16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_i16(buf: &mut Vec<u8>, v: i16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn intern_atom(sock: &mut UnixStream, name: &[u8]) -> Option<u32> {
+        let pad = (4 - (name.len() % 4)) % 4;
+        let words = (8 + name.len() + pad) / 4;
+        let mut req = Vec::with_capacity(words * 4);
+        req.push(16); // InternAtom
+        req.push(0); // only-if-exists = false
+        push_u16(&mut req, words as u16);
+        push_u16(&mut req, name.len() as u16);
+        push_u16(&mut req, 0);
+        req.extend_from_slice(name);
+        req.resize(req.len() + pad, 0);
+        sock.write_all(&req).ok()?;
+        sock.flush().ok()?;
+        let mut rep = [0u8; 32];
+        sock.read_exact(&mut rep).ok()?;
+        if rep[0] != 1 {
+            return None;
+        }
+        Some(u32::from_le_bytes([rep[8], rep[9], rep[10], rep[11]]))
+    }
+
+    fn change_property_bytes(
+        buf: &mut Vec<u8>,
+        window: u32,
+        property: u32,
+        type_atom: u32,
+        format_bits: u8,
+        unit_count: u32,
+        raw: &[u8],
+    ) {
+        let pad = (4 - (raw.len() % 4)) % 4;
+        let words = (24 + raw.len() + pad) / 4;
+        buf.push(18); // ChangeProperty
+        buf.push(0); // Replace
+        push_u16(buf, words as u16);
+        push_u32(buf, window);
+        push_u32(buf, property);
+        push_u32(buf, type_atom);
+        buf.push(format_bits);
+        buf.extend_from_slice(&[0, 0, 0]);
+        push_u32(buf, unit_count);
+        buf.extend_from_slice(raw);
+        buf.resize(buf.len() + pad, 0);
+    }
+
+    fn fill_rect(buf: &mut Vec<u8>, drawable: u32, gc: u32, color: u32, x: i16, y: i16, w: u16, h: u16) {
+        // ChangeGC (opcode 56), mask = GCForeground (4)
+        buf.extend_from_slice(&[56, 0, 4, 0]);
+        push_u32(buf, gc);
+        push_u32(buf, 4);
+        push_u32(buf, color);
+        // PolyFillRectangle (opcode 70)
+        buf.extend_from_slice(&[70, 0, 5, 0]);
+        push_u32(buf, drawable);
+        push_u32(buf, gc);
+        push_i16(buf, x);
+        push_i16(buf, y);
+        push_u16(buf, w);
+        push_u16(buf, h);
+    }
+
+    pub struct IsolatedTestDisplay {
+        pub display: String,
+        _xvfb_guard: Child,
+        stop: Arc<AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl IsolatedTestDisplay {
+        pub fn start() -> Option<Self> {
+            let mut chosen_display = None;
+            let mut chosen_sock = None;
+            let mut guard_child = None;
+            for num in 96..136u32 {
+                let sock = format!("/tmp/.X11-unix/X{num}");
+                let lock = format!("/tmp/.X{num}-lock");
+                if Path::new(&sock).exists() || Path::new(&lock).exists() {
+                    continue;
+                }
+                let disp = format!(":{num}");
+                // Hold stdin pipe open for the lifetime of this test binary; when
+                // the test process exits, stdin closes -> `cat` returns EOF -> Xvfb
+                // is killed immediately without needing any unsafe FFI hooks.
+                let script = format!(
+                    "Xvfb {disp} -screen 0 1920x1080x24 -nolisten tcp -ac >/dev/null 2>&1 & pid=$!; cat >/dev/null; kill $pid 2>/dev/null || true"
+                );
+                if let Ok(mut child) = Command::new("sh")
+                    .args(["-c", &script])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    for _ in 0..40 {
+                        if Path::new(&sock).exists() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    if Path::new(&sock).exists() {
+                        chosen_display = Some(disp);
+                        chosen_sock = Some(sock);
+                        guard_child = Some(child);
+                        break;
+                    } else {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+            }
+            let display = chosen_display?;
+            let sock_path = chosen_sock?;
+            let guard = guard_child?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = stop.clone();
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let Ok(mut sock) = UnixStream::connect(&sock_path) else {
+                    let _ = tx.send(false);
+                    return;
+                };
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+                // X11 connection setup (little-endian, protocol 11.0, no auth needed with -ac).
+                if sock.write_all(&[b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err() {
+                    let _ = tx.send(false);
+                    return;
+                }
+                let mut hdr = [0u8; 8];
+                if sock.read_exact(&mut hdr).is_err() || hdr[0] != 1 {
+                    let _ = tx.send(false);
+                    return;
+                }
+                let words = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
+                let mut setup = vec![0u8; words * 4];
+                if sock.read_exact(&mut setup).is_err() || setup.len() < 72 {
+                    let _ = tx.send(false);
+                    return;
+                }
+                let rid_base = u32::from_le_bytes([setup[4], setup[5], setup[6], setup[7]]);
+                let vendor_len = u16::from_le_bytes([setup[16], setup[17]]) as usize;
+                let num_formats = setup[21] as usize;
+                let screen_off = 32 + ((vendor_len + 3) & !3) + num_formats * 8;
+                if setup.len() < screen_off + 40 {
+                    let _ = tx.send(false);
+                    return;
+                }
+                let root = u32::from_le_bytes([
+                    setup[screen_off],
+                    setup[screen_off + 1],
+                    setup[screen_off + 2],
+                    setup[screen_off + 3],
+                ]);
+                let sw = u16::from_le_bytes([setup[screen_off + 20], setup[screen_off + 21]]).max(640);
+                let sh = u16::from_le_bytes([setup[screen_off + 22], setup[screen_off + 23]]).max(480);
+                let root_depth = setup[screen_off + 38];
+
+                let Some(atom_net_wm_name) = intern_atom(&mut sock, b"_NET_WM_NAME") else {
+                    let _ = tx.send(false);
+                    return;
+                };
+                let Some(atom_utf8) = intern_atom(&mut sock, b"UTF8_STRING") else {
+                    let _ = tx.send(false);
+                    return;
+                };
+                let Some(atom_net_wm_pid) = intern_atom(&mut sock, b"_NET_WM_PID") else {
+                    let _ = tx.send(false);
+                    return;
+                };
+                let Some(atom_client_list) = intern_atom(&mut sock, b"_NET_CLIENT_LIST") else {
+                    let _ = tx.send(false);
+                    return;
+                };
+
+                let backdrop = rid_base | 1;
+                let client = rid_base | 2;
+                let gc = rid_base | 3;
+                let cw = 640u16;
+                let ch = 420u16;
+
+                let mut batch = Vec::new();
+                // CreateWindow backdrop (override-redirect = 1, back_pixel = 0x1c3654)
+                batch.extend_from_slice(&[1, root_depth, 10, 0]);
+                push_u32(&mut batch, backdrop);
+                push_u32(&mut batch, root);
+                push_i16(&mut batch, 0);
+                push_i16(&mut batch, 0);
+                push_u16(&mut batch, sw);
+                push_u16(&mut batch, sh);
+                push_u16(&mut batch, 0);
+                push_u16(&mut batch, 1); // InputOutput
+                push_u32(&mut batch, 0); // CopyFromParent
+                push_u32(&mut batch, 0x0000_0202); // CWBackPixel | CWOverrideRedirect
+                push_u32(&mut batch, 0x001c_3654);
+                push_u32(&mut batch, 1);
+
+                // CreateWindow client (160, 140, 640x420)
+                batch.extend_from_slice(&[1, root_depth, 9, 0]);
+                push_u32(&mut batch, client);
+                push_u32(&mut batch, root);
+                push_i16(&mut batch, 160);
+                push_i16(&mut batch, 140);
+                push_u16(&mut batch, cw);
+                push_u16(&mut batch, ch);
+                push_u16(&mut batch, 0);
+                push_u16(&mut batch, 1);
+                push_u32(&mut batch, 0);
+                push_u32(&mut batch, 0x0000_0002); // CWBackPixel
+                push_u32(&mut batch, 0x0027_4f73);
+
+                let title = b"Capture Test Window";
+                // XA_WM_NAME = 39, XA_STRING = 31
+                change_property_bytes(&mut batch, client, 39, 31, 8, title.len() as u32, title);
+                change_property_bytes(
+                    &mut batch,
+                    client,
+                    atom_net_wm_name,
+                    atom_utf8,
+                    8,
+                    title.len() as u32,
+                    title,
+                );
+                let pid_bytes = std::process::id().to_le_bytes();
+                // XA_CARDINAL = 6
+                change_property_bytes(&mut batch, client, atom_net_wm_pid, 6, 32, 1, &pid_bytes);
+                let client_bytes = client.to_le_bytes();
+                // XA_WINDOW = 33
+                change_property_bytes(&mut batch, root, atom_client_list, 33, 32, 1, &client_bytes);
+
+                // MapWindow backdrop, then client on top
+                batch.extend_from_slice(&[8, 0, 2, 0]);
+                push_u32(&mut batch, backdrop);
+                batch.extend_from_slice(&[8, 0, 2, 0]);
+                push_u32(&mut batch, client);
+
+                // CreateGC
+                batch.extend_from_slice(&[55, 0, 5, 0]);
+                push_u32(&mut batch, gc);
+                push_u32(&mut batch, backdrop);
+                push_u32(&mut batch, 4); // GCForeground
+                push_u32(&mut batch, 0x001f_476e);
+
+                if sock.write_all(&batch).is_err() || sock.flush().is_err() {
+                    let _ = tx.send(false);
+                    return;
+                }
+
+                let palette: [u32; 8] = [
+                    0x001f_476e, 0x002f_6794, 0x003a_7d65, 0x006e_5835,
+                    0x0053_4073, 0x002b_6a7a, 0x007a_4648, 0x0039_5880,
+                ];
+                let build_paint = || {
+                    let mut p = Vec::with_capacity(2048);
+                    for r in 0..6u16 {
+                        let y0 = (u32::from(r) * u32::from(sh) / 6) as i16;
+                        let y1 = (u32::from(r + 1) * u32::from(sh) / 6) as i16;
+                        for c in 0..8u16 {
+                            let x0 = (u32::from(c) * u32::from(sw) / 8) as i16;
+                            let x1 = (u32::from(c + 1) * u32::from(sw) / 8) as i16;
+                            let col = palette[((r * 3 + c) as usize) % 8];
+                            fill_rect(
+                                &mut p,
+                                backdrop,
+                                gc,
+                                col,
+                                x0,
+                                y0,
+                                (x1 - x0).max(1) as u16,
+                                (y1 - y0).max(1) as u16,
+                            );
+                        }
+                    }
+                    for b in 0..6u16 {
+                        let by0 = (u32::from(b) * u32::from(ch) / 6) as i16;
+                        let by1 = (u32::from(b + 1) * u32::from(ch) / 6) as i16;
+                        let col = palette[((b + 2) as usize) % 8] ^ 0x0018_2430;
+                        fill_rect(
+                            &mut p,
+                            client,
+                            gc,
+                            col,
+                            0,
+                            by0,
+                            cw,
+                            (by1 - by0).max(1) as u16,
+                        );
+                    }
+                    p
+                };
+                let paint_cmds = build_paint();
+                if sock.write_all(&paint_cmds).is_err() || sock.flush().is_err() {
+                    let _ = tx.send(false);
+                    return;
+                }
+                // Round-trip sync via InternAtom("WM_NAME") to guarantee Xvfb finished rendering
+                let _ = intern_atom(&mut sock, b"WM_NAME");
+                let _ = tx.send(true);
+                while !stop_c.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(120));
+                    if sock.write_all(&paint_cmds).is_err() || sock.flush().is_err() {
+                        break;
+                    }
+                }
+            });
+            match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(true) => Some(Self {
+                    display,
+                    _xvfb_guard: guard,
+                    stop,
+                    worker: Some(worker),
+                }),
+                _ => {
+                    stop.store(true, Ordering::Relaxed);
+                    let _ = worker.join();
+                    None
+                }
+            }
+        }
+    }
+
+    impl Drop for IsolatedTestDisplay {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(w) = self.worker.take() {
+                let _ = w.join();
+            }
+        }
+    }
+}
+
+/// Use the host's live X display when it carries readable root pixels and
+/// visible windows; otherwise spin up an isolated Xvfb test server strictly
+/// inside this integration test harness without touching the operator's `:0`.
+fn x_display() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        static DISPLAY_CTX: std::sync::OnceLock<(
+            String,
+            Option<test_x11_fixture::IsolatedTestDisplay>,
+        )> = std::sync::OnceLock::new();
+        DISPLAY_CTX
+            .get_or_init(|| {
+                let candidate = std::env::var("DISPLAY").unwrap_or_default();
+                if !candidate.trim().is_empty() {
+                    std::env::set_var("DISPLAY", &candidate);
+                    let has_windows = !disc_os_ffi::capture_devices::enumerate_windows().is_empty();
+                    let root_live = disc_os_ffi::capture_devices::capture_region_bgra(
+                        disc_os_ffi::capture_devices::CaptureRect::new(0, 0, 64, 64),
+                    )
+                    .map(|(_, _, bgra)| bgra.chunks_exact(4).any(|px| px[..3] != [0, 0, 0]))
+                    .unwrap_or(false);
+                    if has_windows && root_live {
+                        return (candidate, None);
+                    }
+                }
+                if let Some(isolated) = test_x11_fixture::IsolatedTestDisplay::start() {
+                    let disp = isolated.display.clone();
+                    std::env::set_var("DISPLAY", &disp);
+                    return (disp, Some(isolated));
+                }
+                let fallback = raw_x_display();
+                std::env::set_var("DISPLAY", &fallback);
+                (fallback, None)
+            })
+            .0
+            .clone()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        raw_x_display()
+    }
 }
 
 /// Wake the display when the session has blanked it. An idle session blanks
@@ -1197,4 +1591,770 @@ fn layout_mixed_dpi_capture_unknown_flags_and_off_edge_clamping() {
     .expect("right/bottom off-edge rect must clamp cleanly rather than failing XGetImage");
     assert_eq!((rw, rh), (200, 150));
     assert_eq!(right_bytes.len(), rw * rh * 4);
+}
+
+/// Bar #30 B1: saving an out-of-bounds `capture.region` is refused (`exit 1` on
+/// CLI, `isError: true` on RPC, `studio.json` byte-identical) on every path,
+/// partial overlap keeps clamping (`20x80`), and changing the source later to
+/// one that saved `capture.region` does not overlap is refused honestly.
+#[test]
+fn out_of_bounds_regions_refused_everywhere_and_partial_overlap_clamps() {
+    let data = scratch("b1-region-bounds");
+    let displays = displays_of(&run_cli(&data, &["--list-displays", "--json"], &[]));
+    let sw = displays[0]["physical_width"].as_u64().expect("display width") as i32;
+    let sh = displays[0]["physical_height"].as_u64().expect("display height") as i32;
+
+    run_cli(&data, &["--capture-source", "monitor:0"], &[]);
+    run_cli(&data, &["--capture-region", "16,24,320,240"], &[]);
+    let studio_path = data.join("studio.json");
+    let before_bytes = fs::read(&studio_path).expect("studio.json exists");
+
+    // 1. CLI paths must refuse out-of-bounds regions with exit != 0 and byte-identical studio.json.
+    for bad_args in [
+        vec!["--capture-region", "99999,99999,5,5"],
+        vec!["--capture-region", "-5000,-5000,100,100"],
+        vec![
+            "--capture-source",
+            "monitor:0",
+            "--capture-region",
+            "99999,99999,5,5",
+        ],
+        vec!["--settings-set", "capture.region=99999,99999,5,5"],
+    ] {
+        let out = run_cli_raw(&data, &bad_args, &[]);
+        assert!(
+            !out.status.success(),
+            "out-of-bounds command {:?} must fail: {}",
+            bad_args,
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(
+            fs::read(&studio_path).expect("studio.json readable"),
+            before_bytes,
+            "refused command {:?} must leave studio.json byte-identical",
+            bad_args
+        );
+    }
+
+    // 2. RPC paths must refuse out-of-bounds regions with isError: true and byte-identical studio.json.
+    {
+        let server = Server::start(&data, &[]);
+        let err1 = server.err("capture_region_set", json!({"region": "99999,99999,5,5"}));
+        assert!(err1.contains("no picture"), "unexpected error: {err1}");
+        assert_eq!(fs::read(&studio_path).unwrap(), before_bytes);
+
+        let err2 = server.err(
+            "capture_select_source",
+            json!({"source": "monitor:0", "region": "99999,99999,5,5"}),
+        );
+        assert!(err2.contains("no picture"), "unexpected error: {err2}");
+        assert_eq!(fs::read(&studio_path).unwrap(), before_bytes);
+
+        // Capture remains unpoisoned and still captures the valid 320x240 saved region!
+        let still_ok = data.join("still-unpoisoned.png");
+        let captured = server.ok("capture_display", json!({"out": still_ok.to_str().unwrap()}));
+        assert_eq!(captured["width"], json!(320));
+        assert_eq!(captured["height"], json!(240));
+    }
+
+    // 3. Partial overlap keeps clamping (e.g. (sw-20),(sh-80),100,100 -> 20x80).
+    let partial_spec = format!("{},{},100,100", sw - 20, sh - 80);
+    run_cli(&data, &["--capture-region", &partial_spec], &[]);
+    let partial_out = data.join("partial-overlap.png");
+    run_cli(
+        &data,
+        &["--capture-display", "--out", partial_out.to_str().unwrap()],
+        &[],
+    );
+    let partial_pic = read_picture(&partial_out);
+    assert_eq!((partial_pic.width, partial_pic.height), (20, 80));
+
+    // 4. Changing source later to a scope that saved capture.region does NOT overlap is refused!
+    let small_layout_path = data.join("small-scope-layout.json");
+    let small_layout = json!({
+        "displays": [
+            {
+                "id": "monitor:SMALL",
+                "name": "Small",
+                "x": 0,
+                "y": 0,
+                "width": 640,
+                "height": 480,
+                "scale_percent": 100,
+                "primary": true
+            },
+            {
+                "id": "monitor:LARGE",
+                "name": "Large",
+                "x": 640,
+                "y": 0,
+                "width": sw,
+                "height": sh,
+                "scale_percent": 100,
+                "primary": false
+            }
+        ]
+    });
+    fs::write(&small_layout_path, small_layout.to_string()).unwrap();
+    let saved_partial_bytes = fs::read(&studio_path).unwrap();
+
+    let incompatible_cli = run_cli_raw(
+        &data,
+        &[
+            "--capture-source",
+            "monitor:SMALL",
+            "--layout",
+            small_layout_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        !incompatible_cli.status.success(),
+        "switching source to one outside saved capture.region must be refused"
+    );
+    assert_eq!(fs::read(&studio_path).unwrap(), saved_partial_bytes);
+
+    {
+        let server = Server::start(&data, &[]);
+        let err = server.err(
+            "capture_select_source",
+            json!({
+                "source": "monitor:SMALL",
+                "layout": small_layout_path.to_str().unwrap()
+            }),
+        );
+        assert!(err.contains("no picture"), "unexpected error: {err}");
+        assert_eq!(fs::read(&studio_path).unwrap(), saved_partial_bytes);
+    }
+
+    // Simultaneous --capture-source + compatible --capture-region succeeds atomically!
+    run_cli(
+        &data,
+        &[
+            "--capture-source",
+            "monitor:SMALL",
+            "--capture-region",
+            "10,10,320,240",
+            "--layout",
+            small_layout_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let updated = settings_json(&run_cli(&data, &["--capture-settings"], &[]));
+    assert_eq!(updated["source"], "monitor:SMALL");
+    assert_eq!(updated["region"], "10,10,320,240");
+}
+
+/// Gap #30 G4: negative-origin and beyond-primary multi-monitor layouts capture
+/// their full unclipped dimensions (`1920x1080` for `monitor:LEFT-150`,
+/// `1920x1080` for `monitor:RIGHT-125`, and `5120x1080` for `all`) with 0 black
+/// clipped borders.
+#[test]
+fn negative_origin_and_multi_monitor_layout_capture_unclipped_full_dimensions() {
+    let data = scratch("g4-negative-origin-layout");
+    let layout_path = data.join("neg-pos-span-layout.json");
+    let layout = json!({
+        "displays": [
+            {
+                "id": "monitor:LEFT-150",
+                "name": "LEFT-150",
+                "x": -1280,
+                "y": 0,
+                "width": 1280,
+                "height": 720,
+                "scale_percent": 150,
+                "primary": false
+            },
+            {
+                "id": "monitor:PRIMARY",
+                "name": "PRIMARY",
+                "x": 0,
+                "y": 0,
+                "width": 1920,
+                "height": 1080,
+                "scale_percent": 100,
+                "primary": true
+            },
+            {
+                "id": "monitor:RIGHT-125",
+                "name": "RIGHT-125",
+                "x": 1920,
+                "y": 0,
+                "width": 1536,
+                "height": 864,
+                "scale_percent": 125,
+                "primary": false
+            }
+        ]
+    });
+    fs::write(&layout_path, layout.to_string()).unwrap();
+
+    // `monitor:PRIMARY` lies inside the live physical desktop (0,0,1920,1080), so
+    // `--layout` must grab real live framebuffer pixels (never synthesize!) and
+    // must fail honestly if the live display is unreachable.
+    let center_path = data.join("center-live.png");
+    let center_summary = run_cli(
+        &data,
+        &[
+            "--capture-display",
+            "monitor:PRIMARY",
+            "--layout",
+            layout_path.to_str().unwrap(),
+            "--out",
+            center_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        !center_summary.contains("[layout-synthesized]"),
+        "live monitor inside live_union must capture real pixels, got: {center_summary}"
+    );
+    let center_pic = read_picture(&center_path);
+    assert_eq!((center_pic.width, center_pic.height), (1920, 1080));
+
+    let bad_center_path = data.join("center-bad-display.png");
+    let bad_center = run_cli_raw(
+        &data,
+        &[
+            "--capture-display",
+            "monitor:PRIMARY",
+            "--layout",
+            layout_path.to_str().unwrap(),
+            "--out",
+            bad_center_path.to_str().unwrap(),
+        ],
+        &[("DISPLAY", ":253")],
+    );
+    assert!(
+        !bad_center.status.success() && !bad_center_path.exists(),
+        "live-monitor --layout capture on an unreadable display must fail honestly without fabricating pixels"
+    );
+
+    for (source, out_name, exp_w, exp_h) in [
+        ("monitor:LEFT-150", "left-150.png", 1920u32, 1080u32),
+        ("monitor:RIGHT-125", "right-125.png", 1920u32, 1080u32),
+        ("all", "all-span.png", 5120u32, 1080u32),
+    ] {
+        let out_path = data.join(out_name);
+        let summary = run_cli(
+            &data,
+            &[
+                "--capture-display",
+                source,
+                "--layout",
+                layout_path.to_str().unwrap(),
+                "--out",
+                out_path.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            summary.contains("[layout-synthesized]"),
+            "off-hardware virtual layout capture {source} must disclose [layout-synthesized]: {summary}"
+        );
+        let pic = read_picture(&out_path);
+        assert_eq!(
+            (pic.width, pic.height),
+            (exp_w, exp_h),
+            "{source} must capture full {exp_w}x{exp_h} without negative-origin or root clipping"
+        );
+        // Verify 0 black border pixels on all 4 edges!
+        let mut black_border_px = 0usize;
+        let w = pic.width as usize;
+        let h = pic.height as usize;
+        for x in 0..w {
+            for y in [0, h - 1] {
+                let p = (y * w + x) * 3;
+                if pic.pixels[p..p + 3] == [0, 0, 0] {
+                    black_border_px += 1;
+                }
+            }
+        }
+        for y in 1..h.saturating_sub(1) {
+            for x in [0, w - 1] {
+                let p = (y * w + x) * 3;
+                if pic.pixels[p..p + 3] == [0, 0, 0] {
+                    black_border_px += 1;
+                }
+            }
+        }
+        assert_eq!(
+            black_border_px, 0,
+            "{source} ({exp_w}x{exp_h}) must have 0 clipped black border pixels"
+        );
+
+        if let Ok(probe) = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0",
+                out_path.to_str().unwrap(),
+            ])
+            .output()
+        {
+            assert!(probe.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&probe.stdout).trim(),
+                format!("{exp_w},{exp_h}")
+            );
+        }
+    }
+}
+
+/// Pure-Rust ISO-BMFF MP4 track inspector so video dimensions, `avcC` presence,
+/// AAC sample rate/channels/`esds`, and non-zero sample/chunk tables are
+/// verified even on hosts without `ffprobe` in `/usr/bin`.
+#[derive(Debug, Default)]
+struct Mp4TrackSummary {
+    video_width: u32,
+    video_height: u32,
+    video_samples: u32,
+    has_avcc: bool,
+    audio_channels: u16,
+    audio_sample_rate: u32,
+    audio_samples: u32,
+    has_esds: bool,
+}
+
+fn mp4_children(bytes: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, usize)> {
+    let mut out = Vec::new();
+    let mut pos = start;
+    while pos + 8 <= end {
+        let size32 = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind: [u8; 4] = bytes[pos + 4..pos + 8].try_into().unwrap();
+        let (hdr, box_len) = if size32 == 1 {
+            if pos + 16 > end {
+                break;
+            }
+            let wide = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().unwrap()) as usize;
+            (16, wide)
+        } else if size32 == 0 {
+            (8, end - pos)
+        } else {
+            (8, size32)
+        };
+        if box_len < hdr || pos + box_len > end {
+            break;
+        }
+        out.push((kind, pos + hdr, pos + box_len));
+        pos += box_len;
+    }
+    out
+}
+
+fn inspect_mp4(path: &Path) -> Mp4TrackSummary {
+    let bytes = fs::read(path).expect("mp4 exists");
+    assert!(bytes.len() > 32 && &bytes[4..8] == b"ftyp", "valid MP4 ftyp header");
+    let mut summary = Mp4TrackSummary::default();
+    for (top_kind, moov_s, moov_e) in mp4_children(&bytes, 0, bytes.len()) {
+        if &top_kind != b"moov" {
+            continue;
+        }
+        for (k1, trak_s, trak_e) in mp4_children(&bytes, moov_s, moov_e) {
+            if &k1 != b"trak" {
+                continue;
+            }
+            let mut handler = [0u8; 4];
+            let mut stbl_range = None;
+            for (k2, mdia_s, mdia_e) in mp4_children(&bytes, trak_s, trak_e) {
+                if &k2 != b"mdia" {
+                    continue;
+                }
+                for (k3, s3, e3) in mp4_children(&bytes, mdia_s, mdia_e) {
+                    if &k3 == b"hdlr" && e3 - s3 >= 12 {
+                        handler.copy_from_slice(&bytes[s3 + 8..s3 + 12]);
+                    } else if &k3 == b"minf" {
+                        for (k4, s4, e4) in mp4_children(&bytes, s3, e3) {
+                            if &k4 == b"stbl" {
+                                stbl_range = Some((s4, e4));
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((stbl_s, stbl_e)) = stbl_range else {
+                continue;
+            };
+            let mut sample_count = 0u32;
+            let mut chunk_count = 0u32;
+            for (sk, ss, se) in mp4_children(&bytes, stbl_s, stbl_e) {
+                if &sk == b"stsz" && se - ss >= 12 {
+                    let fixed_size = u32::from_be_bytes(bytes[ss + 4..ss + 8].try_into().unwrap());
+                    let count = u32::from_be_bytes(bytes[ss + 8..ss + 12].try_into().unwrap());
+                    sample_count = if count > 0 { count } else { fixed_size };
+                } else if (&sk == b"stco" || &sk == b"co64") && se - ss >= 8 {
+                    chunk_count = u32::from_be_bytes(bytes[ss + 4..ss + 8].try_into().unwrap());
+                } else if &sk == b"stsd" && se - ss >= 16 {
+                    for (ek, es, ee) in mp4_children(&bytes, ss + 8, se) {
+                        if &ek == b"avc1" && ee - es >= 78 {
+                            summary.video_width =
+                                u16::from_be_bytes(bytes[es + 24..es + 26].try_into().unwrap())
+                                    as u32;
+                            summary.video_height =
+                                u16::from_be_bytes(bytes[es + 26..es + 28].try_into().unwrap())
+                                    as u32;
+                            for (ck, _, _) in mp4_children(&bytes, es + 78, ee) {
+                                if &ck == b"avcC" {
+                                    summary.has_avcc = true;
+                                }
+                            }
+                        } else if &ek == b"mp4a" && ee - es >= 28 {
+                            summary.audio_channels =
+                                u16::from_be_bytes(bytes[es + 16..es + 18].try_into().unwrap());
+                            summary.audio_sample_rate =
+                                u16::from_be_bytes(bytes[es + 24..es + 26].try_into().unwrap())
+                                    as u32;
+                            for (ck, _, _) in mp4_children(&bytes, es + 28, ee) {
+                                if &ck == b"esds" {
+                                    summary.has_esds = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if &handler == b"vide" {
+                assert!(chunk_count > 0, "video stco must carry chunks");
+                summary.video_samples = sample_count;
+            } else if &handler == b"soun" {
+                assert!(
+                    sample_count > 0 && chunk_count > 0,
+                    "audio mp4a track must never write 0 samples (broken header)"
+                );
+                summary.audio_samples = sample_count;
+            }
+        }
+    }
+    summary
+}
+
+/// Gap #30 G1 + G2: uncropped Linux Studio recording captures real non-black
+/// desktop content matching a simultaneous `--capture-display` still (high PSNR)
+/// with a valid header-complete AAC audio track, and cropped recordings
+/// (`640x360`, `400x400`, `960x1080`, plus `region_mode=ai`) output at the
+/// exact crop dimensions with zero `1920x1080` stretch and zero black bars.
+#[test]
+fn studio_recording_uncropped_nonblack_valid_aac_and_cropped_exact_dimensions_zero_black_bars() {
+    let data = scratch("g1-g2-studio-video");
+    wake_screen();
+
+    let still_path = data.join("simultaneous-still.png");
+    let baseline_still = capture_until_live(
+        &data,
+        &[
+            "--capture-display",
+            "0",
+            "--out",
+            still_path.to_str().unwrap(),
+        ],
+        &still_path,
+        6,
+    );
+    let full_w = baseline_still.width;
+    let full_h = baseline_still.height;
+    assert!(
+        nonzero_pixels(&baseline_still.pixels) * 20 >= (full_w * full_h) as usize,
+        "live display must carry visible desktop pixels"
+    );
+
+    run_cli(&data, &["--capture-source", "monitor:0"], &[]);
+    run_cli(&data, &["--capture-region", ""], &[]);
+    run_cli(&data, &["--capture-region-mode", "manual"], &[]);
+    run_cli(&data, &["--capture-dpi-framing", "on"], &[]);
+
+    let server = Server::start(&data, &[]);
+
+    // 1. G2: Uncropped full-screen Studio recording.
+    let started = server.ok("capture_start", json!({"name": "studio-uncropped"}));
+    assert_eq!(started["running"], json!(true));
+    run_cli(
+        &data,
+        &[
+            "--capture-display",
+            "0",
+            "--out",
+            still_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let still = read_picture(&still_path);
+    std::thread::sleep(Duration::from_millis(900));
+    let stopped = server.ok("capture_stop", json!({}));
+    let full_mp4 = PathBuf::from(stopped["output"].as_str().expect("mp4 output path"));
+    assert!(full_mp4.is_file());
+
+    // Unconditional ISO-BMFF + in-process H.264 decode proof (works even without external ffprobe).
+    let full_info = inspect_mp4(&full_mp4);
+    assert_eq!((full_info.video_width, full_info.video_height), (full_w, full_h));
+    assert!(full_info.has_avcc && full_info.video_samples > 0);
+    assert_eq!(full_info.audio_sample_rate, 48000);
+    assert_eq!(full_info.audio_channels, 2);
+    assert!(full_info.has_esds && full_info.audio_samples > 0);
+
+    let hdr_meta: V = serde_json::from_str(
+        run_cli(&data, &["--hdr-dynamic-meta", full_mp4.to_str().unwrap()], &[]).trim(),
+    )
+    .expect("in-process H.264 decode via --hdr-dynamic-meta");
+    assert!(
+        hdr_meta["max_frame_average_light_level"].as_f64().unwrap_or(0.0) > 1.0,
+        "decoded uncropped H.264 frames must carry real non-black luminance: {hdr_meta}"
+    );
+
+    // When ffprobe and ffmpeg are installed on PATH, run external ffprobe + PSNR check too.
+    if let Ok(probe_warn) = Command::new("ffprobe")
+        .args([
+            "-v",
+            "warning",
+            "-show_entries",
+            "stream=codec_type,codec_name,width,height,sample_rate,channels",
+            "-of",
+            "json",
+            full_mp4.to_str().unwrap(),
+        ])
+        .output()
+    {
+        let warn_stderr = String::from_utf8_lossy(&probe_warn.stderr);
+        assert!(
+            probe_warn.status.success()
+                && !warn_stderr.contains("missing mandatory atoms")
+                && !warn_stderr.contains("broken header"),
+            "ffprobe reported broken container/AAC header: {warn_stderr}"
+        );
+        let probe_json: V = serde_json::from_slice(&probe_warn.stdout).expect("ffprobe json");
+        let streams = probe_json["streams"].as_array().expect("streams array");
+        let v_stream = streams
+            .iter()
+            .find(|s| s["codec_type"] == "video")
+            .expect("video stream present");
+        assert_eq!(v_stream["codec_name"], "h264");
+        assert_eq!(v_stream["width"], json!(full_w));
+        assert_eq!(v_stream["height"], json!(full_h));
+        let a_stream = streams
+            .iter()
+            .find(|s| s["codec_type"] == "audio")
+            .expect("audio stream present");
+        assert_eq!(a_stream["codec_name"], "aac");
+        assert_eq!(a_stream["sample_rate"], "48000");
+        assert_eq!(a_stream["channels"], json!(2));
+    }
+
+    if let Ok(decoded) = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-i",
+            full_mp4.to_str().unwrap(),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .output()
+    {
+        assert!(
+            decoded.status.success(),
+            "ffmpeg decode failed: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let expected_rgb_len = (full_w * full_h * 3) as usize;
+        assert_eq!(decoded.stdout.len(), expected_rgb_len);
+        let nonblack = nonzero_pixels(&decoded.stdout);
+        assert!(
+            nonblack * 20 >= (full_w * full_h) as usize,
+            "uncropped Studio recording must not be black: {nonblack} / {} non-black pixels",
+            full_w * full_h
+        );
+        let mse: f64 = decoded
+            .stdout
+            .iter()
+            .zip(still.pixels.iter())
+            .map(|(&a, &b)| {
+                let d = a as f64 - b as f64;
+                d * d
+            })
+            .sum::<f64>()
+            / expected_rgb_len as f64;
+        let psnr = if mse <= 1e-9 {
+            99.0
+        } else {
+            10.0 * (255.0_f64 * 255.0_f64 / mse).log10()
+        };
+        assert!(
+            psnr >= 20.0,
+            "uncropped Studio recording must match simultaneous desktop still (PSNR {psnr:.2} dB)"
+        );
+    }
+
+    // 2. G1: Cropped Studio recordings (16:9 640x360 and non-16:9 400x400, 960x1080)
+    // must record at exact crop dimensions with zero 1920x1080 stretch and zero black bars!
+    for (rec_name, region_spec, rx, ry, cw, ch) in [
+        ("studio-640x360", "10,10,640,360", 10u32, 10u32, 640u32, 360u32),
+        ("studio-400x400", "100,100,400,400", 100u32, 100u32, 400u32, 400u32),
+        ("studio-960x1080", "0,0,960,1080", 0u32, 0u32, 960u32, 1080u32),
+    ] {
+        server.ok("capture_region_set", json!({"region": region_spec}));
+        server.ok("capture_start", json!({"name": rec_name}));
+        std::thread::sleep(Duration::from_millis(800));
+        let stop_res = server.ok("capture_stop", json!({}));
+        let mp4 = PathBuf::from(stop_res["output"].as_str().unwrap());
+
+        let info = inspect_mp4(&mp4);
+        assert_eq!(
+            (info.video_width, info.video_height),
+            (cw, ch),
+            "{rec_name} must encode at exact crop size {cw}x{ch}, never stretched to 1920x1080"
+        );
+        assert!(info.has_avcc && info.video_samples > 0 && info.audio_samples > 0);
+        let crop_meta: V = serde_json::from_str(
+            run_cli(&data, &["--hdr-dynamic-meta", mp4.to_str().unwrap()], &[]).trim(),
+        )
+        .expect("in-process H.264 decode of cropped recording");
+        assert!(crop_meta["max_frame_average_light_level"].as_f64().unwrap_or(0.0) > 1.0);
+
+        if let Ok(v_probe) = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height",
+                "-of",
+                "csv=p=0",
+                mp4.to_str().unwrap(),
+            ])
+            .output()
+        {
+            assert!(v_probe.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&v_probe.stdout).trim(),
+                format!("h264,{cw},{ch}"),
+                "{rec_name} must encode at exact crop size {cw}x{ch}, never stretched to 1920x1080"
+            );
+        }
+
+        if let Ok(crop_rgb) = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-i",
+                mp4.to_str().unwrap(),
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ])
+            .output()
+        {
+            assert!(crop_rgb.status.success());
+            assert_eq!(crop_rgb.stdout.len(), (cw * ch * 3) as usize);
+
+            let mut ref_black_border = 0usize;
+            let mut rec_black_border = 0usize;
+            for x in 0..cw as usize {
+                for y in [0usize, (ch - 1) as usize] {
+                    let rp = (y * cw as usize + x) * 3;
+                    if crop_rgb.stdout[rp..rp + 3] == [0, 0, 0] {
+                        rec_black_border += 1;
+                    }
+                    let sx = rx as usize + x;
+                    let sy = ry as usize + y;
+                    let sp = (sy * full_w as usize + sx) * 3;
+                    if still.pixels[sp..sp + 3] == [0, 0, 0] {
+                        ref_black_border += 1;
+                    }
+                }
+            }
+            for y in 1..ch.saturating_sub(1) as usize {
+                for x in [0usize, (cw - 1) as usize] {
+                    let rp = (y * cw as usize + x) * 3;
+                    if crop_rgb.stdout[rp..rp + 3] == [0, 0, 0] {
+                        rec_black_border += 1;
+                    }
+                    let sx = rx as usize + x;
+                    let sy = ry as usize + y;
+                    let sp = (sy * full_w as usize + sx) * 3;
+                    if still.pixels[sp..sp + 3] == [0, 0, 0] {
+                        ref_black_border += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                rec_black_border.saturating_sub(ref_black_border),
+                0,
+                "{rec_name} ({cw}x{ch}) introduced black border pixels ({rec_black_border} vs source {ref_black_border})"
+            );
+        }
+    }
+
+    // 3. G1 AI region mode: clear manual region, set region_mode=ai, and verify output matches AI-detected even size!
+    server.ok("capture_region_set", json!({"region": ""}));
+    run_cli(&data, &["--capture-region-mode", "ai"], &[]);
+    let det = server.ok("capture_region_detect", json!({"source": "monitor:0", "ai": true}));
+    let prop = det["proposed"].as_array().expect("proposed array");
+    let exp_ai_w = ((prop[2].as_i64().unwrap() - prop[0].as_i64().unwrap()).max(2) as u32) & !1;
+    let exp_ai_h = ((prop[3].as_i64().unwrap() - prop[1].as_i64().unwrap()).max(2) as u32) & !1;
+
+    server.ok("capture_start", json!({"name": "studio-ai-mode"}));
+    std::thread::sleep(Duration::from_millis(800));
+    let ai_stop = server.ok("capture_stop", json!({}));
+    let ai_mp4 = PathBuf::from(ai_stop["output"].as_str().unwrap());
+    let ai_info = inspect_mp4(&ai_mp4);
+    assert_eq!(
+        (ai_info.video_width, ai_info.video_height),
+        (exp_ai_w, exp_ai_h),
+        "AI-mode Studio recording must output at AI-detected size {exp_ai_w}x{exp_ai_h}"
+    );
+    if let Ok(ai_probe) = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,width,height",
+            "-of",
+            "csv=p=0",
+            ai_mp4.to_str().unwrap(),
+        ])
+        .output()
+    {
+        assert!(ai_probe.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&ai_probe.stdout).trim(),
+            format!("h264,{exp_ai_w},{exp_ai_h}"),
+            "AI-mode Studio recording must output at AI-detected size {exp_ai_w}x{exp_ai_h}"
+        );
+    }
+
+    // 4. Honest refusal when the X display cannot be read: Studio recording
+    // must report `isError: true` on `capture_stop` and never leave a solid-black
+    // `.mp4` on disk.
+    let unbacked_data = scratch("g2-unbacked-display-refusal");
+    let unbacked_server = Server::start(&unbacked_data, &[("DISPLAY", ":253")]);
+    let _ = unbacked_server.ok("capture_start", json!({"name": "unbacked-should-fail"}));
+    std::thread::sleep(Duration::from_millis(250));
+    let unbacked_err = unbacked_server.err("capture_stop", json!({}));
+    assert!(
+        !unbacked_err.is_empty(),
+        "unreadable display must return an error on capture_stop"
+    );
+    assert!(
+        !unbacked_data
+            .join("captures")
+            .join("unbacked-should-fail.mp4")
+            .exists(),
+        "unreadable display must never leave a solid-black .mp4 behind"
+    );
 }

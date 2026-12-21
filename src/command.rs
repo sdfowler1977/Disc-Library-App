@@ -77,6 +77,8 @@ fn capture_test_duration(value: Option<&str>) -> R<u64> {
 pub fn cli(a: &[String]) -> R<String> {
     crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
         .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
+    crate::dazzle_monitor_picker::validate_shipped_declaration()
+        .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     capture_cli_overrides(a)?;
     if a.iter().any(|v| v == "--accel-probe") { return crate::engine_cli::accelerator_probe(a); }

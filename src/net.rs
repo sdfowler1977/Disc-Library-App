@@ -302,10 +302,11 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             }
             continue;
         }
+        let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
         let ok = match d["type"].as_str() {
             Some("string") => v
                 .as_str()
-                .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
+                .is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
             Some("integer") => {
                 if d.get("minimum").and_then(V::as_i64) == Some(0) {
                     v.is_u64()

@@ -60,6 +60,63 @@ impl CaptureRect {
     }
 }
 
+/// Compute the full virtual-desktop bounding rectangle across all enumerated
+/// monitors (including negative-origin monitors left of or above the primary
+/// display and secondary monitors beyond the primary extent), falling back to
+/// `fallback` when no monitors with positive extents are enumerated.
+pub fn virtual_desktop_bounds(monitors: &[MonitorInfo], fallback: CaptureRect) -> CaptureRect {
+    let valid: Vec<&MonitorInfo> = monitors
+        .iter()
+        .filter(|m| m.bounds.width > 0 && m.bounds.height > 0)
+        .collect();
+    if valid.is_empty() {
+        return fallback;
+    }
+    let mut left = valid
+        .iter()
+        .map(|m| i64::from(m.bounds.x))
+        .min()
+        .unwrap_or(0);
+    let mut top = valid
+        .iter()
+        .map(|m| i64::from(m.bounds.y))
+        .min()
+        .unwrap_or(0);
+    let mut right = valid
+        .iter()
+        .map(|m| i64::from(m.bounds.x) + i64::from(m.bounds.width))
+        .max()
+        .unwrap_or(0);
+    let mut bottom = valid
+        .iter()
+        .map(|m| i64::from(m.bounds.y) + i64::from(m.bounds.height))
+        .max()
+        .unwrap_or(0);
+    if fallback.width > 0 && fallback.height > 0 {
+        let fb_left = i64::from(fallback.x);
+        let fb_top = i64::from(fallback.y);
+        let fb_right = fb_left + i64::from(fallback.width);
+        let fb_bottom = fb_top + i64::from(fallback.height);
+        // Only expand by the root screen when the monitor union does not
+        // already account for a shifted negative-origin coordinate space.
+        if left >= fb_left && top >= fb_top {
+            left = left.min(fb_left);
+            top = top.min(fb_top);
+            right = right.max(fb_right);
+            bottom = bottom.max(fb_bottom);
+        }
+    }
+    if right <= left || bottom <= top {
+        return fallback;
+    }
+    CaptureRect::new(
+        left as i32,
+        top as i32,
+        (right - left) as u32,
+        (bottom - top) as u32,
+    )
+}
+
 /// Clamp a virtual-screen capture rectangle into the available desktop screen
 /// bounds and align its extents down to even pixels. Returns `None` when the
 /// rectangle does not intersect the screen or collapses below 2x2 pixels.
@@ -705,6 +762,11 @@ mod platform {
                 return Err("BitBlt failed".to_string());
             }
         }
+        // GDI 32-bit BI_RGB writes 0 into the unused alpha byte (BGRX); force
+        // opaque alpha (255) so compositors never treat screen grabs as transparent.
+        for px in out.chunks_exact_mut(4) {
+            px[3] = 0xFF;
+        }
         Ok((width as usize, height as usize, out))
     }
 
@@ -1022,6 +1084,7 @@ mod platform {
         free: unsafe extern "C" fn(*mut c_void),
         translate_coordinates: unsafe extern "C" fn(P, u64, u64, i32, i32, *mut i32, *mut i32, *mut u64) -> i32,
         get_window_attributes: unsafe extern "C" fn(P, u64, *mut XWindowAttributes) -> i32,
+        query_tree: unsafe extern "C" fn(P, u64, *mut u64, *mut u64, *mut *mut u64, *mut u32) -> i32,
     }
 
     extern "C" fn ignore_x_error(_display: P, _event: P) -> i32 {
@@ -1073,6 +1136,7 @@ mod platform {
                 free: symbol(handle, "XFree")?,
                 translate_coordinates: symbol(handle, "XTranslateCoordinates")?,
                 get_window_attributes: symbol(handle, "XGetWindowAttributes")?,
+                query_tree: symbol(handle, "XQueryTree")?,
             })
         })
         .as_ref()
@@ -1587,13 +1651,14 @@ mod platform {
             attributes.height.max(0) as u32,
         );
         let screen = (x.default_screen)(display);
-        let screen_rect = CaptureRect::new(
+        let fallback_rect = CaptureRect::new(
             0,
             0,
             (x.display_width)(display, screen).max(0) as u32,
             (x.display_height)(display, screen).max(0) as u32,
         );
-        let bounds = raw_bounds.intersection(&screen_rect)?;
+        let desktop_rect = super::virtual_desktop_bounds(monitors, fallback_rect);
+        let bounds = raw_bounds.intersection(&desktop_rect)?;
         if bounds.width < 32 || bounds.height < 32 {
             return None;
         }
@@ -1607,17 +1672,17 @@ mod platform {
         })
     }
 
-    /// Grab one virtual-screen region as top-down BGRA through XGetImage.
-    /// Partially off-screen rectangles are clamped to the root screen bounds
-    /// before calling XGetImage so X11 never rejects the request with BadMatch.
+    /// Grab one virtual-screen region as top-down opaque BGRA through XGetImage.
+    /// Clamps against the full virtual-desktop geometry across all RandR/Xinerama
+    /// monitors (including negative origins and outputs beyond the primary screen)
+    /// and sets opaque alpha (255) on every BGRX pixel.
     pub fn capture_region_bgra(rect: CaptureRect) -> super::R<(usize, usize, Vec<u8>)> {
         let Some(x) = xlib() else {
             return Err("X11 library not available".to_string());
         };
         // SAFETY: the display and image pointers are null-checked and every
         // allocation is freed before returning; the requested rect is clamped
-        // into the root window before XGetImage is invoked, and only 32-bit
-        // ZPixmap rows are copied after validating the stride.
+        // into the virtual desktop and root drawable before XGetImage is invoked.
         unsafe {
             let display = (x.open_display)(std::ptr::null_mut());
             if display.is_null() {
@@ -1626,45 +1691,101 @@ mod platform {
             (x.set_error_handler)(Some(ignore_x_error));
             let screen = (x.default_screen)(display);
             let root = (x.root_window)(display, screen);
-            let screen_w = (x.display_width)(display, screen).max(0) as u32;
-            let screen_h = (x.display_height)(display, screen).max(0) as u32;
-            let screen_rect = CaptureRect::new(0, 0, screen_w, screen_h);
-            let Some(clamped) = super::clamp_rect_to_screen(rect, screen_rect) else {
+            let mut root_attr = XWindowAttributes::default();
+            let (root_x, root_y, root_w, root_h) =
+                if (x.get_window_attributes)(display, root as u64, &mut root_attr) != 0
+                    && root_attr.width > 0
+                    && root_attr.height > 0
+                {
+                    (
+                        root_attr.x,
+                        root_attr.y,
+                        root_attr.width as u32,
+                        root_attr.height as u32,
+                    )
+                } else {
+                    (
+                        0,
+                        0,
+                        (x.display_width)(display, screen).max(0) as u32,
+                        (x.display_height)(display, screen).max(0) as u32,
+                    )
+                };
+            let root_rect = CaptureRect::new(root_x, root_y, root_w, root_h);
+            let monitors = enumerate_monitors_open(display, x);
+            let virtual_rect = super::virtual_desktop_bounds(&monitors, root_rect);
+            let Some(clamped) = super::clamp_rect_to_screen(rect, virtual_rect) else {
                 (x.close_display)(display);
                 return Err(format!(
-                    "Capture region ({},{},{}x{}) lies outside screen ({}x{})",
-                    rect.x, rect.y, rect.width, rect.height, screen_w, screen_h
+                    "Capture region ({},{},{}x{}) lies outside virtual desktop ({},{},{}x{})",
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    virtual_rect.x,
+                    virtual_rect.y,
+                    virtual_rect.width,
+                    virtual_rect.height
                 ));
             };
-            let width = clamped.width as usize;
-            let height = clamped.height as usize;
+            // Translate virtual-desktop coordinates into root-drawable coordinates
+            // when a multi-monitor layout carries negative virtual origins, then
+            // clamp against the root drawable dimensions so XGetImage never sees BadMatch.
+            let offset_x = if virtual_rect.x < 0 { -virtual_rect.x } else { 0 };
+            let offset_y = if virtual_rect.y < 0 { -virtual_rect.y } else { 0 };
+            let drawable_req = CaptureRect::new(
+                clamped.x.saturating_add(offset_x),
+                clamped.y.saturating_add(offset_y),
+                clamped.width,
+                clamped.height,
+            );
+            let drawable_bounds = CaptureRect::new(0, 0, root_w, root_h);
+            let Some(drawable_rect) = super::clamp_rect_to_screen(drawable_req, drawable_bounds)
+            else {
+                (x.close_display)(display);
+                return Err(format!(
+                    "Capture region ({},{},{}x{}) lies outside root framebuffer ({}x{})",
+                    rect.x, rect.y, rect.width, rect.height, root_w, root_h
+                ));
+            };
+            let width = drawable_rect.width as usize;
+            let height = drawable_rect.height as usize;
             let mut out = vec![0u8; width * height * 4];
             let image = (x.get_image)(
                 display,
                 root,
-                clamped.x,
-                clamped.y,
-                clamped.width,
-                clamped.height,
+                drawable_rect.x,
+                drawable_rect.y,
+                drawable_rect.width,
+                drawable_rect.height,
                 !0u64,
                 2, // ZPixmap
             );
             if image.is_null() {
-                (x.close_display)(display);
-                return Err("XGetImage returned null".to_string());
-            }
-            let stride = (*image).bytes_per_line.max(0) as usize;
-            let copyable =
-                !(*image).data.is_null() && (*image).bits_per_pixel == 32 && stride >= width * 4;
-            if copyable {
-                for row in 0..height {
-                    let source = std::slice::from_raw_parts(
-                        ((*image).data as *const u8).add(row * stride),
-                        width * 4,
-                    );
-                    out[row * width * 4..(row + 1) * width * 4].copy_from_slice(source);
+                // On rootless Xwayland (Wayland desktop sessions), the X11 root
+                // window has no backing pixmap so XGetImage(root) fails with
+                // BadMatch, while mapped X11 windows carry their own backing
+                // pixmaps. Walk the X11 window tree in bottom-to-top stacking
+                // order and composite every viewable window overlapping the grab.
+                for px in out.chunks_exact_mut(4) {
+                    px[3] = 0xFF;
                 }
+                let blitted = composite_xwayland_tree(
+                    display,
+                    x,
+                    root as u64,
+                    root as u64,
+                    drawable_rect,
+                    &mut out,
+                    0,
+                );
+                (x.close_display)(display);
+                if blitted == 0 {
+                    return Err("XGetImage returned null".to_string());
+                }
+                return Ok((width, height, out));
             }
+            let copyable = copy_ximage_into(image, width, height, 0, 0, width, &mut out);
             (x.destroy_image)(image);
             (x.close_display)(display);
             if !copyable {
@@ -1672,6 +1793,149 @@ mod platform {
             }
             Ok((width, height, out))
         }
+    }
+
+    /// Copy an `XImage` (32-bpp BGRX or 24-bpp BGR) into `dst` at `(dst_x, dst_y)`
+    /// inside a buffer of `dst_stride_px` pixels wide, forcing opaque alpha (`0xFF`).
+    unsafe fn copy_ximage_into(
+        image: *mut XImage,
+        w: usize,
+        h: usize,
+        dst_x: usize,
+        dst_y: usize,
+        dst_stride_px: usize,
+        dst: &mut [u8],
+    ) -> bool {
+        if image.is_null() || (*image).data.is_null() {
+            return false;
+        }
+        let stride = (*image).bytes_per_line.max(0) as usize;
+        let bpp = (*image).bits_per_pixel;
+        if bpp == 32 && stride >= w * 4 {
+            for row in 0..h {
+                let source =
+                    std::slice::from_raw_parts(((*image).data as *const u8).add(row * stride), w * 4);
+                let dst_off = ((dst_y + row) * dst_stride_px + dst_x) * 4;
+                let dst_row = &mut dst[dst_off..dst_off + w * 4];
+                dst_row.copy_from_slice(source);
+                for px in dst_row.chunks_exact_mut(4) {
+                    px[3] = 0xFF;
+                }
+            }
+            true
+        } else if bpp == 24 && stride >= w * 3 {
+            for row in 0..h {
+                let source =
+                    std::slice::from_raw_parts(((*image).data as *const u8).add(row * stride), w * 3);
+                let dst_off = ((dst_y + row) * dst_stride_px + dst_x) * 4;
+                let dst_row = &mut dst[dst_off..dst_off + w * 4];
+                for (src_px, dst_px) in source.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                    dst_px[0] = src_px[0];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[2];
+                    dst_px[3] = 0xFF;
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Walk `parent` in bottom-to-top X11 stacking order and composite every
+    /// viewable `InputOutput` window (including reparented client windows inside
+    /// window-manager decoration frames) intersecting `target` into `out`.
+    unsafe fn composite_xwayland_tree(
+        display: P,
+        x: &XLib,
+        root: u64,
+        parent: u64,
+        target: CaptureRect,
+        out: &mut [u8],
+        depth: usize,
+    ) -> usize {
+        if depth > 2 {
+            return 0;
+        }
+        let mut q_root = 0u64;
+        let mut q_parent = 0u64;
+        let mut children_ptr: *mut u64 = std::ptr::null_mut();
+        let mut n_children = 0u32;
+        if (x.query_tree)(
+            display,
+            parent,
+            &mut q_root,
+            &mut q_parent,
+            &mut children_ptr,
+            &mut n_children,
+        ) == 0
+        {
+            return 0;
+        }
+        if children_ptr.is_null() || n_children == 0 {
+            if !children_ptr.is_null() {
+                (x.free)(children_ptr as *mut c_void);
+            }
+            return 0;
+        }
+        let children = std::slice::from_raw_parts(children_ptr, n_children as usize).to_vec();
+        (x.free)(children_ptr as *mut c_void);
+
+        let target_w = target.width as usize;
+        let mut count = 0usize;
+        for win in children {
+            let mut attr = XWindowAttributes::default();
+            if (x.get_window_attributes)(display, win, &mut attr) == 0 {
+                continue;
+            }
+            // Only mapped viewable InputOutput windows >= 2x2 carry pixels.
+            if attr.map_state != 2 || attr.class != 1 || attr.width < 2 || attr.height < 2 {
+                continue;
+            }
+            let mut wx = 0i32;
+            let mut wy = 0i32;
+            let mut child = 0u64;
+            if (x.translate_coordinates)(display, win, root, 0, 0, &mut wx, &mut wy, &mut child)
+                != 0
+            {
+                let win_rect = CaptureRect::new(wx, wy, attr.width as u32, attr.height as u32);
+                if let Some(inter) = win_rect.intersection(&target) {
+                    if inter.width >= 1 && inter.height >= 1 {
+                        let sub_x = inter.x - wx;
+                        let sub_y = inter.y - wy;
+                        let img = (x.get_image)(
+                            display,
+                            win as usize,
+                            sub_x,
+                            sub_y,
+                            inter.width,
+                            inter.height,
+                            !0u64,
+                            2,
+                        );
+                        if !img.is_null() {
+                            let dst_x = (inter.x - target.x) as usize;
+                            let dst_y = (inter.y - target.y) as usize;
+                            if copy_ximage_into(
+                                img,
+                                inter.width as usize,
+                                inter.height as usize,
+                                dst_x,
+                                dst_y,
+                                target_w,
+                                out,
+                            ) {
+                                count += 1;
+                            }
+                            (x.destroy_image)(img);
+                        }
+                    }
+                }
+            }
+            count +=
+                composite_xwayland_tree(display, x, root, win, target, out, depth + 1);
+        }
+        count
     }
 
     /// Linux keep-awake is a no-op here; the caller still gets a true answer so
@@ -2013,6 +2277,54 @@ mod tests {
         // Empty or bare numeric falls back to non-numeric tag
         assert_eq!(stable_monitor_id("", "display-1", &[]), "monitor:display-1");
         assert_eq!(stable_monitor_id("0", "x11-output-0", &[]), "monitor:x11-output-0");
+    }
+
+    #[test]
+    fn virtual_desktop_bounds_spans_negative_and_positive_monitors() {
+        let fallback = CaptureRect::new(0, 0, 1920, 1080);
+        assert_eq!(virtual_desktop_bounds(&[], fallback), fallback);
+
+        let monitors = vec![
+            MonitorInfo {
+                id: "monitor:LEFT-150".to_string(),
+                index: 0,
+                name: "LEFT-150".to_string(),
+                bounds: CaptureRect::new(-1280, -300, 1920, 1080),
+                primary: false,
+                scale_percent: 150,
+                dpi_x1000: 144_000,
+            },
+            MonitorInfo {
+                id: "monitor:PRIMARY".to_string(),
+                index: 1,
+                name: "PRIMARY".to_string(),
+                bounds: CaptureRect::new(0, 0, 1920, 1080),
+                primary: true,
+                scale_percent: 100,
+                dpi_x1000: 96_000,
+            },
+            MonitorInfo {
+                id: "monitor:RIGHT-125".to_string(),
+                index: 2,
+                name: "RIGHT-125".to_string(),
+                bounds: CaptureRect::new(1920, 0, 1920, 1080),
+                primary: false,
+                scale_percent: 125,
+                dpi_x1000: 120_000,
+            },
+        ];
+        let full = virtual_desktop_bounds(&monitors, fallback);
+        assert_eq!(full, CaptureRect::new(-1280, -300, 5120, 1380));
+        // Negative-origin monitor is NOT clipped when clamped against full virtual desktop bounds.
+        assert_eq!(
+            clamp_rect_to_screen(CaptureRect::new(-1280, -300, 1920, 1080), full),
+            Some(CaptureRect::new(-1280, -300, 1920, 1080))
+        );
+        // Right monitor beyond primary (x=1920..3840) is NOT refused or clipped.
+        assert_eq!(
+            clamp_rect_to_screen(CaptureRect::new(1920, 0, 1920, 1080), full),
+            Some(CaptureRect::new(1920, 0, 1920, 1080))
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -13,6 +13,8 @@ use std::{
 };
 
 #[cfg(windows)]
+use std::thread;
+#[cfg(windows)]
 use disc_os_ffi::encode_settings::{
     cfr_frame_duration_hns, cfr_frame_timestamp_hns, AudioTrackSettings, VideoEncodeSettings,
 };
@@ -120,6 +122,120 @@ pub fn resolve_recording_plan(
         framing.region,
         framing.dpi_framing,
     )
+}
+
+/// Complete cross-platform recording plan for Window-mode stream capture:
+/// resolves source selection, manual crop, AI content region detection,
+/// DPI framing, grab strategy, and even-snapped output dimensions matching
+/// the resolved crop size (with zero stretch and zero black bars).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowRecordingPlan {
+    pub resolved: Option<crate::capture_select::ResolvedCapture>,
+    pub hwnd: isize,
+    pub custom_grab: Option<disc_os_ffi::capture_devices::CaptureRect>,
+    pub dxgi_display_index: Option<usize>,
+    pub output_width: u32,
+    pub output_height: u32,
+}
+
+pub fn plan_window_recording_with_probe<F>(
+    source: &CaptureSource,
+    framing: &CaptureFraming,
+    displays: &[crate::capture_select::DisplayRecord],
+    windows: &[crate::capture_select::WindowRecord],
+    fallback_dims: (i32, i32),
+    mut probe: F,
+) -> R<WindowRecordingPlan>
+where
+    F: FnMut(&disc_os_ffi::capture_devices::CaptureRect) -> R<crate::capture_select::GrabbedFrame>,
+{
+    use crate::capture_select::{RegionMode, SourceSelection};
+    use disc_os_ffi::capture_devices as cd;
+
+    let mut plan = if !displays.is_empty() {
+        Some(resolve_recording_plan(source, framing, displays, windows)?)
+    } else {
+        None
+    };
+    if let Some(ref mut resolved) = plan {
+        if resolved.crop.is_none() && framing.region_mode == RegionMode::Ai {
+            if let Ok(frame) = probe(&resolved.grab) {
+                if let Ok(detection) = crate::capture_select::detect_region(&frame, true) {
+                    let proposed = detection.proposed;
+                    let grab = cd::CaptureRect::new(
+                        resolved.scope.x + proposed.left,
+                        resolved.scope.y + proposed.top,
+                        proposed.width(),
+                        proposed.height(),
+                    )
+                    .even();
+                    if grab.width >= 2 && grab.height >= 2 {
+                        resolved.crop = Some(proposed);
+                        resolved.grab = grab;
+                        resolved.width = grab.width;
+                        resolved.height = grab.height;
+                    }
+                }
+            }
+        }
+    }
+
+    let hwnd = match plan.as_ref().map(|p| &p.selection) {
+        Some(SourceSelection::Window(id)) => *id as isize,
+        Some(SourceSelection::Monitor(idx)) => {
+            if *idx == 0 {
+                0
+            } else {
+                -(*idx as isize)
+            }
+        }
+        Some(SourceSelection::DisplayId(id)) => {
+            let idx = displays.iter().position(|d| d.matches_id(id)).unwrap_or(0);
+            if idx == 0 {
+                0
+            } else {
+                -(idx as isize)
+            }
+        }
+        _ => source.hwnd,
+    };
+
+    let custom_grab = plan.as_ref().and_then(|resolved| {
+        let multi = matches!(
+            resolved.selection,
+            SourceSelection::All
+                | SourceSelection::Monitors(_)
+                | SourceSelection::DisplayIds(_)
+        );
+        if resolved.crop.is_some() || multi || !framing.dpi_framing {
+            Some(resolved.grab.even())
+        } else {
+            None
+        }
+    });
+    let dxgi_display_index = if custom_grab.is_none() && hwnd <= 0 {
+        Some(if hwnd == 0 { 0 } else { (-hwnd) as usize })
+    } else {
+        None
+    };
+
+    let (raw_w, raw_h) = match custom_grab {
+        Some(grab) => (grab.width as i32, grab.height as i32),
+        None => match plan.as_ref() {
+            Some(resolved) => (resolved.width as i32, resolved.height as i32),
+            None => fallback_dims,
+        },
+    };
+    let output_width = (raw_w.max(2) as u32) & !1;
+    let output_height = (raw_h.max(2) as u32) & !1;
+    Ok(WindowRecordingPlan {
+        resolved: plan,
+        hwnd,
+        custom_grab,
+        dxgi_display_index,
+        output_width,
+        output_height,
+    })
 }
 
 pub struct CaptureHandle {
@@ -290,11 +406,29 @@ pub fn qpc_delta_to_hns(delta_ticks: i64, freq: i64) -> i64 {
 
 #[cfg(not(windows))]
 pub fn list_sources() -> Vec<CaptureSource> {
-    vec![CaptureSource {
-        id: "screen:0".into(),
-        label: "Primary Display".into(),
-        hwnd: 0,
-    }]
+    let mut out = Vec::new();
+    for display in crate::capture_select::list_displays() {
+        out.push(CaptureSource {
+            id: format!("monitor:{}", display.index),
+            label: display.name,
+            hwnd: -(display.index as isize),
+        });
+    }
+    for window in crate::capture_select::list_windows() {
+        out.push(CaptureSource {
+            id: format!("hwnd:{}", window.id),
+            label: window.title,
+            hwnd: window.id as isize,
+        });
+    }
+    if out.is_empty() {
+        out.push(CaptureSource {
+            id: "screen:0".into(),
+            label: "Primary Display".into(),
+            hwnd: 0,
+        });
+    }
+    out
 }
 
 #[cfg(not(windows))]
@@ -323,16 +457,25 @@ pub fn start_capture_with_framing(
     let explicit = !matches!(
         framing.source,
         crate::capture_select::SourceSelection::Auto
-    ) || framing.region.is_some();
+    ) || framing.region.is_some()
+        || framing.region_mode == crate::capture_select::RegionMode::Ai
+        || !framing.dpi_framing;
     if explicit {
         let displays = crate::capture_select::list_displays();
         if !displays.is_empty() {
-            let windows = if framing.source.is_window() {
+            let windows = if framing.source.is_window() || source.id.starts_with("hwnd:") {
                 crate::capture_select::list_windows()
             } else {
                 Vec::new()
             };
-            let _ = resolve_recording_plan(source, framing, &displays, &windows)?;
+            let _ = plan_window_recording_with_probe(
+                source,
+                framing,
+                &displays,
+                &windows,
+                (1920, 1080),
+                crate::capture_select::grab_frame,
+            )?;
         }
     }
     Err("DXGI/WASAPI stream capture requires Windows".into())
@@ -387,7 +530,6 @@ pub fn start_capture_with_framing(
     cfr: bool,
     framing: &CaptureFraming,
 ) -> R<CaptureHandle> {
-    use crate::capture_select::{RegionMode, SourceSelection};
     use disc_os_ffi::capture_devices as cd;
     use disc_os_ffi::capture_win as ffi;
 
@@ -398,79 +540,24 @@ pub fn start_capture_with_framing(
     } else {
         Vec::new()
     };
-    let mut plan = if !displays.is_empty() {
-        Some(resolve_recording_plan(source, framing, &displays, &windows)?)
+    let fallback_dims = if displays.is_empty() {
+        ffi::source_dimensions(source.hwnd)
     } else {
-        None
+        (1920, 1080)
     };
-    if let Some(ref mut resolved) = plan {
-        if resolved.crop.is_none() && framing.region_mode == RegionMode::Ai {
-            if let Ok(frame) = crate::capture_select::grab_frame(&resolved.grab) {
-                if let Ok(detection) = crate::capture_select::detect_region(&frame, true) {
-                    let proposed = detection.proposed;
-                    let grab = cd::CaptureRect::new(
-                        resolved.scope.x + proposed.left,
-                        resolved.scope.y + proposed.top,
-                        proposed.width(),
-                        proposed.height(),
-                    );
-                    resolved.crop = Some(proposed);
-                    resolved.grab = grab;
-                    resolved.width = grab.width;
-                    resolved.height = grab.height;
-                }
-            }
-        }
-    }
-
-    let hwnd = match plan.as_ref().map(|p| &p.selection) {
-        Some(SourceSelection::Window(id)) => *id as isize,
-        Some(SourceSelection::Monitor(idx)) => {
-            if *idx == 0 {
-                0
-            } else {
-                -(*idx as isize)
-            }
-        }
-        Some(SourceSelection::DisplayId(id)) => {
-            let idx = displays.iter().position(|d| d.matches_id(id)).unwrap_or(0);
-            if idx == 0 {
-                0
-            } else {
-                -(idx as isize)
-            }
-        }
-        _ => source.hwnd,
-    };
-
-    let custom_grab = plan.as_ref().and_then(|resolved| {
-        let multi = matches!(
-            resolved.selection,
-            SourceSelection::All
-                | SourceSelection::Monitors(_)
-                | SourceSelection::DisplayIds(_)
-        );
-        if resolved.crop.is_some() || multi || !framing.dpi_framing {
-            Some(resolved.grab)
-        } else {
-            None
-        }
-    });
-    let dxgi_display_index = if custom_grab.is_none() && hwnd <= 0 {
-        Some(if hwnd == 0 { 0 } else { (-hwnd) as usize })
-    } else {
-        None
-    };
-
-    let (raw_w, raw_h) = match custom_grab {
-        Some(grab) => (grab.width as i32, grab.height as i32),
-        None => match plan.as_ref() {
-            Some(resolved) => (resolved.width as i32, resolved.height as i32),
-            None => ffi::source_dimensions(hwnd),
-        },
-    };
-    let w = (raw_w.max(2) as usize) & !1;
-    let h = (raw_h.max(2) as usize) & !1;
+    let planned = plan_window_recording_with_probe(
+        source,
+        framing,
+        &displays,
+        &windows,
+        fallback_dims,
+        crate::capture_select::grab_frame,
+    )?;
+    let hwnd = planned.hwnd;
+    let custom_grab = planned.custom_grab;
+    let dxgi_display_index = planned.dxgi_display_index;
+    let w = planned.output_width as usize;
+    let h = planned.output_height as usize;
     let mut video = video;
     video.width = w as u32;
     video.height = h as u32;
@@ -741,5 +828,155 @@ mod tests {
         assert_eq!(plan.scope.width, 1920);
         assert_eq!(plan.scope.height, 1080);
         assert_eq!(plan.grab, disc_os_ffi::capture_devices::CaptureRect::new(1960, 20, 800, 600));
+    }
+
+    #[test]
+    fn window_recording_plan_follows_crop_ai_region_and_dpi_framing_dimensions() {
+        let displays = vec![
+            crate::capture_select::DisplayRecord {
+                index: 0,
+                id: "monitor:DP-1".into(),
+                name: "DP-1".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_percent: 100,
+                dpi_x1000: 96_000,
+                primary: true,
+                bounds_are_logical: false,
+            },
+            crate::capture_select::DisplayRecord {
+                index: 1,
+                id: "monitor:HDMI-2".into(),
+                name: "HDMI-2".into(),
+                x: 1920,
+                y: 0,
+                width: 1280,
+                height: 720,
+                scale_percent: 150,
+                dpi_x1000: 144_000,
+                primary: false,
+                bounds_are_logical: true,
+            },
+        ];
+        let src = CaptureSource { id: "monitor:1".into(), label: "HDMI-2".into(), hwnd: -1 };
+
+        // 1. Uncropped full monitor uses DXGI display index 1 at full 1920x1080 physical size.
+        let uncropped = plan_window_recording_with_probe(
+            &src,
+            &CaptureFraming {
+                source: crate::capture_select::SourceSelection::DisplayId("monitor:HDMI-2".into()),
+                region: None,
+                region_mode: crate::capture_select::RegionMode::Manual,
+                dpi_framing: true,
+            },
+            &displays,
+            &[],
+            (1920, 1080),
+            |_| Err("no probe needed".into()),
+        )
+        .unwrap();
+        assert_eq!((uncropped.output_width, uncropped.output_height), (1920, 1080));
+        assert_eq!(uncropped.dxgi_display_index, Some(1));
+        assert_eq!(uncropped.custom_grab, None);
+
+        // 2. Manual crops (16:9 640x360 and non-16:9 400x400, 960x1080) output exact crop size!
+        for (rx, ry, rw, rh) in [(10, 10, 640u32, 360u32), (100, 100, 400, 400), (0, 0, 960, 1080)] {
+            let cropped = plan_window_recording_with_probe(
+                &src,
+                &CaptureFraming {
+                    source: crate::capture_select::SourceSelection::DisplayId("monitor:HDMI-2".into()),
+                    region: Some((rx, ry, rw, rh)),
+                    region_mode: crate::capture_select::RegionMode::Manual,
+                    dpi_framing: true,
+                },
+                &displays,
+                &[],
+                (1920, 1080),
+                |_| Err("no probe needed".into()),
+            )
+            .unwrap();
+            assert_eq!((cropped.output_width, cropped.output_height), (rw, rh));
+            assert_eq!(
+                cropped.custom_grab,
+                Some(disc_os_ffi::capture_devices::CaptureRect::new(1920 + rx, ry, rw, rh))
+            );
+            assert_eq!(cropped.dxgi_display_index, None);
+        }
+
+        // 3. DPI framing off uses logical 1280x720 dimensions via custom_grab.
+        let logical = plan_window_recording_with_probe(
+            &src,
+            &CaptureFraming {
+                source: crate::capture_select::SourceSelection::DisplayId("monitor:HDMI-2".into()),
+                region: None,
+                region_mode: crate::capture_select::RegionMode::Manual,
+                dpi_framing: false,
+            },
+            &displays,
+            &[],
+            (1920, 1080),
+            |_| Err("no probe needed".into()),
+        )
+        .unwrap();
+        assert_eq!((logical.output_width, logical.output_height), (1280, 720));
+        assert_eq!(
+            logical.custom_grab,
+            Some(disc_os_ffi::capture_devices::CaptureRect::new(1920, 0, 1280, 720))
+        );
+
+        // 4. AI region mode tightens onto a synthetic letterboxed frame (160px side bars, 120px top/bottom bars -> 1600x840).
+        let ai_plan = plan_window_recording_with_probe(
+            &src,
+            &CaptureFraming {
+                source: crate::capture_select::SourceSelection::DisplayId("monitor:HDMI-2".into()),
+                region: None,
+                region_mode: crate::capture_select::RegionMode::Ai,
+                dpi_framing: true,
+            },
+            &displays,
+            &[],
+            (1920, 1080),
+            |rect| {
+                let mut bgra = vec![0u8; (rect.width * rect.height * 4) as usize];
+                for y in 120..(rect.height - 120) {
+                    for x in 160..(rect.width - 160) {
+                        let p = ((y * rect.width + x) * 4) as usize;
+                        bgra[p] = 180;
+                        bgra[p + 1] = 190;
+                        bgra[p + 2] = 200;
+                        bgra[p + 3] = 255;
+                    }
+                }
+                Ok(crate::capture_select::GrabbedFrame {
+                    width: rect.width,
+                    height: rect.height,
+                    bgra,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!((ai_plan.output_width, ai_plan.output_height), (1600, 840));
+        assert_eq!(
+            ai_plan.custom_grab,
+            Some(disc_os_ffi::capture_devices::CaptureRect::new(1920 + 160, 120, 1600, 840))
+        );
+
+        // 5. Out-of-bounds region is refused.
+        assert!(plan_window_recording_with_probe(
+            &src,
+            &CaptureFraming {
+                source: crate::capture_select::SourceSelection::DisplayId("monitor:HDMI-2".into()),
+                region: Some((99999, 99999, 5, 5)),
+                region_mode: crate::capture_select::RegionMode::Manual,
+                dpi_framing: true,
+            },
+            &displays,
+            &[],
+            (1920, 1080),
+            |_| Err("no probe".into()),
+        )
+        .is_err());
     }
 }

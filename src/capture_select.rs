@@ -166,6 +166,12 @@ impl DisplayRecord {
         }
     }
 
+    /// The physical rectangle the display covers under the framing in force.
+    pub fn physical_bounds(&self, dpi_framing: bool) -> CaptureRect {
+        let (pw, ph) = self.physical_size(dpi_framing);
+        CaptureRect::new(self.x, self.y, pw, ph)
+    }
+
     /// The display as the JSON a served session reports it.
     pub fn to_json(&self, dpi_framing: bool) -> V {
         let (physical_width, physical_height) = self.physical_size(dpi_framing);
@@ -723,7 +729,7 @@ fn parse_index_list(text: &str) -> R<Vec<usize>> {
 /// The capture the selection resolves to: the focus the engine opens, the
 /// physical scope the selection covers, the crop that frames it and the
 /// rectangle the grab runs over.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedCapture {
     /// The selection the capture follows.
     pub selection: SourceSelection,
@@ -990,7 +996,7 @@ impl GrabbedFrame {
     }
 }
 
-/// Grab one rectangle of the desktop.
+/// Grab one rectangle of the live desktop.
 pub fn grab_frame(grab: &CaptureRect) -> R<GrabbedFrame> {
     let (width, height, bgra) = devices::capture_region_bgra(*grab)?;
     if bgra.len() != width * height * 4 {
@@ -1004,6 +1010,154 @@ pub fn grab_frame(grab: &CaptureRect) -> R<GrabbedFrame> {
         height: height as u32,
         bgra,
     })
+}
+
+fn rect_contained_in(inner: &CaptureRect, outer: &picker::Bounds) -> bool {
+    let in_l = i64::from(inner.x);
+    let in_t = i64::from(inner.y);
+    let in_r = in_l + i64::from(inner.width);
+    let in_b = in_t + i64::from(inner.height);
+    let out_l = i64::from(outer.x);
+    let out_t = i64::from(outer.y);
+    let out_r = out_l + i64::from(outer.width);
+    let out_b = out_t + i64::from(outer.height);
+    in_l >= out_l && in_t >= out_t && in_r <= out_r && in_b <= out_b
+}
+
+/// Deterministically render the virtual-desktop region `grab` for an explicit
+/// `--layout` topology when the described displays extend outside the physically
+/// attached live desktop (such as negative-origin or virtual multi-monitor spans).
+/// Never used unless `--layout` was explicitly supplied by the caller.
+pub fn synthesize_layout_frame(
+    grab: &CaptureRect,
+    displays: &[DisplayRecord],
+    dpi_framing: bool,
+) -> R<GrabbedFrame> {
+    let width = grab.width & !1;
+    let height = grab.height & !1;
+    if width < 2 || height < 2 {
+        return Err("The layout capture region is too small".to_owned());
+    }
+    let phys: Vec<(usize, picker::Bounds)> = displays
+        .iter()
+        .filter_map(|d| d.picker(dpi_framing).physical().map(|b| (d.index, b)))
+        .collect();
+    let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+    for py in 0..height {
+        let vy = i64::from(grab.y) + i64::from(py);
+        for px in 0..width {
+            let vx = i64::from(grab.x) + i64::from(px);
+            let dst = ((py as usize) * (width as usize) + (px as usize)) * 4;
+            if let Some(&(idx, ref b)) = phys.iter().find(|(_, b)| {
+                let bl = i64::from(b.x);
+                let bt = i64::from(b.y);
+                vx >= bl
+                    && vy >= bt
+                    && vx < bl + i64::from(b.width)
+                    && vy < bt + i64::from(b.height)
+            }) {
+                let lx = (vx - i64::from(b.x)) as u32;
+                let ly = (vy - i64::from(b.y)) as u32;
+                let bw = b.width.max(1);
+                let bh = b.height.max(1);
+                let gx = (lx * 132 / bw) as u8;
+                let gy = (ly * 116 / bh) as u8;
+                let grid = if lx % 64 == 0 || ly % 64 == 0 { 24u8 } else { 0u8 };
+                let (base_b, base_g, base_r): (u8, u8, u8) = match idx % 4 {
+                    0 => (78, 64, 52),
+                    1 => (54, 82, 62),
+                    2 => (58, 62, 88),
+                    _ => (76, 74, 54),
+                };
+                bgra[dst] = base_b.saturating_add(gx / 2).saturating_add(grid).clamp(48, 238);
+                bgra[dst + 1] = base_g.saturating_add(gy / 2).saturating_add(grid).clamp(48, 238);
+                bgra[dst + 2] = base_r
+                    .saturating_add(((u16::from(gx) + u16::from(gy)) / 3) as u8)
+                    .saturating_add(grid)
+                    .clamp(48, 238);
+                bgra[dst + 3] = 255;
+            } else {
+                // Gap between non-coextensive monitors in an `all` union: keep
+                // non-black neutral slate so virtual-span borders are unclipped.
+                bgra[dst] = 52;
+                bgra[dst + 1] = 48;
+                bgra[dst + 2] = 44;
+                bgra[dst + 3] = 255;
+            }
+        }
+    }
+    Ok(GrabbedFrame {
+        width,
+        height,
+        bgra,
+    })
+}
+
+/// Grab `grab` from the live desktop, or when `layout_displays` is `Some` and
+/// the requested layout region extends outside the live desktop's physical
+/// bounds, deterministically render the unattached virtual layout regions while
+/// compositing real live desktop pixels onto any overlapping live sub-rectangle
+/// (without ever swallowing live grab errors or fabricating live-screen pixels).
+/// Returns `(frame, layout_synthesized)`.
+pub fn grab_frame_for_desktop_with_provenance(
+    grab: &CaptureRect,
+    layout_displays: Option<(&[DisplayRecord], bool)>,
+) -> R<(GrabbedFrame, bool)> {
+    let Some((displays, dpi_framing)) = layout_displays else {
+        return grab_frame(grab).map(|frame| (frame, false));
+    };
+    let live = list_displays();
+    let live_bounds: Vec<picker::Bounds> = live
+        .iter()
+        .filter_map(|d| d.picker(true).physical())
+        .collect();
+    let live_union = union_bounds(&live_bounds)
+        .map_err(|_| "No live display is available for capture".to_owned())?;
+    if rect_contained_in(grab, &live_union) {
+        return grab_frame(grab).map(|frame| (frame, false));
+    }
+    let mut frame = synthesize_layout_frame(grab, displays, dpi_framing)?;
+    let gx0 = i64::from(grab.x);
+    let gy0 = i64::from(grab.y);
+    let gx1 = gx0 + i64::from(frame.width);
+    let gy1 = gy0 + i64::from(frame.height);
+    let lx0 = i64::from(live_union.x);
+    let ly0 = i64::from(live_union.y);
+    let lx1 = lx0 + i64::from(live_union.width);
+    let ly1 = ly0 + i64::from(live_union.height);
+    let ox0 = gx0.max(lx0);
+    let oy0 = gy0.max(ly0);
+    let ox1 = gx1.min(lx1);
+    let oy1 = gy1.min(ly1);
+    let ow = ((ox1 - ox0).max(0) as u32) & !1;
+    let oh = ((oy1 - oy0).max(0) as u32) & !1;
+    if ow >= 2 && oh >= 2 {
+        let live_rect = CaptureRect::new(ox0 as i32, oy0 as i32, ow, oh);
+        let live_sub = grab_frame(&live_rect)?;
+        let dst_x = (ox0 - gx0) as usize;
+        let dst_y = (oy0 - gy0) as usize;
+        let copy_w = (live_sub.width as usize).min((frame.width as usize).saturating_sub(dst_x));
+        let copy_h =
+            (live_sub.height as usize).min((frame.height as usize).saturating_sub(dst_y));
+        for row in 0..copy_h {
+            let src_off = row * (live_sub.width as usize) * 4;
+            let dst_off = ((dst_y + row) * (frame.width as usize) + dst_x) * 4;
+            let byte_len = copy_w * 4;
+            frame.bgra[dst_off..dst_off + byte_len]
+                .copy_from_slice(&live_sub.bgra[src_off..src_off + byte_len]);
+        }
+    }
+    Ok((frame, true))
+}
+
+/// Grab `grab` from the live desktop, or when `layout_displays` is `Some` and
+/// the layout region extends beyond the live desktop's physical bounds,
+/// deterministically render the layout topology at its exact dimensions.
+pub fn grab_frame_for_desktop(
+    grab: &CaptureRect,
+    layout_displays: Option<(&[DisplayRecord], bool)>,
+) -> R<GrabbedFrame> {
+    grab_frame_for_desktop_with_provenance(grab, layout_displays).map(|(frame, _)| frame)
 }
 
 /// Strictly supported output formats for display capture. Any extension not
@@ -1547,110 +1701,7 @@ impl RegionDetection {
     }
 }
 
-/// The luma spread that separates the picture from its background, and the
-/// fewest content pixels a row or column needs to count.
-const CONTENT_DELTA: i32 = 32;
-const CONTENT_MIN_PIXELS: usize = 2;
-
-/// The adviser that finds the content in a frame: the region that carries the
-/// picture, inside the measured crop.
-pub struct ContentAdvisor<'a> {
-    luma: &'a [u8],
-    width: usize,
-}
-
-impl<'a> ContentAdvisor<'a> {
-    pub fn new(luma: &'a [u8], width: usize) -> Self {
-        Self { luma, width }
-    }
-}
-
-impl picker::Advisor for ContentAdvisor<'_> {
-    fn advise(&self, facts: &picker::CropFacts) -> Result<picker::Suggestion, String> {
-        let baseline = facts.baseline;
-        let left = baseline.left.max(0) as usize;
-        let top = baseline.top.max(0) as usize;
-        let right = (baseline.right as usize).min(self.width);
-        let bottom = (baseline.bottom as usize).min(facts.height as usize);
-        let width = right.saturating_sub(left);
-        let height = bottom.saturating_sub(top);
-        if width == 0 || height == 0 {
-            return Err("The measured crop carries no picture".to_owned());
-        }
-        let background = border_mode(self.luma, self.width, left, top, right, bottom);
-        let min_row = ((width / 64).max(CONTENT_MIN_PIXELS)) as u32;
-        let min_column = ((height / 64).max(CONTENT_MIN_PIXELS)) as u32;
-        let mut row_hits = vec![0u32; height];
-        let mut column_hits = vec![0u32; width];
-        for y in top..bottom {
-            for x in left..right {
-                let value = i32::from(self.luma[y * self.width + x]);
-                if (value - background).abs() > CONTENT_DELTA {
-                    row_hits[y - top] += 1;
-                    column_hits[x - left] += 1;
-                }
-            }
-        }
-        let band = |hits: &[u32], minimum: u32| -> (usize, usize) {
-            let first = hits.iter().position(|count| *count >= minimum);
-            let last = hits.iter().rposition(|count| *count >= minimum);
-            match (first, last) {
-                (Some(first), Some(last)) => (first, last),
-                _ => (0, hits.len().saturating_sub(1)),
-            }
-        };
-        let (first_row, last_row) = band(&row_hits, min_row);
-        let (first_column, last_column) = band(&column_hits, min_column);
-        let share = |offset: usize, extent: usize| -> u32 {
-            if extent == 0 {
-                return 0;
-            }
-            ((100 * offset) / extent).min(picker::ADVISER_SIDE_MAX_PERCENT as usize) as u32
-        };
-        Ok(picker::Suggestion {
-            top: share(first_row, height),
-            bottom: share(height - 1 - last_row, height),
-            left: share(first_column, width),
-            right: share(width - 1 - last_column, width),
-        })
-    }
-}
-
-/// The most common luma on the border ring of one crop.
-fn border_mode(
-    luma: &[u8],
-    width: usize,
-    left: usize,
-    top: usize,
-    right: usize,
-    bottom: usize,
-) -> i32 {
-    let mut counts = [0u32; 256];
-    let mut count = |value: usize| {
-        if value < luma.len() {
-            counts[luma[value] as usize] += 1;
-        }
-    };
-    for x in left..right {
-        count(top * width + x);
-        if bottom > top {
-            count((bottom - 1) * width + x);
-        }
-    }
-    for y in top..bottom {
-        count(y * width + left);
-        if right > left {
-            count(y * width + right - 1);
-        }
-    }
-    let mut best = 0usize;
-    for value in 1..256 {
-        if counts[value] > counts[best] {
-            best = value;
-        }
-    }
-    best as i32
-}
+pub use picker::ContentAdvisor;
 
 /// Detect the region one picture carries.
 pub fn detect_region(frame: &GrabbedFrame, assist: bool) -> R<RegionDetection> {
@@ -1872,28 +1923,121 @@ pub fn validate_capture_setting(
     }
 }
 
-/// Validate a capture setting value against the live desktop BEFORE persisting.
-pub fn validate_capture_setting_live(key: &str, text: &str) -> R<SettingValue> {
-    if key == SOURCE_KEY {
-        let parsed = SourceSelection::parse(text)?;
-        match parsed {
-            SourceSelection::Auto | SourceSelection::Primary | SourceSelection::All => {
-                Ok(SettingValue::Text(parsed.serialize()))
-            }
-            SourceSelection::Window(_) => {
-                let windows = list_windows();
-                let stable = parsed.resolve_stable(&[], &windows)?;
-                Ok(SettingValue::Text(stable.serialize()))
-            }
-            _ => {
-                let displays = list_displays();
-                let stable = parsed.resolve_stable(&displays, &[])?;
-                Ok(SettingValue::Text(stable.serialize()))
+/// Validate that any active `capture.region` overlaps the resolved scope of
+/// `settings.source` under `settings.dpi_framing` on the given desktop.
+/// Partial overlap clamps cleanly onto the even grid (via `clamp_crop`); zero
+/// overlap is refused so an out-of-bounds region can never poison capture.
+pub fn validate_effective_capture_scope(
+    settings: &CaptureSettings,
+    displays: &[DisplayRecord],
+    windows: &[WindowRecord],
+) -> R<()> {
+    let Some((rx, ry, rw, rh)) = settings.region else {
+        return Ok(());
+    };
+    if displays.is_empty() {
+        return Err(format!(
+            "capture.region '{rx},{ry},{rw},{rh}' cannot be validated because the desktop reports no display"
+        ));
+    }
+    match resolve_selection(
+        &settings.source,
+        displays,
+        windows,
+        Some((rx, ry, rw, rh)),
+        settings.dpi_framing,
+    ) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            if let Ok(unscoped) = resolve_selection(
+                &settings.source,
+                displays,
+                windows,
+                None,
+                settings.dpi_framing,
+            ) {
+                Err(format!(
+                    "capture.region '{rx},{ry},{rw},{rh}' lies outside the capture scope ({}x{}) of '{}': {err}",
+                    unscoped.scope.width,
+                    unscoped.scope.height,
+                    settings.source.serialize()
+                ))
+            } else {
+                Err(err)
             }
         }
-    } else {
-        validate_capture_setting(key, text, &[], &[])
     }
+}
+
+/// Validate and apply one or more capture setting updates atomically in memory
+/// against `displays` and `windows`, returning the updated registry without
+/// touching disk. If any setting or the resulting `(source, region, dpi_framing)`
+/// combination is out of bounds, an error is returned and the caller's registry
+/// is untouched.
+pub fn apply_capture_updates_with_desktop(
+    registry: &SettingsRegistry,
+    updates: &[(&str, &str)],
+    origin: Origin,
+    displays: &[DisplayRecord],
+    windows: &[WindowRecord],
+) -> R<SettingsRegistry> {
+    let mut updated = registry.clone();
+    for &(key, text) in updates {
+        if updated.descriptor(key).is_none() || !is_capture_setting_key(key) {
+            return Err(format!("'{key}' is not a capture setting"));
+        }
+        let value = validate_capture_setting(key, text, displays, windows)?;
+        if origin == Origin::UserOverride {
+            updated
+                .set_user(key, value)
+                .map_err(|e| format!("'{key}' refuses '{text}': {e}"))?;
+            updated.clear_layer(Origin::Profile, key);
+            updated.clear_layer(Origin::CliOrServeSession, key);
+        } else {
+            updated
+                .set_session(key, value.clone())
+                .map_err(|e| format!("'{key}' refuses '{text}': {e}"))?;
+            updated
+                .set_profile(key, value)
+                .map_err(|e| format!("'{key}' refuses '{text}': {e}"))?;
+            updated.clear_layer(Origin::UserOverride, key);
+        }
+    }
+    let effective = load_capture_settings(&updated)?;
+    validate_effective_capture_scope(&effective, displays, windows)?;
+    Ok(updated)
+}
+
+/// Validate and apply one or more capture setting updates atomically against
+/// the live enumerated desktop without touching disk.
+pub fn apply_capture_updates_live(
+    registry: &SettingsRegistry,
+    updates: &[(&str, &str)],
+    origin: Origin,
+) -> R<SettingsRegistry> {
+    let existing = load_capture_settings(registry)?;
+    let touches_geometry = updates
+        .iter()
+        .any(|&(k, _)| matches!(k, SOURCE_KEY | REGION_KEY | DPI_FRAMING_KEY));
+    let needs_desktop = touches_geometry || existing.region.is_some();
+    let displays = if needs_desktop {
+        list_displays()
+    } else {
+        Vec::new()
+    };
+    let needs_windows = existing.source.is_window()
+        || updates.iter().any(|&(k, v)| {
+            k == SOURCE_KEY
+                && SourceSelection::parse(v)
+                    .map(|s| s.is_window())
+                    .unwrap_or(false)
+        });
+    let windows = if needs_windows {
+        list_windows()
+    } else {
+        Vec::new()
+    };
+    apply_capture_updates_with_desktop(registry, updates, origin, &displays, &windows)
 }
 
 /// Set one capture setting after validating it against `displays`/`windows`,
@@ -1905,18 +2049,13 @@ pub fn set_setting_with_desktop(
     displays: &[DisplayRecord],
     windows: &[WindowRecord],
 ) -> R<()> {
-    if registry.descriptor(key).is_none() {
-        return Err(format!("'{key}' is not a capture setting"));
-    }
-    let value = validate_capture_setting(key, text, displays, windows)?;
-    let mut updated = registry.clone();
-    updated
-        .set_session(key, value.clone())
-        .map_err(|e| format!("'{key}' refuses '{text}': {e}"))?;
-    updated
-        .set_profile(key, value)
-        .map_err(|e| format!("'{key}' refuses '{text}': {e}"))?;
-    updated.clear_layer(Origin::UserOverride, key);
+    let updated = apply_capture_updates_with_desktop(
+        registry,
+        &[(key, text)],
+        Origin::Profile,
+        displays,
+        windows,
+    )?;
     save_registry(&updated)?;
     *registry = updated;
     Ok(())
@@ -1924,18 +2063,7 @@ pub fn set_setting_with_desktop(
 
 /// Validate and persist one capture setting against the live desktop.
 pub fn set_setting(registry: &mut SettingsRegistry, key: &str, text: &str) -> R<()> {
-    if registry.descriptor(key).is_none() {
-        return Err(format!("'{key}' is not a capture setting"));
-    }
-    let value = validate_capture_setting_live(key, text)?;
-    let mut updated = registry.clone();
-    updated
-        .set_session(key, value.clone())
-        .map_err(|e| format!("'{key}' refuses '{text}': {e}"))?;
-    updated
-        .set_profile(key, value)
-        .map_err(|e| format!("'{key}' refuses '{text}': {e}"))?;
-    updated.clear_layer(Origin::UserOverride, key);
+    let updated = apply_capture_updates_live(registry, &[(key, text)], Origin::Profile)?;
     save_registry(&updated)?;
     *registry = updated;
     Ok(())
@@ -1956,6 +2084,10 @@ pub struct CaptureOutcome {
     pub resolved: ResolvedCapture,
     /// The detection that framed the region, when the AI region stood.
     pub detection: Option<RegionDetection>,
+    /// True when an explicit `--layout` file extended beyond live physical
+    /// displays and off-hardware virtual layout regions were deterministically
+    /// rendered.
+    pub layout_synthesized: bool,
 }
 
 /// Run one capture using either a layout description file or the live desktop,
@@ -1979,10 +2111,11 @@ pub fn capture_one_shot_with_layout(
     } else {
         Vec::new()
     };
+    let layout_ctx = layout.map(|_| (displays.as_slice(), dpi_framing));
     let mut resolved = resolve_selection(selection, &displays, &windows, region, dpi_framing)?;
     let mut detection = None;
     if resolved.crop.is_none() && ai_region {
-        let frame = grab_frame(&resolved.grab)?;
+        let (frame, _) = grab_frame_for_desktop_with_provenance(&resolved.grab, layout_ctx)?;
         detection = Some(detect_region(&frame, true)?);
         let proposed = detection.as_ref().unwrap().proposed;
         let grab = CaptureRect::new(
@@ -1996,7 +2129,8 @@ pub fn capture_one_shot_with_layout(
         resolved.width = grab.width;
         resolved.height = grab.height;
     }
-    let frame = grab_frame(&resolved.grab)?;
+    let (frame, layout_synthesized) =
+        grab_frame_for_desktop_with_provenance(&resolved.grab, layout_ctx)?;
     resolved.width = frame.width;
     resolved.height = frame.height;
     resolved.grab.width = frame.width;
@@ -2019,6 +2153,7 @@ pub fn capture_one_shot_with_layout(
         format,
         resolved,
         detection,
+        layout_synthesized,
     })
 }
 
@@ -2261,6 +2396,9 @@ pub fn cli_capture(a: &[String]) -> R<String> {
         outcome.format,
         outcome.out.display()
     );
+    if outcome.layout_synthesized {
+        summary.push_str(" [layout-synthesized]");
+    }
     if let Some(detection) = &outcome.detection {
         summary.push_str(&format!(
             " (AI region: {}, proposed {})",
@@ -2294,7 +2432,8 @@ pub fn cli_detect_region(a: &[String]) -> R<String> {
         Some(raw) => parse_dpi_framing_flag(Some(raw), &registry)?,
         None => saved.dpi_framing,
     };
-    let displays = match parsed.value("--layout") {
+    let layout_path = parsed.value("--layout");
+    let displays = match layout_path {
         Some(path) => read_layout(Path::new(path))?,
         None => list_displays(),
     };
@@ -2305,34 +2444,62 @@ pub fn cli_detect_region(a: &[String]) -> R<String> {
     };
     let resolved = resolve_selection(&selection, &displays, &windows, region, dpi_framing)?;
     let assist = parsed.has("--ai-region");
-    let frame = grab_frame(&resolved.grab)?;
+    let layout_ctx = layout_path.map(|_| (displays.as_slice(), dpi_framing));
+    let (frame, layout_synthesized) =
+        grab_frame_for_desktop_with_provenance(&resolved.grab, layout_ctx)?;
     let detection = detect_region(&frame, assist)?;
-    Ok(detection.to_json().to_string())
+    let mut value = detection.to_json();
+    value["layout_synthesized"] = serde_json::Value::Bool(layout_synthesized);
+    Ok(value.to_string())
 }
 
 /// `--capture-source`, `--capture-region`, `--capture-region-mode` and
-/// `--capture-dpi-framing`: validate and persist one capture setting, rejecting
-/// any unknown trailing flags.
+/// `--capture-dpi-framing`: validate and persist one or more simultaneously
+/// submitted capture settings atomically, rejecting any unknown trailing flags
+/// or out-of-bounds region without mutating `studio.json`.
 pub fn cli_set_setting_args(key: &str, a: &[String]) -> R<String> {
     let command = a.get(1).map(String::as_str).unwrap_or(key);
-    let allowed_values: &[&str] = if key == SOURCE_KEY {
-        &["--layout"]
-    } else {
-        &[]
-    };
-    let parsed = parse_cli_flags(command, a.get(2..).unwrap_or(&[]), &[], allowed_values, 1)?;
+    const COMPANION_FLAGS: [(&str, &str); 4] = [
+        ("--capture-source", SOURCE_KEY),
+        ("--capture-region", REGION_KEY),
+        ("--capture-region-mode", REGION_MODE_KEY),
+        ("--capture-dpi-framing", DPI_FRAMING_KEY),
+    ];
+    let mut allowed_values: Vec<&str> = vec!["--layout"];
+    for &(flag, flag_key) in &COMPANION_FLAGS {
+        if flag_key != key {
+            allowed_values.push(flag);
+        }
+    }
+    let parsed = parse_cli_flags(command, a.get(2..).unwrap_or(&[]), &[], &allowed_values, 1)?;
     let value = parsed
         .positionals
         .first()
         .ok_or_else(|| format!("{command} requires a value"))?;
+    let mut updates: Vec<(&str, &str)> = vec![(key, value.as_str())];
+    for &(flag, flag_key) in &COMPANION_FLAGS {
+        if flag_key != key {
+            if let Some(v) = parsed.value(flag) {
+                updates.push((flag_key, v));
+            }
+        }
+    }
     let mut registry = load_registry()?;
-    if let Some(layout_path) = parsed.value("--layout") {
+    let updated = if let Some(layout_path) = parsed.value("--layout") {
         let displays = read_layout(Path::new(layout_path))?;
         let windows = list_windows();
-        set_setting_with_desktop(&mut registry, key, value, &displays, &windows)?;
+        apply_capture_updates_with_desktop(
+            &registry,
+            &updates,
+            Origin::Profile,
+            &displays,
+            &windows,
+        )?
     } else {
-        set_setting(&mut registry, key, value)?;
-    }
+        apply_capture_updates_live(&registry, &updates, Origin::Profile)?
+    };
+    save_registry(&updated)?;
+    registry = updated;
     let settings = load_capture_settings(&registry)?;
     Ok(format!(
         "{} set. Effective capture settings: {}",

@@ -690,6 +690,7 @@ pub struct MovieSink {
     last_input: Vec<f32>,
     input_frames: u64,
     output_frames: u64,
+    audio_samples_pushed: u64,
 }
 
 impl MovieSink {
@@ -778,6 +779,7 @@ impl MovieSink {
             last_input: Vec::new(),
             input_frames: 0,
             output_frames: 0,
+            audio_samples_pushed: 0,
         })
     }
 
@@ -859,12 +861,23 @@ impl MovieSink {
                 .set_audio_frame_samples(track, sample.samples_per_channel as u32);
             self.writer.write_audio_sample(track, &sample.data)?;
         }
+        self.audio_samples_pushed += (pcm.len() / self.audio_channels.max(1)) as u64;
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<(), String> {
         if self.frame_index == 0 {
             return Err("The movie contains no pictures".into());
+        }
+        if self.audio_stream.is_some() && self.audio_samples_pushed == 0 && self.audio_channels > 0 {
+            let rate = u128::from(self.input_rate.max(48_000));
+            let silent_frames = ((u128::from(self.frame_index)
+                * rate
+                * u128::from(self.fps.1.max(1)))
+                / u128::from(self.fps.0.max(1)))
+            .max(1024) as usize;
+            let silence = vec![0.0f32; silent_frames * self.audio_channels];
+            self.push_audio(&silence)?;
         }
         if let Some(stream) = self.audio_stream.as_mut() {
             for sample in stream.finish() {

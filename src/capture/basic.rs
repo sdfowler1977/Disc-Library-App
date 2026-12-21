@@ -357,6 +357,82 @@ pub fn resolve_basic_capture_rect(
     Ok(grab)
 }
 
+/// Resolved capture and output dimensions for a Basic mode recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BasicRecordingPlan {
+    pub grab: CaptureRect,
+    pub output_width: u32,
+    pub output_height: u32,
+}
+
+/// Refine a base capture rectangle with AI/measured content bounds on a probe
+/// BGRA frame, snapping the resulting rectangle onto the even pixel grid.
+pub fn refine_ai_capture_rect(base: CaptureRect, fw: u32, fh: u32, bgra: &[u8]) -> CaptureRect {
+    use disc_library::dazzle_monitor_picker as picker;
+    if fw < 2 || fh < 2 || bgra.len() != (fw as usize) * (fh as usize) * 4 {
+        return base.even();
+    }
+    let luma: Vec<u8> = bgra
+        .chunks_exact(4)
+        .map(|px| {
+            (((77 * i32::from(px[2]) + 150 * i32::from(px[1]) + 29 * i32::from(px[0])) >> 8)
+                .clamp(0, 255)) as u8
+        })
+        .collect();
+    let advisor = picker::ContentAdvisor::new(&luma, fw as usize);
+    let detect_state = picker::PickerState {
+        crop: None,
+        assist: true,
+        ..picker::PickerState::default()
+    };
+    if let Ok(verified) = picker::apply_crop(&detect_state, &luma, fw, fh, Some(&advisor)) {
+        let candidate = CaptureRect::new(
+            base.x + verified.bounds.left,
+            base.y + verified.bounds.top,
+            verified.bounds.width(),
+            verified.bounds.height(),
+        )
+        .even();
+        if candidate.width >= 2 && candidate.height >= 2 {
+            return candidate;
+        }
+    }
+    base.even()
+}
+
+/// Resolve the Basic mode grab rectangle (including manual crop, AI region
+/// measurement via `probe`, and DPI framing) and final encoder output size.
+pub fn plan_basic_recording_with_probe<F>(
+    settings: &BasicSettings,
+    monitors: &[MonitorInfo],
+    windows: &[WindowInfo],
+    dpi_aware: bool,
+    mut probe: F,
+) -> R<BasicRecordingPlan>
+where
+    F: FnMut(CaptureRect) -> R<(usize, usize, Vec<u8>)>,
+{
+    let mut grab = resolve_basic_capture_rect(settings, monitors, windows, dpi_aware)?.even();
+    if settings.capture_region.is_none() && settings.region_mode.eq_ignore_ascii_case("ai") {
+        if let Ok((fw, fh, bgra)) = probe(grab) {
+            grab = refine_ai_capture_rect(grab, fw as u32, fh as u32, &bgra);
+        }
+    }
+    if grab.width < 2 || grab.height < 2 {
+        return Err("The display region is too small to record".into());
+    }
+    let (output_width, output_height) =
+        match upscale::plan_dimensions(grab.width, grab.height, settings.upscale_target)? {
+            Some((uw, uh)) => (uw, uh),
+            None => (grab.width, grab.height),
+        };
+    Ok(BasicRecordingPlan {
+        grab,
+        output_width,
+        output_height,
+    })
+}
+
 fn union_picker_bounds(
     bounds: &[disc_library::dazzle_monitor_picker::Bounds],
 ) -> R<disc_library::dazzle_monitor_picker::Bounds> {
@@ -976,8 +1052,8 @@ impl BasicSession {
         let mut output = None;
         if recording {
             let allow_auto_crop = self.settings.auto_crop
-                && !(self.settings.capture_region.is_some()
-                    && self.settings.region_mode.eq_ignore_ascii_case("manual"));
+                && self.settings.capture_region.is_none()
+                && !self.settings.region_mode.eq_ignore_ascii_case("ai");
             // The sticky crop only follows real picture: a black or frozen
             // frame must not drag the recording area around.
             if matches!(
@@ -1338,38 +1414,17 @@ impl CaptureDevice {
         } else {
             Vec::new()
         };
-        let mut region = resolve_basic_capture_rect(settings, &monitors, &windows, dpi_aware)?;
-        if settings.capture_region.is_none() && settings.region_mode.eq_ignore_ascii_case("ai") {
-            if let Ok((fw, fh, bgra)) = cd::capture_region_bgra(region) {
-                let luma: Vec<u8> = bgra
-                    .chunks_exact(4)
-                    .map(|px| {
-                        (((77 * i32::from(px[2]) + 150 * i32::from(px[1]) + 29 * i32::from(px[0]))
-                            >> 8)
-                            .clamp(0, 255)) as u8
-                    })
-                    .collect();
-                if let Ok(view) =
-                    disc_library::dazzle_monitor_picker::Frame::new(fw as u32, fh as u32, &luma)
-                {
-                    if let Ok(measured) = disc_library::dazzle_monitor_picker::measure(
-                        &view,
-                        &disc_library::dazzle_monitor_picker::MeasureSettings::default(),
-                    ) {
-                        region = CaptureRect::new(
-                            region.x + measured.left,
-                            region.y + measured.top,
-                            measured.width(),
-                            measured.height(),
-                        );
-                    }
-                }
-            }
-        }
+        let planned = plan_basic_recording_with_probe(
+            settings,
+            &monitors,
+            &windows,
+            dpi_aware,
+            cd::capture_region_bgra,
+        )?;
         Ok(Self {
             settings: settings.clone(),
             dpi_aware,
-            region,
+            region: planned.grab,
         })
     }
 
@@ -1385,8 +1440,14 @@ impl CaptureDevice {
         } else {
             Vec::new()
         };
-        let region = resolve_basic_capture_rect(&self.settings, &monitors, &windows, self.dpi_aware)?;
-        self.region = region;
+        let planned = plan_basic_recording_with_probe(
+            &self.settings,
+            &monitors,
+            &windows,
+            self.dpi_aware,
+            cd::capture_region_bgra,
+        )?;
+        self.region = planned.grab;
         Ok(true)
     }
 
@@ -1416,9 +1477,15 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
     } else {
         Vec::new()
     };
-    let region = resolve_basic_capture_rect(&settings.basic, &monitors, &windows, dpi_aware)?;
-    let (w, h) = (region.width & !1, region.height & !1);
-    if w < 64 || h < 64 {
+    let planned = plan_basic_recording_with_probe(
+        &settings.basic,
+        &monitors,
+        &windows,
+        dpi_aware,
+        cd::capture_region_bgra,
+    )?;
+    let (w, h) = (planned.output_width, planned.output_height);
+    if w < 16 || h < 16 {
         return Err(format!(
             "The focused capture area is {w}x{h}, too small to record"
         ));
@@ -2409,6 +2476,77 @@ mod tests {
         settings.dpi_framing = true;
         let after_swap = resolve_basic_capture_rect(&settings, &swapped, &[], false).unwrap();
         assert_eq!(after_swap, CaptureRect::new(1920, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn basic_recording_plan_and_session_preserve_exact_crop_and_ai_dimensions_without_black_bars() {
+        let monitors = vec![MonitorInfo {
+            id: "monitor:HDMI-0".to_string(),
+            index: 0,
+            name: "HDMI-0".to_string(),
+            bounds: CaptureRect::new(0, 0, 1920, 1080),
+            primary: true,
+            scale_percent: 100,
+            dpi_x1000: 96_000,
+        }];
+
+        // Manual crops (640x360, 400x400, 960x1080): BasicRecordingPlan and BasicSession
+        // output exact crop dimensions without stretching to 1920x1080 or adding black bars.
+        for (rx, ry, rw, rh) in [(10, 10, 640u32, 360u32), (100, 100, 400, 400), (0, 0, 960, 1080)] {
+            let mut settings = BasicSettings::default();
+            settings.auto_start = false;
+            settings.auto_stop = false;
+            settings.auto_crop = true;
+            settings.inpaint_overlays = false;
+            settings.upscale_target = None;
+            settings.focus = MonitorFocus::DisplayId("monitor:HDMI-0".to_string());
+            settings.capture_region = Some((rx, ry, rw, rh));
+            settings.region_mode = "manual".to_string();
+            let plan = plan_basic_recording_with_probe(&settings, &monitors, &[], true, |_| {
+                Err("manual crop needs no AI probe".to_string())
+            })
+            .unwrap();
+            assert_eq!((plan.output_width, plan.output_height), (rw, rh));
+            assert_eq!(plan.grab, CaptureRect::new(rx, ry, rw, rh));
+
+            let mut session = BasicSession::new(&settings);
+            session.start_manual();
+            let raw = Frame::solid([40, 120, 210, 255], rw, rh, 33);
+            let step = session.step_owned(raw, None, None).expect("session steps cropped frame");
+            let out = step.output.expect("session outputs recorded frame");
+            assert_eq!((out.width, out.height), (rw, rh));
+            for px in out.bgra.chunks_exact(4) {
+                assert_ne!(&px[..3], &[0, 0, 0], "zero black-bar pixels on {rw}x{rh} crop");
+                assert_eq!(px[3], 255);
+            }
+        }
+
+        // AI region mode: letterboxed 1920x1080 frame with 140px side bars & 100px top/bottom bars -> 1640x880!
+        let mut ai_settings = BasicSettings::default();
+        ai_settings.auto_start = false;
+        ai_settings.auto_stop = false;
+        ai_settings.auto_crop = true;
+        ai_settings.inpaint_overlays = false;
+        ai_settings.upscale_target = None;
+        ai_settings.focus = MonitorFocus::DisplayId("monitor:HDMI-0".to_string());
+        ai_settings.capture_region = None;
+        ai_settings.region_mode = "ai".to_string();
+        let ai_plan = plan_basic_recording_with_probe(&ai_settings, &monitors, &[], true, |rect| {
+            let mut bgra = vec![0u8; (rect.width * rect.height * 4) as usize];
+            for y in 100..(rect.height - 100) {
+                for x in 140..(rect.width - 140) {
+                    let p = ((y * rect.width + x) * 4) as usize;
+                    bgra[p] = 90;
+                    bgra[p + 1] = 150;
+                    bgra[p + 2] = 220;
+                    bgra[p + 3] = 255;
+                }
+            }
+            Ok((rect.width as usize, rect.height as usize, bgra))
+        })
+        .unwrap();
+        assert_eq!((ai_plan.output_width, ai_plan.output_height), (1640, 880));
+        assert_eq!(ai_plan.grab, CaptureRect::new(140, 100, 1640, 880));
     }
 
     #[test]
