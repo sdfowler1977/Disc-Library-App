@@ -1342,7 +1342,7 @@ pub fn plan(request: &PlannerRequest) -> R<Plan> {
 /// number and first episode, and its titles: every title carries a `title`
 /// number, an `expected_ms` runtime and, when the disc maps them, a `start_ms`
 /// list of chapter clocks.
-fn request_of(value: &V) -> R<PlannerRequest> {
+pub(crate) fn request_of(value: &V) -> R<PlannerRequest> {
     let show = value["show"].as_str().unwrap_or("").trim().to_owned();
     if show.is_empty() {
         return Err("Name the series".into());
@@ -1417,40 +1417,41 @@ fn request_of(value: &V) -> R<PlannerRequest> {
 ///
 /// `--series-plan <file>` plans one series library from a JSON request file.
 /// The answer is one JSON object: the planned library, the disc reports, the
-/// boundary hints, the notes and the validation receipt.
-pub fn cli(a: &[String]) -> Option<String> {
+/// boundary hints, the notes and the validation receipt. A request the engine
+/// cannot read or cannot plan is an error the caller reports, so a refused
+/// request never looks like a plan.
+pub fn cli(a: &[String]) -> R<String> {
     if a.get(1).map(|s| s.as_str()) != Some("--series-plan") {
-        return None;
+        return Err("Another flag belongs to another module".to_owned());
     }
     let path = match a.get(2) {
         Some(path) => PathBuf::from(path),
-        None => return Some(json!({"error": "Name a request file"}).to_string()),
+        None => return Err("--series-plan needs a request file".to_owned()),
     };
     if path.extension().and_then(|e| e.to_str()) != Some("json") {
-        return Some(
-            json!({"error": "The series plan needs a JSON request file"}).to_string(),
-        );
+        return Err(format!(
+            "The series plan needs a JSON request file, not {}",
+            path.display()
+        ));
     }
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(fault) => {
-            return Some(json!({"error": format!("Read the request file: {fault}")}).to_string())
-        }
-    };
-    let value: V = match serde_json::from_str(&text) {
-        Ok(value) => value,
-        Err(fault) => {
-            return Some(json!({"error": format!("Parse the request file: {fault}")}).to_string())
-        }
-    };
-    let request = match request_of(&value) {
-        Ok(request) => request,
-        Err(fault) => return Some(json!({"error": fault}).to_string()),
-    };
-    match plan(&request) {
-        Ok(plan) => Some(plan.json().to_string()),
-        Err(fault) => Some(json!({"error": fault}).to_string()),
-    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|fault| format!("Read {}: {fault}", path.display()))?;
+    let value: V = serde_json::from_str(&text)
+        .map_err(|fault| format!("Parse {}: {fault}", path.display()))?;
+    let request = request_of(&value)?;
+    Ok(plan(&request)?.json().to_string())
+}
+
+/// The operation entry point shared by the command line, the RPC bridge and
+/// the Operations panel.
+///
+/// The request carries the series name and its discs, exactly as the request
+/// file of the command line entry point does; the answer is the planned
+/// library in the plan's JSON form: the planned episodes, the disc reports,
+/// the boundary hints, the notes and the validation receipt.
+pub fn operation(input: &V) -> R<V> {
+    let request = request_of(input)?;
+    Ok(plan(&request)?.json())
 }
 
 #[cfg(test)]
@@ -2404,11 +2405,10 @@ mod tests {
     fn the_cli_reports_what_it_cannot_plan() {
         assert_eq!(
             cli(&["disc-library".into(), "--series-plan".into()]),
-            Some(json!({"error": "Name a request file"}).to_string())
+            Err("--series-plan needs a request file".to_owned())
         );
-        assert_eq!(
-            cli(&["disc-library".into()]),
-            None,
+        assert!(
+            cli(&["disc-library".into()]).is_err(),
             "another flag belongs to another module"
         );
         let scratch = ScratchDir::new("cli-faults");
@@ -2418,8 +2418,8 @@ mod tests {
             "--series-plan".into(),
             missing.to_string_lossy().into_owned(),
         ])
-        .expect("a fault still answers");
-        assert!(fault.contains("error"), "{fault}");
+        .expect_err("an absent request file is a refusal");
+        assert!(fault.contains("missing.json"), "{fault}");
         let text = scratch.path.join("request.txt");
         std::fs::write(&text, "{}").unwrap();
         let fault = cli(&[
@@ -2427,7 +2427,7 @@ mod tests {
             "--series-plan".into(),
             text.to_string_lossy().into_owned(),
         ])
-        .expect("a fault still answers");
+        .expect_err("a fault is a refusal");
         assert!(fault.contains("JSON request file"), "{fault}");
         let unnamed = scratch.path.join("unnamed.json");
         std::fs::write(&unnamed, r#"{"discs": []}"#).unwrap();
@@ -2436,7 +2436,7 @@ mod tests {
             "--series-plan".into(),
             unnamed.to_string_lossy().into_owned(),
         ])
-        .expect("a fault still answers");
+        .expect_err("a fault is a refusal");
         assert!(fault.contains("Name the series"), "{fault}");
     }
 }

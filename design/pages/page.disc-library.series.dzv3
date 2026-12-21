@@ -1,0 +1,24 @@
+{
+  "declaration_kind": "main_page",
+  "description": "The series planner: the disc label, the title inventory, the plan summary, the program list and the delivery estimate.",
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "document_generation": "host_owned",
+    "fallback": "cpu_semantic_baseline",
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "ownership": "caller_owned",
+      "slots": ["title_action", "primary_work", "live_config", "evidence_status", "overlay_stack", "context_support", "breakaway_registry"],
+      "stable_identity_required": true
+    },
+    "surface_identity": "page.disc-library.series"
+  },
+  "id": "page.disc-library.series",
+  "stable_id": "429b2ee9-4b8c-4be0-89dc-fc9cf9703214",
+  "surface_class": "main_page",
+  "title": "Series Planner",
+  "web_policy": {"authorizes_web": false, "html_webview": false}
+}

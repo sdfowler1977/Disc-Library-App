@@ -24,6 +24,7 @@ enum Page {
     Capture,
     Settings,
     Operations,
+    Series,
 }
 #[derive(Default)]
 struct Hit {
@@ -91,6 +92,7 @@ struct App {
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     operation: OperationPanel,
+    series: SeriesPanel,
     /// The capture studio widget's live state: the source selector, the
     /// uncapped frame rate, bitrate, codec and constant-frame-rate controls,
     /// the multi-track audio toggle, the scene transition selector and the
@@ -180,6 +182,7 @@ impl App {
             accel_probe_started: HashSet::new(),
             serve: None,
             operation: OperationPanel::default(),
+            series: SeriesPanel::default(),
             capture_studio,
             stream_deck,
             cs_frame_rate_buf,
@@ -676,7 +679,10 @@ impl App {
         let bottom = h - 56;
         // Settings and Capture are full-page tabs; every other non-Main page stays a dialog
         // layered over the dimmed main body.
-        let is_full_page = matches!(self.page, Page::Settings | Page::Capture | Page::Operations);
+        let is_full_page = matches!(
+            self.page,
+            Page::Settings | Page::Capture | Page::Operations | Page::Series
+        );
         let page_id = match self.page {
             Page::Main | Page::Quality => design::PAGE_IMPORT,
             Page::Connections => design::PAGE_CONNECTIONS,
@@ -685,6 +691,7 @@ impl App {
             Page::Capture => design::PAGE_PREVIEW,
             Page::Settings => design::PAGE_SETTINGS,
             Page::Operations => design::PAGE_OPERATIONS,
+            Page::Series => design::PAGE_SERIES,
         };
         debug_assert!(page_id.starts_with("page.disc-library."));
         self.hits.clear();
@@ -877,6 +884,10 @@ impl App {
             design::DISC_FOLDER,
             0,
         );
+        // The Series Planner page has no tab of its own: the tab strip is full
+        // at the smallest window size, so the page is entered from here and
+        // left through its own Back button.
+        self.btn(c, ax + 430, top + 178, 176, 44, "series_page", "Series planner", 0);
         let yy = 354;
         c.panel(left, yy, wide, bottom - yy, 17, PANEL, LINE);
         c.icon(ax + 8, yy + 34, "queue", CYAN);
@@ -1052,6 +1063,8 @@ impl App {
             self.draw_settings_tab(c, w, h);
         } else if self.page == Page::Operations {
             self.draw_operations_tab(c, w, h);
+        } else if self.page == Page::Series {
+            self.draw_series_tab(c, w, h);
         } else if self.page == Page::Capture {
             self.draw_capture_workspace(c, w, h);
         }
@@ -1081,6 +1094,7 @@ include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
 include!("ui_capture_tab.rs");
+include!("ui_series_tab.rs");
 include!("events.rs");
 
 #[cfg(test)]
@@ -1383,6 +1397,147 @@ mod ui_tests {
                 "Main page still hosts the Live Config control {k}"
             );
         }
+    }
+
+    #[test]
+    fn the_series_page_hosts_the_planner_and_prices_the_box_set() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("series-page");
+        let mut a = App::new(start(true));
+        // The tab strip carries no tab for this page, so it is entered from a
+        // button on the import page and left through its own Back button.
+        // Adding that button must not crowd the import page at any size.
+        for (width, height) in [(920, 610), (1200, 750), (1920, 1080)] {
+            let mut c = Canvas::new(width, height);
+            a.page = Page::Main;
+            a.draw(&mut c);
+            let keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
+            assert!(
+                keys.contains(&"series_page"),
+                "the import page must host the Series planner entry"
+            );
+            for (n, r) in a.hits.iter().enumerate() {
+                assert!(r.w >= 24 && r.h >= 24, "{} is {}x{}", r.action, r.w, r.h);
+                assert!(
+                    c.px(r.x + r.w) <= width && c.px(r.y + r.h) <= height,
+                    "{} leaves the {width}x{height} window",
+                    r.action
+                );
+                for s in &a.hits[n + 1..] {
+                    assert!(
+                        r.x + r.w <= s.x
+                            || s.x + s.w <= r.x
+                            || r.y + r.h <= s.y
+                            || s.y + s.h <= r.y,
+                        "{} overlaps {}",
+                        r.action,
+                        s.action
+                    );
+                }
+            }
+        }
+        a.action("series_page").unwrap();
+        assert!(a.page == Page::Series);
+
+        // At every window size the product supports the page's controls stay
+        // whole, inside the window and clear of one another.
+        for (width, height) in [(920, 610), (1200, 750), (1600, 1100), (1920, 1080)] {
+            let mut c = Canvas::new(width, height);
+            a.draw(&mut c);
+            for (n, r) in a.hits.iter().enumerate() {
+                assert!(r.w >= 24 && r.h >= 24, "{} is {}x{}", r.action, r.w, r.h);
+                assert!(
+                    c.px(r.x + r.w) <= width && c.px(r.y + r.h) <= height,
+                    "{} leaves the {width}x{height} window",
+                    r.action
+                );
+                for s in &a.hits[n + 1..] {
+                    assert!(
+                        r.x + r.w <= s.x
+                            || s.x + s.w <= r.x
+                            || r.y + r.h <= s.y
+                            || s.y + s.h <= r.y,
+                        "{} overlaps {}",
+                        r.action,
+                        s.action
+                    );
+                }
+            }
+            let keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
+            for k in [
+                "close",
+                "series:edit:series_show",
+                "series:edit:series_dest",
+                "series:edit:series_request",
+                "series_dest_browse",
+                "series_request_browse",
+                "series_load",
+                "series_plan",
+                "series_volume",
+            ] {
+                assert!(keys.contains(&k), "the Series page is missing control {k}");
+            }
+        }
+
+        // A library request written by the operator's own file is planned by
+        // the engine and priced against the volume it names.
+        let library = data.path.join("library");
+        fs::create_dir_all(&library).unwrap();
+        let request = data.path.join("series.json");
+        fs::write(
+            &request,
+            serde_json::json!({
+                "show": "Example Show",
+                "destination": library,
+                "discs": [{
+                    "label": "EXAMPLE SHOW S01 D1",
+                    "disc": 1,
+                    "titles": [
+                        {"title": 1, "expected_ms": 2700000, "start_ms": [0, 60000]},
+                        {"title": 2, "expected_ms": 2640000, "start_ms": [0, 55000]}
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        a.action("series:edit:series_request").unwrap();
+        for ch in request.to_string_lossy().chars() {
+            a.series.input(&ch.to_string());
+        }
+        a.action("series_load").unwrap();
+        assert!(
+            a.series.show == "Example Show",
+            "the loaded request must name the series: {}",
+            a.series.note
+        );
+        assert!(a.series.note.contains("1 disc(s)"), "{}", a.series.note);
+
+        a.action("series_plan").unwrap();
+        let plan = a
+            .series
+            .plan
+            .as_ref()
+            .unwrap_or_else(|| panic!("the plan must be built: {}", a.series.note));
+        assert_eq!(plan.show_folder, "Example Show");
+        assert_eq!(plan.ordering.id(), "disc-numbers");
+        assert_eq!(plan.episodes.len(), 2);
+        assert_eq!(plan.episodes[0].file, "Example Show - S01E01.mp4");
+        assert_eq!(plan.episodes[1].file, "Example Show - S01E02.mp4");
+        assert!(plan.validation.ok, "{:?}", plan.validation.notes);
+
+        // The volume check reads the free space of the named library root.
+        a.action("series_volume").unwrap();
+        assert!(
+            a.series.note.contains("box set"),
+            "the volume check must report a verdict: {}",
+            a.series.note
+        );
+        assert!(a.series.profiles.capacity_view().is_ok());
+
+        // Back is the page's own way off it.
+        a.action("close").unwrap();
+        assert!(a.page == Page::Main);
     }
 
     #[test]

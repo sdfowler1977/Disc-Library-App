@@ -534,14 +534,14 @@ pub fn space_check(total_bytes: u64, free_bytes: u64, reserve_bytes: u64) -> R<S
 
 /// The free bytes on the volume holding a path, or an honest error.
 #[cfg(windows)]
-fn free_space(path: &Path) -> R<u64> {
+pub(crate) fn free_space(path: &Path) -> R<u64> {
     disc_os_ffi::fs::available_disk_bytes(path)
         .ok_or_else(|| format!("The free space of {} cannot be read.", path.display()))
 }
 
 /// The free bytes on the volume holding a path, or an honest error.
 #[cfg(not(windows))]
-fn free_space(path: &Path) -> R<u64> {
+pub(crate) fn free_space(path: &Path) -> R<u64> {
     disc_os_ffi::fs::available_disk_bytes(path)
 }
 
