@@ -1980,6 +1980,121 @@ fn denoise_frame(args: &V) -> R<V> {
     Ok(json!({"width":width,"height":height,"rgba":output,"mode":args["mode"]}))
 }
 
+/// Decode a hex string whose byte geometry is known into the bytes it
+/// carries. Every two hex digits are one byte, so the string length is
+/// checked against the geometry before any digit is read.
+fn decode_hex_plane(encoded: &str, bytes: usize, what: &str) -> R<Vec<u8>> {
+    let expected = bytes.checked_mul(2).ok_or("Frame dimensions overflow")?;
+    if encoded.len() != expected {
+        return Err(format!("{what} length does not match dimensions"));
+    }
+    let mut out = Vec::with_capacity(bytes);
+    for pair in encoded.as_bytes().chunks_exact(2) {
+        let digit = |byte: u8| (byte as char).to_digit(16).ok_or("Invalid hex digit");
+        out.push(((digit(pair[0])? << 4) | digit(pair[1])?) as u8);
+    }
+    Ok(out)
+}
+
+/// Encode bytes as a lowercase hex string.
+fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+/// The grain, debanding and dither entry of the request surface: one raw
+/// RGBA picture in, the treated picture out. The three passes work in the
+/// planar YUV domain, so the picture is carried through it and returned as
+/// the RGBA the caller handed over, alpha and all. Every knob of the three
+/// passes is a plain argument; the defaults are the ones the passes ship
+/// with.
+fn grain_dither_frame(args: &V) -> R<V> {
+    let width = usize::try_from(args["width"].as_u64().ok_or("Missing width")?)
+        .map_err(|_| "Invalid width")?;
+    let height = usize::try_from(args["height"].as_u64().ok_or("Missing height")?)
+        .map_err(|_| "Invalid height")?;
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err("The grain and dither passes need positive even dimensions".into());
+    }
+    let encoded = args["rgba"].as_str().ok_or("Missing RGBA frame")?;
+    let mut rgba = decode_hex_plane(encoded, width * height * 4, "RGBA frame")?;
+    let mut settings = crate::grain_dither::Settings::default();
+    if let Some(value) = args["grain_amplitude"].as_f64() {
+        settings.grain.amplitude = value;
+    }
+    if let Some(value) = args["seed"].as_u64() {
+        settings.grain.seed = value;
+    }
+    if let Some(value) = args["chroma_scale"].as_f64() {
+        settings.grain.chroma_scale = value;
+    }
+    if let Some(value) = args["deband_max_step"].as_f64() {
+        settings.deband.max_step = value;
+    }
+    if let Some(value) = args["deband_strength"].as_f64() {
+        settings.deband.strength = value;
+    }
+    if let Some(value) = args["deband_iterations"].as_u64() {
+        settings.deband.iterations =
+            usize::try_from(value).map_err(|_| "Invalid deband iterations")?;
+    }
+    if let Some(value) = args["dither_matrix_side"].as_u64() {
+        settings.dither.matrix_side =
+            usize::try_from(value).map_err(|_| "Invalid dither matrix side")?;
+    }
+    let changed_samples =
+        crate::engine_cli::grain_dither_rgba(width, height, &mut rgba, &settings)?;
+    Ok(json!({"width":width,"height":height,"rgba":encode_hex(&rgba),
+        "changed_samples":changed_samples}))
+}
+
+/// The detail reconstruction entry of the request surface: several noisy
+/// copies of one picture in, the reconstructed picture and its fidelity
+/// out. Every copy is a hex luma plane of the stated geometry; the frames
+/// join in copy order and the first copy anchors the result.
+fn detail_reconstruct_frame(args: &V) -> R<V> {
+    let width = usize::try_from(args["width"].as_u64().ok_or("Missing width")?)
+        .map_err(|_| "Invalid width")?;
+    let height = usize::try_from(args["height"].as_u64().ok_or("Missing height")?)
+        .map_err(|_| "Invalid height")?;
+    let frames = args["frames"].as_array().ok_or("Missing frames")?;
+    if frames.is_empty() {
+        return Err("A reconstruction needs at least one copy".into());
+    }
+    let mut planes = Vec::with_capacity(frames.len());
+    for (index, frame) in frames.iter().enumerate() {
+        let encoded = frame.as_str().ok_or("Every copy is a hex luma plane")?;
+        let luma = decode_hex_plane(encoded, width * height, "Luma plane")?;
+        planes.push(
+            crate::detail_reconstruct::Plane::from_u8(width, height, &luma)
+                .map_err(|e| format!("Copy {index}: {e}"))?,
+        );
+    }
+    let mut settings = crate::detail_reconstruct::Settings::default();
+    if let Some(value) = args["block_size"].as_u64() {
+        settings.block_size = usize::try_from(value).map_err(|_| "Invalid block size")?;
+    }
+    if let Some(value) = args["search_radius"].as_u64() {
+        settings.search_radius =
+            usize::try_from(value).map_err(|_| "Invalid search radius")?;
+    }
+    let reconstruction = crate::detail_reconstruct::reconstruct(&planes, &settings)?;
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for &sample in &reconstruction.plane.samples {
+        let value = (sample / crate::detail_reconstruct::LIFT) as u8;
+        rgba.extend_from_slice(&[value, value, value, 0xff]);
+    }
+    Ok(json!({"width":width,"height":height,"anchor":reconstruction.anchor,
+        "rgba":encode_hex(&rgba),
+        "fidelity":crate::engine_cli::fidelity_json(&reconstruction.fidelity),
+        "fallback_pixels":reconstruction.fallback_pixels,
+        "rejected_samples":reconstruction.rejected_samples}))
+}
+
 fn settings(c: &Config) -> V {
     json!({"movie_folder_selected":!c.dest.is_empty(),"height":c.height,"bitrate":c.quality.rate(),"cleanup":c.quality.texture(),"hardware":c.hw,"auto_start":c.auto,"eject":c.eject,"engine":if c.queen{"queen"}else if c.remote{if c.ai=="@paired"{"realesrgan"}else{"exchange"}}else if c.detail{"adaptive"}else{"standard"},"device":c.device,"intake":!c.watch.is_empty(),"tailscale":c.share,"discovery":c.advertise,"worker_paired":home().join("worker.peer").is_file()})
 }
@@ -2125,7 +2240,9 @@ impl App for Desktop {
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
  tool("accelerator.select","Select an accelerator and processing budget.","accelerator:auto|npu|gpu|cpu|dsp tile?:n halo?:n budget_ms?:f"),
  tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n"),
- tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize")
+ tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize"),
+ tool("grain_dither.process","Deband a raw RGBA picture, add organic film grain and quantise it back with blue-noise dither. Answers the treated frame and the share of luma samples the passes moved.","width:n height:n rgba grain_amplitude?:f seed?:n chroma_scale?:f deband_max_step?:f deband_strength?:f deband_iterations?:n dither_matrix_side?:n"),
+ tool("detail_reconstruct.process","Reconstruct one picture from several noisy luma copies of one recording. Frames join in copy order; the result is a mean of the samples that agree. Answers the reconstructed frame, its anchor and its fidelity against that anchor.","width:n height:n frames block_size?:n search_radius?:n")
  ];
         let choices = V::Array(device_ids());
         for entry in &mut tools {
@@ -2136,6 +2253,12 @@ impl App for Desktop {
                 } else {
                     json!(["standard", "adaptive", "queen", "realesrgan", "exchange"])
                 };
+            }
+        }
+        for entry in &mut tools {
+            if entry["name"] == "detail_reconstruct.process" {
+                entry["inputSchema"]["properties"]["frames"] =
+                    json!({"type":"array","items":{"type":"string"}});
             }
         }
         for &(name, description, defaults) in crate::settings_registry::OPERATIONS {
@@ -2265,6 +2388,8 @@ impl App for Desktop {
         match k {
             "accelerator.probe" | "accelerator.select" | "accelerator.bench" => crate::frame_bench::rpc(k, x),
             "denoise_grain.process" => denoise_frame(x),
+            "grain_dither.process" => grain_dither_frame(x),
+            "detail_reconstruct.process" => detail_reconstruct_frame(x),
             "disc_programs"=>{
                 let job=self.jobs.lock().unwrap().iter().find(|j|j.id==x["job_id"]).cloned().ok_or("Unknown job")?;
                 job.disc_programs()

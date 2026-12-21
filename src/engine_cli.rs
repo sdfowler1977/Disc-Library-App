@@ -373,6 +373,165 @@ fn preset_json(preset: &crate::restore_presets::Preset) -> Value {
     })
 }
 
+/// Build and export the plan of one restoration preset through the surface
+/// the restore presets widget reads.
+///
+/// `--restore-plan PRESET [SOURCE_WxH [HEIGHT]]` selects the preset by its
+/// identifier, builds its plan over the source geometry (720x480 when no
+/// source is given), refines the recipe and exports the plan document. The
+/// answer carries the exported document, the recipe readouts the widget
+/// shows and the commands the widget declares.
+pub fn restore_plan(a: &[String]) -> R<String> {
+    let preset_id = a
+        .first()
+        .ok_or("--restore-plan needs the identifier of a preset")?;
+    let source = match a.get(1) {
+        Some(size) => {
+            let (width, height) = crate::upscale_rust::parse_size(size)?;
+            (width as u32, height as u32)
+        }
+        None => (720, 480),
+    };
+    let requested = match a.get(2) {
+        Some(height) => Some(
+            height
+                .parse()
+                .map_err(|_| format!("The requested height is not a number: {height}"))?,
+        ),
+        None => None,
+    };
+    let mut surface = crate::dazzle_restore_widgets::RestorePresetsSurface::new();
+    surface.select(preset_id)?;
+    surface.build_plan(source, requested)?;
+    for command in crate::dazzle_restore_widgets::RESTORE_PRESETS_COMMANDS {
+        surface.run(command)?;
+    }
+    let exported = surface
+        .exported()
+        .cloned()
+        .ok_or("The plan was not exported")?;
+    let recipe = surface
+        .recipe_rows()
+        .into_iter()
+        .map(|row| json!({"field": row.field, "label": row.label, "value": row.value}))
+        .collect::<Vec<_>>();
+    let commands = crate::dazzle_restore_widgets::declared_commands(surface.declaration())
+        .into_iter()
+        .map(|(node, command)| json!({"node": node, "command": command}))
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "exported": exported,
+        "recipe": recipe,
+        "commands": commands,
+    })
+    .to_string())
+}
+
+/// Measure one tape capture through the surface the VHS restore widget reads.
+///
+/// `--vhs-report INPUT [--size WxH] [--field-order ORDER] [--deinterlace
+/// MODE] [--head-switch TREATMENT] [--chroma-alignment on|off]` loads the
+/// capture - a tape container or raw planar 4:2:0 pictures with --size -
+/// carries the choices the widget's controls make through the surface, runs
+/// the restoration pass and answers with the exported report document and
+/// the commands the widget declares. The surface holds pictures alone, so
+/// the sound metrics stay at the capture's own values.
+pub fn vhs_report(a: &[String]) -> R<String> {
+    let value = |index: &mut usize, name: &str| -> R<&str> {
+        *index += 1;
+        a.get(*index)
+            .map(String::as_str)
+            .ok_or_else(|| format!("{name} needs a value"))
+    };
+    let mut size: Option<(usize, usize)> = None;
+    let mut order: Option<&str> = None;
+    let mut deinterlace: Option<&str> = None;
+    let mut head_switch: Option<&str> = None;
+    let mut chroma_alignment: Option<&str> = None;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut index = 0usize;
+    while index < a.len() {
+        match a[index].as_str() {
+            "--size" => {
+                let text = value(&mut index, "--size")?;
+                let (width, height) = crate::upscale_rust::parse_size(text)?;
+                size = Some((width as usize, height as usize));
+            }
+            "--field-order" => order = Some(value(&mut index, "--field-order")?),
+            "--deinterlace" => deinterlace = Some(value(&mut index, "--deinterlace")?),
+            "--head-switch" => head_switch = Some(value(&mut index, "--head-switch")?),
+            "--chroma-alignment" => {
+                chroma_alignment = Some(value(&mut index, "--chroma-alignment")?)
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("--vhs-report: unknown option {other}"))
+            }
+            _ => positional.push(a[index].as_str()),
+        }
+        index += 1;
+    }
+    let input = positional.first().copied().ok_or(
+        "Use --vhs-report INPUT [--size WxH] [options]. INPUT is a tape \
+         capture or raw 4:2:0 pictures with --size.",
+    )?;
+    if positional.len() > 1 {
+        return Err("Use --vhs-report INPUT [options]".into());
+    }
+    let path = Path::new(input);
+    let bytes = read_whole_file(path)?;
+    let frames = if bytes.starts_with(&crate::vhs_restore::CONTAINER_MAGIC) {
+        crate::vhs_restore::read_container(path)?.frames
+    } else {
+        let (width, height) =
+            size.ok_or_else(|| format!("{input} is a raw picture file. Give --size WIDTHxHEIGHT."))?;
+        if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
+            return Err("Tape pictures use even 4:2:0 geometry".into());
+        }
+        let plane = width * height * 3 / 2;
+        if bytes.is_empty() || bytes.len() % plane != 0 {
+            return Err(format!("{input} does not hold whole {width}x{height} pictures"));
+        }
+        bytes
+            .chunks_exact(plane)
+            .map(|chunk| {
+                let mut clip = crate::vhs_restore::Clip::new(
+                    width,
+                    height,
+                    crate::vhs_restore::FieldOrder::Unknown,
+                );
+                clip.luma = chunk[..width * height].to_vec();
+                clip.cb = chunk[width * height..width * height + (width / 2) * (height / 2)].to_vec();
+                clip.cr = chunk[width * height + (width / 2) * (height / 2)..].to_vec();
+                clip
+            })
+            .collect()
+    };
+    let mut surface = crate::dazzle_restore_widgets::VhsRestoreSurface::new(frames);
+    if let Some(order) = order {
+        surface.run("select_field_order", order)?;
+    }
+    if let Some(mode) = deinterlace {
+        surface.run("select_deinterlace", mode)?;
+    }
+    if let Some(treatment) = head_switch {
+        surface.run("set_head_switch", treatment)?;
+    }
+    if let Some(alignment) = chroma_alignment {
+        surface.run("set_chroma_alignment", alignment)?;
+    }
+    surface.run("restore_capture", "")?;
+    surface.run("export_report", "")?;
+    let exported = surface
+        .exported()
+        .cloned()
+        .ok_or("The report was not exported")?;
+    let commands = crate::dazzle_restore_widgets::declared_commands(surface.declaration())
+        .into_iter()
+        .map(|(node, command)| json!({"node": node, "command": command}))
+        .collect::<Vec<_>>();
+    Ok(json!({"report": exported, "commands": commands}).to_string())
+}
+
 // ---------------------------------------------------------------------------
 // video bitstream inspection
 // ---------------------------------------------------------------------------
@@ -1192,8 +1351,9 @@ pub fn detail_reconstruct(a: &[String]) -> R<String> {
     .to_string())
 }
 
-/// The fidelity of a reconstruction as the answer of a command line entry.
-fn fidelity_json(fidelity: &crate::detail_reconstruct::Fidelity) -> Value {
+/// The fidelity of a reconstruction as the answer of a command line entry
+/// and of the detail reconstruction request surface.
+pub(crate) fn fidelity_json(fidelity: &crate::detail_reconstruct::Fidelity) -> Value {
     json!({
         "pixels": fidelity.pixels,
         "psnr_db": fidelity.psnr_db,
@@ -1226,6 +1386,142 @@ pub fn denoise_grain_file(a: &[String]) -> R<String> {
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output).map_err(|e| e.to_string())?;
     file.write_all(&pixels).map_err(|e| e.to_string())?;
     Ok(format!("Processed {width}x{height} RGBA frame with {} mode", mode.label()))
+}
+
+/// Run the deband, film grain and dither chain over one packed RGBA frame
+/// and write the treated picture back over the source.
+///
+/// The three passes work in the planar YUV domain, so the frame is carried
+/// through it with the product's own limited-range conversion and back; the
+/// alpha channel is preserved untouched. The answer is the number of luma
+/// samples the passes moved, which is how a caller measures that the chain
+/// did anything at all. The command line and the request surface both reach
+/// the picture through this one entry.
+///
+/// The four-two-zero layout the passes work in needs positive even
+/// dimensions, and the buffer must carry exactly one RGBA byte block per
+/// pixel.
+pub(crate) fn grain_dither_rgba(
+    width: usize,
+    height: usize,
+    rgba: &mut [u8],
+    settings: &crate::grain_dither::Settings,
+) -> R<usize> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err(format!(
+            "the grain and dither passes need positive even dimensions, got {width}x{height}"
+        ));
+    }
+    let expected = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("Frame dimensions overflow")?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "the frame carries {} bytes, the {width}x{height} RGBA geometry needs {expected}",
+            rgba.len()
+        ));
+    }
+    let alpha: Vec<u8> = rgba.iter().skip(3).step_by(4).copied().collect();
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    for pixel in rgba.chunks_exact(4) {
+        rgb.extend_from_slice(&pixel[..3]);
+    }
+    let (luma, cb, cr) = crate::media_pipeline::color::rgb24_to_yuv420p(&rgb, width, height)?;
+    let picture = crate::grain_dither::Yuv {
+        luma: crate::grain_dither::Plane::new(width, height, luma),
+        cb: crate::grain_dither::Plane::new((width + 1) / 2, (height + 1) / 2, cb),
+        cr: crate::grain_dither::Plane::new((width + 1) / 2, (height + 1) / 2, cr),
+    };
+    let treated = crate::grain_dither::process(&picture, settings)?;
+    let changed = picture
+        .luma
+        .samples
+        .iter()
+        .zip(treated.luma.samples.iter())
+        .filter(|(before, after)| before != after)
+        .count();
+    let rgb = crate::media_pipeline::color::yuv420p_to_rgb24(
+        &treated.luma.samples,
+        &treated.cb.samples,
+        &treated.cr.samples,
+        width,
+        height,
+    )?;
+    for (index, pixel) in rgb.chunks_exact(3).enumerate() {
+        let at = index * 4;
+        rgba[at] = pixel[0];
+        rgba[at + 1] = pixel[1];
+        rgba[at + 2] = pixel[2];
+        rgba[at + 3] = alpha[index];
+    }
+    Ok(changed)
+}
+
+/// Apply debanding, organic film grain and blue-noise dither to a raw RGBA
+/// frame. The input and output are explicit files, so this command does not
+/// depend on a UI session.
+///
+/// `--grain-dither INPUT OUTPUT WxH [options]` reads the frame, runs the
+/// three passes over it and writes the treated frame to the output file.
+/// Every knob of the three passes is an optional flag and the defaults are
+/// the ones the passes ship with; `--no-deband` and `--no-grain` leave one
+/// pass carrying nothing so a caller can measure the others alone. The
+/// answer names the output and the share of luma samples the passes moved.
+pub fn grain_dither_file(a: &[String]) -> R<String> {
+    if a.len() < 3 {
+        return Err(
+            "--grain-dither INPUT OUTPUT WxH [--grain-amp N] [--seed N] [--chroma-scale N] [--deband-step N] [--deband-strength N] [--deband-iterations N] [--dither-side N] [--no-deband] [--no-grain]"
+                .into(),
+        );
+    }
+    let input = Path::new(&a[0]);
+    let output = Path::new(&a[1]);
+    let (width, height) = crate::upscale_rust::parse_size(&a[2])?;
+    let width = usize::try_from(width).map_err(|_| "Width exceeds host address space")?;
+    let height = usize::try_from(height).map_err(|_| "Height exceeds host address space")?;
+    let mut settings = crate::grain_dither::Settings::default();
+    let mut index = 3;
+    while index < a.len() {
+        let flag = a[index].as_str();
+        index += 1;
+        match flag {
+            "--no-deband" => settings.deband.strength = 0.0,
+            "--no-grain" => settings.grain.amplitude = 0.0,
+            "--grain-amp" | "--seed" | "--chroma-scale" | "--deband-step"
+            | "--deband-strength" | "--deband-iterations" | "--dither-side" => {
+                let raw = a
+                    .get(index)
+                    .ok_or_else(|| format!("{flag} needs a value"))?;
+                let number = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("{flag} is not a number"))?;
+                index += 1;
+                match flag {
+                    "--grain-amp" => settings.grain.amplitude = number,
+                    "--seed" => settings.grain.seed = number as u64,
+                    "--chroma-scale" => settings.grain.chroma_scale = number,
+                    "--deband-step" => settings.deband.max_step = number,
+                    "--deband-strength" => settings.deband.strength = number,
+                    "--deband-iterations" => settings.deband.iterations = number as usize,
+                    _ => settings.dither.matrix_side = number as usize,
+                }
+            }
+            other => return Err(format!("--grain-dither: unknown option {other}")),
+        }
+    }
+    let mut pixels = std::fs::read(input).map_err(|e| e.to_string())?;
+    let changed = grain_dither_rgba(width, height, &mut pixels, &settings)?;
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|e| e.to_string())?;
+    file.write_all(&pixels).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Processed {width}x{height} RGBA frame with deband, grain and dither; {changed} luma samples moved"
+    ))
 }
 // ---------------------------------------------------------------------------
 

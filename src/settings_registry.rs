@@ -738,6 +738,18 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
         descriptor("denoise_grain.mode", "Grain handling", ValueType::Text,
             Unit::Choice, SettingValue::Text("off".into()),
             Rule::Choice(&["off", "remove", "preserve", "synthesize"]), BOTH_MODES, 2),
+        // The knobs of the deband, film grain and dither chain, and of the
+        // detail reconstruction, that the restoration reaches.
+        descriptor("grain_dither.deband_strength", "Deband strength", ValueType::Float,
+            Unit::Fraction, SettingValue::Float(1.0), Rule::Fraction, BOTH_MODES, 2),
+        descriptor("grain_dither.grain_amplitude", "Film grain", ValueType::Float,
+            Unit::None, SettingValue::Float(2.0), Rule::NonNegative, BOTH_MODES, 2),
+        descriptor("grain_dither.dither_matrix_side", "Dither pattern", ValueType::Int,
+            Unit::None, SettingValue::Int(16), Rule::Positive, BOTH_MODES, 2),
+        descriptor("detail_reconstruct.block_size", "Detail block", ValueType::Int,
+            Unit::Pixels, SettingValue::Int(16), Rule::Positive, BOTH_MODES, 2),
+        descriptor("detail_reconstruct.search_radius", "Detail search", ValueType::Int,
+            Unit::Pixels, SettingValue::Int(3), Rule::NonNegative, BOTH_MODES, 2),
         // The registry itself.
         descriptor(
             MODE_KEY,
