@@ -164,7 +164,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
         if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
         if matches!(
             name.as_str(),
-            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels" | "tape_audio_repair"
         ) {
             continue;
         }
@@ -324,7 +324,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         }
         if matches!(
             k,
-            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels" | "tape_audio_repair"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
@@ -335,20 +335,39 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             Some("string") => v
                 .as_str()
                 .is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
-            Some("integer") => {
-                if d.get("minimum").and_then(V::as_i64) == Some(0) {
-                    v.is_u64()
-                } else {
-                    v.is_i64() || v.is_u64()
-                }
-            }
-            Some("number") => {
-                if d.get("exclusiveMinimum").and_then(V::as_f64) == Some(0.0) {
-                    v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
-                } else {
-                    v.as_f64().is_some_and(f64::is_finite)
-                }
-            }
+            Some("integer") => v
+                .as_i64()
+                .map(|n| {
+                    d.get("minimum")
+                        .and_then(V::as_i64)
+                        .is_none_or(|min| n >= min)
+                        && d.get("maximum")
+                            .and_then(V::as_i64)
+                            .is_none_or(|max| n <= max)
+                })
+                .or_else(|| {
+                    v.as_u64().map(|n| {
+                        d.get("minimum")
+                            .and_then(V::as_i64)
+                            .is_none_or(|min| min <= 0 || n >= min as u64)
+                            && d.get("maximum")
+                                .and_then(V::as_i64)
+                                .is_none_or(|max| max >= 0 && n <= max as u64)
+                    })
+                })
+                .unwrap_or(false),
+            Some("number") => v.as_f64().is_some_and(|n| {
+                n.is_finite()
+                    && d.get("exclusiveMinimum")
+                        .and_then(V::as_f64)
+                        .is_none_or(|min| n > min)
+                    && d.get("minimum")
+                        .and_then(V::as_f64)
+                        .is_none_or(|min| n >= min)
+                    && d.get("maximum")
+                        .and_then(V::as_f64)
+                        .is_none_or(|max| n <= max)
+            }),
             Some("boolean") => v.is_boolean(),
             Some("array") => v.is_array(),
             Some("object") => v.is_object(),
@@ -507,7 +526,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                         "network_delivery"
                             | "memory_budget" | "library_catalog"
                             | "workload_scheduler"
-                            | "accel_kernels"
+                            | "accel_kernels" | "tape_audio_repair"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,

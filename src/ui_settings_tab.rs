@@ -826,6 +826,9 @@ impl App {
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port
                     | crate::settings_registry::Rule::Fraction
+                    | crate::settings_registry::Rule::IntRange { .. }
+                    | crate::settings_registry::Rule::PositiveRatio
+                    | crate::settings_registry::Rule::FloatRange { .. }
                     | crate::settings_registry::Rule::SoundLevel => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
@@ -1160,14 +1163,17 @@ impl App {
                         | crate::settings_registry::Rule::PositiveU32
                         | crate::settings_registry::Rule::Port => 1,
                         crate::settings_registry::Rule::NonNegative => 0,
+                        crate::settings_registry::Rule::IntRange { min, .. } => min,
                         _ => i64::MIN / 2,
                     };
                     let next = if inc {
                         let next = n.saturating_add(step);
-                        if rule == crate::settings_registry::Rule::PositiveU32 {
-                            next.min(i64::from(u32::MAX))
-                        } else {
-                            next
+                        match rule {
+                            crate::settings_registry::Rule::PositiveU32 => {
+                                next.min(i64::from(u32::MAX))
+                            }
+                            crate::settings_registry::Rule::IntRange { max, .. } => next.min(max),
+                            _ => next,
                         }
                     } else {
                         (n - step).max(floor)
@@ -1180,16 +1186,30 @@ impl App {
                     crate::settings_registry::SettingValue::Float(f),
                 ) => {
                     let step = match rule {
-                        crate::settings_registry::Rule::Fraction => 0.05,
+                        crate::settings_registry::Rule::Fraction
+                        | crate::settings_registry::Rule::PositiveRatio => 0.05,
+                        crate::settings_registry::Rule::FloatRange { max, .. } if max <= 1.0 => 0.05,
+                        crate::settings_registry::Rule::FloatRange { .. } => 0.25,
                         _ => 1.0,
                     };
                     let mut next = if inc { f + step } else { f - step };
-                    if rule == crate::settings_registry::Rule::SoundLevel {
-                        next = next.min(0.0);
-                    } else if rule == crate::settings_registry::Rule::Fraction {
-                        next = next.clamp(0.0, 1.0);
-                    } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
-                        next = 0.5;
+                    match rule {
+                        crate::settings_registry::Rule::SoundLevel => {
+                            next = next.min(0.0);
+                        }
+                        crate::settings_registry::Rule::Fraction => {
+                            next = next.clamp(0.0, 1.0);
+                        }
+                        crate::settings_registry::Rule::PositiveRatio => {
+                            next = next.clamp(0.05, 1.0);
+                        }
+                        crate::settings_registry::Rule::FloatRange { min, max, .. } => {
+                            next = next.clamp(min, max);
+                        }
+                        crate::settings_registry::Rule::Positive if next <= 0.0 => {
+                            next = 0.5;
+                        }
+                        _ => {}
                     }
                     format!("{next:.2}")
                 }

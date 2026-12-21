@@ -88,6 +88,7 @@ mod quality;
 mod recipe_history;
 mod restoration;
 mod vhs_restore;
+mod tape_audio;
 #[allow(dead_code)] mod vhs_tbc;
 mod grain_dither;
 mod footage;
