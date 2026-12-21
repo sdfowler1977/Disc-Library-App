@@ -1,8 +1,9 @@
 //! Colour grading, cube look up tables and the scopes that measure a picture.
 //!
-//! Everything here is plain safe Rust over the standard library. There is no
-//! external program, no third party crate and no unsafe code, and the same
-//! picture always produces the same result whichever cores happen to be free.
+//! Everything here is plain safe Rust. There is no external program and no
+//! unsafe code, and the same picture always produces the same result whichever
+//! cores happen to be free. The engine works on the types above; the operation
+//! at the foot of the module carries its requests and its reports as JSON.
 //!
 //! The module holds four things:
 //!
@@ -39,10 +40,78 @@
 //! setting the caller supplies, and the module states where each one comes
 //! from.
 
-use std::path::Path;
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// The result of an operation that can fail.
 pub type R<T> = Result<T, String>;
+
+struct BudgetLease(String);
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let _ = crate::memory_budget::unload_shared(&self.0);
+        }
+    }
+}
+
+pub(crate) fn charge_ledger(
+    ledger: &mut crate::memory_budget::ResidencyLedger,
+    lease_name: &str,
+    bytes: u64,
+) -> R<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    ledger.load(lease_name, bytes, 0).map(|_| ()).map_err(|failure| {
+        format!(
+            "Colour scopes needs {} bytes of resident memory and the memory budget allows {}",
+            failure.system_bytes, failure.ceiling
+        )
+    })
+}
+
+fn reserve_budget(bytes: u64) -> R<BudgetLease> {
+    if bytes == 0 {
+        return Ok(BudgetLease(String::new()));
+    }
+    static LEASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = LEASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("color_scopes:{id}");
+    let fresh = crate::memory_budget::measure();
+    {
+        let mut ledger = crate::memory_budget::shared_ledger()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ledger.refresh_host_capacity(fresh);
+        charge_ledger(&mut ledger, &name, bytes)?;
+    }
+    Ok(BudgetLease(name))
+}
+
+fn try_zeroed_vec<T: Clone>(len: usize, zero: T, what: &str) -> R<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|error| format!("Could not allocate {len} entries for {what}: {error}"))?;
+    out.resize(len, zero);
+    Ok(out)
+}
+
+fn frame_bytes_for(samples: usize) -> R<u64> {
+    u64::try_from(samples)
+        .ok()
+        .and_then(|n| n.checked_mul(std::mem::size_of::<u16>() as u64))
+        .and_then(|plane| plane.checked_mul(3))
+        .ok_or_else(|| "Picture byte count overflows memory accounting".into())
+}
+
+fn frame_resident_bytes(frame: &Frame) -> u64 {
+    (frame.red.len() as u64)
+        .saturating_mul(std::mem::size_of::<u16>() as u64)
+        .saturating_mul(3)
+}
 
 /// The largest value a sample of the internal plane carries.
 pub const PEAK: u16 = u16::MAX;
@@ -185,22 +254,17 @@ impl Frame {
         if width == 0 || height == 0 {
             return Err("A picture needs at least one row and one column".into());
         }
+        let samples = width
+            .checked_mul(height)
+            .ok_or_else(|| format!("A {width} by {height} picture overflows host geometry"))?;
+        let _lease = reserve_budget(frame_bytes_for(samples)?)?;
         Ok(Frame {
             width,
             height,
-            red: vec![0; width * height],
-            green: vec![0; width * height],
-            blue: vec![0; width * height],
+            red: try_zeroed_vec(samples, 0u16, "the red plane")?,
+            green: try_zeroed_vec(samples, 0u16, "the green plane")?,
+            blue: try_zeroed_vec(samples, 0u16, "the blue plane")?,
         })
-    }
-
-    /// A picture of the given geometry, every sample one value.
-    pub fn solid(width: usize, height: usize, value: u16) -> R<Frame> {
-        let mut frame = Frame::new(width, height)?;
-        for plane in [&mut frame.red, &mut frame.green, &mut frame.blue] {
-            plane.iter_mut().for_each(|sample| *sample = value);
-        }
-        Ok(frame)
     }
 
     /// A picture lifted from three eight bit planes.
@@ -215,7 +279,12 @@ impl Frame {
         green: &[u8],
         blue: &[u8],
     ) -> R<Frame> {
-        let need = width * height;
+        if width == 0 || height == 0 {
+            return Err("A picture needs at least one row and one column".into());
+        }
+        let need = width
+            .checked_mul(height)
+            .ok_or_else(|| format!("A {width} by {height} picture overflows host geometry"))?;
         for (name, plane) in [("red", red), ("green", green), ("blue", blue)] {
             if plane.len() != need {
                 return Err(format!(
@@ -227,12 +296,20 @@ impl Frame {
                 ));
             }
         }
+        let _lease = reserve_budget(frame_bytes_for(need)?)?;
+        let lift_plane = |plane: &[u8], what: &str| -> R<Vec<u16>> {
+            let mut out = Vec::new();
+            out.try_reserve_exact(need)
+                .map_err(|error| format!("Could not allocate {need} entries for {what}: {error}"))?;
+            out.extend(plane.iter().map(|s| *s as u16 * EIGHT_BIT_SCALE));
+            Ok(out)
+        };
         Ok(Frame {
             width,
             height,
-            red: red.iter().map(|s| *s as u16 * EIGHT_BIT_SCALE).collect(),
-            green: green.iter().map(|s| *s as u16 * EIGHT_BIT_SCALE).collect(),
-            blue: blue.iter().map(|s| *s as u16 * EIGHT_BIT_SCALE).collect(),
+            red: lift_plane(red, "the red plane")?,
+            green: lift_plane(green, "the green plane")?,
+            blue: lift_plane(blue, "the blue plane")?,
         })
     }
 
@@ -1771,9 +1848,25 @@ pub fn measure_vectorscope(frame: &Frame, cells: usize, workers: usize) -> R<Vec
     if cells == 0 {
         return Err("A vectorscope grid needs at least one cell along one edge".into());
     }
+    if cells > MAX_VECTORSCOPE_CELLS {
+        return Err(format!(
+            "vectorscope_cells carries {cells}, which exceeds the maximum of \
+             {MAX_VECTORSCOPE_CELLS} cells along one edge"
+        ));
+    }
+    let grid_len = cells
+        .checked_mul(cells)
+        .ok_or_else(|| format!("A vectorscope grid of {cells} cells along one edge overflows"))?;
+    let band_count = row_bands(frame.height, workers).len();
+    let grid_bytes = u64::try_from(grid_len)
+        .ok()
+        .and_then(|n| n.checked_mul(std::mem::size_of::<u64>() as u64))
+        .and_then(|b| b.checked_mul(band_count.saturating_add(1) as u64))
+        .ok_or_else(|| format!("A vectorscope grid of {cells} cells along one edge overflows"))?;
+    let _lease = reserve_budget(grid_bytes)?;
     let width = frame.width;
-    let bands = measure_bands(frame.height, workers, |row_start, row_end| {
-        let mut counts = vec![0u64; cells * cells];
+    let bands = measure_bands(frame.height, workers, |row_start, row_end| -> R<BandChroma> {
+        let mut counts = try_zeroed_vec(grid_len, 0u64, "the vectorscope grid")?;
         let mut blue_total = 0.0f64;
         let mut red_total = 0.0f64;
         let mut peak = 0.0f64;
@@ -1799,23 +1892,24 @@ pub fn measure_vectorscope(frame: &Frame, cells: usize, workers: usize) -> R<Vec
                 count += 1;
             }
         }
-        BandChroma {
+        Ok(BandChroma {
             counts,
             blue_total,
             red_total,
             peak,
             outside,
             count,
-        }
+        })
     });
 
-    let mut counts = vec![0u64; cells * cells];
+    let mut counts = try_zeroed_vec(grid_len, 0u64, "the vectorscope grid")?;
     let mut blue_total = 0.0f64;
     let mut red_total = 0.0f64;
     let mut peak = 0.0f64;
     let mut outside = 0usize;
     let mut count = 0usize;
     for band in bands {
+        let band = band?;
         for (index, held) in band.counts.iter().enumerate() {
             counts[index] += held;
         }
@@ -1847,19 +1941,42 @@ pub fn measure_vectorscope(frame: &Frame, cells: usize, workers: usize) -> R<Vec
 
 /// Measures the histogram of a picture.
 ///
-/// `bins` is the number of bins along one axis and must be at least one. A
-/// caller that passes `LEVELS` counts every sample at its own level.
+/// `bins` is the number of bins along one axis and must be at least one and at
+/// most `MAX_HISTOGRAM_BINS` (`LEVELS`). A caller that passes `LEVELS` counts
+/// every sample at its own level.
 pub fn measure_histogram(frame: &Frame, bins: usize, workers: usize) -> R<Histogram> {
     if bins == 0 {
         return Err("A histogram needs at least one bin".into());
     }
-    let luma = frame.luma();
+    if bins > MAX_HISTOGRAM_BINS {
+        return Err(format!(
+            "histogram_bins carries {bins}, which exceeds the maximum of {MAX_HISTOGRAM_BINS} bins"
+        ));
+    }
+    let band_count = row_bands(frame.height, workers).len();
+    let luma_bytes = (frame.red.len() as u64).saturating_mul(std::mem::size_of::<u16>() as u64);
+    let working_bytes = u64::try_from(bins)
+        .ok()
+        .and_then(|n| n.checked_mul(std::mem::size_of::<u64>() as u64))
+        .and_then(|b| b.checked_mul(band_count.saturating_add(4) as u64))
+        .and_then(|b| b.checked_add(luma_bytes))
+        .ok_or_else(|| format!("A histogram of {bins} bins overflows memory accounting"))?;
+    let _lease = reserve_budget(working_bytes)?;
+    let mut luma = Vec::new();
+    luma.try_reserve_exact(frame.red.len())
+        .map_err(|error| format!("Could not allocate luma plane: {error}"))?;
+    for index in 0..frame.red.len() {
+        let value = LUMA_WEIGHTS[0] * unit(frame.red[index])
+            + LUMA_WEIGHTS[1] * unit(frame.green[index])
+            + LUMA_WEIGHTS[2] * unit(frame.blue[index]);
+        luma.push(sample_of(value));
+    }
     Ok(Histogram {
         bins,
-        red: measure_bins(&frame.red, frame.width, frame.height, bins, workers),
-        green: measure_bins(&frame.green, frame.width, frame.height, bins, workers),
-        blue: measure_bins(&frame.blue, frame.width, frame.height, bins, workers),
-        luma: measure_bins(&luma, frame.width, frame.height, bins, workers),
+        red: measure_bins(&frame.red, frame.width, frame.height, bins, workers)?,
+        green: measure_bins(&frame.green, frame.width, frame.height, bins, workers)?,
+        blue: measure_bins(&frame.blue, frame.width, frame.height, bins, workers)?,
+        luma: measure_bins(&luma, frame.width, frame.height, bins, workers)?,
     })
 }
 
@@ -2007,24 +2124,25 @@ fn measure_bins(
     height: usize,
     bins: usize,
     workers: usize,
-) -> Vec<u64> {
-    let bands = measure_bands(height, workers, |row_start, row_end| {
-        let mut counts = vec![0u64; bins];
+) -> R<Vec<u64>> {
+    let bands = measure_bands(height, workers, |row_start, row_end| -> R<Vec<u64>> {
+        let mut counts = try_zeroed_vec(bins, 0u64, "the histogram")?;
         for y in row_start..row_end {
             for x in 0..width {
-                let sample = plane[y * width + x] as usize;
-                counts[(sample * bins / LEVELS).min(bins - 1)] += 1;
+                let sample = plane[y * width + x] as u64;
+                let slot = ((sample * bins as u64) / LEVELS as u64) as usize;
+                counts[slot.min(bins - 1)] += 1;
             }
         }
-        counts
+        Ok(counts)
     });
-    let mut out = vec![0u64; bins];
+    let mut out = try_zeroed_vec(bins, 0u64, "the histogram")?;
     for band in bands {
-        for (index, held) in band.into_iter().enumerate() {
+        for (index, held) in band?.into_iter().enumerate() {
             out[index] += held;
         }
     }
-    out
+    Ok(out)
 }
 
 /// The measurements a set of level counts describes.
@@ -2150,4 +2268,1291 @@ impl GradingPipeline {
             None => Ok(keyed),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The operation the product exposes
+// ---------------------------------------------------------------------------
+
+/// The actions the operation answers.
+pub const ACTIONS: [&str; 3] = ["measure", "grade", "export_lut"];
+
+/// The scopes a request may name, together with the name that names all of
+/// them.
+const SCOPES: [&str; 5] = ["all", "parade", "waveform", "vectorscope", "histogram"];
+
+/// The channels a tone curve point may name.
+const CURVE_CHANNELS: [&str; 4] = ["luma", "red", "green", "blue"];
+
+/// The largest number of cells along one edge of the vectorscope grid.
+pub const MAX_VECTORSCOPE_CELLS: usize = 1024;
+
+/// The largest number of bins along one axis of the histogram: one bin per
+/// distinct sixteen bit level.
+pub const MAX_HISTOGRAM_BINS: usize = LEVELS;
+
+/// The largest number of samples along one edge of an exported cube table.
+pub const MAX_LUT_EDGE: usize = 256;
+
+/// The largest worker count a request may ask for.
+pub const MAX_WORKERS: usize = 1024;
+
+/// The cells along one edge of the vectorscope grid a request measures at
+/// when it names none. The grid belongs to the surface the plot is drawn on
+/// rather than to the picture, so the request supplies it; this is the count
+/// the operation works at when the request does not.
+const VECTORSCOPE_CELLS: usize = 32;
+
+/// The bins along one axis of the histogram a request counts at when it names
+/// none.
+const HISTOGRAM_BINS: usize = 256;
+
+/// The samples along one edge of the table an exported look up table carries
+/// when the request names none.
+const EXPORTED_TABLE_EDGE: usize = 33;
+
+/// Every field a request may carry across all actions.
+const FIELDS: [&str; 23] = [
+    "action",
+    "source",
+    "output",
+    "report",
+    "lut",
+    "lut_edge",
+    "lut_intensity",
+    "workers",
+    "scopes",
+    "vectorscope_cells",
+    "histogram_bins",
+    "shadow_red",
+    "shadow_green",
+    "shadow_blue",
+    "midtone_red",
+    "midtone_green",
+    "midtone_blue",
+    "highlight_red",
+    "highlight_green",
+    "highlight_blue",
+    "pivot",
+    "curve_points",
+    "keys",
+];
+
+/// Exact fields accepted by the `measure` action.
+const MEASURE_FIELDS: [&str; 7] = [
+    "action",
+    "source",
+    "report",
+    "workers",
+    "scopes",
+    "vectorscope_cells",
+    "histogram_bins",
+];
+
+/// Exact fields accepted by the `grade` action.
+const GRADE_FIELDS: [&str; 19] = [
+    "action",
+    "source",
+    "output",
+    "report",
+    "lut",
+    "lut_intensity",
+    "workers",
+    "shadow_red",
+    "shadow_green",
+    "shadow_blue",
+    "midtone_red",
+    "midtone_green",
+    "midtone_blue",
+    "highlight_red",
+    "highlight_green",
+    "highlight_blue",
+    "pivot",
+    "curve_points",
+    "keys",
+];
+
+/// Exact fields accepted by the `export_lut` action.
+const EXPORT_LUT_FIELDS: [&str; 17] = [
+    "action",
+    "output",
+    "report",
+    "lut_edge",
+    "workers",
+    "shadow_red",
+    "shadow_green",
+    "shadow_blue",
+    "midtone_red",
+    "midtone_green",
+    "midtone_blue",
+    "highlight_red",
+    "highlight_green",
+    "highlight_blue",
+    "pivot",
+    "curve_points",
+    "keys",
+];
+
+/// Exact fields allowed as saved defaults in `studio.json`.
+const DEFAULT_FIELDS: [&str; 18] = [
+    "scopes",
+    "vectorscope_cells",
+    "histogram_bins",
+    "lut_edge",
+    "lut_intensity",
+    "workers",
+    "shadow_red",
+    "shadow_green",
+    "shadow_blue",
+    "midtone_red",
+    "midtone_green",
+    "midtone_blue",
+    "highlight_red",
+    "highlight_green",
+    "highlight_blue",
+    "pivot",
+    "curve_points",
+    "keys",
+];
+
+/// Request-specific fields that must never be persisted as saved defaults.
+const REQUEST_ONLY_DEFAULT_FIELDS: [&str; 5] = ["action", "source", "output", "report", "lut"];
+
+/// Exact fields allowed on one curve point entry.
+const CURVE_POINT_FIELDS: [&str; 3] = ["channel", "position", "value"];
+
+/// Exact fields allowed on one HSL keyer entry.
+const KEY_FIELDS: [&str; 12] = [
+    "hue_low",
+    "hue_high",
+    "hue_softness",
+    "saturation_low",
+    "saturation_high",
+    "saturation_softness",
+    "luminance_low",
+    "luminance_high",
+    "luminance_softness",
+    "hue_turn",
+    "saturation",
+    "luminance",
+];
+
+/// Returns the exact allowlist of JSON fields for one action.
+pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
+    match action {
+        "measure" => Ok(&MEASURE_FIELDS),
+        "grade" => Ok(&GRADE_FIELDS),
+        "export_lut" => Ok(&EXPORT_LUT_FIELDS),
+        other => Err(format!(
+            "The request carries the action {other:?}, which is not one of {}",
+            ACTIONS.join(", ")
+        )),
+    }
+}
+
+/// Validates a `color_scopes` request strictly before defaults are merged or
+/// work is executed, returning the validated action name.
+pub fn validate_request(input: &Value) -> R<String> {
+    let map = input
+        .as_object()
+        .ok_or("The request is not a JSON object")?;
+    refuse_unknown_keys(map, &FIELDS, "The request", "the colour grading operation")?;
+
+    let action = match map.get("action") {
+        None => {
+            return Err(format!(
+                "The request carries no action, and the operation answers {}",
+                ACTIONS.join(", ")
+            ))
+        }
+        Some(Value::String(name)) if ACTIONS.contains(&name.as_str()) => name.clone(),
+        Some(value) => {
+            return Err(format!(
+                "The request carries the action {value}, which is not one of {}",
+                ACTIONS.join(", ")
+            ))
+        }
+    };
+
+    let allowed = allowed_fields_for_action(&action)?;
+    refuse_unknown_keys(
+        map,
+        allowed,
+        "The request",
+        &format!("action {action}"),
+    )?;
+
+    let _ = validate_workers(input)?;
+    let _ = write_path_of(input, "report")?;
+
+    match action.as_str() {
+        "measure" => {
+            let _ = path_of(input, "source")?;
+            let _ = scopes_of(input)?;
+            validate_vectorscope_cells(input)?;
+            validate_histogram_bins(input)?;
+        }
+        "grade" => {
+            let _ = path_of(input, "source")?;
+            if let Some(output) = write_path_of(input, "output")? {
+                validate_picture_output_path(&output)?;
+            }
+            let _ = path_of(input, "lut")?;
+            validate_lut_intensity(input)?;
+            validate_grading_controls(input)?;
+        }
+        "export_lut" => {
+            if let Some(output) = write_path_of(input, "output")? {
+                validate_cube_output_path(&output)?;
+            }
+            validate_lut_edge(input)?;
+            validate_grading_controls(input)?;
+        }
+        _ => unreachable!(),
+    }
+
+    Ok(action)
+}
+
+/// Validates saved `color_scopes` defaults before writing or loading
+/// `studio.json`, rejecting unknown, request-only, null, blank, wrong-type,
+/// and out-of-range fields.
+pub fn validate_defaults(input: &Value) -> R<()> {
+    let map = input
+        .as_object()
+        .ok_or("The saved defaults are not a JSON object")?;
+    for field in REQUEST_ONLY_DEFAULT_FIELDS {
+        if map.contains_key(field) {
+            return Err(format!(
+                "Provide {field} with the operation, not as a saved default"
+            ));
+        }
+    }
+    refuse_unknown_keys(
+        map,
+        &DEFAULT_FIELDS,
+        "The saved defaults",
+        "the colour grading operation",
+    )?;
+
+    let _ = validate_workers(input)?;
+    if map.contains_key("scopes") {
+        let _ = scopes_of(input)?;
+    }
+    validate_vectorscope_cells(input)?;
+    validate_histogram_bins(input)?;
+    validate_lut_edge(input)?;
+    validate_lut_intensity(input)?;
+    validate_grading_controls(input)?;
+    Ok(())
+}
+
+/// Runs one colour grading, look up table or scope request.
+///
+/// A request names the action it wants and the fields that action reads, and
+/// every field it carries must belong to that action. The answer carries what
+/// the operation actually did: the picture it measured or wrote, the worker
+/// count it worked at, and the measurements themselves.
+pub fn operation(input: &Value) -> R<Value> {
+    let action = validate_request(input)?;
+    let workers = worker_count(validate_workers(input)?);
+    match action.as_str() {
+        "grade" => grade(input, workers),
+        "export_lut" => export_lut(input, workers),
+        _ => measure(input, workers),
+    }
+}
+
+/// Refuses any key outside `allowed`, naming every offending key in sorted
+/// order.
+fn refuse_unknown_keys(
+    map: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    subject: &str,
+    target: &str,
+) -> R<()> {
+    let mut names = map
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !allowed.contains(key))
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return Ok(());
+    }
+    names.sort_unstable();
+    Err(format!(
+        "{subject} carries {}, which {target} does not read. It reads {}.",
+        names.join(", "),
+        allowed.join(", ")
+    ))
+}
+
+/// The non-empty text a request carries for a field, when it carries one.
+fn text_of(input: &Value, key: &str) -> R<Option<String>> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Err(format!("{key} carries null, which is not text")),
+        Some(Value::String(text)) => {
+            if text.trim().is_empty() {
+                return Err(format!("{key} carries empty text"));
+            }
+            if text.chars().any(char::is_control) {
+                return Err(format!("{key} carries a control character"));
+            }
+            Ok(Some(text.clone()))
+        }
+        Some(value) => Err(format!("{key} carries {value}, which is not text")),
+    }
+}
+
+/// The path a request carries for a field, when it carries one.
+fn path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
+    Ok(text_of(input, key)?.map(PathBuf::from))
+}
+
+/// The path a request must carry for a field.
+fn required_path(input: &Value, key: &str) -> R<PathBuf> {
+    path_of(input, key)?.ok_or_else(|| format!("The request carries no {key}"))
+}
+
+/// Refuses any parent-directory traversal (`..`) component in a destination
+/// path before any file is created or written.
+fn refuse_parent_traversal(path: &Path, key: &str) -> R<()> {
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+        || path
+            .to_str()
+            .is_some_and(|raw| raw.split(['/', '\\']).any(|segment| segment == ".."))
+    {
+        return Err(format!(
+            "{key} carries parent-directory traversal ('..'), which is refused: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The destination path a request carries for a write field, refusing `..`.
+fn write_path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
+    let Some(path) = path_of(input, key)? else {
+        return Ok(None);
+    };
+    refuse_parent_traversal(&path, key)?;
+    Ok(Some(path))
+}
+
+/// The destination path a request must carry for a write field, refusing `..`.
+fn required_write_path(input: &Value, key: &str) -> R<PathBuf> {
+    write_path_of(input, key)?.ok_or_else(|| format!("The request carries no {key}"))
+}
+
+/// Enforces an exact case-insensitive file extension on a destination path
+/// before any file is created or written.
+fn require_output_extension(path: &Path, expected: &str, format_description: &str) -> R<()> {
+    let raw = path.as_os_str().to_string_lossy();
+    if raw.ends_with(['/', '\\']) {
+        return Err(format!(
+            "output at {} names a directory rather than a .{expected} file",
+            path.display()
+        ));
+    }
+    match path.extension() {
+        Some(ext)
+            if ext
+                .to_str()
+                .is_some_and(|text| text.eq_ignore_ascii_case(expected)) =>
+        {
+            Ok(())
+        }
+        Some(ext) if !ext.is_empty() => Err(format!(
+            "output at {} has unsupported extension '.{}'; {format_description} require a .{expected} output path",
+            path.display(),
+            ext.to_string_lossy()
+        )),
+        _ => Err(format!(
+            "output at {} has no .{expected} file extension; {format_description} require a .{expected} output path",
+            path.display()
+        )),
+    }
+}
+
+/// Refuses parent-directory traversal and enforces `.ppm` (case-insensitive)
+/// on a graded picture destination path.
+fn validate_picture_output_path(path: &Path) -> R<()> {
+    refuse_parent_traversal(path, "output")?;
+    require_output_extension(path, "ppm", "graded pictures are written as P6 PPM bytes and")
+}
+
+/// Refuses parent-directory traversal and enforces `.cube` (case-insensitive)
+/// on an exported Cube LUT destination path.
+fn validate_cube_output_path(path: &Path) -> R<()> {
+    refuse_parent_traversal(path, "output")?;
+    require_output_extension(path, "cube", "exported LUT tables are written in Cube format and")
+}
+
+/// The finite number a request carries for a field, when it carries one.
+fn number_of(input: &Value, key: &str) -> R<Option<f64>> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Err(format!("{key} carries null, which is not a number")),
+        Some(Value::Number(value)) => {
+            let number = value
+                .as_f64()
+                .ok_or_else(|| format!("{key} carries {value}, which is not a finite number"))?;
+            if !number.is_finite() {
+                return Err(format!("{key} carries {number}, which is not a finite number"));
+            }
+            Ok(Some(number))
+        }
+        Some(value) => Err(format!("{key} carries {value}, which is not a number")),
+    }
+}
+
+/// The non-negative whole count a request carries for a field, when it carries
+/// one. Rejects floats, negative numbers, booleans, strings, and null.
+fn count_of(input: &Value, key: &str) -> R<Option<usize>> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Err(format!("{key} carries null, which is not a whole count")),
+        Some(Value::Number(value)) => {
+            let raw = value
+                .as_u64()
+                .ok_or_else(|| format!("{key} carries {value}, which is not a whole count"))?;
+            let count = usize::try_from(raw)
+                .map_err(|_| format!("{key} carries {raw}, which exceeds host address range"))?;
+            Ok(Some(count))
+        }
+        Some(value) => Err(format!("{key} carries {value}, which is not a whole count")),
+    }
+}
+
+fn validate_workers(input: &Value) -> R<usize> {
+    let workers = count_of(input, "workers")?.unwrap_or(0);
+    if workers > MAX_WORKERS {
+        return Err(format!(
+            "workers carries {workers}, which exceeds the maximum of {MAX_WORKERS} workers"
+        ));
+    }
+    Ok(workers)
+}
+
+fn validate_vectorscope_cells(input: &Value) -> R<usize> {
+    let cells = count_of(input, "vectorscope_cells")?.unwrap_or(VECTORSCOPE_CELLS);
+    if cells == 0 {
+        return Err("A vectorscope grid needs at least one cell along one edge".into());
+    }
+    if cells > MAX_VECTORSCOPE_CELLS {
+        return Err(format!(
+            "vectorscope_cells carries {cells}, which exceeds the maximum of \
+             {MAX_VECTORSCOPE_CELLS} cells along one edge"
+        ));
+    }
+    cells
+        .checked_mul(cells)
+        .ok_or_else(|| format!("A vectorscope grid of {cells} cells along one edge overflows"))?;
+    Ok(cells)
+}
+
+fn validate_histogram_bins(input: &Value) -> R<usize> {
+    let bins = count_of(input, "histogram_bins")?.unwrap_or(HISTOGRAM_BINS);
+    if bins == 0 {
+        return Err("A histogram needs at least one bin".into());
+    }
+    if bins > MAX_HISTOGRAM_BINS {
+        return Err(format!(
+            "histogram_bins carries {bins}, which exceeds the maximum of {MAX_HISTOGRAM_BINS} bins"
+        ));
+    }
+    Ok(bins)
+}
+
+fn validate_lut_edge(input: &Value) -> R<usize> {
+    let edge = count_of(input, "lut_edge")?.unwrap_or(EXPORTED_TABLE_EDGE);
+    if edge < 2 {
+        return Err(format!(
+            "An exported table carries {edge} samples along one edge and needs at least two to \
+             describe a range"
+        ));
+    }
+    if edge > MAX_LUT_EDGE {
+        return Err(format!(
+            "lut_edge carries {edge}, which exceeds the maximum of {MAX_LUT_EDGE} samples along \
+             one edge"
+        ));
+    }
+    edge.checked_mul(edge)
+        .and_then(|sq| sq.checked_mul(edge))
+        .ok_or_else(|| format!("An exported table of {edge} samples along one edge overflows"))?;
+    Ok(edge)
+}
+
+fn validate_lut_intensity(input: &Value) -> R<f64> {
+    let intensity = number_of(input, "lut_intensity")?.unwrap_or(1.0);
+    if !(0.0..=1.0).contains(&intensity) {
+        return Err(format!(
+            "The table strength carries {intensity}, which is not a part of the picture"
+        ));
+    }
+    Ok(intensity)
+}
+
+fn validate_grading_controls(input: &Value) -> R<GradingPipeline> {
+    let pipeline = pipeline_of(input)?;
+    let _ = pipeline.grade.channels()?;
+    for (index, key) in pipeline.keys.keys.iter().enumerate() {
+        for (name, value) in [
+            ("the hue turn", key.correction.hue_turn),
+            ("the saturation factor", key.correction.saturation),
+            ("the luminance factor", key.correction.luminance),
+        ] {
+            if !value.is_finite() {
+                return Err(format!(
+                    "Key {index} carries {value} for {name}, which is not a number"
+                ));
+            }
+        }
+        if key.correction.saturation < 0.0 || key.correction.luminance < 0.0 {
+            return Err(format!(
+                "Key {index} carries a negative factor, which turns the colour into its \
+                 opposite rather than scaling it"
+            ));
+        }
+    }
+    Ok(pipeline)
+}
+
+/// The scopes a request asks to be measured, as one flag per scope.
+fn scopes_of(input: &Value) -> R<[bool; 4]> {
+    let asked = match input.get("scopes") {
+        None => "all".to_owned(),
+        Some(Value::Null) => return Err("scopes carries null, which is not text".into()),
+        Some(Value::String(text)) => {
+            if !SCOPES.contains(&text.as_str()) {
+                return Err(format!(
+                    "The request asks for the scope {text}, which is not one of {}",
+                    SCOPES.join(", ")
+                ));
+            }
+            text.clone()
+        }
+        Some(value) => return Err(format!("scopes carries {value}, which is not text")),
+    };
+    Ok(match asked.as_str() {
+        "parade" => [true, false, false, false],
+        "waveform" => [false, true, false, false],
+        "vectorscope" => [false, false, true, false],
+        "histogram" => [false, false, false, true],
+        _ => [true, true, true, true],
+    })
+}
+
+/// One wheel of a request.
+///
+/// A wheel that names any of its three channels is read, and a channel the
+/// request does not name keeps the value the wheel itself holds when it
+/// carries nothing, which is the neutral that leaves that channel alone. A
+/// wheel no channel of names is absent, and the grading leaves it alone.
+fn wheel_of(input: &Value, red: &str, green: &str, blue: &str) -> R<Option<Wheel>> {
+    let r = number_of(input, red)?;
+    let g = number_of(input, green)?;
+    let b = number_of(input, blue)?;
+    if r.is_none() && g.is_none() && b.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Wheel::new(
+        r.unwrap_or(0.0),
+        g.unwrap_or(0.0),
+        b.unwrap_or(0.0),
+    )))
+}
+
+/// The three-way grading a request asks for.
+fn grade_of(input: &Value) -> R<Grade> {
+    let mut grade = Grade::neutral();
+    if let Some(wheel) = wheel_of(input, "shadow_red", "shadow_green", "shadow_blue")? {
+        grade.lift = wheel;
+    }
+    if let Some(wheel) = wheel_of(input, "midtone_red", "midtone_green", "midtone_blue")? {
+        grade.gamma = wheel;
+    }
+    if let Some(wheel) = wheel_of(input, "highlight_red", "highlight_green", "highlight_blue")? {
+        grade.gain = wheel;
+    }
+    if let Some(pivot) = number_of(input, "pivot")? {
+        grade.pivot = pivot;
+    }
+    Ok(grade)
+}
+
+/// The tone curves a request asks for.
+///
+/// The points of every curve travel in one list, and each point names the
+/// channel it belongs to. A channel the list carries nothing for keeps the
+/// curve that leaves it alone.
+fn tone_of(input: &Value) -> R<ToneMaps> {
+    let rows = match input.get("curve_points") {
+        None => return Ok(ToneMaps::neutral()),
+        Some(Value::Array(rows)) => rows,
+        Some(value) => return Err(format!("curve_points carries {value}, which is not a list")),
+    };
+    let mut grouped: [Vec<CurvePoint>; 4] = Default::default();
+    for (position, row) in rows.iter().enumerate() {
+        let object = row
+            .as_object()
+            .ok_or_else(|| format!("The curve point at position {position} is not an object"))?;
+        refuse_unknown_keys(
+            object,
+            &CURVE_POINT_FIELDS,
+            &format!("The curve point at position {position}"),
+            "a curve point",
+        )?;
+        let channel = match object.get("channel") {
+            None => {
+                return Err(format!(
+                    "The curve point at position {position} carries no channel"
+                ))
+            }
+            Some(Value::String(name)) => name.as_str(),
+            Some(value) => {
+                return Err(format!(
+                    "The curve point at position {position} carries channel as {value}, which is \
+                     not text"
+                ))
+            }
+        };
+        let slot = CURVE_CHANNELS
+            .iter()
+            .position(|name| *name == channel)
+            .ok_or_else(|| {
+                format!(
+                    "The curve point at position {position} names the channel {channel}, which \
+                     is not one of {}",
+                    CURVE_CHANNELS.join(", ")
+                )
+            })?;
+        let at = |key: &str| -> R<f64> {
+            match object.get(key) {
+                None => Err(format!(
+                    "The curve point at position {position} carries no {key}"
+                )),
+                Some(Value::Null) => Err(format!(
+                    "The curve point at position {position} carries null for {key}"
+                )),
+                Some(Value::Number(value)) => {
+                    let number = value.as_f64().ok_or_else(|| {
+                        format!(
+                            "The curve point at position {position} carries {key}, which is not \
+                             a finite number"
+                        )
+                    })?;
+                    if !number.is_finite() {
+                        return Err(format!(
+                            "The curve point at position {position} carries {key}, which is not \
+                             a finite number"
+                        ));
+                    }
+                    Ok(number)
+                }
+                Some(_) => Err(format!(
+                    "The curve point at position {position} carries {key}, which is not a number"
+                )),
+            }
+        };
+        grouped[slot].push(CurvePoint {
+            position: at("position")?,
+            value: at("value")?,
+        });
+    }
+    let mut tone = ToneMaps::neutral();
+    let curves = [&mut tone.luma, &mut tone.red, &mut tone.green, &mut tone.blue];
+    for (slot, curve) in curves.into_iter().enumerate() {
+        if !grouped[slot].is_empty() {
+            *curve = ToneCurve::through(std::mem::take(&mut grouped[slot]))?;
+        }
+    }
+    Ok(tone)
+}
+
+/// The keys a request asks for.
+///
+/// Every field of a key is optional and takes the value the engine itself
+/// treats as neutral, so a key that names nothing holds every colour and
+/// leaves it alone. Unknown keys, null values, wrong types, and out-of-range
+/// parameters are refused.
+fn keys_of(input: &Value) -> R<Keyer> {
+    let rows = match input.get("keys") {
+        None => return Ok(Keyer::new(Vec::new())),
+        Some(Value::Array(rows)) => rows,
+        Some(value) => return Err(format!("keys carries {value}, which is not a list")),
+    };
+    let mut keys = Vec::with_capacity(rows.len());
+    for (position, row) in rows.iter().enumerate() {
+        let object = row
+            .as_object()
+            .ok_or_else(|| format!("The key at position {position} is not an object"))?;
+        refuse_unknown_keys(
+            object,
+            &KEY_FIELDS,
+            &format!("The key at position {position}"),
+            "a key",
+        )?;
+        let number = |key: &str| -> R<Option<f64>> {
+            match object.get(key) {
+                None => Ok(None),
+                Some(Value::Null) => Err(format!(
+                    "The key at position {position} carries null for {key}"
+                )),
+                Some(Value::Number(value)) => {
+                    let parsed = value.as_f64().ok_or_else(|| {
+                        format!(
+                            "The key at position {position} carries {key} as {value}, which is \
+                             not a finite number"
+                        )
+                    })?;
+                    if !parsed.is_finite() {
+                        return Err(format!(
+                            "The key at position {position} carries {key} as {parsed}, which is \
+                             not a finite number"
+                        ));
+                    }
+                    Ok(Some(parsed))
+                }
+                Some(value) => Err(format!(
+                    "The key at position {position} carries {key} as {value}, which is not a \
+                     number"
+                )),
+            }
+        };
+        let mut range = HslRange::everything();
+        for (field, slot) in [
+            ("hue_low", &mut range.hue_low),
+            ("hue_high", &mut range.hue_high),
+            ("hue_softness", &mut range.hue_softness),
+            ("saturation_low", &mut range.saturation_low),
+            ("saturation_high", &mut range.saturation_high),
+            ("saturation_softness", &mut range.saturation_softness),
+            ("luminance_low", &mut range.luminance_low),
+            ("luminance_high", &mut range.luminance_high),
+            ("luminance_softness", &mut range.luminance_softness),
+        ] {
+            if let Some(value) = number(field)? {
+                *slot = value;
+            }
+        }
+        for (field, value) in [
+            ("hue_softness", range.hue_softness),
+            ("saturation_softness", range.saturation_softness),
+            ("luminance_softness", range.luminance_softness),
+        ] {
+            if value < 0.0 {
+                return Err(format!(
+                    "The key at position {position} carries negative {field} ({value})"
+                ));
+            }
+        }
+        for (field, value) in [
+            ("saturation_low", range.saturation_low),
+            ("saturation_high", range.saturation_high),
+            ("luminance_low", range.luminance_low),
+            ("luminance_high", range.luminance_high),
+        ] {
+            if !(0.0..=1.0).contains(&value) {
+                return Err(format!(
+                    "The key at position {position} carries {field} ({value}), which is outside \
+                     the unit range"
+                ));
+            }
+        }
+        if range.saturation_low > range.saturation_high {
+            return Err(format!(
+                "The key at position {position} carries saturation_low ({}) above \
+                 saturation_high ({})",
+                range.saturation_low, range.saturation_high
+            ));
+        }
+        if range.luminance_low > range.luminance_high {
+            return Err(format!(
+                "The key at position {position} carries luminance_low ({}) above \
+                 luminance_high ({})",
+                range.luminance_low, range.luminance_high
+            ));
+        }
+        let mut correction = KeyCorrection::neutral();
+        for (field, slot) in [
+            ("hue_turn", &mut correction.hue_turn),
+            ("saturation", &mut correction.saturation),
+            ("luminance", &mut correction.luminance),
+        ] {
+            if let Some(value) = number(field)? {
+                *slot = value;
+            }
+        }
+        keys.push(Key { range, correction });
+    }
+    Ok(Keyer::new(keys))
+}
+
+/// The grading a request asks the engine to run, with no table in it.
+///
+/// The table travels beside the grading rather than inside it, because the
+/// strength a request asks a table to carry is not a part of the grading
+/// itself.
+fn pipeline_of(input: &Value) -> R<GradingPipeline> {
+    let mut pipeline = GradingPipeline::neutral();
+    pipeline.grade = grade_of(input)?;
+    pipeline.tone = tone_of(input)?;
+    pipeline.keys = keys_of(input)?;
+    Ok(pipeline)
+}
+
+/// The cube table a request asks to be mapped through, when it names one.
+fn table_of(input: &Value) -> R<Option<CubeLut>> {
+    Ok(match path_of(input, "lut")? {
+        None => None,
+        Some(path) => Some(CubeLut::read(&path)?),
+    })
+}
+
+/// Carries a picture part of the way toward the picture a table produced.
+fn blend(source: &Frame, mapped: &Frame, intensity: f64) -> Frame {
+    let mix = |from: u16, to: u16| sample_of(unit(from) + (unit(to) - unit(from)) * intensity);
+    Frame {
+        width: source.width,
+        height: source.height,
+        red: source
+            .red
+            .iter()
+            .zip(&mapped.red)
+            .map(|(from, to)| mix(*from, *to))
+            .collect(),
+        green: source
+            .green
+            .iter()
+            .zip(&mapped.green)
+            .map(|(from, to)| mix(*from, *to))
+            .collect(),
+        blue: source
+            .blue
+            .iter()
+            .zip(&mapped.blue)
+            .map(|(from, to)| mix(*from, *to))
+            .collect(),
+    }
+}
+
+/// Reads a picture from a file in the plain sample format.
+///
+/// The reader takes the format the product's own pictures travel in: the
+/// magic number, the width, the height, the eight bit peak, one whitespace
+/// character and then the samples themselves, red first at every pixel. A
+/// comment line in the header is passed over.
+fn read_picture(path: &Path) -> R<Frame> {
+    let file_len = std::fs::metadata(path)
+        .map_err(|error| format!("The picture at {} could not be read: {error}", path.display()))?
+        .len();
+    let _file_lease = reserve_budget(file_len)?;
+    let bytes = std::fs::read(path).map_err(|error| {
+        format!("The picture at {} could not be read: {error}", path.display())
+    })?;
+    let mut at = 0usize;
+    let token = |at: &mut usize| -> R<String> {
+        while *at < bytes.len() {
+            let byte = bytes[*at];
+            if byte == b'#' {
+                while *at < bytes.len() && bytes[*at] != b'\n' {
+                    *at += 1;
+                }
+            } else if byte.is_ascii_whitespace() {
+                *at += 1;
+            } else {
+                break;
+            }
+        }
+        let start = *at;
+        while *at < bytes.len() && !bytes[*at].is_ascii_whitespace() {
+            *at += 1;
+        }
+        if start == *at {
+            return Err("The picture header ends before it names the picture".into());
+        }
+        String::from_utf8(bytes[start..*at].to_vec())
+            .map_err(|error| format!("The picture header carries text that is not text: {error}"))
+    };
+    let magic = token(&mut at)?;
+    if magic != "P6" {
+        return Err(format!(
+            "The picture at {} carries the magic number {magic}, and this operation reads the \
+             plain sample format P6",
+            path.display()
+        ));
+    }
+    let count = |what: &str, token: &str| -> R<usize> {
+        token
+            .parse::<usize>()
+            .map_err(|_| format!("The picture header carries {token} where {what} belongs"))
+    };
+    let width = count("the width", &token(&mut at)?)?;
+    let height = count("the height", &token(&mut at)?)?;
+    let peak = count("the peak", &token(&mut at)?)?;
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "The picture at {} carries a picture with no samples",
+            path.display()
+        ));
+    }
+    if peak != EIGHT_BIT_LEVELS - 1 {
+        return Err(format!(
+            "The picture at {} carries a peak of {peak}, and this operation reads a picture at \
+             the eight bit peak of {}",
+            path.display(),
+            EIGHT_BIT_LEVELS - 1
+        ));
+    }
+    if bytes.get(at).is_none_or(|byte| !byte.is_ascii_whitespace()) {
+        return Err(format!(
+            "The picture at {} carries no separator between its header and its samples",
+            path.display()
+        ));
+    }
+    at += 1;
+    let need = width
+        .checked_mul(height)
+        .ok_or_else(|| format!("The picture at {} overflows host geometry", path.display()))?;
+    let need_bytes = need
+        .checked_mul(3)
+        .ok_or_else(|| format!("The picture at {} overflows host byte length", path.display()))?;
+    if bytes.len() - at != need_bytes {
+        return Err(format!(
+            "The picture at {} carries {} samples and holds room for {}",
+            path.display(),
+            (bytes.len() - at) / 3,
+            need
+        ));
+    }
+    let (mut red, mut green, mut blue) = (
+        try_zeroed_vec(need, 0u8, "the eight-bit red plane")?,
+        try_zeroed_vec(need, 0u8, "the eight-bit green plane")?,
+        try_zeroed_vec(need, 0u8, "the eight-bit blue plane")?,
+    );
+    for index in 0..need {
+        red[index] = bytes[at + index * 3];
+        green[index] = bytes[at + index * 3 + 1];
+        blue[index] = bytes[at + index * 3 + 2];
+    }
+    Frame::from_eight_bit(width, height, &red, &green, &blue)
+}
+
+/// Writes a picture to a file in the plain sample format.
+pub(crate) fn write_picture(path: &Path, frame: &Frame) -> R<()> {
+    validate_picture_output_path(path)?;
+    let (red, green, blue) = frame.to_eight_bit();
+    let mut bytes = Vec::with_capacity(frame.width * frame.height * 3 + 32);
+    bytes.extend_from_slice(
+        format!("P6\n{} {}\n255\n", frame.width, frame.height).as_bytes(),
+    );
+    for index in 0..frame.width * frame.height {
+        bytes.push(red[index]);
+        bytes.push(green[index]);
+        bytes.push(blue[index]);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            format!("The picture at {} could not be created: {error}", path.display())
+        })?
+        .write_all(&bytes)
+        .map_err(|error| {
+            format!("The picture at {} could not be written: {error}", path.display())
+        })
+}
+
+/// Writes a cube table to a file in the standard table format.
+pub(crate) fn write_cube(path: &Path, table: &CubeLut) -> R<()> {
+    validate_cube_output_path(path)?;
+    let mut text = String::new();
+    if let Some(title) = &table.title {
+        text.push_str(&format!("TITLE \"{}\"\n", title.replace('"', "'")));
+    }
+    if let Some(curve) = &table.one_dimensional {
+        text.push_str(&format!("LUT_1D_SIZE {}\n", curve.size));
+        for sample in &curve.samples {
+            text.push_str(&format!("{} {} {}\n", sample[0], sample[1], sample[2]));
+        }
+    }
+    text.push_str(&format!("LUT_3D_SIZE {}\n", table.size));
+    for sample in &table.samples {
+        text.push_str(&format!("{} {} {}\n", sample[0], sample[1], sample[2]));
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            format!("The table at {} could not be created: {error}", path.display())
+        })?
+        .write_all(text.as_bytes())
+        .map_err(|error| {
+            format!("The table at {} could not be written: {error}", path.display())
+        })
+}
+
+/// A picture that carries every sample of a table grid of the given edge.
+///
+/// The samples sit at the places the grid holds them at, so a picture that
+/// passes through the grading and is read back gives the table the grading
+/// produces at every one of them.
+fn probe_frame(edge: usize) -> R<Frame> {
+    let width = edge
+        .checked_mul(edge)
+        .ok_or_else(|| format!("An exported table of {edge} samples along one edge overflows"))?;
+    let mut frame = Frame::new(width, edge)?;
+    let span = edge - 1;
+    let place = |index: usize| -> u16 { (PEAK as usize * index / span) as u16 };
+    for blue in 0..edge {
+        for green in 0..edge {
+            for red in 0..edge {
+                frame.set(
+                    green * edge + red,
+                    blue,
+                    [place(red), place(green), place(blue)],
+                );
+            }
+        }
+    }
+    Ok(frame)
+}
+
+/// Writes the result of a request to the report file it names.
+fn write_report(input: &Value, result: &Value) -> R<()> {
+    let Some(path) = write_path_of(input, "report")? else {
+        return Ok(());
+    };
+    let text = serde_json::to_string_pretty(result)
+        .map_err(|error| format!("The result could not be serialized: {error}"))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| {
+            format!("The report at {} could not be created: {error}", path.display())
+        })?
+        .write_all(text.as_bytes())
+        .map_err(|error| {
+            format!("The report at {} could not be written: {error}", path.display())
+        })
+}
+
+/// The measurements of one set of samples, as JSON.
+fn statistics_json(statistics: &ScopeStatistics) -> Value {
+    json!({
+        "count": statistics.count,
+        "low": statistics.low,
+        "high": statistics.high,
+        "mean": statistics.mean,
+        "median": statistics.median,
+        "below": statistics.below,
+        "above": statistics.above,
+    })
+}
+
+/// The trace of one column, as JSON.
+fn trace_json(trace: &ColumnTrace) -> Value {
+    json!({
+        "column": trace.column,
+        "low": trace.low,
+        "high": trace.high,
+        "mean": trace.mean,
+    })
+}
+
+/// Measures the scopes of a picture and changes nothing.
+fn measure(input: &Value, workers: usize) -> R<Value> {
+    let _ = write_path_of(input, "report")?;
+    let source = required_path(input, "source")?;
+    let wanted = scopes_of(input)?;
+    let cells = validate_vectorscope_cells(input)?;
+    let bins = validate_histogram_bins(input)?;
+    let frame = read_picture(&source)?;
+    let _frame_lease = reserve_budget(frame_resident_bytes(&frame))?;
+    let band_count = row_bands(frame.height, workers).len() as u64;
+    let plane_scope_bytes = ((LEVELS as u64)
+        .saturating_mul(std::mem::size_of::<u64>() as u64)
+        .saturating_add((frame.width as u64).saturating_mul(32)))
+    .saturating_mul(band_count.saturating_add(1));
+    let mut scopes = serde_json::Map::new();
+    if wanted[0] {
+        let _parade_lease = reserve_budget(plane_scope_bytes)?;
+        let parade = measure_parade(&frame, workers);
+        scopes.insert(
+            "parade".into(),
+            json!({
+                "red": {
+                    "statistics": statistics_json(&parade.red.statistics),
+                    "traces": parade.red.traces.iter().map(trace_json).collect::<Vec<_>>(),
+                },
+                "green": {
+                    "statistics": statistics_json(&parade.green.statistics),
+                    "traces": parade.green.traces.iter().map(trace_json).collect::<Vec<_>>(),
+                },
+                "blue": {
+                    "statistics": statistics_json(&parade.blue.statistics),
+                    "traces": parade.blue.traces.iter().map(trace_json).collect::<Vec<_>>(),
+                },
+            }),
+        );
+    }
+    if wanted[1] {
+        let luma_bytes = (frame.red.len() as u64).saturating_mul(std::mem::size_of::<u16>() as u64);
+        let _waveform_lease = reserve_budget(plane_scope_bytes.saturating_add(luma_bytes))?;
+        let waveform = measure_waveform(&frame, workers);
+        scopes.insert(
+            "waveform".into(),
+            json!({
+                "statistics": statistics_json(&waveform.statistics),
+                "traces": waveform.traces.iter().map(trace_json).collect::<Vec<_>>(),
+            }),
+        );
+    }
+    if wanted[2] {
+        let vectorscope = measure_vectorscope(&frame, cells, workers)?;
+        scopes.insert(
+            "vectorscope".into(),
+            json!({
+                "cells": vectorscope.cells,
+                "counts": vectorscope.counts,
+                "statistics": {
+                    "count": vectorscope.statistics.count,
+                    "hue": vectorscope.statistics.hue,
+                    "chroma": vectorscope.statistics.chroma,
+                    "peak": vectorscope.statistics.peak,
+                    "outside": vectorscope.statistics.outside,
+                },
+            }),
+        );
+    }
+    if wanted[3] {
+        let histogram = measure_histogram(&frame, bins, workers)?;
+        scopes.insert(
+            "histogram".into(),
+            json!({
+                "bins": histogram.bins,
+                "red": histogram.red,
+                "green": histogram.green,
+                "blue": histogram.blue,
+                "luma": histogram.luma,
+            }),
+        );
+    }
+    let result = json!({
+        "action": "measure",
+        "source": source,
+        "width": frame.width,
+        "height": frame.height,
+        "frames": 1,
+        "workers": workers,
+        "scopes": Value::Object(scopes),
+    });
+    write_report(input, &result)?;
+    Ok(result)
+}
+
+/// Grades a picture, maps it through a table when the request names one, and
+/// writes the result.
+fn grade(input: &Value, workers: usize) -> R<Value> {
+    let source = required_path(input, "source")?;
+    let output = required_write_path(input, "output")?;
+    validate_picture_output_path(&output)?;
+    let report = write_path_of(input, "report")?;
+    if source == output {
+        return Err("The source and the output are the same file".into());
+    }
+    if report.as_deref() == Some(output.as_path()) {
+        return Err("The report and the output are the same file".into());
+    }
+    let intensity = validate_lut_intensity(input)?;
+    let pipeline = validate_grading_controls(input)?;
+    let table = table_of(input)?;
+    let frame = read_picture(&source)?;
+    let working_bytes = frame_resident_bytes(&frame)
+        .saturating_mul(3)
+        .saturating_add((frame.red.len() as u64).saturating_mul(3));
+    let _grade_lease = reserve_budget(working_bytes)?;
+    let graded = pipeline.apply(&frame, workers)?;
+    let graded = match table {
+        Some(table) => {
+            let mapped = table.apply(&graded, workers)?;
+            if intensity >= 1.0 {
+                mapped
+            } else {
+                blend(&graded, &mapped, intensity)
+            }
+        }
+        None => graded,
+    };
+    write_picture(&output, &graded)?;
+    let result = json!({
+        "action": "grade",
+        "source": source,
+        "output": output,
+        "width": graded.width,
+        "height": graded.height,
+        "frames": 1,
+        "lut": path_of(input, "lut")?,
+        "lut_intensity": intensity,
+        "workers": workers,
+    });
+    write_report(input, &result)?;
+    Ok(result)
+}
+
+/// Bakes a grading into a cube table by carrying every sample of a table grid
+/// through it, and writes the table.
+fn export_lut(input: &Value, workers: usize) -> R<Value> {
+    let output = required_write_path(input, "output")?;
+    validate_cube_output_path(&output)?;
+    let report = write_path_of(input, "report")?;
+    if report.as_deref() == Some(output.as_path()) {
+        return Err("The report and the output are the same file".into());
+    }
+    let edge = validate_lut_edge(input)?;
+    let samples_count = edge
+        .checked_mul(edge)
+        .and_then(|sq| sq.checked_mul(edge))
+        .ok_or_else(|| format!("An exported table of {edge} samples along one edge overflows"))?;
+    let working_bytes = (samples_count as u64).saturating_mul(72);
+    let _lut_lease = reserve_budget(working_bytes)?;
+    let pipeline = validate_grading_controls(input)?;
+    let baked = pipeline.apply(&probe_frame(edge)?, workers)?;
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(samples_count)
+        .map_err(|error| format!("Could not allocate cube LUT grid: {error}"))?;
+    for index in 0..samples_count {
+        let red = index % edge;
+        let green = (index / edge) % edge;
+        let blue = index / (edge * edge);
+        let mapped = baked.sample(green * edge + red, blue);
+        samples.push([unit(mapped[0]), unit(mapped[1]), unit(mapped[2])]);
+    }
+    let table = CubeLut {
+        title: None,
+        size: edge,
+        samples,
+        one_dimensional: None,
+        domain_low: [0.0; 3],
+        domain_high: [1.0; 3],
+    };
+    write_cube(&output, &table)?;
+    let result = json!({
+        "action": "export_lut",
+        "output": output,
+        "lut_edge": table.size,
+        "samples": table.samples.len(),
+        "workers": workers,
+    });
+    write_report(input, &result)?;
+    Ok(result)
 }
