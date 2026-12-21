@@ -4464,6 +4464,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "tape_audio_repair" => Some("tape_audio."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -4568,6 +4569,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
+        "tape_audio_repair" => tape_audio::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

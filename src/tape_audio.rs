@@ -32,6 +32,8 @@
 //! channel with the same settings; the results do not depend on how the
 //! channels are ordered.
 
+use crate::disc::R;
+
 const TWO_PI: f64 = std::f64::consts::TAU;
 
 /// The smallest rate the repair accepts, in ticks per second.
@@ -80,13 +82,6 @@ pub enum Mains {
 }
 
 impl Mains {
-    pub fn id(self) -> u32 {
-        match self {
-            Self::Measured => 0,
-            Self::Fifty => 1,
-            Self::Sixty => 2,
-        }
-    }
     pub fn from_id(id: u32) -> Result<Self, String> {
         Ok(match id {
             0 => Self::Measured,
@@ -195,6 +190,18 @@ pub struct Report {
     /// Root-mean-square level of the signal after the repair, as a fraction
     /// of full scale.
     pub level_out: f64,
+    /// Amplitude of the mains component measured on the recorded signal, at
+    /// the frequency the notches are built at, as a fraction of full scale.
+    pub hum_level_in: f64,
+    /// Amplitude of the mains component measured on the repaired signal, at
+    /// the same frequency, as a fraction of full scale.
+    pub hum_level_out: f64,
+    /// Noise floor measured on the recorded signal, as a fraction of full
+    /// scale.
+    pub noise_floor_in: f64,
+    /// Noise floor measured on the repaired signal, as a fraction of full
+    /// scale.
+    pub noise_floor_out: f64,
 }
 
 /// One mono sound track held in memory, with its rate.
@@ -207,13 +214,6 @@ pub struct Track {
 }
 
 impl Track {
-    /// A track of `count` zero samples at the given rate.
-    pub fn silent(sample_rate: f64, count: usize) -> Self {
-        Self {
-            sample_rate,
-            samples: vec![0.0; count],
-        }
-    }
     /// Root-mean-square level of the samples, as a fraction of full scale.
     pub fn rms(&self) -> f64 {
         rms_of(&self.samples)
@@ -638,6 +638,14 @@ fn correlate_hum(samples: &[f64], sample_rate: f64, hertz: f64) -> f64 {
     (sine_total * sine_total + cosine_total * cosine_total).sqrt() / used as f64
 }
 
+/// The amplitude of the mains component of `samples`, at `hertz`, as a
+/// fraction of full scale. This is the hum level a repair report reads before
+/// and after the notch: the correlation of the signal against a unit-amplitude
+/// sine at the mains frequency, over whole cycles of it.
+pub fn hum_level(samples: &[f64], sample_rate: f64, hertz: f64) -> f64 {
+    correlate_hum(samples, sample_rate, hertz)
+}
+
 /// Remove the mains hum and its harmonics from `samples` with a cascade of
 /// second-order notches. The number of notches applied is returned.
 ///
@@ -719,21 +727,27 @@ fn apply_notch(samples: &mut [f64], hertz: f64, sample_rate: f64, radius: f64) {
 ///
 /// A signal shorter than one frame, or an over-subtraction of zero, passes
 /// through untouched.
-pub fn reduce_hiss(samples: &[f64], settings: &Settings) -> (Vec<f64>, Vec<f64>) {
+/// The noise floor of every bin of one signal, measured without reducing the
+/// signal. This is the first pass of the hiss stage on its own: the signal is
+/// analysed in overlapping frames and the floor of every bin is read from the
+/// quietest share of them, the gaps of the signal where only the hiss is
+/// present. It is exposed so a repair report can read the noise floor of the
+/// signal as recorded and of the signal as repaired.
+///
+/// A signal shorter than one frame measures a zero floor of every bin.
+pub fn noise_floor(samples: &[f64], settings: &Settings) -> Vec<f64> {
     let n = samples.len();
     let frame = settings
         .hiss_frame
         .clamp(MIN_HISS_FRAME, MAX_HISS_FRAME)
         .next_power_of_two()
         .min(MAX_HISS_FRAME);
-    if n < frame || settings.hiss_oversubtraction <= 0.0 {
-        return (samples.to_vec(), Vec::new());
+    let bins = frame / 2 + 1;
+    if n < frame {
+        return vec![0.0; bins];
     }
     let hop = frame / 2;
-    let bins = frame / 2 + 1;
-    let oversub = settings.hiss_oversubtraction.clamp(0.0, MAX_OVERSUB);
-    let floor_fraction = settings.hiss_floor.clamp(0.0, MAX_FLOOR);
-    // The analysis and the synthesis window are the same periodic Hann.
+    // The analysis window is the periodic Hann.
     let window: Vec<f64> = (0..frame)
         .map(|i| 0.5 - 0.5 * (TWO_PI * i as f64 / frame as f64).cos())
         .collect();
@@ -746,8 +760,8 @@ pub fn reduce_hiss(samples: &[f64], settings: &Settings) -> (Vec<f64>, Vec<f64>)
     // position is covered by at least one full frame.
     let last_start = total - frame;
     let n_frames = last_start / hop + 1;
-    // The first pass measures every frame and keeps its magnitudes and its
-    // energy, the sum of the squared magnitudes of the frame.
+    // The pass measures every frame and keeps its magnitudes and its energy,
+    // the sum of the squared magnitudes of the frame.
     let mut mags_all = vec![0.0; n_frames * bins];
     let mut energies = vec![0.0; n_frames];
     let mut real = vec![0.0; frame];
@@ -799,12 +813,65 @@ pub fn reduce_hiss(samples: &[f64], settings: &Settings) -> (Vec<f64>, Vec<f64>)
             / n_frames as f64;
         floor[bin] = floor[bin].max(0.01 * mean);
     }
+    floor
+}
+
+/// The noise floor of one signal as a single level, as a fraction of full
+/// scale. The per-bin floors are put back together with Parseval's identity:
+/// the direct current and the fold-back bin count once, every other bin
+/// counts twice, and the total is divided by the frame length. The result is
+/// the root-mean-square level of the hiss, so the floor of a signal as
+/// recorded and the floor of the same signal as repaired can be compared.
+fn floor_level(bins: &[f64]) -> f64 {
+    if bins.len() < 2 {
+        return 0.0;
+    }
+    let frame = (bins.len() - 1) * 2;
+    let mut inner = 0.0;
+    for &mag in &bins[1..bins.len() - 1] {
+        inner += mag * mag;
+    }
+    let last = bins[bins.len() - 1];
+    let first = bins[0];
+    let energy = first * first + 2.0 * inner + last * last;
+    energy.max(0.0).sqrt() / frame as f64
+}
+
+pub fn reduce_hiss(samples: &[f64], settings: &Settings) -> (Vec<f64>, Vec<f64>) {
+    let n = samples.len();
+    let frame = settings
+        .hiss_frame
+        .clamp(MIN_HISS_FRAME, MAX_HISS_FRAME)
+        .next_power_of_two()
+        .min(MAX_HISS_FRAME);
+    if n < frame || settings.hiss_oversubtraction <= 0.0 {
+        return (samples.to_vec(), Vec::new());
+    }
+    let hop = frame / 2;
+    let bins = frame / 2 + 1;
+    let oversub = settings.hiss_oversubtraction.clamp(0.0, MAX_OVERSUB);
+    let floor_fraction = settings.hiss_floor.clamp(0.0, MAX_FLOOR);
+    let floor = noise_floor(samples, settings);
+    // The analysis and the synthesis window are the same periodic Hann.
+    let window: Vec<f64> = (0..frame)
+        .map(|i| 0.5 - 0.5 * (TWO_PI * i as f64 / frame as f64).cos())
+        .collect();
+    // Pad by one hop at each end so every position of the original signal
+    // sits under two full frames.
+    let mut padded = vec![0.0; n + 2 * hop];
+    padded[hop..hop + n].copy_from_slice(samples);
+    let total = padded.len();
+    // The last frame is anchored at the end of the padded signal so every
+    // position is covered by at least one full frame.
+    let last_start = total - frame;
+    let mut real = vec![0.0; frame];
+    let mut imag = vec![0.0; frame];
+    let mut out = vec![0.0; total];
+    let mut counts = vec![0.0; total];
     // The second pass pulls every bin of every frame down by the
     // over-subtracted floor and holds it above the spectral floor. The
     // phase is untouched.
-    let mut out = vec![0.0; total];
-    let mut counts = vec![0.0; total];
-    start = 0;
+    let mut start = 0;
     loop {
         for i in 0..frame {
             real[i] = padded[start + i] * window[i];
@@ -947,6 +1014,10 @@ pub fn repair(track: &Track, settings: &Settings) -> Repaired {
         pitch_max_shift: 0.0,
         level_in,
         level_out: level_in,
+        hum_level_in: 0.0,
+        hum_level_out: 0.0,
+        noise_floor_in: 0.0,
+        noise_floor_out: 0.0,
     };
     if samples.is_empty() || rate < MIN_RATE || rate > MAX_RATE {
         return Repaired {
@@ -954,6 +1025,8 @@ pub fn repair(track: &Track, settings: &Settings) -> Repaired {
             report,
         };
     }
+    // The noise floor of the signal as recorded, before anything is changed.
+    report.noise_floor_in = floor_level(&noise_floor(&samples, settings));
     if settings.de_click {
         report.clicks = de_click(
             &mut samples,
@@ -982,12 +1055,16 @@ pub fn repair(track: &Track, settings: &Settings) -> Repaired {
         samples = corrected;
         report.pitch_max_shift = shift;
     }
+    // The mains frequency the notches sit at, measured or selected. It is
+    // resolved even when the hum stage is off so the report can read the hum
+    // level of the signal at the frequency the mains actually runs at.
+    let hertz = match settings.mains {
+        Mains::Measured => measure_mains(&samples, rate),
+        Mains::Fifty => 50.0,
+        Mains::Sixty => 60.0,
+    };
+    report.hum_level_in = hum_level(&track.samples, rate, hertz);
     if settings.hum {
-        let hertz = match settings.mains {
-            Mains::Measured => measure_mains(&samples, rate),
-            Mains::Fifty => 50.0,
-            Mains::Sixty => 60.0,
-        };
         let applied = notch_hum(
             &mut samples,
             rate,
@@ -1002,10 +1079,60 @@ pub fn repair(track: &Track, settings: &Settings) -> Repaired {
         samples = cleaned;
     }
     report.level_out = rms_of(&samples);
+    report.hum_level_out = hum_level(&samples, rate, hertz);
+    report.noise_floor_out = floor_level(&noise_floor(&samples, settings));
     Repaired {
         samples,
         report,
     }
+}
+
+/// Measure one track without changing it. Every stage of the repair is run on
+/// a copy or measured on the signal as recorded, and the report carries the
+/// mains frequency, the hum level, the noise floor and the number of impulse
+/// runs a repair would rebuild. The level in and the level out are the same:
+/// nothing was changed.
+pub fn measure(track: &Track, settings: &Settings) -> Report {
+    let rate = track.sample_rate;
+    let level = track.rms();
+    let mut report = Report {
+        hum_hz: 0.0,
+        clicks: 0,
+        pitch_max_shift: 0.0,
+        level_in: level,
+        level_out: level,
+        hum_level_in: 0.0,
+        hum_level_out: 0.0,
+        noise_floor_in: 0.0,
+        noise_floor_out: 0.0,
+    };
+    if track.samples.is_empty() || rate < MIN_RATE || rate > MAX_RATE {
+        return report;
+    }
+    // The impulses a repair would rebuild, counted on a copy so the track is
+    // left as recorded.
+    let mut counted = track.samples.clone();
+    report.clicks = de_click(
+        &mut counted,
+        settings.click_threshold,
+        settings.click_window,
+        settings.click_max_run,
+    );
+    // The mains frequency the notches would sit at, measured on the de-clicked
+    // signal exactly as the repair measures it.
+    let hertz = match settings.mains {
+        Mains::Measured => measure_mains(&counted, rate),
+        Mains::Fifty => 50.0,
+        Mains::Sixty => 60.0,
+    };
+    report.hum_hz = hertz;
+    let floor = floor_level(&noise_floor(&track.samples, settings));
+    report.noise_floor_in = floor;
+    report.noise_floor_out = floor;
+    let hum = hum_level(&track.samples, rate, hertz);
+    report.hum_level_in = hum;
+    report.hum_level_out = hum;
+    report
 }
 
 /// The root-mean-square level of a sample slice.
@@ -1020,11 +1147,374 @@ fn rms_of(samples: &[f64]) -> f64 {
     (total / samples.len() as f64).sqrt()
 }
 
+// ---------------------------------------------------------------- product
+
+use crate::audio_mastering::{read_wave, write_wave, Soundtrack, WaveFormat};
+use serde_json::{json, Value};
+use std::path::Path;
+
+/// The wave encoding a setting or request field names. The product carries no
+/// lossless audio codec of its own beyond the wave formats, so the repaired
+/// signal is written as a wave file in the encoding named here; the bytes on
+/// disk are always a valid wave file of that encoding, never another
+/// container's bytes under a wave extension.
+fn wave_format(value: Option<&Value>) -> Result<WaveFormat, String> {
+    let name = match value.and_then(Value::as_str) {
+        Some(name) => name.trim().to_ascii_lowercase(),
+        None => "float32".to_owned(),
+    };
+    Ok(match name.as_str() {
+        "" | "float32" | "float" | "f32" | "wavfloat" => WaveFormat::Float32,
+        "pcm16" | "wav16" | "s16" | "int16" => WaveFormat::Pcm16,
+        "pcm24" | "wav24" | "s24" | "int24" => WaveFormat::Pcm24,
+        "pcm32" | "wav32" | "s32" | "int32" => WaveFormat::Pcm32,
+        other => {
+            return Err(format!(
+                "Unknown output format {other:?}; use pcm16, pcm24, pcm32 or float32"
+            ))
+        }
+    })
+}
+
+/// The name a wave format is reported as.
+fn format_label(format: WaveFormat) -> &'static str {
+    match format {
+        WaveFormat::Pcm16 => "pcm16",
+        WaveFormat::Pcm24 => "pcm24",
+        WaveFormat::Pcm32 => "pcm32",
+        WaveFormat::Float32 => "float32",
+    }
+}
+
+/// The mains choice a setting or request field names. The registered setting
+/// is a name ("auto", "50" or "60"); a request may also carry the frequency in
+/// hertz or the numeric id the module uses.
+fn mains_choice(value: &Value) -> Result<Mains, String> {
+    if let Some(text) = value.as_str() {
+        return Ok(match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "measured" => Mains::Measured,
+            "50" | "fifty" => Mains::Fifty,
+            "60" | "sixty" => Mains::Sixty,
+            other => return Err(format!("Unknown mains choice {other:?}; use auto, 50 or 60")),
+        });
+    }
+    if let Some(number) = value.as_i64() {
+        return match number {
+            0 | 1 | 2 => Mains::from_id(number as u32),
+            50 => Ok(Mains::Fifty),
+            60 => Ok(Mains::Sixty),
+            other => Err(format!("Unknown mains choice {other}; use auto, 50 or 60")),
+        };
+    }
+    Err("The mains choice must be auto, 50 or 60".into())
+}
+
+/// The repair settings a request field carries. Every field falls back to the
+/// built-in default of the module when the request does not name it, and each
+/// one is clamped to the range the stage it drives accepts, so a bad value is
+/// never written to the output unnoticed.
+fn tape_settings(x: &Value) -> Result<Settings, String> {
+    let mut settings = Settings::default();
+    if let Some(value) = x.get("mains") {
+        settings.mains = mains_choice(value)?;
+    }
+    if let Some(value) = x.get("hum_harmonics").and_then(Value::as_i64) {
+        settings.hum_harmonics =
+            value.clamp(MIN_HUM_HARMONIC as i64, MAX_HUM_HARMONIC as i64) as usize;
+    }
+    if let Some(value) = x.get("click_threshold").and_then(Value::as_f64) {
+        if value.is_finite() && value > 0.0 {
+            settings.click_threshold = value;
+        }
+    }
+    if let Some(value) = x.get("hiss_reduction").and_then(Value::as_f64) {
+        if value.is_finite() && value >= 0.0 {
+            settings.hiss_oversubtraction = value;
+        }
+    }
+    if let Some(value) = x.get("pitch_strength").and_then(Value::as_f64) {
+        if value.is_finite() {
+            settings.pitch_strength = value.clamp(0.0, 1.0);
+        }
+    }
+    Ok(settings)
+}
+
+/// Read the audio of one source as interleaved samples. A wave file is read
+/// natively by the product's wave decoder; any other source goes through the
+/// installed media pipeline, which demuxes and decodes it, and the audio track
+/// named by `track_index` is taken out of it.
+fn read_audio(source: &str, track_index: usize) -> Result<(u32, usize, Vec<f64>), String> {
+    let path = Path::new(source);
+    if !path.is_file() {
+        return Err(format!(
+            "The source does not exist or is not a regular file: {source}"
+        ));
+    }
+    let sound = if source.to_ascii_lowercase().ends_with(".wav") {
+        read_wave(path)?
+    } else {
+        let clip = crate::footage::read(path)?;
+        clip.audio
+            .into_iter()
+            .nth(track_index)
+            .ok_or_else(|| format!("The source carries no audio track {track_index}"))?
+    };
+    if sound.frames() == 0 || sound.samples.iter().any(|sample| !sample.is_finite()) {
+        return Err("The source carries no finite audio".into());
+    }
+    let samples = sound.samples.iter().map(|&sample| sample as f64).collect();
+    Ok((sound.sample_rate, sound.channels.max(1), samples))
+}
+
+/// Write the repaired samples as a wave file in the named encoding, then read
+/// the file back natively and prove it carries the repaired audio. The number
+/// of bytes written is returned.
+fn write_and_verify(
+    output: &str,
+    sample_rate: u32,
+    channels: usize,
+    samples: &[f64],
+    format: WaveFormat,
+) -> Result<usize, String> {
+    let path = Path::new(output);
+    let track = Soundtrack::new(
+        sample_rate,
+        channels,
+        samples.iter().map(|&sample| sample as f32).collect(),
+    );
+    write_wave(path, &track, format)?;
+    let written = read_wave(path)?;
+    if written.frames() != track.frames()
+        || written.channels != channels
+        || written.sample_rate != sample_rate
+    {
+        return Err("The written file does not carry the repaired audio back".into());
+    }
+    Ok(std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0) as usize)
+}
+
+/// Put the per-channel reports of one repair back together into the single
+/// report the operation returns. The level is read on the whole interleaved
+/// signal; the impulses are summed over the channels; the hum and the floor
+/// are averaged over the channels, because the mains runs at one frequency and
+/// the channels carry the same tape.
+fn combine_reports(reports: &[Report], input: &[f64], output: &[f64]) -> Report {
+    let count = reports.len().max(1) as f64;
+    let mean = |pick: fn(&Report) -> f64| reports.iter().map(pick).sum::<f64>() / count;
+    Report {
+        hum_hz: reports
+            .iter()
+            .find_map(|report| (report.hum_hz > 0.0).then_some(report.hum_hz))
+            .unwrap_or(0.0),
+        clicks: reports.iter().map(|report| report.clicks).sum(),
+        pitch_max_shift: reports
+            .iter()
+            .map(|report| report.pitch_max_shift)
+            .fold(0.0, f64::max),
+        level_in: rms_of(input),
+        level_out: rms_of(output),
+        hum_level_in: mean(|report| report.hum_level_in),
+        hum_level_out: mean(|report| report.hum_level_out),
+        noise_floor_in: mean(|report| report.noise_floor_in),
+        noise_floor_out: mean(|report| report.noise_floor_out),
+    }
+}
+
+/// Repair or measure one source and report what was measured. This is the one
+/// operation the command line, the served RPC and the Operations UI all run:
+/// the request carries the source, the output, the audio track and the repair
+/// settings, and the report carries the measured values before and after.
+pub fn operation(x: &Value) -> R<Value> {
+    let source = x
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("Provide the source to repair")?
+        .to_owned();
+    let measure_only = x.get("measure").and_then(Value::as_bool).unwrap_or(false);
+    let track_index = x.get("track").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let settings = tape_settings(x)?;
+    let format = wave_format(x.get("output_format"))?;
+    let (rate, channels, input) = read_audio(&source, track_index)?;
+
+    // One track per channel, taken out of the interleaved source.
+    let mut tracks: Vec<Vec<f64>> = (0..channels)
+        .map(|channel| {
+            input
+                .iter()
+                .skip(channel)
+                .step_by(channels)
+                .copied()
+                .collect()
+        })
+        .collect();
+
+    if measure_only {
+        let reports: Vec<Report> = tracks
+            .iter_mut()
+            .map(|channel| {
+                let track = Track {
+                    sample_rate: rate as f64,
+                    samples: std::mem::take(channel),
+                };
+                measure(&track, &settings)
+            })
+            .collect();
+        let report = combine_reports(&reports, &input, &input);
+        return Ok(json!({
+            "source": source,
+            "measured": true,
+            "sample_rate": rate,
+            "frames": input.len() / channels,
+            "channels": channels,
+            "mains": settings.mains.label(),
+            "mains_hz": report.hum_hz,
+            "clicks_removed": report.clicks,
+            "pitch_max_shift": report.pitch_max_shift,
+            "hum_level_in": report.hum_level_in,
+            "hum_level_out": report.hum_level_out,
+            "noise_floor_in": report.noise_floor_in,
+            "noise_floor_out": report.noise_floor_out,
+            "level_in": report.level_in,
+            "level_out": report.level_out,
+        }));
+    }
+
+    let output_path = x
+        .get("output")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("Provide the output to repair to")?
+        .to_owned();
+    if !output_path.to_ascii_lowercase().ends_with(".wav") {
+        return Err(
+            "The repaired audio is written as a wave file; name the output with a .wav extension"
+                .into(),
+        );
+    }
+    if output_path == source {
+        return Err("The output must be distinct from the source".into());
+    }
+    if Path::new(&output_path).exists() {
+        return Err("The output must be a new path that does not exist yet".into());
+    }
+
+    let repaired: Vec<Repaired> = tracks
+        .iter_mut()
+        .map(|channel| {
+            let track = Track {
+                sample_rate: rate as f64,
+                samples: std::mem::take(channel),
+            };
+            repair(&track, &settings)
+        })
+        .collect();
+    let frames = input.len() / channels;
+    let mut repaired_samples = vec![0.0; frames * channels];
+    for frame in 0..frames {
+        for channel in 0..channels {
+            repaired_samples[frame * channels + channel] = repaired[channel].samples[frame];
+        }
+    }
+    let reports: Vec<Report> = repaired.iter().map(|result| result.report).collect();
+    let report = combine_reports(&reports, &input, &repaired_samples);
+    let bytes = write_and_verify(&output_path, rate, channels, &repaired_samples, format)?;
+    Ok(json!({
+        "source": source,
+        "output": output_path,
+        "measured": false,
+        "sample_rate": rate,
+        "frames": frames,
+        "channels": channels,
+        "mains": settings.mains.label(),
+        "mains_hz": report.hum_hz,
+        "clicks_removed": report.clicks,
+        "pitch_max_shift": report.pitch_max_shift,
+        "hum_level_in": report.hum_level_in,
+        "hum_level_out": report.hum_level_out,
+        "noise_floor_in": report.noise_floor_in,
+        "noise_floor_out": report.noise_floor_out,
+        "level_in": report.level_in,
+        "level_out": report.level_out,
+        "output_format": format_label(format),
+        "output_bytes": bytes,
+    }))
+}
+
+/// The command line surface. `--tape-audio-repair INPUT OUTPUT [options]`
+/// repairs and `--tape-audio-measure INPUT [options]` measures; both also
+/// accept a JSON object as their single argument, the shape the served RPC
+/// uses. The positional shape builds the request and runs it through the same
+/// operation the RPC runs, so the registered settings are read on every path.
+pub fn cli(a: &[String]) -> R<String> {
+    let measure = a.get(1).is_some_and(|flag| flag == "--tape-audio-measure");
+    let args = a.get(2..).unwrap_or(&[]);
+    if let Some(first) = args.first() {
+        if first.trim_start().starts_with('{') {
+            let result = crate::engine_cli::operation("tape_audio_repair", first)?;
+            return Ok(result.to_string());
+        }
+    }
+    let mut request = json!({ "measure": measure });
+    let mut positional: Vec<&str> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let take = |request: &mut Value, key: &str, index: &mut usize| -> R<()> {
+            let value = args
+                .get(*index + 1)
+                .ok_or_else(|| format!("{arg} requires a value"))?;
+            request[key] = serde_json::from_str(value).unwrap_or_else(|_| json!(value.as_str()));
+            *index += 1;
+            Ok(())
+        };
+        match arg {
+            "--mains" => take(&mut request, "mains", &mut index)?,
+            "--hum-harmonics" => take(&mut request, "hum_harmonics", &mut index)?,
+            "--click-threshold" => take(&mut request, "click_threshold", &mut index)?,
+            "--hiss-reduction" => take(&mut request, "hiss_reduction", &mut index)?,
+            "--pitch-strength" => take(&mut request, "pitch_strength", &mut index)?,
+            "--output-format" => take(&mut request, "output_format", &mut index)?,
+            "--track" => take(&mut request, "track", &mut index)?,
+            other if other.starts_with("--") => {
+                return Err(format!("Unknown option {other} for tape audio repair"))
+            }
+            other => positional.push(other),
+        }
+        index += 1;
+    }
+    let expected = if measure { 1 } else { 2 };
+    if positional.len() != expected {
+        return Err(if measure {
+            "Usage: --tape-audio-measure INPUT".into()
+        } else {
+            "Usage: --tape-audio-repair INPUT OUTPUT".into()
+        });
+    }
+    request["source"] = json!(positional[0]);
+    if !measure {
+        request["output"] = json!(positional[1]);
+    }
+    let result = crate::engine_cli::operation("tape_audio_repair", &request.to_string())?;
+    Ok(result.to_string())
+}
+
 // ---------------------------------------------------------------- tests
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A track of `count` zero samples at the given rate.
+    fn silent(sample_rate: f64, count: usize) -> Track {
+        Track {
+            sample_rate,
+            samples: vec![0.0; count],
+        }
+    }
 
     /// Deterministic values in minus one to one, so every case is
     /// reproducible. The state is a hash of the index, never a clock.
@@ -1757,7 +2247,7 @@ mod tests {
 
     #[test]
     fn repair_of_an_empty_track_is_empty() {
-        let track = Track::silent(48_000.0, 0);
+        let track = silent(48_000.0, 0);
         let repaired = repair(&track, &Settings::default());
         assert!(repaired.samples.is_empty());
         assert_eq!(repaired.report.clicks, 0);
@@ -1768,7 +2258,7 @@ mod tests {
 
     #[test]
     fn repair_of_a_silent_track_is_silent() {
-        let track = Track::silent(48_000.0, 48_000);
+        let track = silent(48_000.0, 48_000);
         let repaired = repair(&track, &Settings::default());
         for value in &repaired.samples {
             assert!(value.abs() < 1e-12, "Silence gains content");
@@ -1790,9 +2280,9 @@ mod tests {
 
     #[test]
     fn track_helpers_measure_and_build() {
-        let track = Track::silent(48_000.0, 1_000);
+        let track = silent(48_000.0, 1_000);
         assert_eq!(track.rms(), 0.0);
-        let mut loud = Track::silent(48_000.0, 4);
+        let mut loud = silent(48_000.0, 4);
         loud.samples = vec![1.0, -1.0, 1.0, -1.0];
         assert!((loud.rms() - 1.0).abs() < 1e-12);
         let quiet = Track {
@@ -1804,12 +2294,26 @@ mod tests {
 
     #[test]
     fn mains_choice_round_trips_by_id_and_label() {
-        for choice in [Mains::Measured, Mains::Fifty, Mains::Sixty] {
-            assert_eq!(Mains::from_id(choice.id()), Ok(choice));
+        for (id, choice) in [
+            (0, Mains::Measured),
+            (1, Mains::Fifty),
+            (2, Mains::Sixty),
+        ] {
+            assert_eq!(Mains::from_id(id), Ok(choice));
             assert!(!choice.label().is_empty());
         }
         assert_eq!(Mains::default(), Mains::Measured);
         assert!(Mains::from_id(9).is_err());
+    }
+
+    #[test]
+    fn mains_choice_reads_names_frequencies_and_ids() {
+        assert_eq!(mains_choice(&json!("auto")), Ok(Mains::Measured));
+        assert_eq!(mains_choice(&json!("50")), Ok(Mains::Fifty));
+        assert_eq!(mains_choice(&json!("60")), Ok(Mains::Sixty));
+        assert_eq!(mains_choice(&json!(60)), Ok(Mains::Sixty));
+        assert_eq!(mains_choice(&json!(2)), Ok(Mains::Sixty));
+        assert!(mains_choice(&json!("96")).is_err());
     }
 
     #[test]

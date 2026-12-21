@@ -2906,6 +2906,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "tape_audio_repair",
+        "Restore analog tape audio: remove clicks, steady pitch and wow, notch the mains hum and reduce the hiss",
+        r#"{}"#,
+    ),
+    (
         "render_queue",
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
@@ -3734,6 +3739,70 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             2,
         ));
     }
+    // The analog tape audio repair operation reads each of these. The engine
+    // injects a registered value into the operation request when the request
+    // does not name the field, so the value the person sets is the value the
+    // repair runs with.
+    entries.push(descriptor(
+        "tape_audio.mains",
+        "Mains frequency the hum notch is built at",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".to_owned()),
+        Rule::Choice(&["auto", "50", "60"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "tape_audio.hum_harmonics",
+        "Highest mains harmonic the hum notch covers",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "tape_audio.click_threshold",
+        "How far a sample must jump from its neighbours to count as a click, as a fraction of full scale",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.35),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "tape_audio.hiss_reduction",
+        "How far below the measured noise floor the hiss is pushed",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(2.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "tape_audio.pitch_strength",
+        "How much of the measured pitch and wow-flutter correction is applied",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(1.0),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "tape_audio.output_format",
+        "The encoding the repaired audio is written with",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("float32".to_owned()),
+        Rule::Choice(&["pcm16", "pcm24", "pcm32", "float32"]),
+        BOTH_MODES,
+        1,
+    ));
 }
 
 /// Group any registered setting key into its Settings tab category.
