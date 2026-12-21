@@ -1725,6 +1725,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
         ),
     ];
     studio_entries(&mut entries);
+    title_overlay_entries(&mut entries);
     entries
 }
 
@@ -2960,6 +2961,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Codec telemetry and HDR colour widgets (state, commands)",
         "{}",
     ),
+    (
+        "title_overlay",
+        "Text, lower-third and broadcast title overlay (render_image, burn_video, preview, presets, status)",
+        "{}",
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3736,6 +3742,82 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     }
 }
 
+/// The persisted defaults of the title overlay engine. Every key here is the
+/// fallback the engine reads when a request omits the field, so one change in
+/// the settings surface changes every later render, burn-in and preview.
+fn title_overlay_entries(entries: &mut Vec<SettingDescriptor>) {
+    entries.push(descriptor(
+        "title_overlay.mode",
+        "Default overlay mode",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("lower_third".to_owned()),
+        Rule::Choice(&["static_title", "lower_third", "ticker"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "title_overlay.font_size",
+        "Default headline size",
+        ValueType::Int,
+        Unit::Pixels,
+        SettingValue::Int(64),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "title_overlay.text_color",
+        "Default headline colour",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("#ffffff".to_owned()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "title_overlay.background_color",
+        "Default title card colour",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("#000000b3".to_owned()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "title_overlay.title_safe",
+        "Title-safe margin as a fraction of the picture",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.05),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "title_overlay.action_safe",
+        "Action-safe margin as a fraction of the picture",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(0.035),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "title_overlay.format",
+        "Default burn-in container",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("mp4".to_owned()),
+        Rule::Choice(&["mp4", "mkv", "mov"]),
+        BOTH_MODES,
+        1,
+    ));
+}
+
 /// Group any registered setting key into its Settings tab category.
 pub fn setting_category(key: &str) -> &'static str {
     if key.starts_with("stream.")
@@ -3760,6 +3842,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "time_remap"
         || key == "keyframe_motion"
         || key == "motion_graphics"
+        || key == "title_overlay"
+        || key.starts_with("title_overlay.")
     {
         "nle_color"
     } else if key.starts_with("disc.")

@@ -4463,6 +4463,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "title_overlay" => Some("title_overlay."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         _ => None,
     } {
@@ -4541,6 +4542,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
             picture::operation(name, &x)
         }
+        "title_overlay" => title_overlay::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
