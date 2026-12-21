@@ -2410,10 +2410,65 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
     ),
+    (
+        "disc_mastering",
+        "Optical disc burn and mastering (list_burners, master_iso, append_session, author_dvd, author_bdmv, author_cdda, verify, burn_disc)",
+        r#"{"filesystem":"iso9660_udf","write_speed":0,"verify_after_burn":true,"finalize_disc":true}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
+    entries.push(descriptor(
+        "burn.write_speed",
+        "Optical write speed (zero for maximum)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "burn.verify_after_burn",
+        "Verify disc after writing",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "burn.filesystem",
+        "Disc filesystem",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("iso9660_udf".into()),
+        Rule::Choice(&["iso9660_udf", "iso9660", "udf250", "udf102"]),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "burn.finalize_disc",
+        "Finalize disc after writing",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "burn.output_dir",
+        "Default mastering output folder",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
     for (key, label, value, rule) in [
         ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
         ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),

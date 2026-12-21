@@ -376,6 +376,7 @@ fn stream_deck_rpc_harness() {
         "playbook_run",
         "studio_events",
         "dvd_nav",
+        "disc_mastering",
     ] {
         assert!(names.contains(&expected), "the {expected} tool is served");
     }
@@ -590,6 +591,65 @@ audio_gain track=2 gain_db=\"-6\"
     verify_clip_file(Path::new(short["saved"].as_str().expect("the clip path")), &short);
     let status = server.ok("studio_status", json!({}));
     assert_eq!(status["replay"]["retention_ms"], json!(5400000));
+
+    // -- Optical disc mastering & burn RPC --------------------------------------
+    let burners = server.ok("disc_mastering", json!({"action":"list_burners"}));
+    assert!(burners["burners"].is_array(), "list_burners returns burners array");
+    let rpc_iso = server.data.join("rpc-archive.iso");
+    let iso_res = server.ok(
+        "disc_mastering",
+        json!({
+            "action": "master_iso",
+            "sources": [{"source": server.data.join("audio.wav"), "disc_path": "Audio/track.wav"}],
+            "output": rpc_iso,
+            "volume_label": "RPC_ARCHIVE",
+            "filesystem": "iso9660_udf",
+            "verify_after_burn": true,
+            "finalize_disc": true
+        }),
+    );
+    assert_eq!(iso_res["verified"], json!(true));
+    assert_eq!(iso_res["filesystem"], json!("iso9660_udf"));
+    assert_eq!(iso_res["file_count"], json!(1));
+    let iso_bytes = fs::read(&rpc_iso).expect("RPC ISO written");
+    assert_eq!(&iso_bytes[16 * 2048 + 1..16 * 2048 + 6], b"CD001");
+    assert_eq!(&iso_bytes[18 * 2048 + 1..18 * 2048 + 6], b"BEA01");
+    assert_eq!(&iso_bytes[19 * 2048 + 1..19 * 2048 + 6], b"NSR03");
+    assert_eq!(&iso_bytes[20 * 2048 + 1..20 * 2048 + 6], b"TEA01");
+    let verify_res = server.ok("disc_mastering", json!({"action":"verify","path":rpc_iso}));
+    assert_eq!(verify_res["verified"], json!(true));
+    assert_eq!(verify_res["udf_nsr"], json!("NSR03"));
+    let rpc_cue = server.data.join("rpc-album.cue");
+    let cdda_res = server.ok(
+        "disc_mastering",
+        json!({
+            "action": "author_cdda",
+            "album_title": "RPC Session",
+            "album_performer": "Studio Ensemble",
+            "output": rpc_cue,
+            "tracks": [{"source": server.data.join("audio.wav"), "title": "Opening"}]
+        }),
+    );
+    assert_eq!(cdda_res["verified"], json!(true));
+    assert!(Path::new(cdda_res["bin_path"].as_str().unwrap()).is_file());
+    assert!(server
+        .fails(
+            "disc_mastering",
+            json!({"action":"burn_disc","image":rpc_iso,"device":"/dev/nonexistent-optical-unit"})
+        )
+        .contains("does not exist"));
+    assert!(server
+        .fails(
+            "disc_mastering",
+            json!({"action":"master_iso","bogus_field":1})
+        )
+        .contains("Unknown disc_mastering field"));
+    assert!(server
+        .fails(
+            "disc_mastering",
+            json!({"action":"master_iso","filesystem":"fat32","source":server.data.join("audio.wav"),"output":server.data.join("bad.iso")})
+        )
+        .contains("Unsupported disc filesystem"));
 
     // -- The export ---------------------------------------------------------------
     let export = server.ok("studio_export", json!({}));
