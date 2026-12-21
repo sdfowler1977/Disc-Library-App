@@ -1321,11 +1321,30 @@ fn scratch_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-struct ChildGuard(std::process::Child);
+fn drain_stderr(
+    stderr: Option<std::process::ChildStderr>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    stderr.map(|mut pipe| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut drained = Vec::new();
+            let _ = pipe.read_to_end(&mut drained);
+            drained
+        })
+    })
+}
+
+struct ChildGuard {
+    child: std::process::Child,
+    stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+}
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(drain) = self.stderr_drain.take() {
+            let _ = drain.join();
+        }
     }
 }
 
@@ -1407,15 +1426,27 @@ fn start_serve_process(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let mut child = ChildGuard(cmd.spawn().expect("spawn --serve"));
+    let mut spawned = cmd.spawn().expect("spawn --serve");
+    let stderr_drain = drain_stderr(spawned.stderr.take());
+    let mut child = ChildGuard {
+        child: spawned,
+        stderr_drain,
+    };
     let mut line = String::new();
-    BufReader::new(child.0.stdout.take().unwrap())
+    BufReader::new(child.child.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
-    assert!(
-        line.contains("/mcp"),
-        "--serve failed to advertise /mcp (got {line:?})"
-    );
+    if !line.contains("/mcp") {
+        let _ = child.child.kill();
+        let _ = child.child.wait();
+        let err = child
+            .stderr_drain
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        panic!("--serve failed to advertise /mcp (got {line:?}, stderr={err:?})");
+    }
     let key = std::fs::read_to_string(data_dir.join("harness-v2.key")).unwrap();
     (child, port, key.trim().to_owned())
 }
@@ -1739,7 +1770,7 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         .local_addr()
         .unwrap();
     let phrase = "capture studio stream test";
-    let receiver = std::process::Command::new(bin)
+    let mut receiver = std::process::Command::new(bin)
         .env("DISC_LIBRARY_DATA", &dir)
         .env("DISC_LIBRARY_SRT_PASSPHRASE", phrase)
         .args([
@@ -1752,6 +1783,7 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    let receiver_stderr = drain_stderr(receiver.stderr.take());
     wait_udp_bound(udp);
     drop(server1);
 
@@ -1791,10 +1823,13 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
     assert_eq!(stream_start["isError"], false, "start_stream failed: {stream_start}");
     assert_eq!(stream_start["structuredContent"]["live"]["streaming"], true);
     let recv_out = receiver.wait_with_output().unwrap();
+    let recv_err = receiver_stderr
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
     assert!(
         recv_out.status.success(),
         "SRT receiver failed: {}",
-        String::from_utf8_lossy(&recv_out.stderr)
+        String::from_utf8_lossy(&recv_err)
     );
     let stream_stop = call2(
         "capture_studio_widgets",

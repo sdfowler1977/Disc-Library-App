@@ -290,24 +290,39 @@ impl App {
             c.fill_rect(x, lb + 204, sw, 1, LINE);
             c.txt(x, lb + 214, sw, "Picture accelerator", 13, true, WHITE);
             let requested = self.edit.extra.accelerator.clone();
-            let choices = crate::dazzle_catalog_widgets::accelerator_choices();
+            let mut choices: Vec<String> = crate::dazzle_catalog_widgets::accelerator_choices().iter().map(|v| (*v).to_owned()).collect();
+            let devices = crate::accelerator::devices();
+            for device in &devices {
+                if device["available"] == true {
+                    if let Some(id) = device["id"].as_str() {
+                        if !choices.iter().any(|value| value == id) { choices.push(id.to_owned()); }
+                    }
+                }
+            }
+            if !choices.contains(&requested) { choices.push(requested.clone()); }
             let accel_y = lb + 236;
             c.seg_track(x, accel_y, sw, 30);
-            let count = choices.len().max(1) as i32;
-            for (i, value) in choices.iter().enumerate() {
-                let label = if value == "auto" { "Auto".into() } else { value.to_uppercase() };
+            let count = crate::dazzle_catalog_widgets::accelerator_choices().len().max(1) as i32;
+            for (i, value) in crate::dazzle_catalog_widgets::accelerator_choices().iter().enumerate() {
+                let label = if *value == "auto" { "Auto".into() } else { value.to_uppercase() };
                 let sx = x + (i as i32 * sw) / count;
                 let nx = x + ((i as i32 + 1) * sw) / count;
                 self.seg_btn(c, sx, accel_y, nx - sx, 30, &format!("accel:{value}"), &label, requested == *value, i == 0);
             }
+            let device_index = choices.iter().position(|value| value == &requested).unwrap_or(0);
+            self.btn(c, x, lb + 272, 40, 26, "accel:previous", "‹", 0);
+            let device_name = devices.iter().find(|device| device["id"] == requested)
+                .and_then(|device| device["name"].as_str()).unwrap_or("");
+            c.txt(x + 48, lb + 277, sw - 96, &format!("{}  {}  ({}/{})", requested, device_name, device_index + 1, choices.len()), 12, true, WHITE);
+            self.btn(c, x + sw - 40, lb + 272, 40, 26, "accel:next", "›", 0);
             let status = crate::dazzle_viewport::accelerator_status();
             let actual = status.get("selected").and_then(|v| v.as_str()).unwrap_or("unknown");
             let reason = status.get("reason").and_then(|v| v.as_str()).unwrap_or("No probe result");
-            c.txt(x, lb + 274, sw, &format!("Current engine: {actual}"), 12, true, CYAN);
+            c.txt(x, lb + 306, sw, &format!("Current engine: {actual}"), 12, true, CYAN);
             if let Some((key, value)) = self.edit.extra.invalid_policy_rows.first() {
-                c.txt(x, lb + 292, sw, &format!("Invalid saved {key} value {value:?}"), 11, true, AMBER);
+                c.txt(x, lb + 324, sw, &format!("Invalid saved {key} value {value:?}"), 11, true, AMBER);
             } else {
-                c.txt(x, lb + 292, sw, reason, 11, false, MUTED);
+                c.txt(x, lb + 324, sw, reason, 11, false, MUTED);
             }
 
             let controls = [
@@ -316,7 +331,7 @@ impl App {
                 ("Frame budget", format!("{} ms", self.edit.extra.accelerator_budget_ms), "budget:less", "budget:more"),
             ];
             for (index, (label, value, less, more)) in controls.iter().enumerate() {
-                let y = lb + 318 + index as i32 * 34;
+                let y = lb + 350 + index as i32 * 34;
                 c.txt(x, y + 6, sw - 216, label, 12, true, WHITE);
                 let field = ["tile", "halo", "budget"][index];
                 let shown = self
@@ -690,7 +705,9 @@ impl App {
                         self.btn(c, ctrl_x + 190, ry + 3, 28, 26, &format!("cfg:dec:{}", view.key), "−", 0);
                         self.btn(c, ctrl_x + 222, ry + 3, 28, 26, &format!("cfg:inc:{}", view.key), "+", 0);
                     }
-                    crate::settings_registry::Rule::Text => {
+                    crate::settings_registry::Rule::Text
+                    | crate::settings_registry::Rule::Accelerator
+                    | crate::settings_registry::Rule::ComputeDevice => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
