@@ -153,7 +153,7 @@ fn catalog(a: &dyn App) -> Vec<V> {
             props["output"] = json!({"type":"string"});
         }
         if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
-        if matches!(name.as_str(), "network_delivery" | "memory_budget") {
+        if matches!(name.as_str(), "network_delivery" | "memory_budget" | "restore_presets") {
             continue;
         }
         if props.get("input").is_none() { continue; }

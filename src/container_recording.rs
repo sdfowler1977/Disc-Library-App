@@ -53,6 +53,8 @@ pub enum RecordingContainer {
     FragmentedMp4,
     /// EBML Matroska (`.mkv`).
     Matroska,
+    /// EBML WebM (`.webm`), the Matroska profile with the webm document type.
+    WebM,
     /// Apple QuickTime (`.mov`).
     QuickTime,
     /// ISO/IEC 13818-1 MPEG-2 Transport Stream (`.ts`).
@@ -63,10 +65,11 @@ pub enum RecordingContainer {
 
 impl RecordingContainer {
     #[cfg(test)]
-    pub const ALL: [RecordingContainer; 7] = [
+    pub const ALL: [RecordingContainer; 8] = [
         Self::HybridMp4,
         Self::Mp4,
         Self::Matroska,
+        Self::WebM,
         Self::QuickTime,
         Self::MpegTs,
         Self::Flv,
@@ -79,6 +82,7 @@ impl RecordingContainer {
             "hybrid_mp4" | "hybrid-mp4" => Some(Self::HybridMp4),
             "fmp4" | "fragmented_mp4" => Some(Self::FragmentedMp4),
             "mkv" | "matroska" => Some(Self::Matroska),
+            "webm" => Some(Self::WebM),
             "mov" | "qt" | "quicktime" => Some(Self::QuickTime),
             "ts" | "mpegts" | "mpeg-ts" | "m2ts" => Some(Self::MpegTs),
             "flv" => Some(Self::Flv),
@@ -92,6 +96,7 @@ impl RecordingContainer {
             Self::HybridMp4 => "hybrid_mp4",
             Self::FragmentedMp4 => "fmp4",
             Self::Matroska => "mkv",
+            Self::WebM => "webm",
             Self::QuickTime => "mov",
             Self::MpegTs => "ts",
             Self::Flv => "flv",
@@ -102,6 +107,7 @@ impl RecordingContainer {
         match self {
             Self::Mp4 | Self::HybridMp4 | Self::FragmentedMp4 => "mp4",
             Self::Matroska => "mkv",
+            Self::WebM => "webm",
             Self::QuickTime => "mov",
             Self::MpegTs => "ts",
             Self::Flv => "flv",
@@ -114,6 +120,7 @@ impl RecordingContainer {
             Self::HybridMp4 => "Hybrid MP4 (crash-safe fMP4 -> MP4)",
             Self::FragmentedMp4 => "Fragmented MP4 (fMP4)",
             Self::Matroska => "Matroska (MKV)",
+            Self::WebM => "WebM (EBML)",
             Self::QuickTime => "QuickTime (MOV)",
             Self::MpegTs => "MPEG-TS",
             Self::Flv => "FLV",
@@ -1557,15 +1564,17 @@ impl ContainerMediaSink {
                     has_audio,
                 })
             }
-            RecordingContainer::Matroska => Ok(MuxBackend::Matroska(MatroskaWriter::create(
-                path,
-                options,
-                v_fourcc,
-                &v_config,
-                audio_coder,
-                output_rate,
-                audio_channels as u16,
-            )?)),
+            RecordingContainer::Matroska | RecordingContainer::WebM => {
+                Ok(MuxBackend::Matroska(MatroskaWriter::create(
+                    path,
+                    options,
+                    v_fourcc,
+                    &v_config,
+                    audio_coder,
+                    output_rate,
+                    audio_channels as u16,
+                )?))
+            }
             RecordingContainer::QuickTime => Ok(MuxBackend::QuickTime(QuickTimeWriter::create(
                 path,
                 true,
@@ -3034,7 +3043,14 @@ impl MatroskaWriter {
         ebml_push_uint(&mut ebml_body, 0x42F7, 1); // EBMLReadVersion = 1
         ebml_push_uint(&mut ebml_body, 0x42F2, 4); // EBMLMaxIDLength = 4
         ebml_push_uint(&mut ebml_body, 0x42F3, 8); // EBMLMaxSizeLength = 8
-        ebml_push_bytes(&mut ebml_body, 0x4282, b"matroska"); // DocType
+        // WebM is the Matroska profile with its own document type; everything
+        // else that reaches this writer is written as Matroska.
+        let doc_type: &[u8] = if options.container == RecordingContainer::WebM {
+            b"webm"
+        } else {
+            b"matroska"
+        };
+        ebml_push_bytes(&mut ebml_body, 0x4282, doc_type); // DocType
         ebml_push_uint(&mut ebml_body, 0x4287, 4); // DocTypeVersion = 4
         ebml_push_uint(&mut ebml_body, 0x4285, 2); // DocTypeReadVersion = 2
         let ebml_hdr = ebml_elem(0x1A45_DFA3, &ebml_body);
@@ -3849,7 +3865,7 @@ mod tests {
     }
 
     #[test]
-    fn all_seven_containers_write_real_non_spoofed_magic_and_hybrid_survives_mid_stream_kill() {
+    fn all_eight_containers_write_real_non_spoofed_magic_and_hybrid_survives_mid_stream_kill() {
         let dir = std::env::temp_dir().join(format!("disc-container-rec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3904,6 +3920,11 @@ mod tests {
                 RecordingContainer::Matroska => {
                     assert_eq!(&bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
                     assert!(bytes.windows(8).any(|w| w == b"matroska"));
+                }
+                RecordingContainer::WebM => {
+                    assert_eq!(&bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+                    assert!(bytes.windows(4).any(|w| w == b"webm"));
+                    assert!(!bytes.windows(8).any(|w| w == b"matroska"));
                 }
                 RecordingContainer::QuickTime => {
                     assert_eq!(&bytes[4..12], b"ftypqt  ");

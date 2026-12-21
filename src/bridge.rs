@@ -4412,6 +4412,20 @@ impl App for Desktop {
                     "system_bytes": {"type": "integer"},
                     "accelerator_bytes": {"type": "integer"}
                 });
+            } else if name == "restore_presets" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string"},
+                    "id": {"type": "string"},
+                    "preset": {"type": "string"},
+                    "source": {"type": "string"},
+                    "output": {"type": "string"},
+                    "target_height": {"type": "integer"},
+                    "container": {"type": "string"},
+                    "default_preset": {"type": "string"},
+                    "ai_refine": {"type": "boolean"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -4509,7 +4523,10 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(k, "network_delivery" | "memory_budget") {
+            if matches!(
+                k,
+                "network_delivery" | "memory_budget" | "restore_presets"
+            ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());
