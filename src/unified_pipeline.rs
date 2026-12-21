@@ -417,6 +417,30 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     let audio_bytes = delivery.audio_bytes;
     let container = delivery.recorder.finish()?;
 
+    // Carry playback-safe NLE interchange metadata from MP4/MOV sources when enabled.
+    let (preserve_interchange, embed_xmp) = crate::engine_cli::runtime_settings()
+        .map(|s| {
+            (
+                s.get_bool("interchange.preserve_on_export").unwrap_or(true),
+                s.get_bool("interchange.write_xmp").unwrap_or(false),
+            )
+        })
+        .unwrap_or((true, false));
+    if preserve_interchange && kind == SourceKind::Mp4 {
+        if let Ok(source_meta) = mp4::read_interchange(&request.source) {
+            if !source_meta.is_empty() {
+                if let Ok(raw) = std::fs::read(&delivery.output) {
+                    if let Ok(tagged) =
+                        crate::interchange_atoms::write_mp4_interchange(&raw, &source_meta, embed_xmp)
+                    {
+                        std::fs::write(&delivery.output, tagged)
+                            .map_err(|e| format!("Cannot update interchange metadata: {e}"))?;
+                    }
+                }
+            }
+        }
+    }
+
     report(follower, Stage::Verify, 0, 0, "Checking the delivered file");
     verify_clean(&delivery.output)?;
     let quality = measure_delivery(&delivery.source, kind, &delivery.output).ok();

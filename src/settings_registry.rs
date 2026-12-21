@@ -2371,7 +2371,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "time_remap",
-        "Time mapping (speed, curve, refinements)",
+        "Time mapping (speed, speed_points, segments, refinements, workers, interpolation, audio_stretch; action apply or preview)",
         r#"{"speed":1}"#,
     ),
     (
@@ -2381,7 +2381,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "interchange_atoms",
-        "MP4 aperture, pixel aspect, field order, colour, timecode, chapters and track name",
+        "MP4/MOV/XMP/MXF/EDL aperture, pixel aspect, field order, colour, timecode, chapters, markers, reel name, language and track name (action write or read)",
         "{}",
     ),
     ("media_organizer", "Recording title and track metadata, or source folder batch", "{}"),
@@ -2416,6 +2416,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
     for (key, label, value, rule) in [
         ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
+        (
+            "time_remap.workers",
+            "Time remap workers",
+            std::thread::available_parallelism().map_or(1, |n| n.get() as i64),
+            Rule::Positive,
+        ),
         ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),
         (
             "render.workers",
@@ -2462,6 +2468,66 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Unit::None,
             SettingValue::Int(value),
             rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, default, rule) in [
+        (
+            "time_remap.interpolation",
+            "Frame interpolation mode",
+            "motion",
+            Rule::Choice(&["motion", "blend"]),
+        ),
+        (
+            "time_remap.audio_stretch",
+            "Audio time-stretch mode",
+            "resample",
+            Rule::Choice(&["resample", "wsola", "phase"]),
+        ),
+        (
+            "interchange.default_language",
+            "Default ISO 639-2 interchange language tag",
+            "",
+            Rule::Text,
+        ),
+        (
+            "interchange.default_timecode_rate",
+            "Default interchange timecode rate",
+            "",
+            Rule::Choice(&["", "23.976", "24", "25", "29.97", "30", "50", "59.94", "60"]),
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(default.to_owned()),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, default) in [
+        (
+            "interchange.write_xmp",
+            "Embed XMP DynamicMedia box on interchange write",
+            false,
+        ),
+        (
+            "interchange.preserve_on_export",
+            "Preserve source interchange metadata across pipeline export",
+            true,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(default),
+            Rule::Boolean,
             BOTH_MODES,
             1,
         ));

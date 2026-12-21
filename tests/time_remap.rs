@@ -6,10 +6,11 @@
 mod time_remap;
 
 use time_remap::{
-    blend, estimate_motion, estimate_motion_pair, mean_absolute_difference, plan_phase_stretch,
-    plan_stretch, sample_frames, strength_at, synthesize, synthesize_phase_stretch,
-    synthesize_stretch, Colour, Direction, FrameSample, Interpolation, MotionSettings, Picture,
-    RampSegment, RampShape, SpeedProfile, SpeedRamp,
+    blend, default_workers, estimate_motion, estimate_motion_pair, mean_absolute_difference,
+    plan_phase_stretch, plan_stretch, render_frames_with_settings, sample_frames,
+    stretch_channels_phase, stretch_channels_wsola, strength_at, synthesize,
+    synthesize_phase_stretch, synthesize_stretch, Colour, Direction, FrameSample, Interpolation,
+    MotionSettings, Picture, RampSegment, RampShape, SpeedProfile, SpeedRamp,
 };
 
 /// The width of the pictures the motion is measured on.
@@ -574,4 +575,81 @@ fn a_frame_is_rendered_from_the_motion_or_from_the_blend() {
     assert_eq!(moved.height(), HEIGHT);
     let difference = mean_absolute_difference(&blended, &moved).expect("the pictures agree");
     assert!(difference > 0.0, "the two ways of building a frame differ");
+}
+
+#[test]
+fn multithreaded_motion_render_is_bit_identical_and_refinements_are_uncapped() {
+    let source = vec![
+        sprite_picture(SPRITE_X),
+        sprite_picture(MOVED_X),
+        sprite_picture(MOVED_X + 4),
+    ];
+    let ramp = SpeedRamp::constant(3.0 / RATE, 2.0).expect("the curve fits");
+    let layout = ramp.layout();
+
+    // Zero workers is rejected; uncapped refinements (>4) and high worker counts are accepted.
+    assert!(MotionSettings::for_picture(WIDTH, HEIGHT).with_workers(0).is_err());
+    let uncapped = MotionSettings::for_picture_with_refinements(WIDTH, HEIGHT, 8)
+        .with_workers(1)
+        .expect("refinements=8, workers=1");
+    assert_eq!(uncapped.refinements, 8);
+    assert_eq!(uncapped.effective_workers(), 1);
+
+    let baseline = render_frames_with_settings(
+        &source,
+        &layout,
+        RATE,
+        RATE,
+        Interpolation::Motion,
+        uncapped,
+    )
+    .expect("single-thread motion render");
+    assert_eq!(baseline.len(), 6);
+
+    for workers in [2, default_workers(), 8, 16] {
+        let settings = MotionSettings::for_picture_with_refinements(WIDTH, HEIGHT, 8)
+            .with_workers(workers)
+            .expect("worker count accepted");
+        assert_eq!(settings.effective_workers(), workers);
+        let parallel = render_frames_with_settings(
+            &source,
+            &layout,
+            RATE,
+            RATE,
+            Interpolation::Motion,
+            settings,
+        )
+        .expect("parallel motion render");
+        assert_eq!(
+            parallel, baseline,
+            "workers={workers} must produce bit-identical pixels to workers=1"
+        );
+    }
+}
+
+#[test]
+fn multichannel_wsola_and_phase_stretch_match_single_channel_bit_identically() {
+    let left = tone(440.0, 48_000.0, 4800);
+    let right = tone(660.0, 48_000.0, 4800);
+
+    let left_wsola_plan = plan_stretch(&left, 1.5, 1024, 256).expect("left wsola plan");
+    let right_wsola_plan = plan_stretch(&right, 1.5, 1024, 256).expect("right wsola plan");
+    let expected_left_wsola = synthesize_stretch(&left, &left_wsola_plan);
+    let expected_right_wsola = synthesize_stretch(&right, &right_wsola_plan);
+    let multi_wsola =
+        stretch_channels_wsola(&[left.clone(), right.clone()], 1.5, 1024, 256, 2)
+            .expect("multi wsola");
+    assert_eq!(multi_wsola.len(), 2);
+    assert_eq!(multi_wsola[0], expected_left_wsola);
+    assert_eq!(multi_wsola[1], expected_right_wsola);
+
+    let left_phase_plan = plan_phase_stretch(&left, 1.5, 1024).expect("left phase plan");
+    let right_phase_plan = plan_phase_stretch(&right, 1.5, 1024).expect("right phase plan");
+    let expected_left_phase = synthesize_phase_stretch(&left, &left_phase_plan);
+    let expected_right_phase = synthesize_phase_stretch(&right, &right_phase_plan);
+    let multi_phase =
+        stretch_channels_phase(&[left, right], 1.5, 1024, 2).expect("multi phase");
+    assert_eq!(multi_phase.len(), 2);
+    assert_eq!(multi_phase[0], expected_left_phase);
+    assert_eq!(multi_phase[1], expected_right_phase);
 }

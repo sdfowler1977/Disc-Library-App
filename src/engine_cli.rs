@@ -2704,6 +2704,7 @@ pub fn help() -> String {
          --drives | --scan ROOT | --probe FILE | --import SOURCE MOVIES\n\
          --dvd-nav ROOT | --dvd-nav --menu ROOT OUTPUT.png [selected|activated|plain] [BUTTON] [MILLIS] [TITLE_SET] [MENU]\n\
          --dvd-nav --subpicture PACKET PALETTE OUTPUT\n\
+         --dvd-nav --ifo FILE | --dvd-nav --spu PACKET [PALETTE]\n\
          --dvd-nav '{\"action\":\"play\",\"source\":\"ROOT\",\"output\":\"MOVIE.mp4\",\"title\":1,\"chapter\":0,\"angle\":1,\"audio\":0,\"subtitle\":0}'\n\
          --pipeline SOURCE OUTPUT [PROFILE] [--steps JSON_ARRAY] [--cpu] [--denoise|--no-denoise] [--sharpen|--no-sharpen]\n\
          --upscale INPUT OUTPUT WxH OWxOH [--weights FILE] [--grain-mode off|remove|preserve|synthesize]\n\
@@ -2715,6 +2716,8 @@ pub fn help() -> String {
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
+         --interchange-read FILE|JSON                  Read MP4/MOV/XMP/MXF/EDL interchange metadata\n\
+         --interchange-write JSON | SOURCE OUTPUT JSON Write MP4/MOV/XMP/MXF/EDL interchange metadata\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
@@ -2739,7 +2742,7 @@ pub fn help() -> String {
 --render-queue cancel   '{"id":1}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file.
+Settings: pipeline.steps, time_remap.refinements, time_remap.workers, time_remap.interpolation, time_remap.audio_stretch, interchange.default_language, interchange.default_timecode_rate, interchange.write_xmp, interchange.preserve_on_export, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -2752,7 +2755,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         [action, body] => (action, body.as_str()),
         _ => return Err("Expected an operation and a JSON object".into()),
     };
-    if !matches!(name, "transport_srt" | "render_queue") {
+    if !matches!(name, "transport_srt" | "render_queue" | "time_remap" | "interchange_atoms") {
         return Err("Expected a JSON object".into());
     }
     let mut values: serde_json::Map<String, Value> =
@@ -2915,6 +2918,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "interchange_atoms" => Some("interchange."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {

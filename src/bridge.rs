@@ -1463,8 +1463,21 @@ impl App for Desktop {
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
  tool("accelerator.select","Select an accelerator and processing budget.","accelerator:auto|npu|gpu|cpu|dsp tile?:n halo?:n budget_ms?:f"),
  tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n"),
- tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize")
+ tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize"),
+ tool("time_remap_apply","Apply speed ramps, optical-flow frame synthesis, and audio time-stretch across configured worker threads. Pass input as a JSON object or fields directly.","input?"),
+ tool("time_remap_preview","Preview a time-remap curve schedule and optionally synthesize a single preview frame (PPM or PNG) with configured refinement depth and workers.","input?"),
+ tool("interchange_read","Read playback-safe NLE interchange atoms and metadata (aspect, aperture, colour, field order, timecode, chapters, markers, reel name, language, XMP) from an MP4, MOV, XMP, MXF or EDL file.","input?"),
+ tool("interchange_write","Write playback-safe NLE interchange atoms and metadata to an MP4, MOV, XMP, MXF or EDL output with verified round-trip readback.","input?")
  ];
+        for entry in &mut tools {
+            if matches!(
+                entry["name"].as_str(),
+                Some("time_remap_apply" | "time_remap_preview" | "interchange_read" | "interchange_write")
+            ) {
+                entry["inputSchema"]["additionalProperties"] = json!(true);
+                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            }
+        }
         let choices = V::Array(device_ids());
         for entry in &mut tools {
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
@@ -1540,6 +1553,30 @@ impl App for Desktop {
                 }
             })?;
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
+        }
+        if matches!(
+            k,
+            "time_remap_apply" | "time_remap_preview" | "interchange_read" | "interchange_write"
+        ) {
+            let mut obj = match x.get("input") {
+                Some(V::String(text)) => serde_json::from_str::<serde_json::Map<String, V>>(text)
+                    .map_err(|e| e.to_string())?,
+                Some(V::Object(map)) => map.clone(),
+                Some(V::Null) | None => x
+                    .as_object()
+                    .cloned()
+                    .ok_or("Operation input must be a JSON object")?,
+                _ => return Err("Operation input must be a JSON object or JSON text".into()),
+            };
+            let (op, action) = match k {
+                "time_remap_preview" => ("time_remap", "preview"),
+                "time_remap_apply" => ("time_remap", "apply"),
+                "interchange_read" => ("interchange_atoms", "read"),
+                "interchange_write" => ("interchange_atoms", "write"),
+                _ => unreachable!(),
+            };
+            obj.insert("action".into(), json!(action));
+            return crate::engine_cli::operation(op, &V::Object(obj).to_string());
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
             let input = match x.get("input") {

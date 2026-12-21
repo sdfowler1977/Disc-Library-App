@@ -70,8 +70,9 @@
 //! curve and the same pictures always produce the same result.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 // ---------------------------------------------------------------------------
 // The refusal
@@ -835,6 +836,14 @@ pub fn mean_absolute_difference(first: &Picture, second: &Picture) -> Result<f64
 // The motion
 // ---------------------------------------------------------------------------
 
+/// The starting refinement pass count when the caller does not specify one.
+pub const DEFAULT_REFINEMENTS: u32 = 4;
+
+/// Default worker count sized from host parallelism, with no artificial ceiling.
+pub fn default_workers() -> usize {
+    std::thread::available_parallelism().map_or(1, |count| count.get())
+}
+
 /// The settings a motion estimate runs with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MotionSettings {
@@ -845,20 +854,54 @@ pub struct MotionSettings {
     /// pixels of the finest level of the picture.
     pub window_radius: u32,
     /// How many times the estimate refines the motion at each level.
+    /// There is no hard ceiling on this depth.
     pub refinements: u32,
+    /// Number of worker threads for optical-flow estimation and frame synthesis.
+    /// Zero auto-sizes from `std::thread::available_parallelism()`, with no fixed ceiling.
+    pub workers: usize,
 }
 
 impl MotionSettings {
     /// Settings for a picture of the given size, with a window and a search
-    /// range taken from the size of the picture itself.
+    /// range taken from the size of the picture itself and default refinement
+    /// depth and host worker count.
     pub fn for_picture(width: u32, height: u32) -> MotionSettings {
+        Self::for_picture_with_refinements(width, height, DEFAULT_REFINEMENTS)
+    }
+
+    /// Settings for a picture of the given size with caller-selected refinement
+    /// iterations (uncapped) and host-sized worker threads.
+    pub fn for_picture_with_refinements(
+        width: u32,
+        height: u32,
+        refinements: u32,
+    ) -> MotionSettings {
         let smaller = width.min(height);
         let window = (smaller / 16).max(2);
         let search = (smaller / 4).max(window);
         MotionSettings {
             search_radius: search,
             window_radius: window,
-            refinements: 4,
+            refinements,
+            workers: default_workers(),
+        }
+    }
+
+    /// Set the worker thread count (any positive integer; zero is refused).
+    pub fn with_workers(mut self, workers: usize) -> Result<Self, TimeRemapError> {
+        if workers == 0 {
+            return Err(invalid("worker count must be at least one"));
+        }
+        self.workers = workers;
+        Ok(self)
+    }
+
+    /// Effective worker count, resolving zero to `default_workers()`.
+    pub fn effective_workers(&self) -> usize {
+        if self.workers == 0 {
+            default_workers()
+        } else {
+            self.workers
         }
     }
 }
@@ -1136,16 +1179,48 @@ fn measure_level(
     let rows = ((height - 2 * window + step - 1) / step).max(1) as usize;
     let mut block_horizontal = vec![0.0f64; columns * rows];
     let mut block_vertical = vec![0.0f64; columns * rows];
-    for row in 0..rows {
-        for column in 0..columns {
-            let centre_x = (window + column as i64 * step).min(width - window - 1);
-            let centre_y = (window + row as i64 * step).min(height - window - 1);
-            let index = centre_y as usize * width as usize + centre_x as usize;
-            let guess = motion[index];
-            let (dx, dy) = match_block(first, second, centre_x, centre_y, guess, radius, window);
-            block_horizontal[row * columns + column] = dx;
-            block_vertical[row * columns + column] = dy;
+    let workers = settings.effective_workers();
+    if workers <= 1 || rows <= 1 {
+        for row in 0..rows {
+            for column in 0..columns {
+                let centre_x = (window + column as i64 * step).min(width - window - 1);
+                let centre_y = (window + row as i64 * step).min(height - window - 1);
+                let index = centre_y as usize * width as usize + centre_x as usize;
+                let guess = motion[index];
+                let (dx, dy) = match_block(first, second, centre_x, centre_y, guess, radius, window);
+                block_horizontal[row * columns + column] = dx;
+                block_vertical[row * columns + column] = dy;
+            }
         }
+    } else {
+        let active = workers.min(rows);
+        let chunk_rows = rows.div_ceil(active);
+        let guess_field: &[(f64, f64)] = motion;
+        std::thread::scope(|scope| {
+            for (chunk_idx, (h_chunk, v_chunk)) in block_horizontal
+                .chunks_mut(chunk_rows * columns)
+                .zip(block_vertical.chunks_mut(chunk_rows * columns))
+                .enumerate()
+            {
+                let row_start = chunk_idx * chunk_rows;
+                let row_count = h_chunk.len() / columns;
+                scope.spawn(move || {
+                    for local_row in 0..row_count {
+                        let row = row_start + local_row;
+                        for column in 0..columns {
+                            let centre_x = (window + column as i64 * step).min(width - window - 1);
+                            let centre_y = (window + row as i64 * step).min(height - window - 1);
+                            let index = centre_y as usize * width as usize + centre_x as usize;
+                            let guess = guess_field[index];
+                            let (dx, dy) =
+                                match_block(first, second, centre_x, centre_y, guess, radius, window);
+                            h_chunk[local_row * columns + column] = dx;
+                            v_chunk[local_row * columns + column] = dy;
+                        }
+                    }
+                });
+            }
+        });
     }
     for y in 0..height {
         for x in 0..width {
@@ -1160,21 +1235,57 @@ fn measure_level(
             );
         }
     }
-    for y in window..height - window {
-        for x in window..width - window {
-            let index = y as usize * width as usize + x as usize;
-            let mut displacement = motion[index];
-            refine_pixel(
-                first,
-                second,
-                x,
-                y,
-                window,
-                settings.refinements,
-                &mut displacement,
-            );
-            motion[index] = displacement;
+    let refine_rows = (height - 2 * window).max(0) as usize;
+    if workers <= 1 || refine_rows <= 1 {
+        for y in window..height - window {
+            for x in window..width - window {
+                let index = y as usize * width as usize + x as usize;
+                let mut displacement = motion[index];
+                refine_pixel(
+                    first,
+                    second,
+                    x,
+                    y,
+                    window,
+                    settings.refinements,
+                    &mut displacement,
+                );
+                motion[index] = displacement;
+            }
         }
+    } else {
+        let w = width as usize;
+        let start_y = window as usize;
+        let end_y = (height - window) as usize;
+        let active = workers.min(refine_rows);
+        let chunk_rows = refine_rows.div_ceil(active);
+        let refine_slice = &mut motion[start_y * w..end_y * w];
+        std::thread::scope(|scope| {
+            for (chunk_idx, row_slice) in refine_slice.chunks_mut(chunk_rows * w).enumerate() {
+                let y_start = start_y + chunk_idx * chunk_rows;
+                let local_rows = row_slice.len() / w;
+                scope.spawn(move || {
+                    for local_y in 0..local_rows {
+                        let y = (y_start + local_y) as i64;
+                        let row_base = local_y * w;
+                        for x in window..width - window {
+                            let index = row_base + x as usize;
+                            let mut displacement = row_slice[index];
+                            refine_pixel(
+                                first,
+                                second,
+                                x,
+                                y,
+                                window,
+                                settings.refinements,
+                                &mut displacement,
+                            );
+                            row_slice[index] = displacement;
+                        }
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -1356,8 +1467,51 @@ pub fn estimate_motion_pair(
     second: &Picture,
     settings: MotionSettings,
 ) -> Result<MotionPair, TimeRemapError> {
-    let forward = estimate_motion(first, second, settings)?;
-    let backward = estimate_motion(second, first, settings)?;
+    if first.width != second.width || first.height != second.height {
+        return Err(mismatch("the two pictures are not the same size"));
+    }
+    if first.width == 0 || first.height == 0 {
+        return Err(invalid("a picture must hold at least one pixel"));
+    }
+    let workers = settings.effective_workers();
+    let (forward, backward) = if workers >= 2 {
+        let first_luma = first.brightness();
+        let second_luma = second.brightness();
+        let (first_levels, second_levels) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| pyramid(first_luma, first.width, first.height));
+            let b = scope.spawn(|| pyramid(second_luma, second.width, second.height));
+            (
+                a.join().expect("first pyramid worker panicked"),
+                b.join().expect("second pyramid worker panicked"),
+            )
+        });
+        let fwd_workers = (workers / 2).max(1);
+        let bwd_workers = (workers - fwd_workers).max(1);
+        let fwd_settings = MotionSettings {
+            workers: fwd_workers,
+            ..settings
+        };
+        let bwd_settings = MotionSettings {
+            workers: bwd_workers,
+            ..settings
+        };
+        std::thread::scope(|scope| {
+            let fwd = scope.spawn(|| {
+                estimate_through_levels(&first_levels, &second_levels, fwd_settings)
+            });
+            let bwd = scope.spawn(|| {
+                estimate_through_levels(&second_levels, &first_levels, bwd_settings)
+            });
+            (
+                fwd.join().expect("forward optical-flow worker panicked"),
+                bwd.join().expect("backward optical-flow worker panicked"),
+            )
+        })
+    } else {
+        let forward = estimate_motion(first, second, settings)?;
+        let backward = estimate_motion(second, first, settings)?;
+        (forward, backward)
+    };
     let occlusion = measure_occlusion(&forward, &backward);
     Ok(MotionPair {
         forward,
@@ -1483,13 +1637,78 @@ fn sample_picture(picture: &Picture, x: f64, y: f64) -> Option<Colour> {
     })
 }
 
+/// Synthesize one pixel of a motion-interpolated frame.
+fn synthesize_pixel(
+    first: &Picture,
+    second: &Picture,
+    share: f64,
+    motion: &MotionPair,
+    x: u32,
+    y: u32,
+) -> Colour {
+    let (dx, dy) = motion
+        .forward
+        .at_point(x as f64, y as f64)
+        .unwrap_or((0.0, 0.0));
+    let from_x = x as f64 - share * dx;
+    let from_y = y as f64 - share * dy;
+    let to_x = x as f64 + (1.0 - share) * dx;
+    let to_y = y as f64 + (1.0 - share) * dy;
+    let first_colour = sample_picture(first, from_x, from_y);
+    let second_colour = sample_picture(second, to_x, to_y);
+    let first_hidden = motion.occlusion.hides_from_second(
+        from_x.round().clamp(0.0, first.width as f64 - 1.0) as u32,
+        from_y.round().clamp(0.0, first.height as f64 - 1.0) as u32,
+    );
+    let second_hidden = motion.occlusion.hides_from_first(
+        to_x.round().clamp(0.0, second.width as f64 - 1.0) as u32,
+        to_y.round().clamp(0.0, second.height as f64 - 1.0) as u32,
+    );
+    let mut first_weight = (1.0 - share) * if first_hidden { 0.0 } else { 1.0 };
+    let mut second_weight = share * if second_hidden { 0.0 } else { 1.0 };
+    if first_colour.is_none() {
+        first_weight = 0.0;
+    }
+    if second_colour.is_none() {
+        second_weight = 0.0;
+    }
+    let total = first_weight + second_weight;
+    if total > 0.0 {
+        let first_colour = first_colour.unwrap_or_default();
+        let second_colour = second_colour.unwrap_or_default();
+        Colour {
+            r: mix(first_colour.r, second_colour.r, second_weight / total),
+            g: mix(first_colour.g, second_colour.g, second_weight / total),
+            b: mix(first_colour.b, second_colour.b, second_weight / total),
+        }
+    } else if let Some(colour) = first_colour {
+        colour
+    } else if let Some(colour) = second_colour {
+        colour
+    } else {
+        Colour::default()
+    }
+}
+
 /// The picture that lies between two pictures, built from the motion between
-/// them.
+/// them, using host-sized worker parallelism.
 pub fn synthesize(
     first: &Picture,
     second: &Picture,
     fraction: f64,
     motion: &MotionPair,
+) -> Result<Picture, TimeRemapError> {
+    synthesize_with_workers(first, second, fraction, motion, default_workers())
+}
+
+/// The picture that lies between two pictures, built from the motion between
+/// them across `workers` scoped threads (bit-identical for any worker count).
+pub fn synthesize_with_workers(
+    first: &Picture,
+    second: &Picture,
+    fraction: f64,
+    motion: &MotionPair,
+    workers: usize,
 ) -> Result<Picture, TimeRemapError> {
     if first.width != second.width || first.height != second.height {
         return Err(mismatch("the two pictures are not the same size"));
@@ -1497,59 +1716,50 @@ pub fn synthesize(
     if motion.forward.width != first.width || motion.forward.height != first.height {
         return Err(mismatch("the motion was measured on another picture"));
     }
+    let workers = if workers == 0 {
+        default_workers()
+    } else {
+        workers
+    };
     let share = if fraction.is_finite() {
         fraction.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let mut pixels = Vec::with_capacity(first.pixels.len());
-    for y in 0..first.height {
-        for x in 0..first.width {
-            let (dx, dy) = motion
-                .forward
-                .at_point(x as f64, y as f64)
-                .unwrap_or((0.0, 0.0));
-            let from_x = x as f64 - share * dx;
-            let from_y = y as f64 - share * dy;
-            let to_x = x as f64 + (1.0 - share) * dx;
-            let to_y = y as f64 + (1.0 - share) * dy;
-            let first_colour = sample_picture(first, from_x, from_y);
-            let second_colour = sample_picture(second, to_x, to_y);
-            let first_hidden = motion.occlusion.hides_from_second(
-                from_x.round().clamp(0.0, first.width as f64 - 1.0) as u32,
-                from_y.round().clamp(0.0, first.height as f64 - 1.0) as u32,
-            );
-            let second_hidden = motion.occlusion.hides_from_first(
-                to_x.round().clamp(0.0, second.width as f64 - 1.0) as u32,
-                to_y.round().clamp(0.0, second.height as f64 - 1.0) as u32,
-            );
-            let mut first_weight = (1.0 - share) * if first_hidden { 0.0 } else { 1.0 };
-            let mut second_weight = share * if second_hidden { 0.0 } else { 1.0 };
-            if first_colour.is_none() {
-                first_weight = 0.0;
+    let width = first.width as usize;
+    let height = first.height as usize;
+    if workers <= 1 || height <= 1 || width == 0 {
+        let mut pixels = Vec::with_capacity(first.pixels.len());
+        for y in 0..first.height {
+            for x in 0..first.width {
+                pixels.push(synthesize_pixel(first, second, share, motion, x, y));
             }
-            if second_colour.is_none() {
-                second_weight = 0.0;
-            }
-            let total = first_weight + second_weight;
-            let colour = if total > 0.0 {
-                let first_colour = first_colour.unwrap_or_default();
-                let second_colour = second_colour.unwrap_or_default();
-                Colour {
-                    r: mix(first_colour.r, second_colour.r, second_weight / total),
-                    g: mix(first_colour.g, second_colour.g, second_weight / total),
-                    b: mix(first_colour.b, second_colour.b, second_weight / total),
-                }
-            } else if let Some(colour) = first_colour {
-                colour
-            } else if let Some(colour) = second_colour {
-                colour
-            } else {
-                Colour::default()
-            };
-            pixels.push(colour);
         }
+        return Ok(Picture {
+            width: first.width,
+            height: first.height,
+            pixels,
+        });
     }
+    let mut pixels = vec![Colour::default(); first.pixels.len()];
+    let active = workers.min(height);
+    let chunk_rows = height.div_ceil(active);
+    std::thread::scope(|scope| {
+        for (chunk_idx, row_slice) in pixels.chunks_mut(chunk_rows * width).enumerate() {
+            let y_start = chunk_idx * chunk_rows;
+            let local_rows = row_slice.len() / width;
+            scope.spawn(move || {
+                for local_y in 0..local_rows {
+                    let y = (y_start + local_y) as u32;
+                    let base = local_y * width;
+                    for x in 0..first.width {
+                        row_slice[base + x as usize] =
+                            synthesize_pixel(first, second, share, motion, x, y);
+                    }
+                }
+            });
+        }
+    });
     Ok(Picture {
         width: first.width,
         height: first.height,
@@ -1609,7 +1819,12 @@ pub fn render_frames(
     )
 }
 
-/// Render with caller-selected motion search and refinement settings.
+/// Render with caller-selected motion search, refinement, and worker settings.
+///
+/// Unique neighbouring frame pairs have their bidirectional optical flow
+/// estimated in parallel across `settings.effective_workers()` scoped worker
+/// threads, and every output frame is synthesized in parallel across the same
+/// worker budget. Results are bit-identical for any worker count.
 pub fn render_frames_with_settings(
     pictures: &[Picture],
     layout: &RampLayout,
@@ -1630,28 +1845,167 @@ pub fn render_frames_with_settings(
             ));
         }
     }
+    let workers = settings.effective_workers();
     let samples = sample_frames(layout, pictures.len() as u64, source_rate, output_rate)?;
     let mut measured: HashMap<(u64, u64), MotionPair> = HashMap::new();
-    let mut rendered = Vec::with_capacity(samples.len());
-    for sample in samples {
-        let first = &pictures[sample.source_frame as usize];
-        let second = &pictures[sample.next_source_frame as usize];
-        if sample.source_frame == sample.next_source_frame || sample.fraction == 0.0 {
-            rendered.push(first.clone());
-            continue;
-        }
-        match method {
-            Interpolation::Blend => rendered.push(blend(first, second, sample.fraction)?),
-            Interpolation::Motion => {
-                let pair = (sample.source_frame, sample.next_source_frame);
-                if !measured.contains_key(&pair) {
-                    let motion = estimate_motion_pair(first, second, settings)?;
-                    measured.insert(pair, motion);
-                }
-                let motion = measured.get(&pair).expect("the motion was measured");
-                rendered.push(synthesize(first, second, sample.fraction, motion)?);
+
+    if method == Interpolation::Motion {
+        let mut unique_pairs = BTreeSet::new();
+        for sample in &samples {
+            if sample.source_frame != sample.next_source_frame && sample.fraction != 0.0 {
+                unique_pairs.insert((sample.source_frame, sample.next_source_frame));
             }
         }
+        let pairs: Vec<(u64, u64)> = unique_pairs.into_iter().collect();
+        if workers <= 1 || pairs.len() <= 1 {
+            for pair in pairs {
+                let first = &pictures[pair.0 as usize];
+                let second = &pictures[pair.1 as usize];
+                let motion = estimate_motion_pair(first, second, settings)?;
+                measured.insert(pair, motion);
+            }
+        } else {
+            let active = workers.min(pairs.len());
+            let sub_workers = (workers / active).max(1);
+            let pair_settings = MotionSettings {
+                workers: sub_workers,
+                ..settings
+            };
+            let next_pair = AtomicUsize::new(0);
+            let pairs_ref = &pairs;
+            let batch_results: Vec<Vec<(usize, Result<MotionPair, TimeRemapError>)>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..active)
+                        .map(|_| {
+                            let next = &next_pair;
+                            scope.spawn(move || {
+                                let mut local = Vec::new();
+                                loop {
+                                    let idx = next.fetch_add(1, AtomicOrdering::Relaxed);
+                                    if idx >= pairs_ref.len() {
+                                        break;
+                                    }
+                                    let (a, b) = pairs_ref[idx];
+                                    let result = estimate_motion_pair(
+                                        &pictures[a as usize],
+                                        &pictures[b as usize],
+                                        pair_settings,
+                                    );
+                                    local.push((idx, result));
+                                }
+                                local
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("optical-flow worker panicked"))
+                        .collect()
+                });
+            let mut ordered: Vec<Option<Result<MotionPair, TimeRemapError>>> =
+                (0..pairs.len()).map(|_| None).collect();
+            for chunk in batch_results {
+                for (idx, result) in chunk {
+                    ordered[idx] = Some(result);
+                }
+            }
+            for (idx, item) in ordered.into_iter().enumerate() {
+                let motion = item.expect("every pair was estimated")?;
+                measured.insert(pairs[idx], motion);
+            }
+        }
+    }
+
+    if workers <= 1 || samples.len() <= 1 {
+        let mut rendered = Vec::with_capacity(samples.len());
+        for sample in samples {
+            let first = &pictures[sample.source_frame as usize];
+            let second = &pictures[sample.next_source_frame as usize];
+            if sample.source_frame == sample.next_source_frame || sample.fraction == 0.0 {
+                rendered.push(first.clone());
+                continue;
+            }
+            match method {
+                Interpolation::Blend => rendered.push(blend(first, second, sample.fraction)?),
+                Interpolation::Motion => {
+                    let pair = (sample.source_frame, sample.next_source_frame);
+                    let motion = measured.get(&pair).expect("the motion was measured");
+                    rendered.push(synthesize_with_workers(
+                        first,
+                        second,
+                        sample.fraction,
+                        motion,
+                        workers,
+                    )?);
+                }
+            }
+        }
+        return Ok(rendered);
+    }
+
+    let active = workers.min(samples.len());
+    let sub_workers = (workers / active).max(1);
+    let next_sample = AtomicUsize::new(0);
+    let samples_ref = &samples;
+    let measured_ref = &measured;
+    let batch_frames: Vec<Vec<(usize, Result<Picture, TimeRemapError>)>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..active)
+                .map(|_| {
+                    let next = &next_sample;
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, AtomicOrdering::Relaxed);
+                            if idx >= samples_ref.len() {
+                                break;
+                            }
+                            let sample = samples_ref[idx];
+                            let first = &pictures[sample.source_frame as usize];
+                            let second = &pictures[sample.next_source_frame as usize];
+                            let result = if sample.source_frame == sample.next_source_frame
+                                || sample.fraction == 0.0
+                            {
+                                Ok(first.clone())
+                            } else {
+                                match method {
+                                    Interpolation::Blend => blend(first, second, sample.fraction),
+                                    Interpolation::Motion => {
+                                        let pair = (sample.source_frame, sample.next_source_frame);
+                                        let motion = measured_ref
+                                            .get(&pair)
+                                            .expect("the motion was measured");
+                                        synthesize_with_workers(
+                                            first,
+                                            second,
+                                            sample.fraction,
+                                            motion,
+                                            sub_workers,
+                                        )
+                                    }
+                                }
+                            };
+                            local.push((idx, result));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("frame-synthesis worker panicked"))
+                .collect()
+        });
+    let mut slots: Vec<Option<Result<Picture, TimeRemapError>>> =
+        (0..samples.len()).map(|_| None).collect();
+    for chunk in batch_frames {
+        for (idx, result) in chunk {
+            slots[idx] = Some(result);
+        }
+    }
+    let mut rendered = Vec::with_capacity(samples.len());
+    for item in slots {
+        rendered.push(item.expect("every output frame was rendered")?);
     }
     Ok(rendered)
 }
@@ -2087,4 +2441,85 @@ fn transform(real: &mut [f64], imaginary: &mut [f64], inverse: bool) {
             imaginary[index] *= scale;
         }
     }
+}
+
+/// Stretch multiple independent audio channels with WSOLA overlap-add across
+/// `workers` scoped threads (bit-identical to single-thread output).
+pub fn stretch_channels_wsola(
+    channels: &[Vec<f64>],
+    ratio: f64,
+    frame: usize,
+    search: usize,
+    workers: usize,
+) -> Result<Vec<Vec<f64>>, TimeRemapError> {
+    let workers = if workers == 0 {
+        default_workers()
+    } else {
+        workers
+    };
+    if workers <= 1 || channels.len() <= 1 {
+        return channels
+            .iter()
+            .map(|ch| {
+                let plan = plan_stretch(ch, ratio, frame, search)?;
+                Ok(synthesize_stretch(ch, &plan))
+            })
+            .collect();
+    }
+    let results: Vec<Result<Vec<f64>, TimeRemapError>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = channels
+            .iter()
+            .map(|ch| {
+                scope.spawn(move || {
+                    let plan = plan_stretch(ch, ratio, frame, search)?;
+                    Ok(synthesize_stretch(ch, &plan))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("audio stretch worker panicked"))
+            .collect()
+    });
+    results.into_iter().collect()
+}
+
+/// Stretch multiple independent audio channels with phase-vocoder synthesis
+/// across `workers` scoped threads (bit-identical to single-thread output).
+pub fn stretch_channels_phase(
+    channels: &[Vec<f64>],
+    ratio: f64,
+    frame: usize,
+    workers: usize,
+) -> Result<Vec<Vec<f64>>, TimeRemapError> {
+    let workers = if workers == 0 {
+        default_workers()
+    } else {
+        workers
+    };
+    if workers <= 1 || channels.len() <= 1 {
+        return channels
+            .iter()
+            .map(|ch| {
+                let plan = plan_phase_stretch(ch, ratio, frame)?;
+                Ok(synthesize_phase_stretch(ch, &plan))
+            })
+            .collect();
+    }
+    let results: Vec<Result<Vec<f64>, TimeRemapError>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = channels
+            .iter()
+            .map(|ch| {
+                scope.spawn(move || {
+                    let plan = plan_phase_stretch(ch, ratio, frame)?;
+                    Ok(synthesize_phase_stretch(ch, &plan))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("audio phase-stretch worker panicked"))
+            .collect()
+    });
+    results.into_iter().collect()
 }

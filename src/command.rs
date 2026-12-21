@@ -108,7 +108,8 @@ pub fn cli(a: &[String]) -> R<String> {
         if !matches!(method, "studio_status" | "studio_events" | "scene_new" | "scene_switch"
             | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
             | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run"
-            | "render_queue" | "dvd_nav") {
+            | "render_queue" | "dvd_nav" | "time_remap_apply" | "time_remap_preview"
+            | "interchange_read" | "interchange_write") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
@@ -146,9 +147,49 @@ pub fn cli(a: &[String]) -> R<String> {
  "--dvd-selection"=>crate::playback::preferred(Path::new(arg(2)?),arg(3)?.parse().map_err(|_|"Invalid title")?,arg(4)?.parse().map_err(|_|"Invalid track")?).map(|v|v.to_string()),
  "--check-dvd-read"=>crate::playback::check_reader(Path::new(arg(2)?)).map(|_|"DVD reader confirmed end of title".into()),
  "--dvd-play"=>crate::playback::capture(Path::new(arg(2)?),Path::new(arg(3)?),Path::new(a.get(4).map(String::as_str).unwrap_or(""))),
+ "--interchange-read" => {
+     let raw = arg(2)?;
+     let input = if raw.trim_start().starts_with('{') {
+         let mut obj: serde_json::Map<String, serde_json::Value> =
+             serde_json::from_str(raw).map_err(|e| e.to_string())?;
+         obj.insert("action".into(), serde_json::json!("read"));
+         serde_json::Value::Object(obj).to_string()
+     } else {
+         serde_json::json!({"action": "read", "source": raw}).to_string()
+     };
+     crate::engine_cli::operation("interchange_atoms", &input).map(|v| v.to_string())
+ },
+ "--interchange-write" => {
+     let input = match &a[2..] {
+         [raw] if raw.trim_start().starts_with('{') => {
+             let mut obj: serde_json::Map<String, serde_json::Value> =
+                 serde_json::from_str(raw).map_err(|e| e.to_string())?;
+             obj.insert("action".into(), serde_json::json!("write"));
+             serde_json::Value::Object(obj).to_string()
+         }
+         [src, dst, raw] => {
+             let mut obj: serde_json::Map<String, serde_json::Value> =
+                 serde_json::from_str(raw).map_err(|e| e.to_string())?;
+             obj.insert("source".into(), serde_json::json!(src));
+             obj.insert("output".into(), serde_json::json!(dst));
+             obj.insert("action".into(), serde_json::json!("write"));
+             serde_json::Value::Object(obj).to_string()
+         }
+         _ => return Err("Use --interchange-write JSON or --interchange-write SOURCE OUTPUT JSON".into()),
+     };
+     crate::engine_cli::operation("interchange_atoms", &input).map(|v| v.to_string())
+ },
  "--dvd-nav" if arg(2)? == "--subpicture" => crate::dvd_nav::operation(&serde_json::json!({
      "action":"subpicture_png", "packet":arg(3)?, "palette":arg(4)?, "output":arg(5)?
  })).map(|result| result["path"].as_str().unwrap_or_default().to_owned()),
+ "--dvd-nav" if arg(2)? == "--ifo" => crate::dvd_nav::operation(&serde_json::json!({
+     "action":"ifo_inspect", "source":arg(3)?
+ })).map(|value| value.to_string()),
+ "--dvd-nav" if arg(2)? == "--spu" => {
+     let mut input = serde_json::json!({"action":"decode_spu", "packet":arg(3)?});
+     if let Some(palette) = a.get(4) { input["palette"] = palette.as_str().into(); }
+     crate::dvd_nav::operation(&input).map(|value| value.to_string())
+ },
  "--dvd-nav" if arg(2)? == "--menu" => {
      let mut input = serde_json::json!({"action":"menu_picture","source":arg(3)?,"output":arg(4)?});
      if let Some(state) = a.get(5) { input["state"] = state.as_str().into(); }

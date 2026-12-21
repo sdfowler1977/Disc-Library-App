@@ -593,15 +593,18 @@ mod filter_tests {
     }
 }
 pub fn operation(name: &str, x: &Value) -> R<Value> {
-    let (source, output) = paths(x)?;
-    if name == "interchange_atoms" && output.extension().is_none_or(|e| e != "mp4") {
-        return Err("Interchange output must be an MP4 file".into());
+    if name == "interchange_atoms" {
+        if x.get("action").and_then(Value::as_str) == Some("read") {
+            return interchange_read(x);
+        }
+        return interchange_write(x);
     }
+    let (source, output) = paths(x)?;
     let source_is_ppm = source.extension().is_none_or(|e| e == "ppm");
-    if name != "interchange_atoms" && !source_is_ppm {
+    if !source_is_ppm {
         return video_operation(name, source, output, x);
     }
-    if name != "interchange_atoms" && output.extension().is_none_or(|e| e != "ppm") {
+    if output.extension().is_none_or(|e| e != "ppm") {
         return Err("Picture output must be a PPM file".into());
     }
     match name {
@@ -695,7 +698,6 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
             write_ppm(output, w, h, &out)?;
             Ok(ppm_result(output, w, h))
         }
-        "interchange_atoms" => interchange(source, output, x),
         _ => Err(format!("Unknown picture operation: {name}")),
     }
 }
@@ -938,29 +940,133 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
         json!({"output":output,"width":width,"height":height,"frames":count,"format":"video","audio_preserved":compressed_audio.as_ref().is_some_and(|tracks| !tracks.is_empty()) || !clip.audio.is_empty()}),
     )
 }
-fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
-    let original = crate::media_pipeline::mp4::read_tracks(source)?;
-    let videos: Vec<_> = original
-        .iter()
-        .filter(|t| t.is_video() && !t.sizes.is_empty())
-        .collect();
-    if videos.is_empty() {
-        return Err("MP4 has no video frames".into());
+fn interchange_format(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" => Some("mp4"),
+        "mov" => Some("mov"),
+        "xmp" => Some("xmp"),
+        "edl" => Some("edl"),
+        "mxf" => Some("mxf"),
+        _ => None,
     }
-    let input = fs::read(source).map_err(|e| e.to_string())?;
-    let mut changed = input.clone();
+}
+
+fn interchange_to_json(meta: &crate::interchange_atoms::InterchangeMetadata) -> serde_json::Map<String, Value> {
+    let mut atoms = serde_json::Map::new();
+    if let Some(read) = &meta.pixel_aspect_ratio {
+        atoms.insert(
+            "pixel_aspect_ratio".into(),
+            json!({"horizontal": read.h_spacing, "vertical": read.v_spacing}),
+        );
+    }
+    if let Some(read) = &meta.clean_aperture {
+        atoms.insert(
+            "clean_aperture".into(),
+            json!({
+                "width": [read.width.0, read.width.1],
+                "height": [read.height.0, read.height.1],
+                "horizontal_offset": [read.horizontal_offset.0, read.horizontal_offset.1],
+                "vertical_offset": [read.vertical_offset.0, read.vertical_offset.1]
+            }),
+        );
+    }
+    if let Some(read) = &meta.colour {
+        atoms.insert(
+            "colour".into(),
+            json!({
+                "primaries": format!("{:?}", read.primaries),
+                "transfer": format!("{:?}", read.transfer),
+                "matrix": format!("{:?}", read.matrix),
+                "full_range": read.full_range
+            }),
+        );
+    }
+    if let Some(read) = &meta.field_order {
+        atoms.insert(
+            "field_order".into(),
+            json!({"fields": read.fields, "detail": read.detail}),
+        );
+    }
+    if let Some(read) = &meta.timecode {
+        atoms.insert(
+            "timecode".into(),
+            json!({
+                "hours": read.timecode.hours,
+                "minutes": read.timecode.minutes,
+                "seconds": read.timecode.seconds,
+                "frames": read.timecode.frames,
+                "drop_frame": read.timecode.drop_frame,
+                "rate": read.rate.label(),
+                "formatted": read.timecode.format()
+            }),
+        );
+    }
+    if !meta.chapters.is_empty() {
+        atoms.insert(
+            "chapters".into(),
+            json!(meta
+                .chapters
+                .iter()
+                .map(|c| json!({"start_ms": c.start_ms, "label": c.label}))
+                .collect::<Vec<_>>()),
+        );
+    }
+    if let Some(duration) = meta.chapter_duration_ms {
+        atoms.insert(
+            "chapter_track".into(),
+            json!({
+                "duration_ms": duration,
+                "chapters": meta
+                    .chapters
+                    .iter()
+                    .map(|c| json!({"start_ms": c.start_ms, "label": c.label}))
+                    .collect::<Vec<_>>()
+            }),
+        );
+    }
+    if let Some(name) = &meta.track_name {
+        atoms.insert("track_name".into(), json!(name));
+    }
+    if let Some(reel) = &meta.reel_name {
+        atoms.insert("reel_name".into(), json!(reel));
+    }
+    if let Some(lang) = &meta.language {
+        atoms.insert(
+            "language".into(),
+            json!(crate::interchange_atoms::format_language_code(lang)),
+        );
+    }
+    if !meta.markers.is_empty() {
+        atoms.insert(
+            "markers".into(),
+            json!(meta
+                .markers
+                .iter()
+                .map(|m| json!({
+                    "start_ms": m.start_ms,
+                    "duration_ms": m.duration_ms,
+                    "name": m.name,
+                    "note": m.note,
+                    "color": m.color
+                }))
+                .collect::<Vec<_>>()),
+        );
+    }
+    atoms
+}
+
+fn parse_interchange_request(x: &Value) -> R<crate::interchange_atoms::InterchangeMetadata> {
+    use crate::interchange_atoms::{
+        parse_language_code, Chapter, CleanAperture, ColourMetadata, FieldOrder, FrameRate,
+        InterchangeMetadata, Marker, PixelAspectRatio, Timecode, TimecodeDescription,
+    };
+    let mut meta = InterchangeMetadata::default();
     if x.get("horizontal").is_some() || x.get("vertical").is_some() {
-        let ratio = crate::interchange_atoms::PixelAspectRatio {
+        meta.pixel_aspect_ratio = Some(PixelAspectRatio {
             h_spacing: integer(x, "horizontal", 1)?,
             v_spacing: integer(x, "vertical", 1)?,
-        };
-        // The interchange stream carries version and flags. Inside a video
-        // sample entry pasp is a plain box with just the two spacing fields.
-        let interchange = crate::interchange_atoms::write_pixel_aspect_ratio(&ratio)?;
-        let mut atom = 16u32.to_be_bytes().to_vec();
-        atom.extend_from_slice(&interchange[4..8]);
-        atom.extend_from_slice(&interchange[12..]);
-        changed = replace_atom(&changed, &atom, b"pasp")?;
+        });
     }
     let crop_keys = [
         "crop_width_n",
@@ -973,7 +1079,7 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
         "vertical_offset_d",
     ];
     if crop_keys.iter().any(|key| x.get(key).is_some()) {
-        let aperture = crate::interchange_atoms::CleanAperture {
+        meta.clean_aperture = Some(CleanAperture {
             width: (
                 integer(x, "crop_width_n", 1)?,
                 integer(x, "crop_width_d", 1)?,
@@ -998,42 +1104,33 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
                     .map_err(|_| "Invalid vertical_offset_n")?,
                 integer(x, "vertical_offset_d", 1)?,
             ),
-        };
-        let crop = crate::interchange_atoms::write_clean_aperture(&aperture)?;
-        changed = replace_atom(&changed, &crop, b"clap")?;
+        });
     }
-    if let Some(colour) = x.get("colour").and_then(Value::as_str) {
-        let metadata = match colour {
-            "bt709" => crate::interchange_atoms::ColourMetadata::bt709(),
-            "bt2020_sdr" => crate::interchange_atoms::ColourMetadata::bt2020_sdr(),
-            "bt2020_pq" => crate::interchange_atoms::ColourMetadata::bt2020_pq(),
-            "bt2020_hlg" => crate::interchange_atoms::ColourMetadata::bt2020_hlg(),
+    if let Some(colour) = x.get("colour").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        meta.colour = Some(match colour {
+            "bt601_ntsc" => ColourMetadata::bt601_ntsc(),
+            "bt601_pal" => ColourMetadata::bt601_pal(),
+            "bt709" => ColourMetadata::bt709(),
+            "bt2020_sdr" => ColourMetadata::bt2020_sdr(),
+            "bt2020_pq" => ColourMetadata::bt2020_pq(),
+            "bt2020_hlg" => ColourMetadata::bt2020_hlg(),
             _ => return Err("Unknown colour metadata".into()),
-        };
-        let full = crate::interchange_atoms::write_colour_metadata(&metadata)?;
-        let mut plain = (full.len() as u32 - 4).to_be_bytes().to_vec();
-        plain.extend_from_slice(&full[4..8]);
-        plain.extend_from_slice(&full[12..]);
-        changed = replace_atom(&changed, &plain, b"colr")?;
+        });
     }
     if x.get("fields").is_some() || x.get("field_detail").is_some() {
         let fields = u8::try_from(integer(x, "fields", 1)?).map_err(|_| "Invalid fields")?;
         let detail =
             u8::try_from(integer(x, "field_detail", 0)?).map_err(|_| "Invalid field_detail")?;
-        let atom =
-            crate::interchange_atoms::write_field_order(&crate::interchange_atoms::FieldOrder {
-                fields,
-                detail,
-            })?;
-        changed = replace_atom(&changed, &atom, b"fiel")?;
+        meta.field_order = Some(FieldOrder { fields, detail });
     }
     if let Some(value) = x.get("timecode") {
-        use crate::interchange_atoms::{FrameRate, Timecode, TimecodeDescription};
-        let rate = match value
+        let rate_str = value
             .get("rate")
             .and_then(Value::as_str)
-            .ok_or("Missing timecode rate")?
-        {
+            .or_else(|| x.get("default_timecode_rate").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing timecode rate")?;
+        let rate = match rate_str {
             "23.976" => FrameRate::Fps23976,
             "24" => FrameRate::Fps24,
             "25" => FrameRate::Fps25,
@@ -1047,7 +1144,7 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
         let component = |key: &str| -> R<u8> {
             u8::try_from(integer(value, key, 0)?).map_err(|_| format!("Invalid timecode {key}"))
         };
-        let description = TimecodeDescription {
+        meta.timecode = Some(TimecodeDescription {
             timecode: Timecode {
                 hours: component("hours")?,
                 minutes: component("minutes")?,
@@ -1059,16 +1156,10 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
                     .unwrap_or(false),
             },
             rate,
-        };
-        changed = replace_user_atom(
-            &changed,
-            &crate::interchange_atoms::write_timecode_description(&description)?,
-            b"tmcd",
-        )?;
+        });
     }
     if let Some(values) = x.get("chapters").and_then(Value::as_array) {
-        use crate::interchange_atoms::{Chapter, ChapterTrack};
-        let chapters = values
+        meta.chapters = values
             .iter()
             .map(|v| {
                 Ok(Chapter {
@@ -1084,25 +1175,261 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
                 })
             })
             .collect::<R<Vec<_>>>()?;
-        changed = replace_user_atom(
-            &changed,
-            &crate::interchange_atoms::write_chpl(&chapters)?,
-            b"chpl",
-        )?;
-        if let Some(duration) = x.get("chapter_duration_ms").and_then(Value::as_u64) {
-            changed = replace_user_atom(
-                &changed,
-                &crate::interchange_atoms::write_chapter_track(&ChapterTrack {
-                    chapters,
-                    duration_ms: duration,
-                })?,
-                b"ctra",
-            )?;
-        }
+        meta.chapter_duration_ms = x.get("chapter_duration_ms").and_then(Value::as_u64);
     }
-    if let Some(name) = x.get("track_name").and_then(Value::as_str) {
-        let item = crate::interchange_atoms::write_track_name(name)?;
-        changed = replace_user_atom(&changed, &item, b"\xa9nam")?;
+    if let Some(name) = x
+        .get("track_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        meta.track_name = Some(name.to_owned());
+    }
+    if let Some(reel) = x
+        .get("reel_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        meta.reel_name = Some(reel.to_owned());
+    }
+    if let Some(lang) = x
+        .get("language")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            x.get("default_language")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+    {
+        meta.language = Some(parse_language_code(lang)?);
+    }
+    if let Some(values) = x.get("markers").and_then(Value::as_array) {
+        meta.markers = values
+            .iter()
+            .map(|v| {
+                Ok(Marker {
+                    start_ms: v
+                        .get("start_ms")
+                        .and_then(Value::as_u64)
+                        .ok_or("Invalid marker start_ms")?,
+                    duration_ms: v
+                        .get("duration_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    name: v
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    note: v
+                        .get("note")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    color: v
+                        .get("color")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
+    }
+    meta.validate()?;
+    Ok(meta)
+}
+
+/// Read interchange metadata atoms from an MP4, MOV, XMP, EDL, or MXF file.
+pub fn interchange_read(x: &Value) -> R<Value> {
+    let source_str = x
+        .get("source")
+        .or_else(|| x.get("path"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("Provide source path to read interchange metadata")?;
+    let source = Path::new(source_str);
+    let format = interchange_format(source)
+        .ok_or("Interchange read supports MP4, MOV, XMP, EDL, or MXF files")?;
+    let bytes = fs::read(source).map_err(|e| format!("Cannot read {}: {e}", source.display()))?;
+    let (meta, frames, track_languages) = match format {
+        "mp4" | "mov" => {
+            let meta = crate::media_pipeline::mp4::read_interchange(source)?;
+            let tracks = crate::media_pipeline::mp4::read_tracks(source)?;
+            let frames: usize = tracks
+                .iter()
+                .filter(|t| t.is_video())
+                .map(|t| t.sizes.len())
+                .sum();
+            let langs: Vec<String> = tracks
+                .iter()
+                .map(|t| crate::interchange_atoms::format_language_code(&t.language))
+                .collect();
+            (meta, frames, langs)
+        }
+        "xmp" => {
+            let text = String::from_utf8(bytes).map_err(|e| format!("XMP is not UTF-8: {e}"))?;
+            (crate::interchange_atoms::parse_xmp_packet(&text)?, 0, Vec::new())
+        }
+        "edl" => {
+            let text = String::from_utf8(bytes).map_err(|e| format!("EDL is not UTF-8: {e}"))?;
+            (crate::interchange_atoms::parse_edl_metadata(&text)?, 0, Vec::new())
+        }
+        "mxf" => (
+            crate::interchange_atoms::parse_mxf_interchange(&bytes)?,
+            0,
+            Vec::new(),
+        ),
+        _ => return Err("Unsupported interchange format".into()),
+    };
+    let raw = fs::read(source).map_err(|e| e.to_string())?;
+    let playback_only = crate::interchange_atoms::verify_playback_only(&raw).is_ok();
+    let atoms = interchange_to_json(&meta);
+    let horizontal = atoms
+        .get("pixel_aspect_ratio")
+        .and_then(|v| v.get("horizontal"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let vertical = atoms
+        .get("pixel_aspect_ratio")
+        .and_then(|v| v.get("vertical"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok(json!({
+        "source": source,
+        "format": format,
+        "frames": frames,
+        "horizontal": horizontal,
+        "vertical": vertical,
+        "track_languages": track_languages,
+        "playback_only_clean": playback_only,
+        "atoms": atoms,
+    }))
+}
+
+/// Write interchange metadata atoms into an MP4, MOV, XMP, EDL, or MXF output.
+pub fn interchange_write(x: &Value) -> R<Value> {
+    let output_str = x
+        .get("output")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("Missing output")?;
+    let output = Path::new(output_str);
+    let out_format = interchange_format(output)
+        .ok_or("Interchange output must be an MP4, MOV, XMP, EDL, or MXF file")?;
+    let write_xmp = x
+        .get("write_xmp")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let requested = parse_interchange_request(x)?;
+
+    if matches!(out_format, "xmp" | "edl" | "mxf") {
+        let mut combined = requested;
+        if let Some(src_str) = x.get("source").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let src = Path::new(src_str);
+            if let Some(src_fmt) = interchange_format(src) {
+                let existing = match src_fmt {
+                    "mp4" | "mov" => crate::media_pipeline::mp4::read_interchange(src)?,
+                    "xmp" => crate::interchange_atoms::parse_xmp_packet(
+                        &fs::read_to_string(src).map_err(|e| e.to_string())?,
+                    )?,
+                    "edl" => crate::interchange_atoms::parse_edl_metadata(
+                        &fs::read_to_string(src).map_err(|e| e.to_string())?,
+                    )?,
+                    "mxf" => crate::interchange_atoms::parse_mxf_interchange(
+                        &fs::read(src).map_err(|e| e.to_string())?,
+                    )?,
+                    _ => Default::default(),
+                };
+                combined.merge_missing(&existing);
+            }
+        }
+        let encoded: Vec<u8> = match out_format {
+            "xmp" => crate::interchange_atoms::write_xmp_packet(&combined)?.into_bytes(),
+            "edl" => crate::interchange_atoms::write_edl_metadata(&combined)?.into_bytes(),
+            "mxf" => crate::interchange_atoms::write_mxf_interchange(&combined)?,
+            _ => unreachable!(),
+        };
+        write_new(output, &encoded)?;
+        let readback = match out_format {
+            "xmp" => crate::interchange_atoms::parse_xmp_packet(
+                &fs::read_to_string(output).map_err(|e| e.to_string())?,
+            )?,
+            "edl" => crate::interchange_atoms::parse_edl_metadata(
+                &fs::read_to_string(output).map_err(|e| e.to_string())?,
+            )?,
+            "mxf" => crate::interchange_atoms::parse_mxf_interchange(
+                &fs::read(output).map_err(|e| e.to_string())?,
+            )?,
+            _ => unreachable!(),
+        };
+        let atoms = interchange_to_json(&readback);
+        return Ok(json!({
+            "output": output,
+            "format": out_format,
+            "bytes_written": encoded.len(),
+            "frames": 0,
+            "playback_only_clean": true,
+            "atoms": atoms,
+        }));
+    }
+
+    // MP4 or QuickTime MOV output.
+    let (source, output) = paths(x)?;
+    let src_is_iso = interchange_format(source).is_some_and(|f| matches!(f, "mp4" | "mov"));
+    if !src_is_iso {
+        // Non-ISO video source (e.g. MPEG-2): mux through Mp4Writer with interchange atoms.
+        let clip = crate::footage::read(source)?;
+        if clip.frames.is_empty() {
+            return Err("Source has no video frames".into());
+        }
+        let bitrate = integer(x, "bitrate_kbps", 8000)?;
+        crate::footage::write_with_interchange(
+            output,
+            &clip,
+            bitrate,
+            &crate::media_pipeline::types::MediaTags::default(),
+            &requested,
+            write_xmp,
+        )?;
+        let readback = crate::media_pipeline::mp4::read_interchange(output)?;
+        let atoms = interchange_to_json(&readback);
+        let horizontal = atoms
+            .get("pixel_aspect_ratio")
+            .and_then(|v| v.get("horizontal"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let vertical = atoms
+            .get("pixel_aspect_ratio")
+            .and_then(|v| v.get("vertical"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let bytes_written = fs::metadata(output).map_err(|e| e.to_string())?.len();
+        return Ok(json!({
+            "output": output,
+            "format": out_format,
+            "horizontal": horizontal,
+            "vertical": vertical,
+            "bytes_written": bytes_written,
+            "frames": clip.frames.len(),
+            "playback_only_clean": true,
+            "atoms": atoms,
+        }));
+    }
+
+    let original = crate::media_pipeline::mp4::read_tracks(source)?;
+    let videos: Vec<_> = original
+        .iter()
+        .filter(|t| t.is_video() && !t.sizes.is_empty())
+        .collect();
+    if videos.is_empty() {
+        return Err("MP4/MOV has no video frames".into());
+    }
+    let input = fs::read(source).map_err(|e| e.to_string())?;
+    let mut changed =
+        crate::interchange_atoms::write_mp4_interchange(&input, &requested, write_xmp)?;
+    // If converting MP4 -> MOV, mark ftyp major brand as QuickTime `qt  `.
+    if out_format == "mov" && changed.len() >= 12 && &changed[4..8] == b"ftyp" {
+        changed[8..12].copy_from_slice(b"qt  ");
     }
     write_new(output, &changed)?;
     let checked = crate::media_pipeline::mp4::read_tracks(output)?;
@@ -1121,62 +1448,15 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
                     })
         })
     {
-        return Err("Aspect edit changed sample tables or data".into());
+        return Err("Interchange edit changed sample tables or data".into());
     }
     let frames: usize = checked
         .iter()
         .filter(|t| t.is_video())
         .map(|t| t.sizes.len())
         .sum();
-    let mut atoms = serde_json::Map::new();
-    if let Some(atom) = video_atom(&changed, b"pasp")? {
-        let full = plain_as_full(atom)?;
-        let read = crate::interchange_atoms::parse_pixel_aspect_ratio(&full)?;
-        atoms.insert(
-            "pixel_aspect_ratio".into(),
-            json!({"horizontal":read.h_spacing,"vertical":read.v_spacing}),
-        );
-    }
-    if let Some(atom) = video_atom(&changed, b"clap")? {
-        let read = crate::interchange_atoms::parse_clean_aperture(atom)?;
-        atoms.insert("clean_aperture".into(),json!({"width":[read.width.0,read.width.1],"height":[read.height.0,read.height.1],"horizontal_offset":[read.horizontal_offset.0,read.horizontal_offset.1],"vertical_offset":[read.vertical_offset.0,read.vertical_offset.1]}));
-    }
-    if let Some(atom) = video_atom(&changed, b"colr")? {
-        let full = plain_as_full(atom)?;
-        let read = crate::interchange_atoms::parse_colour_metadata(&full)?;
-        atoms.insert("colour".into(),json!({"primaries":format!("{:?}",read.primaries),"transfer":format!("{:?}",read.transfer),"matrix":format!("{:?}",read.matrix),"full_range":read.full_range}));
-    }
-    if let Some(atom) = video_atom(&changed, b"fiel")? {
-        let read = crate::interchange_atoms::parse_field_order(atom)?;
-        atoms.insert(
-            "field_order".into(),
-            json!({"fields":read.fields,"detail":read.detail}),
-        );
-    }
-    if let Some(atom) = user_atom(&changed, &[*b"udta", *b"tmcd"])? {
-        let read = crate::interchange_atoms::parse_timecode_description(atom)?;
-        atoms.insert("timecode".into(),json!({"hours":read.timecode.hours,"minutes":read.timecode.minutes,"seconds":read.timecode.seconds,"frames":read.timecode.frames,"drop_frame":read.timecode.drop_frame,"rate":read.rate.label()}));
-    }
-    if let Some(atom) = user_atom(&changed, &[*b"udta", *b"chpl"])? {
-        let read = crate::interchange_atoms::parse_chpl(atom)?;
-        atoms.insert(
-            "chapters".into(),
-            json!(read
-                .iter()
-                .map(|c| json!({"start_ms":c.start_ms,"label":c.label}))
-                .collect::<Vec<_>>()),
-        );
-    }
-    if let Some(atom) = user_atom(&changed, &[*b"udta", *b"ctra"])? {
-        let read = crate::interchange_atoms::parse_chapter_track(atom)?;
-        atoms.insert("chapter_track".into(),json!({"duration_ms":read.duration_ms,"chapters":read.chapters.iter().map(|c|json!({"start_ms":c.start_ms,"label":c.label})).collect::<Vec<_>>()}));
-    }
-    if let Some(atom) = user_atom(&changed, &[*b"udta", *b"meta", *b"ilst", *b"\xa9nam"])? {
-        atoms.insert(
-            "track_name".into(),
-            json!(crate::interchange_atoms::parse_track_name(atom)?),
-        );
-    }
+    let readback = crate::media_pipeline::mp4::read_interchange(output)?;
+    let atoms = interchange_to_json(&readback);
     let horizontal = atoms
         .get("pixel_aspect_ratio")
         .and_then(|v| v.get("horizontal"))
@@ -1187,375 +1467,14 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
         .and_then(|v| v.get("vertical"))
         .cloned()
         .unwrap_or(Value::Null);
-    Ok(
-        json!({"output":output,"horizontal":horizontal,"vertical":vertical,"bytes_written":changed.len(),"frames":frames,"atoms":atoms}),
-    )
-}
-fn plain_as_full(atom: &[u8]) -> R<Vec<u8>> {
-    let len = u32::try_from(atom.len() + 4).map_err(|_| "MP4 atom too large")?;
-    if atom.len() < 8 {
-        return Err("Invalid MP4 atom".into());
-    }
-    let mut full = len.to_be_bytes().to_vec();
-    full.extend_from_slice(&atom[4..8]);
-    full.extend_from_slice(&[0; 4]);
-    full.extend_from_slice(&atom[8..]);
-    Ok(full)
-}
-fn video_atom<'a>(bytes: &'a [u8], tag: &[u8; 4]) -> R<Option<&'a [u8]>> {
-    let mut at = 0;
-    while at + 8 <= bytes.len() {
-        let size = u32::from_be_bytes(
-            bytes[at..at + 4]
-                .try_into()
-                .map_err(|_| "Invalid MP4 box")?,
-        ) as usize;
-        if size < 8 || at + size > bytes.len() {
-            return Err("Invalid MP4 top-level box".into());
-        }
-        if &bytes[at + 4..at + 8] == b"moov" {
-            if let Some((position, _, length)) =
-                locate_atom(bytes, at + 8, at + size, vec![at], tag, false, false)?
-            {
-                if length > 0 {
-                    return Ok(Some(&bytes[position..position + length]));
-                }
-            }
-        }
-        at += size;
-    }
-    Ok(None)
-}
-fn replace_user_atom(input: &[u8], atom: &[u8], tag: &[u8; 4]) -> R<Vec<u8>> {
-    let path: Vec<[u8; 4]> = if tag == b"\xa9nam" {
-        vec![*b"udta", *b"meta", *b"ilst", *tag]
-    } else {
-        vec![*b"udta", *tag]
-    };
-    let mut at = 0;
-    while at + 8 <= input.len() {
-        let size = u32::from_be_bytes(
-            input[at..at + 4]
-                .try_into()
-                .map_err(|_| "Invalid MP4 box")?,
-        ) as usize;
-        if size < 8 || at + size > input.len() {
-            return Err("Invalid MP4 top-level box".into());
-        }
-        if &input[at + 4..at + 8] == b"moov" {
-            let first = replace_child_box(&input[at..at + size], &path, atom)?;
-            let delta = i32::try_from(first.len() as i64 - size as i64)
-                .map_err(|_| "MP4 metadata exceeds box range")?;
-            let mut adjusted = input.to_vec();
-            adjust_offsets(&mut adjusted, at + 8, at + size, at + size, delta)?;
-            let next = replace_child_box(&adjusted[at..at + size], &path, atom)?;
-            adjusted.splice(at..at + size, next);
-            return Ok(adjusted);
-        }
-        at += size;
-    }
-    Err("MP4 contains no movie box".into())
-}
-fn child_box<'a>(parent: &'a [u8], tag: &[u8; 4]) -> R<Option<&'a [u8]>> {
-    if parent.len() < 8 {
-        return Err("Invalid MP4 box".into());
-    }
-    let mut at = if &parent[4..8] == b"meta" { 12 } else { 8 };
-    while at + 8 <= parent.len() {
-        let size = u32::from_be_bytes(
-            parent[at..at + 4]
-                .try_into()
-                .map_err(|_| "Invalid MP4 box")?,
-        ) as usize;
-        if size < 8 || at + size > parent.len() {
-            return Err("Invalid MP4 child".into());
-        }
-        if &parent[at + 4..at + 8] == tag {
-            return Ok(Some(&parent[at..at + size]));
-        }
-        at += size;
-    }
-    if at != parent.len() {
-        return Err("Invalid MP4 trailing bytes".into());
-    }
-    Ok(None)
-}
-fn user_atom<'a>(bytes: &'a [u8], path: &[[u8; 4]]) -> R<Option<&'a [u8]>> {
-    let mut at = 0;
-    while at + 8 <= bytes.len() {
-        let size = u32::from_be_bytes(
-            bytes[at..at + 4]
-                .try_into()
-                .map_err(|_| "Invalid MP4 box")?,
-        ) as usize;
-        if size < 8 || at + size > bytes.len() {
-            return Err("Invalid MP4 top-level box".into());
-        }
-        if &bytes[at + 4..at + 8] == b"moov" {
-            let mut current = &bytes[at..at + size];
-            for tag in path {
-                match child_box(current, tag)? {
-                    Some(child) => current = child,
-                    None => return Ok(None),
-                }
-            }
-            return Ok(Some(current));
-        }
-        at += size;
-    }
-    Ok(None)
-}
-fn replace_child_box(parent: &[u8], path: &[[u8; 4]], atom: &[u8]) -> R<Vec<u8>> {
-    if path.is_empty() {
-        return Ok(atom.to_vec());
-    }
-    if parent.len() < 8 {
-        return Err("Invalid MP4 parent box".into());
-    }
-    let header = if &parent[4..8] == b"meta" { 12 } else { 8 };
-    if parent.len() < header {
-        return Err("Invalid MP4 metadata box".into());
-    }
-    let mut out = parent[..header].to_vec();
-    let mut at = header;
-    let mut found = false;
-    while at + 8 <= parent.len() {
-        let size = u32::from_be_bytes(
-            parent[at..at + 4]
-                .try_into()
-                .map_err(|_| "Invalid MP4 child")?,
-        ) as usize;
-        if size < 8 || at + size > parent.len() {
-            return Err("Invalid MP4 child size".into());
-        }
-        if !found && parent[at + 4..at + 8] == path[0] {
-            let replacement = if path.len() == 1 {
-                atom.to_vec()
-            } else {
-                replace_child_box(&parent[at..at + size], &path[1..], atom)?
-            };
-            out.extend_from_slice(&replacement);
-            found = true;
-        } else {
-            out.extend_from_slice(&parent[at..at + size]);
-        }
-        at += size;
-    }
-    if at != parent.len() {
-        return Err("Invalid trailing MP4 child".into());
-    }
-    if !found {
-        if path.len() == 1 {
-            out.extend_from_slice(atom);
-        } else {
-            let mut child = vec![0u8; 8];
-            child[4..8].copy_from_slice(&path[0]);
-            if path[0] == *b"meta" {
-                child.extend_from_slice(&[0; 4]);
-                let mut handler = 33u32.to_be_bytes().to_vec();
-                handler.extend_from_slice(b"hdlr");
-                handler.extend_from_slice(&[0; 8]);
-                handler.extend_from_slice(b"mdir");
-                handler.extend_from_slice(&[0; 13]);
-                child.extend_from_slice(&handler);
-            }
-            out.extend_from_slice(&replace_child_box(&child, &path[1..], atom)?);
-        }
-    }
-    let size = u32::try_from(out.len()).map_err(|_| "MP4 metadata box too large")?;
-    out[..4].copy_from_slice(&size.to_be_bytes());
-    Ok(out)
-}
-// Insert within the video sample entry, widening its ancestor boxes and sample offsets.
-fn replace_atom(input: &[u8], atom: &[u8], tag: &[u8; 4]) -> R<Vec<u8>> {
-    let mut out = input.to_vec();
-    let mut pos = 0;
-    while pos + 8 <= out.len() {
-        let size =
-            u32::from_be_bytes(out[pos..pos + 4].try_into().map_err(|_| "Invalid box")?) as usize;
-        if size < 8 || pos + size > out.len() {
-            return Err(format!("Invalid top-level MP4 box at {pos}, size {size}"));
-        }
-        if &out[pos + 4..pos + 8] == b"moov" {
-            if let Some((at, ancestors, existing)) =
-                locate_atom(&out, pos + 8, pos + size, vec![pos], tag, false, true)?
-            {
-                if atom.len() < 8 {
-                    return Err("Invalid sample entry atom".into());
-                }
-                let delta = atom.len() as i32 - existing as i32;
-                // Traverse before resizing the original boxes.
-                adjust_offsets(&mut out, pos + 8, pos + size, at, delta)?;
-                for &parent in &ancestors {
-                    let old = u32::from_be_bytes(
-                        out[parent..parent + 4]
-                            .try_into()
-                            .map_err(|_| "Invalid box")?,
-                    );
-                    let new = old
-                        .checked_add_signed(delta)
-                        .ok_or("MP4 box size overflow")?;
-                    out[parent..parent + 4].copy_from_slice(&new.to_be_bytes());
-                }
-                out.splice(at..at + existing, atom.iter().copied());
-                return Ok(out);
-            }
-        }
-        pos += size
-    }
-    Err("MP4 contains no video sample entry".into())
-}
-fn locate_atom(
-    bytes: &[u8],
-    start: usize,
-    end: usize,
-    parents: Vec<usize>,
-    sought: &[u8; 4],
-    in_sample_entry: bool,
-    insert_if_missing: bool,
-) -> R<Option<(usize, Vec<usize>, usize)>> {
-    let mut pos = start;
-    while pos + 8 <= end {
-        let size =
-            u32::from_be_bytes(bytes[pos..pos + 4].try_into().map_err(|_| "Invalid box")?) as usize;
-        if size < 8 || pos + size > end {
-            return Err("Invalid nested MP4 box".into());
-        }
-        let tag = &bytes[pos + 4..pos + 8];
-        if in_sample_entry && tag == sought {
-            if size < 8 {
-                return Err("Unsupported sample entry atom".into());
-            }
-            return Ok(Some((pos, parents, size)));
-        }
-        if tag == b"trak" || tag == b"mdia" || tag == b"minf" || tag == b"stbl" {
-            let mut chain = parents.clone();
-            chain.push(pos);
-            if let Some(p) = locate_atom(
-                bytes,
-                pos + 8,
-                pos + size,
-                chain,
-                sought,
-                false,
-                insert_if_missing,
-            )? {
-                return Ok(Some(p));
-            }
-        }
-        if tag == b"stsd" && size >= 16 {
-            let count = u32::from_be_bytes(
-                bytes[pos + 12..pos + 16]
-                    .try_into()
-                    .map_err(|_| "Invalid stsd")?,
-            ) as usize;
-            let mut entry = pos + 16;
-            for _ in 0..count {
-                if entry + 8 > pos + size {
-                    return Err("Invalid sample entry".into());
-                }
-                let n = u32::from_be_bytes(
-                    bytes[entry..entry + 4]
-                        .try_into()
-                        .map_err(|_| "Invalid sample entry")?,
-                ) as usize;
-                if n < 8 || entry + n > pos + size {
-                    return Err("Unsupported sample entry".into());
-                }
-                if !matches!(
-                    &bytes[entry + 4..entry + 8],
-                    b"avc1" | b"hvc1" | b"hev1" | b"av01"
-                ) {
-                    entry += n;
-                    continue;
-                }
-                if n < 86 {
-                    return Err("Truncated video sample entry".into());
-                }
-                let mut chain = parents.clone();
-                chain.extend([pos, entry]);
-                if let Some(p) = locate_atom(
-                    bytes,
-                    entry + 86,
-                    entry + n,
-                    chain.clone(),
-                    sought,
-                    true,
-                    insert_if_missing,
-                )? {
-                    return Ok(Some(p));
-                }
-                if insert_if_missing {
-                    return Ok(Some((entry + n, chain, 0)));
-                }
-                entry += n;
-            }
-        }
-        pos += size
-    }
-    Ok(None)
-}
-fn adjust_offsets(bytes: &mut [u8], start: usize, end: usize, insert: usize, delta: i32) -> R<()> {
-    let mut pos = start;
-    while pos + 8 <= end {
-        let size =
-            u32::from_be_bytes(bytes[pos..pos + 4].try_into().map_err(|_| "Invalid box")?) as usize;
-        if size < 8 || pos + size > end {
-            return Err(format!(
-                "Invalid nested MP4 box at {pos}, size {size}, end {end}"
-            ));
-        }
-        let tag: [u8; 4] = bytes[pos + 4..pos + 8]
-            .try_into()
-            .map_err(|_| "Invalid box")?;
-        if tag == *b"stco" || tag == *b"co64" {
-            if size < 16 {
-                return Err("Invalid chunk offsets".into());
-            }
-            let count = u32::from_be_bytes(
-                bytes[pos + 12..pos + 16]
-                    .try_into()
-                    .map_err(|_| "Invalid chunk offsets")?,
-            ) as usize;
-            let width = if tag == *b"stco" { 4 } else { 8 };
-            if count
-                .checked_mul(width)
-                .and_then(|n| n.checked_add(16))
-                .is_none_or(|n| n > size)
-            {
-                return Err("Invalid chunk offsets".into());
-            }
-            for i in 0..count {
-                let at = pos + 16 + i * width;
-                if width == 4 {
-                    let old = u32::from_be_bytes(
-                        bytes[at..at + 4].try_into().map_err(|_| "Invalid offset")?,
-                    );
-                    if (old as usize) >= insert {
-                        bytes[at..at + 4].copy_from_slice(
-                            &old.checked_add_signed(delta)
-                                .ok_or("Chunk offset overflow")?
-                                .to_be_bytes(),
-                        )
-                    }
-                } else {
-                    let old = u64::from_be_bytes(
-                        bytes[at..at + 8].try_into().map_err(|_| "Invalid offset")?,
-                    );
-                    if old >= insert as u64 {
-                        bytes[at..at + 8].copy_from_slice(
-                            &old.checked_add_signed(i64::from(delta))
-                                .ok_or("Chunk offset overflow")?
-                                .to_be_bytes(),
-                        )
-                    }
-                }
-            }
-        }
-        if tag == *b"trak" || tag == *b"mdia" || tag == *b"minf" || tag == *b"stbl" {
-            adjust_offsets(bytes, pos + 8, pos + size, insert, delta)?
-        }
-        pos += size;
-    }
-    Ok(())
+    Ok(json!({
+        "output": output,
+        "format": out_format,
+        "horizontal": horizontal,
+        "vertical": vertical,
+        "bytes_written": changed.len(),
+        "frames": frames,
+        "playback_only_clean": true,
+        "atoms": atoms,
+    }))
 }

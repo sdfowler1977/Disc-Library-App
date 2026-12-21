@@ -537,6 +537,37 @@ pub(crate) fn write_with_audio(
     path: &Path, clip: &Clip, bitrate_kbps: u32, tags: &MediaTags,
     compressed: Option<&[CompressedAudioTrack]>,
 ) -> Result<(), String> {
+    write_with_audio_and_interchange(path, clip, bitrate_kbps, tags, compressed, None, false)
+}
+
+pub(crate) fn write_with_interchange(
+    path: &Path,
+    clip: &Clip,
+    bitrate_kbps: u32,
+    tags: &MediaTags,
+    interchange: &crate::interchange_atoms::InterchangeMetadata,
+    write_xmp: bool,
+) -> Result<(), String> {
+    write_with_audio_and_interchange(
+        path,
+        clip,
+        bitrate_kbps,
+        tags,
+        None,
+        Some(interchange),
+        write_xmp,
+    )
+}
+
+fn write_with_audio_and_interchange(
+    path: &Path,
+    clip: &Clip,
+    bitrate_kbps: u32,
+    tags: &MediaTags,
+    compressed: Option<&[CompressedAudioTrack]>,
+    interchange: Option<&crate::interchange_atoms::InterchangeMetadata>,
+    write_xmp: bool,
+) -> Result<(), String> {
     if path.exists() {
         return Err("The output already exists".into());
     }
@@ -576,11 +607,15 @@ pub(crate) fn write_with_audio(
     if clip.frames.iter().any(|frame| frame.len() != expected) {
         return Err("A picture has invalid RGB24 length".into());
     }
-    if !path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
-    {
-        return Err("Video output must be MP4".into());
+    let allow_mov = interchange.is_some();
+    if !path.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("mp4") || (allow_mov && ext.eq_ignore_ascii_case("mov"))
+    }) {
+        return Err(if allow_mov {
+            "Video output must be MP4 or MOV".into()
+        } else {
+            "Video output must be MP4".into()
+        });
     }
     for sound in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
         if !matches!(sound.channels, 1 | 2 | 6)
@@ -599,6 +634,9 @@ pub(crate) fn write_with_audio(
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let mut writer =
         Mp4Writer::create(path, clip.width as u32, clip.height as u32, fps, tags, &[])?;
+    if let Some(meta) = interchange {
+        writer.set_interchange(meta.clone(), write_xmp)?;
+    }
     writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
     writer.set_video_config(encoder.avcc_record());
     let mut audio_encoders = Vec::new();

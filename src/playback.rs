@@ -23,32 +23,10 @@ fn bcd(n: usize) -> usize {
     (n >> 4) * 10 + (n & 15)
 }
 // DVD cells are physical, but alternate angles occupy the same slot in
-// the movie clock. Follow angle one and verify that path in the reader log.
-fn feature_cells(a:&[u8], table:usize, count:usize, angles:usize)->R<Vec<usize>> {
-    if !(1..=9).contains(&angles) { return Err("Invalid DVD angle count".into()); }
-    let mut path=Vec::new();
-    let mut i=0;
-    while i<count {
-        let pos=table+24*i;
-        path.push(i+1);
-        match word(a,pos,1)? & 0xf0 {
-            0 => i+=1,
-            0x50 if angles>1 && i+angles<=count => {
-                for offset in 0..angles {
-                    let cell=pos+24*offset;
-                    let flag=if offset==0 {0x50} else if offset+1==angles {0xd0} else {0x90};
-                    if word(a,cell,1)? & 0xf0 != flag || word(a,cell+4,4)?!=word(a,pos+4,4)?
-                        || word(a,cell+3,1)?!=0 {
-                        return Err("Inconsistent DVD angle block".into());
-                    }
-                }
-                i+=angles;
-            }
-            _ => return Err("Unsupported DVD branch".into()),
-        }
-    }
-    if angles>1 && path.len()==count { return Err("Missing DVD angle block".into()); }
-    Ok(path)
+// the movie clock. Follow angle one through unified `dvd_nav` angle-block
+// validation and verify that path in the reader log.
+fn feature_cells(a: &[u8], table: usize, count: usize, angles: usize) -> R<Vec<usize>> {
+    crate::dvd_nav::feature_angle_path(a, table, count, angles)
 }
 fn index(vm: &[u8], a: &[u8], title: usize) -> R<serde_json::Value> {
     let t = word(&vm, 196, 4)? * 2048;

@@ -1398,3 +1398,1763 @@ pub fn verify_playback_only(stream: &[u8]) -> R<()> {
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Extended NLE interchange atoms: reel names, markers, ISO 639-2 language
+// tags, XMP packets, CMX 3600 EDL metadata, MXF KLV metadata, and unified
+// MP4/MOV container read/write.
+// ---------------------------------------------------------------------------
+
+/// One timeline marker carried by an NLE interchange stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Marker {
+    /// Start position of the marker, in milliseconds.
+    pub start_ms: u64,
+    /// Duration of the marker span, in milliseconds (zero for a point marker).
+    pub duration_ms: u64,
+    /// Short name or heading of the marker.
+    pub name: String,
+    /// Editorial note attached to the marker.
+    pub note: String,
+    /// Colour tag (e.g. "green", "red", "blue", "yellow").
+    pub color: String,
+}
+
+/// Write a list of NLE timeline markers into an `mrkr` full box.
+pub fn write_markers(markers: &[Marker]) -> R<Vec<u8>> {
+    let count = u32::try_from(markers.len()).map_err(|_| "Too many markers for mrkr box")?;
+    let mut body = Vec::new();
+    body.extend_from_slice(&count.to_be_bytes());
+    for marker in markers {
+        refuse_provenance_text(&marker.name, "marker name")?;
+        refuse_provenance_text(&marker.note, "marker note")?;
+        refuse_provenance_text(&marker.color, "marker color")?;
+        let name = marker.name.as_bytes();
+        let note = marker.note.as_bytes();
+        let color = marker.color.as_bytes();
+        let name_len = u16::try_from(name.len()).map_err(|_| "Marker name exceeds 65535 bytes")?;
+        let note_len = u16::try_from(note.len()).map_err(|_| "Marker note exceeds 65535 bytes")?;
+        let color_len =
+            u16::try_from(color.len()).map_err(|_| "Marker color exceeds 65535 bytes")?;
+        body.extend_from_slice(&marker.start_ms.saturating_mul(10_000).to_be_bytes());
+        body.extend_from_slice(&marker.duration_ms.saturating_mul(10_000).to_be_bytes());
+        body.extend_from_slice(&name_len.to_be_bytes());
+        body.extend_from_slice(name);
+        body.extend_from_slice(&note_len.to_be_bytes());
+        body.extend_from_slice(note);
+        body.extend_from_slice(&color_len.to_be_bytes());
+        body.extend_from_slice(color);
+    }
+    write_full_box(b"mrkr", 0, 0, &body)
+}
+
+/// Parse timeline markers back from an `mrkr` full box.
+pub fn parse_markers(bytes: &[u8]) -> R<Vec<Marker>> {
+    let payload = read_box_payload(bytes, b"mrkr")?;
+    let body = read_full_box_fields(payload, b"mrkr", &[0])?;
+    if body.len() < 4 {
+        return Err("The mrkr box is truncated".into());
+    }
+    let count = read_u32(body, 0)? as usize;
+    let mut at = 4usize;
+    let mut out = Vec::with_capacity(count.min(4096));
+    for index in 0..count {
+        if at + 16 > body.len() {
+            return Err(format!("The mrkr box ends inside marker {index}"));
+        }
+        let start_100ns = read_u64(body, at)?;
+        let dur_100ns = read_u64(body, at + 8)?;
+        at += 16;
+        let read_str = |at: &mut usize, field: &str| -> R<String> {
+            let len = read_u16(body, *at)? as usize;
+            *at += 2;
+            if *at + len > body.len() {
+                return Err(format!("The mrkr box ends inside {field} of marker {index}"));
+            }
+            let text = String::from_utf8(body[*at..*at + len].to_vec())
+                .map_err(|e| format!("Invalid UTF-8 in marker {field}: {e}"))?;
+            *at += len;
+            refuse_provenance_text(&text, field)?;
+            Ok(text)
+        };
+        let name = read_str(&mut at, "marker name")?;
+        let note = read_str(&mut at, "marker note")?;
+        let color = read_str(&mut at, "marker color")?;
+        out.push(Marker {
+            start_ms: start_100ns / 10_000,
+            duration_ms: dur_100ns / 10_000,
+            name,
+            note,
+            color,
+        });
+    }
+    if at != body.len() {
+        return Err(format!(
+            "The mrkr box holds {} trailing bytes",
+            body.len() - at
+        ));
+    }
+    Ok(out)
+}
+
+/// Write a reel / tape name into a `reel` full box.
+pub fn write_reel_name(reel: &str) -> R<Vec<u8>> {
+    let trimmed = reel.trim();
+    if trimmed.is_empty() {
+        return Err("Reel name cannot be empty".into());
+    }
+    refuse_provenance_text(trimmed, "reel name")?;
+    let bytes = trimmed.as_bytes();
+    let len = u32::try_from(bytes.len()).map_err(|_| "Reel name too large")?;
+    let mut body = Vec::with_capacity(4 + bytes.len());
+    body.extend_from_slice(&len.to_be_bytes());
+    body.extend_from_slice(bytes);
+    write_full_box(b"reel", 0, 0, &body)
+}
+
+/// Read a reel / tape name back from a `reel` full box.
+pub fn parse_reel_name(bytes: &[u8]) -> R<String> {
+    let payload = read_box_payload(bytes, b"reel")?;
+    let body = read_full_box_fields(payload, b"reel", &[0])?;
+    if body.len() < 4 {
+        return Err("The reel box is truncated".into());
+    }
+    let len = read_u32(body, 0)? as usize;
+    if body.len() != 4 + len {
+        return Err("The reel box length disagrees with its payload".into());
+    }
+    let text = String::from_utf8(body[4..].to_vec())
+        .map_err(|e| format!("Reel name is not UTF-8: {e}"))?;
+    if text.trim().is_empty() {
+        return Err("Reel name cannot be empty".into());
+    }
+    refuse_provenance_text(&text, "reel name")?;
+    Ok(text)
+}
+
+/// Parse an ISO 639-2 three-letter (or common ISO 639-1 two-letter) language
+/// tag into a three-byte lowercase ASCII code.
+pub fn parse_language_code(code: &str) -> R<[u8; 3]> {
+    let lower = code.trim().to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "en" => "eng",
+        "es" => "spa",
+        "fr" => "fra",
+        "de" => "deu",
+        "it" => "ita",
+        "ja" => "jpn",
+        "pt" => "por",
+        "zh" => "zho",
+        "ko" => "kor",
+        "ru" => "rus",
+        other => other,
+    };
+    let bytes = mapped.as_bytes();
+    if bytes.len() != 3 || !bytes.iter().all(u8::is_ascii_lowercase) {
+        return Err(format!(
+            "Language tag must be a 3-letter ISO 639-2 code, got {code:?}"
+        ));
+    }
+    Ok([bytes[0], bytes[1], bytes[2]])
+}
+
+/// Pack a three-letter lowercase ISO 639-2 code into the 15-bit ISO/QuickTime
+/// `mdhd` language field.
+pub fn pack_iso639_2(lang: &[u8; 3]) -> u16 {
+    let c = |b: u8| -> u16 { u16::from(b.saturating_sub(0x60) & 0x1F) };
+    (c(lang[0]) << 10) | (c(lang[1]) << 5) | c(lang[2])
+}
+
+/// Unpack a 15-bit ISO/QuickTime `mdhd` language field into three ASCII bytes.
+pub fn unpack_iso639_2(packed: u16) -> [u8; 3] {
+    let out = [
+        ((packed >> 10) as u8 & 0x1F).saturating_add(0x60),
+        ((packed >> 5) as u8 & 0x1F).saturating_add(0x60),
+        (packed as u8 & 0x1F).saturating_add(0x60),
+    ];
+    if out.iter().all(u8::is_ascii_lowercase) {
+        out
+    } else {
+        *b"und"
+    }
+}
+
+/// Format a three-byte ISO 639-2 code as a lowercase UTF-8 string.
+pub fn format_language_code(lang: &[u8; 3]) -> String {
+    String::from_utf8_lossy(lang).into_owned()
+}
+
+/// Write an ISO 639-2 language tag into a `lang` full box.
+pub fn write_language_tag(lang: &[u8; 3]) -> R<Vec<u8>> {
+    if !lang.iter().all(u8::is_ascii_lowercase) {
+        return Err("Language code must be three lowercase ASCII letters".into());
+    }
+    let mut body = Vec::with_capacity(5);
+    body.extend_from_slice(&pack_iso639_2(lang).to_be_bytes());
+    body.extend_from_slice(lang);
+    write_full_box(b"lang", 0, 0, &body)
+}
+
+/// Read an ISO 639-2 language tag back from a `lang` full box.
+pub fn parse_language_tag(bytes: &[u8]) -> R<[u8; 3]> {
+    let payload = read_box_payload(bytes, b"lang")?;
+    let body = read_full_box_fields(payload, b"lang", &[0])?;
+    if body.len() != 5 {
+        return Err("The lang box payload must hold 5 bytes".into());
+    }
+    let packed = read_u16(body, 0)?;
+    let ascii = [body[2], body[3], body[4]];
+    if !ascii.iter().all(u8::is_ascii_lowercase) || unpack_iso639_2(packed) != ascii {
+        return Err("The lang box carries an invalid language code".into());
+    }
+    Ok(ascii)
+}
+
+/// Complete playback-safe NLE interchange metadata bundle carried across MP4,
+/// QuickTime MOV, XMP, MXF, and EDL paths.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InterchangeMetadata {
+    pub pixel_aspect_ratio: Option<PixelAspectRatio>,
+    pub clean_aperture: Option<CleanAperture>,
+    pub colour: Option<ColourMetadata>,
+    pub field_order: Option<FieldOrder>,
+    pub timecode: Option<TimecodeDescription>,
+    pub chapters: Vec<Chapter>,
+    pub chapter_duration_ms: Option<u64>,
+    pub track_name: Option<String>,
+    pub reel_name: Option<String>,
+    pub language: Option<[u8; 3]>,
+    pub markers: Vec<Marker>,
+}
+
+impl InterchangeMetadata {
+    /// True when no interchange field is populated.
+    pub fn is_empty(&self) -> bool {
+        self.pixel_aspect_ratio.is_none()
+            && self.clean_aperture.is_none()
+            && self.colour.is_none()
+            && self.field_order.is_none()
+            && self.timecode.is_none()
+            && self.chapters.is_empty()
+            && self.chapter_duration_ms.is_none()
+            && self.track_name.is_none()
+            && self.reel_name.is_none()
+            && self.language.is_none()
+            && self.markers.is_empty()
+    }
+
+    /// Validate every populated field against interchange and playback-only rules.
+    pub fn validate(&self) -> R<()> {
+        if let Some(ratio) = &self.pixel_aspect_ratio {
+            write_pixel_aspect_ratio(ratio)?;
+        }
+        if let Some(aperture) = &self.clean_aperture {
+            write_clean_aperture(aperture)?;
+        }
+        if let Some(order) = &self.field_order {
+            write_field_order(order)?;
+        }
+        if let Some(tc) = &self.timecode {
+            tc.timecode.validate(tc.rate)?;
+        }
+        if !self.chapters.is_empty() {
+            validate_chapters(&self.chapters)?;
+            for ch in &self.chapters {
+                refuse_provenance_text(&ch.label, "chapter label")?;
+            }
+        }
+        if let Some(name) = &self.track_name {
+            refuse_provenance_text(name, "track name")?;
+        }
+        if let Some(reel) = &self.reel_name {
+            write_reel_name(reel)?;
+        }
+        if let Some(lang) = &self.language {
+            write_language_tag(lang)?;
+        }
+        if !self.markers.is_empty() {
+            write_markers(&self.markers)?;
+        }
+        Ok(())
+    }
+
+    /// Fill any missing fields in `self` from `fallback`.
+    pub fn merge_missing(&mut self, fallback: &InterchangeMetadata) {
+        if self.pixel_aspect_ratio.is_none() {
+            self.pixel_aspect_ratio = fallback.pixel_aspect_ratio;
+        }
+        if self.clean_aperture.is_none() {
+            self.clean_aperture = fallback.clean_aperture;
+        }
+        if self.colour.is_none() {
+            self.colour = fallback.colour;
+        }
+        if self.field_order.is_none() {
+            self.field_order = fallback.field_order;
+        }
+        if self.timecode.is_none() {
+            self.timecode = fallback.timecode;
+        }
+        if self.chapters.is_empty() && !fallback.chapters.is_empty() {
+            self.chapters = fallback.chapters.clone();
+        }
+        if self.chapter_duration_ms.is_none() {
+            self.chapter_duration_ms = fallback.chapter_duration_ms;
+        }
+        if self.track_name.is_none() {
+            self.track_name = fallback.track_name.clone();
+        }
+        if self.reel_name.is_none() {
+            self.reel_name = fallback.reel_name.clone();
+        }
+        if self.language.is_none() {
+            self.language = fallback.language;
+        }
+        if self.markers.is_empty() && !fallback.markers.is_empty() {
+            self.markers = fallback.markers.clone();
+        }
+    }
+}
+
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn xml_unescape(input: &str) -> String {
+    input
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn xml_attr(fragment: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = fragment.find(&needle)? + needle.len();
+    let end = fragment[start..].find('"')?;
+    Some(xml_unescape(&fragment[start..start + end]))
+}
+
+fn xml_elem_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)?;
+    Some(xml_unescape(&xml[start..start + end]))
+}
+
+fn xmp_time_format(rate: FrameRate, drop_frame: bool) -> &'static str {
+    match (rate, drop_frame) {
+        (FrameRate::Fps23976, _) => "23976Timecode",
+        (FrameRate::Fps24, _) => "24Timecode",
+        (FrameRate::Fps25, _) => "25Timecode",
+        (FrameRate::Fps2997, true) => "2997DropTimecode",
+        (FrameRate::Fps2997, false) => "2997NonDropTimecode",
+        (FrameRate::Fps30, _) => "30Timecode",
+        (FrameRate::Fps50, _) => "50Timecode",
+        (FrameRate::Fps5994, true) => "5994DropTimecode",
+        (FrameRate::Fps5994, false) => "5994NonDropTimecode",
+        (FrameRate::Fps60, _) => "60Timecode",
+    }
+}
+
+fn parse_xmp_time_format(format: &str) -> R<(FrameRate, bool)> {
+    match format {
+        "23976Timecode" => Ok((FrameRate::Fps23976, false)),
+        "24Timecode" => Ok((FrameRate::Fps24, false)),
+        "25Timecode" => Ok((FrameRate::Fps25, false)),
+        "2997DropTimecode" => Ok((FrameRate::Fps2997, true)),
+        "2997NonDropTimecode" => Ok((FrameRate::Fps2997, false)),
+        "30Timecode" => Ok((FrameRate::Fps30, false)),
+        "50Timecode" => Ok((FrameRate::Fps50, false)),
+        "5994DropTimecode" => Ok((FrameRate::Fps5994, true)),
+        "5994NonDropTimecode" => Ok((FrameRate::Fps5994, false)),
+        "60Timecode" => Ok((FrameRate::Fps60, false)),
+        other => Err(format!("Unknown XMP timecode format: {other}")),
+    }
+}
+
+/// Parse a formatted timecode label (`HH:MM:SS:FF`, `HH:MM:SS.FF`, or `HH:MM:SS;FF`).
+pub fn parse_timecode_label(label: &str, rate: FrameRate) -> R<Timecode> {
+    let trimmed = label.trim();
+    let drop_frame = trimmed.contains(';');
+    let parts: Vec<&str> = trimmed.split([':', ';', '.']).collect();
+    if parts.len() != 4 {
+        return Err(format!("Invalid timecode label: {label:?}"));
+    }
+    let parse_u8 = |s: &str| {
+        s.parse::<u8>()
+            .map_err(|_| format!("Invalid timecode field {s:?}"))
+    };
+    let tc = Timecode {
+        hours: parse_u8(parts[0])?,
+        minutes: parse_u8(parts[1])?,
+        seconds: parse_u8(parts[2])?,
+        frames: parse_u8(parts[3])?,
+        drop_frame,
+    };
+    tc.validate(rate)?;
+    Ok(tc)
+}
+
+/// Serialize playback-safe NLE interchange metadata as an XMP DynamicMedia
+/// XML packet (zero tool, host, user, or creation-date provenance).
+pub fn write_xmp_packet(bundle: &InterchangeMetadata) -> R<String> {
+    bundle.validate()?;
+    let ns_x = concat!("adobe:ns:", "meta", "/");
+    let mut xml = String::new();
+    xml.push_str(&format!(
+        "<x:xmpmeta xmlns:x=\"{ns_x}\">\n\
+         <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+         <rdf:Description rdf:about=\"\" \
+         xmlns:xmpDM=\"http://ns.adobe.com/xmp/1.0/DynamicMedia/\" \
+         xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n"
+    ));
+    if let Some(name) = &bundle.track_name {
+        xml.push_str(&format!(
+            "  <dc:title>{}</dc:title>\n",
+            xml_escape(name)
+        ));
+    }
+    if let Some(lang) = &bundle.language {
+        xml.push_str(&format!(
+            "  <dc:language>{}</dc:language>\n",
+            format_language_code(lang)
+        ));
+    }
+    if let Some(reel) = &bundle.reel_name {
+        xml.push_str(&format!(
+            "  <xmpDM:tapeName>{}</xmpDM:tapeName>\n",
+            xml_escape(reel)
+        ));
+    }
+    if let Some(ratio) = &bundle.pixel_aspect_ratio {
+        xml.push_str(&format!(
+            "  <xmpDM:videoPixelAspectRatio>{}:{}</xmpDM:videoPixelAspectRatio>\n",
+            ratio.h_spacing, ratio.v_spacing
+        ));
+    }
+    if let Some(order) = &bundle.field_order {
+        xml.push_str(&format!(
+            "  <xmpDM:videoFieldOrder>{}:{}</xmpDM:videoFieldOrder>\n",
+            order.fields, order.detail
+        ));
+    }
+    if let Some(colour) = &bundle.colour {
+        xml.push_str(&format!(
+            "  <xmpDM:colourSpec>{}:{}:{}:{}</xmpDM:colourSpec>\n",
+            colour.primaries.code(),
+            colour.transfer.code(),
+            colour.matrix.code(),
+            if colour.full_range { 1 } else { 0 }
+        ));
+    }
+    if let Some(clap) = &bundle.clean_aperture {
+        xml.push_str(&format!(
+            "  <xmpDM:cleanAperture>{}/{}:{}/{}:{}/{}:{}/{}</xmpDM:cleanAperture>\n",
+            clap.width.0,
+            clap.width.1,
+            clap.height.0,
+            clap.height.1,
+            clap.horizontal_offset.0,
+            clap.horizontal_offset.1,
+            clap.vertical_offset.0,
+            clap.vertical_offset.1
+        ));
+    }
+    if let Some(tc) = &bundle.timecode {
+        xml.push_str(&format!(
+            "  <xmpDM:startTimecode xmpDM:timeValue=\"{}\" xmpDM:timeFormat=\"{}\"/>\n",
+            tc.timecode.format(),
+            xmp_time_format(tc.rate, tc.timecode.drop_frame)
+        ));
+    }
+    if !bundle.chapters.is_empty() {
+        let dur_attr = bundle
+            .chapter_duration_ms
+            .map(|d| format!(" xmpDM:durationMs=\"{d}\""))
+            .unwrap_or_default();
+        xml.push_str(&format!("  <xmpDM:chapters{dur_attr}>\n"));
+        for chapter in &bundle.chapters {
+            xml.push_str(&format!(
+                "    <xmpDM:chapter xmpDM:startMs=\"{}\" xmpDM:label=\"{}\"/>\n",
+                chapter.start_ms,
+                xml_escape(&chapter.label)
+            ));
+        }
+        xml.push_str("  </xmpDM:chapters>\n");
+    }
+    if !bundle.markers.is_empty() {
+        xml.push_str("  <xmpDM:markers>\n");
+        for marker in &bundle.markers {
+            xml.push_str(&format!(
+                "    <xmpDM:marker xmpDM:startMs=\"{}\" xmpDM:durationMs=\"{}\" xmpDM:name=\"{}\" xmpDM:note=\"{}\" xmpDM:color=\"{}\"/>\n",
+                marker.start_ms,
+                marker.duration_ms,
+                xml_escape(&marker.name),
+                xml_escape(&marker.note),
+                xml_escape(&marker.color)
+            ));
+        }
+        xml.push_str("  </xmpDM:markers>\n");
+    }
+    xml.push_str("</rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n");
+    verify_playback_only(xml.as_bytes())?;
+    Ok(xml)
+}
+
+/// Parse an XMP DynamicMedia XML packet back into [`InterchangeMetadata`].
+pub fn parse_xmp_packet(xml: &str) -> R<InterchangeMetadata> {
+    if !xml.contains("<x:xmpmeta") {
+        return Err("Input is not an XMP packet".into());
+    }
+    verify_playback_only(xml.as_bytes())?;
+    let mut bundle = InterchangeMetadata::default();
+    if let Some(title) = xml_elem_text(xml, "dc:title") {
+        refuse_provenance_text(&title, "track name")?;
+        bundle.track_name = Some(title);
+    }
+    if let Some(lang) = xml_elem_text(xml, "dc:language") {
+        bundle.language = Some(parse_language_code(&lang)?);
+    }
+    if let Some(reel) = xml_elem_text(xml, "xmpDM:tapeName") {
+        refuse_provenance_text(&reel, "reel name")?;
+        bundle.reel_name = Some(reel);
+    }
+    if let Some(par) = xml_elem_text(xml, "xmpDM:videoPixelAspectRatio") {
+        let (h, v) = par
+            .split_once(':')
+            .ok_or("Invalid XMP pixel aspect ratio")?;
+        let ratio = PixelAspectRatio {
+            h_spacing: h.trim().parse().map_err(|_| "Invalid XMP h_spacing")?,
+            v_spacing: v.trim().parse().map_err(|_| "Invalid XMP v_spacing")?,
+        };
+        write_pixel_aspect_ratio(&ratio)?;
+        bundle.pixel_aspect_ratio = Some(ratio);
+    }
+    if let Some(fiel) = xml_elem_text(xml, "xmpDM:videoFieldOrder") {
+        let (f, d) = fiel.split_once(':').ok_or("Invalid XMP field order")?;
+        let order = FieldOrder {
+            fields: f.trim().parse().map_err(|_| "Invalid XMP fields")?,
+            detail: d.trim().parse().map_err(|_| "Invalid XMP field detail")?,
+        };
+        write_field_order(&order)?;
+        bundle.field_order = Some(order);
+    }
+    if let Some(spec) = xml_elem_text(xml, "xmpDM:colourSpec") {
+        let parts: Vec<&str> = spec.split(':').collect();
+        if parts.len() != 4 {
+            return Err("Invalid XMP colour specification".into());
+        }
+        let primaries =
+            ColourPrimaries::from_code(parts[0].parse().map_err(|_| "Invalid XMP primaries")?)?;
+        let transfer =
+            ColourTransfer::from_code(parts[1].parse().map_err(|_| "Invalid XMP transfer")?)?;
+        let matrix =
+            ColourMatrix::from_code(parts[2].parse().map_err(|_| "Invalid XMP matrix")?)?;
+        let full_range = parts[3] == "1";
+        bundle.colour = Some(ColourMetadata {
+            primaries,
+            transfer,
+            matrix,
+            full_range,
+        });
+    }
+    if let Some(clap) = xml_elem_text(xml, "xmpDM:cleanAperture") {
+        let parts: Vec<&str> = clap.split(':').collect();
+        if parts.len() != 4 {
+            return Err("Invalid XMP clean aperture".into());
+        }
+        let parse_u = |s: &str| -> R<(u32, u32)> {
+            let (n, d) = s.split_once('/').ok_or("Invalid clean aperture ratio")?;
+            Ok((
+                n.parse().map_err(|_| "Invalid clean aperture numerator")?,
+                d.parse().map_err(|_| "Invalid clean aperture denominator")?,
+            ))
+        };
+        let parse_i = |s: &str| -> R<(i32, u32)> {
+            let (n, d) = s.split_once('/').ok_or("Invalid clean aperture ratio")?;
+            Ok((
+                n.parse().map_err(|_| "Invalid clean aperture offset")?,
+                d.parse().map_err(|_| "Invalid clean aperture denominator")?,
+            ))
+        };
+        let aperture = CleanAperture {
+            width: parse_u(parts[0])?,
+            height: parse_u(parts[1])?,
+            horizontal_offset: parse_i(parts[2])?,
+            vertical_offset: parse_i(parts[3])?,
+        };
+        write_clean_aperture(&aperture)?;
+        bundle.clean_aperture = Some(aperture);
+    }
+    if let Some(pos) = xml.find("<xmpDM:startTimecode") {
+        let end = xml[pos..]
+            .find("/>")
+            .ok_or("Unterminated XMP startTimecode element")?;
+        let elem = &xml[pos..pos + end + 2];
+        let value = xml_attr(elem, "xmpDM:timeValue").ok_or("Missing XMP timeValue")?;
+        let fmt = xml_attr(elem, "xmpDM:timeFormat").ok_or("Missing XMP timeFormat")?;
+        let (rate, df) = parse_xmp_time_format(&fmt)?;
+        let mut tc = parse_timecode_label(&value, rate)?;
+        tc.drop_frame = df;
+        tc.validate(rate)?;
+        bundle.timecode = Some(TimecodeDescription { timecode: tc, rate });
+    }
+    if let Some(pos) = xml.find("<xmpDM:chapters") {
+        let head_end = xml[pos..]
+            .find('>')
+            .ok_or("Unterminated XMP chapters tag")?;
+        let head = &xml[pos..pos + head_end + 1];
+        if let Some(dur) = xml_attr(head, "xmpDM:durationMs") {
+            bundle.chapter_duration_ms = Some(
+                dur.parse()
+                    .map_err(|_| "Invalid XMP chapter durationMs")?,
+            );
+        }
+        let mut cursor = pos + head_end + 1;
+        while let Some(rel) = xml[cursor..].find("<xmpDM:chapter ") {
+            let at = cursor + rel;
+            let end = xml[at..]
+                .find("/>")
+                .ok_or("Unterminated XMP chapter element")?;
+            let elem = &xml[at..at + end + 2];
+            let start_ms: u64 = xml_attr(elem, "xmpDM:startMs")
+                .ok_or("Missing XMP chapter startMs")?
+                .parse()
+                .map_err(|_| "Invalid XMP chapter startMs")?;
+            let label = xml_attr(elem, "xmpDM:label").ok_or("Missing XMP chapter label")?;
+            refuse_provenance_text(&label, "chapter label")?;
+            bundle.chapters.push(Chapter { start_ms, label });
+            cursor = at + end + 2;
+        }
+    }
+    let mut cursor = 0usize;
+    while let Some(rel) = xml[cursor..].find("<xmpDM:marker ") {
+        let at = cursor + rel;
+        let end = xml[at..]
+            .find("/>")
+            .ok_or("Unterminated XMP marker element")?;
+        let elem = &xml[at..at + end + 2];
+        let start_ms: u64 = xml_attr(elem, "xmpDM:startMs")
+            .ok_or("Missing XMP marker startMs")?
+            .parse()
+            .map_err(|_| "Invalid XMP marker startMs")?;
+        let duration_ms: u64 = xml_attr(elem, "xmpDM:durationMs")
+            .unwrap_or_else(|| "0".into())
+            .parse()
+            .map_err(|_| "Invalid XMP marker durationMs")?;
+        let name = xml_attr(elem, "xmpDM:name").unwrap_or_default();
+        let note = xml_attr(elem, "xmpDM:note").unwrap_or_default();
+        let color = xml_attr(elem, "xmpDM:color").unwrap_or_default();
+        refuse_provenance_text(&name, "marker name")?;
+        refuse_provenance_text(&note, "marker note")?;
+        refuse_provenance_text(&color, "marker color")?;
+        bundle.markers.push(Marker {
+            start_ms,
+            duration_ms,
+            name,
+            note,
+            color,
+        });
+        cursor = at + end + 2;
+    }
+    bundle.validate()?;
+    Ok(bundle)
+}
+
+/// Wrap an XMP packet inside the QuickTime/MP4 `XMP_` user-data box.
+pub fn write_xmp_box(bundle: &InterchangeMetadata) -> R<Vec<u8>> {
+    let xml = write_xmp_packet(bundle)?;
+    write_box(b"XMP_", xml.as_bytes())
+}
+
+/// Parse an XMP packet from a QuickTime/MP4 `XMP_` user-data box.
+pub fn parse_xmp_box(bytes: &[u8]) -> R<InterchangeMetadata> {
+    let body = read_box_payload(bytes, b"XMP_")?;
+    let text = std::str::from_utf8(body).map_err(|e| format!("XMP_ box is not UTF-8: {e}"))?;
+    parse_xmp_packet(text)
+}
+
+/// Write interchange metadata as a CMX 3600 EDL document carrying title,
+/// drop-frame mode, reel, start timecode, rate, language, aspect, colour,
+/// chapters, and locator markers.
+pub fn write_edl_metadata(bundle: &InterchangeMetadata) -> R<String> {
+    bundle.validate()?;
+    let mut out = String::new();
+    let title = bundle.track_name.as_deref().unwrap_or("Untitled");
+    out.push_str(&format!("TITLE: {title}\n"));
+    let (rate, tc) = match bundle.timecode {
+        Some(desc) => (desc.rate, desc.timecode),
+        None => (FrameRate::Fps24, Timecode::zero(false)),
+    };
+    out.push_str(if tc.drop_frame {
+        "FCM: DROP FRAME\n\n"
+    } else {
+        "FCM: NON-DROP FRAME\n\n"
+    });
+    let reel = bundle.reel_name.as_deref().unwrap_or("AX");
+    let start_f = tc.to_frames(rate)?;
+    let end_tc = Timecode::from_frames(start_f + i64::from(rate.nominal_fps()), rate, tc.drop_frame)?;
+    let rec_in = Timecode::zero(tc.drop_frame);
+    let rec_out = Timecode::from_frames(i64::from(rate.nominal_fps()), rate, tc.drop_frame)?;
+    let edl_tc = |t: Timecode| {
+        format!(
+            "{:02}:{:02}:{:02}{}{:02}",
+            t.hours,
+            t.minutes,
+            t.seconds,
+            if t.drop_frame { ';' } else { ':' },
+            t.frames
+        )
+    };
+    out.push_str(&format!(
+        "001  {:<8} V     C        {} {} {} {}\n",
+        reel,
+        edl_tc(tc),
+        edl_tc(end_tc),
+        edl_tc(rec_in),
+        edl_tc(rec_out)
+    ));
+    if let Some(name) = &bundle.track_name {
+        out.push_str(&format!("* FROM CLIP NAME: {name}\n"));
+    }
+    out.push_str(&format!("* RATE: {}\n", rate.label()));
+    if let Some(lang) = &bundle.language {
+        out.push_str(&format!("* LANGUAGE: {}\n", format_language_code(lang)));
+    }
+    if let Some(par) = &bundle.pixel_aspect_ratio {
+        out.push_str(&format!("* ASPECT: {}:{}\n", par.h_spacing, par.v_spacing));
+    }
+    if let Some(fiel) = &bundle.field_order {
+        out.push_str(&format!("* FIELD_ORDER: {}:{}\n", fiel.fields, fiel.detail));
+    }
+    if let Some(col) = &bundle.colour {
+        out.push_str(&format!(
+            "* COLOUR: {}:{}:{}:{}\n",
+            col.primaries.code(),
+            col.transfer.code(),
+            col.matrix.code(),
+            if col.full_range { 1 } else { 0 }
+        ));
+    }
+    if let Some(dur) = bundle.chapter_duration_ms {
+        out.push_str(&format!("* CHAPTER_DURATION_MS: {dur}\n"));
+    }
+    for ch in &bundle.chapters {
+        out.push_str(&format!("* CHAPTER: {} {}\n", ch.start_ms, ch.label));
+    }
+    for marker in &bundle.markers {
+        let color = if marker.color.is_empty() {
+            "GREEN"
+        } else {
+            marker.color.as_str()
+        };
+        out.push_str(&format!(
+            "* LOC: {} {} {} {} | {}\n",
+            marker.start_ms, marker.duration_ms, color, marker.name, marker.note
+        ));
+    }
+    verify_playback_only(out.as_bytes())?;
+    Ok(out)
+}
+
+fn parse_rate_label(label: &str) -> R<FrameRate> {
+    match label.trim() {
+        "23.976" => Ok(FrameRate::Fps23976),
+        "24" => Ok(FrameRate::Fps24),
+        "25" => Ok(FrameRate::Fps25),
+        "29.97" => Ok(FrameRate::Fps2997),
+        "30" => Ok(FrameRate::Fps30),
+        "50" => Ok(FrameRate::Fps50),
+        "59.94" => Ok(FrameRate::Fps5994),
+        "60" => Ok(FrameRate::Fps60),
+        other => Err(format!("Unknown frame rate label: {other}")),
+    }
+}
+
+/// Parse CMX 3600 EDL interchange metadata back into [`InterchangeMetadata`].
+pub fn parse_edl_metadata(edl: &str) -> R<InterchangeMetadata> {
+    verify_playback_only(edl.as_bytes())?;
+    let mut bundle = InterchangeMetadata::default();
+    let mut drop_frame = false;
+    let mut rate = FrameRate::Fps24;
+    let mut event_tc_raw: Option<String> = None;
+
+    for raw_line in edl.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("TITLE:") {
+            let title = rest.trim();
+            if !title.is_empty() && title != "Untitled" {
+                refuse_provenance_text(title, "track name")?;
+                bundle.track_name = Some(title.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("FCM:") {
+            drop_frame = rest.trim().eq_ignore_ascii_case("DROP FRAME");
+        } else if let Some(rest) = line.strip_prefix("* FROM CLIP NAME:") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                refuse_provenance_text(name, "track name")?;
+                bundle.track_name = Some(name.to_owned());
+            }
+        } else if let Some(rest) = line.strip_prefix("* RATE:") {
+            rate = parse_rate_label(rest)?;
+        } else if let Some(rest) = line.strip_prefix("* LANGUAGE:") {
+            bundle.language = Some(parse_language_code(rest)?);
+        } else if let Some(rest) = line.strip_prefix("* ASPECT:") {
+            let (h, v) = rest.trim().split_once(':').ok_or("Invalid EDL aspect")?;
+            bundle.pixel_aspect_ratio = Some(PixelAspectRatio {
+                h_spacing: h.parse().map_err(|_| "Invalid EDL h_spacing")?,
+                v_spacing: v.parse().map_err(|_| "Invalid EDL v_spacing")?,
+            });
+        } else if let Some(rest) = line.strip_prefix("* FIELD_ORDER:") {
+            let (f, d) = rest
+                .trim()
+                .split_once(':')
+                .ok_or("Invalid EDL field order")?;
+            bundle.field_order = Some(FieldOrder {
+                fields: f.parse().map_err(|_| "Invalid EDL fields")?,
+                detail: d.parse().map_err(|_| "Invalid EDL field detail")?,
+            });
+        } else if let Some(rest) = line.strip_prefix("* COLOUR:") {
+            let parts: Vec<&str> = rest.trim().split(':').collect();
+            if parts.len() != 4 {
+                return Err("Invalid EDL colour line".into());
+            }
+            bundle.colour = Some(ColourMetadata {
+                primaries: ColourPrimaries::from_code(
+                    parts[0].parse().map_err(|_| "Invalid EDL primaries")?,
+                )?,
+                transfer: ColourTransfer::from_code(
+                    parts[1].parse().map_err(|_| "Invalid EDL transfer")?,
+                )?,
+                matrix: ColourMatrix::from_code(
+                    parts[2].parse().map_err(|_| "Invalid EDL matrix")?,
+                )?,
+                full_range: parts[3] == "1",
+            });
+        } else if let Some(rest) = line.strip_prefix("* CHAPTER_DURATION_MS:") {
+            bundle.chapter_duration_ms = Some(
+                rest.trim()
+                    .parse()
+                    .map_err(|_| "Invalid EDL chapter duration")?,
+            );
+        } else if let Some(rest) = line.strip_prefix("* CHAPTER:") {
+            let (ms, label) = rest
+                .trim()
+                .split_once(' ')
+                .ok_or("Invalid EDL chapter line")?;
+            let label = label.trim().to_owned();
+            refuse_provenance_text(&label, "chapter label")?;
+            bundle.chapters.push(Chapter {
+                start_ms: ms.parse().map_err(|_| "Invalid EDL chapter start_ms")?,
+                label,
+            });
+        } else if let Some(rest) = line.strip_prefix("* LOC:") {
+            let (left, note) = match rest.split_once('|') {
+                Some((l, n)) => (l.trim(), n.trim().to_owned()),
+                None => (rest.trim(), String::new()),
+            };
+            let mut parts = left.splitn(4, ' ');
+            let start_ms: u64 = parts
+                .next()
+                .ok_or("Invalid EDL marker start")?
+                .parse()
+                .map_err(|_| "Invalid EDL marker start_ms")?;
+            let duration_ms: u64 = parts
+                .next()
+                .ok_or("Invalid EDL marker duration")?
+                .parse()
+                .map_err(|_| "Invalid EDL marker duration_ms")?;
+            let color = parts.next().unwrap_or("").to_owned();
+            let name = parts.next().unwrap_or("").trim().to_owned();
+            refuse_provenance_text(&name, "marker name")?;
+            refuse_provenance_text(&note, "marker note")?;
+            refuse_provenance_text(&color, "marker color")?;
+            bundle.markers.push(Marker {
+                start_ms,
+                duration_ms,
+                name,
+                note,
+                color,
+            });
+        } else if line.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.len() >= 8 && event_tc_raw.is_none() {
+                let reel = tokens[1];
+                if !reel.is_empty() && reel != "AX" {
+                    refuse_provenance_text(reel, "reel name")?;
+                    bundle.reel_name = Some(reel.to_owned());
+                }
+                event_tc_raw = Some(tokens[4].to_owned());
+            }
+        }
+    }
+    if let Some(raw) = event_tc_raw {
+        let mut tc = parse_timecode_label(&raw, rate)?;
+        if drop_frame {
+            tc.drop_frame = true;
+        }
+        tc.validate(rate)?;
+        bundle.timecode = Some(TimecodeDescription { timecode: tc, rate });
+    }
+    bundle.validate()?;
+    Ok(bundle)
+}
+
+// SMPTE 377M MXF KLV keys for interchange metadata packs.
+const MXF_HEADER_PARTITION_KEY: [u8; 16] = [
+    0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x02, 0x04, 0x00,
+];
+const MXF_OP1A_UL: [u8; 16] = [
+    0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x01, 0x09, 0x00,
+];
+const MXF_INTERCHANGE_SET_KEY: [u8; 16] = [
+    0x06, 0x0E, 0x2B, 0x34, 0x02, 0x53, 0x01, 0x01, 0x0D, 0x01, 0x01, 0x01, 0x01, 0x01, 0x36, 0x00,
+];
+
+fn write_klv(out: &mut Vec<u8>, key: &[u8; 16], value: &[u8]) -> R<()> {
+    out.extend_from_slice(key);
+    let len = value.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let be = (len as u64).to_be_bytes();
+        let first = be.iter().position(|&b| b != 0).unwrap_or(7);
+        let count = 8 - first;
+        out.push(0x80 | count as u8);
+        out.extend_from_slice(&be[first..]);
+    }
+    out.extend_from_slice(value);
+    Ok(())
+}
+
+fn read_klv<'a>(bytes: &'a [u8], pos: &mut usize) -> R<([u8; 16], &'a [u8])> {
+    if *pos + 17 > bytes.len() {
+        return Err("MXF KLV packet is truncated".into());
+    }
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&bytes[*pos..*pos + 16]);
+    *pos += 16;
+    let first = bytes[*pos];
+    *pos += 1;
+    let len = if first < 0x80 {
+        usize::from(first)
+    } else {
+        let count = usize::from(first & 0x7F);
+        if count == 0 || count > 8 || *pos + count > bytes.len() {
+            return Err("Invalid MXF BER length".into());
+        }
+        let mut wide = 0u64;
+        for &b in &bytes[*pos..*pos + count] {
+            wide = (wide << 8) | u64::from(b);
+        }
+        *pos += count;
+        usize::try_from(wide).map_err(|_| "MXF KLV length overflow")?
+    };
+    if *pos + len > bytes.len() {
+        return Err("MXF KLV value exceeds container size".into());
+    }
+    let val = &bytes[*pos..*pos + len];
+    *pos += len;
+    Ok((key, val))
+}
+
+/// Write playback-safe NLE interchange metadata as a SMPTE 377M MXF KLV
+/// header partition + MaterialPackage local set.
+pub fn write_mxf_interchange(bundle: &InterchangeMetadata) -> R<Vec<u8>> {
+    bundle.validate()?;
+    let mut out = Vec::new();
+    // Standard 88-byte Closed Complete Header Partition Pack payload (OP1a).
+    let mut header = Vec::with_capacity(88);
+    header.extend_from_slice(&1u16.to_be_bytes()); // Major
+    header.extend_from_slice(&3u16.to_be_bytes()); // Minor
+    header.extend_from_slice(&1u32.to_be_bytes()); // KAGSize
+    header.extend_from_slice(&0u64.to_be_bytes()); // ThisPartition
+    header.extend_from_slice(&0u64.to_be_bytes()); // PreviousPartition
+    header.extend_from_slice(&0u64.to_be_bytes()); // FooterPartition
+    header.extend_from_slice(&0u64.to_be_bytes()); // HeaderByteCount
+    header.extend_from_slice(&0u64.to_be_bytes()); // IndexByteCount
+    header.extend_from_slice(&0u32.to_be_bytes()); // IndexSID
+    header.extend_from_slice(&0u64.to_be_bytes()); // BodyOffset
+    header.extend_from_slice(&0u32.to_be_bytes()); // BodySID
+    header.extend_from_slice(&MXF_OP1A_UL);
+    header.extend_from_slice(&0u32.to_be_bytes()); // EssenceContainers batch count
+    header.extend_from_slice(&16u32.to_be_bytes()); // Batch element length
+    write_klv(&mut out, &MXF_HEADER_PARTITION_KEY, &header)?;
+
+    let mut set = Vec::new();
+    let push_tag = |buf: &mut Vec<u8>, tag: u16, data: &[u8]| -> R<()> {
+        let len = u16::try_from(data.len()).map_err(|_| "MXF local tag exceeds 65535 bytes")?;
+        buf.extend_from_slice(&tag.to_be_bytes());
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(data);
+        Ok(())
+    };
+    if let Some(par) = &bundle.pixel_aspect_ratio {
+        push_tag(&mut set, 0x320E, &write_pixel_aspect_ratio(par)?)?;
+    }
+    if let Some(clap) = &bundle.clean_aperture {
+        push_tag(&mut set, 0x320A, &write_clean_aperture(clap)?)?;
+    }
+    if let Some(col) = &bundle.colour {
+        push_tag(&mut set, 0x3219, &write_colour_metadata(col)?)?;
+    }
+    if let Some(fiel) = &bundle.field_order {
+        push_tag(&mut set, 0x3207, &write_field_order(fiel)?)?;
+    }
+    if let Some(tc) = &bundle.timecode {
+        push_tag(&mut set, 0x1501, &write_timecode_description(tc)?)?;
+    }
+    if !bundle.chapters.is_empty() {
+        push_tag(&mut set, 0x1502, &write_chpl(&bundle.chapters)?)?;
+        if let Some(dur) = bundle.chapter_duration_ms {
+            push_tag(
+                &mut set,
+                0x1503,
+                &write_chapter_track(&ChapterTrack {
+                    chapters: bundle.chapters.clone(),
+                    duration_ms: dur,
+                })?,
+            )?;
+        }
+    }
+    if let Some(name) = &bundle.track_name {
+        push_tag(&mut set, 0x4402, &write_track_name(name)?)?;
+    }
+    if let Some(reel) = &bundle.reel_name {
+        push_tag(&mut set, 0x4403, &write_reel_name(reel)?)?;
+    }
+    if let Some(lang) = &bundle.language {
+        push_tag(&mut set, 0x4404, &write_language_tag(lang)?)?;
+    }
+    if !bundle.markers.is_empty() {
+        push_tag(&mut set, 0x4405, &write_markers(&bundle.markers)?)?;
+    }
+    write_klv(&mut out, &MXF_INTERCHANGE_SET_KEY, &set)?;
+    verify_playback_only(&out)?;
+    Ok(out)
+}
+
+/// Parse SMPTE 377M MXF KLV interchange metadata back into [`InterchangeMetadata`].
+pub fn parse_mxf_interchange(bytes: &[u8]) -> R<InterchangeMetadata> {
+    verify_playback_only(bytes)?;
+    let mut pos = 0usize;
+    let (key, header) = read_klv(bytes, &mut pos)?;
+    if &key[..11] != &MXF_HEADER_PARTITION_KEY[..11] || header.len() < 88 {
+        return Err("Input does not start with an MXF header partition pack".into());
+    }
+    let mut bundle = InterchangeMetadata::default();
+    while pos < bytes.len() {
+        let (k, val) = read_klv(bytes, &mut pos)?;
+        if k != MXF_INTERCHANGE_SET_KEY {
+            continue;
+        }
+        let mut at = 0usize;
+        while at + 4 <= val.len() {
+            let tag = read_u16(val, at)?;
+            let len = read_u16(val, at + 2)? as usize;
+            at += 4;
+            if at + len > val.len() {
+                return Err("MXF local set entry is truncated".into());
+            }
+            let payload = &val[at..at + len];
+            at += len;
+            match tag {
+                0x320E => bundle.pixel_aspect_ratio = Some(parse_pixel_aspect_ratio(payload)?),
+                0x320A => bundle.clean_aperture = Some(parse_clean_aperture(payload)?),
+                0x3219 => bundle.colour = Some(parse_colour_metadata(payload)?),
+                0x3207 => bundle.field_order = Some(parse_field_order(payload)?),
+                0x1501 => bundle.timecode = Some(parse_timecode_description(payload)?),
+                0x1502 => bundle.chapters = parse_chpl(payload)?,
+                0x1503 => {
+                    let track = parse_chapter_track(payload)?;
+                    bundle.chapters = track.chapters;
+                    bundle.chapter_duration_ms = Some(track.duration_ms);
+                }
+                0x4402 => bundle.track_name = Some(parse_track_name(payload)?),
+                0x4403 => bundle.reel_name = Some(parse_reel_name(payload)?),
+                0x4404 => bundle.language = Some(parse_language_tag(payload)?),
+                0x4405 => bundle.markers = parse_markers(payload)?,
+                _ => {}
+            }
+        }
+    }
+    bundle.validate()?;
+    Ok(bundle)
+}
+
+// ---------------------------------------------------------------------------
+// Unified MP4 / QuickTime MOV container interchange read & write.
+// ---------------------------------------------------------------------------
+
+fn plain_box_as_full(atom: &[u8]) -> R<Vec<u8>> {
+    if atom.len() < 8 {
+        return Err("Invalid ISO media atom".into());
+    }
+    let len = u32::try_from(atom.len() + 4).map_err(|_| "ISO media atom too large")?;
+    let mut full = len.to_be_bytes().to_vec();
+    full.extend_from_slice(&atom[4..8]);
+    full.extend_from_slice(&[0u8; 4]);
+    full.extend_from_slice(&atom[8..]);
+    Ok(full)
+}
+
+fn full_box_as_plain(full: &[u8]) -> R<Vec<u8>> {
+    if full.len() < 12 {
+        return Err("Invalid full ISO media atom".into());
+    }
+    let len = u32::try_from(full.len() - 4).map_err(|_| "ISO media atom too large")?;
+    let mut plain = len.to_be_bytes().to_vec();
+    plain.extend_from_slice(&full[4..8]);
+    plain.extend_from_slice(&full[12..]);
+    Ok(plain)
+}
+
+fn is_video_sample_entry(tag: &[u8]) -> bool {
+    matches!(
+        tag,
+        b"avc1"
+            | b"avc3"
+            | b"hvc1"
+            | b"hev1"
+            | b"av01"
+            | b"apch"
+            | b"apcn"
+            | b"apcs"
+            | b"apco"
+            | b"ap4h"
+            | b"mp4v"
+    )
+}
+
+fn locate_video_sample_atom(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    parents: Vec<usize>,
+    sought: &[u8; 4],
+    in_sample_entry: bool,
+    insert_if_missing: bool,
+) -> R<Option<(usize, Vec<usize>, usize)>> {
+    let mut pos = start;
+    while pos + 8 <= end {
+        let size = u32::from_be_bytes(
+            bytes[pos..pos + 4]
+                .try_into()
+                .map_err(|_| "Invalid MP4/MOV box")?,
+        ) as usize;
+        if size < 8 || pos + size > end {
+            return Err("Invalid nested MP4/MOV box".into());
+        }
+        let tag = &bytes[pos + 4..pos + 8];
+        if in_sample_entry && tag == sought {
+            return Ok(Some((pos, parents, size)));
+        }
+        if tag == b"trak" || tag == b"mdia" || tag == b"minf" || tag == b"stbl" {
+            let mut chain = parents.clone();
+            chain.push(pos);
+            if let Some(found) = locate_video_sample_atom(
+                bytes,
+                pos + 8,
+                pos + size,
+                chain,
+                sought,
+                false,
+                insert_if_missing,
+            )? {
+                return Ok(Some(found));
+            }
+        }
+        if tag == b"stsd" && size >= 16 {
+            let count = u32::from_be_bytes(
+                bytes[pos + 12..pos + 16]
+                    .try_into()
+                    .map_err(|_| "Invalid stsd box")?,
+            ) as usize;
+            let mut entry = pos + 16;
+            for _ in 0..count {
+                if entry + 8 > pos + size {
+                    return Err("Invalid sample entry".into());
+                }
+                let n = u32::from_be_bytes(
+                    bytes[entry..entry + 4]
+                        .try_into()
+                        .map_err(|_| "Invalid sample entry")?,
+                ) as usize;
+                if n < 8 || entry + n > pos + size {
+                    return Err("Unsupported sample entry".into());
+                }
+                if !is_video_sample_entry(&bytes[entry + 4..entry + 8]) {
+                    entry += n;
+                    continue;
+                }
+                if n < 86 {
+                    return Err("Truncated video sample entry".into());
+                }
+                let mut chain = parents.clone();
+                chain.extend([pos, entry]);
+                if let Some(found) = locate_video_sample_atom(
+                    bytes,
+                    entry + 86,
+                    entry + n,
+                    chain.clone(),
+                    sought,
+                    true,
+                    insert_if_missing,
+                )? {
+                    return Ok(Some(found));
+                }
+                if insert_if_missing {
+                    return Ok(Some((entry + n, chain, 0)));
+                }
+                entry += n;
+            }
+        }
+        pos += size;
+    }
+    Ok(None)
+}
+
+fn find_video_atom<'a>(bytes: &'a [u8], tag: &[u8; 4]) -> R<Option<&'a [u8]>> {
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(
+            bytes[at..at + 4]
+                .try_into()
+                .map_err(|_| "Invalid MP4/MOV box")?,
+        ) as usize;
+        if size < 8 || at + size > bytes.len() {
+            return Err("Invalid top-level MP4/MOV box".into());
+        }
+        if &bytes[at + 4..at + 8] == b"moov" {
+            if let Some((position, _, length)) =
+                locate_video_sample_atom(bytes, at + 8, at + size, vec![at], tag, false, false)?
+            {
+                if length > 0 {
+                    return Ok(Some(&bytes[position..position + length]));
+                }
+            }
+        }
+        at += size;
+    }
+    Ok(None)
+}
+
+fn find_child_box<'a>(parent: &'a [u8], tag: &[u8; 4]) -> R<Option<&'a [u8]>> {
+    if parent.len() < 8 {
+        return Err("Invalid MP4/MOV box".into());
+    }
+    let mut at = if &parent[4..8] == b"meta" { 12 } else { 8 };
+    while at + 8 <= parent.len() {
+        let size = u32::from_be_bytes(
+            parent[at..at + 4]
+                .try_into()
+                .map_err(|_| "Invalid MP4/MOV box")?,
+        ) as usize;
+        if size < 8 || at + size > parent.len() {
+            return Err("Invalid MP4/MOV child box".into());
+        }
+        if &parent[at + 4..at + 8] == tag {
+            return Ok(Some(&parent[at..at + size]));
+        }
+        at += size;
+    }
+    Ok(None)
+}
+
+fn find_moov_path<'a>(bytes: &'a [u8], path: &[[u8; 4]]) -> R<Option<&'a [u8]>> {
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(
+            bytes[at..at + 4]
+                .try_into()
+                .map_err(|_| "Invalid MP4/MOV box")?,
+        ) as usize;
+        if size < 8 || at + size > bytes.len() {
+            return Err("Invalid top-level MP4/MOV box".into());
+        }
+        if &bytes[at + 4..at + 8] == b"moov" {
+            let mut current = &bytes[at..at + size];
+            for tag in path {
+                match find_child_box(current, tag)? {
+                    Some(child) => current = child,
+                    None => return Ok(None),
+                }
+            }
+            return Ok(Some(current));
+        }
+        at += size;
+    }
+    Ok(None)
+}
+
+fn mdia_is_video(mdia: &[u8]) -> R<bool> {
+    match find_child_box(mdia, b"hdlr")? {
+        Some(hdlr) => Ok(hdlr.len() >= 20 && &hdlr[16..20] == b"vide"),
+        None => Ok(true),
+    }
+}
+
+fn read_mdhd_language(bytes: &[u8]) -> R<Option<[u8; 3]>> {
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(
+            bytes[at..at + 4]
+                .try_into()
+                .map_err(|_| "Invalid MP4/MOV box")?,
+        ) as usize;
+        if size < 8 || at + size > bytes.len() {
+            return Err("Invalid top-level MP4/MOV box".into());
+        }
+        if &bytes[at + 4..at + 8] == b"moov" {
+            let moov = &bytes[at..at + size];
+            let mut pos = 8usize;
+            while pos + 8 <= moov.len() {
+                let sz = u32::from_be_bytes(
+                    moov[pos..pos + 4]
+                        .try_into()
+                        .map_err(|_| "Invalid moov child")?,
+                ) as usize;
+                if sz < 8 || pos + sz > moov.len() {
+                    break;
+                }
+                if &moov[pos + 4..pos + 8] == b"trak" {
+                    let trak = &moov[pos..pos + sz];
+                    if let Some(mdia) = find_child_box(trak, b"mdia")? {
+                        if !mdia_is_video(mdia)? {
+                            pos += sz;
+                            continue;
+                        }
+                        if let Some(mdhd) = find_child_box(mdia, b"mdhd")? {
+                            let body = &mdhd[8..];
+                            if body.len() >= 22 {
+                                let lang_off = if body[0] == 1 { 32 } else { 20 };
+                                if lang_off + 2 <= body.len() {
+                                    let packed =
+                                        u16::from_be_bytes([body[lang_off], body[lang_off + 1]]);
+                                    let lang = unpack_iso639_2(packed);
+                                    if lang != *b"und" {
+                                        return Ok(Some(lang));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pos += sz;
+            }
+        }
+        at += size;
+    }
+    Ok(None)
+}
+
+fn adjust_chunk_offsets(
+    bytes: &mut [u8],
+    start: usize,
+    end: usize,
+    insert: usize,
+    delta: i32,
+) -> R<()> {
+    let mut pos = start;
+    while pos + 8 <= end {
+        let size = u32::from_be_bytes(
+            bytes[pos..pos + 4]
+                .try_into()
+                .map_err(|_| "Invalid MP4/MOV box")?,
+        ) as usize;
+        if size < 8 || pos + size > end {
+            return Err("Invalid nested MP4/MOV box".into());
+        }
+        let tag: [u8; 4] = bytes[pos + 4..pos + 8]
+            .try_into()
+            .map_err(|_| "Invalid box tag")?;
+        if tag == *b"stco" || tag == *b"co64" {
+            if size < 16 {
+                return Err("Invalid chunk offset box".into());
+            }
+            let count = u32::from_be_bytes(
+                bytes[pos + 12..pos + 16]
+                    .try_into()
+                    .map_err(|_| "Invalid chunk count")?,
+            ) as usize;
+            let width = if tag == *b"stco" { 4 } else { 8 };
+            if count
+                .checked_mul(width)
+                .and_then(|n| n.checked_add(16))
+                .is_none_or(|n| n > size)
+            {
+                return Err("Invalid chunk offset table".into());
+            }
+            for i in 0..count {
+                let at = pos + 16 + i * width;
+                if width == 4 {
+                    let old = u32::from_be_bytes(
+                        bytes[at..at + 4]
+                            .try_into()
+                            .map_err(|_| "Invalid chunk offset")?,
+                    );
+                    if (old as usize) >= insert {
+                        bytes[at..at + 4].copy_from_slice(
+                            &old.checked_add_signed(delta)
+                                .ok_or("Chunk offset overflow")?
+                                .to_be_bytes(),
+                        );
+                    }
+                } else {
+                    let old = u64::from_be_bytes(
+                        bytes[at..at + 8]
+                            .try_into()
+                            .map_err(|_| "Invalid 64-bit chunk offset")?,
+                    );
+                    if old >= insert as u64 {
+                        bytes[at..at + 8].copy_from_slice(
+                            &old.checked_add_signed(i64::from(delta))
+                                .ok_or("Chunk offset overflow")?
+                                .to_be_bytes(),
+                        );
+                    }
+                }
+            }
+        }
+        if tag == *b"trak" || tag == *b"mdia" || tag == *b"minf" || tag == *b"stbl" {
+            adjust_chunk_offsets(bytes, pos + 8, pos + size, insert, delta)?;
+        }
+        pos += size;
+    }
+    Ok(())
+}
+
+fn replace_video_sample_atom(input: &[u8], atom: &[u8], tag: &[u8; 4]) -> R<Vec<u8>> {
+    let mut out = input.to_vec();
+    let mut pos = 0usize;
+    while pos + 8 <= out.len() {
+        let size = u32::from_be_bytes(
+            out[pos..pos + 4]
+                .try_into()
+                .map_err(|_| "Invalid MP4/MOV box")?,
+        ) as usize;
+        if size < 8 || pos + size > out.len() {
+            return Err("Invalid top-level MP4/MOV box".into());
+        }
+        if &out[pos + 4..pos + 8] == b"moov" {
+            if let Some((at, ancestors, existing)) =
+                locate_video_sample_atom(&out, pos + 8, pos + size, vec![pos], tag, false, true)?
+            {
+                let delta = i32::try_from(atom.len() as i64 - existing as i64)
+                    .map_err(|_| "Atom size overflow")?;
+                adjust_chunk_offsets(&mut out, pos + 8, pos + size, at, delta)?;
+                for &parent in &ancestors {
+                    let old = u32::from_be_bytes(
+                        out[parent..parent + 4]
+                            .try_into()
+                            .map_err(|_| "Invalid parent box")?,
+                    );
+                    let new = old
+                        .checked_add_signed(delta)
+                        .ok_or("MP4/MOV box size overflow")?;
+                    out[parent..parent + 4].copy_from_slice(&new.to_be_bytes());
+                }
+                out.splice(at..at + existing, atom.iter().copied());
+                return Ok(out);
+            }
+        }
+        pos += size;
+    }
+    Err("Container holds no video sample entry".into())
+}
+
+fn replace_child_in_box(parent: &[u8], path: &[[u8; 4]], atom: &[u8]) -> R<Vec<u8>> {
+    if path.is_empty() {
+        return Ok(atom.to_vec());
+    }
+    if parent.len() < 8 {
+        return Err("Invalid parent box".into());
+    }
+    let header = if &parent[4..8] == b"meta" { 12 } else { 8 };
+    if parent.len() < header {
+        return Err("Truncated parent box".into());
+    }
+    let mut out = parent[..header].to_vec();
+    let mut at = header;
+    let mut found = false;
+    while at + 8 <= parent.len() {
+        let size = u32::from_be_bytes(
+            parent[at..at + 4]
+                .try_into()
+                .map_err(|_| "Invalid child box")?,
+        ) as usize;
+        if size < 8 || at + size > parent.len() {
+            return Err("Invalid child box size".into());
+        }
+        if !found && parent[at + 4..at + 8] == path[0] {
+            let replacement = if path.len() == 1 {
+                atom.to_vec()
+            } else {
+                replace_child_in_box(&parent[at..at + size], &path[1..], atom)?
+            };
+            out.extend_from_slice(&replacement);
+            found = true;
+        } else {
+            out.extend_from_slice(&parent[at..at + size]);
+        }
+        at += size;
+    }
+    if !found {
+        if path.len() == 1 {
+            out.extend_from_slice(atom);
+        } else {
+            let mut child = vec![0u8; 8];
+            child[4..8].copy_from_slice(&path[0]);
+            if path[0] == *b"meta" {
+                child.extend_from_slice(&[0u8; 4]);
+                let mut handler = 33u32.to_be_bytes().to_vec();
+                handler.extend_from_slice(b"hdlr");
+                handler.extend_from_slice(&[0u8; 8]);
+                handler.extend_from_slice(b"mdir");
+                handler.extend_from_slice(&[0u8; 13]);
+                child.extend_from_slice(&handler);
+            }
+            out.extend_from_slice(&replace_child_in_box(&child, &path[1..], atom)?);
+        }
+    }
+    let size = u32::try_from(out.len()).map_err(|_| "Container box too large")?;
+    out[..4].copy_from_slice(&size.to_be_bytes());
+    Ok(out)
+}
+
+fn replace_moov_user_atom(input: &[u8], atom: &[u8], tag: &[u8; 4]) -> R<Vec<u8>> {
+    let path: Vec<[u8; 4]> = if tag == b"\xa9nam" {
+        vec![*b"udta", *b"meta", *b"ilst", *tag]
+    } else {
+        vec![*b"udta", *tag]
+    };
+    let mut at = 0usize;
+    while at + 8 <= input.len() {
+        let size = u32::from_be_bytes(
+            input[at..at + 4]
+                .try_into()
+                .map_err(|_| "Invalid MP4/MOV box")?,
+        ) as usize;
+        if size < 8 || at + size > input.len() {
+            return Err("Invalid top-level MP4/MOV box".into());
+        }
+        if &input[at + 4..at + 8] == b"moov" {
+            let first = replace_child_in_box(&input[at..at + size], &path, atom)?;
+            let delta = i32::try_from(first.len() as i64 - size as i64)
+                .map_err(|_| "Container metadata exceeds range")?;
+            let mut adjusted = input.to_vec();
+            adjust_chunk_offsets(&mut adjusted, at + 8, at + size, at + size, delta)?;
+            let next = replace_child_in_box(&adjusted[at..at + size], &path, atom)?;
+            adjusted.splice(at..at + size, next);
+            return Ok(adjusted);
+        }
+        at += size;
+    }
+    Err("Container holds no movie box".into())
+}
+
+fn update_mdhd_languages(bytes: &mut [u8], lang: &[u8; 3]) -> R<()> {
+    let packed = pack_iso639_2(lang).to_be_bytes();
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(
+            bytes[at..at + 4]
+                .try_into()
+                .map_err(|_| "Invalid MP4/MOV box")?,
+        ) as usize;
+        if size < 8 || at + size > bytes.len() {
+            return Err("Invalid top-level MP4/MOV box".into());
+        }
+        if &bytes[at + 4..at + 8] == b"moov" {
+            let moov_end = at + size;
+            let mut pos = at + 8;
+            while pos + 8 <= moov_end {
+                let sz = u32::from_be_bytes(
+                    bytes[pos..pos + 4]
+                        .try_into()
+                        .map_err(|_| "Invalid moov child")?,
+                ) as usize;
+                if sz < 8 || pos + sz > moov_end {
+                    break;
+                }
+                if &bytes[pos + 4..pos + 8] == b"trak" {
+                    let trak_end = pos + sz;
+                    let mut tp = pos + 8;
+                    while tp + 8 <= trak_end {
+                        let tsz = u32::from_be_bytes(
+                            bytes[tp..tp + 4]
+                                .try_into()
+                                .map_err(|_| "Invalid trak child")?,
+                        ) as usize;
+                        if tsz < 8 || tp + tsz > trak_end {
+                            break;
+                        }
+                        if &bytes[tp + 4..tp + 8] == b"mdia" {
+                            if !mdia_is_video(&bytes[tp..tp + tsz])? {
+                                tp += tsz;
+                                continue;
+                            }
+                            let mdia_end = tp + tsz;
+                            let mut mp = tp + 8;
+                            while mp + 8 <= mdia_end {
+                                let msz = u32::from_be_bytes(
+                                    bytes[mp..mp + 4]
+                                        .try_into()
+                                        .map_err(|_| "Invalid mdia child")?,
+                                ) as usize;
+                                if msz < 8 || mp + msz > mdia_end {
+                                    break;
+                                }
+                                if &bytes[mp + 4..mp + 8] == b"mdhd" && msz >= 30 {
+                                    let lang_off = if bytes[mp + 8] == 1 { 40 } else { 28 };
+                                    if mp + lang_off + 2 <= mp + msz {
+                                        bytes[mp + lang_off..mp + lang_off + 2]
+                                            .copy_from_slice(&packed);
+                                    }
+                                }
+                                mp += msz;
+                            }
+                        }
+                        tp += tsz;
+                    }
+                }
+                pos += sz;
+            }
+        }
+        at += size;
+    }
+    Ok(())
+}
+
+/// Read all playback-safe interchange atoms from an MP4 or QuickTime MOV byte
+/// stream, merging `XMP_` fallback fields with binary container atoms.
+pub fn read_mp4_interchange(bytes: &[u8]) -> R<InterchangeMetadata> {
+    let mut out = InterchangeMetadata::default();
+    if let Some(atom) = find_video_atom(bytes, b"pasp")? {
+        let full = plain_box_as_full(atom)?;
+        out.pixel_aspect_ratio = Some(parse_pixel_aspect_ratio(&full)?);
+    }
+    if let Some(atom) = find_video_atom(bytes, b"clap")? {
+        out.clean_aperture = Some(parse_clean_aperture(atom)?);
+    }
+    if let Some(atom) = find_video_atom(bytes, b"colr")? {
+        let full = plain_box_as_full(atom)?;
+        out.colour = Some(parse_colour_metadata(&full)?);
+    }
+    if let Some(atom) = find_video_atom(bytes, b"fiel")? {
+        out.field_order = Some(parse_field_order(atom)?);
+    }
+    if let Some(atom) = find_moov_path(bytes, &[*b"udta", *b"tmcd"])? {
+        out.timecode = Some(parse_timecode_description(atom)?);
+    }
+    if let Some(atom) = find_moov_path(bytes, &[*b"udta", *b"chpl"])? {
+        out.chapters = parse_chpl(atom)?;
+    }
+    if let Some(atom) = find_moov_path(bytes, &[*b"udta", *b"ctra"])? {
+        let track = parse_chapter_track(atom)?;
+        out.chapters = track.chapters;
+        out.chapter_duration_ms = Some(track.duration_ms);
+    }
+    if let Some(atom) = find_moov_path(bytes, &[*b"udta", *b"meta", *b"ilst", *b"\xa9nam"])? {
+        out.track_name = Some(parse_track_name(atom)?);
+    }
+    if let Some(atom) = find_moov_path(bytes, &[*b"udta", *b"reel"])? {
+        out.reel_name = Some(parse_reel_name(atom)?);
+    }
+    if let Some(atom) = find_moov_path(bytes, &[*b"udta", *b"mrkr"])? {
+        out.markers = parse_markers(atom)?;
+    }
+    if let Some(atom) = find_moov_path(bytes, &[*b"udta", *b"lang"])? {
+        out.language = Some(parse_language_tag(atom)?);
+    } else if let Some(lang) = read_mdhd_language(bytes)? {
+        out.language = Some(lang);
+    }
+    if let Some(atom) = find_moov_path(bytes, &[*b"udta", *b"XMP_"])? {
+        let xmp = parse_xmp_box(atom)?;
+        out.merge_missing(&xmp);
+    }
+    Ok(out)
+}
+
+/// Write playback-safe interchange atoms into an MP4 or QuickTime MOV byte
+/// stream, preserving all media samples and adjusting `stco`/`co64` offsets.
+pub fn write_mp4_interchange(
+    input: &[u8],
+    bundle: &InterchangeMetadata,
+    include_xmp: bool,
+) -> R<Vec<u8>> {
+    bundle.validate()?;
+    let mut changed = input.to_vec();
+    if let Some(ratio) = &bundle.pixel_aspect_ratio {
+        let plain = full_box_as_plain(&write_pixel_aspect_ratio(ratio)?)?;
+        changed = replace_video_sample_atom(&changed, &plain, b"pasp")?;
+    }
+    if let Some(aperture) = &bundle.clean_aperture {
+        let atom = write_clean_aperture(aperture)?;
+        changed = replace_video_sample_atom(&changed, &atom, b"clap")?;
+    }
+    if let Some(colour) = &bundle.colour {
+        let plain = full_box_as_plain(&write_colour_metadata(colour)?)?;
+        changed = replace_video_sample_atom(&changed, &plain, b"colr")?;
+    }
+    if let Some(order) = &bundle.field_order {
+        let atom = write_field_order(order)?;
+        changed = replace_video_sample_atom(&changed, &atom, b"fiel")?;
+    }
+    if let Some(tc) = &bundle.timecode {
+        let atom = write_timecode_description(tc)?;
+        changed = replace_moov_user_atom(&changed, &atom, b"tmcd")?;
+    }
+    if !bundle.chapters.is_empty() {
+        let chpl = write_chpl(&bundle.chapters)?;
+        changed = replace_moov_user_atom(&changed, &chpl, b"chpl")?;
+        if let Some(dur) = bundle.chapter_duration_ms {
+            let ctra = write_chapter_track(&ChapterTrack {
+                chapters: bundle.chapters.clone(),
+                duration_ms: dur,
+            })?;
+            changed = replace_moov_user_atom(&changed, &ctra, b"ctra")?;
+        }
+    }
+    if let Some(name) = &bundle.track_name {
+        let atom = write_track_name(name)?;
+        changed = replace_moov_user_atom(&changed, &atom, b"\xa9nam")?;
+    }
+    if let Some(reel) = &bundle.reel_name {
+        let atom = write_reel_name(reel)?;
+        changed = replace_moov_user_atom(&changed, &atom, b"reel")?;
+    }
+    if !bundle.markers.is_empty() {
+        let atom = write_markers(&bundle.markers)?;
+        changed = replace_moov_user_atom(&changed, &atom, b"mrkr")?;
+    }
+    if let Some(lang) = &bundle.language {
+        let atom = write_language_tag(lang)?;
+        changed = replace_moov_user_atom(&changed, &atom, b"lang")?;
+        update_mdhd_languages(&mut changed, lang)?;
+    }
+    if include_xmp {
+        let merged = read_mp4_interchange(&changed)?;
+        let atom = write_xmp_box(&merged)?;
+        changed = replace_moov_user_atom(&changed, &atom, b"XMP_")?;
+    }
+    verify_playback_only(&changed)?;
+    Ok(changed)
+}

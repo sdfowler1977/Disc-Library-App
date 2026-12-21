@@ -1536,12 +1536,14 @@ pub fn detail_state(
 }
 
 /// The start of every chapter of a title, in milliseconds from the start of
-/// the title. A title whose navigation model states one cell per chapter has
-/// a chapter at every cell boundary; a title that states chapter cells reads
-/// those boundaries.
+/// the title. Uses the unified `dvd_nav` seamless-branching chapter map when
+/// available, otherwise reads `chapter_cells` or falls back to one cell per
+/// chapter.
 pub fn chapter_starts(nav: &NavTitle) -> Vec<u64> {
     let durations: Vec<u64> = nav.cells.iter().map(|cell| cell.duration_ms).collect();
-    let boundaries: Vec<usize> = if nav.chapter_cells.is_empty() {
+    let boundaries: Vec<usize> = if !nav.chapter_map.is_empty() {
+        nav.chapter_map.iter().map(|ch| ch.start_cell).collect()
+    } else if nav.chapter_cells.is_empty() {
         (0..durations.len()).collect()
     } else {
         nav.chapter_cells.clone()
@@ -1756,6 +1758,10 @@ mod tests {
             ],
             chapter_cells,
             angles: Vec::<NavAngle>::new(),
+            angle_blocks: Vec::new(),
+            branch_cells: Vec::new(),
+            chapter_map: Vec::new(),
+            clut: None,
             audio_streams: vec![
                 NavStream {
                     number: 1,

@@ -162,6 +162,8 @@ impl OperationPanel {
         if self.kind == "dvd_nav" {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
+        } else if self.kind == "interchange_atoms" && self.action == "read" {
+            fields.retain(|field| *field == "source:path");
         }
         fields
     }
@@ -215,7 +217,10 @@ impl OperationPanel {
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
-        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav") {
+        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav")
+            || (self.kind == "time_remap" && self.action == "preview")
+            || (self.kind == "interchange_atoms" && self.action == "read")
+        {
             values.insert("action".into(), self.action.into());
         }
         if self.kind == "transport_srt" {
@@ -582,6 +587,10 @@ impl App {
                 "send"
             } else if value == "dvd_nav" {
                 "play"
+            } else if value == "time_remap" {
+                "apply"
+            } else if value == "interchange_atoms" {
+                "write"
             } else {
                 "render"
             };
@@ -696,6 +705,10 @@ impl App {
                 "watch_status" => "watch_status",
                 "watch_stop" => "watch_stop",
                 "play" => "play",
+                "apply" if self.operation.kind == "time_remap" => "apply",
+                "preview" if self.operation.kind == "time_remap" => "preview",
+                "write" if self.operation.kind == "interchange_atoms" => "write",
+                "read" if self.operation.kind == "interchange_atoms" => "read",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
                 "summary" => "summary",
                 _ => return Err("Unknown action".into()),

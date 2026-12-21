@@ -23,12 +23,18 @@ mod types;
 mod metadata;
 
 use interchange_atoms::{
-    parse_chapter_track, parse_chpl, parse_colour_metadata, parse_pixel_aspect_ratio,
-    parse_timecode_description, parse_track_name, validate_chapters, verify_playback_only,
-    write_chapter_track, write_chpl, write_colour_metadata, write_pixel_aspect_ratio,
-    write_timecode_description, write_track_name, Chapter, ChapterTrack, ColourMetadata,
-    ColourMatrix, ColourPrimaries, ColourTransfer, FrameRate, PixelAspectRatio, Timecode,
-    TimecodeDescription,
+    format_language_code, pack_iso639_2, parse_chapter_track, parse_chpl, parse_clean_aperture,
+    parse_colour_metadata, parse_edl_metadata, parse_field_order, parse_language_code,
+    parse_language_tag, parse_markers, parse_mxf_interchange, parse_pixel_aspect_ratio,
+    parse_reel_name, parse_timecode_description, parse_track_name, parse_xmp_box,
+    parse_xmp_packet, read_mp4_interchange, unpack_iso639_2, validate_chapters,
+    verify_playback_only, write_chapter_track, write_chpl, write_clean_aperture,
+    write_colour_metadata, write_edl_metadata, write_field_order, write_language_tag,
+    write_markers, write_mp4_interchange, write_mxf_interchange, write_pixel_aspect_ratio,
+    write_reel_name, write_timecode_description, write_track_name, write_xmp_box,
+    write_xmp_packet, Chapter, ChapterTrack, CleanAperture, ColourMatrix, ColourMetadata,
+    ColourPrimaries, ColourTransfer, FieldOrder, FrameRate, InterchangeMetadata, Marker,
+    PixelAspectRatio, Timecode, TimecodeDescription,
 };
 
 /// Build one plain box, as the product's own tests build them.
@@ -920,4 +926,189 @@ fn the_product_metadata_gate_accepts_the_atom_stream() {
     let err = metadata::verify_clean_metadata(&dirty).unwrap_err();
     assert!(err.contains("too"), "{err}");
     assert!(verify_playback_only(&dirty).is_err());
+}
+
+#[test]
+fn field_order_and_clean_aperture_round_trip() {
+    for order in [
+        FieldOrder { fields: 1, detail: 0 },
+        FieldOrder { fields: 2, detail: 9 },
+        FieldOrder { fields: 2, detail: 14 },
+    ] {
+        let bytes = write_field_order(&order).unwrap();
+        assert_eq!(parse_field_order(&bytes).unwrap(), order);
+    }
+    let clap = CleanAperture {
+        width: (1920, 1),
+        height: (1080, 1),
+        horizontal_offset: (0, 1),
+        vertical_offset: (0, 1),
+    };
+    let bytes = write_clean_aperture(&clap).unwrap();
+    assert_eq!(parse_clean_aperture(&bytes).unwrap(), clap);
+}
+
+#[test]
+fn markers_reel_name_and_language_round_trip() {
+    let markers = vec![
+        Marker {
+            start_ms: 0,
+            duration_ms: 500,
+            name: "Intro Slate".into(),
+            note: "Color bars".into(),
+            color: "green".into(),
+        },
+        Marker {
+            start_ms: 4_250,
+            duration_ms: 0,
+            name: "Cue One".into(),
+            note: "Sync point".into(),
+            color: "blue".into(),
+        },
+    ];
+    let marker_bytes = write_markers(&markers).unwrap();
+    assert_eq!(parse_markers(&marker_bytes).unwrap(), markers);
+
+    let reel_bytes = write_reel_name("REEL_001A").unwrap();
+    assert_eq!(parse_reel_name(&reel_bytes).unwrap(), "REEL_001A");
+
+    let eng = parse_language_code("en").unwrap();
+    assert_eq!(eng, *b"eng");
+    assert_eq!(format_language_code(&eng), "eng");
+    let packed = pack_iso639_2(&eng);
+    assert_eq!(unpack_iso639_2(packed), eng);
+    let lang_bytes = write_language_tag(&eng).unwrap();
+    assert_eq!(parse_language_tag(&lang_bytes).unwrap(), eng);
+}
+
+#[test]
+fn xmp_edl_and_mxf_interchange_round_trip_cleanly() {
+    let mut meta = InterchangeMetadata {
+        pixel_aspect_ratio: Some(PixelAspectRatio { h_spacing: 4, v_spacing: 3 }),
+        colour: Some(ColourMetadata::bt709()),
+        field_order: Some(FieldOrder { fields: 1, detail: 0 }),
+        clean_aperture: Some(CleanAperture {
+            width: (1920, 1),
+            height: (1080, 1),
+            horizontal_offset: (0, 1),
+            vertical_offset: (0, 1),
+        }),
+        timecode: Some(TimecodeDescription {
+            timecode: Timecode {
+                hours: 1,
+                minutes: 2,
+                seconds: 3,
+                frames: 4,
+                drop_frame: true,
+            },
+            rate: FrameRate::Fps2997,
+        }),
+        chapters: vec![
+            Chapter { start_ms: 0, label: "Opening".into() },
+            Chapter { start_ms: 5000, label: "Act One".into() },
+        ],
+        chapter_duration_ms: Some(15_000),
+        track_name: Some("Master Edit".into()),
+        reel_name: Some("REEL_A01".into()),
+        language: Some(*b"eng"),
+        markers: vec![Marker {
+            start_ms: 2500,
+            duration_ms: 1000,
+            name: "Beat".into(),
+            note: "Check focus".into(),
+            color: "yellow".into(),
+        }],
+    };
+    meta.validate().expect("valid interchange metadata");
+    assert!(!meta.is_empty());
+
+    // XMP packet and QuickTime XMP_ box round-trip.
+    let xmp = write_xmp_packet(&meta).unwrap();
+    let parsed_xmp = parse_xmp_packet(&xmp).unwrap();
+    assert_eq!(parsed_xmp.track_name, meta.track_name);
+    assert_eq!(parsed_xmp.reel_name, meta.reel_name);
+    assert_eq!(parsed_xmp.language, meta.language);
+    assert_eq!(parsed_xmp.timecode, meta.timecode);
+    assert_eq!(parsed_xmp.markers, meta.markers);
+    let xmp_box = write_xmp_box(&meta).unwrap();
+    verify_playback_only(&xmp_box).unwrap();
+    metadata::verify_clean_metadata(&xmp_box).unwrap();
+    assert_eq!(parse_xmp_box(&xmp_box).unwrap().reel_name, meta.reel_name);
+
+    // CMX 3600 EDL round-trip.
+    let edl = write_edl_metadata(&meta).unwrap();
+    let parsed_edl = parse_edl_metadata(&edl).unwrap();
+    assert_eq!(parsed_edl.track_name, meta.track_name);
+    assert_eq!(parsed_edl.reel_name, meta.reel_name);
+    assert_eq!(parsed_edl.language, meta.language);
+    assert_eq!(parsed_edl.timecode, meta.timecode);
+    assert_eq!(parsed_edl.markers.len(), 1);
+
+    // SMPTE 377M MXF KLV round-trip.
+    let mxf = write_mxf_interchange(&meta).unwrap();
+    let parsed_mxf = parse_mxf_interchange(&mxf).unwrap();
+    assert_eq!(parsed_mxf.track_name, meta.track_name);
+    assert_eq!(parsed_mxf.reel_name, meta.reel_name);
+    assert_eq!(parsed_mxf.language, meta.language);
+    assert_eq!(parsed_mxf.timecode, meta.timecode);
+    assert_eq!(parsed_mxf.markers, meta.markers);
+
+    // merge_missing fills absent fields without overwriting existing ones.
+    let mut partial = InterchangeMetadata {
+        reel_name: Some("KEEP_ME".into()),
+        ..Default::default()
+    };
+    partial.merge_missing(&meta);
+    assert_eq!(partial.reel_name.as_deref(), Some("KEEP_ME"));
+    assert_eq!(partial.track_name, meta.track_name);
+    assert_eq!(partial.language, meta.language);
+
+    // MP4 container read/write round-trip preserves media bytes and passes both gates.
+    let mdat_payload = b"REAL_SAMPLE_PAYLOAD_BYTES_123456";
+    let ftyp = plain_box(b"ftyp", b"isom\x00\x00\x02\x00isomiso2");
+    let mdat = plain_box(b"mdat", mdat_payload);
+    let mdat_data_offset = (ftyp.len() + 8) as u32;
+    let mut stco_body = vec![0u8; 4]; // version/flags
+    stco_body.extend_from_slice(&1u32.to_be_bytes());
+    stco_body.extend_from_slice(&mdat_data_offset.to_be_bytes());
+    let stco = plain_box(b"stco", &stco_body);
+    let mut avc1_body = vec![0u8; 78];
+    avc1_body[24..26].copy_from_slice(&64u16.to_be_bytes());
+    avc1_body[26..28].copy_from_slice(&32u16.to_be_bytes());
+    let avc1 = plain_box(b"avc1", &avc1_body);
+    let mut stsd_body = vec![0u8; 4];
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend_from_slice(&avc1);
+    let stsd = plain_box(b"stsd", &stsd_body);
+    let mut stbl_body = Vec::new();
+    stbl_body.extend_from_slice(&stsd);
+    stbl_body.extend_from_slice(&stco);
+    let minf = plain_box(b"minf", &plain_box(b"stbl", &stbl_body));
+    let mdhd = plain_box(b"mdhd", &vec![0u8; 24]);
+    let mut mdia_body = Vec::new();
+    mdia_body.extend_from_slice(&mdhd);
+    mdia_body.extend_from_slice(&minf);
+    let trak = plain_box(b"trak", &plain_box(b"mdia", &mdia_body));
+    let mut moov_body = plain_box(b"mvhd", &vec![0u8; 100]);
+    moov_body.extend_from_slice(&trak);
+    let mut container = Vec::new();
+    container.extend_from_slice(&ftyp);
+    container.extend_from_slice(&mdat);
+    container.extend_from_slice(&plain_box(b"moov", &moov_body));
+
+    meta.chapter_duration_ms = Some(15_000);
+    let rewritten = write_mp4_interchange(&container, &meta, true).unwrap();
+    verify_playback_only(&rewritten).unwrap();
+    metadata::verify_clean_metadata(&rewritten).unwrap();
+    let round_tripped = read_mp4_interchange(&rewritten).unwrap();
+    assert_eq!(round_tripped.pixel_aspect_ratio, meta.pixel_aspect_ratio);
+    assert_eq!(round_tripped.colour, meta.colour);
+    assert_eq!(round_tripped.field_order, meta.field_order);
+    assert_eq!(round_tripped.clean_aperture, meta.clean_aperture);
+    assert_eq!(round_tripped.timecode, meta.timecode);
+    assert_eq!(round_tripped.chapters, meta.chapters);
+    assert_eq!(round_tripped.track_name, meta.track_name);
+    assert_eq!(round_tripped.reel_name, meta.reel_name);
+    assert_eq!(round_tripped.language, meta.language);
+    assert_eq!(round_tripped.markers, meta.markers);
 }

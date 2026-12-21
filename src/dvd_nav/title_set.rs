@@ -171,7 +171,8 @@ pub struct CellInfo {
     pub raw: [u8; 24],
 }
 
-fn cell_role(condition: u8) -> CellRole {
+/// Classify a DVD cell condition byte into its playback role.
+pub fn cell_role(condition: u8) -> CellRole {
     match condition >> 4 {
         0x0 => CellRole::Normal,
         0x5 => CellRole::AngleFirst,

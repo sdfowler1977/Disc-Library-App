@@ -152,6 +152,8 @@ pub struct Mp4Writer {
     audio: Vec<AudioState>,
     tags: MediaTags,
     chapters: Vec<MarkerSpan>,
+    interchange: Option<disc_library::interchange_atoms::InterchangeMetadata>,
+    write_xmp: bool,
 }
 
 impl Mp4Writer {
@@ -194,7 +196,23 @@ impl Mp4Writer {
             audio: Vec::new(),
             tags: tags.clone(),
             chapters: chapters.to_vec(),
+            interchange: None,
+            write_xmp: false,
         })
+    }
+
+    /// Attach playback-safe NLE interchange atoms (pixel aspect, clean aperture,
+    /// colour, field order, timecode, reel name, markers, language, XMP) to the
+    /// container written by `finish()`.
+    pub fn set_interchange(
+        &mut self,
+        metadata: disc_library::interchange_atoms::InterchangeMetadata,
+        write_xmp: bool,
+    ) -> R<()> {
+        metadata.validate()?;
+        self.interchange = Some(metadata);
+        self.write_xmp = write_xmp;
+        Ok(())
     }
 
     /// Supply the `avcC` decoder configuration record for the H.264 track.
@@ -419,7 +437,7 @@ impl Mp4Writer {
             }
         }
 
-        let ftyp = build_ftyp();
+        let ftyp = build_ftyp_for(&self.target);
         let order = self.ordered_audio();
 
         // Relative layout inside the mdat payload: video first, then each audio
@@ -696,12 +714,17 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&(self.height << 16).to_be_bytes());
         let tkhd = full_box(b"tkhd", 0, 0x000003, &tkhd_body);
 
+        let video_lang = self
+            .interchange
+            .as_ref()
+            .and_then(|meta| meta.language)
+            .unwrap_or(*b"und");
         let mut mdhd_body = Vec::with_capacity(20);
         mdhd_body.extend_from_slice(&0u32.to_be_bytes());
         mdhd_body.extend_from_slice(&0u32.to_be_bytes());
         mdhd_body.extend_from_slice(&timescale.to_be_bytes());
         mdhd_body.extend_from_slice(&media_dur.to_be_bytes());
-        mdhd_body.extend_from_slice(&pack_iso639_2(b"und").to_be_bytes());
+        mdhd_body.extend_from_slice(&pack_iso639_2(&video_lang).to_be_bytes());
         mdhd_body.extend_from_slice(&0u16.to_be_bytes());
         let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
 
@@ -724,6 +747,29 @@ impl Mp4Writer {
         avc1_body.extend_from_slice(&0x0018u16.to_be_bytes());
         avc1_body.extend_from_slice(&(-1i16).to_be_bytes());
         avc1_body.extend_from_slice(&avcc);
+        if let Some(meta) = &self.interchange {
+            use disc_library::interchange_atoms;
+            if let Some(ratio) = &meta.pixel_aspect_ratio {
+                if let Ok(full) = interchange_atoms::write_pixel_aspect_ratio(ratio) {
+                    avc1_body.extend_from_slice(&box_wrap(b"pasp", &full[12..]));
+                }
+            }
+            if let Some(clap) = &meta.clean_aperture {
+                if let Ok(box_bytes) = interchange_atoms::write_clean_aperture(clap) {
+                    avc1_body.extend_from_slice(&box_bytes);
+                }
+            }
+            if let Some(colour) = &meta.colour {
+                if let Ok(full) = interchange_atoms::write_colour_metadata(colour) {
+                    avc1_body.extend_from_slice(&box_wrap(b"colr", &full[12..]));
+                }
+            }
+            if let Some(order) = &meta.field_order {
+                if let Ok(box_bytes) = interchange_atoms::write_field_order(order) {
+                    avc1_body.extend_from_slice(&box_bytes);
+                }
+            }
+        }
         let avc1 = box_wrap(b"avc1", &avc1_body);
 
         let mut stsd_body = Vec::with_capacity(4 + avc1.len());
@@ -928,11 +974,58 @@ impl Mp4Writer {
         box_wrap(b"trak", &trak_body)
     }
 
-    /// Build the user data box: chapters first, then the playback-only tags.
+    /// Build the user data box: chapters, interchange atoms, and playback-only tags.
     fn build_udta(&self) -> Option<Vec<u8>> {
         let mut children: Vec<Vec<u8>> = Vec::new();
+        let mut wrote_chpl = false;
         if let Some(chpl) = self.build_chapters() {
             children.push(chpl);
+            wrote_chpl = true;
+        }
+        if let Some(meta) = &self.interchange {
+            use disc_library::interchange_atoms;
+            if let Some(tc) = &meta.timecode {
+                if let Ok(box_bytes) = interchange_atoms::write_timecode_description(tc) {
+                    children.push(box_bytes);
+                }
+            }
+            if !wrote_chpl && !meta.chapters.is_empty() {
+                if let Ok(chpl) = interchange_atoms::write_chpl(&meta.chapters) {
+                    children.push(chpl);
+                }
+            }
+            if let Some(dur) = meta.chapter_duration_ms {
+                if !meta.chapters.is_empty() {
+                    if let Ok(ctra) = interchange_atoms::write_chapter_track(
+                        &interchange_atoms::ChapterTrack {
+                            chapters: meta.chapters.clone(),
+                            duration_ms: dur,
+                        },
+                    ) {
+                        children.push(ctra);
+                    }
+                }
+            }
+            if let Some(reel) = &meta.reel_name {
+                if let Ok(box_bytes) = interchange_atoms::write_reel_name(reel) {
+                    children.push(box_bytes);
+                }
+            }
+            if !meta.markers.is_empty() {
+                if let Ok(box_bytes) = interchange_atoms::write_markers(&meta.markers) {
+                    children.push(box_bytes);
+                }
+            }
+            if let Some(lang) = &meta.language {
+                if let Ok(box_bytes) = interchange_atoms::write_language_tag(lang) {
+                    children.push(box_bytes);
+                }
+            }
+            if self.write_xmp {
+                if let Ok(box_bytes) = interchange_atoms::write_xmp_box(meta) {
+                    children.push(box_bytes);
+                }
+            }
         }
         if let Some(ilst) = self.build_item_list() {
             children.push(ilst);
@@ -978,6 +1071,14 @@ impl Mp4Writer {
         let title = super::metadata::sanitize_text(&self.tags.title);
         if !title.is_empty() {
             items.push(ilst_text(b"\xa9nam", &title));
+        } else if let Some(name) = self
+            .interchange
+            .as_ref()
+            .and_then(|meta| meta.track_name.as_deref())
+        {
+            if let Ok(box_bytes) = disc_library::interchange_atoms::write_track_name(name) {
+                items.push(box_bytes);
+            }
         }
         if let Some(show) = self.tags.show.as_deref() {
             let show = super::metadata::sanitize_text(show);
@@ -1059,15 +1160,33 @@ fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     box_wrap(fourcc, &fb)
 }
 
-fn build_ftyp() -> Vec<u8> {
+fn build_ftyp_for(target: &Path) -> Vec<u8> {
+    let is_mov = target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"));
     let mut body = Vec::with_capacity(24);
-    body.extend_from_slice(b"isom");
-    body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
-    body.extend_from_slice(b"isom");
-    body.extend_from_slice(b"iso2");
-    body.extend_from_slice(b"avc1");
-    body.extend_from_slice(b"mp41");
+    if is_mov {
+        body.extend_from_slice(b"qt  ");
+        body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+        body.extend_from_slice(b"qt  ");
+        body.extend_from_slice(b"isom");
+        body.extend_from_slice(b"avc1");
+    } else {
+        body.extend_from_slice(b"isom");
+        body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+        body.extend_from_slice(b"isom");
+        body.extend_from_slice(b"iso2");
+        body.extend_from_slice(b"avc1");
+        body.extend_from_slice(b"mp41");
+    }
     box_wrap(b"ftyp", &body)
+}
+
+/// Read playback-safe NLE interchange metadata from an MP4 or QuickTime MOV file.
+pub fn read_interchange(path: &Path) -> R<disc_library::interchange_atoms::InterchangeMetadata> {
+    let data = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    disc_library::interchange_atoms::read_mp4_interchange(&data)
 }
 
 /// Pack a 3-letter lowercase ASCII ISO 639-2 code into the 15-bit MP4 language field.

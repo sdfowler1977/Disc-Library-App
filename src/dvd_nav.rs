@@ -10,6 +10,10 @@ use std::{collections::BTreeMap, fs, io::Write, path::Path};
 use serde_json::json;
 
 use crate::{disc::R, disc_optical::ifo, dvd_reader};
+pub use disc_library::title_set::{
+    cell_role, parse_spu, AngleBlock, CellRole, Chapter as TitleChapter, Clut, SpuSubPicture,
+    VtsIfo,
+};
 
 /// One 8-byte DVD-Video VM command: an opcode followed by seven operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +116,8 @@ pub struct NavProgram {
     pub commands: Vec<VmCommand>,
 }
 
-/// One title's navigation model: cells, chapters, angles and streams.
+/// One title's navigation model: cells, chapters, angles, seamless-branching
+/// chapter map, color lookup table, and streams.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NavTitle {
     pub title: u8,
@@ -122,6 +127,14 @@ pub struct NavTitle {
     /// per chapter.
     pub chapter_cells: Vec<usize>,
     pub angles: Vec<NavAngle>,
+    /// Explicit interleaved multi-angle cell blocks parsed from VTS_PGC.
+    pub angle_blocks: Vec<AngleBlock>,
+    /// Seamless-branching cell indices parsed from VTS_PGC.
+    pub branch_cells: Vec<usize>,
+    /// Seamless-branching chapter map parsed from VTS_PGC (program map + frame spans).
+    pub chapter_map: Vec<TitleChapter>,
+    /// Sixteen-entry YCbCr color lookup table for subpicture/menu rendering.
+    pub clut: Option<Clut>,
     pub audio_streams: Vec<NavStream>,
     pub subtitle_streams: Vec<NavStream>,
 }
@@ -326,6 +339,38 @@ impl Navigator {
         self.current_title()
             .map(|title| title.angles.len().max(1))
             .unwrap_or(0)
+    }
+
+    /// Interleaved multi-angle blocks for the current title.
+    pub fn angle_blocks(&self) -> &[AngleBlock] {
+        self.current_title()
+            .map(|title| title.angle_blocks.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Seamless-branching cell indices for the current title.
+    pub fn branch_cells(&self) -> &[usize] {
+        self.current_title()
+            .map(|title| title.branch_cells.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Seamless-branching chapter map for the current title.
+    pub fn chapter_map(&self) -> &[TitleChapter] {
+        self.current_title()
+            .map(|title| title.chapter_map.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Sixteen-entry YCbCr color lookup table for the current title, if present.
+    pub fn title_clut(&self) -> Option<&Clut> {
+        self.current_title()?.clut.as_ref()
+    }
+
+    /// Decodes a raw DVD subpicture unit (SPU) packet (highlight, alpha,
+    /// colormap, and two-field RLE bitmap) through the unified decoder.
+    pub fn decode_spu(&self, packet: &[u8]) -> R<Vec<SpuSubPicture>> {
+        parse_spu(packet)
     }
 
     /// The active angle's cell path in playback order. When the current cell
@@ -937,15 +982,35 @@ impl Navigator {
     /// A JSON description of the disc model and the current navigation state,
     /// for headless inspection.
     pub fn summary(&self) -> serde_json::Value {
+        let current_chapter_end = self
+            .current_title()
+            .and_then(|t| t.chapter_end(self.chapter()));
         json!({
             "titles": self.disc.titles.iter().map(|title| json!({
                 "title": title.title,
                 "title_set": title.title_set,
                 "chapters": title.chapter_count(),
                 "angles": title.angles.len().max(1),
+                "angle_blocks": title.angle_blocks.iter().map(|b| json!({
+                    "start_cell": b.start_cell,
+                    "cells": b.cells,
+                })).collect::<Vec<_>>(),
+                "branch_cells": title.branch_cells,
+                "chapter_map": title.chapter_map.iter().map(|ch| json!({
+                    "number": ch.number,
+                    "start_cell": ch.start_cell,
+                    "start_sector": ch.start_sector,
+                    "start_frame": ch.start_frame,
+                    "frame_count": ch.frame_count,
+                })).collect::<Vec<_>>(),
+                "has_clut": title.clut.is_some(),
                 "cells": title.cells.len(),
                 "audio_tracks": title.audio_streams.len(),
                 "subtitle_tracks": title.subtitle_streams.len(),
+                "subtitle_streams": title.subtitle_streams.iter().map(|s| json!({
+                    "number": s.number,
+                    "language": s.language,
+                })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "menus": self.disc.menus.iter().map(|menu| json!({
                 "title": menu.title,
@@ -954,7 +1019,21 @@ impl Navigator {
             })).collect::<Vec<_>>(),
             "programs": self.disc.programs.len(),
             "menu_open": self.menu.is_some(),
-            "highlighted_button": self.highlighted,
+            "highlighted_button": self.highlighted_button(),
+            "angle_blocks": self.angle_blocks().iter().map(|b| json!({
+                "start_cell": b.start_cell,
+                "cells": b.cells,
+            })).collect::<Vec<_>>(),
+            "branch_cells": self.branch_cells(),
+            "chapter_map": self.chapter_map().iter().map(|ch| json!({
+                "number": ch.number,
+                "start_cell": ch.start_cell,
+                "start_sector": ch.start_sector,
+                "start_frame": ch.start_frame,
+                "frame_count": ch.frame_count,
+            })).collect::<Vec<_>>(),
+            "has_clut": self.title_clut().is_some(),
+            "chapter_end_cell": current_chapter_end,
             "position": self.position().map(|position| json!({
                 "title": position.title,
                 "chapter": position.chapter,
@@ -963,8 +1042,27 @@ impl Navigator {
                 "angle": position.angle,
             })),
             "audio": self.audio,
+            "selected_audio": self.selected_audio().map(|s| json!({
+                "number": s.number,
+                "language": s.language,
+                "channels": s.channels,
+            })),
             "subtitle": self.subtitle,
-            "gprm": self.gprm.iter().copied().collect::<Vec<_>>(),
+            "selected_subtitle": self.selected_subtitle().map(|s| json!({
+                "number": s.number,
+                "language": s.language,
+            })),
+            "resume": self.resume_state().map(|r| json!({
+                "title": r.title,
+                "chapter": r.chapter,
+                "elapsed_ms": r.elapsed_ms,
+                "angle": r.angle,
+                "audio": r.audio,
+                "subtitle": r.subtitle,
+            })),
+            "gprm": (0..GPRM_COUNT)
+                .map(|idx| self.gprm(idx).unwrap_or(0))
+                .collect::<Vec<_>>(),
         })
     }
 }
@@ -1017,11 +1115,22 @@ fn build_navigation(root: &Path) -> R<DiscNavigation> {
                 duration_ms: cell.duration_ms,
             })
             .collect::<Vec<_>>();
+        // Parse full VTS_PGC structure (angle blocks, seamless-branching cells,
+        // chapter maps, CLUT, and subtitle stream table) through unified title_set.
+        let parsed = VtsIfo::parse(&vts_bytes).ok();
+        let chain = parsed.as_ref().and_then(|v| v.pgcs().get(pgc_number - 1));
+        let angle_blocks = chain.map(|c| c.angle_blocks()).unwrap_or_default();
+        let branch_cells = chain.map(|c| c.branch_cells()).unwrap_or_default();
+        let chapter_map = chain
+            .and_then(|c| c.chapters().ok())
+            .unwrap_or_default();
         let chapter_cells = if !pgc.program_cells.is_empty() {
             pgc.program_cells
                 .iter()
                 .map(|&cell| cell.saturating_sub(1))
                 .collect::<Vec<_>>()
+        } else if !chapter_map.is_empty() {
+            chapter_map.iter().map(|ch| ch.start_cell).collect()
         } else {
             // No program map: spread the declared chapter count evenly over
             // the cells so the title still reports its real chapter count.
@@ -1044,17 +1153,22 @@ fn build_navigation(root: &Path) -> R<DiscNavigation> {
             })
             .collect::<Vec<_>>();
         // Explicit interleaved cells can occupy different sector ranges.
-        let parsed = title_set::VtsIfo::parse(&vts_bytes).ok();
-        let angles = match parsed.as_ref().and_then(|v| v.pgcs().get(pgc_number - 1)) {
-            Some(chain) if chain.cell_count() == cells.len() && !chain.angle_blocks().is_empty() => {
-                let count = chain.angle_blocks().iter().map(|b| b.cells.len()).max().unwrap();
-                (1..=count).map(|n| Ok(NavAngle {
-                    angle: u8::try_from(n).map_err(|_| "Invalid angle count")?,
-                    cells: chain.cells_for_angle(n)?,
-                })).collect::<R<Vec<_>>>()?
+        let angles = match chain {
+            Some(chain) if chain.cell_count() == cells.len() && !angle_blocks.is_empty() => {
+                let count = angle_blocks.iter().map(|b| b.cells.len()).max().unwrap();
+                (1..=count)
+                    .map(|n| {
+                        Ok(NavAngle {
+                            angle: u8::try_from(n).map_err(|_| "Invalid angle count")?,
+                            cells: chain.cells_for_angle(n)?,
+                        })
+                    })
+                    .collect::<R<Vec<_>>>()?
             }
             _ => detect_angles(&cells, entry.angles),
         };
+        let clut = subpicture::program_palette(&vts_bytes, pgc_number).ok();
+        let subtitle_streams = vts_subtitle_streams(&vts_bytes);
         let commands = pgc_command_table(&vts_bytes, pgc_number)?;
         titles.push(NavTitle {
             title: entry.title_number as u8,
@@ -1062,9 +1176,12 @@ fn build_navigation(root: &Path) -> R<DiscNavigation> {
             cells,
             chapter_cells,
             angles,
+            angle_blocks,
+            branch_cells,
+            chapter_map,
+            clut,
             audio_streams,
-            // The IFO reader does not expose subtitle streams.
-            subtitle_streams: Vec::new(),
+            subtitle_streams,
         });
         programs.push(NavProgram {
             title: entry.title_number as u8,
@@ -1092,6 +1209,85 @@ fn build_navigation(root: &Path) -> R<DiscNavigation> {
         menus,
         programs,
     })
+}
+
+/// Reads the VTS_SUBP_NUM + VTS_SUBP_ATTR table (offset 0x254) from a VTS IFO.
+fn vts_subtitle_streams(ifo: &[u8]) -> Vec<NavStream> {
+    if ifo.len() < 0x256 {
+        return Vec::new();
+    }
+    let count = usize::from(u16::from_be_bytes([ifo[0x254], ifo[0x255]])).min(32);
+    let mut streams = Vec::with_capacity(count);
+    for index in 0..count {
+        let base = 0x256 + index * 6;
+        if base + 6 > ifo.len() {
+            break;
+        }
+        let code = &ifo[base + 2..base + 4];
+        let language = if code.iter().all(|b| b.is_ascii_alphabetic()) {
+            String::from_utf8_lossy(code).to_ascii_lowercase()
+        } else {
+            "und".to_string()
+        };
+        streams.push(NavStream {
+            number: index as u8,
+            language,
+            channels: 0,
+        });
+    }
+    streams
+}
+
+/// Validates a raw 24-byte-per-cell DVD cell playback table and returns the
+/// 1-based cell indices along angle 1's feature path. Multi-angle blocks use
+/// `title_set::cell_role` so playback verification shares one classifier with
+/// the unified DVD navigator.
+pub fn feature_angle_path(a: &[u8], table: usize, count: usize, angles: usize) -> R<Vec<usize>> {
+    if !(1..=9).contains(&angles) {
+        return Err("Invalid DVD angle count".into());
+    }
+    let slice = |offset: usize, len: usize| -> R<&[u8]> {
+        let end = offset.checked_add(len).ok_or("IFO cell offset overflow")?;
+        a.get(offset..end)
+            .ok_or_else(|| "Truncated IFO cell table".into())
+    };
+    let mut path = Vec::new();
+    let mut i = 0;
+    while i < count {
+        let pos = table
+            .checked_add(24 * i)
+            .ok_or("IFO cell offset overflow")?;
+        path.push(i + 1);
+        let condition = slice(pos, 1)?[0];
+        match cell_role(condition) {
+            CellRole::Normal => i += 1,
+            CellRole::AngleFirst if angles > 1 && i + angles <= count => {
+                let first_duration = slice(pos + 4, 4)?;
+                for offset in 0..angles {
+                    let cell = pos + 24 * offset;
+                    let expected = if offset == 0 {
+                        CellRole::AngleFirst
+                    } else if offset + 1 == angles {
+                        CellRole::AngleLast
+                    } else {
+                        CellRole::AngleMiddle
+                    };
+                    let role = cell_role(slice(cell, 1)?[0]);
+                    let duration = slice(cell + 4, 4)?;
+                    let cmd = slice(cell + 3, 1)?[0];
+                    if role != expected || duration != first_duration || cmd != 0 {
+                        return Err("Inconsistent DVD angle block".into());
+                    }
+                }
+                i += angles;
+            }
+            _ => return Err("Unsupported DVD branch".into()),
+        }
+    }
+    if angles > 1 && path.len() == count {
+        return Err("Missing DVD angle block".into());
+    }
+    Ok(path)
 }
 
 /// Reads a PGC's command table (its pre-commands) from VTS IFO bytes. The
@@ -1250,6 +1446,10 @@ mod tests {
             cells,
             chapter_cells: chapters,
             angles,
+            angle_blocks: Vec::new(),
+            branch_cells: Vec::new(),
+            chapter_map: Vec::new(),
+            clut: None,
             audio_streams: audio,
             subtitle_streams: subtitles,
         }
@@ -1977,7 +2177,6 @@ mod tests {
         }
     }
 }
-use disc_library::title_set;
 pub mod subpicture;
 mod menu_picture;
 
@@ -1988,8 +2187,8 @@ pub fn menu_preview(input: &serde_json::Value) -> R<(serde_json::Value, usize, u
 
 /// Decode the final displayed menu subpicture and write a transparent PNG.
 pub fn subpicture_png(packet: &Path, palette: &Path, output: &Path) -> R<String> {
-    let colors = title_set::Clut::from_bytes(&fs::read(palette).map_err(|e| e.to_string())?)?;
-    let pictures = title_set::parse_spu(&fs::read(packet).map_err(|e| e.to_string())?)?;
+    let colors = Clut::from_bytes(&fs::read(palette).map_err(|e| e.to_string())?)?;
+    let pictures = parse_spu(&fs::read(packet).map_err(|e| e.to_string())?)?;
     let picture = pictures.last().ok_or("subpicture has no display frame")?;
     let pixels = picture.paint_rgba(&colors)?;
     let png = encode_rgba_png(picture.width, picture.height, &pixels)?;
@@ -2002,24 +2201,210 @@ pub fn subpicture_png(packet: &Path, palette: &Path, output: &Path) -> R<String>
     Ok(output.to_string_lossy().into_owned())
 }
 
+fn ifo_inspect_operation(input: &serde_json::Value) -> R<serde_json::Value> {
+    let source = input
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("ifo_inspect requires source")?;
+    let bytes = fs::read(source).map_err(|e| format!("Read {source}: {e}"))?;
+    let vts = VtsIfo::parse(&bytes)?;
+    let subtitle_streams = vts_subtitle_streams(&bytes);
+    let requested_angle = input
+        .get("angle")
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| usize::try_from(n).map_err(|_| "invalid DVD angle".to_string()))
+        .transpose()?;
+    let requested_pgc = input
+        .get("pgc")
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| usize::try_from(n).map_err(|_| "invalid DVD pgc".to_string()))
+        .transpose()?;
+    if let Some(idx) = requested_pgc {
+        let _ = vts.pgc(idx)?;
+    }
+
+    let mut pgcs = Vec::with_capacity(vts.pgc_count());
+    for (pgc_index, pgc) in vts.pgcs().iter().enumerate() {
+        let angle_blocks = pgc.angle_blocks();
+        let branch_cells = pgc.branch_cells();
+        let playback_path = pgc.playback_path().ok();
+        let max_angles = angle_blocks
+            .iter()
+            .map(|b| b.cells.len())
+            .max()
+            .unwrap_or(1);
+        let mut angles = Vec::with_capacity(max_angles);
+        for angle in 1..=max_angles {
+            if let Ok(cells) = pgc.cells_for_angle(angle) {
+                angles.push(json!({"angle": angle, "cells": cells}));
+            }
+        }
+        let selected_angle_cells = match requested_angle {
+            Some(angle) if requested_pgc.is_none_or(|p| p == pgc_index) => {
+                Some(pgc.cells_for_angle(angle)?)
+            }
+            _ => None,
+        };
+        let chapters = pgc.chapters().ok().map(|list| {
+            list.into_iter()
+                .map(|ch| {
+                    json!({
+                        "number": ch.number,
+                        "start_cell": ch.start_cell,
+                        "start_sector": ch.start_sector,
+                        "start_frame": ch.start_frame,
+                        "frame_count": ch.frame_count,
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        let has_clut = subpicture::program_palette(&bytes, pgc_index + 1).is_ok();
+        let cells = pgc
+            .cells()
+            .iter()
+            .map(|cell| {
+                let role = match cell.role {
+                    CellRole::Normal => "normal",
+                    CellRole::AngleFirst => "angle_first",
+                    CellRole::AngleMiddle => "angle_middle",
+                    CellRole::AngleLast => "angle_last",
+                    CellRole::Branch => "branch",
+                };
+                json!({
+                    "index": cell.index,
+                    "role": role,
+                    "duration_frames": cell.duration_frames,
+                    "frame_rate": cell.frame_rate,
+                    "first_sector": cell.first_sector,
+                    "last_sector": cell.last_sector,
+                })
+            })
+            .collect::<Vec<_>>();
+        pgcs.push(json!({
+            "index": pgc_index,
+            "program_count": pgc.program_count(),
+            "cell_count": pgc.cell_count(),
+            "program_map": pgc.program_map(),
+            "angle_blocks": angle_blocks.iter().map(|b| json!({
+                "start_cell": b.start_cell,
+                "cells": b.cells,
+            })).collect::<Vec<_>>(),
+            "branch_cells": branch_cells,
+            "angles": angles,
+            "selected_angle_cells": selected_angle_cells,
+            "playback_path": playback_path,
+            "chapters": chapters,
+            "has_clut": has_clut,
+            "cells": cells,
+        }));
+    }
+
+    Ok(json!({
+        "source": source,
+        "pgc_count": vts.pgc_count(),
+        "subtitle_streams": subtitle_streams.iter().map(|s| json!({
+            "number": s.number,
+            "language": s.language,
+        })).collect::<Vec<_>>(),
+        "pgcs": pgcs,
+    }))
+}
+
+fn decode_spu_operation(input: &serde_json::Value) -> R<serde_json::Value> {
+    let packet_path = input
+        .get("packet")
+        .or_else(|| input.get("source"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or("decode_spu requires packet")?;
+    let packet_bytes = fs::read(packet_path).map_err(|e| format!("Read {packet_path}: {e}"))?;
+    let pictures = parse_spu(&packet_bytes)?;
+    let clut = if let Some(palette_path) = input.get("palette").and_then(serde_json::Value::as_str) {
+        let bytes = fs::read(palette_path).map_err(|e| format!("Read {palette_path}: {e}"))?;
+        Some(Clut::from_bytes(&bytes)?)
+    } else if let Some(ifo_path) = input.get("ifo").and_then(serde_json::Value::as_str) {
+        let bytes = fs::read(ifo_path).map_err(|e| format!("Read {ifo_path}: {e}"))?;
+        let pgc = input
+            .get("pgc")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1) as usize;
+        Some(subpicture::program_palette(&bytes, pgc)?)
+    } else {
+        None
+    };
+
+    let mut rendered = Vec::with_capacity(pictures.len());
+    let mut last_rgba: Option<(u32, u32, Vec<u8>)> = None;
+    for pic in &pictures {
+        let mut entry = json!({
+            "start_ms": pic.start_ms,
+            "end_ms": pic.end_ms,
+            "highlighted": pic.highlighted,
+            "x": pic.x,
+            "y": pic.y,
+            "width": pic.width,
+            "height": pic.height,
+            "is_8bit": pic.is_8bit,
+            "colormap": pic.colormap,
+            "alpha": pic.alpha,
+            "bitmap_bytes": pic.bitmap.len(),
+        });
+        if let Some(table) = clut.as_ref() {
+            let rgba = pic.paint_rgba(table)?;
+            let opaque_pixels = rgba.chunks_exact(4).filter(|px| px[3] > 0).count();
+            entry["painted_rgba_bytes"] = json!(rgba.len());
+            entry["opaque_pixels"] = json!(opaque_pixels);
+            last_rgba = Some((pic.width, pic.height, rgba));
+        }
+        rendered.push(entry);
+    }
+
+    let mut written_output: Option<String> = None;
+    if let Some(output_str) = input.get("output").and_then(serde_json::Value::as_str) {
+        let (width, height, pixels) = last_rgba
+            .ok_or("decode_spu with output requires palette or ifo and at least one frame")?;
+        let png = encode_rgba_png(width, height, &pixels)?;
+        let output = Path::new(output_str);
+        if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(output, &png).map_err(|e| e.to_string())?;
+        written_output = Some(output.to_string_lossy().into_owned());
+    }
+
+    Ok(json!({
+        "packet": packet_path,
+        "count": pictures.len(),
+        "has_palette": clut.is_some(),
+        "output": written_output,
+        "subpictures": rendered,
+    }))
+}
+
 /// Headless DVD navigation and menu-picture operation.
 pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
     let required = |key: &str| input.get(key).and_then(serde_json::Value::as_str)
         .ok_or_else(|| format!("dvd_nav requires {key}"));
-    if input.get("action").and_then(serde_json::Value::as_str) == Some("subpicture_png") || (input.get("action").is_none() && input.get("packet").is_some()) {
+    let action = input.get("action").and_then(serde_json::Value::as_str);
+    if action == Some("subpicture_png") || (action.is_none() && input.get("packet").is_some()) {
         let path = subpicture_png(Path::new(required("packet")?), Path::new(required("palette")?), Path::new(required("output")?))?;
         return Ok(json!({"path": path}));
     }
-    if input.get("action").and_then(serde_json::Value::as_str) == Some("menu_picture") {
+    if action == Some("decode_spu") {
+        return decode_spu_operation(input);
+    }
+    if action == Some("ifo_inspect") {
+        return ifo_inspect_operation(input);
+    }
+    if action == Some("menu_picture") {
         return menu_picture::render(input);
     }
-    if input.get("action").and_then(serde_json::Value::as_str) == Some("play") {
+    if action == Some("play") {
         return play_operation(input);
     }
     let mut nav = Navigator::open(Path::new(required("source")?))?;
     if let Some(title) = input.get("title") {
         let number = title.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or("invalid DVD title")?;
-        nav.start_title(number)?;
+        nav.select_title(number)?;
     }
     if let Some(chapter) = input.get("chapter") {
         let chapter = chapter.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("invalid DVD chapter")?;
@@ -2040,7 +2425,7 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
             nav.select_subtitle(subtitle)?;
         }
     }
-    if let Some(action) = input.get("action").and_then(serde_json::Value::as_str) {
+    if let Some(action) = action {
         match action {
             "next_chapter" => nav.next_chapter()?,
             "previous_chapter" => nav.previous_chapter()?,
@@ -2065,6 +2450,63 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
                     nav.highlight_button(usize::try_from(button).map_err(|_| "invalid menu button")?)?;
                 }
             }
+            "close_menu" => nav.close_menu(),
+            "move_highlight" => {
+                if let (Some(t), Some(n)) = (
+                    input.get("menu_title").and_then(serde_json::Value::as_u64).and_then(|v| u8::try_from(v).ok()),
+                    input.get("menu_number").and_then(serde_json::Value::as_u64).and_then(|v| u8::try_from(v).ok()),
+                ) {
+                    nav.open_menu(t, n)?;
+                }
+                if let Some(button) = input.get("button").and_then(serde_json::Value::as_u64) {
+                    nav.highlight_button(usize::try_from(button).map_err(|_| "invalid menu button")?)?;
+                }
+                let delta = input.get("delta").and_then(serde_json::Value::as_i64).unwrap_or(1) as isize;
+                nav.move_highlight(delta);
+            }
+            "activate_highlighted" => {
+                if let (Some(t), Some(n)) = (
+                    input.get("menu_title").and_then(serde_json::Value::as_u64).and_then(|v| u8::try_from(v).ok()),
+                    input.get("menu_number").and_then(serde_json::Value::as_u64).and_then(|v| u8::try_from(v).ok()),
+                ) {
+                    nav.open_menu(t, n)?;
+                }
+                if let Some(button) = input.get("button").and_then(serde_json::Value::as_u64) {
+                    nav.highlight_button(usize::try_from(button).map_err(|_| "invalid menu button")?)?;
+                }
+                nav.activate_highlighted()?;
+            }
+            "restore_resume" => {
+                let r = input.get("resume").and_then(serde_json::Value::as_object).ok_or("restore_resume requires resume object")?;
+                let state = ResumeState {
+                    title: r.get("title").and_then(serde_json::Value::as_u64).ok_or("resume requires title")? as usize,
+                    chapter: r.get("chapter").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize,
+                    elapsed_ms: r.get("elapsed_ms").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                    angle: r.get("angle").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize,
+                    audio: r.get("audio").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize,
+                    subtitle: r.get("subtitle").and_then(serde_json::Value::as_u64).and_then(|v| u8::try_from(v).ok()),
+                };
+                nav.restore_resume(state)?;
+            }
+            "execute_vm" => {
+                let raw_list = input.get("commands").and_then(serde_json::Value::as_array).ok_or("execute_vm requires commands array")?;
+                let mut cmds = Vec::with_capacity(raw_list.len());
+                for item in raw_list {
+                    let bytes = item.as_array().ok_or("VM command must be an 8-byte array")?;
+                    if bytes.len() != 8 {
+                        return Err("VM command must contain exactly 8 bytes".into());
+                    }
+                    let mut raw = [0u8; 8];
+                    for (slot, val) in raw.iter_mut().zip(bytes.iter()) {
+                        *slot = val.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or("VM command byte out of range")?;
+                    }
+                    let cmd = VmCommand::from_bytes(&raw);
+                    let _ = cmd.to_bytes();
+                    cmds.push(cmd);
+                }
+                nav.execute(&cmds)?;
+            }
+            "select_title" => {}
             _ => return Err(format!("unknown DVD navigation action {action}")),
         }
     }
@@ -2242,13 +2684,13 @@ mod image_tests {
     fn rendered_subpicture_uses_palette_and_opacity() {
         let mut entries = [[0u8; 3]; 16];
         entries[14] = [255, 128, 128];
-        let picture = title_set::SpuSubPicture {
+        let picture = SpuSubPicture {
             start_ms: 0, end_ms: 0, highlighted: true,
             x: 0, y: 0, width: 2, height: 1,
             bitmap: vec![1, 3], is_8bit: false,
             colormap: [2, 4, 1, 14], alpha: [3, 0, 0, 15],
         };
-        assert_eq!(picture.paint_rgba(&title_set::Clut::new(entries)).unwrap(),
+        assert_eq!(picture.paint_rgba(&Clut::new(entries)).unwrap(),
             [0, 0, 0, 0, 255, 255, 255, 255]);
     }
 }

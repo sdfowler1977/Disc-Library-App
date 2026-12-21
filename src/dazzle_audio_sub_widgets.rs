@@ -381,6 +381,10 @@ impl SubtitlesChaptersSurface {
                 cells: Vec::new(),
                 chapter_cells: Vec::new(),
                 angles: Vec::new(),
+                angle_blocks: Vec::new(),
+                branch_cells: Vec::new(),
+                chapter_map: Vec::new(),
+                clut: None,
                 audio_streams: Vec::new(),
                 subtitle_streams,
             }],
@@ -477,6 +481,16 @@ impl SubtitlesChaptersSurface {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Decode a DVD subpicture packet through the unified `dvd_nav` SPU decoder.
+    pub fn decode_subpicture(&self, packet: &[u8]) -> R<Vec<crate::dvd_nav::SpuSubPicture>> {
+        self.navigator.decode_spu(packet)
+    }
+
+    /// Interleaved multi-angle blocks exposed by the unified `dvd_nav` model.
+    pub fn angle_blocks(&self) -> &[crate::dvd_nav::AngleBlock] {
+        self.navigator.angle_blocks()
     }
 
     /// The plain lines the status surface shows.
