@@ -4325,6 +4325,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "audio_waveform" => Some("audio_waveform."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         _ => None,
     } {
@@ -4411,7 +4412,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             edit::operation(name, &x)
         }
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
-        | "time_remap" | "multicam_sync" => sound::operation(name, &x),
+        | "time_remap" | "multicam_sync" | "audio_waveform" => sound::operation(name, &x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.

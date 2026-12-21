@@ -1383,3 +1383,62 @@ fn every_box_of_the_container_is_the_size_it_says() {
         assert!(end <= file.len(), "the box {kind} runs past the file");
     }
 }
+
+#[test]
+fn mp4_data_information_box_wraps_dref_and_self_contained_url() {
+    let config = AacConfig::low_complexity(RATE, 2).expect("the configuration");
+    let track = Mp4AudioTrack::Aac {
+        frames: vec![vec![0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C]],
+        config,
+    };
+    let file = build_mp4(&track).expect("the file");
+    let (dinf_start, dinf_end) = find_box(&file, "dinf").expect("dinf must exist");
+    let dinf_children = read_boxes(&file, dinf_start, dinf_end);
+    assert_eq!(dinf_children.len(), 1);
+    assert_eq!(dinf_children[0].0, "dref");
+    let dref_start = dinf_children[0].1;
+    let dref_end = dinf_children[0].2;
+    assert_eq!(u32::from_be_bytes(file[dref_start + 4..dref_start + 8].try_into().unwrap()), 1);
+    let url_boxes = read_boxes(&file, dref_start + 8, dref_end);
+    assert_eq!(url_boxes.len(), 1);
+    assert_eq!(url_boxes[0].0, "url ");
+    assert_eq!(
+        u32::from_be_bytes(file[url_boxes[0].1..url_boxes[0].2].try_into().unwrap()),
+        1
+    );
+}
+
+#[test]
+fn alac_flac_and_ogg_flac_containers_build_cleanly() {
+    let samples = tone(440.0, 2500, 0.6, RATE);
+    let buffer = AudioBuffer::from_f32(&samples, 1, RATE).expect("the block");
+
+    let alac = build_mp4(&Mp4AudioTrack::Alac {
+        buffer: buffer.clone(),
+        block_frames: 1024,
+    })
+    .expect("alac mp4");
+    assert!(find_box(&alac, "alac").is_some());
+    assert!(find_box(&alac, "dinf").is_some());
+    assert!(find_box(&alac, "mdat").is_some());
+
+    let flac = build_flac(&buffer).expect("standalone flac");
+    assert_eq!(&flac[0..4], b"fLaC");
+    assert_eq!(&flac[4..8], &[0x80, 0x00, 0x00, 34]);
+    assert!(flac[26..42].iter().any(|&b| b != 0), "STREAMINFO MD5 populated");
+
+    let ogg = build_ogg_flac(&buffer).expect("ogg flac");
+    assert_eq!(&ogg[0..4], b"OggS");
+    assert_eq!(ogg[5] & 0x02, 0x02, "first Ogg page must carry BOS");
+    assert!(ogg.windows(5).any(|w| w == b"\x7FFLAC"));
+
+    let tmp = std::env::temp_dir().join(format!("waveform-flac-ogg-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("tmp folder");
+    let flac_path = tmp.join("tone.flac");
+    let ogg_path = tmp.join("tone.ogg");
+    write_flac(&flac_path, &buffer).expect("write flac");
+    write_ogg_flac(&ogg_path, &buffer).expect("write ogg flac");
+    assert_eq!(std::fs::read(&flac_path).expect("read flac"), flac);
+    assert_eq!(std::fs::read(&ogg_path).expect("read ogg"), ogg);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
