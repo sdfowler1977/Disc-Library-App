@@ -2,15 +2,18 @@
 //!
 //! The operation reads a genuine container through the shared footage reader,
 //! super-resolves every decoded picture with the native picture engine, codes
-//! the result with the crate's HEVC or AV1 intra coder, keeps every decoded
-//! soundtrack as an AAC track, and writes a playback-only MP4.
+//! the result with the crate's native HEVC or AV1 intra coder, keeps every
+//! decoded soundtrack as an AAC track, and writes a playback-only MP4 or
+//! Matroska file matching the requested output extension.
 
 use crate::crash_safe_mp4::{Recorder, Sample, Track};
 use crate::footage;
 use crate::hevc_av1::{self, Av1IntraKnobs, DecodedPicture, HevcIntraKnobs};
 use crate::media_pipeline::{aac, color, mp4};
-use crate::upscale_rust::{Engine, Plan, Route};
-use serde_json::{json, Value};
+use crate::upscale_rust::{Engine, Plan, Route, MAX_DIM};
+use serde_json::{json, Map, Value};
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// The sample rates the AAC encoder names in its AudioSpecificConfig. A
@@ -24,101 +27,447 @@ const DEFAULT_QP: i32 = 16;
 /// The audio bitrate an operation codes with when the request names none.
 const DEFAULT_AUDIO_BITRATE_KBPS: u32 = 128;
 
+/// Every field accepted by `hevc_av1_upscale_sr`.
+pub(crate) const ALLOWED_FIELDS: &[&str] = &[
+    "source",
+    "output",
+    "scale",
+    "width",
+    "height",
+    "codec",
+    "denoise",
+    "sharpen",
+    "qp",
+    "bitrate_kbps",
+    "backend",
+    "weights",
+];
+
+/// Non-path option fields permitted as saved defaults in `studio.json`.
+pub(crate) const ALLOWED_DEFAULT_FIELDS: &[&str] = &[
+    "scale",
+    "width",
+    "height",
+    "codec",
+    "denoise",
+    "sharpen",
+    "qp",
+    "bitrate_kbps",
+    "backend",
+];
+
+/// Request-specific path fields refused as saved defaults.
+const PATH_FIELDS: &[&str] = &["source", "output", "weights"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputContainer {
+    Mp4,
+    Matroska,
+}
+
+impl OutputContainer {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Matroska => "mkv",
+        }
+    }
+}
+
+struct ParsedRequest {
+    source: String,
+    output: String,
+    container: OutputContainer,
+    scale: f64,
+    width: Option<usize>,
+    height: Option<usize>,
+    av1: bool,
+    denoise: bool,
+    sharpen: bool,
+    backend: String,
+    weights: Option<String>,
+    qp: i32,
+    bitrate_kbps: u32,
+}
+
+fn output_container_for_path(path: &Path) -> Result<OutputContainer, String> {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mp4" => Ok(OutputContainer::Mp4),
+        "mkv" => Ok(OutputContainer::Matroska),
+        "" => Err("output path must end with .mp4 or .mkv".to_owned()),
+        other => Err(format!(
+            "output container '.{other}' is not supported; use .mp4 or .mkv"
+        )),
+    }
+}
+
+fn parse_non_empty_path(value: &Value, field: &str, missing: &str) -> Result<String, String> {
+    let Some(text) = value.as_str() else {
+        return Err(format!("{field} must be text"));
+    };
+    if text.chars().any(char::is_control) {
+        return Err(format!("{field} contains control characters"));
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(missing.to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_scale(value: &Value) -> Result<f64, String> {
+    let number = value
+        .as_f64()
+        .filter(|number| number.is_finite() && *number > 0.0)
+        .ok_or_else(|| "scale must be a positive number".to_owned())?;
+    Ok(number)
+}
+
+fn parse_even_dimension(value: &Value, field: &str) -> Result<usize, String> {
+    let Some(raw) = value.as_i64() else {
+        if value.as_u64().is_some() {
+            return Err(format!("{field} exceeds the {MAX_DIM}-pixel limit"));
+        }
+        return Err(format!("{field} must be an integer"));
+    };
+    if raw <= 0 {
+        return Err(format!("{field} must be positive"));
+    }
+    if raw > MAX_DIM as i64 {
+        return Err(format!("{field} exceeds the {MAX_DIM}-pixel limit"));
+    }
+    let dim = raw as usize;
+    if dim % 2 != 0 {
+        return Err(format!(
+            "{field} must be an even integer (got {dim}); 4:2:0 video requires even dimensions"
+        ));
+    }
+    Ok(dim)
+}
+
+fn parse_codec(value: &Value) -> Result<bool, String> {
+    let Some(text) = value.as_str() else {
+        return Err("codec must be text ('hevc' or 'av1')".to_owned());
+    };
+    match text {
+        "hevc" => Ok(false),
+        "av1" => Ok(true),
+        other => Err(format!(
+            "'{other}' is not an encoding profile; the profiles are hevc and av1"
+        )),
+    }
+}
+
+fn parse_bool_field(value: &Value, field: &str) -> Result<bool, String> {
+    value
+        .as_bool()
+        .ok_or_else(|| format!("{field} must be a boolean"))
+}
+
+fn parse_qp(value: &Value) -> Result<i32, String> {
+    let qp = value
+        .as_i64()
+        .ok_or_else(|| "qp must be an integer".to_owned())?;
+    if !(0..=51).contains(&qp) {
+        return Err("qp must be between 0 and 51".to_owned());
+    }
+    Ok(qp as i32)
+}
+
+fn parse_bitrate_kbps(value: &Value) -> Result<u32, String> {
+    let Some(bits) = value.as_i64() else {
+        if let Some(u) = value.as_u64() {
+            return u32::try_from(u)
+                .map_err(|_| "bitrate_kbps is beyond the encoder".to_owned());
+        }
+        return Err("bitrate_kbps must be a positive integer".to_owned());
+    };
+    if bits <= 0 {
+        return Err("bitrate_kbps must be positive".to_owned());
+    }
+    u32::try_from(bits).map_err(|_| "bitrate_kbps is beyond the encoder".to_owned())
+}
+
+fn parse_backend(value: &Value) -> Result<String, String> {
+    let Some(text) = value.as_str() else {
+        return Err("backend must be text".to_owned());
+    };
+    if text.chars().any(char::is_control) {
+        return Err("backend contains control characters".to_owned());
+    }
+    if !text.trim().is_empty() {
+        crate::upscale_rust::split_command_line(text)?;
+    }
+    Ok(text.to_owned())
+}
+
+/// Validate saved default fields for `hevc_av1_upscale_sr` across CLI
+/// `--settings-set`, MCP `settings_set`, and JSON-RPC `settings.set`.
+pub(crate) fn validate_defaults(values: &Map<String, Value>) -> Result<(), String> {
+    for &field in PATH_FIELDS {
+        if values.contains_key(field) {
+            return Err(format!(
+                "Provide {field} with the operation, not as a saved default"
+            ));
+        }
+    }
+    for (key, value) in values {
+        if !ALLOWED_DEFAULT_FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown hevc_av1_upscale_sr field {key:?}"));
+        }
+        validate_option_field(key, value)?;
+    }
+    Ok(())
+}
+
+/// Validate every key and value present in an explicit request object before
+/// defaults are merged.
+pub(crate) fn validate_request_map(values: &Map<String, Value>) -> Result<(), String> {
+    for (key, value) in values {
+        if !ALLOWED_FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown hevc_av1_upscale_sr field {key:?}"));
+        }
+        match key.as_str() {
+            "source" => {
+                let _ = parse_non_empty_path(
+                    value,
+                    "source",
+                    "The operation needs a source picture",
+                )?;
+            }
+            "output" => {
+                let out = parse_non_empty_path(
+                    value,
+                    "output",
+                    "The operation needs an output path",
+                )?;
+                let _ = output_container_for_path(Path::new(&out))?;
+            }
+            "weights" => {
+                let _ = parse_non_empty_path(
+                    value,
+                    "weights",
+                    "weights must be a non-empty path",
+                )?;
+            }
+            _ => validate_option_field(key, value)?,
+        }
+    }
+    Ok(())
+}
+
+fn validate_option_field(key: &str, value: &Value) -> Result<(), String> {
+    match key {
+        "scale" => {
+            let _ = parse_scale(value)?;
+        }
+        "width" => {
+            let _ = parse_even_dimension(value, "width")?;
+        }
+        "height" => {
+            let _ = parse_even_dimension(value, "height")?;
+        }
+        "codec" => {
+            let _ = parse_codec(value)?;
+        }
+        "denoise" => {
+            let _ = parse_bool_field(value, "denoise")?;
+        }
+        "sharpen" => {
+            let _ = parse_bool_field(value, "sharpen")?;
+        }
+        "qp" => {
+            let _ = parse_qp(value)?;
+        }
+        "bitrate_kbps" => {
+            let _ = parse_bitrate_kbps(value)?;
+        }
+        "backend" => {
+            let _ = parse_backend(value)?;
+        }
+        _ => return Err(format!("Unknown hevc_av1_upscale_sr field {key:?}")),
+    }
+    Ok(())
+}
+
+fn parse_request(x: &Value) -> Result<ParsedRequest, String> {
+    let map = x
+        .as_object()
+        .ok_or_else(|| "hevc_av1_upscale_sr expects a JSON object".to_owned())?;
+    for key in map.keys() {
+        if !ALLOWED_FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown hevc_av1_upscale_sr field {key:?}"));
+        }
+    }
+    let source = match map.get("source") {
+        None => return Err("The operation needs a source picture".to_owned()),
+        Some(value) => parse_non_empty_path(
+            value,
+            "source",
+            "The operation needs a source picture",
+        )?,
+    };
+    let output = match map.get("output") {
+        None => return Err("The operation needs an output path".to_owned()),
+        Some(value) => parse_non_empty_path(
+            value,
+            "output",
+            "The operation needs an output path",
+        )?,
+    };
+    let container = output_container_for_path(Path::new(&output))?;
+    let scale = match map.get("scale") {
+        None => 2.0,
+        Some(value) => parse_scale(value)?,
+    };
+    let width = match map.get("width") {
+        None => None,
+        Some(value) => Some(parse_even_dimension(value, "width")?),
+    };
+    let height = match map.get("height") {
+        None => None,
+        Some(value) => Some(parse_even_dimension(value, "height")?),
+    };
+    let av1 = match map.get("codec") {
+        None => false,
+        Some(value) => parse_codec(value)?,
+    };
+    let denoise = match map.get("denoise") {
+        None => true,
+        Some(value) => parse_bool_field(value, "denoise")?,
+    };
+    let sharpen = match map.get("sharpen") {
+        None => true,
+        Some(value) => parse_bool_field(value, "sharpen")?,
+    };
+    let backend = match map.get("backend") {
+        None => String::new(),
+        Some(value) => parse_backend(value)?,
+    };
+    let weights = match map.get("weights") {
+        None => None,
+        Some(value) => Some(parse_non_empty_path(
+            value,
+            "weights",
+            "weights must be a non-empty path",
+        )?),
+    };
+    let qp = match map.get("qp") {
+        None => DEFAULT_QP,
+        Some(value) => parse_qp(value)?,
+    };
+    let bitrate_kbps = match map.get("bitrate_kbps") {
+        None => DEFAULT_AUDIO_BITRATE_KBPS,
+        Some(value) => parse_bitrate_kbps(value)?,
+    };
+    Ok(ParsedRequest {
+        source,
+        output,
+        container,
+        scale,
+        width,
+        height,
+        av1,
+        denoise,
+        sharpen,
+        backend,
+        weights,
+        qp,
+        bitrate_kbps,
+    })
+}
+
+fn resolve_target_dimensions(
+    sw: usize,
+    sh: usize,
+    width: Option<usize>,
+    height: Option<usize>,
+    scale: f64,
+) -> Result<(usize, usize), String> {
+    let checked_derived = |value: f64, label: &str| -> Result<usize, String> {
+        if !value.is_finite() {
+            return Err(format!("Computed output {label} is not finite"));
+        }
+        let rounded = value.round();
+        if rounded < 2.0 {
+            return Err(format!("Computed output {label} must be at least 2"));
+        }
+        if rounded > MAX_DIM as f64 {
+            return Err(format!(
+                "Computed output {label} exceeds the {MAX_DIM}-pixel limit"
+            ));
+        }
+        let dim = rounded as usize;
+        if dim % 2 != 0 {
+            return Err(format!(
+                "Computed output {label} ({dim}) is odd; 4:2:0 video requires positive even dimensions"
+            ));
+        }
+        Ok(dim)
+    };
+    match (width, height) {
+        (Some(w), Some(h)) => Ok((w, h)),
+        (Some(w), None) => {
+            let h = checked_derived((w as f64) * (sh as f64) / (sw as f64), "height")?;
+            Ok((w, h))
+        }
+        (None, Some(h)) => {
+            let w = checked_derived((h as f64) * (sw as f64) / (sh as f64), "width")?;
+            Ok((w, h))
+        }
+        (None, None) => {
+            let w = checked_derived((sw as f64) * scale, "width")?;
+            let h = checked_derived((sh as f64) * scale, "height")?;
+            Ok((w, h))
+        }
+    }
+}
+
+struct EncodedAudioTrack {
+    sample_rate: u32,
+    channels: u16,
+    bitrate_kbps: u32,
+    asc: [u8; 2],
+    language: [u8; 3],
+    name: String,
+    frames: Vec<aac::EncodedAudioFrame>,
+}
+
 /// Run the operation described by `x`.
 ///
-/// The request carries `source` and `output` paths, an optional `scale`
-/// (default two), optional explicit `width` and `height` targets, the
-/// `codec` profile (`hevc` or `av1`), optional `denoise` and `sharpen`
-/// flags, an optional AI `backend` command and `weights` path, the coding
-/// `qp`, and the AAC `bitrate_kbps` of the preserved soundtracks.
+/// The request carries `source` and `output` paths (`.mp4` or `.mkv`), an
+/// optional `scale` (default two), optional explicit even `width` and `height`
+/// targets, the `codec` profile (`hevc` or `av1`), optional `denoise` and
+/// `sharpen` flags, an optional AI `backend` command and `weights` path, the
+/// coding `qp`, and the AAC `bitrate_kbps` of the preserved soundtracks.
 pub fn operation(x: &Value) -> Result<Value, String> {
-    let source = text(x, "source", "The operation needs a source picture")?;
-    let output = text(x, "output", "The operation needs an output path")?;
-    let scale = match x.get("scale") {
-        None => 2.0,
-        Some(value) => value
-            .as_f64()
-            .filter(|number| number.is_finite() && *number > 0.0)
-            .ok_or_else(|| "scale must be a positive number".to_owned())?,
-    };
-    let width = x.get("width").and_then(Value::as_u64).unwrap_or(0);
-    let height = x.get("height").and_then(Value::as_u64).unwrap_or(0);
-    let av1 = match x.get("codec").and_then(Value::as_str).map(str::trim) {
-        None | Some("") | Some("hevc") => false,
-        Some("av1") => true,
-        Some(other) => {
-            return Err(format!(
-                "'{other}' is not an encoding profile; the profiles are hevc and av1"
-            ))
-        }
-    };
-    let denoise = x.get("denoise").and_then(Value::as_bool).unwrap_or(true);
-    let sharpen = x.get("sharpen").and_then(Value::as_bool).unwrap_or(true);
-    let backend = x.get("backend").and_then(Value::as_str).unwrap_or("").to_owned();
-    let weights = x
-        .get("weights")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let qp = match x.get("qp") {
-        None => DEFAULT_QP,
-        Some(value) => {
-            let qp = value.as_i64().ok_or_else(|| "qp must be an integer".to_owned())?;
-            if !(0..=51).contains(&qp) {
-                return Err("qp must be between 0 and 51".to_owned());
-            }
-            qp as i32
-        }
-    };
-    let bitrate_kbps = match x.get("bitrate_kbps") {
-        None => DEFAULT_AUDIO_BITRATE_KBPS,
-        Some(value) => {
-            let bits = value
-                .as_u64()
-                .ok_or_else(|| "bitrate_kbps must be a non-negative integer".to_owned())?;
-            if bits == 0 {
-                return Err("bitrate_kbps must be positive".to_owned());
-            }
-            u32::try_from(bits).map_err(|_| "bitrate_kbps is beyond the encoder".to_owned())?
-        }
-    };
+    let req = parse_request(x)?;
 
-    let clip = footage::read(Path::new(&source))?;
+    let clip = footage::read(Path::new(&req.source))?;
     let (sw, sh) = (clip.width, clip.height);
     if sw == 0 || sh == 0 || clip.frames.is_empty() {
         return Err("The source carries no pictures".to_owned());
     }
 
-    // The target geometry: explicit dimensions win over the scale factor, and
-    // one explicit dimension keeps the source aspect. The planar colour
-    // conversion needs even dimensions, so an odd target is aligned up and
-    // the engine replicates the edge it has.
-    let (target_w, target_h) = if width > 0 && height > 0 {
-        (width as usize, height as usize)
-    } else if width > 0 {
-        (
-            width as usize,
-            ((width as f64) * (sh as f64) / (sw as f64)).round().max(1.0) as usize,
-        )
-    } else if height > 0 {
-        (
-            ((height as f64) * (sw as f64) / (sh as f64)).round().max(1.0) as usize,
-            height as usize,
-        )
-    } else {
-        (
-            ((sw as f64) * scale).round().max(1.0) as usize,
-            ((sh as f64) * scale).round().max(1.0) as usize,
-        )
-    };
-    let (cw, ch) = (target_w + target_w % 2, target_h + target_h % 2);
+    let (cw, ch) = resolve_target_dimensions(sw, sh, req.width, req.height, req.scale)?;
     let plan = Plan::validate(sw as u64, sh as u64, cw as u64, ch as u64)?;
 
-    let mut engine = Engine::open(&backend, weights.map(Path::new), plan, denoise, sharpen)?;
+    let mut engine = Engine::open(
+        &req.backend,
+        req.weights.as_deref().map(Path::new),
+        plan,
+        req.denoise,
+        req.sharpen,
+    )?;
     let mut hevc_knobs = HevcIntraKnobs::default();
-    hevc_knobs.init_qp_minus26 = qp - 26;
+    hevc_knobs.init_qp_minus26 = req.qp - 26;
     let mut av1_knobs = Av1IntraKnobs::default();
-    av1_knobs.slice_qp = qp;
+    av1_knobs.slice_qp = req.qp;
 
     let mut video_samples: Vec<Vec<u8>> = Vec::with_capacity(clip.frames.len());
     let mut video_bytes = 0u64;
@@ -137,12 +486,17 @@ pub fn operation(x: &Value) -> Result<Value, String> {
         }
         let (y, u, v) = color::rgb24_to_yuv420p(&scaled, cw, ch)?;
         let picture = DecodedPicture { width: cw, height: ch, y, u, v };
-        let sample = if av1 {
+        let sample = if req.av1 {
             let encode = hevc_av1::encode_av1_intra(&picture, &av1_knobs)?;
             if index == 0 {
                 config = Some(hevc_av1::build_av1c_from_sequence_header(&encode.sequence_header)?);
             }
-            mp4_sample(&encode.frame)?
+            // AV1-in-ISOBMFF / Matroska samples carry raw OBUs with
+            // `obu_has_size_field = 1` and no four-byte length prefix.
+            let mut unit = Vec::with_capacity(encode.sequence_header.len() + encode.frame.len());
+            unit.extend_from_slice(&encode.sequence_header);
+            unit.extend_from_slice(&encode.frame);
+            unit
         } else {
             let encode = hevc_av1::encode_hevc_intra(&picture, &hevc_knobs)?;
             if index == 0 {
@@ -162,21 +516,8 @@ pub fn operation(x: &Value) -> Result<Value, String> {
 
     // Every decoded soundtrack is coded and carried; none is dropped and
     // none is replaced by silence.
-    let mut audio_frames: Vec<Vec<aac::EncodedAudioFrame>> = Vec::new();
+    let mut encoded_audio: Vec<EncodedAudioTrack> = Vec::with_capacity(clip.audio.len());
     let mut audio_bytes = 0u64;
-    let mut tracks = Vec::with_capacity(1 + clip.audio.len());
-    let (clock, picture_ticks) =
-        mp4::delayed_rate(clip.fps.0.max(1), clip.fps.1.max(1), 0)?;
-    let (video_codec, config_box) = if av1 { (*b"av01", *b"av1C") } else { (*b"hvc1", *b"hvcC") };
-    tracks.push(Track::picture_with_codec(
-        cw as u32,
-        ch as u32,
-        clock,
-        *b"und",
-        video_codec,
-        config_box,
-        &config,
-    ));
     for (index, soundtrack) in clip.audio.iter().enumerate() {
         let pcm: Vec<i16> = soundtrack
             .samples
@@ -193,33 +534,133 @@ pub fn operation(x: &Value) -> Result<Value, String> {
         } else {
             aac::resample_pcm_i16(&pcm, soundtrack.channels, soundtrack.sample_rate, sample_rate)
         };
-        let encoder = aac::AacEncoder::new(sample_rate, u16::try_from(soundtrack.channels).map_err(|_| "The soundtrack has too many channels".to_owned())?, bitrate_kbps);
+        let channels = u16::try_from(soundtrack.channels)
+            .map_err(|_| "The soundtrack has too many channels".to_owned())?;
+        let encoder = aac::AacEncoder::new(sample_rate, channels, req.bitrate_kbps);
         let asc = encoder.audio_specific_config();
-        let esds = aac_config(&asc, encoder.bitrate_kbps.saturating_mul(1_000));
-        let mut track = Track::sound(
-            *b"mp4a",
-            encoder.sample_rate,
-            encoder.channels,
-            soundtrack.language,
-            &esds,
-        );
-        track.name = if soundtrack.name.is_empty() {
-            format!("Sound {}", index + 1)
-        } else {
-            soundtrack.name.clone()
-        };
+        let actual_rate = encoder.sample_rate;
+        let actual_channels = encoder.channels;
+        let actual_bitrate = encoder.bitrate_kbps;
         let mut stream = aac::AacPcmStream::new(encoder);
         let mut frames = stream.push(&pcm);
         frames.extend(stream.finish());
         for frame in &frames {
             audio_bytes += frame.data.len() as u64;
         }
-        audio_frames.push(frames);
+        let name = if soundtrack.name.is_empty() {
+            format!("Sound {}", index + 1)
+        } else {
+            soundtrack.name.clone()
+        };
+        encoded_audio.push(EncodedAudioTrack {
+            sample_rate: actual_rate,
+            channels: actual_channels,
+            bitrate_kbps: actual_bitrate,
+            asc,
+            language: soundtrack.language,
+            name,
+            frames,
+        });
+    }
+
+    let fps = (clip.fps.0.max(1), clip.fps.1.max(1));
+    let duration_ms = match req.container {
+        OutputContainer::Mp4 => write_mp4(
+            Path::new(&req.output),
+            req.av1,
+            cw as u32,
+            ch as u32,
+            fps,
+            &config,
+            &video_samples,
+            &encoded_audio,
+        )?,
+        OutputContainer::Matroska => write_matroska(
+            Path::new(&req.output),
+            req.av1,
+            cw as u32,
+            ch as u32,
+            fps,
+            &config,
+            &video_samples,
+            &encoded_audio,
+        )?,
+    };
+
+    let route = match engine.route() {
+        Route::AiBackend => "ai_backend",
+        Route::Model => "model",
+        Route::Software => "software",
+    };
+    let (profile, level) = if req.av1 {
+        let record = hevc_av1::parse_av1c(&config)?;
+        (format!("av1 profile {}", record.profile), record.level_index as i64)
+    } else {
+        let record = hevc_av1::parse_hvcc(&config)?;
+        (
+            format!("hevc {}", record.profile_tier_level.profile_name()),
+            record.profile_tier_level.level_idc as i64,
+        )
+    };
+    Ok(json!({
+        "operation": "hevc_av1_upscale_sr",
+        "source": req.source,
+        "output": req.output,
+        "container": req.container.as_str(),
+        "codec": if req.av1 { "av1" } else { "hevc" },
+        "profile": profile,
+        "level": level,
+        "route": route,
+        "source_width": sw,
+        "source_height": sh,
+        "width": cw,
+        "height": ch,
+        "frames": video_samples.len(),
+        "audio_tracks": encoded_audio.len(),
+        "video_bytes": video_bytes,
+        "audio_bytes": audio_bytes,
+        "duration_ms": duration_ms,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_mp4(
+    path: &Path,
+    av1: bool,
+    width: u32,
+    height: u32,
+    fps: (u32, u32),
+    config: &[u8],
+    video_samples: &[Vec<u8>],
+    audio_tracks: &[EncodedAudioTrack],
+) -> Result<u64, String> {
+    let (clock, picture_ticks) = mp4::delayed_rate(fps.0, fps.1, 0)?;
+    let (video_codec, config_box) = if av1 { (*b"av01", *b"av1C") } else { (*b"hvc1", *b"hvcC") };
+    let mut tracks = Vec::with_capacity(1 + audio_tracks.len());
+    tracks.push(Track::picture_with_codec(
+        width,
+        height,
+        clock,
+        *b"und",
+        video_codec,
+        config_box,
+        config,
+    ));
+    for sound in audio_tracks {
+        let esds = aac_config(&sound.asc, sound.bitrate_kbps.saturating_mul(1_000));
+        let mut track = Track::sound(
+            *b"mp4a",
+            sound.sample_rate,
+            sound.channels,
+            sound.language,
+            &esds,
+        );
+        track.name = sound.name.clone();
         tracks.push(track);
     }
 
-    let mut recorder = Recorder::create(Path::new(&output), &tracks)?;
-    for sample in &video_samples {
+    let mut recorder = Recorder::create(path, &tracks)?;
+    for sample in video_samples {
         recorder.add_sample(
             0,
             &Sample {
@@ -230,8 +671,8 @@ pub fn operation(x: &Value) -> Result<Value, String> {
             },
         )?;
     }
-    for (index, frames) in audio_frames.iter().enumerate() {
-        for frame in frames {
+    for (index, sound) in audio_tracks.iter().enumerate() {
+        for frame in &sound.frames {
             recorder.add_sample(
                 index + 1,
                 &Sample {
@@ -244,54 +685,241 @@ pub fn operation(x: &Value) -> Result<Value, String> {
         }
     }
     let summary = recorder.finish()?;
-
-    let route = match engine.route() {
-        Route::AiBackend => "ai_backend",
-        Route::Model => "model",
-        Route::Software => "software",
-    };
-    let (profile, level) = if av1 {
-        let record = hevc_av1::parse_av1c(&config)?;
-        (format!("av1 profile {}", record.profile), record.level_index as i64)
-    } else {
-        let record = hevc_av1::parse_hvcc(&config)?;
-        (
-            format!("hevc {}", record.profile_tier_level.profile_name()),
-            record.profile_tier_level.level_idc as i64,
-        )
-    };
-    Ok(json!({
-        "operation": "hevc_av1_upscale_sr",
-        "source": source,
-        "output": output,
-        "codec": if av1 { "av1" } else { "hevc" },
-        "profile": profile,
-        "level": level,
-        "route": route,
-        "source_width": sw,
-        "source_height": sh,
-        "width": cw,
-        "height": ch,
-        "frames": video_samples.len(),
-        "audio_tracks": audio_frames.len(),
-        "video_bytes": video_bytes,
-        "audio_bytes": audio_bytes,
-        "duration_ms": summary.tracks.first().map_or(0, |track| track.duration_ms),
-    }))
+    Ok(summary.tracks.first().map_or(0, |track| track.duration_ms))
 }
 
-/// Read a required text field of the request.
-fn text(x: &Value, key: &str, missing: &str) -> Result<String, String> {
-    x.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| missing.to_owned())
+fn ebml_vint(mut value: u64) -> Result<Vec<u8>, String> {
+    for width in 1..=8 {
+        if value < ((1u64 << (7 * width)) - 1) {
+            let mut out = vec![0u8; width];
+            for byte in out.iter_mut().rev() {
+                *byte = value as u8;
+                value >>= 8;
+            }
+            out[0] |= 1u8 << (8 - width);
+            return Ok(out);
+        }
+    }
+    Err("Matroska element exceeds format size".to_owned())
 }
 
-/// Frame one network abstraction layer unit the way an MP4 sample carries it:
-/// a four-byte big-endian length followed by the unit's bytes.
+fn ebml_element(id: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(id.len() + 8 + data.len());
+    out.extend_from_slice(id);
+    out.extend_from_slice(&ebml_vint(data.len() as u64)?);
+    out.extend_from_slice(data);
+    Ok(out)
+}
+
+fn ebml_uint(id: &[u8], number: u64) -> Result<Vec<u8>, String> {
+    let bytes = number.to_be_bytes();
+    let start = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+    ebml_element(id, &bytes[start..])
+}
+
+fn ebml_simple_block(
+    track_number: u64,
+    relative_ms: i16,
+    keyframe: bool,
+    data: &[u8],
+) -> Result<Vec<u8>, String> {
+    let track_vint = ebml_vint(track_number)?;
+    let mut body = Vec::with_capacity(track_vint.len() + 3 + data.len());
+    body.extend_from_slice(&track_vint);
+    body.extend_from_slice(&relative_ms.to_be_bytes());
+    body.push(if keyframe { 0x80 } else { 0x00 });
+    body.extend_from_slice(data);
+    ebml_element(&[0xA3], &body)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_matroska(
+    path: &Path,
+    av1: bool,
+    width: u32,
+    height: u32,
+    fps: (u32, u32),
+    config: &[u8],
+    video_samples: &[Vec<u8>],
+    audio_tracks: &[EncodedAudioTrack],
+) -> Result<u64, String> {
+    // EBML header (Matroska v4, playback-only metadata).
+    let mut ebml = Vec::new();
+    ebml.extend(ebml_uint(&[0x42, 0x86], 1)?); // EBMLVersion
+    ebml.extend(ebml_uint(&[0x42, 0xF7], 1)?); // EBMLReadVersion
+    ebml.extend(ebml_uint(&[0x42, 0xF2], 4)?); // EBMLMaxIDLength
+    ebml.extend(ebml_uint(&[0x42, 0xF3], 8)?); // EBMLMaxSizeLength
+    ebml.extend(ebml_element(&[0x42, 0x82], b"matroska")?); // DocType
+    ebml.extend(ebml_uint(&[0x42, 0x87], 4)?); // DocTypeVersion
+    ebml.extend(ebml_uint(&[0x42, 0x85], 2)?); // DocTypeReadVersion
+
+    let video_duration_ms = (video_samples.len() as u128 * 1_000 * u128::from(fps.1)
+        / u128::from(fps.0)) as u64;
+    let duration_f64 =
+        video_samples.len() as f64 * 1_000.0 * f64::from(fps.1) / f64::from(fps.0);
+    let default_duration_ns =
+        (1_000_000_000u128 * u128::from(fps.1) / u128::from(fps.0)).max(1) as u64;
+
+    // Segment Info: TimestampScale = 1 ms, Duration only (no provenance tags).
+    let mut info = Vec::new();
+    info.extend(ebml_uint(&[0x2A, 0xD7, 0xB1], 1_000_000)?);
+    info.extend(ebml_element(&[0x44, 0x89], &duration_f64.to_be_bytes())?);
+
+    // Video track entry (Track 1).
+    let mut colour = Vec::new();
+    colour.extend(ebml_uint(&[0x55, 0xB1], 6)?); // MatrixCoefficients: SMPTE 170M (BT.601)
+    colour.extend(ebml_uint(&[0x55, 0xB9], 1)?); // Range: broadcast / TV limited
+    colour.extend(ebml_uint(&[0x55, 0xBA], 6)?); // TransferCharacteristics: SMPTE 170M
+    colour.extend(ebml_uint(&[0x55, 0xBB], 6)?); // Primaries: SMPTE 170M
+
+    let mut video_box = Vec::new();
+    video_box.extend(ebml_uint(&[0xB0], u64::from(width))?);
+    video_box.extend(ebml_uint(&[0xBA], u64::from(height))?);
+    video_box.extend(ebml_element(&[0x55, 0xB0], &colour)?);
+
+    let mut video_track = Vec::new();
+    video_track.extend(ebml_uint(&[0xD7], 1)?); // TrackNumber
+    video_track.extend(ebml_uint(&[0x73, 0xC5], 1)?); // TrackUID
+    video_track.extend(ebml_uint(&[0x83], 1)?); // TrackType: video
+    video_track.extend(ebml_uint(&[0x9C], 0)?); // FlagLacing: false
+    video_track.extend(ebml_uint(&[0x23, 0xE3, 0x83], default_duration_ns)?); // DefaultDuration
+    video_track.extend(ebml_element(&[0x22, 0xB5, 0x9C], b"und")?); // Language
+    let codec_id: &[u8] = if av1 { b"V_AV1" } else { b"V_MPEGH/ISO/HEVC" };
+    video_track.extend(ebml_element(&[0x86], codec_id)?); // CodecID
+    video_track.extend(ebml_element(&[0x63, 0xA2], config)?); // CodecPrivate (av1C / hvcC)
+    video_track.extend(ebml_element(&[0xE0], &video_box)?); // Video
+
+    let mut tracks = ebml_element(&[0xAE], &video_track)?;
+
+    // Audio track entries (Track 2..).
+    for (index, sound) in audio_tracks.iter().enumerate() {
+        let number = (index + 2) as u64;
+        let mut audio_box = Vec::new();
+        audio_box.extend(ebml_element(
+            &[0xB5],
+            &(f64::from(sound.sample_rate)).to_be_bytes(),
+        )?);
+        audio_box.extend(ebml_uint(&[0x9F], u64::from(sound.channels))?);
+
+        let lang = if sound.language.iter().all(u8::is_ascii_lowercase) {
+            sound.language
+        } else {
+            *b"und"
+        };
+        let mut track = Vec::new();
+        track.extend(ebml_uint(&[0xD7], number)?); // TrackNumber
+        track.extend(ebml_uint(&[0x73, 0xC5], number)?); // TrackUID
+        track.extend(ebml_uint(&[0x83], 2)?); // TrackType: audio
+        track.extend(ebml_uint(&[0x88], u64::from(index == 0))?); // FlagDefault
+        track.extend(ebml_uint(&[0x9C], 0)?); // FlagLacing: false
+        track.extend(ebml_element(&[0x22, 0xB5, 0x9C], &lang)?); // Language
+        if !sound.name.is_empty() {
+            track.extend(ebml_element(&[0x53, 0x6E], sound.name.as_bytes())?); // Name
+        }
+        track.extend(ebml_element(&[0x86], b"A_AAC")?); // CodecID
+        track.extend(ebml_element(&[0x63, 0xA2], &sound.asc)?); // CodecPrivate (AudioSpecificConfig)
+        track.extend(ebml_element(&[0xE1], &audio_box)?); // Audio
+        tracks.extend(ebml_element(&[0xAE], &track)?);
+    }
+
+    // Collect and interleave all video & audio packets in timestamp order.
+    struct MkvPacket<'a> {
+        pts_ms: u64,
+        track_number: u64,
+        is_key: bool,
+        data: &'a [u8],
+    }
+    let total_packets = video_samples.len()
+        + audio_tracks.iter().map(|t| t.frames.len()).sum::<usize>();
+    let mut packets: Vec<MkvPacket<'_>> = Vec::with_capacity(total_packets);
+    for (index, sample) in video_samples.iter().enumerate() {
+        let pts_ms = (index as u128 * 1_000 * u128::from(fps.1) / u128::from(fps.0)) as u64;
+        packets.push(MkvPacket {
+            pts_ms,
+            track_number: 1,
+            is_key: true,
+            data: sample.as_slice(),
+        });
+    }
+    for (index, sound) in audio_tracks.iter().enumerate() {
+        let track_number = (index + 2) as u64;
+        let mut acc_samples = 0u128;
+        for frame in &sound.frames {
+            let pts_ms = (acc_samples * 1_000 / u128::from(sound.sample_rate)) as u64;
+            packets.push(MkvPacket {
+                pts_ms,
+                track_number,
+                is_key: true,
+                data: frame.data.as_slice(),
+            });
+            acc_samples += u128::from(frame.samples_per_channel);
+        }
+    }
+    packets.sort_by_key(|packet| (packet.pts_ms, packet.track_number));
+
+    let mut file = File::create(path).map_err(|e| e.to_string())?;
+    file.write_all(&ebml_element(&[0x1A, 0x45, 0xDF, 0xA3], &ebml)?)
+        .map_err(|e| e.to_string())?;
+    let segment_size_at = file.stream_position().map_err(|e| e.to_string())? + 4;
+    file.write_all(&[0x18, 0x53, 0x80, 0x67, 0x01, 0, 0, 0, 0, 0, 0, 0])
+        .map_err(|e| e.to_string())?;
+    file.write_all(&ebml_element(&[0x15, 0x49, 0xA9, 0x66], &info)?)
+        .map_err(|e| e.to_string())?;
+    file.write_all(&ebml_element(&[0x16, 0x54, 0xAE, 0x6B], &tracks)?)
+        .map_err(|e| e.to_string())?;
+
+    let mut cluster: Vec<u8> = Vec::new();
+    let mut cluster_base_ms: Option<u64> = None;
+    for packet in packets {
+        let start_new = match cluster_base_ms {
+            None => true,
+            Some(base) => {
+                let delta = packet.pts_ms.saturating_sub(base);
+                delta > 30_000 || (packet.track_number == 1 && packet.is_key && delta >= 5_000)
+            }
+        };
+        if start_new {
+            if !cluster.is_empty() {
+                file.write_all(&ebml_element(&[0x1F, 0x43, 0xB6, 0x75], &cluster)?)
+                    .map_err(|e| e.to_string())?;
+                cluster.clear();
+            }
+            cluster_base_ms = Some(packet.pts_ms);
+            cluster.extend(ebml_uint(&[0xE7], packet.pts_ms)?);
+        }
+        let base = cluster_base_ms.unwrap_or(0);
+        let rel = i16::try_from(packet.pts_ms.saturating_sub(base))
+            .map_err(|_| "Matroska cluster timestamp overflow".to_owned())?;
+        cluster.extend(ebml_simple_block(
+            packet.track_number,
+            rel,
+            packet.is_key,
+            packet.data,
+        )?);
+    }
+    if !cluster.is_empty() {
+        file.write_all(&ebml_element(&[0x1F, 0x43, 0xB6, 0x75], &cluster)?)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let end = file.stream_position().map_err(|e| e.to_string())?;
+    let segment_bytes = end
+        .checked_sub(segment_size_at + 8)
+        .ok_or_else(|| "Matroska segment length overflow".to_owned())?;
+    if segment_bytes >= 0x00FF_FFFF_FFFF_FFFF {
+        return Err("Matroska segment exceeds format size".to_owned());
+    }
+    let mut size_bytes = segment_bytes.to_be_bytes();
+    size_bytes[0] |= 1;
+    file.seek(SeekFrom::Start(segment_size_at))
+        .map_err(|e| e.to_string())?;
+    file.write_all(&size_bytes).map_err(|e| e.to_string())?;
+    file.flush().map_err(|e| e.to_string())?;
+    Ok(video_duration_ms)
+}
+
+/// Frame one network abstraction layer unit the way an MP4/Matroska sample
+/// carries it: a four-byte big-endian length followed by the unit's bytes.
 fn mp4_sample(nal: &[u8]) -> Result<Vec<u8>, String> {
     let length = u32::try_from(nal.len())
         .map_err(|_| "The coded picture is larger than a sample can carry".to_owned())?;
@@ -431,6 +1059,7 @@ mod tests {
         let result = run(&source, &output, json!({"codec": "hevc", "scale": 2}));
 
         assert_eq!(result["operation"], "hevc_av1_upscale_sr");
+        assert_eq!(result["container"], "mp4");
         assert_eq!(result["codec"], "hevc");
         assert_eq!(result["profile"], "hevc main");
         assert_eq!(result["level"], 93);
@@ -481,6 +1110,7 @@ mod tests {
         let output = dir.join("out-av1.mp4");
         let result = run(&source, &output, json!({"codec": "av1", "scale": 2}));
 
+        assert_eq!(result["container"], "mp4");
         assert_eq!(result["codec"], "av1");
         assert_eq!(result["profile"], "av1 profile 0");
         assert_eq!(result["level"], 8);
@@ -501,6 +1131,120 @@ mod tests {
         assert_eq!(round.frames.len(), 3);
         asserts_pattern(&round.frames);
         assert_eq!(round.audio.len(), 2);
+    }
+
+    #[test]
+    fn mkv_outputs_write_real_matroska_for_hevc_and_av1() {
+        let dir = scratch_dir("mkv");
+        let source = write_source(&dir, "mkv");
+
+        for (codec, name) in [("hevc", "out-hevc.mkv"), ("av1", "out-av1.mkv")] {
+            let output = dir.join(name);
+            let result = run(&source, &output, json!({"codec": codec, "scale": 2}));
+            assert_eq!(result["container"], "mkv");
+            assert_eq!(result["codec"], codec);
+            assert_eq!(
+                (result["width"].as_u64(), result["height"].as_u64()),
+                (Some(128), Some(96))
+            );
+
+            // Must begin with the EBML magic header, never ISO-BMFF `ftyp`.
+            let bytes = std::fs::read(&output).expect("mkv exists");
+            assert_eq!(&bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3], "{name} must be EBML Matroska");
+            assert!(
+                !bytes.windows(4).take(64).any(|w| w == b"ftyp"),
+                "{name} must never carry MP4 ftyp header"
+            );
+
+            // Round-trip through the native footage reader.
+            let round = crate::footage::read(&output).expect("mkv reads back as footage");
+            assert_eq!((round.width, round.height), (128, 96));
+            assert_eq!(round.frames.len(), 3);
+            asserts_pattern(&round.frames);
+            assert_eq!(round.audio.len(), 2);
+            for sound in &round.audio {
+                assert!(
+                    sound.samples.iter().any(|sample| sample.abs() > 0.01),
+                    "decoded MKV track {} is silent",
+                    sound.sample_rate
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_output_containers_are_refused_without_writing_a_file() {
+        let dir = scratch_dir("bad-container");
+        let source = write_source(&dir, "bad-container");
+        for bad_name in ["out.webm", "out.avi", "out.mov", "out.wav", "out_no_ext"] {
+            let output = dir.join(bad_name);
+            let error = crate::engine_cli::operation(
+                "hevc_av1_upscale_sr",
+                &json!({
+                    "source": source.display().to_string(),
+                    "output": output.display().to_string(),
+                    "codec": "hevc",
+                })
+                .to_string(),
+            )
+            .expect_err(&format!("{bad_name} must be refused"));
+            assert!(
+                error.contains(".mp4") && error.contains(".mkv"),
+                "unexpected error for {bad_name}: {error}"
+            );
+            assert!(!output.exists(), "refused output {bad_name} must not be created");
+        }
+    }
+
+    #[test]
+    fn strict_validation_refuses_unknown_null_wrong_type_and_odd_dimensions() {
+        let dir = scratch_dir("strict-val");
+        let source = write_source(&dir, "strict-val");
+        let output = dir.join("out.mp4");
+        let base = |extra: Value| -> Result<Value, String> {
+            let mut req = json!({
+                "source": source.display().to_string(),
+                "output": output.display().to_string(),
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                req[k] = v.clone();
+            }
+            crate::engine_cli::operation("hevc_av1_upscale_sr", &req.to_string())
+        };
+
+        // Unknown field
+        assert!(base(json!({"bogus": 1})).is_err());
+        // Null and wrong types
+        assert!(base(json!({"width": null})).is_err());
+        assert!(base(json!({"height": "96"})).is_err());
+        assert!(base(json!({"width": 128.5})).is_err());
+        assert!(base(json!({"width": 0})).is_err());
+        assert!(base(json!({"height": -16})).is_err());
+        assert!(base(json!({"width": 127, "height": 96})).is_err());
+        assert!(base(json!({"width": 128, "height": 95})).is_err());
+        // Scale that computes odd dimensions (64 * 1.015625 = 65) — no silent rounding!
+        assert!(base(json!({"scale": 1.015625})).is_err());
+        // Single width whose aspect height is odd (68 * 48 / 64 = 51) — no silent rounding!
+        assert!(base(json!({"width": 68})).is_err());
+        assert!(base(json!({"scale": 0})).is_err());
+        assert!(base(json!({"scale": -2.0})).is_err());
+        assert!(base(json!({"scale": "2"})).is_err());
+        assert!(base(json!({"codec": ""})).is_err());
+        assert!(base(json!({"codec": null})).is_err());
+        assert!(base(json!({"codec": 123})).is_err());
+        assert!(base(json!({"denoise": "true"})).is_err());
+        assert!(base(json!({"sharpen": null})).is_err());
+        assert!(base(json!({"qp": -1})).is_err());
+        assert!(base(json!({"qp": 52})).is_err());
+        assert!(base(json!({"qp": 16.5})).is_err());
+        assert!(base(json!({"bitrate_kbps": 0})).is_err());
+        assert!(base(json!({"bitrate_kbps": -128})).is_err());
+        assert!(base(json!({"bitrate_kbps": "128"})).is_err());
+        assert!(base(json!({"backend": 123})).is_err());
+        assert!(base(json!({"backend": "prog \"unclosed"})).is_err());
+        assert!(base(json!({"weights": ""})).is_err());
+        assert!(base(json!({"weights": null})).is_err());
+        assert!(!output.exists(), "no output file may be created on validation failure");
     }
 
     #[test]
@@ -532,6 +1276,7 @@ mod tests {
         )
         .expect_err("vp9 is not a profile this operation carries");
         assert!(error.contains("vp9"), "{error}");
+        assert!(!output.exists());
     }
 
     #[test]
@@ -562,5 +1307,6 @@ mod tests {
         )
         .expect_err("a sound-only source carries no pictures");
         assert!(error.contains("pictures"), "{error}");
+        assert!(!output.exists());
     }
 }

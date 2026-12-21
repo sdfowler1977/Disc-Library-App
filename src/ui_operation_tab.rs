@@ -1314,6 +1314,51 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_hevc_av1_upscale_sr_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let codec = response["codec"].as_str().unwrap_or("hevc").to_ascii_uppercase();
+    let container = response["container"].as_str().unwrap_or("mp4");
+    let route = response["route"].as_str().unwrap_or("software");
+    let sw = response["source_width"].as_u64().unwrap_or(0);
+    let sh = response["source_height"].as_u64().unwrap_or(0);
+    let w = response["width"].as_u64().unwrap_or(0);
+    let h = response["height"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "HEVC/AV1 upscaler: {codec} ({w}x{h} from {sw}x{sh})  ·  Container: {container}  ·  Route: {route}"
+        ),
+    );
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let audio_tracks = response["audio_tracks"].as_u64().unwrap_or(0);
+    let duration_ms = response["duration_ms"].as_u64().unwrap_or(0);
+    let profile = response["profile"].as_str().unwrap_or("");
+    let level = response["level"].as_i64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Profile: {profile} (level {level})  ·  Frames: {frames}  ·  Audio tracks: {audio_tracks}  ·  Duration: {duration_ms} ms"
+        ),
+    );
+    let video_bytes = response["video_bytes"].as_u64().unwrap_or(0);
+    let audio_bytes = response["audio_bytes"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Encoded size: {} video  ·  {} audio",
+            format_byte_count(video_bytes),
+            format_byte_count(audio_bytes)
+        ),
+    );
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1322,6 +1367,12 @@ fn operation_result_lines(
     if let Some(resp) = response {
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
+        }
+        if kind == "hevc_av1_upscale_sr" {
+            let lines = format_hevc_av1_upscale_sr_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
         }
         if kind == "library_catalog" {
             let lines = format_library_catalog_lines(resp);
@@ -1426,6 +1477,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "hevc_av1_upscale_sr"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -2264,6 +2316,10 @@ impl App {
             return Ok(());
         }
         if key == "op:execute" {
+            self.operation.preview = None;
+            self.operation.last_response = None;
+            self.operation.menu_frame = None;
+            self.operation.menu_open = false;
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
@@ -2273,13 +2329,10 @@ impl App {
             };
             let name = self.operation.kind.to_string();
             let (tx, rx) = mpsc::channel();
-            self.operation.preview = None;
-            self.operation.last_response = None;
             self.operation.receiver = Some(rx);
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            self.operation.menu_frame = None;
             if name == "dvd_nav" && self.operation.action == "menu_picture" {
                 let (frame_tx, frame_rx) = mpsc::channel();
                 self.operation.menu_result = Some(frame_rx);
@@ -3136,6 +3189,7 @@ impl App {
                                     | "accel_kernels"
                                     | "codec_widgets"
                                     | "library_catalog"
+                                    | "hevc_av1_upscale_sr"
                             )
                         {
                             CYAN
@@ -4536,5 +4590,97 @@ mod operation_tests {
         .expect("library_catalog error formats wrapped lines");
         assert!(err_lines[0].starts_with("Error:") && err_lines[0].contains("bogus_field"), "{err_lines:?}");
         assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+    }
+
+    #[test]
+    fn payload_parse_error_clears_stale_success_response_and_preview() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("op-stale-clear");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        let source = data.path.join("clip.m2v");
+        let output = data.path.join("upscaled.mp4");
+        fs::write(
+            &source,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 32,
+                height: 16,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 2,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 110,
+            }),
+        )
+        .unwrap();
+
+        app.action("operations_page").unwrap();
+        app.action("op:kind:hevc_av1_upscale_sr").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:scale").unwrap();
+        app.input("2");
+        execute(&mut app, &mut canvas);
+
+        assert!(
+            app.operation.last_response.is_some(),
+            "first run must succeed and populate last_response: {}",
+            app.operation.result
+        );
+        assert!(
+            app.operation.preview.is_some(),
+            "first run must populate preview path"
+        );
+        let (ok_lines, _) = operation_result_lines(
+            "hevc_av1_upscale_sr",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("hevc_av1_upscale_sr formats success lines");
+        assert!(ok_lines[0].starts_with("HEVC/AV1 upscaler: HEVC (64x32 from 32x16)"), "{ok_lines:?}");
+        assert!(ok_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{ok_lines:?}");
+
+        // Now type an invalid non-numeric scale and click Run (`op:execute`).
+        // The stale success response and preview MUST be cleared BEFORE
+        // `payload()` returns early with a parse error.
+        app.action("op:field:scale").unwrap();
+        app.input("not-a-number");
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+
+        assert!(!app.operation.running);
+        assert!(
+            app.operation.last_response.is_none(),
+            "payload parse error must clear stale last_response"
+        );
+        assert!(
+            app.operation.preview.is_none(),
+            "payload parse error must clear stale preview"
+        );
+        assert!(
+            app.operation.result.starts_with("Error: "),
+            "expected Error prefix, got: {}",
+            app.operation.result
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:preview"),
+            "preview button must disappear when payload validation fails"
+        );
+        let (err_lines, _) = operation_result_lines(
+            "hevc_av1_upscale_sr",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("error must render as formatted error line");
+        assert!(
+            err_lines[0].starts_with("Error:") && err_lines[0].contains("scale"),
+            "expected error line instead of stale success: {err_lines:?}"
+        );
+        assert!(
+            !err_lines.iter().any(|l| l.contains("64x32")),
+            "stale success details must not appear after payload parse error: {err_lines:?}"
+        );
     }
 }

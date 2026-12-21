@@ -4864,6 +4864,23 @@ impl Desktop {
                     "file_name": {"type": "string"},
                     "directory": {"type": "string"}
                 });
+            } else if name == "hevc_av1_upscale_sr" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "scale": {"type": "number", "exclusiveMinimum": 0},
+                    "width": {"type": "integer", "minimum": 2, "maximum": 8192, "multipleOf": 2},
+                    "height": {"type": "integer", "minimum": 2, "maximum": 8192, "multipleOf": 2},
+                    "codec": {"type": "string", "enum": ["hevc", "av1"]},
+                    "denoise": {"type": "boolean"},
+                    "sharpen": {"type": "boolean"},
+                    "qp": {"type": "integer", "minimum": 0, "maximum": 51},
+                    "bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": 4294967295u64},
+                    "backend": {"type": "string", "minLength": 0},
+                    "weights": {"type": "string", "minLength": 1}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -4998,10 +5015,16 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(k, "network_delivery" | "memory_budget" | "library_catalog") {
+            if matches!(
+                k,
+                "network_delivery" | "memory_budget" | "library_catalog" | "hevc_av1_upscale_sr"
+            ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());
+                    }
+                    if matches!(obj.get("input"), Some(V::Null)) {
+                        return Err("Operation input must be a JSON object or JSON text".into());
                     }
                 }
             }
@@ -6627,6 +6650,192 @@ mod tests {
         assert_eq!(get_cpu["structuredContent"]["value"], "cpu");
 
         drop(peer_server);
+        drop(server);
+    }
+
+    #[test]
+    fn hevc_av1_upscale_sr_mcp_schema_and_three_settings_surfaces_enforce_strict_validation() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("upscale-sr-mcp-settings");
+
+        let desktop = Arc::new(Desktop::default());
+        let key = net::random();
+        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
+        let client_peer = data.path.join("self.peer");
+        fs::write(&client_peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
+        let client = net::Client::load(&client_peer).unwrap();
+
+        // 1. tools/list schema for hevc_av1_upscale_sr enforces additionalProperties: false
+        //    and exact runtime types/ranges/enums.
+        let list = client.rpc("tools/list", json!({})).unwrap();
+        let tool = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "hevc_av1_upscale_sr")
+            .expect("hevc_av1_upscale_sr must be listed in MCP tools/list");
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["additionalProperties"], false, "{schema}");
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(props["codec"]["enum"], json!(["hevc", "av1"]));
+        assert_eq!(props["width"]["type"], "integer");
+        assert_eq!(props["width"]["minimum"], 2);
+        assert_eq!(props["width"]["maximum"], 8192);
+        assert_eq!(props["width"]["multipleOf"], 2);
+        assert_eq!(props["height"]["multipleOf"], 2);
+        assert_eq!(props["qp"]["minimum"], 0);
+        assert_eq!(props["qp"]["maximum"], 51);
+        assert_eq!(props["scale"]["exclusiveMinimum"], 0);
+        assert_eq!(props["bitrate_kbps"]["minimum"], 1);
+        assert_eq!(props["denoise"]["type"], "boolean");
+        assert_eq!(props["sharpen"]["type"], "boolean");
+
+        // 2. All 3 settings write surfaces reject path fields (source, output, weights),
+        //    unknown fields, null/wrong types, odd/non-positive dimensions, and invalid ranges.
+        let invalid_defaults = [
+            r#"{"source":"/tmp/in.mp4"}"#,
+            r#"{"output":"/tmp/out.mp4"}"#,
+            r#"{"weights":"/tmp/model.bin"}"#,
+            r#"{"bogus":1}"#,
+            r#"{"width":127}"#,
+            r#"{"height":0}"#,
+            r#"{"width":-8}"#,
+            r#"{"width":null}"#,
+            r#"{"scale":0}"#,
+            r#"{"scale":"2"}"#,
+            r#"{"codec":"vp9"}"#,
+            r#"{"codec":""}"#,
+            r#"{"denoise":"true"}"#,
+            r#"{"sharpen":null}"#,
+            r#"{"qp":52}"#,
+            r#"{"qp":-1}"#,
+            r#"{"bitrate_kbps":0}"#,
+            r#"{"backend":"prog \"unclosed"}"#,
+        ];
+        for bad in invalid_defaults {
+            // Surface 1: CLI --settings-set
+            let cli_res = crate::engine_cli::settings_command(&[
+                "--settings-set".to_owned(),
+                format!("hevc_av1_upscale_sr={bad}"),
+            ]);
+            assert!(
+                cli_res.is_err(),
+                "CLI --settings-set must reject {bad}, got {cli_res:?}"
+            );
+
+            // Surface 2: MCP tools/call settings_set
+            let mcp_res = client
+                .rpc(
+                    "tools/call",
+                    json!({
+                        "name": "settings_set",
+                        "arguments": {"key": "hevc_av1_upscale_sr", "value": bad}
+                    }),
+                )
+                .unwrap();
+            assert_eq!(
+                mcp_res["isError"], true,
+                "MCP settings_set must reject {bad}, got {mcp_res}"
+            );
+
+            // Surface 3: Dotted RPC settings.set
+            let dot_res = client.rpc(
+                "settings.set",
+                json!({"key": "hevc_av1_upscale_sr", "value": bad}),
+            );
+            assert!(
+                dot_res.is_err(),
+                "dotted settings.set must reject {bad}, got {dot_res:?}"
+            );
+        }
+
+        // 3. Valid saved defaults succeed on all 3 surfaces.
+        let valid_cli = r#"{"codec":"av1","qp":20,"denoise":false}"#;
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            format!("hevc_av1_upscale_sr={valid_cli}"),
+        ])
+        .expect("CLI accepts valid hevc_av1_upscale_sr defaults");
+
+        let valid_mcp = r#"{"codec":"hevc","qp":18,"sharpen":false}"#;
+        let mcp_ok = client
+            .rpc(
+                "tools/call",
+                json!({
+                    "name": "settings_set",
+                    "arguments": {"key": "hevc_av1_upscale_sr", "value": valid_mcp}
+                }),
+            )
+            .unwrap();
+        assert_eq!(mcp_ok["isError"], false, "{mcp_ok}");
+
+        let valid_dot = r#"{"codec":"av1","qp":22,"bitrate_kbps":192}"#;
+        let dot_ok = client
+            .rpc(
+                "settings.set",
+                json!({"key": "hevc_av1_upscale_sr", "value": valid_dot}),
+            )
+            .unwrap();
+        assert_eq!(dot_ok["value"], valid_dot);
+
+        // 4. MCP tools/call hevc_av1_upscale_sr enforces additionalProperties: false,
+        //    input-vs-direct exclusivity, null rejection, odd dimensions, and container match.
+        let source = data.path.join("clip.m2v");
+        fs::write(
+            &source,
+            crate::media_pipeline::mpeg2::generate_mpeg2_clip(
+                &crate::media_pipeline::mpeg2::Mpeg2ClipSpec {
+                    width: 32,
+                    height: 16,
+                    aspect: crate::media_pipeline::mpeg2::VideoAspect::Ratio4x3,
+                    frame_count: 2,
+                    telecined: false,
+                    letterboxed: false,
+                    luma_level: 100,
+                },
+            ),
+        )
+        .unwrap();
+        let bad_out = data.path.join("bad.webm");
+        for bad_args in [
+            json!({"source": source, "output": data.path.join("a.mp4"), "unknown_field": 1}),
+            json!({"input": null}),
+            json!({"input": {"source": source}, "codec": "hevc"}),
+            json!({"source": source, "output": data.path.join("b.mp4"), "width": 63, "height": 32}),
+            json!({"source": source, "output": bad_out, "codec": "hevc"}),
+        ] {
+            let res = client
+                .rpc(
+                    "tools/call",
+                    json!({"name": "hevc_av1_upscale_sr", "arguments": bad_args}),
+                )
+                .unwrap();
+            assert_eq!(res["isError"], true, "must reject {bad_args}: {res}");
+        }
+        assert!(!bad_out.exists(), "unsupported .webm file must not be written");
+
+        // 5. Real MCP tools/call succeeds (inheriting saved codec="av1" default) into real .mkv.
+        let mkv_out = data.path.join("upscaled.mkv");
+        let ok_call = client
+            .rpc(
+                "tools/call",
+                json!({
+                    "name": "hevc_av1_upscale_sr",
+                    "arguments": {
+                        "source": source.display().to_string(),
+                        "output": mkv_out.display().to_string(),
+                        "scale": 2
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok_call["isError"], false, "{ok_call}");
+        let body = &ok_call["structuredContent"];
+        assert_eq!(body["codec"], "av1");
+        assert_eq!(body["container"], "mkv");
+        assert_eq!((body["width"].as_u64(), body["height"].as_u64()), (Some(64), Some(32)));
+        assert_eq!(&fs::read(&mkv_out).unwrap()[..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+
         drop(server);
     }
 }
