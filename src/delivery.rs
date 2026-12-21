@@ -19,7 +19,7 @@ use crate::media_pipeline::audio_codecs::{self, StreamFormat};
 use crate::media_pipeline::color;
 use crate::media_pipeline::compute::ComputeTopology;
 use crate::media_pipeline::h264::RealH264Encoder;
-use crate::media_pipeline::mp4::{self, AudioTrackSpec, AudioCodec as Mp4AudioCodec, Mp4Writer};
+use crate::media_pipeline::mp4::{self, AudioTrackSpec, Mp4Writer};
 use crate::media_pipeline::types::{MediaTags, MemoryPolicy};
 
 pub const DEFAULT_VIDEO_BITRATE_KBPS: u32 = 8_000;
@@ -356,7 +356,10 @@ pub fn pcm_i32_from_sound(
     }
     let format = StreamFormat::new(rate, channels.max(1), 16);
     if rate != sound.sample_rate && !converted.is_empty() {
-        converted = audio_codecs::resample(&format, &converted, sound.sample_rate);
+        // The samples still carry the rate they were recorded at, so the
+        // resampler reads that rate and writes the requested one.
+        let source = StreamFormat::new(sound.sample_rate, channels.max(1), 16);
+        converted = resample_i32(&source, &converted, rate);
     }
     Ok((format, converted))
 }
@@ -449,7 +452,7 @@ fn encode_audio_track(sound: &Soundtrack, opts: &EncodeOptions) -> Result<PkgAud
         .map(|c| u16::try_from(c.clamp(1, 8)).unwrap_or(2))
         .unwrap_or_else(|| u16::try_from(sound.channels.max(1)).unwrap_or(2));
     let rate = opts.sample_rate.unwrap_or(sound.sample_rate).max(1);
-    let (mut format, samples) = pcm_i32_from_sound(sound, rate, channels)?;
+    let (format, samples) = pcm_i32_from_sound(sound, rate, channels)?;
     let language = if sound.language.iter().any(|b| b.is_ascii_alphabetic()) {
         sound.language
     } else {
@@ -700,6 +703,8 @@ pub fn package_from_mp4(path: &Path) -> Result<Package, String> {
                     hvcc: track.avcc_record.clone(),
                 },
                 "mp4v" => PkgVideoCodec::Mpeg2,
+                "vp09" | "vp9" => PkgVideoCodec::Vp9,
+                "av01" => PkgVideoCodec::Av1,
                 other => {
                     return Err(format!(
                         "the source video codec {other} cannot be delivered into a new container"
@@ -1060,13 +1065,14 @@ fn write_matroska(
     let audio_base = 2u64;
     for (index, track) in package.audio.iter().enumerate() {
         let number = audio_base + index as u64;
-        let codec_id = match &track.codec {
-            PkgAudioCodec::Aac { .. } => "A_AAC",
-            PkgAudioCodec::Ac3 => "A_AC3",
-            PkgAudioCodec::Mp3 => "A_MPEG/L3",
-            PkgAudioCodec::Flac { .. } => "A_FLAC",
-            PkgAudioCodec::Alac { .. } => "A_ALAC",
-            PkgAudioCodec::Pcm16 => "A_PCM/INT/LIT",
+        let codec_id = match track.codec.codec() {
+            TargetAudioCodec::Aac => "A_AAC",
+            TargetAudioCodec::Ac3 => "A_AC3",
+            TargetAudioCodec::Mp3 => "A_MPEG/L3",
+            TargetAudioCodec::Flac => "A_FLAC",
+            TargetAudioCodec::Alac => "A_ALAC",
+            TargetAudioCodec::Pcm => "A_PCM/INT/LIT",
+            TargetAudioCodec::Opus => "A_OPUS",
         };
         let mut entry = Vec::new();
         entry.extend(el_uint(0xD7, number));
@@ -1125,7 +1131,7 @@ fn write_matroska(
     let mut cluster = Vec::new();
     let mut cluster_tc: u64 = 0;
     let mut has_cluster = false;
-    let mut flush_cluster = |cluster: &mut Vec<u8>, tc: u64, segment: &mut Vec<u8>| {
+    let flush_cluster = |cluster: &mut Vec<u8>, tc: u64, segment: &mut Vec<u8>| {
         if !cluster.is_empty() {
             let mut body = Vec::new();
             body.extend(el_uint(0xE7, tc));
@@ -2218,6 +2224,7 @@ pub fn write_audio_file(
     sample_rate: Option<u32>,
     channels: Option<u32>,
     tags: &MediaTags,
+    artwork: Option<&audio_codecs::Artwork>,
 ) -> Result<(), String> {
     let channels = channels
         .map(|c| u16::try_from(c.clamp(1, 8)).unwrap_or(2))
@@ -2230,8 +2237,23 @@ pub fn write_audio_file(
         bitrate_kbps
     };
     let bytes = match format {
-        MediaFormat::Wav => audio_codecs::encode_wav(&format_stream, &samples)?,
-        MediaFormat::Flac => audio_codecs::encode_flac(&format_stream, &samples)?,
+        MediaFormat::Wav => write_wav_bytes(&format_stream, &samples)?,
+        MediaFormat::Flac => {
+            let song = audio_codecs::SongMetadata {
+                title: tags.title.clone(),
+                artist: String::new(),
+                album: String::new(),
+                lyrics: None,
+                artwork: artwork.cloned(),
+            };
+            // A FLAC that carries neither a title nor a cover is written without
+            // the metadata blocks.
+            if song.title.is_empty() && song.artwork.is_none() {
+                audio_codecs::encode_flac(&format_stream, &samples)?
+            } else {
+                audio_codecs::encode_flac_with_metadata(&format_stream, &samples, &song)?
+            }
+        }
         MediaFormat::Mp3 => audio_codecs::encode_mp3(&format_stream, &samples)?,
         MediaFormat::Aac => audio_codecs::encode_aac_adts(&format_stream, &samples, bitrate)?,
         MediaFormat::Alac => {
@@ -2286,26 +2308,4 @@ fn write_m4a_alac(
 /// Writes raw decoded audio samples into a WAV file at the given shape.
 pub fn write_wav_bytes(format: &StreamFormat, samples: &[i32]) -> Result<Vec<u8>, String> {
     audio_codecs::encode_wav(format, samples)
-}
-
-/// Returns the first 36 bytes of a FLAC stream's STREAMINFO metadata block.
-pub fn flac_streaminfo(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    if bytes.len() < 42 || &bytes[..4] != b"fLaC" {
-        return Err("not a FLAC stream".into());
-    }
-    Ok(bytes[8..42].to_vec())
-}
-
-pub fn resample_format(format: &StreamFormat, samples: &[i32], rate: u32) -> Vec<i32> {
-    resample_i32(format, samples, rate)
-}
-
-pub fn mp4_audio_codec_name(codec: &Mp4AudioCodec) -> &'static str {
-    match codec {
-        Mp4AudioCodec::Aac { .. } => "aac",
-        Mp4AudioCodec::Ac3 => "ac3",
-        Mp4AudioCodec::Flac { .. } => "flac",
-        Mp4AudioCodec::Alac { .. } => "alac",
-        Mp4AudioCodec::Mp3 => "mp3",
-    }
 }

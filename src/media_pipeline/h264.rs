@@ -2477,7 +2477,7 @@ impl RealH264Encoder {
         let w4 = self.mb_w * 4;
         let mut nz_luma = vec![0u8; w4 * self.mb_h * 4];
         let mut mb_qps = vec![qp; self.mb_w * self.mb_h];
-        let mut mb_is_intra = vec![false; self.mb_w * self.mb_h];
+        let mb_is_intra = vec![false; self.mb_w * self.mb_h];
         let mut mb_is_8x8 = vec![false; self.mb_w * self.mb_h];
         let mut mb_refs = vec![0i8; self.mb_w * self.mb_h];
         let mut frame_mvs = vec![(0i32, 0i32); self.mb_w * self.mb_h];

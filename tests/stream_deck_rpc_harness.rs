@@ -25,6 +25,26 @@ use sha2::{Digest, Sha256};
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// The media batch conversion tools the catalog serves: the queue's own
+/// verbs and the A/B compare pair.
+const MEDIA_BATCH_METHODS: &[&str] = &[
+    "batch_convert.status",
+    "batch_convert.add",
+    "batch_convert.run",
+    "batch_convert.actions",
+    "batch_convert.hold",
+    "batch_convert.release",
+    "batch_convert.priority",
+    "batch_convert.pause",
+    "batch_convert.resume",
+    "batch_convert.remove",
+    "batch_convert.clear_finished",
+    "batch_convert.probe",
+    "batch_convert.checkpoint",
+    "ab_compare.compare",
+    "ab_compare.probe",
+];
+
 /// A fresh data folder inside the target directory, named by a counter so
 /// two runs never collide.
 fn scratch(label: &str) -> PathBuf {
@@ -325,11 +345,13 @@ fn stream_deck_rpc_harness() {
     let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
-    // Shared, product, studio and picture tools plus registered file operations.
+    // Shared, product, studio and picture tools plus registered file operations
+    // and the media batch conversion tools.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 14 + 13 + 4 + operations.len(), "the catalog carries every tool");
+    assert_eq!(tools.len(), 13 + 14 + 13 + 4 + operations.len() + MEDIA_BATCH_METHODS.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
+    for expected in MEDIA_BATCH_METHODS { assert!(names.contains(expected), "missing {expected}"); }
     for expected in [
         "accelerator.probe",
         "accelerator.select",

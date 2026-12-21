@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::audio_mastering::{self, Soundtrack, WaveFormat};
+use crate::audio_mastering::{self, Soundtrack};
 use crate::media_pipeline::audio_codecs;
 use disc_library::media_batch_converter::{
     self, AbClip, AbPlanRequest, ActionReport, AudioStream, CompletionReport, ConverterQueue,
@@ -343,7 +343,7 @@ fn probe_movie(path: &Path, format: MediaFormat) -> R<SourceMedia> {
 /// Read the facts of a wave file from its own header and its samples.
 fn probe_wave(path: &Path) -> R<SourceMedia> {
     let total = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
-    let sound = audio_mastering::read_wave(path)?;
+    let sound = read_wave_source(path)?;
     let seconds = sound.frames() as f64 / f64::from(sound.sample_rate.max(1));
     let mut facts = SourceMedia::new(MediaFormat::Wav);
     facts = facts.with_audio(AudioStream {
@@ -370,7 +370,7 @@ fn soundtrack_from_stream(
     stream: audio_codecs::StreamFormat,
     samples: Vec<i32>,
 ) -> Soundtrack {
-    let full_scale = 2.0f64.powi(i32::from(stream.bit_depth.max(1)) - 1);
+    let full_scale = stream.full_scale() as f64;
     let channels = usize::from(stream.channels.max(1));
     let pcm: Vec<f32> = samples
         .into_iter()
@@ -379,15 +379,56 @@ fn soundtrack_from_stream(
     Soundtrack::new(stream.sample_rate.max(1), channels, pcm)
 }
 
-fn decode_audio_document(path: &Path, format: MediaFormat) -> R<Soundtrack> {
+/// Read a wave file's samples, taking them from the codec reader and falling
+/// back to the mastering reader for the shapes that reader does not decode.
+fn read_wave_source(path: &Path) -> R<Soundtrack> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (stream, samples) = match format {
-        MediaFormat::Flac => audio_codecs::decode_flac(&bytes)?,
-        MediaFormat::Aac => audio_codecs::decode_aac_adts(&bytes)?,
-        MediaFormat::Mp3 => audio_codecs::decode_mp3(&bytes)?,
+    match audio_codecs::decode_wav(&bytes) {
+        Ok((stream, samples)) => Ok(soundtrack_from_stream(stream, samples)),
+        Err(_) => audio_mastering::read_wave(path).map_err(Into::into),
+    }
+}
+
+/// The metadata a source file carries into the converted output.
+#[derive(Clone, Debug, Default)]
+struct CarriedMetadata {
+    /// The title the source names itself with.
+    title: Option<String>,
+    /// The cover art the source carries.
+    artwork: Option<audio_codecs::Artwork>,
+}
+
+fn decode_audio_document(path: &Path, format: MediaFormat) -> R<(Soundtrack, CarriedMetadata)> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (stream, samples, carried) = match format {
+        MediaFormat::Flac => {
+            let audio = audio_codecs::parse_flac(&bytes)?;
+            if !audio.md5_matches {
+                return Err("the FLAC stream does not match the checksum it records".into());
+            }
+            (
+                audio.format,
+                audio.samples,
+                CarriedMetadata {
+                    title: flac_title(&audio.comments),
+                    artwork: audio.picture,
+                },
+            )
+        }
+        MediaFormat::Aac => {
+            let (stream, samples) = audio_codecs::decode_aac_adts(&bytes)?;
+            (stream, samples, CarriedMetadata::default())
+        }
+        MediaFormat::Mp3 => {
+            let (stream, samples) = audio_codecs::decode_mp3(&bytes)?;
+            (stream, samples, CarriedMetadata::default())
+        }
         MediaFormat::Alac => {
             let (stream, samples) = decode_mp4_track_sound(path, None)?;
-            return Ok(soundtrack_from_stream(stream, samples));
+            return Ok((
+                soundtrack_from_stream(stream, samples),
+                CarriedMetadata::default(),
+            ));
         }
         other => {
             return Err(format!(
@@ -396,7 +437,19 @@ fn decode_audio_document(path: &Path, format: MediaFormat) -> R<Soundtrack> {
             ))
         }
     };
-    Ok(soundtrack_from_stream(stream, samples))
+    Ok((
+        soundtrack_from_stream(stream, samples),
+        carried,
+    ))
+}
+
+/// The title a FLAC stream names itself with, when it names one.
+fn flac_title(comments: &[(String, String)]) -> Option<String> {
+    comments
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("title"))
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn parse_aac_shape(config: [u8; 2]) -> R<(u32, u16)> {
@@ -505,11 +558,7 @@ fn decode_mp4_track_sound(
 
 fn probe_audio(path: &Path, format: MediaFormat) -> R<SourceMedia> {
     let total = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
-    let sound = if format == MediaFormat::Alac {
-        decode_audio_document(path, format)?
-    } else {
-        decode_audio_document(path, format)?
-    };
+    let (sound, _carried) = decode_audio_document(path, format)?;
     let codec = match format {
         MediaFormat::Flac => media_batch_converter::AudioCodec::Flac,
         MediaFormat::Alac => media_batch_converter::AudioCodec::Alac,
@@ -601,27 +650,35 @@ fn decode_source_sound(
     path: &Path,
     format: MediaFormat,
     track_number: Option<u32>,
-) -> R<Soundtrack> {
+) -> R<(Soundtrack, CarriedMetadata)> {
     match format {
-        MediaFormat::Wav => audio_mastering::read_wave(path).map_err(Into::into),
+        MediaFormat::Wav => Ok((read_wave_source(path)?, CarriedMetadata::default())),
         MediaFormat::Flac | MediaFormat::Aac | MediaFormat::Mp3 => {
             decode_audio_document(path, format)
         }
         MediaFormat::Alac => decode_audio_document(path, format),
         MediaFormat::Mp4 | MediaFormat::Mov => {
             let (stream, samples) = decode_mp4_track_sound(path, track_number)?;
-            Ok(soundtrack_from_stream(stream, samples))
+            Ok((
+                soundtrack_from_stream(stream, samples),
+                CarriedMetadata::default(),
+            ))
         }
-        MediaFormat::TransportStream => decode_transport_sound(path, track_number),
+        MediaFormat::TransportStream => Ok((
+            decode_transport_sound(path, track_number)?,
+            CarriedMetadata::default(),
+        )),
         _ => {
             let clip = crate::footage::read(path)?;
             let index = track_number
                 .map(|number| number.saturating_sub(1) as usize)
                 .unwrap_or(0);
-            clip.audio
+            let sound = clip
+                .audio
                 .get(index)
                 .cloned()
-                .ok_or_else(|| "The file carries no audio track".to_string())
+                .ok_or_else(|| "The file carries no audio track".to_string())?;
+            Ok((sound, CarriedMetadata::default()))
         }
     }
 }
@@ -685,7 +742,7 @@ fn write_converted_audio(
             job.source.display()
         )
     })?;
-    let sound = decode_source_sound(&job.source, source_format, Some(track))?;
+    let (sound, carried) = decode_source_sound(&job.source, source_format, Some(track))?;
     let target_rate = job.target.sample_rate.unwrap_or(sound.sample_rate);
     let sound = if target_rate != sound.sample_rate {
         resample(&sound, target_rate)?
@@ -702,6 +759,12 @@ fn write_converted_audio(
         sound
     };
     let codec = target_audio_codec(format, job.target.audio_codec);
+    let mut tags = tags_of(job);
+    if tags.title.is_empty() {
+        if let Some(title) = carried.title {
+            tags.title = title;
+        }
+    }
     crate::delivery::write_audio_file(
         output,
         format,
@@ -713,7 +776,8 @@ fn write_converted_audio(
             .unwrap_or(192),
         None,
         None,
-        &tags_of(job),
+        &tags,
+        carried.artwork.as_ref(),
     )
 }
 
@@ -750,7 +814,7 @@ fn convert_container_with_delivery(
                     }
                     continue;
                 }
-                let sound = decode_source_sound(&job.source, source_kind, Some(audio.track))?;
+                let (sound, _carried) = decode_source_sound(&job.source, source_kind, Some(audio.track))?;
                 let options = crate::delivery::EncodeOptions {
                     video_codec: media_batch_converter::VideoCodec::H264,
                     width: None,
@@ -898,12 +962,6 @@ fn convert(job: &media_batch_converter::ConversionJob, input: &Value) -> R<Compl
     })
 }
 
-/// Write a soundtrack as a wave file at the depth the product's own render
-/// writes.
-fn write_wave(output: &Path, sound: &Soundtrack) -> R<()> {
-    audio_mastering::write_wave(output, sound, WaveFormat::Pcm16)
-}
-
 /// Read the sound of a movie as pulse-code modulation.
 ///
 /// The sound is decoded from the samples the file holds. A movie whose sound
@@ -952,33 +1010,6 @@ fn read_movie_sound(path: &Path) -> R<Soundtrack> {
         }
     }
     Ok(Soundtrack::new(decoded.sample_rate, channels, samples))
-}
-
-/// Carry the sound of a wave file into the target the job states: resample it
-/// when the target states a different rate, and remap it onto the channel count
-/// the target states.
-///
-/// A wave file whose codec the target keeps and whose rate and channel count
-/// the target keeps as well is carried unchanged, so the same path serves a
-/// repack and a re-timing.
-fn convert_wave(job: &media_batch_converter::ConversionJob, output: &Path) -> R<()> {
-    let sound = audio_mastering::read_wave(&job.source)?;
-    let target_rate = job.target.sample_rate.unwrap_or(sound.sample_rate);
-    let sound = if target_rate == sound.sample_rate {
-        sound
-    } else {
-        resample(&sound, target_rate)?
-    };
-    let channels = job
-        .target
-        .channels
-        .map_or(sound.channels, |count| count as usize);
-    let sound = if channels == sound.channels {
-        sound
-    } else {
-        remap_channels(&sound, channels)
-    };
-    write_wave(output, &sound)
 }
 
 /// Resample a soundtrack to another rate with the product's resampler.

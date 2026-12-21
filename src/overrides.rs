@@ -730,15 +730,6 @@ fn engines_value(lines: &[String], key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn read_engines_file(key: &str) -> Option<String> {
-    let exe = env::current_exe().ok()?;
-    let text = fs::read_to_string(exe.with_file_name("DVD engines.txt")).ok()?;
-    text.lines()
-        .find_map(|l| l.strip_prefix(&format!("{key}=")))
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
 /// Load the persisted advanced settings the same way queue::Config::load does,
 /// for binaries (disc-node) that share overrides but do not declare the queue module.
 pub fn load_extra_settings() -> ExtraSettings {

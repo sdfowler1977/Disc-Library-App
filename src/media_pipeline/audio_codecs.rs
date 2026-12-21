@@ -41,8 +41,10 @@ impl StreamFormat {
         usize::from(self.channels) * self.bytes_per_sample()
     }
 
-    pub fn full_scale(&self) -> i32 {
-        1i32 << (i32::from(self.bit_depth) - 1)
+    /// The value a sample of this depth reaches at full scale, which is one
+    /// more bit than the samples carry.
+    pub fn full_scale(&self) -> i64 {
+        1i64 << (i32::from(self.bit_depth).clamp(1, 32) - 1)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -579,8 +581,13 @@ fn flac_block_size_from_indicator(indicator: u8, extra: Option<u64>) -> Result<u
         0b0011 => 1152,
         0b0100 => 2304,
         0b0101 => 4608,
-        0b0110 => extra.ok_or_else(|| "missing uncommon block size".to_string())? as usize,
-        0b0111 => extra.ok_or_else(|| "missing uncommon block size".to_string())? as usize,
+        // The uncommon codes carry the block size less one.
+        0b0110 => {
+            extra.ok_or_else(|| "missing uncommon block size".to_string())? as usize + 1
+        }
+        0b0111 => {
+            extra.ok_or_else(|| "missing uncommon block size".to_string())? as usize + 1
+        }
         v @ 0b1000..=0b1111 => 1usize << v,
         other => return Err(format!("invalid block size indicator {other:#06b}")),
     })
@@ -786,7 +793,13 @@ pub fn render_flac(
 
     // Streaminfo block.
     let mut info = BitWriter::new();
-    info.write_bits(FLAC_BLOCK_SIZE as u64, 16);
+    let total_frames = samples.len() / channels.max(1);
+    let smallest = if total_frames == 0 || total_frames % block_size == 0 {
+        block_size
+    } else {
+        total_frames % block_size
+    };
+    info.write_bits(smallest as u64, 16);
     info.write_bits(FLAC_BLOCK_SIZE as u64, 16);
     info.write_bits(0, 24);
     info.write_bits(0, 24);
@@ -830,10 +843,22 @@ pub fn render_flac(
     let mut frame_no = 0usize;
     while frame_no * block_size * channels < samples.len() {
         let base = frame_no * block_size * channels;
+        // The last frame holds what is left of the sound, and states its own
+        // block size so no silence is added to the file.
+        let written = frame_no * block_size;
+        let remaining = (samples.len() / channels).saturating_sub(written);
+        let this_block = remaining.min(block_size);
+        let (frame_indicator, extra_block) = if this_block == block_size {
+            (block_indicator, None)
+        } else if this_block <= 256 {
+            (0b0110, Some(this_block as u64 - 1))
+        } else {
+            (0b0111, Some(this_block as u64 - 1))
+        };
         let mut frame = BitWriter::new();
         frame.write_bits(0b111111111111100, 15);
         frame.write_bits(0, 1);
-        frame.write_bits(u64::from(block_indicator), 4);
+        frame.write_bits(u64::from(frame_indicator), 4);
         match rate_indicator {
             Some(r) => frame.write_bits(u64::from(r), 4),
             None => frame.write_bits(0b1101, 4),
@@ -842,6 +867,11 @@ pub fn render_flac(
         frame.write_bits(u64::from(depth_indicator), 3);
         frame.write_bits(0, 1);
         write_coded_number(&mut frame, frame_index);
+        match (frame_indicator, extra_block) {
+            (0b0110, Some(extra)) => frame.write_bits(extra, 8),
+            (0b0111, Some(extra)) => frame.write_bits(extra, 16),
+            _ => {}
+        }
         if rate_indicator.is_none() {
             frame.write_bits(format.sample_rate as u64, 16);
         }
@@ -851,14 +881,13 @@ pub fn render_flac(
 
         let mut body = BitWriter::new();
         for ch in 0..channels {
-            let mut sub: Vec<i32> = samples[base + ch..]
+            let sub: Vec<i32> = samples[base + ch..]
                 .iter()
                 .step_by(channels)
-                .take(block_size)
+                .take(this_block)
                 .copied()
                 .collect();
-            sub.resize(block_size, 0);
-            write_flac_subframe(&mut body, &sub, format.bit_depth, block_size);
+            write_flac_subframe(&mut body, &sub, format.bit_depth, this_block);
         }
         body.align();
         let body_bytes = body.finish();
@@ -2362,13 +2391,36 @@ pub fn decode_wav(bytes: &[u8]) -> Result<(StreamFormat, Vec<i32>), String> {
 
 /// Encodes interleaved PCM samples as a FLAC stream.
 pub fn encode_flac(format: &StreamFormat, samples: &[i32]) -> Result<Vec<u8>, String> {
+    let (streaminfo, frames) = encode_flac_frames(format, samples)?;
+    Ok(assemble_flac(&streaminfo, &frames))
+}
+
+/// Encodes samples into a FLAC stream that carries the given metadata.
+pub fn encode_flac_with_metadata(
+    format: &StreamFormat,
+    samples: &[i32],
+    song: &SongMetadata,
+) -> Result<Vec<u8>, String> {
     format.validate()?;
-    Ok(render_flac(format, samples, &MetadataPolicy::disabled(), None))
+    let carries_metadata = !song.title.is_empty()
+        || !song.artist.is_empty()
+        || !song.album.is_empty()
+        || song.lyrics.is_some()
+        || song.artwork.is_some();
+    let policy = if carries_metadata {
+        MetadataPolicy::enabled()
+    } else {
+        MetadataPolicy::disabled()
+    };
+    Ok(render_flac(format, samples, &policy, Some(song)))
 }
 
 /// Decodes a FLAC stream into its stream format and interleaved samples.
 pub fn decode_flac(bytes: &[u8]) -> Result<(StreamFormat, Vec<i32>), String> {
     let audio = parse_flac(bytes)?;
+    if !audio.md5_matches {
+        return Err("the FLAC stream does not match the checksum it records".into());
+    }
     Ok((audio.format, audio.samples))
 }
 
@@ -2424,7 +2476,7 @@ pub fn decode_alac(
     packets: &[Vec<u8>],
     total_samples: usize,
 ) -> Result<(StreamFormat, Vec<i32>), String> {
-    let cookie = parse_alac_cookie(cookie_bytes)?;
+    let cookie = parse_alac_cookie_bytes(cookie_bytes)?;
     let format = StreamFormat::new(
         cookie.sample_rate,
         u16::from(cookie.channels),
@@ -2486,6 +2538,12 @@ pub fn decode_aac_adts(bytes: &[u8]) -> Result<(StreamFormat, Vec<i32>), String>
     let frames = parse_adts(bytes)?;
     if frames.is_empty() {
         return Err("ADTS stream carries no frames".into());
+    }
+    if frames[0].object_type != ADTS_OBJECT_TYPE {
+        return Err(format!(
+            "only AAC-LC audio is decodable, not object type {}",
+            frames[0].object_type
+        ));
     }
     let rate = frames[0].rate;
     let channels = frames[0].channels;
@@ -2557,7 +2615,13 @@ pub fn encode_flac_frames(
     let pcm_bytes = pack_samples(format.bit_depth, samples);
     let digest = md5_digest(&pcm_bytes);
     let mut info = BitWriter::new();
-    info.write_bits(FLAC_BLOCK_SIZE as u64, 16);
+    let total_frames = samples.len() / channels.max(1);
+    let smallest = if total_frames == 0 || total_frames % block_size == 0 {
+        block_size
+    } else {
+        total_frames % block_size
+    };
+    info.write_bits(smallest as u64, 16);
     info.write_bits(FLAC_BLOCK_SIZE as u64, 16);
     info.write_bits(0, 24);
     info.write_bits(0, 24);
@@ -2574,15 +2638,27 @@ pub fn encode_flac_frames(
     let block_indicator = flac_block_size_indicator(block_size).ok_or("standard FLAC block size")?;
     let depth_indicator = flac_bit_depth_indicator(format.bit_depth)?;
     let channel_bits: u8 = (format.channels as u8).saturating_sub(1).min(7);
-    let mut frames = Vec::new();
+    let mut frames: Vec<Vec<u8>> = Vec::new();
     let mut frame_index = 0u64;
     let mut frame_no = 0usize;
     while frame_no * block_size * channels < samples.len() {
         let base = frame_no * block_size * channels;
+        // The last frame holds what is left of the sound, and states its own
+        // block size so no silence is added to the file.
+        let written = frame_no * block_size;
+        let remaining = (samples.len() / channels).saturating_sub(written);
+        let this_block = remaining.min(block_size);
+        let (frame_indicator, extra_block) = if this_block == block_size {
+            (block_indicator, None)
+        } else if this_block <= 256 {
+            (0b0110, Some(this_block as u64 - 1))
+        } else {
+            (0b0111, Some(this_block as u64 - 1))
+        };
         let mut frame = BitWriter::new();
         frame.write_bits(0b111111111111100, 15);
         frame.write_bits(0, 1);
-        frame.write_bits(u64::from(block_indicator), 4);
+        frame.write_bits(u64::from(frame_indicator), 4);
         match rate_indicator {
             Some(r) => frame.write_bits(u64::from(r), 4),
             None => frame.write_bits(0b1101, 4),
@@ -2591,6 +2667,11 @@ pub fn encode_flac_frames(
         frame.write_bits(u64::from(depth_indicator), 3);
         frame.write_bits(0, 1);
         write_coded_number(&mut frame, frame_index);
+        match (frame_indicator, extra_block) {
+            (0b0110, Some(extra)) => frame.write_bits(extra, 8),
+            (0b0111, Some(extra)) => frame.write_bits(extra, 16),
+            _ => {}
+        }
         if rate_indicator.is_none() {
             frame.write_bits(format.sample_rate as u64, 16);
         }
@@ -2599,14 +2680,13 @@ pub fn encode_flac_frames(
         let header_crc = crc8(&header);
         let mut body = BitWriter::new();
         for ch in 0..channels {
-            let mut sub: Vec<i32> = samples[base + ch..]
+            let sub: Vec<i32> = samples[base + ch..]
                 .iter()
                 .step_by(channels)
-                .take(block_size)
+                .take(this_block)
                 .copied()
                 .collect();
-            sub.resize(block_size, 0);
-            write_flac_subframe(&mut body, &sub, format.bit_depth, block_size);
+            write_flac_subframe(&mut body, &sub, format.bit_depth, this_block);
         }
         body.align();
         let body_bytes = body.finish();

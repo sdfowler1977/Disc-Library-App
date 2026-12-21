@@ -1389,3 +1389,658 @@ fn a_wave_is_written_into_every_audio_document_for_real() {
         assert_eq!(probed["facts"]["audio"][0]["sample_rate"], 48_000, "{probed}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The product's own writers, read back through the product's own reader
+// ---------------------------------------------------------------------------
+
+/// A FLAC STREAMINFO payload the product's reader reads back: the sample
+/// rate, the channel count and the depth packed the way the format packs them.
+fn flac_streaminfo(rate: u32, channels: u16) -> Vec<u8> {
+    let mut info = vec![0u8; 34];
+    info[0..2].copy_from_slice(&4096u16.to_be_bytes());
+    info[2..4].copy_from_slice(&4096u16.to_be_bytes());
+    let mut packed = 0u64;
+    packed |= u64::from(rate) << 44;
+    packed |= u64::from(channels - 1) << 41;
+    packed |= 15u64 << 36;
+    info[10..18].copy_from_slice(&packed.to_be_bytes());
+    info
+}
+
+/// The 36-byte ALAC configuration cookie the product's encoder writes: the
+/// size, the name, the frame length, the depth, the channel count and the
+/// rate.
+fn alac_cookie(rate: u32, channels: u16) -> Vec<u8> {
+    let mut cookie = Vec::with_capacity(36);
+    cookie.extend_from_slice(&36u32.to_be_bytes());
+    cookie.extend_from_slice(b"alac");
+    cookie.extend_from_slice(&0u32.to_be_bytes());
+    cookie.extend_from_slice(&4096u32.to_be_bytes());
+    cookie.push(0);
+    cookie.push(16);
+    cookie.push(40);
+    cookie.push(10);
+    cookie.push(14);
+    cookie.push(channels as u8);
+    cookie.extend_from_slice(&255u16.to_be_bytes());
+    cookie.extend_from_slice(&4096u32.to_be_bytes());
+    cookie.extend_from_slice(&(rate * u32::from(channels) * 16).to_be_bytes());
+    cookie.extend_from_slice(&rate.to_be_bytes());
+    cookie
+}
+
+/// Write a movie whose sound track carries the given audio codec, with the
+/// pictures the product's own H.264 encoder writes.
+fn write_movie_with_audio_codec(path: &Path, codec: &str, sound: &[Vec<u8>]) {
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
+        PICTURE_WIDTH as usize,
+        PICTURE_HEIGHT as usize,
+        FRAME_RATE,
+        400,
+    ));
+    let mut writer = Mp4Writer::create(
+        path,
+        PICTURE_WIDTH,
+        PICTURE_HEIGHT,
+        FRAME_RATE,
+        &MediaTags {
+            title: "Sound source".into(),
+            ..MediaTags::default()
+        },
+        &[],
+    )
+    .expect("the movie writer opens");
+    writer.set_video_config(encoder.avcc_record());
+    let spec = match codec {
+        "fLaC" => AudioTrackSpec::flac("Sound", *b"eng", 48_000, 2, flac_streaminfo(48_000, 2)),
+        "alac" => AudioTrackSpec::alac("Sound", *b"eng", 48_000, 2, alac_cookie(48_000, 2)),
+        ".mp3" => AudioTrackSpec::mp3("Sound", *b"eng", 48_000, 2),
+        other => panic!("no audio codec is named {other}"),
+    };
+    let track = writer.add_audio(spec);
+    writer.set_audio_frame_samples(track, 1024);
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    for index in 0..PICTURES {
+        let luma_plane = vec![96u8; (PICTURE_WIDTH * PICTURE_HEIGHT) as usize];
+        let chroma_plane = vec![128u8; (PICTURE_WIDTH * PICTURE_HEIGHT / 4) as usize];
+        let (sample, _) = encoder.encode_yuv420p(
+            &topology,
+            &luma_plane,
+            &chroma_plane,
+            &chroma_plane,
+            (index as u64) * 40_000,
+            index == 0,
+        );
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .expect("a picture");
+    }
+    for frame in sound {
+        writer
+            .write_audio_sample_with_duration(track, frame, 1024)
+            .expect("a sound sample");
+    }
+    writer.finish().expect("the movie is finished");
+}
+
+#[test]
+fn an_mp4_sound_track_of_every_codec_is_read_back_with_its_own_shape() {
+    let home = Home::new();
+    // The configuration each codec carries in its own shape.
+    for (codec, configuration) in [("fLaC", 34usize), ("alac", 36), (".mp3", 0)] {
+        let path = home.path(&format!("sound-{codec}.mov"));
+        let frames: Vec<Vec<u8>> = (0..SOUND_FRAMES)
+            .map(|index| vec![index as u8 + 1; 64])
+            .collect();
+        write_movie_with_audio_codec(&path, codec, &frames);
+        let tracks = mp4::read_tracks(&path).unwrap();
+        let audio = tracks.iter().find(|track| !track.is_video()).expect("a sound track");
+        assert_eq!(audio.codec, codec, "the {codec} track states its codec");
+        assert_eq!(&audio.language, b"eng", "the {codec} track states its language");
+        assert_eq!(audio.name, "Sound", "the {codec} track states its name");
+        assert_eq!(audio.sample_rate, 48_000, "the {codec} track states its rate");
+        assert_eq!(audio.channels, 2, "the {codec} track states its channels");
+        assert!(
+            audio.avcc_record.is_empty(),
+            "a {codec} sound track carries no video configuration"
+        );
+        assert_eq!(
+            audio.audio_specific_config, [0, 0],
+            "a {codec} sound track carries no AAC configuration"
+        );
+        assert_eq!(
+            audio.audio_config.len(),
+            configuration,
+            "the {codec} track carries its own configuration"
+        );
+        assert_eq!(
+            audio.sample_durations,
+            vec![1024; SOUND_FRAMES],
+            "the {codec} track states every sample's length"
+        );
+        assert_eq!(audio.offsets.len(), SOUND_FRAMES);
+        assert!(audio.duration_ticks > 0, "the {codec} track states its length");
+        assert!(
+            audio.sync_samples.is_empty(),
+            "a {codec} sound track carries no sync sample table"
+        );
+        // The samples the file holds are the samples that were written.
+        let mut file = fs::File::open(&path).unwrap();
+        let sample = mp4::read_sample(&mut file, audio, 1).unwrap();
+        assert_eq!(sample, frames[1], "the {codec} track holds its own samples");
+    }
+}
+
+#[test]
+fn the_mp4_writer_keeps_the_picture_rate_the_durations_and_the_audio_lead() {
+    let home = Home::new();
+    let path = home.path("timed.mov");
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
+        PICTURE_WIDTH as usize,
+        PICTURE_HEIGHT as usize,
+        FRAME_RATE,
+        400,
+    ));
+    let mut writer = Mp4Writer::create(
+        &path,
+        PICTURE_WIDTH,
+        PICTURE_HEIGHT,
+        FRAME_RATE,
+        &MediaTags {
+            title: "Timed".into(),
+            ..MediaTags::default()
+        },
+        &[],
+    )
+    .expect("the movie writer opens");
+    writer.set_video_config(encoder.avcc_record());
+    writer.set_picture_rate(25, 1).expect("the picture rate is kept");
+    let track = writer.add_audio(AudioTrackSpec::aac("Sound", *b"eng", 48_000, 2, [0x11, 0x90]));
+    writer.set_audio_frame_samples(track, 1024);
+    // The sound starts a hundred milliseconds after the picture.
+    writer.set_audio_lead_ms(track, 100);
+    writer.set_audio_media_start(track, 0).expect("the sound start is kept");
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    for index in 0..PICTURES {
+        let luma_plane = vec![96u8; (PICTURE_WIDTH * PICTURE_HEIGHT) as usize];
+        let chroma_plane = vec![128u8; (PICTURE_WIDTH * PICTURE_HEIGHT / 4) as usize];
+        let (sample, _) = encoder.encode_yuv420p(
+            &topology,
+            &luma_plane,
+            &chroma_plane,
+            &chroma_plane,
+            (index as u64) * 40_000,
+            index == 0,
+        );
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .expect("a picture");
+    }
+    // Every picture lasts a tenth of a second, which is the rate the file
+    // states.
+    writer
+        .set_video_durations(&vec![1000; PICTURES])
+        .expect("the picture times are kept");
+    writer.set_video_delay_ms(0).expect("the picture offset is kept");
+    for index in 0..SOUND_FRAMES {
+        writer
+            .write_audio_sample(track, &[index as u8 + 1; 32])
+            .expect("a sound sample");
+    }
+    writer.finish().expect("the movie is finished");
+
+    let tracks = mp4::read_tracks(&path).unwrap();
+    let video = tracks.iter().find(|track| track.is_video()).expect("a picture track");
+    assert_eq!(video.timescale, 25, "the file keeps the picture rate it states");
+    assert_eq!(
+        video.sample_durations,
+        vec![1000; PICTURES],
+        "the file keeps every picture's own length"
+    );
+    let audio = tracks.iter().find(|track| !track.is_video()).expect("a sound track");
+    // The sound is held back by a hundred milliseconds of its own clock.
+    assert_eq!(
+        audio.sample_durations[0], 4800,
+        "the sound is held back by the lead the file states"
+    );
+    assert_eq!(
+        audio.sample_durations.len(),
+        SOUND_FRAMES,
+        "the file states every sound sample's length"
+    );
+    assert_eq!(audio.media_start, 0, "the sound starts where the file states");
+}
+
+#[test]
+fn an_audio_only_movie_carries_its_sound_and_no_picture() {
+    let home = Home::new();
+    let path = home.path("sound-only.m4a");
+    let mut writer = Mp4Writer::create_audio_only(
+        &path,
+        &MediaTags {
+            title: "Sound only".into(),
+            ..MediaTags::default()
+        },
+        *b"M4A ",
+    )
+    .expect("the sound writer opens");
+    let track = writer.add_audio(AudioTrackSpec::aac("Sound", *b"eng", 48_000, 2, [0x11, 0x90]));
+    writer.set_audio_frame_samples(track, 1024);
+    for index in 0..SOUND_FRAMES {
+        writer
+            .write_audio_sample_with_duration(track, &[index as u8 + 1; 32], 1024)
+            .expect("a sound sample");
+    }
+    writer.finish().expect("the sound is finished");
+    let tracks = mp4::read_tracks(&path).unwrap();
+    assert!(
+        tracks.iter().all(|track| !track.is_video()),
+        "a sound-only file carries no picture"
+    );
+    let audio = tracks.iter().find(|track| !track.is_video()).expect("a sound track");
+    assert_eq!(audio.codec, "mp4a");
+    assert_eq!(audio.sample_rate, 48_000);
+    assert_eq!(audio.channels, 2);
+}
+
+#[test]
+fn an_mpeg2_clip_states_its_rate_and_its_pictures() {
+    let home = Home::new();
+    let path = home.path("film.m2v");
+    write_film(&path);
+    let bytes = fs::read(&path).unwrap();
+    let rate = mpeg2::frame_rate(&bytes).expect("the clip states its frame rate");
+    let header = mpeg2::find_sequence_header(&bytes).expect("the clip has a sequence header");
+    assert_eq!(rate, (header.frame_rate_num, header.frame_rate_den));
+    assert!(
+        matches!(rate, (25, 1) | (30_000, 1_001)),
+        "the clip states a frame rate a player knows: {rate:?}"
+    );
+    let pictures = mpeg2::picture_starts(&bytes);
+    assert_eq!(pictures.len(), 3, "the clip holds three pictures");
+    let frames = mpeg2::decode_mpeg2(&bytes).expect("the clip decodes");
+    assert_eq!(frames.len(), 3, "the clip decodes into three pictures");
+    assert!(
+        frames.iter().all(|frame| !frame.repeat_first_field),
+        "a progressive clip repeats no field"
+    );
+}
+
+#[test]
+fn the_cabac_writer_codes_the_intra_macroblock_types() {
+    use h264_cabac::{init_cabac_contexts, CabacEncoder, CabacSliceType};
+
+    let mut contexts = init_cabac_contexts(CabacSliceType::I, 30);
+    let fresh = init_cabac_contexts(CabacSliceType::I, 30);
+    let mut encoder = CabacEncoder::new();
+    assert_eq!(encoder.bit_count(), 0, "a fresh encoder holds no bit");
+    encoder.encode_mb_type_i_4x4(&mut contexts, false, false);
+    assert_ne!(
+        contexts[3], fresh[3],
+        "the coded type updates the context it was coded against"
+    );
+    assert_eq!(
+        contexts[4], fresh[4],
+        "the type touched no other context"
+    );
+
+    // The neighbourhood of the macroblock states which context the type is
+    // coded against.
+    let mut contexts = init_cabac_contexts(CabacSliceType::I, 30);
+    let mut encoder = CabacEncoder::new();
+    encoder.encode_mb_type_i_4x4(&mut contexts, true, false);
+    assert_ne!(
+        contexts[4], fresh[4],
+        "the neighbouring macroblock states the context the type is coded against"
+    );
+    assert_eq!(
+        contexts[3], fresh[3],
+        "the type touched no other context"
+    );
+
+    // The predicted intra macroblock type codes against its own pair.
+    let mut contexts = init_cabac_contexts(CabacSliceType::P, 30);
+    let fresh = init_cabac_contexts(CabacSliceType::P, 30);
+    let mut encoder = CabacEncoder::new();
+    encoder.encode_mb_type_p_intra_4x4(&mut contexts);
+    assert_ne!(
+        contexts[14], fresh[14],
+        "the coded type updates the context it was coded against"
+    );
+    assert_ne!(
+        contexts[17], fresh[17],
+        "the coded type updates the context it was coded against"
+    );
+
+    // A stream of coded macroblock types reaches the bit stream.
+    let mut contexts = init_cabac_contexts(CabacSliceType::I, 30);
+    let mut encoder = CabacEncoder::new();
+    for _ in 0..256 {
+        encoder.encode_mb_type_i_4x4(&mut contexts, false, false);
+    }
+    assert!(
+        encoder.bit_count() > 0,
+        "coding the macroblock types wrote bits"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The delivered files, read back by a tool that did not write them
+// ---------------------------------------------------------------------------
+
+/// An independent tool that reads a finished file, when this machine has it.
+///
+/// The product writes these files itself, so only a tool that did not write
+/// them can say whether they are the files they claim to be.
+fn media_tool(name: &str) -> PathBuf {
+    match Command::new(name).arg("-version").output() {
+        Ok(result) if result.status.success() => PathBuf::from(name),
+        _ => panic!("{name} is not on this machine, so a delivered file cannot be read back independently"),
+    }
+}
+
+/// The streams an independent probe found in a finished file.
+fn probe_with(tool: &Path, file: &Path) -> Vec<Value> {
+    let output = Command::new(tool)
+        .args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(file)
+        .output()
+        .expect("the probe runs");
+    assert!(
+        output.status.success(),
+        "{} failed on {}: {}",
+        tool.display(),
+        file.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{} reported on {}: {}",
+        tool.display(),
+        file.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("the probe reports json");
+    report["streams"]
+        .as_array()
+        .expect("the probe reports its streams")
+        .clone()
+}
+
+/// Decode a whole finished file with an independent decoder, which reports
+/// every error it meets.
+fn decode_with(tool: &Path, file: &Path) {
+    let output = Command::new(tool)
+        .args(["-v", "error", "-i"])
+        .arg(file)
+        .args(["-f", "null", "-"])
+        .output()
+        .expect("the decoder runs");
+    assert!(
+        output.status.success(),
+        "{} failed on {}: {}",
+        tool.display(),
+        file.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{} reported on {}: {}",
+        tool.display(),
+        file.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The codec names an independent probe found in a file.
+fn probed_codecs(tool: &Path, file: &Path) -> Vec<String> {
+    probe_with(tool, file)
+        .iter()
+        .filter_map(|stream| stream["codec_name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The title an independent probe found in a file.
+fn probed_title(tool: &Path, file: &Path) -> String {
+    let output = Command::new(tool)
+        .args(["-v", "error", "-show_format", "-of", "json"])
+        .arg(file)
+        .output()
+        .expect("the probe runs");
+    assert!(
+        output.status.success(),
+        "{} failed on {}: {}",
+        tool.display(),
+        file.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{} reported on {}: {}",
+        tool.display(),
+        file.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("the probe reports json");
+    let tags = report["format"]["tags"].as_object().cloned().unwrap_or_default();
+    for (key, value) in &tags {
+        if key.eq_ignore_ascii_case("title") {
+            return value.as_str().unwrap_or_default().to_owned();
+        }
+    }
+    String::new()
+}
+
+/// The bytes of sound an independent decoder reads out of a file.
+fn decoded_sound_bytes(tool: &Path, file: &Path) -> usize {
+    let output = Command::new(tool)
+        .args(["-v", "error", "-i"])
+        .arg(file)
+        .args(["-map", "0:a", "-f", "s16le", "-"])
+        .output()
+        .expect("the decoder runs");
+    assert!(
+        output.status.success(),
+        "{} failed on {}: {}",
+        tool.display(),
+        file.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{} reported on {}: {}",
+        tool.display(),
+        file.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout.len()
+}
+
+#[test]
+fn every_delivered_container_decodes_with_an_independent_tool() {
+    let probe_tool = media_tool("ffprobe");
+    let decode_tool = media_tool("ffmpeg");
+    let home = Home::new();
+    let source = home.path("reference.mp4");
+    write_movie(&source, 64, ac3::Ac3Role::Main, PICTURES);
+    let delivery = home.path("delivery");
+    fs::create_dir_all(&delivery).unwrap();
+    settings_set(&home, &format!("convert.output_dir={}", delivery.display()));
+
+    for (format, audio_codec, sound_codec) in [
+        ("mp4", "aac", "aac"),
+        ("mov", "aac", "aac"),
+        ("mkv", "aac", "aac"),
+        ("ts", "aac", "aac"),
+        ("avi", "aac", "aac"),
+        ("wmv", "aac", "aac"),
+        ("flv", "aac", "aac"),
+    ] {
+        let added = verb(
+            &home,
+            "--batch-convert",
+            json!({
+                "action":"add","source":source,
+                "target":container_target(format, audio_codec),
+                "title":format!("to {format}"),
+            }),
+        );
+        assert!(
+            added["job"]["target"]["format"] == format,
+            "the {format} job was refused: {added}"
+        );
+        let run = verb(&home, "--batch-convert", json!({"action":"run"}));
+        let converted = run["converted"].as_array().expect("the run reports every job");
+        let record = converted
+            .iter()
+            .find(|job| job["id"] == added["job"]["id"])
+            .unwrap_or_else(|| panic!("the {format} job did not run: {run}"));
+        assert_eq!(record["state"], "done", "the {format} conversion failed: {run}");
+        let written = PathBuf::from(record["output"].as_str().expect("an output path"));
+        let codecs = probed_codecs(&probe_tool, &written);
+        assert!(
+            codecs.contains(&"h264".to_string()),
+            "the {format} file carries no H.264 picture: {codecs:?}"
+        );
+        assert!(
+            codecs.contains(&sound_codec.to_string()),
+            "the {format} file carries no {sound_codec} sound: {codecs:?}"
+        );
+        decode_with(&decode_tool, &written);
+    }
+}
+
+#[test]
+fn every_delivered_audio_codec_decodes_with_an_independent_tool() {
+    let probe_tool = media_tool("ffprobe");
+    let decode_tool = media_tool("ffmpeg");
+    let home = Home::new();
+    let source = home.path("sound.wav");
+    write_wave(&source, 48_000, 2, 8 * 1024);
+    let delivery = home.path("delivery");
+    fs::create_dir_all(&delivery).unwrap();
+    settings_set(&home, &format!("convert.output_dir={}", delivery.display()));
+
+    for (format, audio_codec, sound_codec) in [
+        ("flac", "flac", "flac"),
+        ("alac", "alac", "alac"),
+        ("mp3", "mp3", "mp3"),
+        ("aac", "aac", "aac"),
+        ("wav", "pcm", "pcm_s16le"),
+    ] {
+        let added = verb(
+            &home,
+            "--batch-convert",
+            json!({
+                "action":"add","source":source,
+                "target":{
+                    "format":format,
+                    "audio_codec":audio_codec,
+                    "audio_tracks":{"all":true},
+                },
+                "title":format!("to {format}"),
+            }),
+        );
+        assert!(
+            added["job"]["target"]["format"] == format,
+            "the {format} job was refused: {added}"
+        );
+        let run = verb(&home, "--batch-convert", json!({"action":"run"}));
+        let converted = run["converted"].as_array().expect("the run reports every job");
+        let record = converted
+            .iter()
+            .find(|job| job["id"] == added["job"]["id"])
+            .unwrap_or_else(|| panic!("the {format} job did not run: {run}"));
+        assert_eq!(record["state"], "done", "the {format} conversion failed: {run}");
+        let written = PathBuf::from(record["output"].as_str().expect("an output path"));
+        let codecs = probed_codecs(&probe_tool, &written);
+        assert!(
+            codecs.contains(&sound_codec.to_string()),
+            "the {format} file carries no {sound_codec} sound: {codecs:?}"
+        );
+        decode_with(&decode_tool, &written);
+    }
+}
+
+#[test]
+fn a_real_flac_source_carries_its_title_and_its_cover_into_the_conversion() {
+    let probe_tool = media_tool("ffprobe");
+    let decode_tool = media_tool("ffmpeg");
+    let home = Home::new();
+
+    // A real FLAC file, written by an independent encoder. It carries a title
+    // and a cover, and it is not a file the product wrote.
+    let source = home.path("titled.flac");
+    let written = Command::new(&decode_tool)
+        .args(["-v", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1:sample_rate=48000",
+        ])
+        .args(["-f", "lavfi", "-i", "color=c=red:s=16x16:d=1"])
+        .args(["-map", "0:a", "-map", "1:v"])
+        .args(["-c:v", "png", "-disposition:v", "attached_pic"])
+        .args(["-metadata", "title=A titled sound"])
+        .arg(&source)
+        .output()
+        .expect("the encoder runs");
+    assert!(
+        written.status.success(),
+        "the real flac source was not written: {}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    assert!(
+        written.stderr.is_empty(),
+        "the encoder reported: {}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+
+    let delivery = home.path("delivery");
+    fs::create_dir_all(&delivery).unwrap();
+    settings_set(&home, &format!("convert.output_dir={}", delivery.display()));
+
+    let added = verb(
+        &home,
+        "--batch-convert",
+        json!({
+            "action":"add","source":source,
+            "target":{"format":"flac","audio_codec":"flac","audio_tracks":{"all":true}},
+        }),
+    );
+    assert!(
+        added["job"]["target"]["format"] == "flac",
+        "the flac job was refused: {added}"
+    );
+    let run = verb(&home, "--batch-convert", json!({"action":"run"}));
+    let record = run["converted"]
+        .as_array()
+        .expect("the run reports every job")
+        .iter()
+        .find(|job| job["id"] == added["job"]["id"])
+        .unwrap_or_else(|| panic!("the flac job did not run: {run}"));
+    assert_eq!(record["state"], "done", "the flac conversion failed: {run}");
+    let output = PathBuf::from(record["output"].as_str().expect("an output path"));
+
+    // The title the source carried is in the converted file.
+    assert_eq!(
+        probed_title(&probe_tool, &output),
+        "A titled sound",
+        "the converted file carries no title"
+    );
+    // The cover the source carried is in the converted file.
+    let codecs = probed_codecs(&probe_tool, &output);
+    assert!(
+        codecs.contains(&"png".to_string()),
+        "the converted file carries no cover: {codecs:?}"
+    );
+    // Every sample of the sound is there, and no silence is added.
+    assert_eq!(
+        decoded_sound_bytes(&decode_tool, &output),
+        decoded_sound_bytes(&decode_tool, &source),
+        "the conversion changed the length of the sound"
+    );
+    decode_with(&decode_tool, &output);
+}
