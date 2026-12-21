@@ -188,9 +188,39 @@ const _: () = {
     assert!(std::mem::offset_of!(HtpConfig, value) == 8);
 };
 
+/// Formats one QNN log message when its severity is within `max_level`.
+///
+/// # Safety
+/// `fmt` must be either null or a valid pointer to a NUL-terminated C string.
+unsafe fn format_log_line(
+    fmt: *const c_char,
+    level: u32,
+    timestamp: u64,
+    max_level: u32,
+) -> Option<String> {
+    if level > max_level {
+        return None;
+    }
+    // SAFETY: a null format has no string to read; a non-null one is the
+    // NUL-terminated string the runtime supplies.
+    let text = if fmt.is_null() {
+        String::from("(null)")
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(fmt) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    Some(format!("[qnn level={level} ts={timestamp}] {text}"))
+}
+
 /// Renders one QNN log message to stderr, keeping the CLI's stdout as pure
 /// JSON. The QNN runtime may call this from several threads; every message is
 /// written as one line under the stderr lock, so lines never interleave.
+///
+/// Messages above the active `DISC_LIBRARY_QNN_LOG` ceiling (default
+/// `QNN_LOG_LEVEL_ERROR`, or `QNN_LOG_LEVEL_VERBOSE` when
+/// `DISC_LIBRARY_QNN_LOG=verbose`) are dropped before writing so piped stderr
+/// callers never deadlock on verbose runtime trace spam.
 ///
 /// The line carries the message's own format string. The C `vsnprintf` that
 /// would expand the message arguments is an inline wrapper on the MSVC
@@ -209,16 +239,24 @@ unsafe extern "C" fn log_to_stderr(
     _args: *mut c_void,
 ) {
     // SDK log levels: ERROR=1, WARN=2, INFO=3, VERBOSE=4, DEBUG=5.
-    // SAFETY: a null format has no string to read; a non-null one is the
-    // NUL-terminated string the runtime supplies.
-    let text = if fmt.is_null() {
-        String::from("(null)")
-    } else {
-        unsafe { std::ffi::CStr::from_ptr(fmt) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    let _ = writeln!(std::io::stderr(), "[qnn level={level} ts={timestamp}] {text}");
+    // SAFETY: forwarded from the QNN log callback contract.
+    if let Some(line) = unsafe { format_log_line(fmt, level, timestamp, super::qnn_log_level()) } {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+}
+
+/// Creates a QNN logger writing diagnostics to stderr at the active level
+/// (`QNN_LOG_LEVEL_ERROR` by default, or `QNN_LOG_LEVEL_VERBOSE` when
+/// `DISC_LIBRARY_QNN_LOG=verbose`).
+///
+/// # Safety
+/// `log_create` must belong to a live QNN provider matching
+/// `QnnLog_create(callback, maxLogLevel, &logger)`, and `logger` must point
+/// to a writable handle slot.
+unsafe fn create_logger(log_create: LogCreate, logger: &mut Raw) -> u64 {
+    let level = super::qnn_log_level();
+    // SAFETY: forwarded from the caller's live provider and output-slot invariants.
+    unsafe { log_create(log_to_stderr, level, logger) }
 }
 
 #[cfg(windows)]
@@ -540,14 +578,15 @@ pub(super) fn execute(
     };
     if let Some(log_create) = f.log_create.filter(|_| f.log_free.is_some()) {
         // The stderr logger is created first and handed to the backend and
-        // device so every QNN diagnostic lands on stderr instead of the
-        // JSON stdout. VERBOSE captures every level the default stream
-        // would have emitted.
+        // device so QNN diagnostics land on stderr instead of JSON stdout.
+        // The level defaults to QNN_LOG_LEVEL_ERROR so piped stderr callers
+        // never deadlock on verbose runtime trace output; set
+        // DISC_LIBRARY_QNN_LOG=verbose to opt into verbose diagnostics.
         // SAFETY: logCreate belongs to the selected live provider and the
         // output slot is writable; the handle is checked before any use.
         check(
             "logCreate",
-            unsafe { log_create(log_to_stderr, 4, &mut h.logger) },
+            unsafe { create_logger(log_create, &mut h.logger) },
             &mut trace,
         )?;
         if h.logger.is_null() {
@@ -922,11 +961,113 @@ mod tests {
     }
 
     #[test]
+    fn qnn_log_level_defaults_to_error_unless_verbose_is_requested() {
+        assert_eq!(super::super::QNN_LOG_LEVEL_ERROR, 1);
+        assert_eq!(super::super::QNN_LOG_LEVEL_VERBOSE, 4);
+        assert_eq!(
+            super::super::qnn_log_level_for(None),
+            super::super::QNN_LOG_LEVEL_ERROR
+        );
+        for non_verbose in ["", "   ", "error", "warn", "info", "debug", "1", "true"] {
+            assert_eq!(
+                super::super::qnn_log_level_for(Some(non_verbose)),
+                super::super::QNN_LOG_LEVEL_ERROR,
+                "unexpected level for {non_verbose:?}"
+            );
+        }
+        for verbose in ["verbose", "VERBOSE", " verbose "] {
+            assert_eq!(
+                super::super::qnn_log_level_for(Some(verbose)),
+                super::super::QNN_LOG_LEVEL_VERBOSE,
+                "expected verbose level for {verbose:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_log_line_suppresses_levels_above_ceiling() {
+        // Under default ERROR ceiling, only ERROR (1) emits; WARN/INFO/VERBOSE/DEBUG drop.
+        assert_eq!(
+            unsafe {
+                format_log_line(
+                    c"fatal".as_ptr(),
+                    super::super::QNN_LOG_LEVEL_ERROR,
+                    42,
+                    super::super::QNN_LOG_LEVEL_ERROR,
+                )
+            },
+            Some("[qnn level=1 ts=42] fatal".to_owned())
+        );
+        for level in [2u32, 3, 4, 5] {
+            assert_eq!(
+                unsafe {
+                    format_log_line(
+                        c"noisy".as_ptr(),
+                        level,
+                        42,
+                        super::super::QNN_LOG_LEVEL_ERROR,
+                    )
+                },
+                None,
+                "level {level} should be suppressed at ERROR ceiling"
+            );
+        }
+        // Under VERBOSE ceiling, ERROR..=VERBOSE emit and DEBUG drops.
+        for level in [1u32, 2, 3, 4] {
+            assert_eq!(
+                unsafe {
+                    format_log_line(
+                        c"trace".as_ptr(),
+                        level,
+                        99,
+                        super::super::QNN_LOG_LEVEL_VERBOSE,
+                    )
+                },
+                Some(format!("[qnn level={level} ts=99] trace"))
+            );
+        }
+        assert_eq!(
+            unsafe {
+                format_log_line(
+                    c"debug".as_ptr(),
+                    5,
+                    99,
+                    super::super::QNN_LOG_LEVEL_VERBOSE,
+                )
+            },
+            None
+        );
+        assert_eq!(
+            unsafe {
+                format_log_line(
+                    null(),
+                    super::super::QNN_LOG_LEVEL_ERROR,
+                    7,
+                    super::super::QNN_LOG_LEVEL_ERROR,
+                )
+            },
+            Some("[qnn level=1 ts=7] (null)".to_owned())
+        );
+    }
+
+    #[test]
     fn log_create_is_called_with_callback_level_and_logger_out() {
         // QnnLog_create(callback, maxLogLevel, &logger): the callback is
-        // passed by value, the level is a plain u32, and the logger comes
-        // back through a caller-owned pointer.
+        // passed by value, the level defaults to QNN_LOG_LEVEL_ERROR unless
+        // DISC_LIBRARY_QNN_LOG=verbose is set, and the logger comes back
+        // through a caller-owned pointer.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        struct EnvRestore(Option<std::ffi::OsString>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    std::env::set_var(super::super::QNN_LOG_ENV, prev);
+                } else {
+                    std::env::remove_var(super::super::QNN_LOG_ENV);
+                }
+            }
+        }
         unsafe extern "C" fn probe_create(
             callback: LogCallback,
             level: u32,
@@ -940,12 +1081,36 @@ mod tests {
             CALLS.store(level, std::sync::atomic::Ordering::Relaxed);
             0
         }
+        let _guard = ENV_LOCK.lock().unwrap();
+        let _restore = EnvRestore(std::env::var_os(super::super::QNN_LOG_ENV));
+
+        std::env::remove_var(super::super::QNN_LOG_ENV);
         let create: LogCreate = probe_create;
         let mut logger: Raw = null_mut();
         // SAFETY: the callback, level and output slot satisfy the
         // QnnLog_create contract this test pins.
-        assert_eq!(unsafe { create(log_to_stderr, 4, &mut logger) }, 0);
-        assert_eq!(CALLS.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert_eq!(unsafe { create_logger(create, &mut logger) }, 0);
+        assert_eq!(
+            CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            super::super::QNN_LOG_LEVEL_ERROR
+        );
+        assert_eq!(logger, 9 as Raw);
+
+        std::env::set_var(super::super::QNN_LOG_ENV, "info");
+        logger = null_mut();
+        assert_eq!(unsafe { create_logger(create, &mut logger) }, 0);
+        assert_eq!(
+            CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            super::super::QNN_LOG_LEVEL_ERROR
+        );
+
+        std::env::set_var(super::super::QNN_LOG_ENV, "verbose");
+        logger = null_mut();
+        assert_eq!(unsafe { create_logger(create, &mut logger) }, 0);
+        assert_eq!(
+            CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            super::super::QNN_LOG_LEVEL_VERBOSE
+        );
         assert_eq!(logger, 9 as Raw);
     }
 

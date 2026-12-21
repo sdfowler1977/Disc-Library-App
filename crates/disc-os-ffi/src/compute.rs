@@ -1,5 +1,32 @@
 //! Operating-system compute discovery and tile execution.
 
+/// QNN SDK `QnnLog_Level_t` error-only log level.
+pub const QNN_LOG_LEVEL_ERROR: u32 = 1;
+/// QNN SDK `QnnLog_Level_t` verbose log level.
+pub const QNN_LOG_LEVEL_VERBOSE: u32 = 4;
+/// Environment variable that opts into verbose QNN diagnostics on stderr.
+pub const QNN_LOG_ENV: &str = "DISC_LIBRARY_QNN_LOG";
+
+/// Resolve the QNN callback log level from an optional `DISC_LIBRARY_QNN_LOG`
+/// value.
+///
+/// Defaults to `QNN_LOG_LEVEL_ERROR` so callers piping stderr (including
+/// Windows anonymous pipes with a 4 KB buffer) do not deadlock on verbose QNN
+/// runtime output. Only an explicit `verbose` opt-in enables
+/// `QNN_LOG_LEVEL_VERBOSE`.
+pub fn qnn_log_level_for(value: Option<&str>) -> u32 {
+    match value {
+        Some(v) if v.trim().eq_ignore_ascii_case("verbose") => QNN_LOG_LEVEL_VERBOSE,
+        _ => QNN_LOG_LEVEL_ERROR,
+    }
+}
+
+/// Active QNN callback log level derived from `DISC_LIBRARY_QNN_LOG`.
+pub fn qnn_log_level() -> u32 {
+    let value = std::env::var(QNN_LOG_ENV).ok();
+    qnn_log_level_for(value.as_deref())
+}
+
 thread_local! {
     /// A worker sets this only for the lifetime of its dedicated job thread.
     /// Local interactive work keeps automatic device placement.
