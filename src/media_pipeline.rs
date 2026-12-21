@@ -1139,6 +1139,12 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
     if !matches!(video.codec.as_str(), "avc1" | "avc3") {
         return Err("The movie does not hold H.264 video".into());
     }
+    let sound = tracks.iter().find(|t| t.handler == *b"soun");
+    if let Some(track) = sound {
+        if track.codec == "mp4a" {
+            aac_lc::validate_aac_lc_config(track.aac_config())?;
+        }
+    }
     let fps = frame_rate((
         video.timescale.max(1),
         video.sample_delta.max(1),
@@ -1163,7 +1169,6 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
     )?;
     writer.set_picture_rate(video.timescale, video.sample_delta)?;
     writer.set_video_config(encoder.avcc_record());
-    let sound = tracks.iter().find(|t| t.handler == *b"soun");
     let mut mp2_aac_encoder = None;
     let audio_track = sound.map(|track| {
         let spec = if track.is_ac3 {
@@ -1302,6 +1307,11 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         .find(|t| t.is_video())
         .ok_or_else(|| "The MP4 file has no video track".to_string())?;
     let audio = tracks.iter().find(|t| !t.is_video());
+    if let Some(track) = audio {
+        if track.codec == "mp4a" {
+            aac_lc::validate_aac_lc_config(track.aac_config())?;
+        }
+    }
     let fps = if video.sample_delta == 0 {
         25
     } else {

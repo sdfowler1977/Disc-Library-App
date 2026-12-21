@@ -235,16 +235,11 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
             }
             pcm_from_mp2(&bytes)?
         } else if track.codec == "mp4a" {
+            let (rate, channels) =
+                crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config())?;
             let mut samples = Vec::with_capacity(track.sizes.len());
             for index in 0..track.sizes.len() {
                 samples.push(mp4::read_sample(&mut file, track, index)?);
-            }
-            let (mut rate, mut channels) = aac_format(track.audio_specific_config)?;
-            if track.sample_rate > 0 && rate == 0 {
-                rate = track.sample_rate;
-            }
-            if channels == 0 && (1..=8).contains(&track.channels) {
-                channels = track.channels;
             }
             let pcm = if rate == 48_000 {
                 crate::media_pipeline::aac_lc::decode_audio(&samples, usize::from(channels))?
@@ -291,27 +286,6 @@ pub(crate) fn read_picture_only(path: &Path) -> Result<Clip, String> {
     }
 }
 
-fn aac_format(config: [u8; 2]) -> Result<(u32, u16), String> {
-    let object_type = config[0] >> 3;
-    if object_type != 2 {
-        return Err("Only AAC-LC audio is decodable".into());
-    }
-    let rate_index = ((config[0] & 7) << 1) | (config[1] >> 7);
-    let rate = [
-        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
-        8_000, 7_350,
-    ]
-    .get(usize::from(rate_index))
-    .copied()
-    .ok_or("Unsupported AAC sample rate")?;
-    let channels = match (config[1] >> 3) & 15 {
-        n @ 1..=6 => u16::from(n),
-        7 => 8,
-        _ => return Err("Unsupported AAC channel layout".into()),
-    };
-    Ok((rate, channels))
-}
-
 pub(crate) struct CompressedAudioTrack {
     pub spec: AudioTrackSpec,
     pub samples: Vec<Vec<u8>>,
@@ -330,7 +304,8 @@ pub(crate) fn mp4_compressed_audio(path: &Path) -> Result<Option<Vec<CompressedA
     let mut result = Vec::new();
     for track in sounds {
         if track.codec != "mp4a" { return Ok(None); }
-        let (rate, channels) = aac_format(track.audio_specific_config)?;
+        let (rate, channels) =
+            crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config())?;
         if !matches!(channels, 1 | 2 | 6) { return Ok(None); }
         if track.timescale != rate || track.sample_durations.is_empty() { return Ok(None); }
         if track.sample_durations.iter().any(|duration| *duration == 0)

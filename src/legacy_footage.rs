@@ -280,6 +280,15 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
         let (mut sound_rate, mut sound_channels) = (rate, channels);
         let samples = match codec {
             0x00ff => {
+                if format.len() >= 18 {
+                    let cb_size = usize::from(u16le(format, 16)?);
+                    if cb_size >= 2 {
+                        let extra = format
+                            .get(18..18 + cb_size)
+                            .ok_or("Truncated AVI AAC configuration")?;
+                        crate::media_pipeline::aac_lc::validate_aac_lc_config(extra)?;
+                    }
+                }
                 crate::media_pipeline::aac_lc::decode_audio_with_rate(&audio_packets[index], channels, rate)?
             }
             0x0050 => {
@@ -441,20 +450,8 @@ fn read_flv(path: &Path) -> Result<Clip, String> {
             return Err("FLV mixes incompatible audio tracks".into());
         }
         let config = aac_config.ok_or("FLV AAC samples lack decoder configuration")?;
-        if config.len() < 2 {
-            return Err("Truncated FLV AAC configuration".into());
-        }
-        let index = ((config[0] & 7) << 1) | (config[1] >> 7);
-        let rates = [
-            96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
-        ];
-        let rate = *rates
-            .get(usize::from(index))
-            .ok_or("Unsupported FLV AAC sample rate")?;
-        let channels = usize::from((config[1] >> 3) & 15);
-        if channels == 0 {
-            return Err("Unsupported FLV AAC channel configuration".into());
-        }
+        let (rate, channels) = crate::media_pipeline::aac_lc::validate_aac_lc_config(&config)?;
+        let channels = usize::from(channels);
         let samples =
             crate::media_pipeline::aac_lc::decode_audio_with_rate(&aac_packets, channels, rate)?;
         Some(Soundtrack::new(rate, channels, samples))
@@ -618,6 +615,7 @@ struct MkvTrack {
     height: usize,
     channels: usize,
     rate: u32,
+    output_rate: u32,
     depth: u64,
     default_duration: u64,
     codec_delay: u64,
@@ -667,6 +665,17 @@ fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
                             _ => return Err("Invalid Matroska sampling rate".into()),
                         }
                     }
+                    0x78B5 => {
+                        t.output_rate = match value.len() {
+                            4 => f32::from_be_bytes(
+                                value.try_into().map_err(|_| "Invalid output sampling rate")?,
+                            ) as u32,
+                            8 => f64::from_be_bytes(
+                                value.try_into().map_err(|_| "Invalid output sampling rate")?,
+                            ) as u32,
+                            _ => return Err("Invalid Matroska output sampling rate".into()),
+                        }
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -712,6 +721,9 @@ pub(crate) fn matroska_compressed_audio(
     if audio.iter().any(|track| track.codec != "A_AAC") { return Ok(None); }
     let mut output = Vec::with_capacity(audio.len());
     for track in &audio {
+        if track.output_rate > 0 && track.output_rate != track.rate {
+            return Err("Only AAC-LC audio is decodable".into());
+        }
         let prefix = track.private.get(..2)
             .ok_or("Matroska AAC configuration is truncated")?;
         let config = [prefix[0], prefix[1]];
@@ -927,17 +939,26 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
     };
     if decode_sound {
         for track in &audio {
-            let valid = matches!(
-                track.codec.as_str(),
-                "A_PCM/FLOAT/IEEE"
-                    | "A_PCM/INT/LIT"
-                    | "A_AAC"
-                    | "A_AC3"
-                    | "A_MPEG/L2"
-                    | "A_MPEG/L1"
-            ) || track.codec.starts_with("A_AAC/");
-            if !valid {
-                return Err(format!("Unsupported Matroska audio codec {}", track.codec));
+            match track.codec.as_str() {
+                "A_PCM/FLOAT/IEEE" | "A_PCM/INT/LIT" | "A_AC3" | "A_MPEG/L2" | "A_MPEG/L1" => {}
+                "A_AAC" | "A_AAC/MPEG4/LC" | "A_AAC/MPEG2/LC" => {
+                    if track.output_rate > 0 && track.output_rate != track.rate {
+                        return Err("Only AAC-LC audio is decodable".into());
+                    }
+                    if !track.private.is_empty() {
+                        let (asc_rate, asc_channels) =
+                            crate::media_pipeline::aac_lc::validate_aac_lc_config(&track.private)?;
+                        if asc_rate != track.rate || usize::from(asc_channels) != track.channels {
+                            return Err("Only AAC-LC audio is decodable".into());
+                        }
+                    }
+                }
+                s if s.starts_with("A_AAC/") => {
+                    return Err("Only AAC-LC audio is decodable".into());
+                }
+                _ => {
+                    return Err(format!("Unsupported Matroska audio codec {}", track.codec));
+                }
             }
         }
     }
@@ -1071,15 +1092,7 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
         }
         let mut pcm = Vec::new();
         let mut sound = match track.codec.as_str() {
-            "A_AAC" => {
-                let data = crate::media_pipeline::aac_lc::decode_audio_with_rate(
-                    &samples,
-                    track.channels,
-                    track.rate,
-                )?;
-                Soundtrack::new(track.rate, track.channels, data)
-            }
-            s if s.starts_with("A_AAC/") => {
+            "A_AAC" | "A_AAC/MPEG4/LC" | "A_AAC/MPEG2/LC" => {
                 let data = crate::media_pipeline::aac_lc::decode_audio_with_rate(
                     &samples,
                     track.channels,

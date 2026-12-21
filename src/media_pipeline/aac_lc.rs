@@ -930,8 +930,17 @@ impl AudioBits<'_> {
                 .and_then(|value| value.checked_sub(1))
                 .ok_or("Invalid AAC fill length")?;
         }
-        for _ in 0..count {
-            self.take(8)?;
+        if count > 0 {
+            let first = self.take(8)?;
+            let ext_type = first >> 4;
+            // ISO/IEC 14496-3 Table 4.109: EXT_SBR_DATA (0xD) and EXT_SBR_DATA_CRC (0xE)
+            // carry implicit SBR (and embedded PS) that an AAC-LC decoder would drop.
+            if ext_type == 0x0D || ext_type == 0x0E {
+                return Err("Only AAC-LC audio is decodable".into());
+            }
+            for _ in 1..count {
+                self.take(8)?;
+            }
         }
         Ok(())
     }
@@ -1680,6 +1689,109 @@ fn filterbank(ch: &IcsChannel, state: &mut ChannelState, out: &mut [f32], channe
     state.prev_shape = ch.info.window_shape;
 }
 
+/// Validate an ISO/IEC 14496-3 AudioSpecificConfig and return `(sample_rate, channels)`
+/// only when it describes plain AAC-LC (AOT 2, 1024-sample frames) without SBR or PS.
+pub fn validate_aac_lc_config(config: &[u8]) -> Result<(u32, u16), String> {
+    const AAC_SAMPLE_RATES: [u32; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+    fn read_bits(bytes: &[u8], bit: &mut usize, count: usize) -> Option<u32> {
+        if bit.checked_add(count)? > bytes.len().checked_mul(8)? {
+            return None;
+        }
+        let mut value = 0u32;
+        for _ in 0..count {
+            let b = bytes[*bit >> 3];
+            value = (value << 1) | u32::from((b >> (7 - (*bit & 7))) & 1);
+            *bit += 1;
+        }
+        Some(value)
+    }
+
+    if config.len() < 2 {
+        return Err("Truncated AAC configuration".into());
+    }
+    let mut bit = 0usize;
+    let mut aot = read_bits(config, &mut bit, 5).ok_or("Truncated AAC configuration")?;
+    if aot == 31 {
+        aot = 32 + read_bits(config, &mut bit, 6).ok_or("Truncated AAC configuration")?;
+    }
+    if aot != 2 {
+        return Err("Only AAC-LC audio is decodable".into());
+    }
+    let freq_idx = read_bits(config, &mut bit, 4).ok_or("Truncated AAC configuration")?;
+    let rate = if freq_idx == 15 {
+        let explicit = read_bits(config, &mut bit, 24).ok_or("Truncated AAC configuration")?;
+        if explicit == 0 {
+            return Err("Unsupported AAC sample rate".into());
+        }
+        explicit
+    } else {
+        AAC_SAMPLE_RATES
+            .get(freq_idx as usize)
+            .copied()
+            .ok_or("Unsupported AAC sample rate")?
+    };
+    let ch_cfg = read_bits(config, &mut bit, 4).ok_or("Truncated AAC configuration")?;
+    let channels = match ch_cfg {
+        n @ 1..=6 => n as u16,
+        7 => 8,
+        _ => return Err("Unsupported AAC channel layout".into()),
+    };
+    let total_bits = config.len() * 8;
+    if total_bits >= bit + 3 {
+        let frame_length_flag =
+            read_bits(config, &mut bit, 1).ok_or("Truncated AAC configuration")?;
+        if frame_length_flag != 0 {
+            return Err("Unsupported AAC frame length".into());
+        }
+        let depends_on_core_coder =
+            read_bits(config, &mut bit, 1).ok_or("Truncated AAC configuration")?;
+        if depends_on_core_coder != 0 {
+            let _ = read_bits(config, &mut bit, 14).ok_or("Truncated AAC configuration")?;
+        }
+        let extension_flag =
+            read_bits(config, &mut bit, 1).ok_or("Truncated AAC configuration")?;
+        if extension_flag != 0 {
+            let _extension_flag3 =
+                read_bits(config, &mut bit, 1).ok_or("Truncated AAC configuration")?;
+        }
+    }
+    if total_bits >= bit + 16 {
+        let sync_ext = read_bits(config, &mut bit, 11).ok_or("Truncated AAC configuration")?;
+        if sync_ext == 0x2b7 {
+            let ext_aot = read_bits(config, &mut bit, 5).ok_or("Truncated AAC configuration")?;
+            if ext_aot == 5 {
+                let sbr_present =
+                    read_bits(config, &mut bit, 1).ok_or("Truncated AAC configuration")?;
+                if sbr_present != 0 {
+                    return Err("Only AAC-LC audio is decodable".into());
+                }
+                if total_bits >= bit + 12 {
+                    let sync_ext2 =
+                        read_bits(config, &mut bit, 11).ok_or("Truncated AAC configuration")?;
+                    if sync_ext2 == 0x548 {
+                        let ps_present =
+                            read_bits(config, &mut bit, 1).ok_or("Truncated AAC configuration")?;
+                        if ps_present != 0 {
+                            return Err("Only AAC-LC audio is decodable".into());
+                        }
+                    }
+                }
+            } else {
+                return Err("Only AAC-LC audio is decodable".into());
+            }
+        } else if sync_ext == 0x548
+            && total_bits > bit
+            && read_bits(config, &mut bit, 1).ok_or("Truncated AAC configuration")? != 0
+        {
+            return Err("Only AAC-LC audio is decodable".into());
+        }
+    }
+    Ok((rate, channels))
+}
+
 pub fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f32>, String> {
     decode_audio_with_rate(samples, channels, 48_000)
 }
@@ -1891,4 +2003,60 @@ fn fill_element_preserves_following_audio_bits() {
 
     let mut truncated = AudioBits { bytes: &[0xff], bit: 3 };
     assert!(truncated.skip_fill().is_err());
+
+    // Implicit SBR extension payloads (EXT_SBR_DATA = 0xD, EXT_SBR_DATA_CRC = 0xE) must be rejected.
+    for sbr_byte in [0xd0u32, 0xe0u32] {
+        let mut sbr = AacBitWriter::new();
+        sbr.write_bits(6, 3);
+        sbr.write_bits(2, 4);
+        sbr.write_bits(sbr_byte, 8);
+        sbr.write_bits(0x00, 8);
+        sbr.write_bits(7, 3);
+        let bytes = sbr.into_bytes();
+        let mut reader = AudioBits { bytes: &bytes, bit: 0 };
+        assert_eq!(reader.take(3).unwrap(), 6);
+        assert_eq!(
+            reader.skip_fill().unwrap_err(),
+            "Only AAC-LC audio is decodable"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn validate_aac_lc_config_accepts_lc_and_rejects_sbr_ps_and_main() {
+    // Plain 2-byte AAC-LC configs.
+    assert_eq!(validate_aac_lc_config(&[0x11, 0x90]).unwrap(), (48_000, 2));
+    assert_eq!(validate_aac_lc_config(&[0x11, 0x88]).unwrap(), (48_000, 1));
+    assert_eq!(validate_aac_lc_config(&[0x12, 0x10]).unwrap(), (44_100, 2));
+    assert_eq!(validate_aac_lc_config(&[0x12, 0x08]).unwrap(), (44_100, 1));
+    // AAC-LC with explicit backward-compatible extension declaring SBR absent (sbrPresentFlag=0).
+    assert_eq!(
+        validate_aac_lc_config(&[0x12, 0x10, 0x56, 0xe5, 0x00]).unwrap(),
+        (44_100, 2)
+    );
+    // Explicit hierarchical HE-AAC (AOT 5) and HE-AAC with PS (AOT 29) must be rejected.
+    assert_eq!(
+        validate_aac_lc_config(&[0x2b, 0x92, 0x08, 0x00]).unwrap_err(),
+        "Only AAC-LC audio is decodable"
+    );
+    assert_eq!(
+        validate_aac_lc_config(&[0xeb, 0x8a, 0x08, 0x00]).unwrap_err(),
+        "Only AAC-LC audio is decodable"
+    );
+    // Explicit backward-compatible SBR (0x2b7 + extAOT=5 + sbrPresentFlag=1) must be rejected,
+    // both with extensionFlag=0 and with extensionFlag=1 (which adds 1-bit extensionFlag3).
+    assert_eq!(
+        validate_aac_lc_config(&[0x13, 0x90, 0x56, 0xe5, 0xa0]).unwrap_err(),
+        "Only AAC-LC audio is decodable"
+    );
+    assert_eq!(
+        validate_aac_lc_config(&[0x13, 0x91, 0x2b, 0x72, 0xd0]).unwrap_err(),
+        "Only AAC-LC audio is decodable"
+    );
+    // AAC Main (AOT 1) must be rejected.
+    assert_eq!(
+        validate_aac_lc_config(&[0x0a, 0x10, 0x56, 0xe5, 0x00]).unwrap_err(),
+        "Only AAC-LC audio is decodable"
+    );
 }

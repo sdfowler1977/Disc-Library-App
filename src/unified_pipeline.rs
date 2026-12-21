@@ -325,7 +325,7 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
                     .filter(|track| track.handler == *b"soun").collect();
                 if preserved.is_empty() || preserved.iter().any(|track| track.codec != "mp4a"
                     || track.sample_rate == 0 || track.sample_rate != track.timescale
-                    || track.audio_specific_config[0] >> 3 != 2
+                    || crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config()).is_err()
                     || track.sample_durations.contains(&0)
                     || track.sample_durations.len() != track.sizes.len()
                     || track.media_start >= track.sample_durations.iter().map(|&n| u64::from(n)).sum()) {
@@ -1301,14 +1301,17 @@ fn read_soundtracks(request: &Request, kind: SourceKind) -> R<Vec<Soundtrack>> {
                 for track in mp4::read_tracks(&request.source)?.iter().filter(|t| t.handler == *b"soun") {
                     let samples = (0..track.sizes.len()).map(|i| mp4::read_sample(&mut file, track, i)).collect::<R<Vec<_>>>()?;
                     let mut sound = if track.codec == "mp4a" {
-                        let channels = usize::from(track.channels);
+                        let (rate, channels) =
+                            crate::media_pipeline::aac_lc::validate_aac_lc_config(
+                                track.aac_config(),
+                            )?;
                         Soundtrack::new(
-                            track.sample_rate,
-                            channels,
+                            rate,
+                            usize::from(channels),
                             crate::media_pipeline::aac_lc::decode_audio_with_rate(
                                 &samples,
-                                channels,
-                                track.sample_rate,
+                                usize::from(channels),
+                                rate,
                             )?,
                         )
                     } else if matches!(track.codec.as_str(), ".mp2" | ".mp3") {

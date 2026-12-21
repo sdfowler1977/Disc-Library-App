@@ -579,7 +579,10 @@ fn read_matroska_track(
         2 => {
             tracks.audio = if codec == b"A_AC3" {
                 AUDIO_AC3
-            } else if codec == b"A_AAC" || codec.starts_with(b"A_AAC/") {
+            } else if codec == b"A_AAC"
+                || codec == b"A_AAC/MPEG4/LC"
+                || codec == b"A_AAC/MPEG2/LC"
+            {
                 AUDIO_AAC
             } else if codec == b"A_MPEG/L2" || codec == b"A_MPEG/L1" {
                 AUDIO_MP2

@@ -1333,3 +1333,551 @@ fn mp2_in_vob_mpg_ts_and_mkv_with_and_without_video_renders_and_extracts() {
     assert_rendered_mp4_has_video_and_audio(&watch_dir.join("dropped_high.rendered.mp4"), 16);
     assert_rendered_mp4_has_video_and_audio(&watch_dir.join("dropped_mp2.rendered.mp4"), 20);
 }
+
+fn replace_bytes_exact(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    assert_eq!(needle.len(), replacement.len());
+    let pos = haystack
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .unwrap_or_else(|| panic!("pattern {:02x?} not found", needle));
+    let mut out = haystack.to_vec();
+    out[pos..pos + needle.len()].copy_from_slice(replacement);
+    out
+}
+
+fn ebml_vint_size(len: usize) -> Vec<u8> {
+    if len < 0x7F {
+        vec![0x80 | (len as u8)]
+    } else if len < 0x3FFF {
+        vec![0x40 | ((len >> 8) as u8), (len & 0xFF) as u8]
+    } else {
+        vec![
+            0x20 | ((len >> 16) as u8),
+            ((len >> 8) & 0xFF) as u8,
+            (len & 0xFF) as u8,
+        ]
+    }
+}
+
+fn ebml_elem(id: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(id.len() + 4 + body.len());
+    out.extend_from_slice(id);
+    out.extend_from_slice(&ebml_vint_size(body.len()));
+    out.extend_from_slice(body);
+    out
+}
+
+fn build_audio_mkv(
+    codec_id: &str,
+    sample_rate: f32,
+    output_sample_rate: Option<f32>,
+    channels: u8,
+    codec_private: Option<&[u8]>,
+    frames: &[Vec<u8>],
+) -> Vec<u8> {
+    // EBML header
+    let mut ebml_body = Vec::new();
+    ebml_body.extend_from_slice(&ebml_elem(&[0x42, 0x86], &[1]));
+    ebml_body.extend_from_slice(&ebml_elem(&[0x42, 0xF7], &[1]));
+    ebml_body.extend_from_slice(&ebml_elem(&[0x42, 0xF2], &[4]));
+    ebml_body.extend_from_slice(&ebml_elem(&[0x42, 0xF3], &[8]));
+    ebml_body.extend_from_slice(&ebml_elem(&[0x42, 0x82], b"matroska"));
+    ebml_body.extend_from_slice(&ebml_elem(&[0x42, 0x87], &[4]));
+    ebml_body.extend_from_slice(&ebml_elem(&[0x42, 0x85], &[2]));
+    let header = ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &ebml_body);
+
+    // Info: TimestampScale = 1_000_000 ns
+    let info = ebml_elem(
+        &[0x15, 0x49, 0xA9, 0x66],
+        &ebml_elem(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes()),
+    );
+
+    // TrackEntry (Audio)
+    let mut audio_el = Vec::new();
+    audio_el.extend_from_slice(&ebml_elem(&[0xB5], &sample_rate.to_be_bytes()));
+    if let Some(out_sr) = output_sample_rate {
+        audio_el.extend_from_slice(&ebml_elem(&[0x78, 0xB5], &out_sr.to_be_bytes()));
+    }
+    audio_el.extend_from_slice(&ebml_elem(&[0x9F], &[channels]));
+
+    let mut track_entry = Vec::new();
+    track_entry.extend_from_slice(&ebml_elem(&[0xD7], &[1]));
+    track_entry.extend_from_slice(&ebml_elem(&[0x83], &[2])); // TrackType = audio
+    track_entry.extend_from_slice(&ebml_elem(&[0x86], codec_id.as_bytes()));
+    if let Some(priv_bytes) = codec_private {
+        track_entry.extend_from_slice(&ebml_elem(&[0x63, 0xA2], priv_bytes));
+    }
+    track_entry.extend_from_slice(&ebml_elem(&[0xE1], &audio_el));
+    let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &ebml_elem(&[0xAE], &track_entry));
+
+    // Cluster with SimpleBlocks
+    let mut cluster_body = Vec::new();
+    cluster_body.extend_from_slice(&ebml_elem(&[0xE7], &[0]));
+    for (idx, frame) in frames.iter().enumerate() {
+        let pts_ms = ((idx as u64 * 1024 * 1000) / (sample_rate as u64).max(1)) as i16;
+        let mut block = Vec::with_capacity(4 + frame.len());
+        block.push(0x81); // track 1
+        block.extend_from_slice(&pts_ms.to_be_bytes());
+        block.push(0x80); // keyframe, no lacing
+        block.extend_from_slice(frame);
+        cluster_body.extend_from_slice(&ebml_elem(&[0xA3], &block));
+    }
+    let cluster = ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
+
+    let mut seg_body = Vec::new();
+    seg_body.extend_from_slice(&info);
+    seg_body.extend_from_slice(&tracks);
+    seg_body.extend_from_slice(&cluster);
+    let segment = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &seg_body);
+
+    let mut out = header;
+    out.extend_from_slice(&segment);
+    out
+}
+
+fn prepend_fill_element_to_aac_frame(frame: &[u8], fill_payload: &[u8]) -> Vec<u8> {
+    assert!(!fill_payload.is_empty() && fill_payload.len() < 15);
+    let mut bits = Vec::<bool>::with_capacity((frame.len() + fill_payload.len() + 2) * 8);
+    let mut push_bits = |val: u32, count: usize| {
+        for shift in (0..count).rev() {
+            bits.push(((val >> shift) & 1) != 0);
+        }
+    };
+    push_bits(6, 3); // ID_FIL
+    push_bits(fill_payload.len() as u32, 4);
+    for &b in fill_payload {
+        push_bits(u32::from(b), 8);
+    }
+    for &b in frame {
+        push_bits(u32::from(b), 8);
+    }
+    let mut out = vec![0u8; bits.len().div_ceil(8)];
+    for (idx, bit) in bits.into_iter().enumerate() {
+        if bit {
+            out[idx >> 3] |= 1 << (7 - (idx & 7));
+        }
+    }
+    out
+}
+
+fn wrap_adts(frames: &[Vec<u8>], freq_idx: u8, channels: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    for frame in frames {
+        let len = frame.len() + 7;
+        out.extend_from_slice(&[
+            0xFF,
+            0xF1, // MPEG-4, Layer 0, no CRC
+            (1 << 6) | ((freq_idx & 0x0F) << 2) | ((channels >> 2) & 1),
+            ((channels & 3) << 6) | (((len >> 11) as u8) & 3),
+            ((len >> 3) & 0xFF) as u8,
+            (((len & 7) as u8) << 5) | 0x1F,
+            0xFC,
+        ]);
+        out.extend_from_slice(frame);
+    }
+    out
+}
+
+fn tone_db_at(pcm_interleaved: &[f32], channels: usize, sample_rate: f64, freq_hz: f64) -> f64 {
+    let total_frames = pcm_interleaved.len() / channels;
+    let skip = (total_frames / 5).min(2048);
+    let n = total_frames.saturating_sub(skip * 2);
+    assert!(n >= 1024, "too few PCM frames ({total_frames}) for DFT");
+    let mut re = 0.0f64;
+    let mut im = 0.0f64;
+    for i in 0..n {
+        let s = f64::from(pcm_interleaved[(skip + i) * channels]);
+        let phase = std::f64::consts::TAU * freq_hz * (i as f64) / sample_rate;
+        re += s * phase.cos();
+        im -= s * phase.sin();
+    }
+    let mag = 2.0 * (re * re + im * im).sqrt() / (n as f64);
+    20.0 * mag.max(1e-9).log10()
+}
+
+#[test]
+fn he_aac_and_he_aac_ps_rejected_cleanly_while_aac_lc_controls_decode() {
+    let work = WorkDir::new("he-aac-reject");
+
+    // Generate real ffmpeg AAC-LC base tracks (22.05 kHz stereo/mono, 44.1 kHz & 48 kHz controls,
+    // plus AAC Main and H.264+AAC MP4).
+    let base_22k_st = work.path("base_22k_st.m4a");
+    run_ffmpeg(&[
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=22050:duration=0.6",
+        "-ac", "2", "-c:a", "aac", "-b:a", "64k",
+        base_22k_st.to_str().unwrap(),
+    ]);
+    let base_22k_mono = work.path("base_22k_mono.m4a");
+    run_ffmpeg(&[
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=22050:duration=0.6",
+        "-ac", "1", "-c:a", "aac", "-b:a", "32k",
+        base_22k_mono.to_str().unwrap(),
+    ]);
+    let aac_main_m4a = work.path("aac_main_44k.m4a");
+    run_ffmpeg(&[
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.6",
+        "-ac", "2", "-c:a", "aac", "-profile:a", "aac_main", "-b:a", "128k",
+        aac_main_m4a.to_str().unwrap(),
+    ]);
+    let base_22k_mkv = work.path("base_22k_st.mkv");
+    run_ffmpeg(&[
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=22050:duration=0.6",
+        "-ac", "2", "-c:a", "aac", "-b:a", "64k",
+        base_22k_mkv.to_str().unwrap(),
+    ]);
+    let base_video_mp4 = work.path("base_video_22k.mp4");
+    run_ffmpeg(&[
+        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=0.5",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=22050:duration=0.5",
+        "-ac", "2", "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "64k", "-shortest",
+        base_video_mp4.to_str().unwrap(),
+    ]);
+
+    // Extract raw AAC-LC frames from the 22.05 kHz stereo M4A for Matroska and ADTS SBR fixtures.
+    let tracks_22k = mp4::read_tracks(&base_22k_st).unwrap();
+    let audio_22k = tracks_22k.iter().find(|t| t.handler == *b"soun").unwrap();
+    let mut f22 = fs::File::open(&base_22k_st).unwrap();
+    let raw_frames_22k: Vec<Vec<u8>> = (0..audio_22k.sizes.len())
+        .map(|i| mp4::read_sample(&mut f22, audio_22k, i).unwrap())
+        .collect();
+    assert!(!raw_frames_22k.is_empty());
+
+    // 1. Explicit hierarchical HE-AAC (ASC AOT 5: 22.05 kHz core -> 44.1 kHz stereo SBR)
+    let he_aac_aot5_m4a = work.path("he_aac_aot5.m4a");
+    fs::write(
+        &he_aac_aot5_m4a,
+        replace_bytes_exact(
+            &fs::read(&base_22k_st).unwrap(),
+            &[0x13, 0x90, 0x56, 0xe5, 0x00],
+            &[0x2b, 0x92, 0x08, 0x00, 0x00],
+        ),
+    )
+    .unwrap();
+
+    // 2. Explicit hierarchical HE-AAC v2 (ASC AOT 29: 22.05 kHz mono core -> 44.1 kHz stereo PS)
+    let he_aac_aot29_m4a = work.path("he_aac_aot29.m4a");
+    fs::write(
+        &he_aac_aot29_m4a,
+        replace_bytes_exact(
+            &fs::read(&base_22k_mono).unwrap(),
+            &[0x13, 0x88, 0x56, 0xe5, 0x00],
+            &[0xeb, 0x8a, 0x08, 0x00, 0x00],
+        ),
+    )
+    .unwrap();
+
+    // 3. Explicit backward-compatible HE-AAC (ASC AOT 2 + 0x2b7 + extAOT 5 + sbrPresentFlag=1),
+    // including GASpecificConfig extensionFlag=1 (1-bit extensionFlag3 shift before 0x2b7)
+    let he_aac_backcompat_m4a = work.path("he_aac_backcompat.m4a");
+    fs::write(
+        &he_aac_backcompat_m4a,
+        replace_bytes_exact(
+            &fs::read(&base_22k_st).unwrap(),
+            &[0x13, 0x90, 0x56, 0xe5, 0x00],
+            &[0x13, 0x90, 0x56, 0xe5, 0xa0],
+        ),
+    )
+    .unwrap();
+    let he_aac_backcompat_extflag_m4a = work.path("he_aac_backcompat_extflag.m4a");
+    fs::write(
+        &he_aac_backcompat_extflag_m4a,
+        replace_bytes_exact(
+            &fs::read(&base_22k_st).unwrap(),
+            &[0x13, 0x90, 0x56, 0xe5, 0x00],
+            &[0x13, 0x91, 0x2b, 0x72, 0xd0],
+        ),
+    )
+    .unwrap();
+
+    // 4. Matroska A_AAC with AOT 5 and AOT 29 CodecPrivate
+    let he_aac_aot5_mkv = work.path("he_aac_aot5.mkv");
+    fs::write(
+        &he_aac_aot5_mkv,
+        replace_bytes_exact(
+            &fs::read(&base_22k_mkv).unwrap(),
+            &[0x13, 0x90, 0x56, 0xe5, 0x00],
+            &[0x2b, 0x92, 0x08, 0x00, 0x00],
+        ),
+    )
+    .unwrap();
+    let he_aac_aot29_mkv = work.path("he_aac_aot29.mkv");
+    fs::write(
+        &he_aac_aot29_mkv,
+        build_audio_mkv(
+            "A_AAC",
+            22050.0,
+            Some(44100.0),
+            1,
+            Some(&[0xeb, 0x8a, 0x08, 0x00, 0x00]),
+            &raw_frames_22k,
+        ),
+    )
+    .unwrap();
+
+    // 5. Matroska A_AAC/MPEG4/LC/SBR, A_AAC/MPEG2/LC/SBR, A_AAC/MPEG4/MAIN, and OutputSamplingFrequency doubling
+    let he_aac_mpeg4_sbr_mkv = work.path("he_aac_mpeg4_lc_sbr.mkv");
+    fs::write(
+        &he_aac_mpeg4_sbr_mkv,
+        build_audio_mkv(
+            "A_AAC/MPEG4/LC/SBR",
+            22050.0,
+            Some(44100.0),
+            2,
+            None,
+            &raw_frames_22k,
+        ),
+    )
+    .unwrap();
+    let he_aac_mpeg2_sbr_mkv = work.path("he_aac_mpeg2_lc_sbr.mkv");
+    fs::write(
+        &he_aac_mpeg2_sbr_mkv,
+        build_audio_mkv(
+            "A_AAC/MPEG2/LC/SBR",
+            22050.0,
+            Some(44100.0),
+            2,
+            None,
+            &raw_frames_22k,
+        ),
+    )
+    .unwrap();
+    let aac_main_mkv = work.path("aac_main.mkv");
+    fs::write(
+        &aac_main_mkv,
+        build_audio_mkv("A_AAC/MPEG4/MAIN", 44100.0, None, 2, None, &raw_frames_22k),
+    )
+    .unwrap();
+    let he_aac_doubled_sr_mkv = work.path("he_aac_doubled_sr.mkv");
+    fs::write(
+        &he_aac_doubled_sr_mkv,
+        build_audio_mkv("A_AAC", 22050.0, Some(44100.0), 2, None, &raw_frames_22k),
+    )
+    .unwrap();
+    let he_aac_ch_mismatch_mkv = work.path("he_aac_ch_mismatch.mkv");
+    fs::write(
+        &he_aac_ch_mismatch_mkv,
+        build_audio_mkv(
+            "A_AAC",
+            22050.0,
+            None,
+            2,
+            Some(&[0x13, 0x88]),
+            &raw_frames_22k,
+        ),
+    )
+    .unwrap();
+
+    // 6. Implicit SBR in ADTS (EXT_SBR_DATA = 0xD and EXT_SBR_DATA_CRC = 0xE inside ID_FIL)
+    let implicit_sbr_frames: Vec<Vec<u8>> = raw_frames_22k
+        .iter()
+        .map(|pkt| prepend_fill_element_to_aac_frame(pkt, &[0xD0, 0x00]))
+        .collect();
+    let implicit_sbr_adts = work.path("he_aac_implicit_sbr.aac");
+    fs::write(&implicit_sbr_adts, wrap_adts(&implicit_sbr_frames, 7, 2)).unwrap();
+
+    let implicit_sbr_crc_frames: Vec<Vec<u8>> = raw_frames_22k
+        .iter()
+        .map(|pkt| prepend_fill_element_to_aac_frame(pkt, &[0xE0, 0x00, 0x00]))
+        .collect();
+    let implicit_sbr_crc_adts = work.path("he_aac_implicit_sbr_crc.aac");
+    fs::write(&implicit_sbr_crc_adts, wrap_adts(&implicit_sbr_crc_frames, 7, 2)).unwrap();
+
+    // Verify all non-AAC-LC inputs fail cleanly through the compiled CLI with no output file created.
+    for (label, src) in [
+        ("he_aac_aot5_m4a", &he_aac_aot5_m4a),
+        ("he_aac_aot29_m4a", &he_aac_aot29_m4a),
+        ("he_aac_backcompat_m4a", &he_aac_backcompat_m4a),
+        ("he_aac_backcompat_extflag_m4a", &he_aac_backcompat_extflag_m4a),
+        ("he_aac_aot5_mkv", &he_aac_aot5_mkv),
+        ("he_aac_aot29_mkv", &he_aac_aot29_mkv),
+        ("he_aac_mpeg4_lc_sbr_mkv", &he_aac_mpeg4_sbr_mkv),
+        ("he_aac_mpeg2_lc_sbr_mkv", &he_aac_mpeg2_sbr_mkv),
+        ("aac_main_mkv", &aac_main_mkv),
+        ("he_aac_doubled_sr_mkv", &he_aac_doubled_sr_mkv),
+        ("he_aac_ch_mismatch_mkv", &he_aac_ch_mismatch_mkv),
+        ("implicit_sbr_adts", &implicit_sbr_adts),
+        ("implicit_sbr_crc_adts", &implicit_sbr_crc_adts),
+        ("aac_main_m4a", &aac_main_m4a),
+    ] {
+        let out_wav = work.path(&format!("rejected_{label}.wav"));
+        let output = work
+            .bin()
+            .args([
+                "--render-queue",
+                "render",
+                &json!({ "source": src, "output": out_wav }).to_string(),
+            ])
+            .output()
+            .expect("run disc-library");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success(),
+            "{label} must be rejected, but exited 0:\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert!(
+            stderr.contains("Only AAC-LC audio is decodable")
+                || stdout.contains("Only AAC-LC audio is decodable"),
+            "{label} error should state Only AAC-LC audio is decodable; stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            !out_wav.exists(),
+            "{label} must not write an output WAV file on rejection"
+        );
+    }
+
+    // 7. H.264 + HE-AAC AOT 5 MP4 rendered to MP4 and delivered via --pipeline must also reject cleanly.
+    let he_aac_video_mp4 = work.path("he_aac_video.mp4");
+    fs::write(
+        &he_aac_video_mp4,
+        replace_bytes_exact(
+            &fs::read(&base_video_mp4).unwrap(),
+            &[0x13, 0x90, 0x56, 0xe5, 0x00],
+            &[0x2b, 0x92, 0x08, 0x00, 0x00],
+        ),
+    )
+    .unwrap();
+    let rejected_mp4 = work.path("rejected_video.mp4");
+    let out_render_mp4 = work
+        .bin()
+        .args([
+            "--render-queue",
+            "render",
+            &json!({ "source": he_aac_video_mp4, "output": rejected_mp4 }).to_string(),
+        ])
+        .output()
+        .expect("run render mp4");
+    assert!(
+        !out_render_mp4.status.success(),
+        "H.264+HE-AAC MP4 render must fail cleanly"
+    );
+    assert!(
+        !rejected_mp4.exists(),
+        "H.264+HE-AAC MP4 render must not leave an output file"
+    );
+    let rejected_pipe = work.path("rejected_pipeline.mp4");
+    let out_pipe = work
+        .bin()
+        .args([
+            "--pipeline",
+            he_aac_video_mp4.to_str().unwrap(),
+            rejected_pipe.to_str().unwrap(),
+            "archival-master",
+            "--cpu",
+        ])
+        .output()
+        .expect("run pipeline mp4");
+    assert!(
+        !out_pipe.status.success(),
+        "H.264+HE-AAC --pipeline must fail cleanly"
+    );
+    assert!(
+        !rejected_pipe.exists(),
+        "H.264+HE-AAC --pipeline must not leave an output file"
+    );
+
+    // 8. Positive AAC-LC controls: M4A & ADTS (mono + stereo, 44.1 & 48 kHz),
+    // benign EXT_FILL ADTS, Matroska A_AAC & A_AAC/MPEG4/LC, and multi-tone (440 Hz + 9 kHz) fidelity!
+    for (rate, ch) in [(44_100u32, 1usize), (44_100, 2), (48_000, 1), (48_000, 2)] {
+        let m4a = work.path(&format!("ctrl_{rate}_{ch}ch.m4a"));
+        run_ffmpeg(&[
+            "-f", "lavfi", "-i", &format!("sine=frequency=440:sample_rate={rate}:duration=0.6"),
+            "-ac", &ch.to_string(), "-c:a", "aac", "-b:a", "128k",
+            m4a.to_str().unwrap(),
+        ]);
+        let out_m4a_wav = work.path(&format!("ctrl_{rate}_{ch}ch_m4a.wav"));
+        let res_m4a = work.run_cli_json(&[
+            "--render-queue",
+            "render",
+            &json!({ "source": m4a, "output": out_m4a_wav }).to_string(),
+        ]);
+        assert!(res_m4a["frames"].as_u64().unwrap() >= 20_000, "{res_m4a}");
+        let got = ffmpeg_decode_f32_pcm(&out_m4a_wav, ch, rate);
+        let expected = ffmpeg_decode_f32_pcm(&m4a, ch, rate);
+        let corr = best_pcm_correlation(&got, &expected, 4096);
+        assert!(corr >= 0.90, "M4A AAC-LC {rate}Hz {ch}ch corr={corr:.4}");
+
+        let adts = work.path(&format!("ctrl_{rate}_{ch}ch.aac"));
+        run_ffmpeg(&[
+            "-f", "lavfi", "-i", &format!("sine=frequency=440:sample_rate={rate}:duration=0.6"),
+            "-ac", &ch.to_string(), "-c:a", "aac", "-b:a", "128k", "-f", "adts",
+            adts.to_str().unwrap(),
+        ]);
+        let out_adts_wav = work.path(&format!("ctrl_{rate}_{ch}ch_adts.wav"));
+        let res_adts = work.run_cli_json(&[
+            "--render-queue",
+            "render",
+            &json!({ "source": adts, "output": out_adts_wav }).to_string(),
+        ]);
+        assert!(res_adts["frames"].as_u64().unwrap() >= 20_000, "{res_adts}");
+        let got_adts = ffmpeg_decode_f32_pcm(&out_adts_wav, ch, rate);
+        let exp_adts = ffmpeg_decode_f32_pcm(&adts, ch, rate);
+        let corr_adts = best_pcm_correlation(&got_adts, &exp_adts, 4096);
+        assert!(
+            corr_adts >= 0.90,
+            "ADTS AAC-LC {rate}Hz {ch}ch corr={corr_adts:.4}"
+        );
+    }
+
+    // Benign EXT_FILL (0x0) fill element in ADTS AAC-LC must still decode cleanly.
+    let benign_fill_frames: Vec<Vec<u8>> = raw_frames_22k
+        .iter()
+        .map(|pkt| prepend_fill_element_to_aac_frame(pkt, &[0x00, 0x00]))
+        .collect();
+    let benign_fill_adts = work.path("aac_lc_benign_fill.aac");
+    fs::write(&benign_fill_adts, wrap_adts(&benign_fill_frames, 7, 2)).unwrap();
+    let out_benign = work.path("aac_lc_benign_fill.wav");
+    let res_benign = work.run_cli_json(&[
+        "--render-queue",
+        "render",
+        &json!({ "source": benign_fill_adts, "output": out_benign }).to_string(),
+    ]);
+    assert!(res_benign["frames"].as_u64().unwrap() >= 10_000, "{res_benign}");
+
+    // Matroska A_AAC (with sbrPresentFlag=0 CodecPrivate) and legacy A_AAC/MPEG4/LC controls must succeed.
+    let out_mkv_a_aac = work.path("ctrl_mkv_a_aac.wav");
+    let res_mkv_a_aac = work.run_cli_json(&[
+        "--render-queue",
+        "render",
+        &json!({ "source": base_22k_mkv, "output": out_mkv_a_aac }).to_string(),
+    ]);
+    assert!(res_mkv_a_aac["frames"].as_u64().unwrap() >= 10_000, "{res_mkv_a_aac}");
+
+    let mkv_mpeg4_lc = work.path("ctrl_mkv_mpeg4_lc.mkv");
+    fs::write(
+        &mkv_mpeg4_lc,
+        build_audio_mkv("A_AAC/MPEG4/LC", 22050.0, None, 2, None, &raw_frames_22k),
+    )
+    .unwrap();
+    let out_mkv_lc = work.path("ctrl_mkv_mpeg4_lc.wav");
+    let res_mkv_lc = work.run_cli_json(&[
+        "--render-queue",
+        "render",
+        &json!({ "source": mkv_mpeg4_lc, "output": out_mkv_lc }).to_string(),
+    ]);
+    assert!(res_mkv_lc["frames"].as_u64().unwrap() >= 10_000, "{res_mkv_lc}");
+
+    // Multi-tone 44.1 kHz stereo AAC-LC control (440 Hz + 9 kHz): both tones strongly retained.
+    let multitone_m4a = work.path("multitone_aac_lc_44k.m4a");
+    run_ffmpeg(&[
+        "-f", "lavfi", "-i", "aevalsrc=0.25*sin(2*PI*440*t)+0.25*sin(2*PI*9000*t):s=44100:d=0.8:c=stereo",
+        "-c:a", "aac", "-b:a", "192k",
+        multitone_m4a.to_str().unwrap(),
+    ]);
+    let out_mt_wav = work.path("multitone_aac_lc_44k.wav");
+    let res_mt = work.run_cli_json(&[
+        "--render-queue",
+        "render",
+        &json!({ "source": multitone_m4a, "output": out_mt_wav }).to_string(),
+    ]);
+    assert!(res_mt["frames"].as_u64().unwrap() >= 30_000, "{res_mt}");
+    let mt_pcm = ffmpeg_decode_f32_pcm(&out_mt_wav, 2, 44_100);
+    let db_440 = tone_db_at(&mt_pcm, 2, 44_100.0, 440.0);
+    let db_9k = tone_db_at(&mt_pcm, 2, 44_100.0, 9_000.0);
+    let db_noise = tone_db_at(&mt_pcm, 2, 44_100.0, 3_500.0);
+    assert!(
+        db_440 > db_noise + 35.0 && db_9k > db_noise + 35.0,
+        "AAC-LC multi-tone control must retain both 440 Hz ({db_440:.1} dB) and 9 kHz ({db_9k:.1} dB) well above floor ({db_noise:.1} dB)"
+    );
+}
