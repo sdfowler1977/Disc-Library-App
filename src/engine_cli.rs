@@ -2703,7 +2703,10 @@ pub fn help() -> String {
         "Disc Library\n\
          --drives | --scan ROOT | --probe FILE | --import SOURCE MOVIES\n\
          --convert INPUT OUTPUT.mp4 [--bitrate-kbps K] | --transcode INPUT OUTPUT.mp4 [--bitrate-kbps K]\n\
-         Convert AVC and intra HEVC MP4, AVC TS/M2TS, MPEG-4 AVI and intra WMV or VC-1 ASF. Probe BK2.\n\
+         Probe supported MP4, TS/M2TS, AVI, ASF, MPEG, Matroska and legacy video headers (including BIK/KB2).\n\
+         Convert AVC/HEVC MP4, AVC TS/M2TS, WMV/VC-1 ASF, MPEG-4 AVI and Bink video with DCT audio to MP4 (AVC).\n\
+         Available audio tracks depend on the source codec.\n\
+         --bitrate-kbps K overrides the configured movie bitrate for this conversion.\n\
          --settings-set movie.bitrate_kbps=K sets the default movie bitrate.\n\
          --dvd-nav ROOT | --dvd-nav --menu ROOT OUTPUT.png [selected|activated|plain] [BUTTON] [MILLIS] [TITLE_SET] [MENU]\n\
          --dvd-nav --subpicture PACKET PALETTE OUTPUT\n\

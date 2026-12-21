@@ -193,8 +193,13 @@ pub fn cli(a: &[String]) -> R<String> {
  },
  "--probe" | "probe"=>{
      let path=Path::new(arg(2)?);
-     if let Ok(value) = crate::movie::probe(path) {
-         return Ok(value.to_string());
+     match crate::movie::probe(path) {
+         Ok(value) => return Ok(value.to_string()),
+         Err(error) if matches!(crate::media_pipeline::source::detect(path),
+             Ok(crate::media_pipeline::source::SourceKind::Legacy(
+                 crate::media_pipeline::legacy::Legacy::Bink1 |
+                 crate::media_pipeline::legacy::Legacy::Bink2))) => return Err(error),
+         Err(_) => {},
      }
      match media::probe(path){
          Ok(info)=>Ok(format!("{info:?}")),

@@ -13,9 +13,18 @@ pub(super) struct Models {
 }
 impl Models {
     pub(super) fn new(qp: i32) -> Self {
+        Self::for_slice(qp, 2)
+    }
+
+    pub(super) fn for_slice(qp: i32, slice_type: u32) -> Self {
+        let kind = match slice_type {
+            0 => 160,
+            1 => 185,
+            _ => 200,
+        };
         Self {
             merge: cabac::Context::new(153, qp),
-            kind: cabac::Context::new(200, qp),
+            kind: cabac::Context::new(kind, qp),
         }
     }
 }
@@ -148,6 +157,131 @@ fn beta(q: i32) -> i32 {
         0..=15 => 0,
         16..=28 => q - 10,
         _ => 2 * q - 38,
+    }
+}
+/// Deblocking properties of one 4x4 luma region. Identifiers are stable within
+/// each transform or prediction unit and differ across their boundaries.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Block {
+    pub(super) qp: i32,
+    pub(super) intra: bool,
+    pub(super) residual: bool,
+    pub(super) refs: [Option<Reference>; 2],
+    pub(super) transform_id: u32,
+    pub(super) prediction_id: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Reference {
+    pub(super) poc: i32,
+    /// Quarter-luma-sample units.
+    pub(super) mv_x: i32,
+    pub(super) mv_y: i32,
+}
+
+fn motion_difference(p: Block, q: Block) -> bool {
+    let count_p = p.refs.iter().flatten().count();
+    let count_q = q.refs.iter().flatten().count();
+    if count_p != count_q { return true; }
+    let far = |a: Reference, b: Reference| {
+        a.poc != b.poc
+            || (i64::from(a.mv_x) - i64::from(b.mv_x)).abs() >= 4
+            || (i64::from(a.mv_y) - i64::from(b.mv_y)).abs() >= 4
+    };
+    match count_p {
+        0 => false,
+        1 => far(p.refs.into_iter().flatten().next().unwrap(),
+                 q.refs.into_iter().flatten().next().unwrap()),
+        _ => {
+            let [Some(p0), Some(p1)] = p.refs else { return true; };
+            let [Some(q0), Some(q1)] = q.refs else { return true; };
+            if p0.poc == p1.poc && q0.poc == q1.poc {
+                (far(p0, q0) || far(p1, q1)) && (far(p0, q1) || far(p1, q0))
+            } else if p0.poc == q0.poc && p1.poc == q1.poc {
+                far(p0, q0) || far(p1, q1)
+            } else if p0.poc == q1.poc && p1.poc == q0.poc {
+                far(p0, q1) || far(p1, q0)
+            } else { true }
+        }
+    }
+}
+
+fn strength(p: Block, q: Block) -> i32 {
+    if p.transform_id == q.transform_id && p.prediction_id == q.prediction_id {
+        return 0;
+    }
+    if p.intra || q.intra {
+        return 2;
+    }
+    if p.transform_id != q.transform_id && (p.residual || q.residual) {
+        return 1;
+    }
+    if motion_difference(p, q) { 1 } else { 0 }
+}
+
+fn chroma_qp(qp: i32) -> i32 {
+    let q = qp.clamp(0, 57);
+    if q < 30 { q } else if q > 43 { q - 6 } else {
+        [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37][(q - 30) as usize]
+    }
+}
+
+/// Filter all eligible 8-sample luma-grid boundaries independently of CTU size.
+/// `blocks` is a raster grid of 4x4 luma regions, including inter prediction
+/// and transform boundaries. Call before sample-adaptive offsets.
+pub(super) fn deblock_grid(
+    plane: &mut [u8], width: usize, blocks: &[Block],
+    beta_offset: i32, tc_offset: i32, chroma: bool, chroma_qp_offset: i32,
+) {
+    if width == 0 || plane.len() % width != 0 { return; }
+    let height = plane.len() / width;
+    let scale = if chroma { 2 } else { 1 };
+    let luma_width = width * scale;
+    let luma_height = height * scale;
+    if luma_width % 4 != 0 || luma_height % 4 != 0
+        || blocks.len() != (luma_width / 4) * (luma_height / 4) { return; }
+    let stride = luma_width / 4;
+    for vertical in [true, false] {
+        // Chroma filtering requires bS=2 and an 8-sample chroma boundary.
+        let edge_step = 8;
+        let extent = if vertical { width } else { height };
+        let run = if vertical { height } else { width };
+        for edge in (edge_step..extent).step_by(edge_step) {
+            for along in (0..run).step_by(4) {
+                if along + 4 > run || edge < 4 || edge + 4 > extent { continue; }
+                let (x, y) = if vertical { (edge, along) } else { (along, edge) };
+                let lx = x * scale;
+                let ly = y * scale;
+                let qi = (ly / 4) * stride + lx / 4;
+                let pi = if vertical { qi - 1 } else { qi - stride };
+                let p = blocks[pi];
+                let q = blocks[qi];
+                let bs = strength(p, q);
+                if bs == 0 || (chroma && bs != 2) { continue; }
+                let qp = (p.qp + q.qp + 1) >> 1;
+                let b = beta((qp + 2 * beta_offset).clamp(0, 51));
+                let tc_qp = if chroma { chroma_qp(qp + chroma_qp_offset) } else { qp };
+                let tc = TC[(tc_qp + 2 * (bs - 1) + 2 * tc_offset).clamp(0, 53) as usize];
+                if tc == 0 { continue; }
+                let at = y * width + x;
+                let step = if vertical { 1 } else { width };
+                let direction = if vertical { width } else { 1 };
+                if chroma {
+                    for k in 0..4 {
+                        let at = at + k * direction;
+                        let p0 = i32::from(plane[at - step]);
+                        let p1 = i32::from(plane[at - 2 * step]);
+                        let q0 = i32::from(plane[at]);
+                        let q1 = i32::from(plane[at + step]);
+                        let d = ((4 * (q0 - p0) + p1 - q1 + 4) >> 3).clamp(-tc, tc);
+                        plane[at - step] = (p0 + d).clamp(0, 255) as u8;
+                        plane[at] = (q0 - d).clamp(0, 255) as u8;
+                    }
+                } else {
+                    luma(plane, at, step, direction, b, tc);
+                }
+            }
+        }
     }
 }
 fn samples(p: &[u8], at: usize, step: usize) -> ([i32; 4], [i32; 4]) {

@@ -5,7 +5,7 @@
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
   "controls": {
-    "movie_file": {"label":"Movie file","actions":["probe","convert"],"fields":["source:path","output:path","bitrate_kbps:uint"]},
+    "movie_file": {"label":"Movie file","actions":["probe","convert"],"fields":["source:path","output:path","bitrate_kbps:uint"],"probe_hint":"Probe MP4, TS/M2TS, AVI, ASF, MPEG, Matroska and legacy video headers.","source_hint":"Convert AVC/HEVC MP4, AVC TS/M2TS, WMV/VC-1 ASF, MPEG-4 AVI, Bink DCT to MP4 (AVC).","output_hint":"MP4 output uses AVC video. Available audio tracks depend on the source codec."},
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
     "capture_playbooks": {"label":"Capture playbook","fields":["source:path","output:path","text_file:path"]},

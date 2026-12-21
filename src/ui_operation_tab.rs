@@ -82,6 +82,11 @@ fn movie_summary(value: &OperationValue) -> String {
     }
     if let Some(audio) = value["output_audio"].as_array().or_else(|| value["audio"].as_array()) {
         let codecs: Vec<_> = audio.iter().map(|track| {
+            if let Some(rate) = track["sample_rate"].as_u64() {
+                return format!("{} {} ch · {} Hz",
+                    track["codec"].as_str().unwrap_or("Bink audio"),
+                    track["channels"].as_u64().unwrap_or(0), rate);
+            }
             let codec = match track["codec"].as_str() {
                 Some("mp4a") => "AAC",
                 Some(name) => name,
@@ -1221,7 +1226,9 @@ impl App {
             140,
             width - 48,
             if self.operation.kind == "movie_file" {
-                "MP4 (AVC or intra HEVC), TS or M2TS (AVC), AVI (MPEG-4), ASF (intra WMV or VC-1). Probe only for BK2."
+                operation_widget()["controls"]["movie_file"][if self.operation.action == "probe" { "probe_hint" } else { "source_hint" }]
+                    .as_str()
+                    .unwrap_or("Probe movie files. Convert supported video to MP4.")
             } else {
                 "Choose an operation. Run it now or add a step for the next render or recording."
             },

@@ -229,10 +229,20 @@ fn read_mp4_clock(path: &Path, decode_sound: bool, capture_timing: bool) -> Resu
             }
             let (rate, channels) = aac_format(track.audio_specific_config)?;
             let pcm = crate::media_pipeline::decode_audio(&samples, usize::from(channels))?;
+            let start = u128::from(track.media_start) * u128::from(rate)
+                / u128::from(track.timescale.max(1));
+            let end = u128::from(track.duration_ticks) * u128::from(rate)
+                / u128::from(track.timescale.max(1));
+            let decoded_frames = pcm.len() / usize::from(channels);
+            let start = usize::try_from(start).map_err(|_| "Audio edit start exceeds addressable memory")?;
+            let end = usize::try_from(end).map_err(|_| "Audio edit end exceeds addressable memory")?;
+            if start > end || end > decoded_frames {
+                return Err("Audio edit exceeds the decoded soundtrack".into());
+            }
             Soundtrack::new(
                 rate,
                 usize::from(channels),
-                pcm,
+                pcm[start * usize::from(channels)..end * usize::from(channels)].to_vec(),
             )
         } else {
             return Err(format!(
@@ -742,6 +752,9 @@ pub(crate) fn write_with_audio_timed(
         return Err("Video output must be MP4".into());
     }
     for sound in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
+        if sound.samples.is_empty() {
+            return Err("A declared soundtrack has no samples".into());
+        }
         if !matches!(sound.channels, 1 | 2 | 6)
             || sound.sample_rate == 0
             || sound.samples.len() % sound.channels != 0
@@ -766,15 +779,17 @@ pub(crate) fn write_with_audio_timed(
     writer.set_video_config(encoder.avcc_record());
     let mut audio_encoders = Vec::new();
     for track in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
-        let rate = if matches!(
-            track.sample_rate,
-            32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
-        ) {
+        // The owned long-window scalefactor layout covers these two rates.
+        // Other PCM rates are resampled before AAC encoding.
+        let rate = if matches!(track.sample_rate, 44_100 | 48_000) {
             track.sample_rate
         } else {
             48_000
         };
-        let enc = AacEncoder::new(rate, track.channels as u16, bitrate_kbps / 8);
+        // AAC-LC permits at most 6144 bits per channel in one 1024-sample frame.
+        let channel_budget_kbps = u64::from(rate) * track.channels as u64 * 6 / 1000;
+        let audio_bitrate = (bitrate_kbps / 8).min(channel_budget_kbps as u32);
+        let enc = AacEncoder::new(rate, track.channels as u16, audio_bitrate);
         let index = writer.add_audio(AudioTrackSpec::aac(
             &track.name,
             track.language,
@@ -791,6 +806,14 @@ pub(crate) fn write_with_audio_timed(
         for track in tracks {
             let index = writer.add_audio(track.spec.clone());
             writer.set_audio_media_start(index, track.media_start)?;
+            let media_duration = track.durations.iter().try_fold(0u64, |sum, duration| {
+                sum.checked_add(u64::from(*duration))
+            }).ok_or("Audio duration exceeds the media clock")?;
+            if media_duration <= track.media_start || track.samples.is_empty()
+                || track.samples.len() != track.durations.len() {
+                return Err("The compressed soundtrack has invalid presentation timing".into());
+            }
+            writer.set_audio_edit_duration(index, media_duration - track.media_start)?;
         }
     }
     let mut display_tick = 0u64;
@@ -825,13 +848,32 @@ pub(crate) fn write_with_audio_timed(
                 enc.sample_rate,
             );
         }
+        let source_frames = pcm.len() / sound.channels;
+        let source_frames = u64::try_from(source_frames)
+            .map_err(|_| "The soundtrack length exceeds the media clock")?;
         let frame_len = 1024 * sound.channels;
-        if pcm.len() % frame_len != 0 {
-            pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
-        }
-        for sample in enc.encode_pcm(&pcm, 0) {
-            writer.set_audio_frame_samples(*track, sample.samples_per_channel as u32);
-            writer.write_audio_sample(*track, &sample.data)?;
+        let padded_len = pcm.len().checked_next_multiple_of(frame_len)
+            .ok_or("The soundtrack length exceeds addressable memory")?;
+        pcm.resize(padded_len, 0);
+        // The first transform frame is priming. A final zero frame drains the
+        // previous PCM frame, including samples at the end of the soundtrack.
+        let drained_len = pcm.len().checked_add(frame_len)
+            .ok_or("The soundtrack length exceeds addressable memory")?;
+        pcm.resize(drained_len, 0);
+        writer.set_audio_media_start(*track, 1024)?;
+        writer.set_audio_edit_duration(*track, source_frames)?;
+        let mut stream = AacPcmStream::new(AacEncoder::new(
+            enc.sample_rate, enc.channels, enc.bitrate_kbps,
+        ));
+        let frames = stream.push(&pcm);
+        let last_frame = frames.len() - 1;
+        for (index, sample) in frames.into_iter().enumerate() {
+            let duration = if index == last_frame {
+                ((source_frames - 1) % 1024 + 1) as u32
+            } else {
+                sample.samples_per_channel as u32
+            };
+            writer.write_audio_sample_with_duration(*track, &sample.data, duration)?;
         }
     }
     if let Some(tracks) = compressed {

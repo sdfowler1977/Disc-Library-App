@@ -113,6 +113,7 @@ fn movie_controls_probe_and_convert_on_canvas() {
         ("pictures.avi", "AVI"),
         ("high.mp4", "MP4"),
         ("complex.mp4", "HEVC"),
+        ("main.mp4", "HEVC"),
     ] {
         let sample = root.join("bloat/samples").join(name);
         if sample.is_file() {
@@ -126,7 +127,14 @@ fn movie_controls_probe_and_convert_on_canvas() {
             );
             if matches!(
                 name,
-                "transport.m2ts" | "pictures.avi" | "complex.mp4" | "high.mp4" | "tagged.wmv" | "keys.wmv"
+                "transport.m2ts"
+                    | "pictures.avi"
+                    | "complex.mp4"
+                    | "main.mp4"
+                    | "high.mp4"
+                    | "tagged.wmv"
+                    | "video.wmv"
+                    | "keys.wmv"
             ) {
                 let target = output_dir.join(format!("conversion-{stamp}-{name}.mp4"));
                 app.action("op:action:convert").unwrap();
@@ -138,5 +146,53 @@ fn movie_controls_probe_and_convert_on_canvas() {
                 assert_eq!(info["audio"].as_array().unwrap().len(), 2);
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "Converts the complete recorded Bink movie through the UI"]
+fn bink_movie_converts_on_canvas() {
+    use super::*;
+    let _lock = crate::overrides::test_env_lock();
+    let _data = crate::overrides::TestDataDir::new("bink-ui");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = root.join("bloat/samples/animation.bk2");
+    let output_dir = root.join("bloat/ui");
+    std::fs::create_dir_all(&output_dir).unwrap();
+    let output = output_dir.join(format!("animation-{}.mp4", crate::queue::id()));
+    let mut app = App::new(start(true));
+    let mut canvas = Canvas::new(1200, 750);
+    app.action("operations_page").unwrap();
+    app.action("op:kind:movie_file").unwrap();
+    app.action("op:action:probe").unwrap();
+    app.operation.source = source.to_string_lossy().into_owned();
+    execute_bink(&mut app, &mut canvas);
+    assert!(
+        app.operation.result.contains("BINK"),
+        "{}",
+        app.operation.result
+    );
+    app.action("op:action:convert").unwrap();
+    app.operation.output = output.to_string_lossy().into_owned();
+    execute_bink(&mut app, &mut canvas);
+    assert!(output.is_file(), "{}", app.operation.result);
+    assert!(
+        app.operation.result.contains("Saved"),
+        "{}",
+        app.operation.result
+    );
+    let info = crate::movie::probe(&output).unwrap();
+    assert_eq!(info["samples"], 490);
+    assert_eq!(info["audio"].as_array().unwrap().len(), 1);
+    assert_eq!(info["audio"][0]["default"], true);
+}
+
+fn execute_bink(app: &mut App, canvas: &mut Canvas) {
+    app.action("op:execute").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+    while app.operation.running {
+        assert!(std::time::Instant::now() < deadline, "{}", app.operation.result);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        app.draw(canvas);
     }
 }

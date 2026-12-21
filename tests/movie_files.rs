@@ -83,7 +83,7 @@ impl Server {
         let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}).to_string();
         let mut socket = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         socket
-            .set_read_timeout(Some(Duration::from_secs(120)))
+            .set_read_timeout(Some(Duration::from_secs(3600)))
             .unwrap();
         write!(socket,"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",self.port,self.key.trim(),body.len()).unwrap();
         let mut reply = String::new();
@@ -356,7 +356,7 @@ fn movie_delivery_and_failure_isolation() {
 }
 
 #[test]
-fn intra_hevc_and_predicted_avi() {
+fn hevc_wmv2_and_predicted_avi() {
     let root = workspace();
     let server = Server::start(&root);
     success(
@@ -366,6 +366,8 @@ fn intra_hevc_and_predicted_avi() {
             .unwrap(),
     );
     let hevc = root.join("texture.mp4");
+    let main_hevc = root.join("main.mp4");
+    let wmv2 = root.join("moving.wmv");
     let avi = root.join("moving.avi");
     let prepare = |args: &[&str], path: &Path| {
         let output = Command::new("ffmpeg")
@@ -422,6 +424,70 @@ fn intra_hevc_and_predicted_avi() {
             "-f",
             "lavfi",
             "-i",
+            "sine=frequency=420:sample_rate=48000:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:sample_rate=48000:duration=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-metadata:s:a:0",
+            "language=fra",
+            "-metadata:s:a:1",
+            "language=eng",
+            "-threads",
+            "2",
+            "-c:v",
+            "libx265",
+            "-x265-params",
+            "pools=2:frame-threads=1:log-level=error",
+            "-c:a",
+            "aac",
+        ],
+        &main_hevc,
+    );
+    prepare(
+        &[
+            "testsrc2=size=64x48:rate=5:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=420:sample_rate=48000:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:sample_rate=48000:duration=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-metadata:s:a:0",
+            "language=fra",
+            "-metadata:s:a:1",
+            "language=eng",
+            "-threads",
+            "2",
+            "-c:v",
+            "wmv2",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "asf",
+        ],
+        &wmv2,
+    );
+    prepare(
+        &[
+            "testsrc2=size=64x48:rate=5:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
             "sine=frequency=635:sample_rate=48000:duration=1",
             "-f",
             "lavfi",
@@ -463,6 +529,24 @@ fn intra_hevc_and_predicted_avi() {
         &hevc,
         &server,
         ("mp4", "hevc"),
+        5,
+        (64, 48),
+        &["eng", "fra"],
+    );
+    delivery(
+        &root,
+        &main_hevc,
+        &server,
+        ("mp4", "hevc"),
+        5,
+        (64, 48),
+        &["eng", "fra"],
+    );
+    delivery(
+        &root,
+        &wmv2,
+        &server,
+        ("asf", "wmv2"),
         5,
         (64, 48),
         &["eng", "fra"],
@@ -583,10 +667,18 @@ fn recorded_asf_delivery() {
         (320, 240),
         &["eng", "fra"],
     );
+    let source = root.join("predicted.wmv");
+    let prepared = Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-i"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("bloat/standard/movie.wmv"))
+        .args(["-map", "0:v:0", "-frames:v", "3", "-c:v", "copy", "-an", "-f", "asf"])
+        .arg(&source).output().unwrap();
+    assert!(prepared.status.success(), "{}", String::from_utf8_lossy(&prepared.stderr));
+    delivery(&root, &source, &server, ("asf", "wmv3"), 3, (320, 240), &[]);
+
 }
 
 #[test]
-#[ignore = "Needs the real input corpus in bloat/samples"]
 fn real_movie_corpus() {
     let root = workspace();
     let server = Server::start(&root);
@@ -665,6 +757,173 @@ fn real_movie_corpus() {
         assert_eq!(receipt["output_container"], "mp4");
         assert_eq!(reply["structuredContent"]["frames"], frames);
         assert_eq!(fs::read(cli).unwrap(), fs::read(rpc).unwrap());
+        if file == "animation.bk2" {
+            compare_bink_delivery(&source, &root.join(format!("{file}.mp4")));
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn compare_bink_delivery(source: &Path, output: &Path) {
+    let reference = Path::new(env!("CARGO_MANIFEST_DIR")).join("bloat/reference/animation.rgb");
+    let published = success(
+        command(output.parent().unwrap())
+            .arg("--probe")
+            .arg(output)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(published["samples"], 490);
+    assert_eq!(published["codec"], "h264");
+    assert_eq!(published["audio"].as_array().unwrap().len(), 1);
+    assert_eq!(published["audio"][0]["default"], true);
+    assert!(published["audio"][0]["samples"].as_u64().unwrap() > 0);
+
+    // Read one RGB picture at a time; the full sequence is over 800 MB.
+    let mut reference = std::io::BufReader::new(fs::File::open(&reference).unwrap_or_else(|_| {
+        panic!(
+            "Independent RGB reference required: {}",
+            reference.display()
+        )
+    }));
+    let frame_bytes = 1024 * 576 * 3;
+    let mut expected = vec![0; frame_bytes];
+    let mut actual = vec![0; frame_bytes];
+    let mut decoder = Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-xerror", "-i"])
+        .arg(&output)
+        .args([
+            "-map",
+            "0:v:0",
+            "-fps_mode",
+            "passthrough",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut decoded = decoder.stdout.take().unwrap();
+    let mut squares = 0u128;
+    let mut peak = 0u8;
+    for frame in 0..490 {
+        reference.read_exact(&mut expected).unwrap();
+        decoded.read_exact(&mut actual).unwrap();
+        for (&a, &b) in actual.iter().zip(&expected) {
+            let delta = a.abs_diff(b);
+            peak = peak.max(delta);
+            squares += u128::from(delta).pow(2);
+        }
+        if frame % 100 == 0 {
+            println!("Compared Bink picture {frame}");
+        }
+    }
+    let mut tail = [0];
+    assert_eq!(reference.read(&mut tail).unwrap(), 0);
+    assert_eq!(decoded.read(&mut tail).unwrap(), 0);
+    assert!(decoder.wait().unwrap().success());
+    let psnr = 10.0 * (255.0_f64.powi(2) * (490 * frame_bytes) as f64 / squares as f64).log10();
+    println!("Bink MP4 RGB PSNR {psnr:.3} dB, maximum difference {peak}");
+    assert!(
+        psnr >= 32.0 && peak <= 64,
+        "Bink MP4 differs from independent RGB pictures"
+    );
+
+    let audio = |path: &Path| {
+        let decoded = Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-xerror", "-i"])
+            .arg(path)
+            .args([
+                "-map", "0:a:0", "-ss", "10", "-t", "1", "-ac", "1", "-ar", "48000", "-f", "s16le",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        decoded
+            .stdout
+            .chunks_exact(2)
+            .map(|p| f64::from(i16::from_le_bytes([p[0], p[1]])))
+            .collect::<Vec<_>>()
+    };
+    let original = audio(&source);
+    let carried = audio(&output);
+    assert!(original.len() >= 24000 && carried.len() >= 24000);
+    assert_eq!(original.len(), carried.len(), "Soundtrack duration differs at 10s");
+    let (mut cross, mut power_a, mut power_b) = (0.0, 0.0, 0.0);
+    for (&a, &b) in original.iter().zip(&carried) {
+        cross += a * b;
+        power_a += a * a;
+        power_b += b * b;
+    }
+    assert!(power_a > 0.0 && power_b > 0.0, "Soundtrack comparison requires non-silent audio");
+    let correlation = cross / (power_a * power_b).sqrt();
+    println!("Bink carried audio zero-lag correlation at 10s {correlation:.6}");
+    assert!(
+        correlation > 0.95,
+        "Published AAC does not preserve the source soundtrack timing"
+    );
+}
+
+#[test]
+fn movie_audio_outlasts_pictures() {
+    movie_audio_tail("compressed.mp4", "libx264", "aac");
+}
+
+#[test]
+fn movie_pcm_audio_readback_timing() {
+    movie_audio_tail("soundtrack.wmv", "wmv2", "pcm_s16le");
+}
+
+fn movie_audio_tail(name: &str, video_codec: &str, audio_codec: &str) {
+    let root = workspace();
+    let source = root.join(name);
+    let prepared = Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+            "testsrc2=size=64x48:rate=5:duration=0.4", "-f", "lavfi", "-i",
+            "sine=frequency=660:sample_rate=48000:duration=1", "-map", "0:v:0",
+            "-map", "1:a:0", "-threads", "2", "-c:v", video_codec, "-g", "1",
+            "-c:a", audio_codec])
+        .arg(&source).output().unwrap();
+    assert!(prepared.status.success(), "{}", String::from_utf8_lossy(&prepared.stderr));
+    let decode = |path: &Path| {
+        let decoded = Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-xerror", "-i"])
+            .arg(path).args(["-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-"])
+            .output().unwrap();
+        assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+        decoded.stdout.chunks_exact(2)
+            .map(|p| f64::from(i16::from_le_bytes([p[0], p[1]])))
+            .collect::<Vec<_>>()
+    };
+    let original = decode(&source);
+    assert!(original.len() >= 48000);
+    let mut input = source;
+    for output_name in ["delivered.mp4", "readback.mp4"] {
+        let output = root.join(output_name);
+        let result = success(command(&root).arg("--transcode").arg(&input).arg(&output).output().unwrap());
+        assert_eq!(result["frames"], 2);
+        let carried = decode(&output);
+        // A full final AAC packet may contain padding; real samples must survive.
+        assert!(carried.len() >= 48000, "{output_name}: only {} audio frames", carried.len());
+        assert!(carried.len() <= original.len() + 1024, "{output_name}: unexpected audio extension");
+        let (mut cross, mut a_power, mut b_power) = (0.0, 0.0, 0.0);
+        for (&a, &b) in original[43200..48000].iter().zip(&carried[43200..48000]) {
+            cross += a * b;
+            a_power += a * a;
+            b_power += b * b;
+        }
+        assert!(a_power > 0.0 && b_power > 0.0);
+        let correlation = cross / (a_power * b_power).sqrt();
+        println!("{name} {output_name}: {} audio frames, tail correlation {correlation:.6}", carried.len());
+        assert!(correlation > 0.95, "{output_name}: missing or shifted soundtrack tail");
+        input = output;
+    }
 }

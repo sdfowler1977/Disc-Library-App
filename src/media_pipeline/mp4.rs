@@ -83,6 +83,7 @@ struct AudioState {
     sizes: Vec<u32>,
     durations: Vec<u32>,
     media_start: u64,
+    edit_duration_ms: Option<u32>,
     samples_per_channel: u32,
     header: Vec<u8>,
     len_rel: u64,
@@ -241,6 +242,7 @@ impl Mp4Writer {
             sizes: Vec::new(),
             durations: Vec::new(),
             media_start: 0,
+            edit_duration_ms: None,
             samples_per_channel: 0,
             header: Vec::new(),
             len_rel: 0,
@@ -312,6 +314,22 @@ impl Mp4Writer {
             return Err("Audio start exceeds the media clock".into());
         }
         state.media_start = ticks;
+        Ok(())
+    }
+
+    /// Set the presented PCM length in audio sample ticks after encoder priming.
+    pub fn set_audio_edit_duration(&mut self, track: usize, ticks: u64) -> R<()> {
+        let state = self.audio.get_mut(track).ok_or("Unknown audio track")?;
+        if ticks == 0 || ticks > i64::MAX as u64 {
+            return Err("Audio presentation duration exceeds the media clock".into());
+        }
+        let rate = u128::from(state.spec.sample_rate);
+        if rate == 0 {
+            return Err("Audio sample rate is zero".into());
+        }
+        let millis = (u128::from(ticks) * 1000).div_ceil(rate);
+        state.edit_duration_ms = Some(u32::try_from(millis)
+            .map_err(|_| "Audio presentation duration exceeds the movie clock")?);
         Ok(())
     }
 
@@ -556,7 +574,9 @@ impl Mp4Writer {
     }
 
     fn build_moov(&self, order: &[usize], audio_offsets: &[u64], video_offset: u64, use_co64: bool) -> Vec<u8> {
-        let movie_dur_ms = self.picture_duration_ms().saturating_add(self.video.delay_ms);
+        let video_dur_ms = self.picture_duration_ms().saturating_add(self.video.delay_ms);
+        let movie_dur_ms = self.audio.iter().filter_map(|state| state.edit_duration_ms)
+            .max().unwrap_or(0).max(video_dur_ms);
         let next_track_id = (2 + order.len()) as u32;
 
         let mut mvhd_body = Vec::with_capacity(96);
@@ -574,7 +594,7 @@ impl Mp4Writer {
 
         let mut moov_body = Vec::new();
         moov_body.extend_from_slice(&mvhd);
-        moov_body.extend_from_slice(&self.build_video_trak(movie_dur_ms, video_offset, use_co64));
+        moov_body.extend_from_slice(&self.build_video_trak(video_dur_ms, video_offset, use_co64));
         for (idx, &track) in order.iter().enumerate() {
             let track_id = (idx + 2) as u32;
             let is_default = idx == 0;
@@ -813,7 +833,7 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
         tkhd_body.extend_from_slice(&track_id.to_be_bytes());
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
-        tkhd_body.extend_from_slice(&movie_dur_ms.to_be_bytes());
+        tkhd_body.extend_from_slice(&state.edit_duration_ms.unwrap_or(movie_dur_ms).to_be_bytes());
         tkhd_body.extend_from_slice(&[0u8; 8]);
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&1u16.to_be_bytes());
@@ -916,10 +936,11 @@ impl Mp4Writer {
 
         let mut trak_body = Vec::new();
         trak_body.extend_from_slice(&tkhd);
-        if state.media_start > 0 {
+        if state.media_start > 0 || state.edit_duration_ms.is_some() {
             let mut edit = Vec::new();
             edit.extend_from_slice(&1u32.to_be_bytes());
-            edit.extend_from_slice(&u64::from(movie_dur_ms).to_be_bytes());
+            let edit_duration_ms = state.edit_duration_ms.unwrap_or(movie_dur_ms);
+            edit.extend_from_slice(&u64::from(edit_duration_ms).to_be_bytes());
             edit.extend_from_slice(&state.media_start.to_be_bytes());
             edit.extend_from_slice(&0x0001_0000u32.to_be_bytes());
             trak_body.extend_from_slice(&box_wrap(b"edts", &full_box(b"elst", 1, 0, &edit)));

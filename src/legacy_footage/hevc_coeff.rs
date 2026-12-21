@@ -26,6 +26,16 @@ const GREATER_ONE: [u8; 24] = [
     182, 140, 227, 122, 197,
 ];
 const GREATER_TWO: [u8; 6] = [138, 153, 136, 167, 152, 152];
+const P_LAST: [u8; 18] = [125, 110, 94, 110, 95, 79, 125, 111, 110, 78, 110, 111, 111, 95, 94, 108, 123, 108];
+const P_GROUP: [u8; 4] = [121, 140, 61, 154];
+const P_SIG: [u8; 44] = [155, 154, 139, 153, 139, 123, 123, 63, 153, 166, 183, 140, 136, 153, 154, 166, 183, 140, 136, 153, 154, 166, 183, 140, 136, 153, 154, 170, 153, 123, 123, 107, 121, 107, 121, 167, 151, 183, 140, 151, 183, 140, 140, 140];
+const P_GREATER_ONE: [u8; 24] = [154, 196, 196, 167, 154, 152, 167, 182, 182, 134, 149, 136, 153, 121, 136, 137, 169, 194, 166, 167, 154, 167, 137, 182];
+const P_GREATER_TWO: [u8; 6] = [107, 167, 91, 122, 107, 167];
+const B_LAST: [u8; 18] = [125, 110, 124, 110, 95, 94, 125, 111, 111, 79, 125, 126, 111, 111, 79, 108, 123, 93];
+const B_GROUP: [u8; 4] = [121, 140, 61, 154];
+const B_SIG: [u8; 44] = [170, 154, 139, 153, 139, 123, 123, 63, 124, 166, 183, 140, 136, 153, 154, 166, 183, 140, 136, 153, 154, 166, 183, 140, 136, 153, 154, 170, 153, 138, 138, 122, 121, 122, 121, 167, 151, 183, 140, 151, 183, 140, 140, 140];
+const B_GREATER_ONE: [u8; 24] = [154, 196, 167, 167, 154, 152, 167, 182, 182, 134, 149, 136, 153, 121, 136, 122, 169, 208, 166, 167, 154, 152, 167, 182];
+const B_GREATER_TWO: [u8; 6] = [107, 167, 91, 107, 107, 167];
 const SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72];
 const SIG_FOUR: [[usize; 16]; 3] = [
     [0, 2, 1, 6, 3, 4, 7, 6, 4, 5, 7, 8, 5, 8, 8, 8],
@@ -61,13 +71,22 @@ pub(super) struct Models {
 }
 impl Models {
     pub(super) fn new(qp: i32) -> Self {
+        Self::for_slice(qp, 2)
+    }
+
+    pub(super) fn for_slice(qp: i32, slice_type: u32) -> Self {
+        let (last, group, sig, one, two) = match slice_type {
+            0 => (B_LAST, B_GROUP, B_SIG, B_GREATER_ONE, B_GREATER_TWO),
+            1 => (P_LAST, P_GROUP, P_SIG, P_GREATER_ONE, P_GREATER_TWO),
+            _ => (LAST, GROUP, SIG, GREATER_ONE, GREATER_TWO),
+        };
         Self {
-            last_x: LAST.map(|v| Context::new(v, qp)),
-            last_y: LAST.map(|v| Context::new(v, qp)),
-            group: GROUP.map(|v| Context::new(v, qp)),
-            sig: SIG.map(|v| Context::new(v, qp)),
-            one: GREATER_ONE.map(|v| Context::new(v, qp)),
-            two: GREATER_TWO.map(|v| Context::new(v, qp)),
+            last_x: last.map(|v| Context::new(v, qp)),
+            last_y: last.map(|v| Context::new(v, qp)),
+            group: group.map(|v| Context::new(v, qp)),
+            sig: sig.map(|v| Context::new(v, qp)),
+            one: one.map(|v| Context::new(v, qp)),
+            two: two.map(|v| Context::new(v, qp)),
         }
     }
 }
@@ -168,11 +187,12 @@ fn dequant(level: i32, qp: i32, log2: u8) -> R<i16> {
         .ok_or("HEVC inverse quantization overflow")?;
     let shift = 8 + i32::from(log2) - 5;
     let rounded = (value + (1_i64 << (shift - 1))) >> shift;
-    i16::try_from(rounded)
-        .map_err(|_| "HEVC inverse quantized coefficient exceeds transform range".into())
+    i16::try_from(rounded).map_err(|_| {
+        format!("HEVC inverse quantized coefficient exceeds transform range: level={level} qp={qp} log2={log2} value={rounded}")
+    })
 }
 
-/// Decodes and inverse-quantizes a complete 4, 8, or 16 sample transform unit.
+/// Decodes and inverse-quantizes a complete 4, 8, 16, or 32 sample transform unit.
 pub(super) fn decode(
     dec: &mut Decoder<'_, '_>,
     models: &mut Models,
@@ -182,7 +202,7 @@ pub(super) fn decode(
     mode: Scan,
     sign_data_hiding: bool,
 ) -> R<Vec<i16>> {
-    if !(2..=4).contains(&log2) {
+    if !(2..=5).contains(&log2) {
         return Err("HEVC transform size is unsupported".into());
     }
     let n = 1usize << log2;
@@ -382,7 +402,7 @@ pub(super) fn decode(
             } else {
                 levels[i]
             };
-            output[(gy * 4 + ly) * n + gx * 4 + lx] = dequant(signed, qp, log2)?;
+            output[(gy * 4 + ly) * n + gx * 4 + lx] = dequant(signed, qp, log2).map_err(|e| format!("{e} at bit {} group {gi} coeff {i} position {position}", dec.bit_position()))?;
         }
     }
     Ok(output)

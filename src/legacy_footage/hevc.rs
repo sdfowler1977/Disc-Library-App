@@ -1,9 +1,7 @@
 //! HEVC parameter parsing and bounded Main picture reconstruction.
 //!
-//! Layer-zero IDR pictures may use the existing 8 by 8 PCM units or compressed
-//! 16 by 16 intra units with transform residuals. Both paths decode
-//! 8-bit 4:2:0 samples from coded picture data. Additional slices,
-//! inter prediction and tools outside these paths are errors.
+//! Layer-zero pictures decode 8-bit 4:2:0 samples from coded data. Unsupported
+//! coding tools return explicit errors before a picture is emitted.
 
 use crate::hevc_av1::{
     parse_hvcc, parse_nal_header, remove_emulation_prevention, PICTURE_PARAMETER_SET,
@@ -18,6 +16,12 @@ mod coeff;
 mod filter;
 #[path = "hevc_intra.rs"]
 mod intra;
+#[path = "hevc_inter.rs"]
+mod inter;
+#[path = "hevc_motion.rs"]
+mod motion;
+#[path = "hevc_tree.rs"]
+mod tree;
 
 type R<T> = Result<T, String>;
 
@@ -35,9 +39,15 @@ struct Sequence {
     pcm_bit_depth_chroma: u8,
     min_cb_log2: u8,
     max_cb_log2: u8,
+    poc_bits: usize,
+    short_term_sets: usize,
+    long_term_present: bool,
+    temporal_mvp: bool,
     min_tb_log2: u8,
     max_tb_log2: u8,
     max_intra_transform_depth: u32,
+    max_inter_transform_depth: u32,
+    amp_enabled: bool,
     min_pcm_log2: u8,
     max_pcm_log2: u8,
     pcm_loop_filter_disabled: bool,
@@ -55,6 +65,11 @@ struct Picture {
     output_flag_present: bool,
     extra_header_bits: u8,
     cabac_init_present: bool,
+    l0_defaults: usize,
+    l1_defaults: usize,
+    weighted_pred: bool,
+    weighted_bipred: bool,
+    list_modification: bool,
     loop_filter_across_slices: bool,
     deblocking_control_present: bool,
     deblocking_override_present: bool,
@@ -66,6 +81,7 @@ struct Picture {
     entropy_coding_sync: bool,
     transquant_bypass: bool,
     cu_qp_delta: bool,
+    diff_cu_qp_delta_depth: u32,
     slice_chroma_qp_offsets: bool,
     sign_data_hiding: bool,
     cb_qp_offset: i32,
@@ -447,13 +463,13 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
     let max_tb_log2 = min_tb_log2
         .checked_add(u8::try_from(bits.ue()?).map_err(|_| "HEVC transform range exceeds host")?)
         .ok_or("HEVC transform size overflow")?;
-    bits.ue()?; // inter transform hierarchy depth
+    let max_inter_transform_depth = bits.ue()?;
     let max_intra_transform_depth = bits.ue()?;
     let scaling_list_enabled = bits.bit()?;
     if scaling_list_enabled && bits.bit()? {
         skip_scaling_list(&mut bits)?;
     }
-    bits.bit()?;
+    let amp_enabled = bits.bit()?;
     let sao_enabled = bits.bit()?;
     let pcm_enabled = bits.bit()?;
     let (
@@ -477,7 +493,8 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
     };
     let short_term_count = bits.ue()? as usize;
     skip_short_term_sets(&mut bits, short_term_count)?;
-    if bits.bit()? {
+    let long_term_present = bits.bit()?;
+    if long_term_present {
         let count = bits.ue()?;
         if count > 32 {
             return Err("HEVC long-term reference count exceeds 32".into());
@@ -487,7 +504,7 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
             bits.bit()?;
         }
     }
-    bits.bit()?;
+    let temporal_mvp = bits.bit()?;
     bits.bit()?;
     let vui_present = bits.bit()?;
     let frame_rate = if vui_present {
@@ -512,9 +529,15 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
         pcm_bit_depth_chroma,
         min_cb_log2,
         max_cb_log2,
+        poc_bits: log2_max_pic_order_cnt_lsb,
+        short_term_sets: short_term_count,
+        long_term_present,
+        temporal_mvp,
         min_tb_log2,
         max_tb_log2,
         max_intra_transform_depth,
+        max_inter_transform_depth,
+        amp_enabled,
         min_pcm_log2,
         max_pcm_log2,
         pcm_loop_filter_disabled,
@@ -545,23 +568,21 @@ fn parse_picture(nal: &[u8]) -> R<Picture> {
     let extra_header_bits = bits.bits(3)? as u8;
     let sign_data_hiding = bits.bit()?;
     let cabac_init_present = bits.bit()?;
-    bits.ue()?;
-    bits.ue()?;
+    let l0_defaults = bits.ue()? as usize + 1;
+    let l1_defaults = bits.ue()? as usize + 1;
     let init_qp_minus26 = bits.se()?;
-    bits.bit()?;
-    bits.bit()?;
+    bits.bit()?; // constrained intra prediction
+    bits.bit()?; // transform skip
     let cu_qp_delta = bits.bit()?;
-    if cu_qp_delta {
-        bits.ue()?;
-    }
+    let diff_cu_qp_delta_depth = if cu_qp_delta { bits.ue()? } else { 0 };
     let cb_qp_offset = bits.se()?;
     let cr_qp_offset = bits.se()?;
     let slice_chroma_qp_offsets = bits.bit()?;
     if !(-12..=12).contains(&cb_qp_offset) || !(-12..=12).contains(&cr_qp_offset) {
         return Err("Invalid HEVC chroma quantizer offset".into());
     }
-    bits.bit()?;
-    bits.bit()?;
+    let weighted_pred = bits.bit()?;
+    let weighted_bipred = bits.bit()?;
     let transquant_bypass = bits.bit()?;
     let tiles = bits.bit()?;
     let entropy_coding_sync = bits.bit()?;
@@ -595,8 +616,8 @@ fn parse_picture(nal: &[u8]) -> R<Picture> {
     if bits.bit()? {
         skip_scaling_list(&mut bits)?;
     }
-    bits.bit()?;
-    bits.ue()?;
+    let list_modification = bits.bit()?;
+    bits.ue()?; // parallel merge level
     let slice_header_extension = bits.bit()?;
     if bits.bit()? {
         let range_extension = bits.bit()?;
@@ -616,6 +637,11 @@ fn parse_picture(nal: &[u8]) -> R<Picture> {
         output_flag_present,
         extra_header_bits,
         cabac_init_present,
+        l0_defaults,
+        l1_defaults,
+        weighted_pred,
+        weighted_bipred,
+        list_modification,
         loop_filter_across_slices,
         deblocking_control_present,
         deblocking_override_present,
@@ -627,6 +653,7 @@ fn parse_picture(nal: &[u8]) -> R<Picture> {
         entropy_coding_sync,
         transquant_bypass,
         cu_qp_delta,
+        diff_cu_qp_delta_depth,
         slice_chroma_qp_offsets,
         sign_data_hiding,
         cb_qp_offset,
@@ -743,6 +770,7 @@ fn decode_pcm_idr(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<Vec<u
         || picture.tiles
         || picture.entropy_coding_sync
         || picture.transquant_bypass
+        || picture.diff_cu_qp_delta_depth != 0
     {
         return Err("HEVC PCM picture parameters are outside the supported subset".into());
     }
@@ -868,6 +896,557 @@ fn row_starts(bits: &mut BitReader<'_>, escaped: &[u8], rows: usize) -> R<Vec<us
         starts.push(decoded);
     }
     Ok(starts)
+}
+
+struct InterHeader {
+    poc: i32,
+    slice_type: u32,
+    list0: Vec<i32>,
+    list1: Vec<i32>,
+    qp: i32,
+    sao: [bool; 2],
+    max_merge: u8,
+    mvd_l1_zero: bool,
+    temporal_mvp: bool,
+    collocated_from_l0: bool,
+    collocated_ref_idx: usize,
+    weights: Option<inter::PredictionWeights>,
+    row_offsets: Vec<usize>,
+}
+
+fn parse_inter_header(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<InterHeader> {
+    let header = parse_nal_header(nal)?;
+    if header.unit_type > 9 || header.layer_id != 0 || sequence.short_term_sets != 0
+        || sequence.long_term_present || picture.tiles
+        || picture.dependent_slices || picture.output_flag_present || picture.extra_header_bits != 0
+        || picture.slice_header_extension
+    {
+        return Err("Unsupported HEVC inter slice header tools".into());
+    }
+    let rbsp = remove_emulation_prevention(&nal[2..]);
+    let mut bits = BitReader::new(&rbsp);
+    if !bits.bit()? || bits.ue()? != picture.id {
+        return Err("HEVC inter slice has unexpected picture set or segment address".into());
+    }
+    let slice_type = bits.ue()?;
+    if slice_type > 1 { return Err("HEVC inter picture has invalid slice type".into()); }
+    let poc = bits.bits(sequence.poc_bits)? as i32;
+    if bits.bit()? { return Err("HEVC inter slice uses unavailable sequence reference set".into()); }
+    let negative = bits.ue()? as usize;
+    let positive = bits.ue()? as usize;
+    if negative + positive > 32 { return Err("HEVC reference set exceeds decoder bounds".into()); }
+    let mut previous = 0i32;
+    let mut past = Vec::new();
+    for _ in 0..negative {
+        previous -= bits.ue()? as i32 + 1;
+        if bits.bit()? { past.push(poc + previous); }
+    }
+    previous = 0;
+    let mut future = Vec::new();
+    for _ in 0..positive {
+        previous += bits.ue()? as i32 + 1;
+        if bits.bit()? { future.push(poc + previous); }
+    }
+    let temporal = sequence.temporal_mvp && bits.bit()?;
+    let sao = if sequence.sao_enabled { [bits.bit()?, bits.bit()?] } else { [false; 2] };
+    let override_count = bits.bit()?;
+    let active_l0 = if override_count { bits.ue()? as usize + 1 } else { picture.l0_defaults };
+    let active_l1 = if slice_type == 0 {
+        if override_count { bits.ue()? as usize + 1 } else { picture.l1_defaults }
+    } else { 0 };
+    if active_l0 > 16 || active_l1 > 16 { return Err("HEVC active reference count exceeds bounds".into()); }
+    let mut default_l0 = past.clone();
+    default_l0.extend(&future);
+    let mut default_l1 = future;
+    default_l1.extend(&past);
+    if default_l0.is_empty() { return Err("HEVC inter picture has no active reference".into()); }
+    if default_l1.is_empty() { default_l1 = default_l0.clone(); }
+    let list_bits = (usize::BITS - (default_l0.len() - 1).leading_zeros()) as usize;
+    let mut l0_indices = None;
+    let mut l1_indices = None;
+    if picture.list_modification && default_l0.len() > 1 {
+        if bits.bit()? { l0_indices = Some((0..active_l0).map(|_| bits.bits(list_bits).map(|v| v as usize)).collect::<R<Vec<_>>>()?); }
+        if slice_type == 0 && bits.bit()? { l1_indices = Some((0..active_l1).map(|_| bits.bits(list_bits).map(|v| v as usize)).collect::<R<Vec<_>>>()?); }
+    }
+    let list = |base: &[i32], count: usize, indices: Option<Vec<usize>>| -> R<Vec<i32>> {
+        (0..count).map(|i| base.get(indices.as_ref().map_or(i % base.len(), |v| v[i]))
+            .copied().ok_or_else(|| "HEVC reference list index exceeds picture set".into())).collect()
+    };
+    let list0 = list(&default_l0, active_l0, l0_indices)?;
+    let list1 = list(&default_l1, active_l1, l1_indices)?;
+    let mvd_l1_zero = slice_type == 0 && bits.bit()?;
+    if picture.cabac_init_present { bits.bit()?; }
+    let mut collocated_from_l0 = true;
+    let mut collocated_ref_idx = 0;
+    if temporal {
+        collocated_from_l0 = if slice_type == 0 { bits.bit()? } else { true };
+        if (collocated_from_l0 && active_l0 > 1) || (!collocated_from_l0 && active_l1 > 1) {
+            collocated_ref_idx = bits.ue()? as usize;
+        }
+    }
+    let mut weights = None;
+    if (slice_type == 1 && picture.weighted_pred) || (slice_type == 0 && picture.weighted_bipred) {
+        let denom = bits.ue()? as i32;
+        let chroma_denom = denom + bits.se()?;
+        if !(0..=7).contains(&denom) || !(0..=7).contains(&chroma_denom) {
+            return Err("Invalid HEVC prediction weight denominator".into());
+        }
+        let base_y = 1i32 << denom;
+        let base_c = 1i32 << chroma_denom;
+        let mut lists = [Vec::new(), Vec::new()];
+        for (list_index, count) in [active_l0, active_l1].into_iter().enumerate() {
+            if count == 0 { continue; }
+            let luma = (0..count).map(|_| bits.bit()).collect::<R<Vec<_>>>()?;
+            let chroma = (0..count).map(|_| bits.bit()).collect::<R<Vec<_>>>()?;
+            for i in 0..count {
+                let y = if luma[i] {
+                    let weight = base_y.checked_add(bits.se()?).ok_or("HEVC luma weight overflow")?;
+                    let offset = bits.se()?;
+                    inter::ComponentWeight {
+                        weight: i16::try_from(weight).map_err(|_| "HEVC luma weight exceeds range")?,
+                        offset: i16::try_from(offset).map_err(|_| "HEVC luma offset exceeds range")?,
+                    }
+                } else { inter::ComponentWeight { weight: base_y as i16, offset: 0 } };
+                let mut channels = [inter::ComponentWeight { weight: base_c as i16, offset: 0 }; 2];
+                if chroma[i] {
+                    for channel in &mut channels {
+                        let weight = base_c.checked_add(bits.se()?).ok_or("HEVC chroma weight overflow")?;
+                        let delta_offset = bits.se()?;
+                        let offset = (128i32 + delta_offset - ((128 * weight) >> chroma_denom)).clamp(-128, 127);
+                        *channel = inter::ComponentWeight {
+                            weight: i16::try_from(weight).map_err(|_| "HEVC chroma weight exceeds range")?,
+                            offset: offset as i16,
+                        };
+                    }
+                }
+                lists[list_index].push(inter::ReferenceWeights { y, cb: channels[0], cr: channels[1] });
+            }
+        }
+        weights = Some(inter::PredictionWeights {
+            luma_denom: denom as u8,
+            chroma_denom: chroma_denom as u8,
+            list0: std::mem::take(&mut lists[0]),
+            list1: std::mem::take(&mut lists[1]),
+        });
+    }
+    let max_merge = 5u32.checked_sub(bits.ue()?).filter(|&v| v > 0)
+        .ok_or("Invalid HEVC merge candidate count")? as u8;
+    let qp = 26 + picture.init_qp_minus26 + bits.se()?;
+    if !(0..=51).contains(&qp) { return Err("Invalid HEVC inter quantizer".into()); }
+    if picture.slice_chroma_qp_offsets { bits.se()?; bits.se()?; }
+    if picture.deblocking_control_present && picture.deblocking_override_present {
+        if bits.bit()? { return Err("HEVC inter slice deblocking override is unsupported".into()); }
+    }
+    if picture.loop_filter_across_slices && (sao[0] || sao[1] || !picture.deblocking_disabled) { bits.bit()?; }
+    let row_offsets = if picture.entropy_coding_sync {
+        row_starts(&mut bits, &nal[2..], sequence.height.div_ceil(1usize << sequence.max_cb_log2))?
+    } else {
+        bits.byte_align_one()?;
+        vec![bits.position / 8]
+    };
+    Ok(InterHeader { poc, slice_type, list0, list1, qp, sao, max_merge,
+        mvd_l1_zero, temporal_mvp: temporal, collocated_from_l0, collocated_ref_idx, weights,
+        row_offsets })
+}
+
+// Reconstruct the coding-tree profile used by encoders with coding units
+// larger than the original 16-sample intra path.
+pub(super) struct PicturePlanes {
+    pub(super) y: Vec<u8>,
+    pub(super) cb: Vec<u8>,
+    pub(super) cr: Vec<u8>,
+}
+
+struct DecodedReference {
+    poc: i32,
+    planes: PicturePlanes,
+    motion: Option<inter::InterState>,
+}
+
+struct QuantizerGroups {
+    size: usize,
+    ctu_size: usize,
+    stride: usize,
+    values: Vec<i32>,
+    previous: i32,
+    current: Option<(usize, usize)>,
+}
+
+impl QuantizerGroups {
+    fn new(width: usize, height: usize, size: usize, ctu_size: usize, qp: i32) -> R<Self> {
+        let stride = width.div_ceil(size);
+        let count = stride.checked_mul(height.div_ceil(size))
+            .ok_or("HEVC quantizer group grid overflow")?;
+        Ok(Self { size, ctu_size, stride, values: vec![qp; count], previous: qp, current: None })
+    }
+
+    fn row(&mut self, qp: i32) {
+        self.previous = qp;
+        self.current = None;
+    }
+
+    fn begin(&mut self, x: usize, y: usize, previous_qp: i32) -> Option<i32> {
+        let qx = x / self.size;
+        let qy = y / self.size;
+        if self.current == Some((qx, qy)) {
+            return None;
+        }
+        if let Some((px, py)) = self.current {
+            self.values[py * self.stride + px] = previous_qp;
+            self.previous = previous_qp;
+        }
+        let base_x = qx * self.size;
+        let base_y = qy * self.size;
+        let left = x % self.ctu_size != 0 && base_x % self.ctu_size != 0;
+        let top = y % self.ctu_size != 0 && base_y % self.ctu_size != 0;
+        let a = if left && qx > 0 { self.values[qy * self.stride + qx - 1] } else { self.previous };
+        let b = if top && qy > 0 { self.values[(qy - 1) * self.stride + qx] } else { self.previous };
+        self.current = Some((qx, qy));
+        Some((a + b + 1) >> 1)
+    }
+
+    fn finish(&mut self, qp: i32) {
+        if let Some((x, y)) = self.current {
+            self.values[y * self.stride + x] = qp;
+            self.previous = qp;
+        }
+    }
+}
+
+fn decode_tree_idr_planes(nal: &[u8], sequence: &Sequence, picture: &Picture) -> R<PicturePlanes> {
+    let header = parse_nal_header(nal)?;
+    if !matches!(header.unit_type, 19 | 20) || header.layer_id != 0 {
+        return Err("HEVC coding-tree picture is not a layer-zero IDR".into());
+    }
+    if sequence.width % (1 << sequence.min_cb_log2) != 0
+        || sequence.height % (1 << sequence.min_cb_log2) != 0
+        || sequence.max_cb_log2 > 6
+        || sequence.min_cb_log2 < 3
+        || picture.diff_cu_qp_delta_depth > u32::from(sequence.max_cb_log2 - sequence.min_cb_log2)
+        || picture.tiles
+        || picture.dependent_slices
+        || picture.output_flag_present
+        || picture.extra_header_bits != 0
+        || picture.transquant_bypass
+        || picture.slice_header_extension
+    {
+        return Err("Unsupported HEVC coding-tree geometry or picture tools".into());
+    }
+    let rbsp = remove_emulation_prevention(&nal[2..]);
+    let mut bits = BitReader::new(&rbsp);
+    if !bits.bit()? { return Err("HEVC picture is not its first slice".into()); }
+    bits.bit()?;
+    if bits.ue()? != picture.id || bits.ue()? != 2 {
+        return Err("HEVC IDR coding-tree slice has unexpected picture set or type".into());
+    }
+    let sao = if sequence.sao_enabled { [bits.bit()?, bits.bit()?] } else { [false; 2] };
+    let delta_qp = bits.se()?;
+    if picture.deblocking_control_present && picture.deblocking_override_present {
+        return Err("HEVC coding-tree slice overrides deblocking".into());
+    }
+    if picture.loop_filter_across_slices && (sao[0] || sao[1] || !picture.deblocking_disabled) {
+        bits.bit()?;
+    }
+    let ctu_size = 1usize << sequence.max_cb_log2;
+    let columns = sequence.width.div_ceil(ctu_size);
+    let rows = sequence.height.div_ceil(ctu_size);
+    let mut starts = if picture.entropy_coding_sync {
+        row_starts(&mut bits, &nal[2..], rows)?
+    } else {
+        bits.byte_align_one()?;
+        vec![bits.position / 8]
+    };
+    starts.push(rbsp.len());
+    let qp = (26 + picture.init_qp_minus26 + delta_qp).clamp(0, 51);
+    let width = sequence.width;
+    let height = sequence.height;
+    let mut y = zeroed_plane(width * height)?;
+    let mut cb = zeroed_plane((width / 2) * (height / 2))?;
+    let mut cr = zeroed_plane(cb.len())?;
+    let mut state = tree::IntraState::new(qp, width, height)?;
+    state.set_ctu_size(ctu_size)?;
+    let mut split_contexts = [139, 141, 157].map(|v| cabac::Context::new(v, qp));
+    let mut offset_models = filter::Models::new(qp);
+    let mut offsets = vec![[filter::Offset::default(); 3]; columns * rows];
+    let depth_stride = width / (1 << sequence.min_cb_log2);
+    let depths = std::cell::RefCell::new(vec![0u8; depth_stride * (height / (1 << sequence.min_cb_log2))]);
+    let qg_size = 1usize << (sequence.max_cb_log2 - picture.diff_cu_qp_delta_depth as u8);
+    let mut qgroups = QuantizerGroups::new(width, height, qg_size, ctu_size, qp)?;
+    let mut row_contexts: Option<(tree::IntraState, [cabac::Context; 3], filter::Models)> = None;
+    for (row, extent) in starts.windows(2).enumerate() {
+        if row > 0 && picture.entropy_coding_sync {
+            qgroups.finish(state.current_qp());
+            qgroups.row(qp);
+        }
+        if row > 0 {
+            let (previous, split, sao_models) = row_contexts.as_ref()
+                .ok_or("HEVC wavefront context snapshot is absent")?;
+            state.copy_cabac_from(previous);
+            split_contexts = *split;
+            offset_models = *sao_models;
+        }
+        let stream = rbsp.get(extent[0]..extent[1]).ok_or("Invalid HEVC row offset")?;
+        let mut row_bits = BitReader::new(stream);
+        let mut arithmetic = cabac::Decoder::new(&mut row_bits)?;
+        let end = if picture.entropy_coding_sync { (row + 1) * columns } else { columns * rows };
+        for index in row * columns..end {
+            let cx = index % columns;
+            let cy = index / columns;
+            let x = cx * ctu_size;
+            let y_at = cy * ctu_size;
+            if sao[0] || sao[1] {
+                offsets[index] = filter::parse(&mut arithmetic, &mut offset_models, sao,
+                    if cx > 0 { Some(offsets[index - 1]) } else { None },
+                    if cy > 0 { Some(offsets[index - columns]) } else { None })?;
+            }
+            let mut split_at = |bx: usize, by: usize, log: u8| {
+                let depth = sequence.max_cb_log2 - log;
+                let d = depths.borrow();
+                let step = 1usize << sequence.min_cb_log2;
+                let left = bx >= step && d[(by / step) * depth_stride + bx / step - 1] > depth;
+                let top = by >= step && d[((by / step) - 1) * depth_stride + bx / step] > depth;
+                usize::from(left) + usize::from(top)
+            };
+            let mut leaf = |decoder: &mut cabac::Decoder<'_, '_>, bx: usize, by: usize, log: u8| {
+                if let Some(predicted) = qgroups.begin(bx, by, state.current_qp()) {
+                    state.begin_qp_group_with_predictor(predicted)?;
+                    state.record_qp_group((bx / qg_size) * qg_size, (by / qg_size) * qg_size, qg_size)?;
+                }
+                let step = 1usize << sequence.min_cb_log2;
+                for yy in by / step..(by + (1usize << log)) / step {
+                    for xx in bx / step..(bx + (1usize << log)) / step {
+                        depths.borrow_mut()[yy * depth_stride + xx] = sequence.max_cb_log2 - log;
+                    }
+                }
+                let mut planes = tree::Planes { y: &mut y, cb: &mut cb, cr: &mut cr, width };
+                tree::decode_intra_leaf(decoder, &mut state, &mut planes, bx, by, log,
+                    sequence.min_cb_log2, sequence.min_tb_log2, sequence.max_tb_log2,
+                    sequence.max_intra_transform_depth as u8, qp, picture.cb_qp_offset,
+                    picture.cr_qp_offset, picture.cu_qp_delta, picture.sign_data_hiding)
+            };
+            tree::coding_tree(&mut arithmetic, &mut split_contexts, x, y_at,
+                sequence.max_cb_log2, sequence.min_cb_log2, width, height,
+                &mut split_at, &mut leaf)?;
+            let ended = arithmetic.terminate()?;
+            if picture.entropy_coding_sync && cx == columns.saturating_sub(1).min(1) {
+                row_contexts = Some((state.clone(), split_contexts, offset_models));
+            }
+            if ended != (index + 1 == columns * rows) {
+                return Err(format!("HEVC coding-tree termination disagrees at unit {index}, ended={ended}, bit={}", arithmetic.bit_position()));
+            }
+        }
+        if end != columns * rows && !arithmetic.terminate()? {
+            return Err("Missing HEVC coding-tree row termination".into());
+        }
+    }
+    qgroups.finish(state.current_qp());
+    if !picture.deblocking_disabled {
+        let (blocks, stride) = state.filter_blocks();
+        if stride != width / 4 {
+            return Err("HEVC intra deblocking grid width differs from picture".into());
+        }
+        filter::deblock_grid(&mut y, width, blocks, picture.beta_offset, picture.tc_offset, false, 0);
+        filter::deblock_grid(&mut cb, width / 2, blocks, picture.beta_offset, picture.tc_offset, true, picture.cb_qp_offset);
+        filter::deblock_grid(&mut cr, width / 2, blocks, picture.beta_offset, picture.tc_offset, true, picture.cr_qp_offset);
+    }
+    if sao[0] { filter::offsets(&mut y, width, ctu_size, &offsets, 0); }
+    if sao[1] {
+        filter::offsets(&mut cb, width / 2, ctu_size / 2, &offsets, 1);
+        filter::offsets(&mut cr, width / 2, ctu_size / 2, &offsets, 2);
+    }
+    Ok(PicturePlanes { y, cb, cr })
+}
+
+fn decode_inter_planes(
+    nal: &[u8], sequence: &Sequence, picture: &Picture,
+    header: &InterHeader, references: &[DecodedReference],
+) -> R<(PicturePlanes, inter::InterState)> {
+    if picture.diff_cu_qp_delta_depth > u32::from(sequence.max_cb_log2 - sequence.min_cb_log2) {
+        return Err("HEVC inter picture quantizer group exceeds coding tree".into());
+    }
+    let rbsp = remove_emulation_prevention(&nal[2..]);
+    let mut row_offsets = header.row_offsets.clone();
+    row_offsets.push(rbsp.len());
+    let width = sequence.width;
+    let height = sequence.height;
+    let ctu_size = 1usize << sequence.max_cb_log2;
+    let columns = width.div_ceil(ctu_size);
+    let rows = height.div_ceil(ctu_size);
+    let mut y = zeroed_plane(width * height)?;
+    let mut cb = zeroed_plane((width / 2) * (height / 2))?;
+    let mut cr = zeroed_plane(cb.len())?;
+    let mut intra_state = tree::IntraState::for_slice(header.qp, width, height, header.slice_type)?;
+    intra_state.set_ctu_size(ctu_size)?;
+    let mut inter_state = inter::InterState::new(header.qp, width, height, header.slice_type == 0)?;
+    inter_state.set_ctu_log2(sequence.max_cb_log2)?;
+    inter_state.set_amp_enabled(sequence.amp_enabled);
+    inter_state.set_sign_data_hiding(picture.sign_data_hiding);
+    if let Some(weights) = &header.weights {
+        inter_state.set_prediction_weights(weights.clone())?;
+    }
+    inter_state.set_picture_poc(header.poc);
+    inter_state.set_quantization(picture.cu_qp_delta,
+        picture.cb_qp_offset, picture.cr_qp_offset);
+    inter_state.set_transform_limits(sequence.min_tb_log2, sequence.max_tb_log2,
+        sequence.max_inter_transform_depth as u8)?;
+    inter_state.set_reference_pocs(&header.list0, &header.list1);
+    if header.temporal_mvp {
+        let collocated_poc = if header.collocated_from_l0 {
+            header.list0.get(header.collocated_ref_idx)
+        } else {
+            header.list1.get(header.collocated_ref_idx)
+        };
+        if let Some((reference, collocated_poc)) = collocated_poc.and_then(|&poc| {
+            references.iter().find(|reference| reference.poc == poc)
+                .map(|reference| (reference, poc))
+        }) {
+            if let Some(motion) = &reference.motion {
+                inter_state.set_temporal(motion, header.poc, collocated_poc,
+                    &header.list0, &header.list1)?;
+            }
+        }
+    }
+    let mut split_contexts = [107, 139, 126].map(|v| cabac::Context::new(v, header.qp));
+    let mut offset_models = filter::Models::for_slice(header.qp, header.slice_type);
+    let mut offsets = vec![[filter::Offset::default(); 3]; columns * rows];
+    let step = 1usize << sequence.min_cb_log2;
+    let depth_stride = width / step;
+    let depths = std::cell::RefCell::new(vec![0u8; depth_stride * (height / step)]);
+    let qg_size = 1usize << (sequence.max_cb_log2 - picture.diff_cu_qp_delta_depth as u8);
+    let mut qgroups = QuantizerGroups::new(width, height, qg_size, ctu_size, header.qp)?;
+    let l0 = header.list0.iter().map(|poc| references.iter()
+        .find(|reference| reference.poc == *poc)
+        .map(|reference| &reference.planes)
+        .ok_or_else(|| format!("HEVC reference picture {poc} is absent")))
+        .collect::<R<Vec<_>>>()?;
+    let l1 = header.list1.iter().map(|poc| references.iter()
+        .find(|reference| reference.poc == *poc)
+        .map(|reference| &reference.planes)
+        .ok_or_else(|| format!("HEVC reference picture {poc} is absent")))
+        .collect::<R<Vec<_>>>()?;
+    let mut row_contexts: Option<(tree::IntraState, inter::InterState, [cabac::Context; 3], filter::Models)> = None;
+    for (row, extent) in row_offsets.windows(2).enumerate() {
+        if row > 0 && picture.entropy_coding_sync {
+            qgroups.finish(inter_state.current_qp());
+            qgroups.row(header.qp);
+        }
+        if row > 0 {
+            let (intra, inter, split, sao_models) = row_contexts.as_ref()
+                .ok_or("HEVC inter wavefront context snapshot is absent")?;
+            intra_state.copy_cabac_from(intra);
+            inter_state.copy_cabac_from(inter);
+            split_contexts = *split;
+            offset_models = *sao_models;
+        }
+        let stream = rbsp.get(extent[0]..extent[1])
+            .ok_or("HEVC inter row offset exceeds picture")?;
+        let mut row_bits = BitReader::new(stream);
+        let mut arithmetic = cabac::Decoder::new(&mut row_bits)?;
+        let end = if picture.entropy_coding_sync { (row + 1) * columns } else { columns * rows };
+    for index in row * columns..end {
+        let cx = index % columns;
+        let cy = index / columns;
+        let x = cx * ctu_size;
+        let y_at = cy * ctu_size;
+        if header.sao[0] || header.sao[1] {
+            offsets[index] = filter::parse(&mut arithmetic, &mut offset_models, header.sao,
+                if cx > 0 { Some(offsets[index - 1]) } else { None },
+                if cy > 0 { Some(offsets[index - columns]) } else { None })?;
+        }
+        let mut split_at = |bx: usize, by: usize, log: u8| {
+            let depth = sequence.max_cb_log2 - log;
+            let d = depths.borrow();
+            let left = bx >= step && d[(by / step) * depth_stride + bx / step - 1] > depth;
+            let top = by >= step && d[((by / step) - 1) * depth_stride + bx / step] > depth;
+            usize::from(left) + usize::from(top)
+        };
+        let mut leaf = |decoder: &mut cabac::Decoder<'_, '_>, bx: usize, by: usize, log: u8| {
+            if let Some(predicted) = qgroups.begin(bx, by, inter_state.current_qp()) {
+                intra_state.begin_qp_group_with_predictor(predicted)?;
+                intra_state.record_qp_group((bx / qg_size) * qg_size, (by / qg_size) * qg_size, qg_size)?;
+                inter_state.begin_qp_group_with_predictor(predicted)?;
+            }
+            for yy in by / step..(by + (1usize << log)) / step {
+                for xx in bx / step..(bx + (1usize << log)) / step {
+                    depths.borrow_mut()[yy * depth_stride + xx] = sequence.max_cb_log2 - log;
+                }
+            }
+            let mut planes = tree::Planes { y: &mut y, cb: &mut cb, cr: &mut cr, width };
+            let skip = inter_state.skip_flag(decoder, bx, by)?;
+            if !skip && inter_state.pred_mode_flag(decoder)? {
+                inter_state.enter_intra(&mut intra_state);
+                let result = tree::decode_intra_leaf(decoder, &mut intra_state, &mut planes, bx, by, log,
+                    sequence.min_cb_log2, sequence.min_tb_log2, sequence.max_tb_log2,
+                    sequence.max_intra_transform_depth as u8, header.qp, picture.cb_qp_offset,
+                    picture.cr_qp_offset, picture.cu_qp_delta, picture.sign_data_hiding);
+                inter_state.leave_intra(&intra_state);
+                result?;
+                inter_state.mark_intra(bx, by, 1usize << log, intra_state.current_qp())
+            } else {
+                inter_state.decode_leaf(decoder, &mut planes, &l0, &l1, bx, by, log,
+                    sequence.min_cb_log2, header.max_merge, skip, header.mvd_l1_zero)?;
+                intra_state.mark_inter_ready(width, bx, by, 1usize << log);
+                Ok(())
+            }
+        };
+        tree::coding_tree(&mut arithmetic, &mut split_contexts, x, y_at,
+            sequence.max_cb_log2, sequence.min_cb_log2, width, height,
+            &mut split_at, &mut leaf)?;
+        if arithmetic.terminate()? != (index + 1 == columns * rows) {
+            return Err(format!("HEVC inter slice termination disagrees at unit {index}"));
+        }
+        if picture.entropy_coding_sync && cx == columns.saturating_sub(1).min(1) {
+            row_contexts = Some((intra_state.clone(), inter_state.clone(), split_contexts, offset_models));
+        }
+    }
+        if end != columns * rows && !arithmetic.terminate()? {
+            return Err("Missing HEVC inter wavefront row termination".into());
+        }
+    }
+    qgroups.finish(inter_state.current_qp());
+    if !picture.deblocking_disabled {
+        let (intra_blocks, intra_stride) = intra_state.filter_blocks();
+        if intra_stride != width / 4 {
+            return Err("HEVC inter deblocking grid width differs from picture".into());
+        }
+        let mut blocks = Vec::with_capacity((width / 4) * (height / 4));
+        for by in (0..height).step_by(4) {
+            for bx in (0..width).step_by(4) {
+                let meta = inter_state.block_metadata_at(bx, by)
+                    .ok_or("HEVC inter deblocking metadata is absent")?;
+                if meta.intra {
+                    let mut block = intra_blocks[(by / 4) * intra_stride + bx / 4];
+                    block.transform_id |= 1 << 31;
+                    block.prediction_id |= 1 << 31;
+                    blocks.push(block);
+                } else {
+                    let motion = inter_state.motion_at(bx, by);
+                    let refs = [motion.and_then(|entry| entry.l0).and_then(|vector| {
+                        inter_state.reference_poc(0, vector.reference).map(|poc| filter::Reference {
+                            poc, mv_x: vector.x, mv_y: vector.y,
+                        })
+                    }), motion.and_then(|entry| entry.l1).and_then(|vector| {
+                        inter_state.reference_poc(1, vector.reference).map(|poc| filter::Reference {
+                            poc, mv_x: vector.x, mv_y: vector.y,
+                        })
+                    })];
+                    blocks.push(filter::Block {
+                        qp: meta.qp, intra: false, residual: meta.residual, refs,
+                        transform_id: meta.transform_id, prediction_id: meta.prediction_id,
+                    });
+                }
+            }
+        }
+        filter::deblock_grid(&mut y, width, &blocks, picture.beta_offset, picture.tc_offset, false, 0);
+        filter::deblock_grid(&mut cb, width / 2, &blocks, picture.beta_offset, picture.tc_offset, true, picture.cb_qp_offset);
+        filter::deblock_grid(&mut cr, width / 2, &blocks, picture.beta_offset, picture.tc_offset, true, picture.cr_qp_offset);
+    }
+    if header.sao[0] { filter::offsets(&mut y, width, ctu_size, &offsets, 0); }
+    if header.sao[1] {
+        filter::offsets(&mut cb, width / 2, ctu_size / 2, &offsets, 1);
+        filter::offsets(&mut cr, width / 2, ctu_size / 2, &offsets, 2);
+    }
+    Ok((PicturePlanes { y, cb, cr }, inter_state))
 }
 
 // The compressed Main path decodes raster-ordered 16-sample intra coding units.
@@ -1447,8 +2026,9 @@ fn decode_nals(
         return Err("HEVC picture parameter set references an unsupported sequence set".into());
     }
     let mut frames = Vec::new();
+    let mut reference_planes: Vec<DecodedReference> = Vec::new();
     let (left, top, width, height) = sequence.display;
-    for access_unit in access_units {
+    for (frame_index, access_unit) in access_units.iter().enumerate() {
         let mut vcl = access_unit
             .iter()
             .copied()
@@ -1459,11 +2039,26 @@ fn decode_nals(
         if vcl.next().is_some() {
             return Err("HEVC picture decoder supports one coded slice per picture".into());
         }
-        let mut rgb = if sequence.pcm_enabled {
+        let unit_type = parse_nal_header(nal)?.unit_type;
+        let mut rgb = (|| -> R<Vec<u8>> { Ok(if sequence.pcm_enabled {
             decode_pcm_idr(nal, &sequence, &picture)?
+        } else if sequence.max_cb_log2 > 4 {
+            let (poc, planes, motion) = if matches!(unit_type, 19 | 20) {
+                reference_planes.clear();
+                (0, decode_tree_idr_planes(nal, &sequence, &picture)?, None)
+            } else {
+                let header = parse_inter_header(nal, &sequence, &picture)?;
+                let (planes, motion) = decode_inter_planes(nal, &sequence, &picture,
+                    &header, &reference_planes)?;
+                (header.poc, planes, Some(motion))
+            };
+            let rgb = yuv420p_to_rgb24(&planes.y, &planes.cb, &planes.cr,
+                sequence.width, sequence.height)?;
+            reference_planes.push(DecodedReference { poc, planes, motion });
+            rgb
         } else {
             decode_intra_idr(nal, &sequence, &picture)?
-        };
+        }) })().map_err(|error| format!("HEVC frame {frame_index}: {error}"))?;
         if width != sequence.width || height != sequence.height {
             for row in 0..height {
                 let start = ((row + top) * sequence.width + left) * 3;

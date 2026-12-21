@@ -73,6 +73,37 @@ pub fn probe(path: &Path) -> Result<Value, String> {
         }
         return Ok(info);
     }
+    if matches!(kind, SourceKind::Legacy(Legacy::Bink1 | Legacy::Bink2)) {
+        let mut file = fs::File::open(path).map_err(|e| format!("Cannot open Bink source: {e}"))?;
+        let file_len = file.metadata().map_err(|e| format!("Cannot measure Bink source: {e}"))?.len();
+        let mut header = [0u8; 44];
+        if file_len >= 44 {
+            file.read_exact(&mut header).map_err(|e| format!("Truncated Bink movie header: {e}"))?;
+            let tracks = u32::from_le_bytes(header[40..44].try_into().unwrap()) as usize;
+            let prefix_len = 44usize.checked_add(tracks.checked_mul(12).ok_or("Bink track table overflow")?)
+                .ok_or("Bink track table overflow")?;
+            if u64::try_from(prefix_len).map_err(|_| "Bink header exceeds file address space")? > file_len {
+                return Err("Truncated Bink track or frame index".into());
+            }
+            let mut prefix = Vec::new();
+            prefix.try_reserve_exact(prefix_len).map_err(|_| "Cannot allocate Bink header")?;
+            prefix.extend_from_slice(&header);
+            prefix.resize(prefix_len, 0);
+            file.read_exact(&mut prefix[44..]).map_err(|e| format!("Truncated Bink track or frame index: {e}"))?;
+            let description = crate::legacy_footage::describe_bink(&prefix, file_len)?;
+            let audio: Vec<_> = description.audio.iter().map(|track| json!({
+                "codec": if track.flags & 0x1000 != 0 { "bink-dct" } else { "bink-rdft" },
+                "channels": if track.flags & 0x2000 != 0 { 2 } else { 1 },
+                "sample_rate": track.rate, "flags": track.flags, "id": track.id
+            })).collect();
+            return Ok(json!({"container":"bink", "codec":String::from_utf8_lossy(&header[..4]),
+                "width":description.width,"height":description.height,"samples":description.frame_count,
+                "fps":description.fps,"audio_track_count":audio.len(),"audio":audio}));
+        }
+        if kind == SourceKind::Legacy(Legacy::Bink2) {
+            return Err("Truncated Bink movie header".into());
+        }
+    }
     let info = source::probe(path)?;
     let mut header = [0; 576];
     let n = fs::File::open(path)

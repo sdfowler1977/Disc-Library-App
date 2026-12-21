@@ -16,7 +16,72 @@ pub(super) fn predict(
     mode: u8,
     luma: bool,
 ) -> Result<(), String> {
-    if !matches!(size, 4 | 8 | 16 | 32) || mode > 34 || stride == 0 || dst.len() % stride != 0 {
+    predict_in_tree(
+        dst,
+        stride,
+        x,
+        y,
+        size,
+        mode,
+        luma,
+        if luma { 16 } else { 8 },
+    )
+}
+
+pub(super) fn predict_in_tree(
+    dst: &mut [u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    size: usize,
+    mode: u8,
+    luma: bool,
+    ctu_size: usize,
+) -> Result<(), String> {
+    predict_core(dst, stride, x, y, size, mode, luma, ctu_size, None)
+}
+
+pub(super) fn predict_with_availability(
+    dst: &mut [u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    size: usize,
+    mode: u8,
+    luma: bool,
+    top_reach: usize,
+    left_reach: usize,
+) -> Result<(), String> {
+    predict_core(
+        dst,
+        stride,
+        x,
+        y,
+        size,
+        mode,
+        luma,
+        size * 2,
+        Some((top_reach, left_reach)),
+    )
+}
+
+fn predict_core(
+    dst: &mut [u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    size: usize,
+    mode: u8,
+    luma: bool,
+    ctu_size: usize,
+    availability: Option<(usize, usize)>,
+) -> Result<(), String> {
+    if !matches!(size, 4 | 8 | 16 | 32)
+        || mode > 34
+        || stride == 0
+        || ctu_size == 0
+        || dst.len() % stride != 0
+    {
         return Err("invalid HEVC intra plane, block size, or mode".into());
     }
     let height = dst.len() / stride;
@@ -27,8 +92,8 @@ pub(super) fn predict(
     }
     let mut top = [128u8; 65];
     let mut left = [128u8; 65];
-    let have_top = y != 0;
-    let have_left = x != 0;
+    let have_top = y != 0 && availability.is_none_or(|(top, _)| top != 0);
+    let have_left = x != 0 && availability.is_none_or(|(_, left)| left != 0);
     if have_top {
         for i in 1..=2 * size {
             let reach =
@@ -38,6 +103,12 @@ pub(super) fn predict(
                 } else {
                     2 * size
                 };
+            let reach = if y % ctu_size != 0 {
+                reach.min(ctu_size - x % ctu_size)
+            } else {
+                reach
+            };
+            let reach = availability.map_or(reach, |(top, _)| top.min(2 * size));
             top[i] = dst[(y - 1) * stride + (x + i.min(reach) - 1).min(stride - 1)];
         }
     }
@@ -48,7 +119,9 @@ pub(super) fn predict(
                 size * 2
             } else {
                 size
-            };
+            }
+            .min(height - y);
+            let reach = availability.map_or(reach, |(_, left)| left.min(2 * size));
             left[i] = dst[(y + i.min(reach) - 1) * stride + x - 1];
         }
     }
@@ -192,6 +265,17 @@ pub(super) fn inverse_transform_dct_4x4(coeff: &[i16; 16]) -> [i16; 16] {
     inverse(coeff, &DCT4)
 }
 
+const DST4: [[i32; 4]; 4] = [
+    [29, 55, 74, 84],
+    [74, 74, 0, -74],
+    [84, -29, -74, 55],
+    [55, -84, 74, -29],
+];
+
+pub(super) fn inverse_transform_dst_4x4(coeff: &[i16; 16]) -> [i16; 16] {
+    inverse(coeff, &DST4)
+}
+
 const DCT8: [[i32; 8]; 8] = [
     [64, 64, 64, 64, 64, 64, 64, 64],
     [89, 75, 50, 18, -18, -50, -75, -89],
@@ -253,6 +337,43 @@ const DCT16: [[i32; 16]; 16] = [
     ],
 ];
 
+// The odd-frequency rows of the normative 32-point integer cosine matrix
+// share these magnitudes. Even rows reuse the 16-point matrix exactly.
+const DCT32_ODD: [i32; 16] = [
+    90, 90, 88, 85, 82, 78, 73, 67, 61, 54, 46, 38, 31, 22, 13, 4,
+];
+
+const fn dct32() -> [[i32; 32]; 32] {
+    let mut matrix = [[0i32; 32]; 32];
+    let mut row = 0;
+    while row < 32 {
+        let mut column = 0;
+        while column < 32 {
+            matrix[row][column] = if row % 2 == 0 {
+                let value = DCT16[row / 2][column % 16];
+                if column >= 16 && (row / 2) % 2 == 1 {
+                    -value
+                } else {
+                    value
+                }
+            } else {
+                let phase = ((2 * column + 1) * row) % 128;
+                let phase = if phase > 64 { 128 - phase } else { phase };
+                if phase > 32 {
+                    -DCT32_ODD[(63 - phase) / 2]
+                } else {
+                    DCT32_ODD[(phase - 1) / 2]
+                }
+            };
+            column += 1;
+        }
+        row += 1;
+    }
+    matrix
+}
+
+const DCT32: [[i32; 32]; 32] = dct32();
+
 fn inverse<const N: usize, const COUNT: usize>(
     coeff: &[i16; COUNT],
     matrix: &[[i32; N]; N],
@@ -287,4 +408,9 @@ pub(super) fn inverse_transform_8x8(coeff: &[i16; 64]) -> [i16; 64] {
 /// Inverse 16 by 16 discrete cosine transform for dequantized coefficients.
 pub(super) fn inverse_transform_16x16(coeff: &[i16; 256]) -> [i16; 256] {
     inverse(coeff, &DCT16)
+}
+
+/// Inverse 32 by 32 integer cosine transform for dequantized coefficients.
+pub(super) fn inverse_transform_32x32(coeff: &[i16; 1024]) -> [i16; 1024] {
+    inverse(coeff, &DCT32)
 }

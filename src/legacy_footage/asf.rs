@@ -9,8 +9,16 @@
 mod intra;
 #[path = "asf/vc1.rs"]
 mod vc1;
+#[path = "asf/vc1_bidirectional.rs"]
+mod vc1_bidirectional;
+#[path = "asf/vc1_motion.rs"]
+mod vc1_motion;
+#[path = "asf/vc1_tables.rs"]
+mod vc1_tables;
 #[path = "asf/vlc.rs"]
 mod vlc;
+#[path = "asf/wmv_tables.rs"]
+mod wmv_tables;
 
 use crate::audio_mastering::Soundtrack;
 use crate::footage::Clip;
@@ -704,7 +712,11 @@ impl<'a> Bits<'a> {
                 .zip(self.bytes.len().checked_mul(8))
                 .is_none_or(|(end, limit)| end > limit)
         {
-            return Err("Truncated ASF video bitstream".into());
+            return Err(format!(
+                "Truncated ASF video bitstream at bit {}, requested {count}, total {}",
+                self.position,
+                self.bytes.len().saturating_mul(8)
+            ));
         }
         let mut value = 0u32;
         for _ in 0..count {
@@ -733,6 +745,188 @@ struct Wmv2Header {
     coefficient_table: Option<(u8, u8)>,
     dc_table: Option<u8>,
     joint_transform: bool,
+}
+
+struct Wmv2PredictedHeader {
+    skipped: Vec<bool>,
+    payload_bit: usize,
+    pattern_table: u8,
+    coefficient_table: Option<u8>,
+    dc_table: u8,
+    motion_table: u8,
+    mspel: bool,
+    alternative_motion: bool,
+    transform: Option<u8>,
+}
+
+fn wmv2_predicted_header(
+    private: &[u8],
+    sample: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Wmv2PredictedHeader, String> {
+    let first = wmv2_header(private, sample)?;
+    if first.intra {
+        return Err("WMV2 predicted parser received an intra picture".into());
+    }
+    let mw = width.div_ceil(16);
+    let mh = height.div_ceil(16);
+    let count = mw
+        .checked_mul(mh)
+        .ok_or("WMV2 macroblock geometry overflow")?;
+    if count == 0 {
+        return Err("Empty WMV2 predicted picture".into());
+    }
+    let mut seq = Bits::new(private);
+    seq.read(16)?;
+    let motion_precision = seq.read(1)? != 0;
+    seq.read(1)?;
+    let block_transform = seq.read(1)? != 0;
+    seq.read(1)?;
+    let alternative_motion = seq.read(1)? != 0;
+    let per_mb_table = seq.read(1)? != 0;
+    let mut bits = Bits::new(sample);
+    bits.position = first.payload_bit;
+    let kind = bits.read(2)?;
+    let mut skipped = Vec::new();
+    skipped
+        .try_reserve_exact(count)
+        .map_err(|_| "WMV2 skip-map allocation failed")?;
+    skipped.resize(count, false);
+    match kind {
+        0 => {}
+        1 => {
+            for value in &mut skipped {
+                *value = bits.read(1)? != 0;
+            }
+        }
+        2 => {
+            for row in 0..mh {
+                let all = bits.read(1)? != 0;
+                for col in 0..mw {
+                    skipped[row * mw + col] = all || bits.read(1)? != 0;
+                }
+            }
+        }
+        _ => {
+            for col in 0..mw {
+                let all = bits.read(1)? != 0;
+                for row in 0..mh {
+                    skipped[row * mw + col] = all || bits.read(1)? != 0;
+                }
+            }
+        }
+    }
+    let pattern_code = bits.read012()? as usize;
+    let pattern_table = match first.quantizer {
+        1..=10 => [0, 2, 1][pattern_code],
+        11..=20 => [1, 0, 2][pattern_code],
+        _ => [2, 1, 0][pattern_code],
+    };
+    let mspel = motion_precision && bits.read(1)? != 0;
+    let transform = if block_transform {
+        if bits.read(1)? == 0 {
+            None
+        } else {
+            Some(bits.read012()?)
+        }
+    } else {
+        Some(0)
+    };
+    let coefficient_table = if per_mb_table && bits.read(1)? != 0 {
+        None
+    } else {
+        Some(bits.read012()?)
+    };
+    let dc_table = bits.read(1)? as u8;
+    let motion_table = bits.read(1)? as u8;
+    Ok(Wmv2PredictedHeader {
+        skipped,
+        payload_bit: bits.position,
+        pattern_table,
+        coefficient_table,
+        dc_table,
+        motion_table,
+        mspel,
+        alternative_motion,
+        transform,
+    })
+}
+
+fn decode_vc1(format: &VideoFormat, samples: &[Sample]) -> Result<Vec<Vec<u8>>, String> {
+    if format.private.len() < 4 {
+        return Err("Missing WMV3 sequence header".into());
+    }
+    let mut frames = Vec::new();
+    frames
+        .try_reserve_exact(samples.len())
+        .map_err(|_| "VC-1 frame allocation failed")?;
+    let mut past: Option<intra::Planes> = None;
+    let mut future: Option<(intra::Planes, Vec<vc1_motion::MotionVector>)> = None;
+    let mut rounding = 1u8;
+    for sample in samples {
+        match vc1::picture_kind(&sample.bytes, &format.private)? {
+            vc1::PictureKind::Intra => {
+                if let Some((picture, _)) = future.take() {
+                    frames.push(picture.rgb()?);
+                }
+                let picture = intra::decode(format, &sample.bytes)?;
+                frames.push(picture.rgb()?);
+                past = Some(picture);
+                rounding = 1;
+            }
+            vc1::PictureKind::Predicted => {
+                if let Some((picture, _)) = future.take() {
+                    frames.push(picture.rgb()?);
+                    past = Some(picture);
+                }
+                let anchor = past
+                    .as_ref()
+                    .ok_or("VC-1 P picture has no past reference")?;
+                rounding ^= 1;
+                future = Some(vc1::decode_predicted_with_motion(
+                    &sample.bytes,
+                    &format.private,
+                    anchor,
+                    rounding,
+                )?);
+            }
+            vc1::PictureKind::Bidirectional => {
+                if vc1_bidirectional::is_bi(&sample.bytes, &format.private)? {
+                    let picture = vc1_bidirectional::decode_bi(format, &sample.bytes)?;
+                    frames.push(picture.rgb()?);
+                    continue;
+                }
+                let previous = past
+                    .as_ref()
+                    .ok_or("VC-1 B picture has no past reference")?;
+                let (next, vectors) = future
+                    .as_ref()
+                    .ok_or("VC-1 B picture has no future reference")?;
+                let picture = vc1_bidirectional::decode_with_motion(
+                    &sample.bytes,
+                    &format.private,
+                    previous,
+                    next,
+                    vectors,
+                    rounding,
+                )?;
+                frames.push(picture.rgb()?);
+            }
+            vc1::PictureKind::Skipped => {
+                let picture = future
+                    .as_ref()
+                    .map(|v| &v.0)
+                    .or(past.as_ref())
+                    .ok_or("VC-1 skipped picture has no reference")?;
+                frames.push(picture.rgb()?);
+            }
+        }
+    }
+    if let Some((picture, _)) = future {
+        frames.push(picture.rgb()?);
+    }
+    Ok(frames)
 }
 
 fn wmv2_header(private: &[u8], sample: &[u8]) -> Result<Wmv2Header, String> {
@@ -808,14 +1002,53 @@ fn decode_video(
         return Err("ASF video stream contains no complete media objects".into());
     }
     let codec = &format.fourcc;
-    if matches!(codec, b"WMV2" | b"WMV3") {
-        if codec == b"WMV3" && format.private.len() < 4 {
-            return Err("Missing WMV3 sequence header".into());
+    if codec == b"WMV3" {
+        let frames = decode_vc1(format, &samples)?;
+        return Ok((format.width, format.height, frames, sample_rate(&samples)));
+    }
+    if codec == b"WMV2" {
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        frames
+            .try_reserve_exact(samples.len())
+            .map_err(|_| "ASF frame allocation failed")?;
+        let mut reference: Option<intra::Planes> = None;
+        let mut wmv_no_rounding = true;
+        for sample in &samples {
+            let heading = wmv2_header(&format.private, &sample.bytes)?;
+            if !heading.intra {
+                wmv_no_rounding = !wmv_no_rounding;
+                let prediction = wmv2_predicted_header(
+                    &format.private,
+                    &sample.bytes,
+                    format.width,
+                    format.height,
+                )?;
+                if prediction.skipped.iter().all(|skip| *skip) {
+                    let picture = reference
+                        .as_ref()
+                        .ok_or("WMV2 skipped picture has no reference")?;
+                    frames.push(picture.rgb()?);
+                    continue;
+                }
+                let previous = reference
+                    .as_ref()
+                    .ok_or("WMV2 predicted picture has no reference")?;
+                let picture = intra::decode_predicted(
+                    format,
+                    &sample.bytes,
+                    previous,
+                    &prediction,
+                    wmv_no_rounding,
+                )?;
+                frames.push(picture.rgb()?);
+                reference = Some(picture);
+                continue;
+            }
+            let picture = intra::decode(format, &sample.bytes)?;
+            frames.push(picture.rgb()?);
+            reference = Some(picture);
+            wmv_no_rounding = true;
         }
-        let frames = samples
-            .iter()
-            .map(|sample| intra::decode(format, &sample.bytes))
-            .collect::<Result<Vec<_>, _>>()?;
         return Ok((format.width, format.height, frames, sample_rate(&samples)));
     }
     if matches!(codec, b"WMV1" | b"WVC1" | b"WMVA") {
@@ -979,7 +1212,7 @@ fn decode_audio(stream: &Stream, samples: &[Sample]) -> Result<Option<Soundtrack
         .collect::<Vec<_>>();
     packets.sort_by_key(|sample| (sample.timestamp, sample.number));
     if packets.is_empty() {
-        return Err(format!("ASF audio stream {} has no samples", stream.number));
+        return Ok(None);
     }
     let mut sound = match format.tag {
         1 | 3 => {

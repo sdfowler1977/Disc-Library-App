@@ -1,9 +1,21 @@
-//! Bink container parsing and the supported Bink 1 block reconstruction path.
+//! Bink container parsing and picture and sound reconstruction.
 //!
 //! The reader deliberately rejects coding modes it cannot reconstruct. It
 //! never turns packet bytes into a substitute picture or silently drops sound.
 
+use crate::audio_mastering::Soundtrack;
 use crate::footage::Clip;
+
+#[path = "bink/audio.rs"]
+mod audio;
+#[path = "bink/entropy.rs"]
+mod entropy;
+#[path = "bink/motion.rs"]
+mod motion;
+#[path = "bink/reconstruction.rs"]
+mod reconstruction;
+#[path = "bink/spatial.rs"]
+mod spatial;
 
 const ALPHA_FLAG: u32 = 0x0010_0000;
 const SCALE_MASK: u32 = 0xf000_0000;
@@ -28,6 +40,42 @@ struct Header {
     flags: u32,
     audio: Vec<AudioDescription>,
     table_start: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BinkDescription {
+    pub(crate) frame_count: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) fps: (u32, u32),
+    pub(crate) audio: Vec<BinkTrack>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BinkTrack {
+    pub(crate) rate: u32,
+    pub(crate) flags: u16,
+    pub(crate) id: u32,
+}
+
+pub(crate) fn describe_header(bytes: &[u8], file_len: u64) -> Result<BinkDescription, String> {
+    let actual_len = usize::try_from(file_len).map_err(|_| "Bink file exceeds address space")?;
+    let header = parse_header_prefix(bytes, actual_len, false)?;
+    Ok(BinkDescription {
+        frame_count: header.frame_count,
+        width: header.width,
+        height: header.height,
+        fps: header.fps,
+        audio: header
+            .audio
+            .iter()
+            .map(|track| BinkTrack {
+                rate: track.rate,
+                flags: track.flags,
+                id: track.id,
+            })
+            .collect(),
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +104,14 @@ fn reserve<T>(items: &mut Vec<T>, count: usize, what: &str) -> Result<(), String
 }
 
 fn parse_header(bytes: &[u8]) -> Result<Header, String> {
+    parse_header_prefix(bytes, bytes.len(), true)
+}
+
+fn parse_header_prefix(
+    bytes: &[u8],
+    actual_len: usize,
+    require_index: bool,
+) -> Result<Header, String> {
     if bytes.len() < 44 {
         return Err("Bink header is truncated".into());
     }
@@ -68,7 +124,7 @@ fn parse_header(bytes: &[u8]) -> Result<Header, String> {
     let revision = bytes[3];
     let declared_end = usize::try_from(le32(bytes, 4)? as u64 + 8)
         .map_err(|_| "Bink declared size exceeds address space")?;
-    if declared_end < 44 || declared_end > bytes.len() {
+    if declared_end < 44 || declared_end > actual_len {
         return Err("Bink declared size is outside the available file".into());
     }
     let frame_count =
@@ -124,7 +180,7 @@ fn parse_header(bytes: &[u8]) -> Result<Header, String> {
                 .ok_or("Bink frame table overflow")?,
         )
         .ok_or("Bink frame table overflow")?;
-    if table_end > declared_end {
+    if table_end > declared_end || (require_index && table_end > bytes.len()) {
         return Err("Bink frame table is truncated".into());
     }
     let mut audio = Vec::new();
@@ -831,10 +887,15 @@ fn split_audio<'a>(
     bytes: &'a [u8],
     header: &Header,
     range: FrameRange,
-) -> Result<(&'a [u8], Option<String>), String> {
+) -> Result<(&'a [u8], Vec<Option<&'a [u8]>>), String> {
     let mut at = range.start;
-    let mut unsupported = None;
-    for (index, track) in header.audio.iter().enumerate() {
+    let mut packets = Vec::new();
+    reserve(
+        &mut packets,
+        header.audio.len(),
+        "Bink sound packet references",
+    )?;
+    for index in 0..header.audio.len() {
         let size_end = at.checked_add(4).ok_or("Bink sound offset overflow")?;
         if size_end > range.end {
             return Err(format!("Bink frame ends inside audio track {}", index + 1));
@@ -843,6 +904,7 @@ fn split_audio<'a>(
             .map_err(|_| "Bink sound packet size exceeds address space")?;
         at = size_end;
         if packet_size == 0 {
+            packets.push(None);
             continue;
         }
         if packet_size < 4 {
@@ -857,40 +919,109 @@ fn split_audio<'a>(
         if packet_end > range.end {
             return Err(format!("Bink sound packet {} exceeds its frame", index + 1));
         }
-        let channels = if track.flags & 0x2000 != 0 { 2 } else { 1 };
-        let transform = if track.flags & 0x1000 != 0 {
-            "DCT"
-        } else {
-            "RDFT"
-        };
-        if unsupported.is_none() {
-            unsupported = Some(format!(
-                "Bink {transform} sound decoding is not implemented for track {} (id {}, {} Hz, {channels} channel{}, maximum decoded packet size {} bytes)",
-                index + 1,
-                track.id,
-                track.rate,
-                if channels == 1 { "" } else { "s" },
-                track.max_decoded_bytes,
-            ));
-        }
+        packets.push(Some(&bytes[at..packet_end]));
         at = packet_end;
     }
-    Ok((&bytes[at..range.end], unsupported))
+    Ok((&bytes[at..range.end], packets))
 }
 
-/// The two independently coded picture slices are located by the frame's
-/// second word. Validate their boundaries before interpreting either slice.
-fn bink2_slices(packet: &[u8]) -> Result<(&[u8], &[u8], u32), String> {
-    if packet.len() < 10 {
-        return Err("Bink 2 picture packet is shorter than its slice header".into());
+fn decode_sound(
+    header: &Header,
+    frame_packets: &[Vec<Option<&[u8]>>],
+) -> Result<Vec<Soundtrack>, String> {
+    let mut tracks = Vec::new();
+    reserve(&mut tracks, header.audio.len(), "Bink soundtracks")?;
+    for (index, description) in header.audio.iter().enumerate() {
+        let mut decoder = audio::Decoder::new(
+            description.rate,
+            description.flags,
+            description.max_decoded_bytes,
+        )
+        .map_err(|error| {
+            format!(
+                "Bink sound track {} (id {}): {error}",
+                index + 1,
+                description.id
+            )
+        })?;
+        let mut samples = Vec::new();
+        for packets in frame_packets {
+            if let Some(packet) = packets
+                .get(index)
+                .ok_or("Bink sound packet table is incomplete")?
+            {
+                let decoded = decoder.decode_packet(packet).map_err(|error| {
+                    format!(
+                        "Bink sound track {} (id {}): {error}",
+                        index + 1,
+                        description.id
+                    )
+                })?;
+                samples
+                    .try_reserve(decoded.len())
+                    .map_err(|_| "Not enough memory for decoded Bink sound")?;
+                samples.extend(decoded);
+            }
+        }
+        if samples.is_empty() {
+            return Err(format!(
+                "Bink sound track {} (id {}) produced no samples",
+                index + 1,
+                description.id
+            ));
+        }
+        let mut track = Soundtrack::new(description.rate, decoder.channels(), samples);
+        track.name = if decoder.channels() == 2 {
+            "Stereo".into()
+        } else {
+            "Mono".into()
+        };
+        tracks.push(track);
+    }
+    Ok(tracks)
+}
+
+/// A short picture has one slice after the flags word. Taller pictures store
+/// the second slice's byte offset in the next word.
+fn bink2_slices(
+    packet: &[u8],
+    height: usize,
+) -> Result<(&[u8], Option<&[u8]>, u32, usize), String> {
+    if packet.len() < 5 {
+        return Err("Bink 2 picture packet is shorter than its flags word and slice".into());
     }
     let flags = le32(packet, 0)?;
+    if flags & 0x10000 != 0 && flags & 0xc000 != 0xc000 {
+        return Err("Bink 2 row/column block flag prefix is unsupported".into());
+    }
+    let aligned_height = height.checked_add(31).ok_or("Bink 2 height overflow")? & !31;
+    let rows = aligned_height / 32;
+    if aligned_height < 128 {
+        return Ok((&packet[4..], None, flags, rows));
+    }
+    if packet.len() < 10 {
+        return Err("Bink 2 picture packet is shorter than its two-slice header".into());
+    }
+    let first_height = height
+        .checked_div(2)
+        .and_then(|half| half.checked_add(16))
+        .ok_or("Bink 2 slice height overflow")?
+        & !31;
+    let split_row = first_height / 32;
+    if split_row == 0 || split_row >= rows {
+        return Err("Bink 2 slice schedule is outside the picture".into());
+    }
     let second = usize::try_from(le32(packet, 4)?)
         .map_err(|_| "Bink 2 second slice offset exceeds address space")?;
     if second <= 8 || second >= packet.len() {
         return Err("Bink 2 second slice offset is outside its picture packet".into());
     }
-    Ok((&packet[8..second], &packet[second..], flags))
+    Ok((
+        &packet[8..second],
+        Some(&packet[second..]),
+        flags,
+        split_row,
+    ))
 }
 
 fn decode_bink1(bytes: &[u8], header: &Header, ranges: &[FrameRange]) -> Result<Clip, String> {
@@ -908,12 +1039,12 @@ fn decode_bink1(bytes: &[u8], header: &Header, ranges: &[FrameRange]) -> Result<
     }
     let mut frames = Vec::new();
     reserve(&mut frames, ranges.len(), "decoded Bink pictures")?;
+    let mut sound_packets = Vec::new();
+    reserve(&mut sound_packets, ranges.len(), "Bink sound packet index")?;
     let (mut previous_y, mut previous_u, mut previous_v) = (None, None, None);
     for (frame_index, range) in ranges.iter().copied().enumerate() {
-        let (packet, unsupported_audio) = split_audio(bytes, header, range)?;
-        if let Some(message) = unsupported_audio {
-            return Err(message);
-        }
+        let (packet, audio_packets) = split_audio(bytes, header, range)?;
+        sound_packets.push(audio_packets);
         if packet.is_empty() {
             return Err(format!("Bink frame {} has no picture payload", frame_index));
         }
@@ -1004,7 +1135,7 @@ fn decode_bink1(bytes: &[u8], header: &Header, ranges: &[FrameRange]) -> Result<
         height: header.height,
         fps: header.fps,
         frames,
-        audio: Vec::new(),
+        audio: decode_sound(header, &sound_packets)?,
     })
 }
 
@@ -1019,32 +1150,79 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
                 char::from(header.revision)
             ));
         }
-        let mut first_audio = None;
-        let mut first_flags = 0;
-        for (index, range) in ranges.iter().copied().enumerate() {
-            let (packet, unsupported_audio) = split_audio(bytes, &header, range)?;
-            let (_first, _second, flags) =
-                bink2_slices(packet).map_err(|error| format!("Bink 2 frame {index}: {error}"))?;
-            if index == 0 {
-                first_flags = flags;
-            }
-            if first_audio.is_none() {
-                first_audio = unsupported_audio;
-            }
+        if header.flags & ALPHA_FLAG != 0 {
+            return Err("Bink 2 alpha plane is unsupported".into());
         }
-        let sound = first_audio
-            .map(|message| format!(". {message}"))
-            .unwrap_or_default();
-        return Err(format!(
-            "Bink 2 revision 'g' compressed picture reconstruction is not implemented (frame 0, flags 0x{first_flags:08x}){sound}"
-        ));
+        if header.flags & SCALE_MASK != 0 {
+            return Err("Bink 2 picture scaling is unsupported".into());
+        }
+        if !ranges.first().is_some_and(|range| range.keyframe) {
+            return Err("Bink 2 first frame is not marked as a key frame".into());
+        }
+        let mut frames = Vec::new();
+        reserve(&mut frames, ranges.len(), "decoded Bink pictures")?;
+        let mut sound_packets = Vec::new();
+        reserve(&mut sound_packets, ranges.len(), "Bink sound packet index")?;
+        let mut previous = None;
+        for (index, range) in ranges.iter().copied().enumerate() {
+            let (packet, audio_packets) = split_audio(bytes, &header, range)?;
+            sound_packets.push(audio_packets);
+            let (first, second, flags, split_row) = bink2_slices(packet, header.height)
+                .map_err(|error| format!("Bink 2 frame {index}: {error}"))?;
+            let picture = reconstruction::decode_frame(
+                first,
+                second,
+                flags,
+                range.keyframe,
+                header.width,
+                header.height,
+                split_row,
+                previous.as_ref(),
+            )
+            .map_err(|error| format!("Bink 2 frame {index}: {error}"))?;
+            frames.push(picture.rgb24()?);
+            previous = Some(picture);
+        }
+        return Ok(Clip {
+            width: header.width,
+            height: header.height,
+            fps: header.fps,
+            frames,
+            audio: decode_sound(&header, &sound_packets)?,
+        });
     }
     decode_bink1(bytes, &header, &ranges)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, parse_header};
+    use super::{bink2_slices, decode, parse_header};
+
+    #[test]
+    fn short_picture_uses_one_slice_after_flags_word() {
+        let packet = [0x18, 0x20, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd];
+        let (first, second, flags, split_row) = bink2_slices(&packet, 96).expect("one slice");
+        assert_eq!(flags, 0x2018);
+        assert_eq!(first, &packet[4..]);
+        assert!(second.is_none());
+        assert_eq!(split_row, 3);
+    }
+
+    #[test]
+    fn tall_picture_uses_geometry_based_slice_boundary() {
+        let packet = [0x18, 0x20, 0, 0, 12, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let (first, second, _, split_row) = bink2_slices(&packet, 130).expect("two slices");
+        assert_eq!(split_row, 2);
+        assert_eq!(first, &packet[8..12]);
+        assert_eq!(second.expect("second slice"), &packet[12..]);
+    }
+
+    #[test]
+    fn block_flag_prefix_has_scoped_error() {
+        let packet = [0, 0, 1, 0, 0xff];
+        let error = bink2_slices(&packet, 96).expect_err("block flags need explicit handling");
+        assert!(error.contains("row/column block flag prefix"));
+    }
 
     struct Writer {
         bytes: Vec<u8>,

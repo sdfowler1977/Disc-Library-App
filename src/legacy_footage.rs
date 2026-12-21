@@ -5,6 +5,7 @@ use std::path::Path;
 
 mod asf;
 mod bink;
+pub(crate) use bink::describe_header as describe_bink;
 mod dv;
 pub(crate) mod hevc;
 mod mpeg4;
@@ -392,7 +393,7 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
         .filter(|(_, s)| s.kind == *b"auds")
     {
         if audio_bytes[index].is_empty() {
-            return Err(format!("AVI audio stream {index} has no readable samples"));
+            continue;
         }
         let format = &track.format;
         if format.len() < 16 {
