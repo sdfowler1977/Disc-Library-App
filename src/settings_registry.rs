@@ -2508,6 +2508,26 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Runtime memory budget (status, configure, policy, reserve, ceiling, load, unload, touch; mode, ceiling_bytes, reserve_bytes, name, system_bytes, accelerator_bytes)",
         r#"{}"#,
     ),
+    (
+        "hw_encoder_tuning",
+        "Hardware encoder tuning (platform, rate control, picture group, negotiation)",
+        "{}",
+    ),
+    (
+        "workload_scheduler",
+        "NPU/GPU/CPU/DSP workload scheduler (devices, routing, execution plans)",
+        "{}",
+    ),
+    (
+        "accel_kernels",
+        "Accelerator kernel capabilities and dispatch (scan, bindings, receipts)",
+        "{}",
+    ),
+    (
+        "codec_widgets",
+        "Codec telemetry and HDR colour widgets (state, commands)",
+        "{}",
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {

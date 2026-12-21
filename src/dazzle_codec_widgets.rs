@@ -30,10 +30,12 @@
 //! so the declaration and the drawn value agree on what is being reported.
 
 use crate::dazzle_library_widgets::{load_widget, validate_declaration, BindingError};
-use crate::hevc_av1::{Av1Stream, ColourDescription, HdrMetadata, HevcStream};
+use crate::hevc_av1::{
+    parse_av1_stream, parse_hevc_stream, Av1Stream, ColourDescription, HdrMetadata, HevcStream,
+};
 use crate::hw_encoder_tuning::{
-    Adjustment, EncoderPlatform, EncodePlan, GopProfile, RateController, RateControlMode,
-    RateProfile,
+    mode_label, Adjustment, CodecSupport, EncoderPlatform, EncodePlan, GopProfile, QualityLadder,
+    RateController, RateControlMode, RateModel, RateProfile,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -820,6 +822,220 @@ pub fn validate_encoder_telemetry(document: &Value) -> Result<(), BindingError> 
 pub fn validate_shipped_codec_declarations() -> Result<(), BindingError> {
     validate_hdr_color(&load_widget(HDR_COLOR_DOCUMENT)?)?;
     validate_encoder_telemetry(&load_widget(ENCODER_TELEMETRY_DOCUMENT)?)
+}
+
+// ---------------------------------------------------------------------------
+// The operation surface
+// ---------------------------------------------------------------------------
+
+/// The picture the measurement encoder codes: small enough that the run
+/// stays fast, even enough for the encoder's own block grid, and given to
+/// the encoder at the rate the negotiation settled on.
+const MEASUREMENT_WIDTH: u32 = 128;
+const MEASUREMENT_HEIGHT: u32 = 96;
+const MEASUREMENT_FRAMES: u32 = 8;
+
+/// Whether the bytes open with a start code, the way an HEVC elementary
+/// stream carries its units. Leading zero bytes before the start code are
+/// part of the stream.
+fn leads_with_start_code(data: &[u8]) -> bool {
+    for index in 0..data.len().saturating_sub(2) {
+        if data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1 {
+            return data[..index].iter().all(|byte| *byte == 0);
+        }
+    }
+    false
+}
+
+/// Run the product's own encoder over a small deterministic picture and
+/// return the rate the run measured, in kilobits a second, with the total
+/// bytes the run produced.
+fn measure_encoder_rate(
+    tuning: &crate::hw_encoder_tuning::TuningInput,
+    target_bitrate_kbps: u32,
+) -> Result<(u32, u64), String> {
+    use crate::media_pipeline::compute::ComputeTopology;
+    use crate::media_pipeline::h264::RealH264Encoder;
+    use crate::media_pipeline::types::MemoryPolicy;
+    let width = MEASUREMENT_WIDTH as usize;
+    let height = MEASUREMENT_HEIGHT as usize;
+    let frame_rate = tuning.format.rate().max(1);
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut encoder = RealH264Encoder::new(width, height, frame_rate, target_bitrate_kbps);
+    let mut bytes = 0u64;
+    for frame in 0..MEASUREMENT_FRAMES {
+        // A deterministic moving pattern: every frame differs from the one
+        // before it, so the encoder's inter prediction and its rate control
+        // both do real work.
+        let luma = (0..width * height)
+            .map(|index| {
+                let x = index % width;
+                let y = index / width;
+                ((x * 7 + y * 11 + frame as usize * 13) % 256) as u8
+            })
+            .collect::<Vec<u8>>();
+        let chroma = vec![128u8; (width / 2) * (height / 2)];
+        let pts_us = u64::from(frame) * 1_000_000 / u64::from(frame_rate);
+        let (compressed, _) =
+            encoder.encode_yuv420p(&topology, &luma, &chroma, &chroma, pts_us, frame == 0);
+        bytes += compressed.avcc_sample.len() as u64;
+    }
+    let milli = bytes
+        .saturating_mul(8)
+        .saturating_mul(u64::from(frame_rate))
+        .saturating_mul(1000)
+        .checked_div(u64::from(MEASUREMENT_FRAMES))
+        .ok_or_else(|| "the measurement run produced no rate".to_string())?;
+    Ok((((milli + 500) / 1000) as u32, bytes))
+}
+
+/// The codec widget operation: the CLI and the serve bridge drive it to draw
+/// both codec widgets from real data. The encoder telemetry widget is drawn
+/// from a real encoder negotiation plus a real encoder measurement; the HDR
+/// colour widget is drawn from a real HEVC or AV1 bitstream.
+///
+/// Every input field is optional:
+/// * `stream` — the path of an HEVC or AV1 bitstream the colour widget
+///   reports on. Without one the widget honestly reports that no bitstream
+///   has been presented.
+/// * `commands` — the widget commands to run: "renegotiate_encoder" on the
+///   encoder telemetry widget and "copy_colour_report" on the HDR colour
+///   widget. Each entry is an object carrying the command name and, at most,
+///   the widget it belongs to.
+/// * The delivery settings the negotiation works from are the same fields
+///   the hardware encoder tuning operation reads: "codec", "hardware",
+///   "quality", "width", "height", "frame_rate" and "bitrate_kbps", each
+///   seeded from the saved delivery settings when omitted.
+///
+/// The caller supplies the saved delivery settings and the encoder families
+/// the machine reports, so the module names no store and no platform path of
+/// its own.
+pub fn operation(
+    input: &Value,
+    saved: &crate::hw_encoder_tuning::SavedDelivery,
+    families: &[CodecSupport],
+) -> Result<Value, String> {
+    // The wiring proof runs on every call: the declarations the widgets bind
+    // must agree with the binding before a single row is drawn.
+    validate_shipped_codec_declarations().map_err(|e| e.to_string())?;
+    let tuning = crate::hw_encoder_tuning::read_tuning_input(input, saved)?;
+    let negotiated = crate::hw_encoder_tuning::negotiate_tuning(&tuning, families)?;
+    let mut telemetry = EncoderTelemetry::from_plan(&negotiated.plan);
+    // The measured rate comes from a real run of the product's own encoder
+    // over the measurement picture, at the rate the negotiation settled on.
+    let (measured_bitrate_kbps, measured_bytes) =
+        measure_encoder_rate(&tuning, telemetry.rate.target_bitrate_kbps)?;
+    let ladder = QualityLadder::default();
+    let model = RateModel::default();
+    let mut controller = RateController::new(
+        telemetry.rate.target_bitrate_kbps,
+        model.quantizer_for_density(ladder.density(tuning.step, tuning.format)),
+        telemetry.rate.min_quantizer,
+        telemetry.rate.max_quantizer,
+    );
+    controller.update(measured_bitrate_kbps);
+    telemetry.record_measurement(&controller);
+    // The colour widget reports the bitstream the caller presented; without
+    // one it honestly reports that nothing has been presented.
+    let stream_path = input
+        .get("stream")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    let (report, stream) = match stream_path {
+        None => (ColourReport::default(), Value::Null),
+        Some(path) => {
+            let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            if data.is_empty() {
+                return Err(format!("{path}: the file carries no picture data"));
+            }
+            let (report, codec) = if leads_with_start_code(&data) {
+                (
+                    ColourReport::from_hevc_stream(&parse_hevc_stream(&data)?),
+                    "hevc",
+                )
+            } else {
+                (
+                    ColourReport::from_av1_stream(&parse_av1_stream(&data)?),
+                    "av1",
+                )
+            };
+            (report, json!({ "path": path, "codec": codec, "bytes": data.len() }))
+        }
+    };
+    let mut outcomes = Vec::new();
+    if let Some(commands) = input.get("commands").and_then(Value::as_array) {
+        for command in commands {
+            let object = command
+                .as_object()
+                .ok_or_else(|| format!("the command is not an object: {command}"))?;
+            let name = object
+                .get("command")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "the command carries no command name".to_owned())?;
+            let widget = object.get("widget").and_then(Value::as_str);
+            let outcome = match name {
+                "renegotiate_encoder" => {
+                    if !matches!(widget, None | Some(ENCODER_TELEMETRY_WIDGET)) {
+                        return Err(format!(
+                            "the codec widgets hold no widget named {widget:?}"
+                        ));
+                    }
+                    json!({
+                        "outcome": "encoder_renegotiated",
+                        "command": name,
+                        "state": telemetry.state().state_value(),
+                    })
+                }
+                "copy_colour_report" => {
+                    if !matches!(widget, None | Some(HDR_COLOR_WIDGET)) {
+                        return Err(format!(
+                            "the codec widgets hold no widget named {widget:?}"
+                        ));
+                    }
+                    json!({
+                        "outcome": "colour_report_copied",
+                        "command": name,
+                        "state": report.state().state_value(),
+                        "rows": rows_json(&report.rows()),
+                    })
+                }
+                other => {
+                    return Err(format!(
+                        "the codec widgets hold no command named {other:?}"
+                    ))
+                }
+            };
+            outcomes.push(outcome);
+        }
+    }
+    Ok(json!({
+        "operation": "codec_widgets",
+        "state": {
+            ENCODER_TELEMETRY_WIDGET: encoder_telemetry_json(&telemetry),
+            HDR_COLOR_WIDGET: colour_report_json(&report),
+        },
+        "encoder": {
+            "platform": EncoderPlatform::host().label(),
+            "hardware_attempted": negotiated.codec.hardware,
+            "hardware_accepted": negotiated.codec.hardware,
+            "codec": negotiated.codec.codec.label(),
+            "pixel_format": negotiated.codec.pixel_format.label(),
+            "bit_depth": negotiated.codec.bit_depth,
+            "rate_control": mode_label(negotiated.codec.rate_control),
+            "lookahead_frames": negotiated.codec.lookahead_frames,
+            "measured_encoder": "H.264",
+            "measured_bitrate_kbps": measured_bitrate_kbps,
+            "measured_bytes": measured_bytes,
+            "measurement": {
+                "width": MEASUREMENT_WIDTH,
+                "height": MEASUREMENT_HEIGHT,
+                "frames": MEASUREMENT_FRAMES,
+            },
+        },
+        "stream": stream,
+        "outcomes": outcomes,
+    }))
 }
 
 #[cfg(test)]
