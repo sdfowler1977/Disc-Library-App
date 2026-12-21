@@ -2960,6 +2960,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Codec telemetry and HDR colour widgets (state, commands)",
         "{}",
     ),
+    (
+        "ai_providers",
+        "Optional AI peer registry (status, list, select, negotiate, register, enable, disable, remove, ask; path, enabled, peers, capability, id, provider, question, tool, session, context)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3126,6 +3131,41 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // The optional AI peer registry. The switch is off, so a build that has
+    // never been configured selects no peer and every selection reports the
+    // AI door as closed. The path and the peer list seed a configuration
+    // file that does not exist yet, so a first run is configurable from the
+    // settings alone.
+    entries.push(descriptor(
+        "ai_providers.enabled",
+        "AI peer switch (off means no peer is ever selected)",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "ai_providers.path",
+        "Where the AI peer configuration lives (empty means the application folder)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "ai_providers.peers",
+        "AI peer list used when the configuration file does not exist yet",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("[]".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,

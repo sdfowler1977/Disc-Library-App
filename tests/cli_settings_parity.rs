@@ -1272,3 +1272,102 @@ fn the_product_runs_with_ai_off() {
 fn ui_source() -> String {
     source("src/ui.rs")
 }
+
+/// The operations entry drives the same registry the `--providers` surface
+/// reports: it reads and writes the peer record, chooses a peer for a
+/// capability, reports the protocol revision the build and the peer agree on,
+/// and refuses a field the action it was given does not name.
+#[test]
+fn the_ai_provider_operation_reads_configures_and_reports() {
+    let tmp = TempDir::new("ai-operation");
+    let config = tmp.path.join("peers.json");
+    let path = serde_json::json!(config.display().to_string());
+    let call = |fields: serde_json::Value| {
+        ai_providers::operation(&fields, &tmp.path).map_err(|e| e.to_string())
+    };
+
+    // Nothing configured yet: the door is closed and the report says why.
+    let status = call(serde_json::json!({"action": "status", "path": path}))
+        .expect("a missing configuration must still report");
+    assert_eq!(status["ai_enabled"], serde_json::json!(false));
+    assert_eq!(status["stored"], serde_json::json!(false));
+    assert_eq!(status["note"], serde_json::json!("AI is switched off"));
+    assert_eq!(status["path"], path);
+
+    // A peer is registered and the record is written.
+    let registered = call(serde_json::json!({
+        "action": "register",
+        "path": path,
+        "provider": {
+            "id": "desk",
+            "kind": "chat",
+            "url": "http://127.0.0.1:9000",
+            "capabilities": ["text"],
+            "priority": 10,
+        },
+    }))
+    .expect("registering a peer must succeed");
+    assert_eq!(registered["written"], serde_json::json!(true));
+    assert_eq!(registered["providers"][0]["id"], serde_json::json!("desk"));
+    assert!(config.exists(), "the record must be written");
+
+    // The switch turns on and the peer is then selected for its capability.
+    let enabled = call(serde_json::json!({"action": "enable", "path": path}))
+        .expect("turning the switch on must succeed");
+    assert_eq!(enabled["ai_enabled"], serde_json::json!(true));
+    let selection = call(serde_json::json!({
+        "action": "select",
+        "path": path,
+        "capability": "text",
+    }))
+    .expect("selecting a peer must succeed");
+    assert_eq!(selection["selection"]["ready"], serde_json::json!(true));
+    assert_eq!(
+        selection["selection"]["provider"],
+        serde_json::json!("desk")
+    );
+
+    // The protocol revision this build and the peer agree on is reported.
+    let negotiated = call(serde_json::json!({
+        "action": "negotiate",
+        "path": path,
+        "id": "desk",
+    }))
+    .expect("negotiating a protocol must succeed");
+    assert_eq!(
+        negotiated["providers"][0]["negotiated"],
+        serde_json::json!("1")
+    );
+
+    // The peer is switched off, then removed, and the record follows.
+    let disabled = call(serde_json::json!({
+        "action": "disable",
+        "path": path,
+        "id": "desk",
+    }))
+    .expect("switching a peer off must succeed");
+    assert_eq!(disabled["providers"][0]["enabled"], serde_json::json!(false));
+    let removed = call(serde_json::json!({
+        "action": "remove",
+        "path": path,
+        "id": "desk",
+    }))
+    .expect("removing a peer must succeed");
+    assert_eq!(
+        removed["providers"].as_array().map(Vec::len),
+        Some(0),
+        "the record must hold no peer"
+    );
+
+    // A field the action does not name is refused rather than ignored.
+    let error = call(serde_json::json!({
+        "action": "select",
+        "path": path,
+        "question": "why",
+    }))
+    .expect_err("an unrelated field must be refused");
+    assert!(
+        error.contains("question"),
+        "the refusal must name the field: {error}"
+    );
+}

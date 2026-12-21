@@ -4464,6 +4464,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "ai_providers" => Some("ai_providers."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -4484,6 +4485,16 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                         .check(descriptor.kind, &value)
                         .map_err(|e| format!("{variable}: {e}"))?;
                     value.to_json()
+                }
+                None if name == "ai_providers"
+                    && field == "enabled"
+                    && origin == Origin::BuiltInDefault =>
+                {
+                    // The AI switch lives in the peer configuration file. The
+                    // saved setting supplies its default only for a
+                    // configuration that does not exist yet, so a built-in
+                    // default must never mask a switch the record carries.
+                    continue
                 }
                 None if origin == Origin::BuiltInDefault
                     && (fields.contains_key(field) || saved.to_json() == "") =>
@@ -4568,6 +4579,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
+        "ai_providers" => ai_providers::operation(&x, &crate::queue::home()),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
