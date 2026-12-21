@@ -13,6 +13,7 @@ pub mod dazzle_studio_shell;
 pub mod scene_transitions;
 pub mod timeline_edl;
 pub mod multicam_sync;
+pub mod multiview_grid;
 pub mod quality_guard;
 pub mod video_filters;
 pub mod studio_audio_mixer;
@@ -24,6 +25,7 @@ pub mod media_organizer;
 pub mod motion_graphics;
 pub mod audio_restoration;
 pub mod render_queue;
+pub mod snapshot_png;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
 

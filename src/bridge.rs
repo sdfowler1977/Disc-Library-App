@@ -4864,6 +4864,54 @@ impl Desktop {
                     "file_name": {"type": "string"},
                     "directory": {"type": "string"}
                 });
+            } else if name == "multiview_grid" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "layouts", "render", "safe_areas"]
+                    },
+                    "layout": {
+                        "type": "string",
+                        "enum": [
+                            "2x2",
+                            "8_horizontal_top",
+                            "8_horizontal_bottom",
+                            "8_vertical_left",
+                            "3x3",
+                            "4x4",
+                            "24_scenes"
+                        ]
+                    },
+                    "show_labels": {"type": "boolean"},
+                    "show_safe_areas": {"type": "boolean"},
+                    "tally_borders": {"type": "boolean"},
+                    "width": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "height": {"type": "integer", "minimum": 1, "maximum": 16384},
+                    "scenes": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "source": {"type": "string", "minLength": 1},
+                                "label": {"type": "string", "minLength": 1},
+                                "color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+                                "pattern": {"type": "string", "enum": ["bars", "gradient"]},
+                                "tile": {"type": "integer", "minimum": 0},
+                                "width": {"type": "integer", "minimum": 1, "maximum": 16384},
+                                "height": {"type": "integer", "minimum": 1, "maximum": 16384}
+                            }
+                        }
+                    },
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "border_width": {"type": "integer", "minimum": 1, "maximum": 64},
+                    "guide_color": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+                    "guide_opacity": {"type": "number", "minimum": 0.0, "maximum": 1.0}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -4998,7 +5046,10 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(k, "network_delivery" | "memory_budget" | "library_catalog") {
+            if matches!(
+                k,
+                "network_delivery" | "memory_budget" | "library_catalog" | "multiview_grid"
+            ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());
@@ -5256,6 +5307,9 @@ impl App for Desktop {
                             .trim()
                             .parse::<i64>()
                             .map_err(|_| format!("Setting '{key}' expects an integer"))?;
+                        if matches!(key, "multiview.width" | "multiview.height") {
+                            crate::multiview_grid::validate_canvas_edge(key, n)?;
+                        }
                         crate::settings_registry::SettingValue::Int(n)
                     }
                     crate::settings_registry::ValueType::Float => {
