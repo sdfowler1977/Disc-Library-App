@@ -2965,6 +2965,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Codec telemetry and HDR colour widgets (state, commands)",
         "{}",
     ),
+    (
+        "restore_presets",
+        "Restoration and upscale presets (list, show, plan, apply, status; id, source, output, preset, target_height, container)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3131,6 +3136,48 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // The restoration and upscale presets: the catalog entry the operations
+    // pick when a request names none, the picture height they drive when a
+    // request names none, and whether a registered peer may add refinement
+    // notes beside the deterministic recipe.
+    entries.push(descriptor(
+        "restore_presets.default_preset",
+        "Default restoration preset identifier",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("dvd-480-to-1080".into()),
+        Rule::Choice(&[
+            "dvd-480-to-1080",
+            "dvd-480-to-2160",
+            "hd-1080-to-2160",
+            "uhd-8k-ready",
+            "tape-interlaced",
+            "film-grain",
+            "animation",
+        ]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "restore_presets.target_height",
+        "Output picture height the restore operation drives (zero keeps the preset height)",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "restore_presets.ai_refine",
+        "Let a registered peer add refinement notes beside the deterministic recipe",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,
