@@ -3023,6 +3023,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer" => {
             edit::operation(name, &x)
         }
+        "autopilot" => autopilot::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
         // One-shot CLI runs operate on persisted widget configuration only;

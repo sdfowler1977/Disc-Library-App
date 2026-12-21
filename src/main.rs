@@ -154,7 +154,12 @@ fn main() {
         println!("{}", legacy_intake::cli(&a).unwrap_or_default());
         return;
     }
-    if a.get(1).is_some_and(|s| s == "--autopilot") {
+    // A JSON request is the catalog operation, which the settings registry,
+    // the RPC and the UI also drive. A path, a disc name or a flag is the
+    // command line advisor.
+    if a.get(1).is_some_and(|s| s == "--autopilot")
+        && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
+    {
         println!("{}", autopilot::cli(&a).unwrap_or_default());
         return;
     }
