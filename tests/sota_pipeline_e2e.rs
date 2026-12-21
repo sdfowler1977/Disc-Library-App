@@ -76,7 +76,7 @@ mod media_pipeline {
     #[path = "../../src/media_pipeline/aac.rs"]
     pub mod aac;
     #[path = "../../src/media_pipeline/aac_lc.rs"]
-    mod aac_lc;
+    pub mod aac_lc;
     #[path = "../../src/media_pipeline/ac3.rs"]
     pub mod ac3;
     #[path = "../../src/media_pipeline/analysis.rs"]
