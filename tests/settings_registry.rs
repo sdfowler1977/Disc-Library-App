@@ -971,6 +971,17 @@ fn encode_device_is_uncapped_and_validated_against_dynamic_discovery() {
         rpc_registry.get_text("enc.device").unwrap(),
         "npu:0000000000012c88"
     );
+    rpc_registry.clear_compute_devices();
+    assert_eq!(
+        rpc_registry.get_text("enc.device").unwrap(),
+        "npu:0000000000012c88"
+    );
+    assert!(rpc_registry
+        .set_user(
+            "enc.device",
+            SettingValue::Text("npu:definitely-unavailable-device".to_owned())
+        )
+        .is_err());
 
     // Live default registry (without injected devices) accepts cpu and auto and rejects
     // unavailable explicit device ids against real OS discovery.

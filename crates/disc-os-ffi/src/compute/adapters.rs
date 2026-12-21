@@ -283,7 +283,13 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
     const GENERIC: u32 = 0x100;
     const CORE_LEVEL: u32 = 0x1000;
     const GRAPHICS_LEVEL: u32 = 0xb000;
-    for (filter, level) in [
+    const NPU_FILTERS: [(&Guid, u32); 4] = [
+        (&ML, GENERIC),
+        (&CORE, CORE_LEVEL),
+        (&NPU, GENERIC),
+        (&NPU, CORE_LEVEL),
+    ];
+    const ALL_FILTERS: [(&Guid, u32); 7] = [
         (&GRAPHICS, GRAPHICS_LEVEL),
         (&ML, GENERIC),
         (&CORE, CORE_LEVEL),
@@ -291,7 +297,9 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
         (&NPU, GENERIC),
         (&NPU, CORE_LEVEL),
         (&GPU, CORE_LEVEL),
-    ] {
+    ];
+    let filters: &[(&Guid, u32)] = if npu { &NPU_FILTERS } else { &ALL_FILTERS };
+    for &(filter, level) in filters {
         let Ok(list) = list(&factory, filter) else {
             continue;
         };
@@ -462,4 +470,105 @@ pub(super) fn probe() -> Report {
         gpu,
         direct_ml: directml().map(|()| "system library available; graph support unverified".into()),
     }
+}
+
+pub(super) fn probe_gpu() -> Report {
+    let gpu = scan(false, None);
+    let devices = gpu.as_ref().map(|r| r.0.clone()).unwrap_or_default();
+    let adapters = devices.iter().map(|item| item.name.clone()).collect();
+    let gpu = gpu.and_then(|(_, device)| {
+        device
+            .map(|(_, name, _, _)| name)
+            .ok_or_else(|| "GPU unavailable".into())
+    });
+    Report {
+        adapters,
+        devices,
+        npu: Err("NPU probe skipped for GPU-scoped request".into()),
+        gpu,
+        direct_ml: directml().map(|()| "system library available; graph support unverified".into()),
+    }
+}
+
+pub(super) fn has_npu_id(target_id: &str) -> bool {
+    !target_id.is_empty()
+        && scan(true, Some(target_id)).is_ok_and(|(_, selected)| selected.is_some())
+}
+
+/// Fast non-D3D12, non-QNN DXCore hardware identity snapshot used to detect
+/// real compute adapter arrivals, removals, or resets before reusing an
+/// in-process verified probe report.
+pub(super) fn hardware_fingerprint() -> Vec<(String, String, String)> {
+    let Ok(factory) = factory() else {
+        return Vec::new();
+    };
+    const GENERIC: u32 = 0x100;
+    const CORE_LEVEL: u32 = 0x1000;
+    const GRAPHICS_LEVEL: u32 = 0xb000;
+    let mut entries = Vec::new();
+    for filter in [
+        (&GRAPHICS, GRAPHICS_LEVEL),
+        (&ML, GENERIC),
+        (&CORE, CORE_LEVEL),
+        (&NPU, GENERIC),
+        (&GPU, CORE_LEVEL),
+    ]
+    .map(|(g, _)| g)
+    {
+        let Ok(list) = list(&factory, filter) else {
+            continue;
+        };
+        type Count = unsafe extern "system" fn(*mut c_void) -> u32;
+        type Get =
+            unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> i32;
+        // SAFETY: slots four and three are GetAdapterCount and GetAdapter on
+        // the live IDXCoreAdapterList obtained above.
+        let count: Count = unsafe { slot(list.0, 4) };
+        let get: Get = unsafe { slot(list.0, 3) };
+        for index in 0..unsafe { count(list.0) } {
+            let mut pointer = ptr::null_mut();
+            if unsafe { get(list.0, index, &ADAPTER, &mut pointer) } < 0 || pointer.is_null() {
+                continue;
+            }
+            let adapter = Com(pointer);
+            if !hardware(&adapter) {
+                continue;
+            }
+            let Some(description) = name(&adapter) else {
+                continue;
+            };
+            let id = property(&adapter, 0)
+                .and_then(|bytes| bytes.as_slice().try_into().ok().map(u64::from_le_bytes))
+                .map(|luid| format!("{luid:016x}"))
+                .unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let graphics = attribute(&adapter, &GRAPHICS);
+            let gpu_type = attribute(&adapter, &GPU);
+            let named_htp = named_htp(&description);
+            let explicit_npu = attribute(&adapter, &NPU);
+            let is_npu = !graphics
+                && !gpu_type
+                && (explicit_npu
+                    || (attribute(&adapter, &CORE)
+                        && attribute(&adapter, &ML)
+                        && attribute(&adapter, &COMPUTE)
+                        && named_htp));
+            let is_gpu = !explicit_npu && !named_htp && (gpu_type || graphics);
+            let backend = if is_npu {
+                "npu"
+            } else if is_gpu {
+                "gpu"
+            } else {
+                continue;
+            };
+            let tuple = (backend.to_owned(), id, description);
+            if !entries.contains(&tuple) {
+                entries.push(tuple);
+            }
+        }
+    }
+    entries.sort();
+    entries
 }

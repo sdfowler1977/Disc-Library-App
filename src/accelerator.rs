@@ -47,36 +47,19 @@ struct State {
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-static COMPUTE: Mutex<Option<disc_os_ffi::compute::Report>> = Mutex::new(None);
 static SIGNAL: OnceLock<disc_os_ffi::signal::Report> = OnceLock::new();
 fn compute_report() -> disc_os_ffi::compute::Report {
-    {
-        let guard = COMPUTE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(report) = guard.as_ref() {
-            let contended = report
-                .npu
-                .as_ref()
-                .err()
-                .is_some_and(|e| disc_os_ffi::compute::is_htp_contention_error(e));
-            if !contended {
-                return report.clone();
-            }
-        }
+    disc_os_ffi::compute::probe()
+}
+fn compute_report_for(accelerator: &str) -> Option<disc_os_ffi::compute::Report> {
+    match backend_name(accelerator) {
+        "cpu" | "dsp" => None,
+        "gpu" => Some(disc_os_ffi::compute::probe_gpu_only()),
+        _ => Some(compute_report()),
     }
-    let fresh = disc_os_ffi::compute::probe();
-    let mut guard = COMPUTE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = Some(fresh.clone());
-    fresh
 }
 fn cached_compute_report() -> Option<disc_os_ffi::compute::Report> {
-    COMPUTE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+    disc_os_ffi::compute::cached_probe()
 }
 fn signal_report() -> &'static disc_os_ffi::signal::Report {
     SIGNAL.get_or_init(disc_os_ffi::signal::probe)
@@ -178,8 +161,27 @@ fn exact_device(choice: &str) -> Result<Option<String>, String> {
     if !choice.contains(':') {
         return Ok(None);
     }
-    if !matches!(backend_name(choice), "gpu" | "npu") || choice.ends_with(':') {
+    let Some((backend, id)) = choice.split_once(':') else {
+        return Ok(None);
+    };
+    if !matches!(backend, "gpu" | "npu") || id.is_empty() {
         return Err(format!("invalid accelerator device: {choice}"));
+    }
+    if backend == "gpu" {
+        let report = disc_os_ffi::compute::probe_gpu_only();
+        let available = report.gpu.is_ok()
+            && report
+                .devices
+                .iter()
+                .any(|d| d.backend == "gpu" && d.id == id);
+        if !available {
+            return Err(format!("verified accelerator device unavailable: {choice}"));
+        }
+        return Ok(Some(choice.to_owned()));
+    }
+    if !disc_os_ffi::compute::has_reusable_probe() && !disc_os_ffi::compute::has_npu_adapter_id(id)
+    {
+        return Err(format!("verified accelerator device unavailable: {choice}"));
     }
     if !devices()
         .iter()
@@ -756,9 +758,31 @@ fn process_frame(
     output
         .try_reserve_exact(capacity)
         .map_err(|e| e.to_string())?;
+    let pre_compute = (scale <= 2).then(|| compute_report_for(&o.accelerator)).flatten();
+    if scale <= 2 && matches!(backend_name(&o.accelerator), "dsp" | "auto") {
+        let _ = signal_report();
+    }
+    let mut npu_scope = (scale <= 2
+        && pre_compute.as_ref().is_some_and(|r| r.npu.is_ok())
+        && !matches!(backend_name(&o.accelerator), "cpu" | "gpu" | "dsp"))
+    .then(disc_os_ffi::compute::npu_session_scope);
+    let mut deferred_compares = Vec::new();
     let mut receipts = Vec::with_capacity(channels);
     for (channel, source) in pixels.chunks_exact(plane).enumerate() {
-        let (result, mut receipt) = process_plane(source, width, height, scale, channels, &o, compare)?;
+        let (result, mut receipt) = process_plane_scoped(
+            source,
+            width,
+            height,
+            scale,
+            channels,
+            &o,
+            compare,
+            pre_compute.as_ref(),
+            pinned.as_deref(),
+            channel,
+            &mut npu_scope,
+            &mut deferred_compares,
+        )?;
         receipt["channel"] = json!(channel);
         if let Some(operators) = receipt["device_operators"].as_array_mut() {
             for op in operators {
@@ -767,6 +791,27 @@ fn process_frame(
         }
         output.extend(result);
         receipts.push(receipt);
+    }
+    // Release `Local\DiscLibraryHexagonHtpMutex` immediately after NPU tile
+    // execution before running any CPU comparison, full-frame reference, or I/O.
+    if let Some(scope) = npu_scope.take() {
+        scope.close()?;
+    }
+    for item in deferred_compares {
+        let max_error = tile_max_pixel_error(
+            &item.input,
+            &item.tile_out,
+            item.ow,
+            item.oh,
+            item.cw,
+            item.ch,
+            item.left,
+            item.top,
+            item.border,
+            scale,
+        );
+        receipts[item.channel]["device_operators"][item.op_index]["max_pixel_error"] =
+            json!(max_error);
     }
     let first = &receipts[0];
     let backend = if receipts.iter().all(|r| r["backend"] == first["backend"]) {
@@ -850,6 +895,44 @@ fn process_frame(
     Ok((output, receipt))
 }
 
+struct DeferredCompare {
+    channel: usize,
+    op_index: usize,
+    input: Vec<f32>,
+    tile_out: Vec<f32>,
+    ow: usize,
+    oh: usize,
+    cw: usize,
+    ch: usize,
+    left: usize,
+    top: usize,
+    border: usize,
+}
+
+fn tile_max_pixel_error(
+    input: &[f32],
+    tile_out: &[f32],
+    ow: usize,
+    oh: usize,
+    cw: usize,
+    ch: usize,
+    left: usize,
+    top: usize,
+    border: usize,
+    scale: usize,
+) -> u8 {
+    let reference = cpu(input, ow, oh, scale, true);
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut max_error = 0u8;
+    for yy in 0..ch * scale {
+        let start = (((top + border) * scale + yy) * ow + left + border) * scale;
+        for i in start..start + cw * scale {
+            max_error = max_error.max(byte(tile_out[i]).abs_diff(byte(reference[i])));
+        }
+    }
+    max_error
+}
+
 fn process_plane(
     pixels: &[f32],
     width: usize,
@@ -858,6 +941,39 @@ fn process_plane(
     channels: usize,
     o: &Options,
     compare: bool,
+) -> Result<(Vec<f32>, Value), String> {
+    let pinned = exact_device(&o.accelerator)?;
+    let mut no_scope = None;
+    let mut no_deferred = Vec::new();
+    process_plane_scoped(
+        pixels,
+        width,
+        height,
+        scale,
+        channels,
+        o,
+        compare,
+        None,
+        pinned.as_deref(),
+        0,
+        &mut no_scope,
+        &mut no_deferred,
+    )
+}
+
+fn process_plane_scoped(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+    channels: usize,
+    o: &Options,
+    compare: bool,
+    pre_compute: Option<&disc_os_ffi::compute::Report>,
+    pinned_device: Option<&str>,
+    channel: usize,
+    npu_scope: &mut Option<disc_os_ffi::compute::NpuSessionScope>,
+    deferred_compares: &mut Vec<DeferredCompare>,
 ) -> Result<(Vec<f32>, Value), String> {
     if width == 0 || height == 0 || scale == 0 {
         return Err("invalid image dimensions or scale".into());
@@ -927,12 +1043,11 @@ fn process_plane(
             }),
         ));
     }
-    let c_owned = if matches!(backend_name(&o.accelerator), "cpu" | "dsp") {
-        None
-    } else {
-        Some(compute_report())
+    let c_owned = match pre_compute {
+        Some(_) => None,
+        None => compute_report_for(&o.accelerator),
     };
-    let c = c_owned.as_ref();
+    let c = pre_compute.or(c_owned.as_ref());
     let s = if matches!(backend_name(&o.accelerator), "dsp" | "auto") {
         Some(signal_report())
     } else {
@@ -1181,9 +1296,11 @@ fn process_plane(
             }
         }
         let dispatch_started = Instant::now();
-        let dispatch_compute = |npu: bool| {
+        let dispatch_compute = |npu: bool| -> Result<Vec<f32>, String> {
             let backend = if npu { "npu" } else { "gpu" };
-            let selected_id = exact_device(&o.accelerator)?.filter(|id| id.starts_with(backend));
+            let selected_id = pinned_device
+                .filter(|id| id.starts_with(backend))
+                .map(str::to_owned);
             #[cfg(windows)]
             let selected_id = selected_id.or_else(|| c?.devices.iter().find(|d| d.backend == backend).map(|d| format!("{}:{}", d.backend, d.id)));
             if let Some(id) = selected_id {
@@ -1195,6 +1312,11 @@ fn process_plane(
                 disc_os_ffi::compute::dispatch(npu, &input, ow, oh, scale)
             }
         };
+        if selected != "npu" {
+            if let Some(scope) = npu_scope.take() {
+                let _ = scope.close();
+            }
+        }
         let result = match selected {
             "npu" => dispatch_compute(true).map(|v| (v, "npu")),
             "gpu" => dispatch_compute(false).map(|v| (v, "gpu")),
@@ -1209,6 +1331,11 @@ fn process_plane(
         let valid = |v: &Vec<f32>| v.len() == expected && v.iter().all(|x| x.is_finite());
         let dispatch_ms = dispatch_started.elapsed().as_secs_f64() * 1000.0;
         let mut actual_dispatch_ms = dispatch_ms;
+        if selected == "npu" && !result.as_ref().is_ok_and(|(v, _)| valid(v)) {
+            if let Some(scope) = npu_scope.take() {
+                let _ = scope.close();
+            }
+        }
         let primary_error = result
             .as_ref()
             .err()
@@ -1276,20 +1403,31 @@ fn process_plane(
             _ => cpu_count += 1,
         }
         if backend != "cpu" {
-            let max_pixel_error = if compare {
+            let max_pixel_error = if compare && npu_scope.is_some() && backend == "npu" {
+                deferred_compares.push(DeferredCompare {
+                    channel,
+                    op_index: device_operators.len(),
+                    input,
+                    tile_out: tile_out.clone(),
+                    ow,
+                    oh,
+                    cw,
+                    ch,
+                    left,
+                    top,
+                    border,
+                });
+                None
+            } else if compare {
                 let reference_started = Instant::now();
-                let reference = cpu(&input, ow, oh, scale, true);
-                let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-                let mut max_error = 0u8;
-                for yy in 0..ch * scale {
-                    let start = (((top + border) * scale + yy) * ow + left + border) * scale;
-                    for i in start..start + cw * scale {
-                        max_error = max_error.max(byte(tile_out[i]).abs_diff(byte(reference[i])));
-                    }
-                }
+                let max_error = tile_max_pixel_error(
+                    &input, &tile_out, ow, oh, cw, ch, left, top, border, scale,
+                );
                 comparison_us += reference_started.elapsed().as_micros();
                 Some(max_error)
-            } else { None };
+            } else {
+                None
+            };
             let adapter = c.and_then(|report| {
                 let candidates = report.devices.iter().filter(|d| d.backend == backend);
                 if o.accelerator.contains(':') {

@@ -2786,18 +2786,7 @@ fn remove_unified_overrides(document: &mut Value) {
     }
 }
 
-fn compute_device_inventory() -> Vec<crate::settings_registry::ComputeDevice> {
-    let mut devices: Vec<crate::settings_registry::ComputeDevice> = crate::accelerator::devices()
-        .into_iter()
-        .filter_map(|entry| {
-            Some(crate::settings_registry::ComputeDevice {
-                id: entry["id"].as_str()?.to_owned(),
-                name: entry["name"].as_str().unwrap_or_default().to_owned(),
-                backend: entry["backend"].as_str().unwrap_or_default().to_owned(),
-                available: entry["available"] == true,
-            })
-        })
-        .collect();
+fn append_paired_peer_devices(devices: &mut Vec<crate::settings_registry::ComputeDevice>) {
     let peer_path = crate::queue::home().join("worker.peer");
     if peer_path.is_file() {
         if let Ok(peer) = crate::net::Client::load(&peer_path) {
@@ -2833,17 +2822,36 @@ fn compute_device_inventory() -> Vec<crate::settings_registry::ComputeDevice> {
             }
         }
     }
+}
+
+fn compute_device_inventory_for(requested: &str) -> Vec<crate::settings_registry::ComputeDevice> {
+    let mut devices = crate::settings_registry::discover_compute_devices_for(requested);
+    append_paired_peer_devices(&mut devices);
     devices
 }
 
-fn document_has_explicit_encode_device(document: &Value) -> bool {
-    ["profile", "overrides", "proposals"].iter().any(|section| {
-        document
-            .get(*section)
+fn persisted_encode_devices(document: &Value) -> Option<Vec<crate::settings_registry::ComputeDevice>> {
+    let mut persisted = Vec::new();
+    for section in ["profile", "overrides", "proposals"] {
+        if let Some(val) = document
+            .get(section)
             .and_then(|s| s.get("enc.device"))
             .and_then(Value::as_str)
-            .is_some_and(|v| !matches!(v, "cpu" | "auto"))
-    })
+        {
+            if !matches!(val, "cpu" | "auto")
+                && crate::settings_registry::is_valid_compute_device_id(val)
+                && !persisted.iter().any(|d: &crate::settings_registry::ComputeDevice| d.id == val)
+            {
+                persisted.push(crate::settings_registry::ComputeDevice {
+                    id: val.to_owned(),
+                    name: val.to_owned(),
+                    backend: val.split(':').next().unwrap_or(val).to_owned(),
+                    available: true,
+                });
+            }
+        }
+    }
+    (!persisted.is_empty()).then_some(persisted)
 }
 
 fn sync_encode_device_from_settings(settings: &mut crate::settings_registry::SettingsRegistry) {
@@ -2854,8 +2862,25 @@ fn sync_encode_device_from_settings(settings: &mut crate::settings_registry::Set
     if settings.get_text("enc.device").ok().as_deref() == Some(saved_device.as_str()) {
         return;
     }
-    if !matches!(saved_device.as_str(), "cpu" | "auto") {
-        settings.set_compute_devices(compute_device_inventory());
+    if !matches!(saved_device.as_str(), "cpu" | "auto")
+        && crate::settings_registry::is_valid_compute_device_id(&saved_device)
+    {
+        settings.set_compute_devices(vec![crate::settings_registry::ComputeDevice {
+            id: saved_device.clone(),
+            name: saved_device.clone(),
+            backend: saved_device
+                .split(':')
+                .next()
+                .unwrap_or(&saved_device)
+                .to_owned(),
+            available: true,
+        }]);
+        let _ = settings.set_user(
+            "enc.device",
+            crate::settings_registry::SettingValue::Text(saved_device),
+        );
+        settings.clear_compute_devices();
+        return;
     }
     let _ = settings.set_user(
         "enc.device",
@@ -2871,10 +2896,11 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
             let mut document: Value = serde_json::from_str(&text)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             remove_unified_overrides(&mut document);
-            let devices = document_has_explicit_encode_device(&document)
-                .then(compute_device_inventory);
-            SettingsRegistry::from_json_value_with_devices(&document, devices)
-                .map_err(|e| format!("{}: {e}", path.display()))
+            let persisted = persisted_encode_devices(&document);
+            let mut registry = SettingsRegistry::from_json_value_with_devices(&document, persisted)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            registry.clear_compute_devices();
+            Ok(registry)
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SettingsRegistry::new()),
         Err(e) => Err(format!("{}: {e}", path.display())),
@@ -3263,7 +3289,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
         Some("--settings-set") => {
             if let Some((key, val)) = args.get(1).and_then(|pair| pair.split_once('=')) {
                 if key == "enc.device" && !matches!(val, "cpu" | "auto") {
-                    settings.set_compute_devices(compute_device_inventory());
+                    settings.set_compute_devices(compute_device_inventory_for(val));
                 }
             }
         }

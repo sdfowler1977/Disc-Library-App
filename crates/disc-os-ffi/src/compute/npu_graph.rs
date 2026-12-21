@@ -818,12 +818,95 @@ pub(super) fn execute(
         conv_bytes: bytes(count(&conv_shape)?)?,
         output_bytes: bytes(output_len)?,
     };
+    // Resolve QNN provider package and CDSP transport paths outside
+    // `HtpSessionLock` whenever no active scoped session is open yet so
+    // registry/SetupAPI enumeration never extends the cross-process mutex hold.
+    let need_prepare = session_scope_depth() == 0
+        || ACTIVE_SESSION.with_borrow(|slot| slot.is_none());
+    let mut prepared = if need_prepare {
+        Some(super::npu_package::prepare()?)
+    } else {
+        None
+    };
     super::npu_lock::retry_on_contention(
         super::npu_lock::HTP_MAX_RETRIES,
         std::process::id(),
         |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
-        || execute_once(input, filters, &plan),
+        || execute_attempt(input, filters, &plan, &mut prepared),
     )
+}
+
+const MAX_SESSION_GRAPHS: usize = 16;
+
+thread_local! {
+    static SESSION_SCOPE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(windows)]
+    static ACTIVE_SESSION: std::cell::RefCell<Option<HtpSession>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn session_scope_depth() -> usize {
+    SESSION_SCOPE_DEPTH.with(std::cell::Cell::get)
+}
+
+pub(super) fn enter_session_scope() {
+    SESSION_SCOPE_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+}
+
+pub(super) fn exit_session_scope_checked() -> Result<Option<String>, String> {
+    let remaining = SESSION_SCOPE_DEPTH.with(|depth| {
+        let next = depth.get().saturating_sub(1);
+        depth.set(next);
+        next
+    });
+    if remaining > 0 {
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    {
+        let session = ACTIVE_SESSION.with_borrow_mut(Option::take);
+        match session {
+            Some(active) => active.close().map(Some),
+            None => Ok(None),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(None)
+    }
+}
+
+pub(super) fn exit_session_scope_abort() {
+    let remaining = SESSION_SCOPE_DEPTH.with(|depth| {
+        let next = depth.get().saturating_sub(1);
+        depth.set(next);
+        next
+    });
+    if remaining == 0 {
+        #[cfg(windows)]
+        {
+            let _ = ACTIVE_SESSION.with_borrow_mut(Option::take);
+        }
+    }
+}
+
+fn graph_name_cstr(graph_id: usize) -> std::ffi::CString {
+    std::ffi::CString::new(format!("tile_{graph_id}"))
+        .expect("ASCII graph identifier contains no interior NUL")
+}
+
+fn find_cached_graph_index<'a, T>(
+    entries: &'a [T],
+    key_of: impl Fn(&'a T) -> ([u32; 4], [u32; 4], u32, &'a [u16]),
+    shape: [u32; 4],
+    filter_shape: [u32; 4],
+    scale: u32,
+    filters: &[u16],
+) -> Option<usize> {
+    entries.iter().position(|entry| {
+        let (s, fs, sc, flt) = key_of(entry);
+        s == shape && fs == filter_shape && sc == scale && flt == filters
+    })
 }
 
 #[cfg(windows)]
@@ -841,422 +924,649 @@ struct GraphPlan {
 }
 
 #[cfg(windows)]
-fn execute_once(input: &[u16], filters: &[u16], plan: &GraphPlan) -> Result<(Vec<u16>, String), String> {
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(plan.output_len)
-        .map_err(|e| format!("output allocation failed: {e}"))?;
-    // A signaling NaN bit pattern marks output elements the provider did not write.
-    output.resize(plan.output_len, 0x7d01u16);
-    // Lock order invariant: acquire the cross-process HTP mutex FIRST, then
-    // silence native C/OS stdout SECOND. Drop runs in strict reverse order
-    // (power -> handles -> library -> stdout silence -> cross-process mutex)
-    // across normal returns, errors, and panics.
-    let htp_lock = super::npu_lock::HtpSessionLock::acquire()?;
-    let _stdout_silence = super::StdoutSilence::enter();
-    clear_session_errors();
-    let result = execute_locked(&htp_lock, input, filters, plan, &mut output);
-    let captured_errors = take_session_errors();
-    match result {
-        Ok(trace) => Ok((output, trace)),
-        Err(error) => Err(attach_session_errors(error, &captured_errors)),
+#[derive(Clone, Copy)]
+struct ProviderFns {
+    context_create: CreateContext,
+    graph_create: CreateGraph,
+    create_tensor: CreateTensor,
+    add_node: AddNode,
+    finalize: Finalize,
+    execute: Execute,
+}
+
+#[cfg(windows)]
+struct CompiledGraph {
+    shape: [u32; 4],
+    filter_shape: [u32; 4],
+    scale: u32,
+    filters: Vec<u16>,
+    graph: Raw,
+    input_tensor: Tensor,
+    output_tensor: Tensor,
+    exec_out_dims: [u32; 4],
+    compile_trace: String,
+}
+
+/// Active Hexagon HTP session holding cross-process mutex ownership and QNN
+/// device/context handles for one bounded batch (probe or tiled frame).
+///
+/// Field declaration order enforces Rust's top-to-bottom drop sequence across
+/// normal closes, errors, and panics:
+/// `power` -> `handles` -> `_library` -> `_stdout_silence` -> `_htp_lock`.
+#[cfg(windows)]
+struct HtpSession {
+    compiled: Vec<CompiledGraph>,
+    next_graph_id: usize,
+    fns: ProviderFns,
+    trace_header: String,
+    power: Option<super::npu_power::Power>,
+    handles: Handles,
+    _library: super::npu_package::Library,
+    _stdout_silence: super::StdoutSilence,
+    _htp_lock: super::npu_lock::HtpSessionLock,
+}
+
+#[cfg(windows)]
+fn execute_attempt(
+    input: &[u16],
+    filters: &[u16],
+    plan: &GraphPlan,
+    prepared: &mut Option<super::npu_package::PreparedProvider>,
+) -> Result<(Vec<u16>, String), String> {
+    if session_scope_depth() > 0 {
+        let needs_open = ACTIVE_SESSION.with_borrow(|slot| slot.is_none());
+        if needs_open {
+            if prepared.is_none() {
+                *prepared = Some(super::npu_package::prepare()?);
+            }
+            let session = HtpSession::open(prepared.as_ref().unwrap())?;
+            ACTIVE_SESSION.with_borrow_mut(|slot| *slot = Some(session));
+        }
+        let result = ACTIVE_SESSION.with_borrow_mut(|slot| {
+            slot.as_mut()
+                .expect("active HTP session initialized")
+                .execute_plan(input, filters, plan)
+        });
+        if let Err(err) = &result {
+            if super::npu_lock::is_htp_contention_error(err) {
+                // Release `StdoutSilence` and `HtpSessionLock` in strict reverse
+                // order before `retry_on_contention` sleeps its backoff delay.
+                let _ = ACTIVE_SESSION.with_borrow_mut(Option::take);
+            }
+        }
+        result
+    } else {
+        if prepared.is_none() {
+            *prepared = Some(super::npu_package::prepare()?);
+        }
+        let mut session = HtpSession::open(prepared.as_ref().unwrap())?;
+        let exec_result = session.execute_plan(input, filters, plan);
+        let close_result = session.close();
+        match (exec_result, close_result) {
+            (Ok((output, mut trace)), Ok(close_trace)) => {
+                trace.push_str(&close_trace);
+                Ok((output, trace))
+            }
+            (Err(err), _) => Err(err),
+            (Ok(_), Err(close_err)) => Err(close_err),
+        }
     }
 }
 
 #[cfg(windows)]
-fn execute_locked(
-    htp_lock: &super::npu_lock::HtpSessionLock,
-    input: &[u16],
-    filters: &[u16],
-    plan: &GraphPlan,
-    output: &mut [u16],
-) -> Result<String, String> {
-    let shape = plan.shape;
-    let filter_shape = plan.filter_shape;
-    let scale = plan.scale;
-    let conv_shape = plan.conv_shape;
-    let out_shape = plan.out_shape;
-    let input_bytes = plan.input_bytes;
-    let filter_bytes = plan.filter_bytes;
-    let conv_bytes = plan.conv_bytes;
-    let output_bytes = plan.output_bytes;
-    let library = super::npu_package::load()?;
-    let mut trace = format!("package={}; load=ok", library.path);
-    if htp_lock.was_abandoned() {
-        trace.push_str("; mutex=abandoned");
-    }
-    // SAFETY: `load` resolved QnnInterface_getProviders from the live DLL.
-    let providers: GetProviders = unsafe { std::mem::transmute(library.providers) };
-    let mut list = null();
-    let mut len = 0;
-    check(
-        "QnnInterface_getProviders",
-        unsafe { providers(&mut list, &mut len) },
-        &mut trace,
-    )?;
-    if list.is_null() {
-        return Err(format!("{trace}; null provider list"));
-    }
-    // Every provider the DLL returned is inspected; the selection is a
-    // version negotiation, not a position, so a library that lists a
-    // lower HTP provider first still resolves to the highest compatible
-    // one.
-    let mut candidates = Vec::new();
-    for i in 0..len {
-        // SAFETY: a successful provider query supplies an array of `len`
-        // pointers valid until the library is unloaded.
-        let ptr = unsafe { *list.add(i as usize) };
-        if ptr.is_null() {
-            continue;
-        }
-        // Read only the stable provider header before selecting the core ABI.
-        let header = unsafe { &*ptr };
-        candidates.push(super::npu_provider::Candidate {
-            index: i as usize,
-            header: super::npu_provider::Header {
-                backend_id: header.backend_id,
-                versions: header.versions,
-            },
-        });
-    }
-    let selected = super::npu_provider::negotiate(&candidates, len)
-        .ok_or_else(|| format!("{trace}; no HTP provider with core API major 2"))?;
-    // SAFETY: `selected` is a position `negotiate` returned for this list,
-    // and every slot it named holds a live provider entry.
-    let p = unsafe { provider_entry(list, selected) };
-    trace.push_str(&format!(
-        "; backend_id={}; core={}.{}.{}; backend={}.{}.{}",
-        p.backend_id,
-        p.versions[0],
-        p.versions[1],
-        p.versions[2],
-        p.versions[3],
-        p.versions[4],
-        p.versions[5]
-    ));
-    let f = &p.functions;
-    let backend_create = f.backend_create.ok_or("QNN backendCreate unavailable")?;
-    let backend_free = f.backend_free.ok_or("QNN backendFree unavailable")?;
-    let device_create = f.device_create.ok_or("QNN deviceCreate unavailable")?;
-    let device_free = f.device_free.ok_or("QNN deviceFree unavailable")?;
-    let context_create = f.context_create.ok_or("QNN contextCreate unavailable")?;
-    let context_free = f.context_free.ok_or("QNN contextFree unavailable")?;
-    let graph_create = f.graph_create.ok_or("QNN graphCreate unavailable")?;
-    let create_tensor = f
-        .create_tensor
-        .ok_or("QNN tensorCreateGraphTensor unavailable")?;
-    let add_node = f.add_node.ok_or("QNN graphAddNode unavailable")?;
-    let finalize = f.finalize.ok_or("QNN graphFinalize unavailable")?;
-    let execute = f.execute.ok_or("QNN graphExecute unavailable")?;
-    let get_infra = f
-        .get_infra
-        .ok_or("QNN deviceGetInfrastructure unavailable")?;
-    // The log pair is optional: an older or newer ABI may leave logCreate
-    // null, and the backend then runs on its default logger, which is the
-    // behaviour this layer had before it owned a stderr logger.
-    let mut h = Handles {
-        backend: null_mut(),
-        device: null_mut(),
-        context: null_mut(),
-        logger: null_mut(),
-        backend_free,
-        device_free,
-        context_free,
-        log_free: f.log_free,
-    };
-    if let Some(log_create) = f.log_create.filter(|_| f.log_free.is_some()) {
-        // The stderr logger is created first and handed to the backend and
-        // device so QNN diagnostics land on stderr instead of JSON stdout.
-        // The level defaults to QNN_LOG_LEVEL_ERROR so piped stderr callers
-        // never deadlock on verbose runtime trace output; set
-        // DISC_LIBRARY_QNN_LOG=verbose to opt into verbose diagnostics.
-        // SAFETY: logCreate belongs to the selected live provider and the
-        // output slot is writable; the handle is checked before any use.
-        check(
-            "logCreate",
-            unsafe { create_logger(log_create, &mut h.logger) },
-            &mut trace,
-        )?;
-        if h.logger.is_null() {
-            return Err(format!("{trace}; logCreate returned null handle"));
+impl HtpSession {
+    fn open(prepared: &super::npu_package::PreparedProvider) -> Result<Self, String> {
+        // Lock order invariant: acquire the cross-process HTP mutex FIRST, then
+        // silence native C/OS stdout SECOND. Drop runs in strict reverse order
+        // (power -> handles -> library -> stdout silence -> cross-process mutex)
+        // across normal returns, errors, and panics.
+        let htp_lock = super::npu_lock::HtpSessionLock::acquire()?;
+        let stdout_silence = super::StdoutSilence::enter();
+        clear_session_errors();
+        let opened = Self::init_locked(&htp_lock, prepared);
+        let captured_errors = take_session_errors();
+        match opened {
+            Ok((fns, trace_header, power, handles, library)) => Ok(Self {
+                compiled: Vec::new(),
+                next_graph_id: 0,
+                fns,
+                trace_header,
+                power: Some(power),
+                handles,
+                _library: library,
+                _stdout_silence: stdout_silence,
+                _htp_lock: htp_lock,
+            }),
+            Err(error) => Err(attach_session_errors(error, &captured_errors)),
         }
     }
-    // SAFETY: all function pointers belong to the selected live provider;
-    // the output slots are writable and each returned handle is checked.
-    check(
-        "backendCreate",
-        unsafe { backend_create(h.logger, null(), &mut h.backend) },
-        &mut trace,
-    )?;
-    if h.backend.is_null() {
-        return Err(format!("{trace}; backendCreate returned null handle"));
-    }
-    check(
-        "deviceCreate",
-        unsafe { device_create(h.logger, null(), &mut h.device) },
-        &mut trace,
-    )?;
-    if h.device.is_null() {
-        return Err(format!("{trace}; deviceCreate returned null handle"));
-    }
-    // The power guard is deliberately scoped to this execution. It is dropped
-    // before freeing the device on both success and error paths.
-    let power =
-        unsafe { super::npu_power::burst(get_infra) }.map_err(|e| format!("{trace}; {e}"))?;
-    trace.push_str("; deviceGetInfrastructure=0x0; createPowerConfigId=0x0; setPowerConfig=0x0");
-    check(
-        "contextCreate",
-        unsafe { context_create(h.backend, h.device, null(), &mut h.context) },
-        &mut trace,
-    )?;
-    if h.context.is_null() {
-        return Err(format!("{trace}; contextCreate returned null handle"));
-    }
-    let mut fp16 = HtpConfig {
-        option: 2,
-        value: [0; 6],
-    };
-    // SDK: QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION = 2, QNN_PRECISION_FLOAT16
-    // = 1 at the same union offset. The VTCM size option is deliberately
-    // not set: a hardcoded megabyte cap would constrain or fail on a newer
-    // HTP architecture, so the runtime reserves the full hardware VTCM
-    // itself.
-    fp16.value[0] = 1;
-    // This configuration object and all tensor dimensions/data remain live
-    // through graph creation, finalization, and synchronous execution.
-    let configs = [GraphConfig {
-        option: 0,
-        custom: (&mut fp16 as *mut HtpConfig).cast(),
-    }];
-    let config_ptrs = [&configs[0] as *const GraphConfig, null()];
-    let mut graph = null_mut();
-    // SAFETY: context is live, fp16 outlives the call and config_ptrs is a
-    // NUL-terminated array of config pointers; graph is the output slot.
-    let created = unsafe {
-        graph_create(
-            h.context,
-            c"tile".as_ptr(),
-            config_ptrs.as_ptr(),
-            &mut graph,
-        )
-    };
-    trace.push_str(&format!("; graphCreate={created:#x}"));
-    if created != 0 {
-        // A backend may reject the custom graph configuration option on a
-        // different HTP ABI; retry with no custom configs and let the
-        // runtime choose its defaults.
-        trace.push_str("; graphCreate custom config rejected; retrying with runtime defaults");
-        // SAFETY: context is live and graph is the output slot; a NULL
-        // config list asks the runtime for its defaults.
+
+    fn init_locked(
+        htp_lock: &super::npu_lock::HtpSessionLock,
+        prepared: &super::npu_package::PreparedProvider,
+    ) -> Result<
+        (
+            ProviderFns,
+            String,
+            super::npu_power::Power,
+            Handles,
+            super::npu_package::Library,
+        ),
+        String,
+    > {
+        let library = super::npu_package::load_prepared(prepared)?;
+        let mut trace = format!("package={}; load=ok", library.path);
+        if htp_lock.was_abandoned() {
+            trace.push_str("; mutex=abandoned");
+        }
+        // SAFETY: `load_prepared` resolved QnnInterface_getProviders from the live DLL.
+        let providers: GetProviders = unsafe { std::mem::transmute(library.providers) };
+        let mut list = null();
+        let mut len = 0;
         check(
-            "graphCreate",
-            unsafe { graph_create(h.context, c"tile".as_ptr(), null(), &mut graph) },
+            "QnnInterface_getProviders",
+            unsafe { providers(&mut list, &mut len) },
             &mut trace,
         )?;
-    }
-    if graph.is_null() {
-        return Err(format!("{trace}; graphCreate returned null handle"));
-    }
-    let mut input_dims = shape;
-    let mut filter_dims = filter_shape;
-    let mut conv_dims = conv_shape;
-    let mut out_dims = out_shape;
-    let mut x = tensor(
-        b"input\0",
-        0,
-        0x216,
-        &mut input_dims,
-        null_mut(),
-        input_bytes,
-    );
-    let mut w = tensor(
-        b"filter\0",
-        4,
-        0x216,
-        &mut filter_dims,
-        filters.as_ptr() as Raw,
-        filter_bytes,
-    );
-    let mut y = tensor(
-        b"conv\0",
-        if scale == 1 { 1 } else { 3 },
-        0x216,
-        &mut conv_dims,
-        null_mut(),
-        conv_bytes,
-    );
-    let mut z = tensor(
-        b"output\0",
-        1,
-        0x216,
-        &mut out_dims,
-        null_mut(),
-        output_bytes,
-    );
-    // QnnTensor_createGraphTensor requires null data for APP_WRITE,
-    // APP_READ, and NATIVE descriptors. Only the STATIC filter and parameter
-    // tensors carry data at registration. Their buffers remain live here.
-    for (name, t) in [("input", &mut x), ("filter", &mut w), ("conv", &mut y)] {
+        if list.is_null() {
+            return Err(format!("{trace}; null provider list"));
+        }
+        let mut candidates = Vec::new();
+        for i in 0..len {
+            // SAFETY: a successful provider query supplies an array of `len`
+            // pointers valid until the library is unloaded.
+            let ptr = unsafe { *list.add(i as usize) };
+            if ptr.is_null() {
+                continue;
+            }
+            let header = unsafe { &*ptr };
+            candidates.push(super::npu_provider::Candidate {
+                index: i as usize,
+                header: super::npu_provider::Header {
+                    backend_id: header.backend_id,
+                    versions: header.versions,
+                },
+            });
+        }
+        let selected = super::npu_provider::negotiate(&candidates, len)
+            .ok_or_else(|| format!("{trace}; no HTP provider with core API major 2"))?;
+        // SAFETY: `selected` is a position `negotiate` returned for this list,
+        // and every slot it named holds a live provider entry.
+        let p = unsafe { provider_entry(list, selected) };
+        trace.push_str(&format!(
+            "; backend_id={}; core={}.{}.{}; backend={}.{}.{}",
+            p.backend_id,
+            p.versions[0],
+            p.versions[1],
+            p.versions[2],
+            p.versions[3],
+            p.versions[4],
+            p.versions[5]
+        ));
+        let f = &p.functions;
+        let backend_create = f.backend_create.ok_or("QNN backendCreate unavailable")?;
+        let backend_free = f.backend_free.ok_or("QNN backendFree unavailable")?;
+        let device_create = f.device_create.ok_or("QNN deviceCreate unavailable")?;
+        let device_free = f.device_free.ok_or("QNN deviceFree unavailable")?;
+        let context_create = f.context_create.ok_or("QNN contextCreate unavailable")?;
+        let context_free = f.context_free.ok_or("QNN contextFree unavailable")?;
+        let graph_create = f.graph_create.ok_or("QNN graphCreate unavailable")?;
+        let create_tensor = f
+            .create_tensor
+            .ok_or("QNN tensorCreateGraphTensor unavailable")?;
+        let add_node = f.add_node.ok_or("QNN graphAddNode unavailable")?;
+        let finalize = f.finalize.ok_or("QNN graphFinalize unavailable")?;
+        let execute = f.execute.ok_or("QNN graphExecute unavailable")?;
+        let get_infra = f
+            .get_infra
+            .ok_or("QNN deviceGetInfrastructure unavailable")?;
+        let mut h = Handles {
+            backend: null_mut(),
+            device: null_mut(),
+            context: null_mut(),
+            logger: null_mut(),
+            backend_free,
+            device_free,
+            context_free,
+            log_free: f.log_free,
+        };
+        if let Some(log_create) = f.log_create.filter(|_| f.log_free.is_some()) {
+            // SAFETY: logCreate belongs to the selected live provider and the
+            // output slot is writable; the handle is checked before any use.
+            check(
+                "logCreate",
+                unsafe { create_logger(log_create, &mut h.logger) },
+                &mut trace,
+            )?;
+            if h.logger.is_null() {
+                return Err(format!("{trace}; logCreate returned null handle"));
+            }
+        }
+        // SAFETY: all function pointers belong to the selected live provider;
+        // the output slots are writable and each returned handle is checked.
         check(
-            &format!("tensorCreateGraphTensor({name})"),
-            unsafe { create_tensor(graph, t) },
+            "backendCreate",
+            unsafe { backend_create(h.logger, null(), &mut h.backend) },
             &mut trace,
         )?;
-    }
-    if scale == 2 {
+        if h.backend.is_null() {
+            return Err(format!("{trace}; backendCreate returned null handle"));
+        }
         check(
-            "tensorCreateGraphTensor(output)",
-            unsafe { create_tensor(graph, &mut z) },
+            "deviceCreate",
+            unsafe { device_create(h.logger, null(), &mut h.device) },
             &mut trace,
         )?;
-    }
-    let mut stride_dims = [2u32];
-    let mut pad_dims = [2u32, 2];
-    let mut stride_values = [1u32, 1];
-    let mut pad_values = [0u32; 4];
-    let stride = tensor(
-        b"stride\0",
-        4,
-        0x132,
-        &mut stride_dims,
-        stride_values.as_mut_ptr().cast(),
-        8,
-    );
-    let pad = tensor(
-        b"pad_amount\0",
-        4,
-        0x132,
-        &mut pad_dims,
-        pad_values.as_mut_ptr().cast(),
-        16,
-    );
-    let mut conv_params = [
-        Param {
-            kind: 1,
-            name: c"stride".as_ptr(),
-            tensor: stride,
-        },
-        Param {
-            kind: 1,
-            name: c"pad_amount".as_ptr(),
-            tensor: pad,
-        },
-    ];
-    for (name, param) in ["stride", "pad_amount"]
-        .into_iter()
-        .zip(conv_params.iter_mut())
-    {
-        check(
-            &format!("tensorCreateGraphTensor({name})"),
-            unsafe { create_tensor(graph, &mut param.tensor) },
-            &mut trace,
-        )?;
-    }
-    let mut conv_inputs = [x, w];
-    let mut conv_outputs = [y];
-    // QNN consumes the node parameter arrays synchronously; the static
-    // parameter buffers remain live until graph finalization returns.
-    check(
-        "graphAddNode(Conv2d)",
-        unsafe {
-            add_node(
-                graph,
-                op(
-                    b"convolution\0",
-                    b"Conv2d\0",
-                    &mut conv_inputs,
-                    &mut conv_outputs,
-                    &mut conv_params,
-                ),
-            )
-        },
-        &mut trace,
-    )?;
-    let mut block = [2u32, 2];
-    let mut block_dims = [2u32];
-    if scale == 2 {
-        let block_tensor = tensor(
-            b"block\0",
-            4,
-            0x132,
-            &mut block_dims,
-            block.as_mut_ptr().cast(),
-            8,
+        if h.device.is_null() {
+            return Err(format!("{trace}; deviceCreate returned null handle"));
+        }
+        let power =
+            unsafe { super::npu_power::burst(get_infra) }.map_err(|e| format!("{trace}; {e}"))?;
+        trace.push_str(
+            "; deviceGetInfrastructure=0x0; createPowerConfigId=0x0; setPowerConfig=0x0",
         );
-        let mut params = [Param {
-            kind: 1,
-            name: c"block_size".as_ptr(),
-            tensor: block_tensor,
-        }];
         check(
-            "tensorCreateGraphTensor(block_size)",
-            unsafe { create_tensor(graph, &mut params[0].tensor) },
+            "contextCreate",
+            unsafe { context_create(h.backend, h.device, null(), &mut h.context) },
             &mut trace,
         )?;
-        let mut inputs = [y];
-        let mut outputs = [z];
+        if h.context.is_null() {
+            return Err(format!("{trace}; contextCreate returned null handle"));
+        }
+        let fns = ProviderFns {
+            context_create,
+            graph_create,
+            create_tensor,
+            add_node,
+            finalize,
+            execute,
+        };
+        Ok((fns, trace, power, h, library))
+    }
+
+    fn reset_context(&mut self) -> Result<(), String> {
+        self.compiled.clear();
+        let mut trace = self.trace_header.clone();
+        if !self.handles.context.is_null() {
+            // SAFETY: `context` was created by this provider and is freed once.
+            let code = unsafe { (self.handles.context_free)(self.handles.context, null_mut()) };
+            self.handles.context = null_mut();
+            check("contextFree", code, &mut trace)?;
+        }
+        // SAFETY: `backend` and `device` remain live in `self.handles`.
         check(
-            "graphAddNode(DepthToSpace)",
+            "contextCreate",
             unsafe {
-                add_node(
-                    graph,
-                    op(
-                        b"shuffle\0",
-                        b"DepthToSpace\0",
-                        &mut inputs,
-                        &mut outputs,
-                        &mut params,
-                    ),
+                (self.fns.context_create)(
+                    self.handles.backend,
+                    self.handles.device,
+                    null(),
+                    &mut self.handles.context,
                 )
             },
             &mut trace,
         )?;
+        if self.handles.context.is_null() {
+            return Err(format!("{trace}; contextCreate returned null handle"));
+        }
+        Ok(())
     }
-    check(
-        "graphFinalize",
-        unsafe { finalize(graph, null_mut(), null_mut()) },
-        &mut trace,
-    )?;
-    x.descriptor.data = input.as_ptr() as Raw;
-    x.descriptor.bytes = input_bytes;
-    if scale == 1 {
-        y.descriptor.data = output.as_mut_ptr().cast();
-        y.descriptor.bytes = output_bytes;
-    } else {
-        z.descriptor.data = output.as_mut_ptr().cast();
-        z.descriptor.bytes = output_bytes;
-    }
-    // SAFETY: the graph is finalized, input and output descriptors carry the
-    // registered IDs, and the two buffers match their checked byte lengths.
-    check(
-        "graphExecute",
-        unsafe {
-            execute(
-                graph,
-                &x,
-                1,
-                if scale == 1 { &mut y } else { &mut z },
-                1,
-                null_mut(),
-                null_mut(),
+
+    fn compile_graph(&mut self, filters: &[u16], plan: &GraphPlan) -> Result<usize, String> {
+        let shape = plan.shape;
+        let filter_shape = plan.filter_shape;
+        let scale = plan.scale;
+        let conv_shape = plan.conv_shape;
+        let out_shape = plan.out_shape;
+        let input_bytes = plan.input_bytes;
+        let filter_bytes = plan.filter_bytes;
+        let conv_bytes = plan.conv_bytes;
+        let output_bytes = plan.output_bytes;
+
+        let graph_name = graph_name_cstr(self.next_graph_id);
+        self.next_graph_id = self.next_graph_id.wrapping_add(1);
+
+        let mut compile_trace = String::new();
+        let mut fp16 = HtpConfig {
+            option: 2,
+            value: [0; 6],
+        };
+        fp16.value[0] = 1;
+        let configs = [GraphConfig {
+            option: 0,
+            custom: (&mut fp16 as *mut HtpConfig).cast(),
+        }];
+        let config_ptrs = [&configs[0] as *const GraphConfig, null()];
+        let mut graph = null_mut();
+        // SAFETY: context is live, fp16 and graph_name outlive the call, and
+        // config_ptrs is a NUL-terminated array of config pointers.
+        let created = unsafe {
+            (self.fns.graph_create)(
+                self.handles.context,
+                graph_name.as_ptr(),
+                config_ptrs.as_ptr(),
+                &mut graph,
             )
-        },
-        &mut trace,
-    )?;
-    if let Some((index, &bits)) = output
-        .iter()
-        .enumerate()
-        .find(|(_, bits)| (**bits & 0x7c00) == 0x7c00)
-    {
-        return Err(format!(
-            "{trace}; graphExecute produced nonfinite FP16 at index {index}: {bits:#06x}"
-        ));
+        };
+        compile_trace.push_str(&format!("; graphCreate={created:#x}"));
+        if created != 0 {
+            compile_trace
+                .push_str("; graphCreate custom config rejected; retrying with runtime defaults");
+            // SAFETY: context and graph_name are live; NULL requests runtime defaults.
+            check(
+                "graphCreate",
+                unsafe {
+                    (self.fns.graph_create)(
+                        self.handles.context,
+                        graph_name.as_ptr(),
+                        null(),
+                        &mut graph,
+                    )
+                },
+                &mut compile_trace,
+            )?;
+        }
+        if graph.is_null() {
+            return Err(format!(
+                "{}{compile_trace}; graphCreate returned null handle",
+                self.trace_header
+            ));
+        }
+        let mut input_dims = shape;
+        let mut filter_dims = filter_shape;
+        let mut conv_dims = conv_shape;
+        let mut out_dims = out_shape;
+        let mut x = tensor(
+            b"input\0",
+            0,
+            0x216,
+            &mut input_dims,
+            null_mut(),
+            input_bytes,
+        );
+        let mut w = tensor(
+            b"filter\0",
+            4,
+            0x216,
+            &mut filter_dims,
+            filters.as_ptr() as Raw,
+            filter_bytes,
+        );
+        let mut y = tensor(
+            b"conv\0",
+            if scale == 1 { 1 } else { 3 },
+            0x216,
+            &mut conv_dims,
+            null_mut(),
+            conv_bytes,
+        );
+        let mut z = tensor(
+            b"output\0",
+            1,
+            0x216,
+            &mut out_dims,
+            null_mut(),
+            output_bytes,
+        );
+        let create_tensor = self.fns.create_tensor;
+        let add_node = self.fns.add_node;
+        let finalize = self.fns.finalize;
+        for (name, t) in [("input", &mut x), ("filter", &mut w), ("conv", &mut y)] {
+            check(
+                &format!("tensorCreateGraphTensor({name})"),
+                unsafe { create_tensor(graph, t) },
+                &mut compile_trace,
+            )
+            .map_err(|e| format!("{}{e}", self.trace_header))?;
+        }
+        if scale == 2 {
+            check(
+                "tensorCreateGraphTensor(output)",
+                unsafe { create_tensor(graph, &mut z) },
+                &mut compile_trace,
+            )
+            .map_err(|e| format!("{}{e}", self.trace_header))?;
+        }
+        let mut stride_dims = [2u32];
+        let mut pad_dims = [2u32, 2];
+        let mut stride_values = [1u32, 1];
+        let mut pad_values = [0u32; 4];
+        let stride = tensor(
+            b"stride\0",
+            4,
+            0x132,
+            &mut stride_dims,
+            stride_values.as_mut_ptr().cast(),
+            8,
+        );
+        let pad = tensor(
+            b"pad_amount\0",
+            4,
+            0x132,
+            &mut pad_dims,
+            pad_values.as_mut_ptr().cast(),
+            16,
+        );
+        let mut conv_params = [
+            Param {
+                kind: 1,
+                name: c"stride".as_ptr(),
+                tensor: stride,
+            },
+            Param {
+                kind: 1,
+                name: c"pad_amount".as_ptr(),
+                tensor: pad,
+            },
+        ];
+        for (name, param) in ["stride", "pad_amount"]
+            .into_iter()
+            .zip(conv_params.iter_mut())
+        {
+            check(
+                &format!("tensorCreateGraphTensor({name})"),
+                unsafe { create_tensor(graph, &mut param.tensor) },
+                &mut compile_trace,
+            )
+            .map_err(|e| format!("{}{e}", self.trace_header))?;
+        }
+        let mut conv_inputs = [x, w];
+        let mut conv_outputs = [y];
+        check(
+            "graphAddNode(Conv2d)",
+            unsafe {
+                add_node(
+                    graph,
+                    op(
+                        b"convolution\0",
+                        b"Conv2d\0",
+                        &mut conv_inputs,
+                        &mut conv_outputs,
+                        &mut conv_params,
+                    ),
+                )
+            },
+            &mut compile_trace,
+        )
+        .map_err(|e| format!("{}{e}", self.trace_header))?;
+        let mut block = [2u32, 2];
+        let mut block_dims = [2u32];
+        if scale == 2 {
+            let block_tensor = tensor(
+                b"block\0",
+                4,
+                0x132,
+                &mut block_dims,
+                block.as_mut_ptr().cast(),
+                8,
+            );
+            let mut params = [Param {
+                kind: 1,
+                name: c"block_size".as_ptr(),
+                tensor: block_tensor,
+            }];
+            check(
+                "tensorCreateGraphTensor(block_size)",
+                unsafe { create_tensor(graph, &mut params[0].tensor) },
+                &mut compile_trace,
+            )
+            .map_err(|e| format!("{}{e}", self.trace_header))?;
+            let mut inputs = [y];
+            let mut outputs = [z];
+            check(
+                "graphAddNode(DepthToSpace)",
+                unsafe {
+                    add_node(
+                        graph,
+                        op(
+                            b"shuffle\0",
+                            b"DepthToSpace\0",
+                            &mut inputs,
+                            &mut outputs,
+                            &mut params,
+                        ),
+                    )
+                },
+                &mut compile_trace,
+            )
+            .map_err(|e| format!("{}{e}", self.trace_header))?;
+        }
+        check(
+            "graphFinalize",
+            unsafe { finalize(graph, null_mut(), null_mut()) },
+            &mut compile_trace,
+        )
+        .map_err(|e| format!("{}{e}", self.trace_header))?;
+
+        // Null out stack-scoped dimension and data pointers before caching the
+        // registered tensor descriptors; each execution binds fresh stack dims
+        // and caller slice pointers synchronously.
+        x.descriptor.dims = null_mut();
+        x.descriptor.data = null_mut();
+        let mut output_tensor = if scale == 1 { y } else { z };
+        output_tensor.descriptor.dims = null_mut();
+        output_tensor.descriptor.data = null_mut();
+        let exec_out_dims = if scale == 1 { conv_shape } else { out_shape };
+
+        self.compiled.push(CompiledGraph {
+            shape,
+            filter_shape,
+            scale,
+            filters: filters.to_vec(),
+            graph,
+            input_tensor: x,
+            output_tensor,
+            exec_out_dims,
+            compile_trace,
+        });
+        Ok(self.compiled.len() - 1)
     }
-    drop(power);
-    h.close(&mut trace)?;
-    drop(h);
-    drop(library);
-    Ok(trace)
+
+    fn ensure_compiled(&mut self, filters: &[u16], plan: &GraphPlan) -> Result<usize, String> {
+        if let Some(idx) = find_cached_graph_index(
+            &self.compiled,
+            |g| (g.shape, g.filter_shape, g.scale, g.filters.as_slice()),
+            plan.shape,
+            plan.filter_shape,
+            plan.scale,
+            filters,
+        ) {
+            return Ok(idx);
+        }
+        if self.compiled.len() >= MAX_SESSION_GRAPHS {
+            self.reset_context()?;
+        }
+        match self.compile_graph(filters, plan) {
+            Ok(idx) => Ok(idx),
+            Err(err)
+                if !self.compiled.is_empty()
+                    && !super::npu_lock::is_htp_contention_error(&err) =>
+            {
+                self.reset_context()?;
+                self.compile_graph(filters, plan)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn execute_plan(
+        &mut self,
+        input: &[u16],
+        filters: &[u16],
+        plan: &GraphPlan,
+    ) -> Result<(Vec<u16>, String), String> {
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(plan.output_len)
+            .map_err(|e| format!("output allocation failed: {e}"))?;
+        // A signaling NaN bit pattern marks output elements the provider did not write.
+        output.resize(plan.output_len, 0x7d01u16);
+
+        clear_session_errors();
+        let outcome = (|| -> Result<String, String> {
+            let idx = self.ensure_compiled(filters, plan)?;
+            let cg = &self.compiled[idx];
+            let mut in_dims = cg.shape;
+            let mut out_dims = cg.exec_out_dims;
+            let mut exec_in = cg.input_tensor;
+            exec_in.descriptor.dims = in_dims.as_mut_ptr();
+            exec_in.descriptor.data = input.as_ptr() as Raw;
+            exec_in.descriptor.bytes = plan.input_bytes;
+            let mut exec_out = cg.output_tensor;
+            exec_out.descriptor.dims = out_dims.as_mut_ptr();
+            exec_out.descriptor.data = output.as_mut_ptr().cast();
+            exec_out.descriptor.bytes = plan.output_bytes;
+
+            let mut trace = format!("{}{}", self.trace_header, cg.compile_trace);
+            // SAFETY: `cg.graph` is finalized in `self.handles.context`,
+            // `exec_in` and `exec_out` carry the registered IDs and live stack
+            // dimension arrays, and buffers match their checked byte lengths.
+            check(
+                "graphExecute",
+                unsafe {
+                    (self.fns.execute)(
+                        cg.graph,
+                        &exec_in,
+                        1,
+                        &mut exec_out,
+                        1,
+                        null_mut(),
+                        null_mut(),
+                    )
+                },
+                &mut trace,
+            )?;
+            if let Some((index, &bits)) = output
+                .iter()
+                .enumerate()
+                .find(|(_, bits)| (**bits & 0x7c00) == 0x7c00)
+            {
+                return Err(format!(
+                    "{trace}; graphExecute produced nonfinite FP16 at index {index}: {bits:#06x}"
+                ));
+            }
+            Ok(trace)
+        })();
+        let captured = take_session_errors();
+        match outcome {
+            Ok(trace) => Ok((output, trace)),
+            Err(error) => Err(attach_session_errors(error, &captured)),
+        }
+    }
+
+    fn close(mut self) -> Result<String, String> {
+        clear_session_errors();
+        self.compiled.clear();
+        drop(self.power.take());
+        let mut close_trace = String::new();
+        let result = self.handles.close(&mut close_trace);
+        let captured = take_session_errors();
+        drop(self);
+        match result {
+            Ok(()) => Ok(close_trace),
+            Err(error) => Err(attach_session_errors(error, &captured)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1586,5 +1896,74 @@ mod tests {
         assert_eq!(std::mem::offset_of!(GraphConfig, custom), 8);
         assert_eq!(std::mem::size_of::<HtpConfig>(), 56);
         assert_eq!(std::mem::offset_of!(HtpConfig, value), 8);
+    }
+
+    #[test]
+    fn session_graph_names_and_cache_lookup_distinguish_shapes_scales_and_filters() {
+        assert!(MAX_SESSION_GRAPHS >= 8);
+        let n0 = graph_name_cstr(0);
+        let n1 = graph_name_cstr(1);
+        assert_ne!(n0, n1);
+        assert_eq!(n0.to_str().unwrap(), "tile_0");
+        assert_eq!(n1.to_str().unwrap(), "tile_1");
+
+        let entries: Vec<([u32; 4], [u32; 4], u32, Vec<u16>)> = vec![
+            ([1, 7, 7, 1], [3, 3, 1, 1], 1, vec![0x3c00; 9]),
+            ([1, 9, 9, 1], [5, 5, 1, 4], 2, vec![0x3800; 100]),
+            ([1, 9, 9, 1], [5, 5, 1, 4], 2, vec![0x3400; 100]),
+        ];
+        fn key_of(
+            e: &([u32; 4], [u32; 4], u32, Vec<u16>),
+        ) -> ([u32; 4], [u32; 4], u32, &[u16]) {
+            (e.0, e.1, e.2, e.3.as_slice())
+        }
+
+        assert_eq!(
+            find_cached_graph_index(
+                &entries,
+                key_of,
+                [1, 9, 9, 1],
+                [5, 5, 1, 4],
+                2,
+                &vec![0x3800; 100]
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            find_cached_graph_index(
+                &entries,
+                key_of,
+                [1, 9, 9, 1],
+                [5, 5, 1, 4],
+                2,
+                &vec![0x3400; 100]
+            ),
+            Some(2),
+            "different static filter weights must never alias to an earlier compiled graph"
+        );
+        assert_eq!(
+            find_cached_graph_index(
+                &entries,
+                key_of,
+                [1, 11, 9, 1],
+                [5, 5, 1, 4],
+                2,
+                &vec![0x3800; 100]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn session_scope_depth_tracks_nested_entry_and_unwind_cleanup() {
+        assert_eq!(session_scope_depth(), 0);
+        enter_session_scope();
+        assert_eq!(session_scope_depth(), 1);
+        enter_session_scope();
+        assert_eq!(session_scope_depth(), 2);
+        assert_eq!(exit_session_scope_checked().unwrap(), None);
+        assert_eq!(session_scope_depth(), 1);
+        exit_session_scope_abort();
+        assert_eq!(session_scope_depth(), 0);
     }
 }

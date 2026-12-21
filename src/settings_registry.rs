@@ -407,6 +407,52 @@ pub fn discover_compute_devices() -> Vec<ComputeDevice> {
     devices
 }
 
+/// Enumerates live compute devices needed to validate `requested` without
+/// opening an unnecessary QNN HTP session when `requested` is non-NPU or does
+/// not match any hardware NPU adapter ID on the host.
+pub fn discover_compute_devices_for(requested: &str) -> Vec<ComputeDevice> {
+    if disc_os_ffi::compute::has_reusable_probe() {
+        return discover_compute_devices();
+    }
+    let mut devices = vec![ComputeDevice {
+        id: "cpu".to_owned(),
+        name: "CPU".to_owned(),
+        backend: "cpu".to_owned(),
+        available: true,
+    }];
+    if matches!(requested, "cpu" | "auto") {
+        return devices;
+    }
+    if requested == "dsp" {
+        if disc_os_ffi::signal::probe().unsigned.is_ok() {
+            devices.push(ComputeDevice {
+                id: "dsp".to_owned(),
+                name: "Signal processor".to_owned(),
+                backend: "dsp".to_owned(),
+                available: true,
+            });
+        }
+        return devices;
+    }
+    if let Some(npu_id) = requested.strip_prefix("npu:") {
+        if !disc_os_ffi::compute::has_npu_adapter_id(npu_id) {
+            return devices;
+        }
+        return discover_compute_devices();
+    }
+    let compute = disc_os_ffi::compute::probe_gpu_only();
+    for device in compute.devices {
+        let available = device.backend == "gpu" && compute.gpu.is_ok();
+        devices.push(ComputeDevice {
+            id: format!("{}:{}", device.backend, device.id),
+            name: device.name,
+            backend: device.backend,
+            available,
+        });
+    }
+    devices
+}
+
 /// Validates a requested compute device against a dynamically discovered
 /// device inventory. `cpu` and `auto` are always permitted; explicit device
 /// ids must exist in `inventory` with `available == true`.
@@ -1700,6 +1746,12 @@ impl SettingsRegistry {
         self.compute_devices = Some(devices);
     }
 
+    /// Clear any injected compute device inventory so subsequent `enc.device`
+    /// mutations validate against live OS discovery.
+    pub fn clear_compute_devices(&mut self) {
+        self.compute_devices = None;
+    }
+
     /// Builder variant of [`Self::set_compute_devices`].
     pub fn with_compute_devices(mut self, devices: Vec<ComputeDevice>) -> Self {
         self.compute_devices = Some(devices);
@@ -1903,7 +1955,7 @@ impl SettingsRegistry {
                     let result = match &self.compute_devices {
                         Some(devices) => validate_compute_device(requested, devices),
                         None => {
-                            let discovered = discover_compute_devices();
+                            let discovered = discover_compute_devices_for(requested);
                             validate_compute_device(requested, &discovered)
                         }
                     };

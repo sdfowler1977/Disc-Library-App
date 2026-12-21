@@ -14,6 +14,10 @@ use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 #[cfg(windows)]
 use std::ptr::null_mut;
+#[cfg(windows)]
+use std::sync::Mutex;
+#[cfg(windows)]
+use std::time::SystemTime;
 
 type Handle = *mut c_void;
 
@@ -574,18 +578,123 @@ fn discover(failures: &mut Vec<String>) -> Result<Vec<String>, String> {
     Ok(order_packages(names))
 }
 
-/// Map one candidate provider DLL and verify the CDSP transport it needs.
-/// The path stays absolute and the loaded module is kept for the process
-/// lifetime because the provider table points into it.
 #[cfg(windows)]
-fn open(path: &Path) -> Result<Library, String> {
+type FileStamp = (u64, Option<SystemTime>);
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProviderFingerprint {
+    appx_store: Option<(u32, u64)>,
+    repo_store: Option<(u32, u64)>,
+    qnn_dll: Option<(PathBuf, Option<FileStamp>)>,
+    cdsp_dll: Option<(PathBuf, Option<FileStamp>)>,
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct CachedWinner {
+    qnn_dll: PathBuf,
+    cdsp_dll: PathBuf,
+    appx_store: Option<(u32, u64)>,
+    repo_store: Option<(u32, u64)>,
+    qnn_stamp: FileStamp,
+    cdsp_stamp: FileStamp,
+}
+
+#[cfg(windows)]
+pub(super) enum PreparedProvider {
+    Cached {
+        qnn_dll: PathBuf,
+        cdsp_dll: PathBuf,
+    },
+    Discovered {
+        cdsp_dll: Result<PathBuf, String>,
+        candidates: Vec<PathBuf>,
+        failures: Vec<String>,
+        appx_store: Option<(u32, u64)>,
+        repo_store: Option<(u32, u64)>,
+    },
+}
+
+#[cfg(windows)]
+static RESOLVED_PACKAGE: Mutex<Option<CachedWinner>> = Mutex::new(None);
+
+#[cfg(windows)]
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| (m.len(), m.modified().ok()))
+}
+
+#[cfg(windows)]
+fn registry_key_stamp(root: &str) -> Option<(u32, u64)> {
+    let root_wide = wide(OsStr::new(root));
+    let mut key = null_mut();
+    // SAFETY: HKLM is the machine-root pseudo-handle and root_wide is a
+    // NUL-terminated wide subkey name; RegOpenKeyExW writes `key` on success.
+    let opened = unsafe { RegOpenKeyExW(HKLM, root_wide.as_ptr(), 0, KEY_READ, &mut key) };
+    if opened != ERROR_SUCCESS {
+        return None;
+    }
+    let mut count = 0u32;
+    let mut last_write = 0u64;
+    // SAFETY: `key` was opened above; output slots are valid stack pointers.
+    let status = unsafe {
+        RegQueryInfoKeyW(
+            key,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut count,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut last_write,
+        )
+    };
+    // SAFETY: `key` is closed exactly once.
+    unsafe { RegCloseKey(key) };
+    (status == ERROR_SUCCESS).then_some((count, last_write))
+}
+
+#[cfg(windows)]
+pub(super) fn current_fingerprint() -> ProviderFingerprint {
+    let appx_store = registry_key_stamp(APPX_APPLICATIONS_KEY);
+    let repo_store = registry_key_stamp(REPOSITORY_PACKAGES_KEY);
+    let cached = RESOLVED_PACKAGE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    match cached {
+        Some(winner) => ProviderFingerprint {
+            appx_store,
+            repo_store,
+            qnn_dll: Some((winner.qnn_dll.clone(), file_stamp(&winner.qnn_dll))),
+            cdsp_dll: Some((winner.cdsp_dll.clone(), file_stamp(&winner.cdsp_dll))),
+        },
+        None => ProviderFingerprint {
+            appx_store,
+            repo_store,
+            qnn_dll: None,
+            cdsp_dll: None,
+        },
+    }
+}
+
+/// Map one candidate provider DLL and verify the CDSP transport it needs.
+#[cfg(windows)]
+fn open_with_cdsp(path: &Path, cdsp_dll: &Path) -> Result<Library, String> {
     if !path.is_absolute() {
         return Err(format!(
             "QNN provider path is not absolute: {}",
             path.display()
         ));
     }
-    let cdsp = crate::signal::verified_cdsp_library().map_err(|error| {
+    let cdsp = crate::signal::open_verified_cdsp_library(cdsp_dll).map_err(|error| {
         format!("CDSP transport unavailable for {}: {error}", path.display())
     })?;
     let name = wide(path.as_os_str());
@@ -623,9 +732,38 @@ fn open(path: &Path) -> Result<Library, String> {
     })
 }
 
+/// Discover or validate cached QNN provider and CDSP transport paths outside
+/// `HtpSessionLock` and `StdoutSilence` so registry/SetupAPI enumeration never
+/// extends the cross-process HTP mutex critical section.
 #[cfg(windows)]
-pub(super) fn load() -> Result<Library, String> {
-    let _stdout_silence = super::StdoutSilence::enter();
+pub(super) fn prepare() -> Result<PreparedProvider, String> {
+    let appx_store = registry_key_stamp(APPX_APPLICATIONS_KEY);
+    let repo_store = registry_key_stamp(REPOSITORY_PACKAGES_KEY);
+    {
+        let guard = RESOLVED_PACKAGE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(winner) = guard.as_ref() {
+            if winner.appx_store == appx_store
+                && winner.repo_store == repo_store
+                && file_stamp(&winner.qnn_dll) == Some(winner.qnn_stamp)
+                && file_stamp(&winner.cdsp_dll) == Some(winner.cdsp_stamp)
+            {
+                return Ok(PreparedProvider::Cached {
+                    qnn_dll: winner.qnn_dll.clone(),
+                    cdsp_dll: winner.cdsp_dll.clone(),
+                });
+            }
+        }
+    }
+    prepare_uncached(appx_store, repo_store)
+}
+
+#[cfg(windows)]
+fn prepare_uncached(
+    appx_store: Option<(u32, u64)>,
+    repo_store: Option<(u32, u64)>,
+) -> Result<PreparedProvider, String> {
     let mut failures = Vec::new();
     let discovered = match discover(&mut failures) {
         Ok(names) => names,
@@ -634,6 +772,7 @@ pub(super) fn load() -> Result<Library, String> {
             Vec::new()
         }
     };
+    let mut candidates = Vec::new();
     for name in &discovered {
         let root = match package_path(name).or_else(|primary| {
             registry_install_location(name).map_err(|fallback| format!("{primary}; {fallback}"))
@@ -645,10 +784,107 @@ pub(super) fn load() -> Result<Library, String> {
             }
         };
         for candidate in dll_candidates(&root) {
-            match open(&candidate) {
-                Ok(library) => return Ok(library),
-                Err(error) => failures.push(error),
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
             }
+        }
+    }
+    if candidates.is_empty() {
+        return if failures.is_empty() {
+            Err(format!(
+                "no Qualcomm QNN execution provider packages discovered in the {APPX_APPLICATIONS_KEY} and {REPOSITORY_PACKAGES_KEY} package stores"
+            ))
+        } else {
+            Err(format!(
+                "QNN execution provider unavailable: {}",
+                failures.join("; ")
+            ))
+        };
+    }
+    let cdsp_dll = crate::signal::resolve_cdsp_dll_path();
+    Ok(PreparedProvider::Discovered {
+        cdsp_dll,
+        candidates,
+        failures,
+        appx_store,
+        repo_store,
+    })
+}
+
+/// Load the prepared QNN execution provider DLL inside an active
+/// `HtpSessionLock` + `StdoutSilence` guard.
+#[cfg(windows)]
+pub(super) fn load_prepared(prepared: &PreparedProvider) -> Result<Library, String> {
+    let _stdout_silence = super::StdoutSilence::enter();
+    match prepared {
+        PreparedProvider::Cached { qnn_dll, cdsp_dll } => {
+            if let Ok(library) = open_with_cdsp(qnn_dll, cdsp_dll) {
+                return Ok(library);
+            }
+            {
+                let mut guard = RESOLVED_PACKAGE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *guard = None;
+            }
+            let appx_store = registry_key_stamp(APPX_APPLICATIONS_KEY);
+            let repo_store = registry_key_stamp(REPOSITORY_PACKAGES_KEY);
+            let fresh = prepare_uncached(appx_store, repo_store)?;
+            load_discovered(&fresh)
+        }
+        PreparedProvider::Discovered { .. } => load_discovered(prepared),
+    }
+}
+
+#[cfg(windows)]
+fn load_discovered(prepared: &PreparedProvider) -> Result<Library, String> {
+    let PreparedProvider::Discovered {
+        cdsp_dll,
+        candidates,
+        failures: initial_failures,
+        appx_store,
+        repo_store,
+    } = prepared
+    else {
+        return Err("expected discovered QNN provider list".into());
+    };
+    let mut failures = initial_failures.clone();
+    let cdsp_path = match cdsp_dll {
+        Ok(path) => path,
+        Err(error) => {
+            for candidate in candidates {
+                failures.push(format!(
+                    "CDSP transport unavailable for {}: {error}",
+                    candidate.display()
+                ));
+            }
+            return Err(format!(
+                "QNN execution provider unavailable: {}",
+                failures.join("; ")
+            ));
+        }
+    };
+    for candidate in candidates {
+        match open_with_cdsp(candidate, cdsp_path) {
+            Ok(library) => {
+                if let (Some(qnn_stamp), Some(cdsp_stamp)) =
+                    (file_stamp(candidate), file_stamp(cdsp_path))
+                {
+                    let mut guard = RESOLVED_PACKAGE
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *guard = Some(CachedWinner {
+                        qnn_dll: candidate.clone(),
+                        cdsp_dll: cdsp_path.clone(),
+                        appx_store: *appx_store,
+                        repo_store: *repo_store,
+                        qnn_stamp,
+                        cdsp_stamp,
+                    });
+                }
+                return Ok(library);
+            }
+            Err(error) => failures.push(error),
         }
     }
     if failures.is_empty() {

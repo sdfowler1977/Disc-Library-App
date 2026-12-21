@@ -3608,27 +3608,10 @@ impl Desktop {
         job.spawn(tx, c, approved);
         Ok(result)
     }
-}
-impl App for Desktop {
-    fn name(&self) -> &str {
-        "disc-library"
-    }
-    fn root(&self) -> PathBuf {
-        home().join("mcp")
-    }
-    fn queue(&self) -> V {
-        let jobs = self.jobs.lock().unwrap();
-        V::Array(jobs.iter().map(|j| {
-            let mut value = record(j);
-            value["needs_review"] = json!(j.needs_review(&jobs));
-            if let Some(done) = j.resolved_menu(&jobs) { value["resolved_by"] = json!(done.id); }
-            value
-        }).collect())
-    }
-    fn events(&self) -> V {
-        self.studio.events()
-    }
-    fn tools(&self) -> Vec<V> {
+
+    fn build_tools(&self, include_discovered_devices: bool) -> Vec<V> {
+        let discovered = include_discovered_devices.then(device_ids);
+        let fallback_cpu = || vec![json!("cpu")];
         let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
  tool("list_drives","List optical drives and recognized movie labels.",""),
  tool("scan_disc","Read DVD program chains or Blu-ray playlists. Features are numbered from one.","drive_id"),
@@ -3695,16 +3678,22 @@ impl App for Desktop {
                     json!("npu"),
                     json!("dsp"),
                 ];
-                for id in &device_ids() {
-                    if !routes.contains(id) {
-                        routes.push(id.clone());
+                if let Some(ids) = &discovered {
+                    for id in ids {
+                        if !routes.contains(id) {
+                            routes.push(id.clone());
+                        }
                     }
                 }
                 entry["inputSchema"]["properties"]["accelerator"]["enum"] = V::Array(routes);
             }
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
                 if !home().join("worker.peer").is_file() {
-                    device["enum"] = V::Array(device_ids());
+                    device["enum"] = V::Array(
+                        discovered
+                            .clone()
+                            .unwrap_or_else(fallback_cpu),
+                    );
                 }
                 entry["inputSchema"]["properties"]["engine"]["enum"] = if entry["name"] == "request_upscale" {
                     json!(["adaptive", "realesrgan", "exchange"])
@@ -3720,6 +3709,43 @@ impl App for Desktop {
             tools.push(entry);
         }
         tools
+    }
+}
+impl App for Desktop {
+    fn name(&self) -> &str {
+        "disc-library"
+    }
+    fn root(&self) -> PathBuf {
+        home().join("mcp")
+    }
+    fn queue(&self) -> V {
+        let jobs = self.jobs.lock().unwrap();
+        V::Array(jobs.iter().map(|j| {
+            let mut value = record(j);
+            value["needs_review"] = json!(j.needs_review(&jobs));
+            if let Some(done) = j.resolved_menu(&jobs) { value["resolved_by"] = json!(done.id); }
+            value
+        }).collect())
+    }
+    fn events(&self) -> V {
+        self.studio.events()
+    }
+    fn tools(&self) -> Vec<V> {
+        self.build_tools(true)
+    }
+    fn tools_for_command(&self, method: &str, args: &V) -> Vec<V> {
+        let needs_devices = match method {
+            "accelerator.select" => args
+                .get("accelerator")
+                .and_then(V::as_str)
+                .is_some_and(|s| s.contains(':')),
+            "set_configuration" | "start_conversion" | "request_upscale" => args
+                .get("device")
+                .and_then(V::as_str)
+                .is_some_and(|s| s != "cpu"),
+            _ => false,
+        };
+        self.build_tools(needs_devices)
     }
     fn output(&self, id: &str) -> R<PathBuf> {
         let (id,index)=if let Some((parent,k))=id.rsplit_once("-p"){

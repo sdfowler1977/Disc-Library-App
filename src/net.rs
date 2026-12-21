@@ -113,6 +113,9 @@ pub trait App: Send + Sync + 'static {
     fn root(&self) -> PathBuf;
     fn queue(&self) -> V;
     fn tools(&self) -> Vec<V>;
+    fn tools_for_command(&self, _method: &str, _args: &V) -> Vec<V> {
+        self.tools()
+    }
     fn dispatch(&self, method: &str, args: &V) -> R<V>;
     fn output(&self, job: &str) -> R<PathBuf>;
     /// The structured event log of the app's live surfaces. An app without
@@ -122,6 +125,12 @@ pub trait App: Send + Sync + 'static {
     }
 }
 fn catalog(a: &dyn App) -> Vec<V> {
+    catalog_with(a.tools())
+}
+fn catalog_for_command(a: &dyn App, method: &str, args: &V) -> Vec<V> {
+    catalog_with(a.tools_for_command(method, args))
+}
+fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
     let mut t=vec![
  tool("get_capabilities","Negotiate server roles, transfer limits, transports and supported media.",""),
  tool("begin_upload","Reserve an immutable video by byte length and SHA-256. Supply upload_id to resume. Extension excludes the dot.","size:n sha256 extension:mp4|mkv|vob|m2ts|mov|ts|avi|wmv|m4v upload_id?"),
@@ -137,7 +146,7 @@ fn catalog(a: &dyn App) -> Vec<V> {
  tool("list_upscalers","Enumerate supported and available processing engines.",""),
  tool("get_movie_info","Probe a finalized uploaded video for duration, codecs, size and geometry.","upload_id"),
  ];
-    t.extend(a.tools());
+    t.extend(app_tools);
     // Direct RPC fields and the local form share one declaration. File pickers
     // resolve documents locally, so their wire fields carry the contents.
     static FORM: std::sync::OnceLock<V> = std::sync::OnceLock::new();
@@ -281,7 +290,7 @@ fn chunk(p: &Path, start: u64, len: u64) -> R<(Vec<u8>, u64)> {
     Ok((data, n))
 }
 fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
-    let t = catalog(a)
+    let t = catalog_for_command(a, k, x)
         .into_iter()
         .find(|t| t["name"] == k)
         .ok_or("Unknown tool")?;
@@ -344,7 +353,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
     }
     match k {
         "get_capabilities" => Ok(
-            json!({"server":a.name(),"version":VERSION,"max_chunk_bytes":CHUNK,"max_upload_bytes":137438953472u64,"upload":"PUT /video/upload/{upload_id} with Upload-Offset","download":"GET /video/output/{job_id} with Range: bytes=start-end","integrity":"SHA-256","resources":[QUEUE,EVENTS],"protocol_versions":["2025-03-26","2025-06-18",VERSION],"tools":catalog(a).iter().map(|v|v["name"].clone()).collect::<Vec<_>>()}),
+            json!({"server":a.name(),"version":VERSION,"max_chunk_bytes":CHUNK,"max_upload_bytes":137438953472u64,"upload":"PUT /video/upload/{upload_id} with Upload-Offset","download":"GET /video/output/{job_id} with Range: bytes=start-end","integrity":"SHA-256","resources":[QUEUE,EVENTS],"protocol_versions":["2025-03-26","2025-06-18",VERSION],"tools":catalog_for_command(a, k, x).iter().map(|v|v["name"].clone()).collect::<Vec<_>>()}),
         ),
         "begin_upload" => reserve(&a.root(), x),
         "upload_video" => write_part(
@@ -459,7 +468,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                 Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
             }
         }
-        method if a.tools().iter().any(|tool| {
+        method if a.tools_for_command(method, p).iter().any(|tool| {
             tool["name"] == method && tool["inputSchema"]["additionalProperties"] == true
         }) => match command(a, method, p) {
             Ok(result) => result,

@@ -47,6 +47,7 @@ mod windows_driver {
     // stop new DSP submissions so retained resources cannot accumulate.
     static RETIRED: AtomicBool = AtomicBool::new(false);
     static DSP_LOCK: Mutex<()> = Mutex::new(());
+    static CACHED_DRIVER_PACKAGE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
     type Handle = *mut c_void;
     const PRESENT: u32 = 2;
@@ -172,6 +173,16 @@ mod windows_driver {
         String::from_utf16(&data[..len]).ok()
     }
     fn driver_package() -> Result<PathBuf, String> {
+        {
+            let guard = CACHED_DRIVER_PACKAGE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                if cached.join("libcdsprpc.dll").is_file() {
+                    return Ok(cached.clone());
+                }
+            }
+        }
         // SAFETY: SetupAPI owns the device-set handle until DestroyDeviceInfoList.
         let set =
             unsafe { SetupDiGetClassDevsW(null(), null(), null_mut(), PRESENT | ALL_CLASSES) };
@@ -347,7 +358,13 @@ mod windows_driver {
         unsafe {
             SetupDiDestroyDeviceInfoList(set);
         }
-        found.ok_or_else(|| "matching installed CDSP driver package unavailable".into())
+        let dir =
+            found.ok_or_else(|| "matching installed CDSP driver package unavailable".to_string())?;
+        let mut guard = CACHED_DRIVER_PACKAGE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(dir.clone());
+        Ok(dir)
     }
     fn shell_path(root: &Path) -> Result<PathBuf, String> {
         let direct = root.join("CDSP").join("fastrpc_shell_unsigned_3");
@@ -499,13 +516,26 @@ mod windows_driver {
     pub(crate) struct VerifiedCdspLibrary {
         _library: Library,
     }
-    pub(crate) fn verified_cdsp_library() -> Result<VerifiedCdspLibrary, String> {
+    pub(crate) fn resolve_cdsp_dll_path() -> Result<PathBuf, String> {
+        let root = driver_package()?;
+        Ok(root.join("libcdsprpc.dll"))
+    }
+    pub(crate) fn open_verified_cdsp_library(
+        dll_path: &Path,
+    ) -> Result<VerifiedCdspLibrary, String> {
         let _guard = DSP_LOCK
             .lock()
             .map_err(|_| "CDSP dispatch lock poisoned".to_string())?;
-        let root = driver_package()?;
-        Library::open(&root.join("libcdsprpc.dll"))
-            .map(|library| VerifiedCdspLibrary { _library: library })
+        match Library::open(dll_path) {
+            Ok(library) => Ok(VerifiedCdspLibrary { _library: library }),
+            Err(err) => {
+                let mut cached = CACHED_DRIVER_PACKAGE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *cached = None;
+                Err(err)
+            }
+        }
     }
     type SessionControl = unsafe extern "C" fn(u32, *mut c_void, u32) -> i32;
     type RpcmemInit = unsafe extern "C" fn();
@@ -1349,4 +1379,6 @@ pub fn convolve(
 #[cfg(windows)]
 pub use windows_driver::{convolve, dispatch, probe};
 #[cfg(windows)]
-pub(crate) use windows_driver::{verified_cdsp_library, VerifiedCdspLibrary};
+pub(crate) use windows_driver::{
+    open_verified_cdsp_library, resolve_cdsp_dll_path, VerifiedCdspLibrary,
+};

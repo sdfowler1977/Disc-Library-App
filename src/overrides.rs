@@ -820,10 +820,28 @@ fn valid_accelerator(value: &str) -> bool {
     if matches!(value, "auto" | "npu" | "gpu" | "cpu" | "dsp") {
         return true;
     }
-    let report = disc_os_ffi::compute::probe();
+    let Some((backend, id)) = value.split_once(':') else {
+        return false;
+    };
+    if id.is_empty() {
+        return false;
+    }
+    let report = match backend {
+        "gpu" => disc_os_ffi::compute::probe_gpu_only(),
+        "npu" => {
+            if !disc_os_ffi::compute::has_reusable_probe()
+                && !disc_os_ffi::compute::has_npu_adapter_id(id)
+            {
+                return false;
+            }
+            disc_os_ffi::compute::probe()
+        }
+        _ => return false,
+    };
     report.devices.iter().any(|device| {
-        value == format!("{}:{}", device.backend, device.id)
-            && match device.backend.as_str() {
+        device.backend == backend
+            && device.id == id
+            && match backend {
                 "gpu" => report.gpu.is_ok(),
                 "npu" => report.npu.is_ok(),
                 _ => false,
