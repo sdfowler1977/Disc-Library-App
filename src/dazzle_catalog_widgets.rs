@@ -1430,6 +1430,7 @@ fn action_commands(declaration: &Declaration) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library_catalog::ScanOptions;
     use crate::overrides::{clear_cli_overrides, set_cli_override, TestDataDir, TEST_ENV_LOCK};
     use crate::quality::Quality;
     use std::fs;
@@ -1793,7 +1794,7 @@ mod tests {
         fs::write(library.join("Big movie alt.mkv"), &other).unwrap();
 
         let mut catalog = Catalog::open(&catalog_dir).unwrap();
-        let report = catalog.scan(&library).unwrap();
+        let report = catalog.scan(&library, &ScanOptions::default()).unwrap();
         assert_eq!(report.errors, Vec::<String>::new());
         assert_eq!(report.added, 4);
         catalog.digest_missing().unwrap();
@@ -2051,7 +2052,7 @@ mod tests {
             .unwrap();
 
         let mut catalog = Catalog::open(&catalog_dir).unwrap();
-        catalog.scan(&library).unwrap();
+        catalog.scan(&library, &ScanOptions::default()).unwrap();
         let view = library_view(&catalog).unwrap();
         assert_eq!(view.titles.len(), 2);
         for title in &view.titles {

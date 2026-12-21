@@ -2386,6 +2386,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     ("media_organizer", "Recording title and track metadata, or source folder batch", "{}"),
     (
+        "library_catalog",
+        "Local media library catalog and crash-safe destination save journal (action scan, report, save, recover or status; root, destination, file_name, directory)",
+        "{}",
+    ),
+    (
         "scene_transitions",
         "Scene transition (second, shape, duration_seconds)",
         r#"{"shape":"equal_power"}"#,
@@ -2664,5 +2669,25 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Rule::Positive,
         BOTH_MODES,
         2,
+    ));
+    entries.push(descriptor(
+        "library.catalog_dir",
+        "Library catalog and save journal folder (empty for default)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "library.digest_content",
+        "Measure the content digest of every catalogued file",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
     ));
 }

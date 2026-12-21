@@ -39,7 +39,7 @@ mod css;
 mod dvd_reader;
 #[allow(dead_code)] mod layout_scaling;
 mod library;
-#[allow(dead_code)] mod library_catalog;
+mod library_catalog;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
 mod scene_chapters;
