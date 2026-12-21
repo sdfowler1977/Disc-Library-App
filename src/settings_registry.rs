@@ -1335,7 +1335,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             SettingValue::Int(30000),
             Rule::Positive,
             BOTH_MODES,
-            2,
+            1,
         ),
         descriptor(
             "replay.budget_bytes",
@@ -1345,7 +1345,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             SettingValue::Int(268435456),
             Rule::Positive,
             BOTH_MODES,
-            2,
+            1,
         ),
         // The keys the user presses.
         descriptor(
@@ -2413,6 +2413,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "render_queue",
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
+        r#"{}"#,
+    ),
+    (
+        "crash_safe_recover",
+        "Crash-safe MP4 recovery (finish the interrupted hybrid recordings at a path, then report what each holds)",
         r#"{}"#,
     ),
 ];

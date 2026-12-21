@@ -1809,6 +1809,18 @@ pub fn replay_clip_declaration() -> &'static Declaration {
     })
 }
 
+/// Check that both shipped declarations are still readable and still satisfy
+/// the catalog, the neutral labels and the digest.
+///
+/// This is the startup contract for the two widgets: the command line and the
+/// server call it before the product runs, so a declaration that drifted is
+/// refused at startup instead of at the first draw.
+pub fn validate_shipped_declarations() -> Result<(), String> {
+    parse_declaration(HDR_TONEMAP_SOURCE, HDR_TONEMAP_WIDGET_ID)?;
+    parse_declaration(REPLAY_CLIP_SOURCE, REPLAY_CLIP_WIDGET_ID)?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // The tests
 // ---------------------------------------------------------------------------
