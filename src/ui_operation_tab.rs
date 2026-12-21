@@ -4602,6 +4602,9 @@ mod operation_tests {
         .expect("library_catalog error formats wrapped lines");
         assert!(err_lines[0].starts_with("Error:") && err_lines[0].contains("bogus_field"), "{err_lines:?}");
         assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+    }
+
+    #[test]
     fn yolo_mode_segmented_controls_and_readable_results_across_operations_and_settings_ui() {
         let _lock = crate::overrides::test_env_lock();
         crate::overrides::clear_cli_overrides();

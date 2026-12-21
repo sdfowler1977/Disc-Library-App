@@ -164,7 +164,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
         if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
         if matches!(
             name.as_str(),
-            "network_delivery" | "memory_budget" | "library_catalog"
+            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
         ) {
             continue;
         }
@@ -322,8 +322,10 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             }
             continue;
         }
-        if matches!(k, "network_delivery" | "memory_budget" | "library_catalog")
-            && key == "input"
+        if matches!(
+            k,
+            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+        ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
             return Err("Use either input or direct operation arguments".into());
@@ -502,7 +504,10 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                 && (tool["inputSchema"]["additionalProperties"] == true
                     || matches!(
                         method,
-                        "network_delivery" | "memory_budget" | "library_catalog"
+                        "network_delivery"
+                            | "memory_budget" | "library_catalog"
+                            | "workload_scheduler"
+                            | "accel_kernels"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,

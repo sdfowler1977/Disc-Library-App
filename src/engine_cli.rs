@@ -1187,6 +1187,20 @@ fn validate_strict_operation_fields(
             }
         }
         "memory_budget" => {
+            const ALL_FIELDS: &[&str] = &[
+                "action",
+                "mode",
+                "ceiling_bytes",
+                "reserve_bytes",
+                "name",
+                "system_bytes",
+                "accelerator_bytes",
+            ];
+            for key in fields.keys() {
+                if !ALL_FIELDS.contains(&key.as_str()) {
+                    return Err(format!("Unknown memory_budget field {key:?}"));
+                }
+            }
             let action = match fields.get("action") {
                 None => "status",
                 Some(v) => v
@@ -1203,9 +1217,43 @@ fn validate_strict_operation_fields(
                 "unload" | "touch" => &["action", "name"],
                 other => return Err(format!("Unknown memory budget action {other}")),
             };
+            let doc = Value::Object(fields.clone());
+            if fields.contains_key("mode") {
+                let _ = budget_mode(&doc)?;
+            }
+            if fields.contains_key("ceiling_bytes") {
+                let _ = budget_ceiling(&doc)?;
+            }
+            if let Some(reserve) = fields.get("reserve_bytes") {
+                let _ = parse_budget_reserve_bytes(reserve)?;
+            }
+            if let Some(system_bytes) = fields.get("system_bytes") {
+                if !system_bytes.is_null() {
+                    system_bytes.as_u64().ok_or(
+                        "Invalid system_bytes: the module system_bytes must be a whole number of bytes",
+                    )?;
+                }
+            }
+            if let Some(accelerator_bytes) = fields.get("accelerator_bytes") {
+                if !accelerator_bytes.is_null() {
+                    accelerator_bytes.as_u64().ok_or(
+                        "Invalid accelerator_bytes: the module accelerator_bytes must be a whole number of bytes",
+                    )?;
+                }
+            }
+            if !matches!(action, "load" | "unload" | "touch") {
+                if let Some(name) = fields.get("name") {
+                    name.as_str()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .ok_or("Invalid name: module name must be non-empty text")?;
+                }
+            }
             for key in fields.keys() {
                 if !allowed.contains(&key.as_str()) {
-                    return Err(format!("Unknown memory_budget field {key:?}"));
+                    return Err(format!(
+                        "Field {key:?} is not valid for memory_budget action {action:?}"
+                    ));
                 }
             }
         }
@@ -1501,10 +1549,7 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             persist_memory_budget_changes(
                 Some(config.mode),
                 input.get("ceiling_bytes").map(|_| config.ceiling),
-                input
-                    .get("reserve_bytes")
-                    .filter(|v| !v.is_null())
-                    .and_then(|_| config.reserve),
+                input.get("reserve_bytes").and_then(|_| config.reserve),
             )?;
             Ok(json!({
                 "mode": report.mode.label(),
@@ -1524,9 +1569,7 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
         "reserve" => {
             let reserve = match input.get("reserve_bytes") {
                 None => return Err("The reservation names no byte count".into()),
-                Some(value) => value
-                    .as_u64()
-                    .ok_or("The memory reservation must be a whole number of bytes")?,
+                Some(value) => parse_budget_reserve_bytes(value)?,
             };
             let report = crate::memory_budget::set_shared_reserve(reserve);
             persist_memory_budget_changes(None, None, Some(reserve))?;
@@ -1671,8 +1714,16 @@ pub fn memory_budget_policy_json(policy: &crate::memory_budget::BudgetPolicy) ->
 fn budget_mode(input: &Value) -> R<crate::memory_budget::ResourceMode> {
     match input.get("mode") {
         Some(Value::String(mode)) => crate::memory_budget::ResourceMode::parse_strict(mode)
-            .ok_or_else(|| format!("Unknown memory budget mode {mode}")),
-        Some(_) => Err("The memory budget mode must be text".into()),
+            .ok_or_else(|| {
+                if mode.trim().is_empty() {
+                    format!(
+                        "Invalid memory_budget mode {mode:?} (expected standard, performance, or yolo)"
+                    )
+                } else {
+                    format!("Unknown memory budget mode {mode}")
+                }
+            }),
+        Some(_) => Err("Invalid mode: the memory budget mode must be text".into()),
         None => Ok(crate::memory_budget::shared_config().mode),
     }
 }
@@ -1683,18 +1734,26 @@ fn budget_ceiling(input: &Value) -> R<crate::memory_budget::Ceiling> {
     match input.get("ceiling_bytes") {
         Some(Value::Null) => Ok(crate::memory_budget::Ceiling::Uncapped),
         Some(Value::Number(number)) => {
-            let bytes = number
-                .as_u64()
-                .ok_or("The memory ceiling must be a whole number of bytes")?;
+            let bytes = number.as_u64().ok_or(
+                "Invalid ceiling_bytes: the memory ceiling must be a whole number of bytes",
+            )?;
             Ok(if bytes == 0 {
                 crate::memory_budget::Ceiling::Auto
             } else {
                 crate::memory_budget::Ceiling::Bytes(bytes)
             })
         }
-        Some(_) => Err("The memory ceiling must be a whole number of bytes".into()),
+        Some(_) => Err(
+            "Invalid ceiling_bytes: the memory ceiling must be a whole number of bytes".into(),
+        ),
         None => Ok(crate::memory_budget::shared_config().ceiling),
     }
+}
+
+fn parse_budget_reserve_bytes(value: &Value) -> R<u64> {
+    value.as_u64().ok_or_else(|| {
+        "Invalid reserve_bytes: the memory reservation must be a whole number of bytes".to_owned()
+    })
 }
 
 /// The budget configuration a request names. A ceiling of zero follows the
@@ -1705,14 +1764,29 @@ fn budget_config(input: &Value) -> R<crate::memory_budget::BudgetConfig> {
     config.mode = budget_mode(input)?;
     config.ceiling = budget_ceiling(input)?;
     if let Some(value) = input.get("reserve_bytes") {
-        if !value.is_null() {
-            let reserve = value
-                .as_u64()
-                .ok_or("The memory reservation must be a whole number of bytes")?;
-            config.reserve = Some(reserve);
-        }
+        config.reserve = Some(parse_budget_reserve_bytes(value)?);
     }
     Ok(config)
+}
+
+fn validate_memory_budget_defaults(values: &serde_json::Map<String, Value>) -> R<()> {
+    const SAVED_FIELDS: &[&str; 3] = &["mode", "ceiling_bytes", "reserve_bytes"];
+    for key in values.keys() {
+        if !SAVED_FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown memory_budget field {key:?}"));
+        }
+    }
+    let doc = Value::Object(values.clone());
+    if values.contains_key("mode") {
+        let _ = budget_mode(&doc)?;
+    }
+    if values.contains_key("ceiling_bytes") {
+        let _ = budget_ceiling(&doc)?;
+    }
+    if let Some(reserve) = values.get("reserve_bytes") {
+        let _ = parse_budget_reserve_bytes(reserve)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -4556,17 +4630,13 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
         let _ = delivery_options(&Value::Object(values.clone()))?;
     }
     if name == "memory_budget" {
-        for key in values.keys() {
-            if !matches!(key.as_str(), "mode" | "ceiling_bytes" | "reserve_bytes") {
-                return Err(format!("Unknown memory_budget field {key:?}"));
-            }
-        }
-        if let Some(mode) = values.get("mode") {
-            if !mode.is_string() {
-                return Err("The memory budget mode must be text".into());
-            }
-        }
-        let _ = budget_config(&Value::Object(values.clone()))?;
+        validate_memory_budget_defaults(&values)?;
+    }
+    if name == "workload_scheduler" {
+        crate::npu_scheduler::validate_defaults(&values)?;
+    }
+    if name == "accel_kernels" {
+        crate::accel_kernels::validate_defaults(&values)?;
     }
     if name == "library_catalog" {
         reject_unknown_fields(
@@ -4586,6 +4656,10 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
         }
     }
     Ok(values)
+}
+
+pub(crate) fn validate_operation_defaults(name: &str, text: &str) -> R<()> {
+    operation_defaults(name, text).map(|_| ())
 }
 
 fn merge_widget_state_layer(

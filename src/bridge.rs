@@ -4875,6 +4875,27 @@ impl Desktop {
                     "file_name": {"type": "string"},
                     "directory": {"type": "string"}
                 });
+            } else if name == "workload_scheduler" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string"},
+                    "width": {"type": "integer"},
+                    "height": {"type": "integer"},
+                    "channels": {"type": "integer"},
+                    "preferred": {"type": "string"}
+                });
+            } else if name == "accel_kernels" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string"},
+                    "width": {"type": "integer"},
+                    "height": {"type": "integer"},
+                    "kernel": {"type": "string"},
+                    "tile_width": {"type": "integer"},
+                    "tile_height": {"type": "integer"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5009,7 +5030,10 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(k, "network_delivery" | "memory_budget" | "library_catalog") {
+            if matches!(
+                k,
+                "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+            ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());
@@ -5129,6 +5153,7 @@ impl App for Desktop {
                 if x.get("key").and_then(V::as_str) == Some("memory_budget.mode") {
                     self.studio.clear_replay_mode_override();
                 }
+                self.studio.refresh_settings()?;
                 if changing_encode_device {
                     if let Some(device) = result.get("value").and_then(V::as_str) {
                         let mut guard = self.cfg.lock().unwrap();
@@ -5348,15 +5373,16 @@ impl App for Desktop {
                         },
                     }
                 };
-                if desc.kind == crate::settings_registry::ValueType::Text {
+                if desc.kind == crate::settings_registry::ValueType::Text && key == "pipeline.steps" {
                     if let Some(raw) = parsed.as_text() {
-                        if key == "pipeline.steps" {
-                            crate::planner::pipeline_steps(Some(raw))?;
-                        }
-                        if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
-                            crate::engine_cli::operation_defaults(key, raw)?;
-                        }
+                        crate::planner::pipeline_steps(Some(raw))?;
                     }
+                }
+                if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
+                    let raw = parsed
+                        .as_text()
+                        .ok_or_else(|| format!("Setting '{key}' expects text"))?;
+                    crate::engine_cli::validate_operation_defaults(key, raw)?;
                 }
                 let raw_device = raw_json.as_str().unwrap_or("");
                 if changing_encode_device

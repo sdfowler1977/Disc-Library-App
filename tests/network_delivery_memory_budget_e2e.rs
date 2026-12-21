@@ -2259,3 +2259,316 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
         json!(std_ceiling)
     );
 }
+
+#[test]
+fn saved_operation_defaults_three_surfaces_mcp_schemas_and_action_null_refusal() {
+    let scratch = Scratch::new("operation-defaults-schemas-polish");
+    let data = scratch.data();
+    seed_settings(&data, None);
+
+    let server = Server::start(&data);
+    let catalog = server.handshake();
+    let tools = catalog["tools"].as_array().expect("tools array");
+
+    // 1. MCP tools/list schemas for memory_budget, workload_scheduler, and accel_kernels
+    //    must advertise additionalProperties: false and exact declared properties/types.
+    let find_tool = |name: &str| -> &Value {
+        tools
+            .iter()
+            .find(|t| t["name"] == json!(name))
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    };
+
+    let mb_schema = &find_tool("memory_budget")["inputSchema"];
+    assert_eq!(mb_schema["additionalProperties"], json!(false));
+    assert_eq!(
+        mb_schema["properties"],
+        json!({
+            "input": {"type": ["object", "string"]},
+            "action": {"type": "string"},
+            "mode": {"type": "string"},
+            "ceiling_bytes": {"type": ["integer", "null"]},
+            "reserve_bytes": {"type": "integer"},
+            "name": {"type": "string"},
+            "system_bytes": {"type": "integer"},
+            "accelerator_bytes": {"type": "integer"}
+        })
+    );
+
+    let ws_schema = &find_tool("workload_scheduler")["inputSchema"];
+    assert_eq!(ws_schema["additionalProperties"], json!(false));
+    assert_eq!(
+        ws_schema["properties"],
+        json!({
+            "input": {"type": ["object", "string"]},
+            "action": {"type": "string"},
+            "width": {"type": "integer"},
+            "height": {"type": "integer"},
+            "channels": {"type": "integer"},
+            "preferred": {"type": "string"}
+        })
+    );
+
+    let ak_schema = &find_tool("accel_kernels")["inputSchema"];
+    assert_eq!(ak_schema["additionalProperties"], json!(false));
+    assert_eq!(
+        ak_schema["properties"],
+        json!({
+            "input": {"type": ["object", "string"]},
+            "action": {"type": "string"},
+            "width": {"type": "integer"},
+            "height": {"type": "integer"},
+            "kernel": {"type": "string"},
+            "tile_width": {"type": "integer"},
+            "tile_height": {"type": "integer"}
+        })
+    );
+
+    // Unknown fields and mixed input+direct arguments are rejected on MCP tools/call
+    // and direct JSON-RPC for all three operations.
+    for (tool_name, mixed) in [
+        ("memory_budget", json!({"input": {}, "mode": "yolo"})),
+        ("workload_scheduler", json!({"input": {}, "width": 640})),
+        ("accel_kernels", json!({"input": {}, "width": 64})),
+    ] {
+        let bogus_err = server.fails(tool_name, json!({"bogus": 1}));
+        assert!(bogus_err.contains("Invalid bogus"), "{tool_name}: {bogus_err}");
+        let mixed_err = server.fails(tool_name, mixed);
+        assert!(
+            mixed_err.contains("Use either input or direct operation arguments"),
+            "{tool_name}: {mixed_err}"
+        );
+        let (status, direct_rpc) = server.post(&json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": tool_name,
+            "params": {"bogus": 1},
+        }));
+        assert_eq!(status, 200);
+        assert_eq!(direct_rpc["error"]["code"], json!(-32602), "{tool_name}: {direct_rpc}");
+    }
+
+    // 2. Saved operation_defaults validation for memory_budget, workload_scheduler,
+    //    and accel_kernels across ALL THREE write surfaces:
+    //    (a) CLI --settings-set
+    //    (b) MCP tools/call settings_set
+    //    (c) dotted JSON-RPC settings.set
+    let assert_rejected_all_three_surfaces = |key: &str, bad_json: &str| {
+        let cli_err = cli_fails(
+            &data,
+            &["--settings-set", &format!("{key}={bad_json}")],
+            &[],
+        );
+        assert!(!cli_err.trim().is_empty(), "CLI must reject {key}={bad_json}");
+
+        let mcp_err = server.fails(
+            "settings_set",
+            json!({ "key": key, "value": bad_json }),
+        );
+        assert!(!mcp_err.trim().is_empty(), "MCP settings_set must reject {key}={bad_json}");
+
+        let (status, dotted_resp) = server.post(&json!({
+            "jsonrpc": "2.0",
+            "id": 88,
+            "method": "settings.set",
+            "params": { "key": key, "value": bad_json },
+        }));
+        assert_eq!(status, 200);
+        assert_eq!(
+            dotted_resp["error"]["code"],
+            json!(-32602),
+            "dotted settings.set must reject {key}={bad_json}: {dotted_resp}"
+        );
+    };
+
+    for bad_mb in [
+        r#"{"bogus":1}"#,
+        r#"{"action":"status"}"#,
+        r#"{"name":"fixture"}"#,
+        r#"{"system_bytes":1024}"#,
+        r#"{"accelerator_bytes":1024}"#,
+        r#"{"mode":"YOLO"}"#,
+        r#"{"mode":"Standard"}"#,
+        r#"{"mode":"Performance"}"#,
+        r#"{"mode":"turbo"}"#,
+        r#"{"mode":"   "}"#,
+        r#"{"mode":null}"#,
+        r#"{"mode":123}"#,
+        r#"{"ceiling_bytes":"abc"}"#,
+        r#"{"ceiling_bytes":-1}"#,
+        r#"{"ceiling_bytes":1.5}"#,
+        r#"{"ceiling_bytes":true}"#,
+        r#"{"reserve_bytes":-1}"#,
+        r#"{"reserve_bytes":null}"#,
+        r#"{"reserve_bytes":"abc"}"#,
+        r#"{"reserve_bytes":1.5}"#,
+        "not-json",
+        "[]",
+    ] {
+        assert_rejected_all_three_surfaces("memory_budget", bad_mb);
+    }
+
+    for bad_ws in [
+        r#"{"bogus":1}"#,
+        r#"{"action":"status"}"#,
+        r#"{"mode":"YOLO"}"#,
+        r#"{"ceiling_bytes":"abc"}"#,
+        r#"{"width":"abc"}"#,
+        r#"{"width":0}"#,
+        r#"{"width":-1}"#,
+        r#"{"width":null}"#,
+        r#"{"height":"abc"}"#,
+        r#"{"height":0}"#,
+        r#"{"channels":0}"#,
+        r#"{"channels":-1}"#,
+        r#"{"tile_width":-1}"#,
+        r#"{"preferred":"CPU"}"#,
+        r#"{"preferred":"NPU"}"#,
+        r#"{"preferred":"GPU"}"#,
+        r#"{"preferred":"AUTO"}"#,
+        r#"{"preferred":"YOLO"}"#,
+        r#"{"preferred":"dsp"}"#,
+        r#"{"preferred":123}"#,
+        r#"{"preferred":null}"#,
+        "not-json",
+    ] {
+        assert_rejected_all_three_surfaces("workload_scheduler", bad_ws);
+    }
+
+    for bad_ak in [
+        r#"{"bogus":1}"#,
+        r#"{"action":"scan"}"#,
+        r#"{"mode":"YOLO"}"#,
+        r#"{"ceiling_bytes":"abc"}"#,
+        r#"{"width":"abc"}"#,
+        r#"{"width":0}"#,
+        r#"{"width":-1}"#,
+        r#"{"width":null}"#,
+        r#"{"width":3000000000}"#,
+        r#"{"height":"abc"}"#,
+        r#"{"height":0}"#,
+        r#"{"tile_width":-1}"#,
+        r#"{"tile_width":0}"#,
+        r#"{"tile_width":"abc"}"#,
+        r#"{"tile_width":null}"#,
+        r#"{"tile_height":-1}"#,
+        r#"{"tile_height":0}"#,
+        r#"{"kernel":"LANCZOS3"}"#,
+        r#"{"kernel":"Nearest"}"#,
+        r#"{"kernel":"YOLO"}"#,
+        r#"{"kernel":123}"#,
+        r#"{"kernel":null}"#,
+        "not-json",
+    ] {
+        assert_rejected_all_three_surfaces("accel_kernels", bad_ak);
+    }
+
+    // Confirm none of the rejected writes poisoned studio.json or subsequent calls.
+    assert_eq!(
+        server.call("settings_get", json!({"key": "memory_budget"}))["value"],
+        json!("{}")
+    );
+    assert_eq!(
+        server.call("settings_get", json!({"key": "workload_scheduler"}))["value"],
+        json!("{}")
+    );
+    assert_eq!(
+        server.call("settings_get", json!({"key": "accel_kernels"}))["value"],
+        json!("{}")
+    );
+    assert_eq!(
+        server.call("memory_budget", json!({"action": "status"}))["mode"],
+        json!("Standard")
+    );
+    assert_eq!(
+        server.call("workload_scheduler", json!({"action": "status"}))["operation"],
+        json!("workload_scheduler")
+    );
+    assert_eq!(
+        server.call("accel_kernels", json!({"action": "scan"}))["operation"],
+        json!("accel_kernels")
+    );
+
+    // Valid defaults (including nullable ceiling_bytes: null) succeed on all three
+    // write surfaces and apply cleanly without poisoning status/scan calls.
+    settings_set(
+        &data,
+        r#"memory_budget={"mode":"yolo","ceiling_bytes":null,"reserve_bytes":8192}"#,
+    );
+    assert_eq!(
+        cli_ok(&data, &["--memory-budget", r#"{"action":"policy"}"#], &[])["mode"],
+        json!("YOLO")
+    );
+    assert_eq!(
+        cli_ok(&data, &["--memory-budget", r#"{"action":"status"}"#], &[])["mode"],
+        json!("Standard")
+    );
+
+    server.call(
+        "settings_set",
+        json!({
+            "key": "workload_scheduler",
+            "value": r#"{"width":640,"height":360,"channels":3,"preferred":"cpu"}"#,
+        }),
+    );
+    let ws_with_saved = server.call("workload_scheduler", json!({"action": "schedule"}));
+    assert_eq!(ws_with_saved["workload"]["width"], json!(640));
+    assert_eq!(ws_with_saved["workload"]["height"], json!(360));
+    assert_eq!(ws_with_saved["selected"], json!("CPU"));
+
+    server.rpc(
+        "settings.set",
+        json!({
+            "key": "accel_kernels",
+            "value": r#"{"width":64,"height":48,"kernel":"nearest","tile_width":32,"tile_height":32}"#,
+        }),
+    );
+    let ak_with_saved = server.call("accel_kernels", json!({"action": "bind"}));
+    assert_eq!(ak_with_saved["tile"]["width"], json!(32));
+    assert_eq!(ak_with_saved["tile"]["height"], json!(32));
+    assert_eq!(ak_with_saved["graph"]["stages"][0]["kernel"], json!("Nearest"));
+    assert_eq!(ak_with_saved["graph"]["stages"][0]["target_width"], json!(128));
+    assert_eq!(ak_with_saved["graph"]["stages"][0]["target_height"], json!(96));
+
+    // Reset operation defaults back to "{}" across the three surfaces.
+    settings_set(&data, "memory_budget={}");
+    server.call("settings_set", json!({"key": "workload_scheduler", "value": "{}"}));
+    server.rpc("settings.set", json!({"key": "accel_kernels", "value": "{}"}));
+
+    // 3. Non-blocking polish #1: action: null is refused on workload_scheduler,
+    //    accel_kernels, and memory_budget across CLI, direct MCP, and wrapped MCP.
+    for (flag, tool_name) in [
+        ("--workload-scheduler", "workload_scheduler"),
+        ("--accel-kernels", "accel_kernels"),
+        ("--memory-budget", "memory_budget"),
+    ] {
+        let cli_null = cli_fails(&data, &[flag, r#"{"action":null}"#], &[]);
+        assert!(cli_null.contains("action"), "{flag}: {cli_null}");
+        let direct_null = server.fails(tool_name, json!({"action": null}));
+        assert!(direct_null.contains("action"), "{tool_name} direct: {direct_null}");
+        let wrapped_null = server.fails(tool_name, json!({"input": {"action": null}}));
+        assert!(wrapped_null.contains("action"), "{tool_name} wrapped: {wrapped_null}");
+    }
+
+    // 4. Non-blocking polish #2: MCP direct memory_budget on invalid values for known
+    //    fields reports an invalid value error rather than "Unknown memory_budget field".
+    for (bad_args, expected_field) in [
+        (json!({"mode": "   "}), "mode"),
+        (json!({"action": "configure", "mode": "   "}), "mode"),
+        (json!({"ceiling_bytes": -1}), "ceiling"),
+        (json!({"action": "configure", "ceiling_bytes": -1}), "ceiling"),
+        (json!({"reserve_bytes": -5}), "reserve"),
+        (json!({"action": "configure", "reserve_bytes": -5}), "reserve"),
+    ] {
+        let err_text = server.fails("memory_budget", bad_args.clone());
+        assert!(
+            !err_text.contains("Unknown memory_budget field"),
+            "must not report Unknown memory_budget field for {bad_args}: {err_text}"
+        );
+        assert!(
+            err_text.to_ascii_lowercase().contains("invalid")
+                && err_text.to_ascii_lowercase().contains(expected_field),
+            "expected invalid value error mentioning {expected_field} for {bad_args}: {err_text}"
+        );
+    }
+}
