@@ -39,6 +39,7 @@ pub(super) struct Power {
 
 impl Drop for Power {
     fn drop(&mut self) {
+        let _stdout_silence = super::StdoutSilence::enter();
         // SAFETY: `id` was created by this infrastructure, which the caller
         // keeps alive until after this guard is dropped.
         unsafe { (self.destroy)(self.id) };
@@ -53,6 +54,7 @@ impl Drop for Power {
 pub(super) unsafe fn burst(
     get: unsafe extern "C" fn(*mut *mut c_void) -> u64,
 ) -> Result<Power, String> {
+    let _stdout_silence = super::StdoutSilence::enter();
     let mut raw = ptr::null_mut();
     // SAFETY: `raw` is writable and `get` satisfies the caller contract.
     let status = unsafe { get(&mut raw) };

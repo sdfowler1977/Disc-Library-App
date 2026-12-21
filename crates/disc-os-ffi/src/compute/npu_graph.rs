@@ -495,6 +495,14 @@ pub(super) fn execute(
         .map_err(|e| format!("output allocation failed: {e}"))?;
     // A signaling NaN bit pattern marks output elements the provider did not write.
     output.resize(output_len, 0x7d01u16);
+    // Qualcomm's QnnHtpPrepare writes graph-preparation stage summaries
+    // directly to C stdout (bypassing QnnLog_create). Declare this RAII guard
+    // before loading the provider library or creating QNN handles so every FFI
+    // entrypoint — DLL load, provider query, backend/device/context/graph
+    // creation, finalization, execution, and reverse-order handle/library Drop
+    // teardown on every return or unwind path — runs with stdout silenced
+    // unless DISC_LIBRARY_QNN_LOG=verbose is set.
+    let _stdout_silence = super::StdoutSilence::enter();
     let library = super::npu_package::load()?;
     let mut trace = format!("package={}; load=ok", library.path);
     // SAFETY: `load` resolved QnnInterface_getProviders from the live DLL.

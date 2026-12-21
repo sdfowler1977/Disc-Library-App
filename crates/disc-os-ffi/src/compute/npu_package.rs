@@ -625,6 +625,7 @@ fn open(path: &Path) -> Result<Library, String> {
 
 #[cfg(windows)]
 pub(super) fn load() -> Result<Library, String> {
+    let _stdout_silence = super::StdoutSilence::enter();
     let mut failures = Vec::new();
     let discovered = match discover(&mut failures) {
         Ok(names) => names,

@@ -1280,3 +1280,165 @@ fn piped_stderr_child_producing_over_92kb_diagnostics_does_not_deadlock() {
     assert_eq!(bench["structuredContent"]["height"], 29);
     let _drained_verbose_stderr = server.stop_and_collect_stderr();
 }
+
+#[test]
+fn stdout_silence_guard_suppresses_output_restores_on_error_and_panic_and_honors_verbose_bypass() {
+    use disc_os_ffi::compute::{qnn_stdout_silence_for, StdoutSilence, QNN_LOG_ENV};
+
+    if std::env::var_os("DISC_ACCEL_STDOUT_SILENCE_CHILD").is_some() {
+        let mut out = std::io::stdout();
+        // Normal scope
+        {
+            let _silence = StdoutSilence::enter();
+            writeln!(out, "Starting stage: Graph Preparation Initializing").unwrap();
+            writeln!(out, "====== DDR bandwidth summary ======").unwrap();
+            out.flush().unwrap();
+        }
+        // Error return scope
+        let err_res: Result<(), &'static str> = (|| {
+            let _silence = StdoutSilence::enter();
+            writeln!(std::io::stdout(), "GUARDED_ERR_STDOUT").unwrap();
+            std::io::stdout().flush().unwrap();
+            Err("simulated error")
+        })();
+        assert!(err_res.is_err());
+        // Panic unwind scope
+        let panic_res = std::panic::catch_unwind(|| {
+            let _silence = StdoutSilence::enter();
+            writeln!(std::io::stdout(), "GUARDED_PANIC_STDOUT").unwrap();
+            std::io::stdout().flush().unwrap();
+            panic!("simulated panic");
+        });
+        assert!(panic_res.is_err());
+
+        // Restored JSON output after all three guarded scopes
+        writeln!(
+            out,
+            "{}",
+            json!({"restored": true, "err_handled": true, "panic_handled": true})
+        )
+        .unwrap();
+        out.flush().unwrap();
+        return;
+    }
+
+    assert!(qnn_stdout_silence_for(None));
+    assert!(qnn_stdout_silence_for(Some("error")));
+    assert!(!qnn_stdout_silence_for(Some("verbose")));
+    assert!(!qnn_stdout_silence_for(Some(" VERBOSE ")));
+
+    let exe = std::env::current_exe().unwrap();
+    let run_child = |env_val: Option<&str>| -> Vec<u8> {
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "stdout_silence_guard_suppresses_output_restores_on_error_and_panic_and_honors_verbose_bypass",
+            "--nocapture",
+        ])
+        .env("DISC_ACCEL_STDOUT_SILENCE_CHILD", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        match env_val {
+            Some(v) => {
+                cmd.env(QNN_LOG_ENV, v);
+            }
+            None => {
+                cmd.env_remove(QNN_LOG_ENV);
+            }
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stderr_drain = drain_pipe(child.stderr.take().unwrap());
+        let stdout_drain = drain_pipe(child.stdout.take().unwrap());
+        let status = child.wait().unwrap();
+        let stderr_bytes = stderr_drain.join().unwrap();
+        assert!(
+            status.success(),
+            "child failed for {env_val:?}: {}",
+            String::from_utf8_lossy(&stderr_bytes)
+        );
+        stdout_drain.join().unwrap()
+    };
+
+    // Default (unset) and non-verbose: captured stdout must contain ONLY the
+    // post-guard JSON payload and zero stage-trace text (ignoring cargo's own
+    // test harness banner when filtered out or parsing the JSON line).
+    for env_val in [None, Some("error")] {
+        let raw = run_child(env_val);
+        let text = String::from_utf8(raw).unwrap();
+        assert!(
+            !text.contains("Starting stage:")
+                && !text.contains("DDR bandwidth summary")
+                && !text.contains("GUARDED_ERR_STDOUT")
+                && !text.contains("GUARDED_PANIC_STDOUT"),
+            "guarded stdout leaked for {env_val:?}: {text:?}"
+        );
+        let json_line = text
+            .lines()
+            .find(|line| line.trim_start().starts_with('{'))
+            .expect("restored post-guard JSON line present");
+        let parsed: Value = serde_json::from_str(json_line).unwrap();
+        assert_eq!(parsed["restored"], true);
+        assert_eq!(parsed["err_handled"], true);
+        assert_eq!(parsed["panic_handled"], true);
+    }
+
+    // Opt-in DISC_LIBRARY_QNN_LOG=verbose: guard is bypassed so stage trace
+    // output remains visible on stdout.
+    let verbose_raw = run_child(Some("verbose"));
+    let verbose_text = String::from_utf8(verbose_raw).unwrap();
+    assert!(
+        verbose_text.contains("Starting stage: Graph Preparation Initializing")
+            && verbose_text.contains("====== DDR bandwidth summary ======"),
+        "verbose opt-in failed to bypass stdout silence: {verbose_text:?}"
+    );
+}
+
+#[test]
+fn accel_probe_emits_strictly_valid_json_on_stdout() {
+    use disc_os_ffi::compute::QNN_LOG_ENV;
+    let data = data_dir();
+    for args in [
+        &["--accel-probe"][..],
+        &["--accelerator", "auto", "--accel-probe"][..],
+        &["--accelerator", "npu", "--accel-probe"][..],
+        &["--accelerator", "gpu", "--accel-probe"][..],
+        &["--accelerator", "cpu", "--accel-probe"][..],
+        &["--accelerator", "dsp", "--accel-probe"][..],
+    ] {
+        let mut child = Command::new(binary())
+            .args(args)
+            .env("DISC_LIBRARY_DATA", &data)
+            .env_remove(QNN_LOG_ENV)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr_drain = drain_pipe(child.stderr.take().unwrap());
+        let stdout_drain = drain_pipe(child.stdout.take().unwrap());
+        let status = child.wait().unwrap();
+        let stderr_bytes = stderr_drain.join().unwrap();
+        let stdout_bytes = stdout_drain.join().unwrap();
+        assert!(
+            status.success(),
+            "args={args:?} exited {status}: {}",
+            String::from_utf8_lossy(&stderr_bytes)
+        );
+        let stdout_trimmed = std::str::from_utf8(&stdout_bytes)
+            .expect("--accel-probe stdout must be valid UTF-8")
+            .trim();
+        assert!(
+            stdout_trimmed.starts_with('{') && stdout_trimmed.ends_with('}'),
+            "args={args:?} emitted non-JSON framing on stdout: {stdout_trimmed:?}"
+        );
+        let parsed: Value = serde_json::from_slice(&stdout_bytes).unwrap_or_else(|err| {
+            panic!(
+                "args={args:?} emitted invalid JSON on stdout ({err}): {}",
+                String::from_utf8_lossy(&stdout_bytes)
+            )
+        });
+        assert!(parsed.is_object(), "args={args:?}: {parsed}");
+        assert!(parsed["requested"].is_string(), "args={args:?}: {parsed}");
+        assert!(parsed["selected"].is_string(), "args={args:?}: {parsed}");
+        assert!(parsed["devices"].is_array(), "args={args:?}: {parsed}");
+    }
+}

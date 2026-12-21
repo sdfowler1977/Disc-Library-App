@@ -27,6 +27,23 @@ pub fn qnn_log_level() -> u32 {
     qnn_log_level_for(value.as_deref())
 }
 
+/// Whether native C/OS stdout must be silenced during QNN/HTP calls for an
+/// optional `DISC_LIBRARY_QNN_LOG` value.
+///
+/// Defaults to `true` so `QnnHtpPrepare` graph-preparation stage summaries
+/// written directly to C `stdout` cannot corrupt JSON output on stdout. Only
+/// an explicit `DISC_LIBRARY_QNN_LOG=verbose` opt-in leaves stdout unsilenced.
+pub fn qnn_stdout_silence_for(value: Option<&str>) -> bool {
+    qnn_log_level_for(value) != QNN_LOG_LEVEL_VERBOSE
+}
+
+/// Whether native C/OS stdout is silenced under the live `DISC_LIBRARY_QNN_LOG`
+/// environment variable.
+pub fn qnn_stdout_silenced() -> bool {
+    let value = std::env::var(QNN_LOG_ENV).ok();
+    qnn_stdout_silence_for(value.as_deref())
+}
+
 thread_local! {
     /// A worker sets this only for the lifetime of its dedicated job thread.
     /// Local interactive work keeps automatic device placement.
@@ -79,6 +96,9 @@ mod npu_power;
 mod npu_provider;
 #[cfg(any(windows, test))]
 mod npu_tiles;
+mod stdout_silence;
+
+pub use stdout_silence::StdoutSilence;
 
 #[cfg(windows)]
 pub(super) struct Device {
@@ -111,6 +131,7 @@ pub fn probe() -> Report {
     {
         let mut report = adapters::probe();
         let verify_adapter = |npu: bool, device_id: &str| -> Result<(), String> {
+            let _stdout_silence = npu.then(StdoutSilence::enter);
             let prev = JOB_DEVICE.with_borrow(|c| c.clone());
             JOB_DEVICE.set(Some(format!("{}:{}", if npu { "npu" } else { "gpu" }, device_id)));
             let outcome = (|| {
@@ -254,6 +275,7 @@ pub fn dispatch(
     #[cfg(windows)]
     {
         if npu {
+            let _stdout_silence = StdoutSilence::enter();
             let device = adapters::select_npu()?;
             let (values, detail) = npu_tiles::dispatch(pixels, width, height, scale)?;
             NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
@@ -313,6 +335,7 @@ pub fn convolve(
     #[cfg(windows)]
     {
         if npu {
+            let _stdout_silence = StdoutSilence::enter();
             let device = adapters::select_npu()?;
             let (values, detail) = npu_tiles::convolve(
                 pixels,
