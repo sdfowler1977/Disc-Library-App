@@ -22,7 +22,7 @@ impl App {
         if matches!(self.page,Page::Library|Page::Batch){self.library_panel(c,w,h);return}
         let width = if self.page == Page::Preview { 696 } else { 632 };
         let ht = if self.page == Page::Connections {
-            654
+            754
         } else if self.page == Page::Preview {
             548
         } else if self.page == Page::Capture {
@@ -97,13 +97,13 @@ impl App {
             let paired = home().join("worker.peer").is_file();
             let watched = self.edit.watch.clone();
             let path = self.edit.ai.clone();
-            c.txt(x, t + 78, s, "Recording intake", 16, true, WHITE);
+            c.txt(x, t + 74, s, "Recording intake", 16, true, WHITE);
             self.btn(
                 c,
                 x,
-                t + 108,
+                t + 94,
                 s - 92,
-                36,
+                34,
                 "watch",
                 if self.edit.watch.is_empty() {
                     "Choose a folder for finished recordings"
@@ -112,28 +112,28 @@ impl App {
                 },
                 2,
             );
-            self.btn(c, x + s - 82, t + 108, 82, 36, "unwatch", "Clear", 0);
-            c.line(x, t + 158, x + s, t + 158, 1., LINE);
-            c.txt(x, t + 169, 220, "AI processing", 17, true, WHITE);
-            self.btn(c, x + 236, t + 166, 96, 32, "loadpeer", "Pair file", 0);
+            self.btn(c, x + s - 82, t + 94, 82, 34, "unwatch", "Clear", 0);
+            c.line(x, t + 136, x + s, t + 136, 1., LINE);
+            c.txt(x, t + 142, 220, "AI processing", 17, true, WHITE);
+            self.btn(c, x + 236, t + 164, 96, 30, "loadpeer", "Pair file", 0);
             self.btn(
                 c,
                 x + 342,
-                t + 166,
+                t + 164,
                 104,
-                32,
+                30,
                 if paired { "testpeer" } else { "" },
                 "Test link",
                 0,
             );
-            self.btn(c, x + 456, t + 166, 120, 32, "unai", "Use local", 0);
+            self.btn(c, x + 456, t + 164, 120, 30, "unai", "Use local", 0);
             let selected = self.edit.ai == "@paired";
             self.btn(
                 c,
                 x,
-                t + 212,
+                t + 200,
                 272,
-                36,
+                32,
                 if paired { "usepeer" } else { "" },
                 if paired {
                     "Paired MCP worker"
@@ -145,9 +145,9 @@ impl App {
             self.btn(
                 c,
                 x + 282,
-                t + 212,
+                t + 200,
                 s - 282,
-                36,
+                32,
                 "ai",
                 if !selected && !self.edit.ai.is_empty() {
                     path.as_str()
@@ -161,49 +161,51 @@ impl App {
                 },
             );
             let position = self.peer_devices.iter().position(|(id, _)| id == &self.edit.device);
-            self.btn(c, x, t + 259, 44, 34, if selected { "peer:previous" } else { "" }, "‹", 0);
+            self.btn(c, x, t + 238, 44, 32, if selected { "peer:previous" } else { "" }, "‹", 0);
             let (id, name) = position.and_then(|index| self.peer_devices.get(index))
                 .map(|(id, name)| (id.as_str(), name.as_str()))
                 .unwrap_or((self.edit.device.as_str(), "Unavailable on peer"));
-            c.txt(x + 52, t + 264, 230, &format!("{id}  {name}"), 13, true, SOFT);
-            self.btn(c, x + 288, t + 259, 44, 34, if selected { "peer:next" } else { "" }, "›", 0);
+            c.txt(x + 52, t + 243, 230, &format!("{id}  {name}"), 13, true, SOFT);
+            self.btn(c, x + 288, t + 238, 44, 32, if selected { "peer:next" } else { "" }, "›", 0);
             c.txt(
                 x + 332,
-                t + 265,
+                t + 242,
                 s - 332,
                 "Real-ESRGAN   /   4× model",
                 14,
                 false,
                 SOFT,
             );
-            c.txt(x, t + 300, s, &self.peer_status, 14, false, CYAN);
-            c.line(x, t + 338, x + s, t + 338, 1., LINE);
-            c.txt(x, t + 350, s, "Harness access", 17, true, WHITE);
-            self.toggle(c, x, t + 385, 258, "mcp", "MCP server", self.edit.mcp);
-            self.toggle(
-                c,
-                x + 295,
-                t + 385,
-                s - 295,
-                "share",
-                "Allow Tailscale",
-                self.edit.share,
-            );
-            self.toggle(
-                c,
-                x,
-                t + 431,
-                258,
-                "announce",
-                "Advertise via mDNS",
-                self.edit.advertise,
-            );
+            c.txt(x, t + 276, s, &self.peer_status, 14, false, CYAN);
+            let mut serve = crate::serve_controls::ServeControls::load(&self.edit);
+            let address = self.mcp.address();
+            let serve_area = crate::preview_viewport::Rect::new(x, t + 296, s, 374);
+            for (control, region) in serve.draw(c, serve_area, &address) {
+                let key = match control {
+                    crate::serve_controls::Control::Endpoint(endpoint) => {
+                        let name = match endpoint {
+                            crate::serve_controls::Endpoint::Mcp => "mcp",
+                            crate::serve_controls::Endpoint::Acp => "acp",
+                            crate::serve_controls::Endpoint::A2a => "a2a",
+                        };
+                        format!("serve:endpoint:{name}")
+                    }
+                    crate::serve_controls::Control::Binding(index) => {
+                        format!("serve:binding:{index}")
+                    }
+                    crate::serve_controls::Control::Discovery => "serve:discovery".to_string(),
+                    crate::serve_controls::Control::PortDown => "serve:port_down".to_string(),
+                    crate::serve_controls::Control::PortUp => "serve:port_up".to_string(),
+                    crate::serve_controls::Control::Scan => "serve:scan".to_string(),
+                };
+                self.hit(c, region.x, region.y, region.w, region.h, &key);
+            }
             self.btn(
                 c,
-                x + 295,
-                t + 431,
-                137,
-                37,
+                x,
+                t + 672,
+                132,
+                30,
                 if self.cfg.mcp && !self.mcp.key.is_empty() {
                     "token"
                 } else {
@@ -212,29 +214,10 @@ impl App {
                 "Copy token",
                 0,
             );
-            self.btn(c, x + 442, t + 431, 134, 37, "browse", "Discover", 0);
-            c.txt(x, t + 478, s, &self.network, 15, true, CYAN);
-            c.txt(
-                x,
-                t + 510,
-                s,
-                "Paired clients can read job data, submit media and download results.",
-                14,
-                false,
-                SOFT,
-            );
-            c.txt(
-                x,
-                t + 536,
-                s,
-                "Keep the token private. Discovery announces addresses only.",
-                14,
-                false,
-                SOFT,
-            );
-            self.btn(c, x, t + 586, 132, 42, "rekey", "Rotate key", 0);
-            self.btn(c, x + s - 232, t + 586, 102, 42, "close", "Back", 0);
-            self.btn(c, x + s - 120, t + 586, 120, 42, "apply", "Apply", 1);
+            c.txt(x + 142, t + 676, s - 142, &self.network, 14, true, CYAN);
+            self.btn(c, x, t + 704, 132, 42, "rekey", "Rotate key", 0);
+            self.btn(c, x + s - 232, t + 704, 102, 42, "close", "Back", 0);
+            self.btn(c, x + s - 120, t + 704, 120, 42, "apply", "Apply", 1);
             return;
         }
         if self.page == Page::Preview {
@@ -1452,6 +1435,7 @@ impl App {
         if !accelerator_only_without_folder && (!self.edit.dest.is_empty() || self.page != Page::Connections) {
             self.edit.validate()?;
         }
+        crate::serve_controls::ServeControls::load(&self.edit).validate()?;
         let accelerator = &self.edit.extra;
         if let Some((key, value)) = accelerator.invalid_policy_rows.first() {
             return Err(format!("Invalid saved {key} value {value:?}. Enter a replacement in Settings."));
@@ -1474,7 +1458,13 @@ impl App {
         )?;
         self.cfg = self.edit.clone();
         self.connect();
+        let listener =
+            crate::serve_controls::ServeControls::load(&self.cfg).apply(&mut self.mcp);
         self.page = Page::Main;
+        if !listener.starts_with("http") && !listener.starts_with("Off") {
+            self.status = listener;
+            return Ok(());
+        }
         if self.cfg.mcp && !self.network.starts_with("http") {
             self.status = self.network.clone();
             return Ok(());
@@ -1500,6 +1490,96 @@ impl App {
             return Err("Choose a connected movie folder first".into());
         }
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
+    }
+    /// Operate one control of the serve panel.
+    ///
+    /// The control mutates the serve surface carried by the working
+    /// configuration and reports the change in the dialog; the listener itself
+    /// is restarted when Apply stores the configuration and reconnects.
+    fn serve_action(&mut self, action: &str) -> R<()> {
+        use crate::serve_controls::{Endpoint, ServeControls};
+        let mut controls = ServeControls::load(&self.edit);
+        if let Some(name) = action.strip_prefix("endpoint:") {
+            let endpoint = match name {
+                "mcp" => Endpoint::Mcp,
+                "acp" => Endpoint::Acp,
+                "a2a" => Endpoint::A2a,
+                other => return Err(format!("the serve panel names the endpoint {other}")),
+            };
+            let on = controls.toggle(endpoint);
+            controls.store(&mut self.edit);
+            self.peer_status = format!(
+                "{} endpoint switched {}. Press Apply to save and restart the listener.",
+                endpoint.label(),
+                if on { "on" } else { "off" }
+            );
+            return Ok(());
+        }
+        if let Some(index) = action
+            .strip_prefix("binding:")
+            .and_then(|value| value.parse::<usize>().ok())
+        {
+            let options = controls.binding_options();
+            match options.get(index).copied() {
+                Some(binding) => {
+                    controls.set_binding(binding);
+                    if binding.listen_address().is_none() {
+                        let _ = controls.set_discovery(false);
+                    }
+                    controls.store(&mut self.edit);
+                    self.peer_status =
+                        format!("Reachable from {}. Press Apply to save.", binding.label());
+                }
+                None => return Err("the serve panel offers no such binding".into()),
+            }
+            return Ok(());
+        }
+        if action == "discovery" {
+            let on = !controls.discovery.advertise;
+            match controls.set_discovery(on) {
+                Ok(()) => {
+                    controls.store(&mut self.edit);
+                    self.peer_status = if on {
+                        "Announcing on the local network. Press Apply to save.".into()
+                    } else {
+                        "Discovery off. Press Apply to save.".into()
+                    }
+                }
+                Err(error) => self.peer_status = error,
+            }
+            return Ok(());
+        }
+        if action == "port_down" || action == "port_up" {
+            let steps = if action == "port_down" { -1 } else { 1 };
+            match controls.step_port(steps) {
+                Ok(()) => {
+                    controls.store(&mut self.edit);
+                    self.peer_status = format!("Port {}. Press Apply to save.", controls.port);
+                }
+                Err(error) => self.peer_status = error,
+            }
+            return Ok(());
+        }
+        if action == "scan" {
+            let tx = self.notice_tx.clone();
+            self.peer_status = "Scanning for serving peers…".into();
+            thread::spawn(move || {
+                let result = crate::net::discover().map(|found| match found["peers"].as_array() {
+                    Some(list) if list.is_empty() => {
+                        "No serving peers found on the local network.".to_string()
+                    }
+                    Some(list) => list
+                        .iter()
+                        .filter_map(|peer| peer["url"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("   "),
+                    None => "No serving peers found on the local network.".to_string(),
+                });
+                let _ = tx.send((result.unwrap_or_else(|error| error), None));
+            });
+            return Ok(());
+        }
+        Err(format!("the serve panel has no control {action}"))
     }
     fn action(&mut self, key: &str) -> R<()> {
         if key == "reset" {
@@ -1529,6 +1609,9 @@ impl App {
         }
         if let Some(action) = key.strip_prefix("hk:") {
             return self.hotkey_action(action);
+        }
+        if let Some(action) = key.strip_prefix("serve:") {
+            return self.serve_action(action);
         }
         let ii = self.index().unwrap_or(0);
         match key {
