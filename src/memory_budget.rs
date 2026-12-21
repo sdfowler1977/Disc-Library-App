@@ -9,6 +9,12 @@
 //! measured usable maximum while the reservation that keeps operating-system,
 //! driver, device and safety needs intact stays in place in both modes.
 //!
+//! The resident system-memory ceiling is the user's to set. A configured
+//! ceiling is the budget, exactly: no other bound is layered on top of it.
+//! An automatic ceiling follows the host's measured memory, and a host that
+//! cannot report its memory carries no ceiling at all rather than an invented
+//! one. A ceiling the user leaves unbounded likewise imposes no limit.
+//!
 //! Unified or coherent physical memory is counted once, as a single pool,
 //! rather than independently as CPU and GPU memory. Modules and engines load
 //! and unload on demand in both modes: loading a module that does not fit
@@ -21,10 +27,12 @@
 //!
 //! Pure policy and accounting: no rendering, no unsafe.
 
-/// The minimum supported system memory. A system that cannot report its
-/// memory is budgeted as this size, which yields the Standard default
-/// ceiling of half: 16 GB on a 32 GB minimum system.
-pub const MINIMUM_SYSTEM_BYTES: u64 = 32 << 30;
+use std::sync::{Mutex, OnceLock};
+
+/// The ceiling value that means the program imposes no limit. It stands in
+/// for a budget that was never bounded: nothing was measured and nothing
+/// was configured.
+pub const UNBOUNDED_CEILING: u64 = u64::MAX;
 /// The default reservation kept for operating-system, driver, device and
 /// safety needs. The reservation is intact in both modes.
 pub const DEFAULT_RESERVE_BYTES: u64 = 2 << 30;
@@ -57,6 +65,56 @@ impl ResourceMode {
         match self {
             ResourceMode::Standard => "Standard",
             ResourceMode::Performance => "Performance",
+        }
+    }
+}
+
+/// Where the resident system-memory ceiling in force comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CeilingSource {
+    /// The ceiling follows the host's measured memory.
+    Auto,
+    /// The ceiling is the number the user configured.
+    Configured,
+}
+
+/// The resident system-memory ceiling in force.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ceiling {
+    /// The ceiling follows the host's measured memory and the active mode's
+    /// share of it.
+    #[default]
+    Auto,
+    /// The ceiling is exactly this many bytes. No other bound is layered on
+    /// top of it.
+    Bytes(u64),
+    /// No limit the program imposes.
+    Uncapped,
+}
+
+impl Ceiling {
+    /// Where this ceiling comes from.
+    pub fn source(self) -> CeilingSource {
+        match self {
+            Ceiling::Auto => CeilingSource::Auto,
+            Ceiling::Bytes(_) | Ceiling::Uncapped => CeilingSource::Configured,
+        }
+    }
+
+    /// The configured byte count, when the ceiling names one.
+    pub fn bytes(self) -> Option<u64> {
+        match self {
+            Ceiling::Bytes(bytes) => Some(bytes),
+            Ceiling::Auto | Ceiling::Uncapped => None,
+        }
+    }
+
+    /// The user-facing label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Ceiling::Auto => "Automatic",
+            Ceiling::Bytes(_) => "Configured",
+            Ceiling::Uncapped => "Uncapped",
         }
     }
 }
@@ -107,8 +165,8 @@ impl MemoryCapacity {
 /// Measure system memory from the platform. Accelerator fields stay zero
 /// until the compute topology layer reports device memory; until then the
 /// system budget governs residency alone. A platform that cannot report
-/// yields an unmeasured capacity, and budgets fall back to the minimum
-/// supported system.
+/// yields an unmeasured capacity, and an automatic ceiling carries no
+/// invented limit.
 pub fn measure() -> MemoryCapacity {
     measure_platform()
 }
@@ -147,6 +205,7 @@ fn measure_platform() -> MemoryCapacity {
 
 /// Parse the two figures this module needs out of meminfo text. Both
 /// MemTotal and MemAvailable must be present and numeric.
+#[cfg(any(target_os = "linux", test))]
 fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
     let mut total = None;
     let mut available = None;
@@ -168,6 +227,7 @@ fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
     Some((total?, available?))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn kilobytes(rest: &str) -> Option<u64> {
     rest.split_whitespace()
         .next()?
@@ -177,8 +237,9 @@ fn kilobytes(rest: &str) -> Option<u64> {
 }
 
 /// The R16 memory budget policy: a resource mode, the measured capacities it
-/// governs, and the reservation that keeps operating-system, driver, device
-/// and safety needs intact in both modes.
+/// governs, the reservation that keeps operating-system, driver, device and
+/// safety needs intact in both modes, and the resident system-memory ceiling
+/// in force.
 #[derive(Clone, Copy, Debug)]
 pub struct BudgetPolicy {
     /// The active resource mode.
@@ -187,34 +248,88 @@ pub struct BudgetPolicy {
     pub capacity: MemoryCapacity,
     /// Bytes reserved for operating-system, driver, device and safety needs.
     pub reserve: u64,
+    /// The resident system-memory ceiling in force.
+    pub ceiling: Ceiling,
 }
 
 impl BudgetPolicy {
-    /// Build a policy with the default reservation.
+    /// Build a policy with the default reservation and an automatic ceiling.
     pub fn new(mode: ResourceMode, capacity: MemoryCapacity) -> Self {
         Self {
             mode,
             capacity,
             reserve: DEFAULT_RESERVE_BYTES,
+            ceiling: Ceiling::Auto,
         }
     }
 
-    /// Build a policy with an explicit reservation.
+    /// Build a policy with an explicit reservation and an automatic ceiling.
     pub fn with_reserve(mode: ResourceMode, capacity: MemoryCapacity, reserve: u64) -> Self {
         Self {
             mode,
             capacity,
             reserve,
+            ceiling: Ceiling::Auto,
         }
     }
 
-    /// The resident system-memory ceiling for the active mode. Standard keeps
-    /// residency within half of the measured usable capacity. Performance
-    /// raises the ceiling toward the measured usable maximum while the
-    /// reservation stays intact, and never falls below the Standard ceiling.
+    /// Build a policy with an explicit ceiling and an explicit reservation.
+    pub fn with_ceiling(
+        mode: ResourceMode,
+        capacity: MemoryCapacity,
+        reserve: u64,
+        ceiling: Ceiling,
+    ) -> Self {
+        let mut policy = Self::with_reserve(mode, capacity, reserve);
+        policy.ceiling = ceiling;
+        policy
+    }
+
+    /// Where the ceiling in force comes from.
+    pub fn ceiling_source(&self) -> CeilingSource {
+        self.ceiling.source()
+    }
+
+    /// The resident system-memory ceiling for the active mode. A configured
+    /// ceiling is the budget, exactly. An automatic ceiling keeps residency
+    /// within half of the measured usable capacity, or raises it toward the
+    /// measured usable maximum in Performance mode while the reservation stays
+    /// intact. A host that cannot report its memory carries no ceiling rather
+    /// than an invented one.
     pub fn system_ceiling(&self) -> u64 {
-        let total = self.capacity.system_total;
-        share(self.mode, self.reserve, usable_system(total))
+        match self.ceiling {
+            Ceiling::Bytes(bytes) => bytes,
+            Ceiling::Uncapped => UNBOUNDED_CEILING,
+            Ceiling::Auto => {
+                let total = self.capacity.system_total;
+                if total == 0 {
+                    UNBOUNDED_CEILING
+                } else {
+                    share(self.mode, self.reserve, total)
+                }
+            }
+        }
+    }
+
+    /// Whether the ceiling in force bounds the resident system memory at all.
+    pub fn bounded(&self) -> bool {
+        self.system_ceiling() != UNBOUNDED_CEILING
+    }
+
+    /// The capacity the policy governs. A configured ceiling becomes the
+    /// effective system total, so the reported total describes what the
+    /// program may hold; the available figure stays the host's raw reading.
+    pub fn effective_capacity(&self) -> MemoryCapacity {
+        match self.ceiling {
+            Ceiling::Bytes(bytes) => MemoryCapacity::new(
+                bytes,
+                self.capacity.system_available,
+                self.capacity.accelerator_total,
+                self.capacity.accelerator_available,
+                self.capacity.unified,
+            ),
+            Ceiling::Auto | Ceiling::Uncapped => self.capacity,
+        }
     }
 
     /// The resident accelerator-memory ceiling for the active mode. An
@@ -237,21 +352,220 @@ impl BudgetPolicy {
     }
 }
 
-/// A system total of zero means the platform did not report; the minimum
-/// supported system stands in for it.
-fn usable_system(total: u64) -> u64 {
-    if total == 0 {
-        MINIMUM_SYSTEM_BYTES
-    } else {
-        total
-    }
-}
-
 fn share(mode: ResourceMode, reserve: u64, total: u64) -> u64 {
     match mode {
         ResourceMode::Standard => total / 2,
         ResourceMode::Performance => total.saturating_sub(reserve).max(total / 2),
     }
+}
+
+/// The runtime memory budget configuration: what the user set, as the
+/// settings registry stores it and the pipeline reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BudgetConfig {
+    /// The resource mode.
+    pub mode: ResourceMode,
+    /// The resident system-memory ceiling in force.
+    pub ceiling: Ceiling,
+    /// The reservation kept for operating-system, driver, device and safety
+    /// needs. `None` uses the default reservation.
+    pub reserve: Option<u64>,
+}
+
+impl BudgetConfig {
+    /// A configuration with the default mode, an automatic ceiling and the
+    /// default reservation.
+    pub fn new(mode: ResourceMode) -> Self {
+        Self {
+            mode,
+            ceiling: Ceiling::Auto,
+            reserve: None,
+        }
+    }
+
+    /// The policy this configuration produces over a measured capacity.
+    pub fn to_policy(self, capacity: MemoryCapacity) -> BudgetPolicy {
+        match (self.reserve, self.ceiling) {
+            (None, Ceiling::Auto) => BudgetPolicy::new(self.mode, capacity),
+            (reserve, ceiling) => BudgetPolicy::with_ceiling(
+                self.mode,
+                capacity,
+                reserve.unwrap_or(DEFAULT_RESERVE_BYTES),
+                ceiling,
+            ),
+        }
+    }
+
+    /// Where the ceiling in force comes from.
+    pub fn ceiling_source(&self) -> CeilingSource {
+        self.ceiling.source()
+    }
+}
+
+/// The configuration in force for the process. The settings registry owns
+/// the saved value; this holds the one the running program applies, so the
+/// pipeline and the status surfaces read the same budget.
+fn shared_config_cell() -> &'static Mutex<BudgetConfig> {
+    static CONFIG: OnceLock<Mutex<BudgetConfig>> = OnceLock::new();
+    CONFIG.get_or_init(|| Mutex::new(BudgetConfig::default()))
+}
+
+/// The budget configuration the process is running under.
+pub fn shared_config() -> BudgetConfig {
+    *shared_config_cell().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Replace the budget configuration the process runs under and return the
+/// configuration that was in force.
+pub fn set_shared_config(config: BudgetConfig) -> BudgetConfig {
+    let mut cell = shared_config_cell().lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::replace(&mut *cell, config)
+}
+
+/// The policy for a run under the active shared configuration: the
+/// configured mode, ceiling and reservation over a fresh measurement of the
+/// host.
+pub fn shared_policy() -> BudgetPolicy {
+    shared_config().to_policy(measure())
+}
+
+/// The policy for a run under the shared configuration: the configured
+/// ceiling and reservation over a fresh measurement of the host, under the
+/// named resource mode.
+pub fn policy_for(mode: ResourceMode) -> BudgetPolicy {
+    let shared = shared_config();
+    let mut config = BudgetConfig::new(mode);
+    config.ceiling = shared.ceiling;
+    config.reserve = shared.reserve;
+    config.to_policy(measure())
+}
+
+/// The byte budget for a rolling capture ring under `policy`, using
+/// `default_budget` as the Standard-mode baseline. A configured ceiling is
+/// honoured directly; an automatic Standard ceiling keeps the ring within
+/// both `default_budget` and the 50% Standard ceiling; an automatic
+/// Performance ceiling raises the ring budget toward the Performance usable
+/// ceiling while preserving the OS/driver reservation.
+pub fn capture_ring_budget(policy: &BudgetPolicy, default_budget: u64) -> u64 {
+    let default_budget = default_budget.max(1);
+    match policy.ceiling {
+        Ceiling::Bytes(bytes) => bytes.max(1),
+        Ceiling::Uncapped => match policy.mode {
+            ResourceMode::Standard => default_budget,
+            ResourceMode::Performance => default_budget.saturating_mul(2),
+        },
+        Ceiling::Auto => {
+            let ceiling = policy.system_ceiling();
+            if ceiling == UNBOUNDED_CEILING {
+                match policy.mode {
+                    ResourceMode::Standard => default_budget,
+                    ResourceMode::Performance => default_budget.saturating_mul(2),
+                }
+            } else {
+                match policy.mode {
+                    ResourceMode::Standard => default_budget.min(ceiling).max(1),
+                    ResourceMode::Performance => ceiling.max(1),
+                }
+            }
+        }
+    }
+}
+
+/// The residency ledger the running program keeps. It holds what the
+/// program currently has resident, so the telemetry reports the process
+/// rather than a single run.
+pub fn shared_ledger() -> &'static Mutex<ResidencyLedger> {
+    static LEDGER: OnceLock<Mutex<ResidencyLedger>> = OnceLock::new();
+    LEDGER.get_or_init(|| {
+        Mutex::new(ResidencyLedger::new(
+            shared_config().to_policy(measure()),
+        ))
+    })
+}
+
+fn merged_host_capacity(current: MemoryCapacity, fresh: MemoryCapacity) -> MemoryCapacity {
+    MemoryCapacity {
+        system_total: fresh.system_total,
+        system_available: fresh.system_available,
+        accelerator_total: current.accelerator_total,
+        accelerator_available: current.accelerator_available,
+        unified: current.unified,
+    }
+}
+
+/// Apply a configuration to the running program's budget: the mode, the
+/// ceiling and the reservation go into force over a fresh measurement of
+/// host memory, and the new ceilings are enforced once.
+pub fn apply_shared_config(config: BudgetConfig) -> ModeReport {
+    set_shared_config(config);
+    let fresh = measure();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let capacity = merged_host_capacity(ledger.capacity(), fresh);
+    let policy = config.to_policy(capacity);
+    ledger.apply(policy)
+}
+
+/// The telemetry for the running program's budget, re-measuring host memory
+/// on every call so reported totals and availability stay current.
+pub fn shared_status() -> BudgetStatus {
+    let fresh = measure();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    ledger.refresh_host_capacity(fresh);
+    ledger.status()
+}
+
+/// Change the reservation the running program keeps and report what the new
+/// reservation produced. The configuration in force records the reservation
+/// too, so the saved value and the running budget never disagree.
+pub fn set_shared_reserve(reserve: u64) -> ModeReport {
+    let mut config = shared_config();
+    config.reserve = Some(reserve);
+    set_shared_config(config);
+    let fresh = measure();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    ledger.refresh_host_capacity(fresh);
+    ledger.set_reserve(reserve)
+}
+
+/// Change the resident system-memory ceiling the running program enforces
+/// and report what the new ceiling produced. The configuration in force
+/// records the ceiling too, so the saved value and the running budget never
+/// disagree.
+pub fn set_shared_ceiling(ceiling: Ceiling) -> ModeReport {
+    let mut config = shared_config();
+    config.ceiling = ceiling;
+    set_shared_config(config);
+    let fresh = measure();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    ledger.refresh_host_capacity(fresh);
+    ledger.set_ceiling(ceiling)
+}
+
+/// Mark a resident module as the most recently used one, so the eviction
+/// order keeps it for as long as the budget allows. The answer says whether
+/// the module was resident.
+pub fn touch_shared(name: &str) -> bool {
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    ledger.touch(name)
+}
+
+/// Load a module on demand against the running program's budget.
+pub fn load_shared(
+    name: &str,
+    system_bytes: u64,
+    accelerator_bytes: u64,
+) -> Result<LoadReport, LoadFailure> {
+    let fresh = measure();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    ledger.refresh_host_capacity(fresh);
+    ledger.load(name, system_bytes, accelerator_bytes)
+}
+
+/// Release a module from the running program's budget. The answer says
+/// whether the module was resident.
+pub fn unload_shared(name: &str) -> bool {
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    ledger.unload(name)
 }
 
 /// Which budget bound a load that did not fit.
@@ -334,6 +648,55 @@ pub struct Residency {
     pub accelerator_bytes: u64,
 }
 
+/// The telemetry a memory budget reports: the budget in force, the
+/// residency under it and the outcomes it produced.
+#[derive(Clone, Debug)]
+pub struct BudgetStatus {
+    /// The resource mode in force.
+    pub mode: ResourceMode,
+    /// The resident system-memory ceiling in force.
+    pub ceiling: Ceiling,
+    /// Where the ceiling comes from.
+    pub ceiling_source: CeilingSource,
+    /// The reservation kept for operating-system, driver, device and safety
+    /// needs.
+    pub reserve: u64,
+    /// The resident system-memory ceiling.
+    pub system_ceiling: u64,
+    /// The resident accelerator-memory ceiling.
+    pub accelerator_ceiling: u64,
+    /// The ceiling covering both resources.
+    pub combined_ceiling: u64,
+    /// The measured system memory the budget was derived from.
+    pub measured_system_total: u64,
+    /// The system memory available right now.
+    pub measured_system_available: u64,
+    /// The measured device-local accelerator memory.
+    pub measured_accelerator_total: u64,
+    /// The device-local accelerator memory available right now.
+    pub measured_accelerator_available: u64,
+    /// Whether system and accelerator memory are one coherent pool.
+    pub unified: bool,
+    /// Resident system memory.
+    pub resident_system: u64,
+    /// Resident accelerator memory.
+    pub resident_accelerator: u64,
+    /// Total resident memory across both resources.
+    pub resident_total: u64,
+    /// System headroom left under the ceiling.
+    pub headroom_system: u64,
+    /// Accelerator headroom left under its ceiling.
+    pub headroom_accelerator: u64,
+    /// Whether any ceiling is exceeded right now.
+    pub over_budget: bool,
+    /// The resident modules.
+    pub modules: Vec<Residency>,
+    /// The module loaded last and what the load cost.
+    pub last_load: Option<LoadReport>,
+    /// The mode, capacity or reservation change enforced last.
+    pub last_mode: Option<ModeReport>,
+}
+
 /// The on-demand residency ledger: which modules are loaded, how much each
 /// holds, and the enforcement that keeps the total under the policy's
 /// ceilings in either mode.
@@ -343,6 +706,8 @@ pub struct ResidencyLedger {
     entries: Vec<Entry>,
     tick: u64,
     order: u64,
+    last_load: Option<LoadReport>,
+    last_mode: Option<ModeReport>,
 }
 
 #[derive(Clone, Debug)]
@@ -362,6 +727,8 @@ impl ResidencyLedger {
             entries: Vec::new(),
             tick: 0,
             order: 0,
+            last_load: None,
+            last_mode: None,
         }
     }
 
@@ -379,20 +746,43 @@ impl ResidencyLedger {
     /// mode evicts nothing; lowering it releases the least recently used
     /// modules until residency fits.
     pub fn set_mode(&mut self, mode: ResourceMode) -> ModeReport {
-        self.policy.mode = mode;
-        self.enforce_and_report()
+        let mut policy = self.policy;
+        policy.mode = mode;
+        self.apply(policy)
     }
 
     /// Replace the measured capacities and enforce the new ceilings.
     pub fn set_capacity(&mut self, capacity: MemoryCapacity) -> ModeReport {
-        self.policy.capacity = capacity;
-        self.enforce_and_report()
+        let mut policy = self.policy;
+        policy.capacity = capacity;
+        self.apply(policy)
     }
 
     /// Replace the operating-system, driver, device and safety reservation
     /// and enforce the new ceilings.
     pub fn set_reserve(&mut self, reserve: u64) -> ModeReport {
-        self.policy.reserve = reserve;
+        let mut policy = self.policy;
+        policy.reserve = reserve;
+        self.apply(policy)
+    }
+
+    /// Replace the resident system-memory ceiling and enforce it. A
+    /// configured ceiling is the budget, exactly.
+    pub fn set_ceiling(&mut self, ceiling: Ceiling) -> ModeReport {
+        let mut policy = self.policy;
+        policy.ceiling = ceiling;
+        self.apply(policy)
+    }
+
+    /// Refresh the host's measured system memory figures without replacing
+    /// any accelerator capacities or recording a synthetic mode-change report.
+    pub fn refresh_host_capacity(&mut self, fresh: MemoryCapacity) {
+        self.policy.capacity = merged_host_capacity(self.policy.capacity, fresh);
+    }
+
+    /// Replace the policy in force and enforce the new ceilings once.
+    pub fn apply(&mut self, policy: BudgetPolicy) -> ModeReport {
+        self.policy = policy;
         self.enforce_and_report()
     }
 
@@ -409,7 +799,9 @@ impl ResidencyLedger {
         self.tick += 1;
         if let Some(entry) = self.entries.iter_mut().find(|e| e.name == name) {
             entry.last_used = self.tick;
-            return Ok(self.report(name, Vec::new()));
+            let report = self.report(name, Vec::new());
+            self.last_load = Some(report.clone());
+            return Ok(report);
         }
         let snapshot = self.entries.clone();
         let mut evicted = Vec::new();
@@ -428,7 +820,9 @@ impl ResidencyLedger {
                 last_used: self.tick,
                 order: self.order,
             });
-            Ok(self.report(name, evicted))
+            let report = self.report(name, evicted);
+            self.last_load = Some(report.clone());
+            Ok(report)
         } else {
             self.entries = snapshot;
             let (binding, ceiling, resident) = self.binding_state(system_bytes);
@@ -520,6 +914,38 @@ impl ResidencyLedger {
             .collect()
     }
 
+    /// The telemetry the memory-budget surfaces report: the budget in force,
+    /// the residency under it and the outcomes it produced. Measured fields
+    /// always report the host's own reading; a configured ceiling is reported
+    /// separately in `ceiling` and `system_ceiling`.
+    pub fn status(&self) -> BudgetStatus {
+        let policy = &self.policy;
+        let measured = policy.capacity;
+        BudgetStatus {
+            mode: policy.mode,
+            ceiling: policy.ceiling,
+            ceiling_source: policy.ceiling_source(),
+            reserve: policy.reserve,
+            system_ceiling: policy.system_ceiling(),
+            accelerator_ceiling: policy.accelerator_ceiling(),
+            combined_ceiling: policy.combined_ceiling(),
+            measured_system_total: measured.system_total,
+            measured_system_available: measured.system_available,
+            measured_accelerator_total: measured.accelerator_total,
+            measured_accelerator_available: measured.accelerator_available,
+            unified: measured.unified,
+            resident_system: self.resident_system(),
+            resident_accelerator: self.resident_accelerator(),
+            resident_total: self.resident_total(),
+            headroom_system: self.headroom_system(),
+            headroom_accelerator: self.headroom_accelerator(),
+            over_budget: self.over_budget(),
+            modules: self.resident_modules(),
+            last_load: self.last_load.clone(),
+            last_mode: self.last_mode.clone(),
+        }
+    }
+
     /// Whether a load would fit under the current ceilings.
     fn fits(&self, system_bytes: u64, accelerator_bytes: u64) -> bool {
         if self.policy.capacity.unified {
@@ -559,14 +985,16 @@ impl ResidencyLedger {
 
     fn enforce_and_report(&mut self) -> ModeReport {
         let evicted = self.enforce();
-        ModeReport {
+        let report = ModeReport {
             mode: self.policy.mode,
             evicted,
             resident_system: self.resident_system(),
             resident_accelerator: self.resident_accelerator(),
             ceiling_system: self.policy.system_ceiling(),
             ceiling_accelerator: self.policy.accelerator_ceiling(),
-        }
+        };
+        self.last_mode = Some(report.clone());
+        report
     }
 
     fn evict_lru(&mut self) -> Option<String> {
@@ -676,14 +1104,125 @@ mod tests {
     }
 
     #[test]
-    fn minimum_system_fallback_when_unmeasured() {
+    fn an_unmeasured_host_carries_no_invented_ceiling() {
+        // Nothing was measured and nothing was configured, so the budget
+        // imposes no ceiling of its own.
         let policy = BudgetPolicy::new(ResourceMode::Standard, MemoryCapacity::unmeasured());
-        assert_eq!(policy.system_ceiling(), 16 * GIB);
+        assert_eq!(policy.system_ceiling(), UNBOUNDED_CEILING);
+        assert!(!policy.bounded());
         let policy = BudgetPolicy::new(ResourceMode::Performance, MemoryCapacity::unmeasured());
-        assert_eq!(policy.system_ceiling(), 30 * GIB);
+        assert_eq!(policy.system_ceiling(), UNBOUNDED_CEILING);
         // An unmeasured accelerator carries no budget in either mode.
-        let policy = BudgetPolicy::new(ResourceMode::Performance, MemoryCapacity::unmeasured());
         assert_eq!(policy.accelerator_ceiling(), 0);
+        // Nothing fits into an unbounded ceiling by accident: every load
+        // succeeds, because nothing bounds it.
+        let mut ledger = ResidencyLedger::new(policy);
+        assert!(ledger.load("whole-film", 512 * GIB, 0).is_ok());
+        assert_eq!(ledger.resident_system(), 512 * GIB);
+    }
+
+    #[test]
+    fn a_configured_ceiling_is_the_budget_exactly() {
+        let cap = capacity(64 * GIB);
+        // The configured number is the ceiling, with no share of the host
+        // layered on top of it.
+        let policy = BudgetPolicy::with_ceiling(
+            ResourceMode::Standard,
+            cap,
+            DEFAULT_RESERVE_BYTES,
+            Ceiling::Bytes(8 * GIB),
+        );
+        assert_eq!(policy.system_ceiling(), 8 * GIB);
+        assert_eq!(policy.ceiling_source(), CeilingSource::Configured);
+        // The effective capacity follows the ceiling.
+        let effective = policy.effective_capacity();
+        assert_eq!(effective.system_total, 8 * GIB);
+        assert_eq!(effective.system_available, 32 * GIB);
+        // A configured ceiling above the host's memory is honoured as
+        // given; the host does not get to lower the user's budget.
+        let policy = BudgetPolicy::with_ceiling(
+            ResourceMode::Performance,
+            cap,
+            DEFAULT_RESERVE_BYTES,
+            Ceiling::Bytes(96 * GIB),
+        );
+        assert_eq!(policy.system_ceiling(), 96 * GIB);
+        // An unbounded ceiling imposes no limit at all.
+        let policy = BudgetPolicy::with_ceiling(
+            ResourceMode::Standard,
+            cap,
+            DEFAULT_RESERVE_BYTES,
+            Ceiling::Uncapped,
+        );
+        assert_eq!(policy.system_ceiling(), UNBOUNDED_CEILING);
+        assert!(!policy.bounded());
+    }
+
+    #[test]
+    fn the_configuration_produces_the_policy_in_force() {
+        let config = BudgetConfig {
+            mode: ResourceMode::Performance,
+            ceiling: Ceiling::Bytes(6 * GIB),
+            reserve: Some(1 * GIB),
+        };
+        let policy = config.to_policy(capacity(32 * GIB));
+        assert_eq!(policy.mode, ResourceMode::Performance);
+        assert_eq!(policy.reserve, 1 * GIB);
+        assert_eq!(policy.system_ceiling(), 6 * GIB);
+        // A configuration with no reservation uses the default one.
+        let policy = BudgetConfig::new(ResourceMode::Standard).to_policy(capacity(32 * GIB));
+        assert_eq!(policy.reserve, DEFAULT_RESERVE_BYTES);
+        assert_eq!(policy.system_ceiling(), 16 * GIB);
+        assert_eq!(policy.ceiling_source(), CeilingSource::Auto);
+    }
+
+    #[test]
+    fn the_status_reports_the_budget_and_its_outcomes() {
+        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(
+            ResourceMode::Standard,
+            capacity(32 * GIB),
+        ));
+        let report = ledger.load("decode-engine", 8 * GIB, 0).unwrap();
+        assert_eq!(report.name, "decode-engine");
+        assert_eq!(report.resident_accelerator, 0);
+        assert_eq!(report.headroom_accelerator, 0);
+        let status = ledger.status();
+        assert_eq!(status.mode, ResourceMode::Standard);
+        assert_eq!(status.ceiling_source, CeilingSource::Auto);
+        assert_eq!(status.system_ceiling, 16 * GIB);
+        assert_eq!(status.resident_system, 8 * GIB);
+        assert_eq!(status.resident_total, 8 * GIB);
+        assert_eq!(status.headroom_system, 8 * GIB);
+        assert!(!status.over_budget);
+        assert_eq!(status.modules.len(), 1);
+        let last = status.last_load.expect("the load is reported");
+        assert_eq!(last.name, "decode-engine");
+        // A mode change is reported with what it released and what it left.
+        let mode = ledger.set_mode(ResourceMode::Performance);
+        assert_eq!(mode.mode, ResourceMode::Performance);
+        assert_eq!(mode.resident_system, 8 * GIB);
+        assert_eq!(mode.resident_accelerator, 0);
+        assert_eq!(mode.ceiling_system, 30 * GIB);
+        assert_eq!(mode.ceiling_accelerator, 0);
+        let status = ledger.status();
+        let last = status.last_mode.expect("the mode change is reported");
+        assert_eq!(last.mode, ResourceMode::Performance);
+        assert_eq!(last.ceiling_system, 30 * GIB);
+    }
+
+    #[test]
+    fn a_lower_ceiling_evicts_resident_modules() {
+        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(
+            ResourceMode::Standard,
+            capacity(32 * GIB),
+        ));
+        assert!(ledger.load("alpha", 8 * GIB, 0).is_ok());
+        assert!(ledger.load("bravo", 8 * GIB, 0).is_ok());
+        let report = ledger.set_ceiling(Ceiling::Bytes(12 * GIB));
+        assert_eq!(report.ceiling_system, 12 * GIB);
+        assert_eq!(report.evicted, vec!["alpha".to_owned()]);
+        assert_eq!(ledger.resident_system(), 8 * GIB);
+        assert_eq!(ledger.status().system_ceiling, 12 * GIB);
     }
 
     #[test]
@@ -928,5 +1467,43 @@ mod tests {
             parse_meminfo("MemAvailable:512 kB\nMemTotal:1024 kB\nHugePages_Total: 0\n"),
             Some((1024 * 1024, 512 * 1024))
         );
+    }
+
+    #[test]
+    fn status_keeps_host_measured_total_separate_from_configured_ceiling() {
+        let host = MemoryCapacity::new(64 * GIB, 40 * GIB, 0, 0, false);
+        let policy = BudgetPolicy::with_ceiling(
+            ResourceMode::Standard,
+            host,
+            DEFAULT_RESERVE_BYTES,
+            Ceiling::Bytes(1 * GIB),
+        );
+        let ledger = ResidencyLedger::new(policy);
+        let status = ledger.status();
+        assert_eq!(status.measured_system_total, 64 * GIB);
+        assert_eq!(status.measured_system_available, 40 * GIB);
+        assert_eq!(status.ceiling, Ceiling::Bytes(1 * GIB));
+        assert_eq!(status.system_ceiling, 1 * GIB);
+        assert_eq!(status.ceiling_source, CeilingSource::Configured);
+    }
+
+    #[test]
+    fn capture_ring_budget_tracks_mode_and_configured_ceiling() {
+        let host = capacity(32 * GIB);
+        let default_ring = 256u64 << 20;
+        let standard = BudgetPolicy::new(ResourceMode::Standard, host);
+        assert_eq!(capture_ring_budget(&standard, default_ring), default_ring);
+        let performance = BudgetPolicy::new(ResourceMode::Performance, host);
+        assert_eq!(capture_ring_budget(&performance, default_ring), 30 * GIB);
+        let capped = BudgetPolicy::with_ceiling(
+            ResourceMode::Standard,
+            host,
+            DEFAULT_RESERVE_BYTES,
+            Ceiling::Bytes(4 * 1024 * 1024),
+        );
+        assert_eq!(capture_ring_budget(&capped, default_ring), 4 * 1024 * 1024);
+        let tiny_host = capacity(128 << 20);
+        let tiny_standard = BudgetPolicy::new(ResourceMode::Standard, tiny_host);
+        assert_eq!(capture_ring_budget(&tiny_standard, default_ring), 64 << 20);
     }
 }

@@ -1692,7 +1692,7 @@ mod tests {
 
     #[test]
     fn the_settings_view_resolves_the_precedence_ladder() {
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env_lock = TEST_ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
         clear_cli_overrides();
         let data = TestDataDir::new("settings-view");
         // Clear the data folder the test harness points at, so the row under
@@ -1736,7 +1736,7 @@ mod tests {
 
     #[test]
     fn the_settings_view_reads_the_base_settings_from_the_config() {
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env_lock = TEST_ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
         clear_cli_overrides();
         let home = scratch_dir("settings-view-base");
         let mut config = test_config();

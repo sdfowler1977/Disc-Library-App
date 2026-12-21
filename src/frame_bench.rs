@@ -85,12 +85,13 @@ pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
         .checked_mul(5)
         .and_then(|n| output_bytes.checked_mul(9).and_then(|m| n.checked_add(m)))
         .ok_or("Frame memory overflow")?;
-    let policy = crate::memory_budget::BudgetPolicy::new(
-        crate::memory_budget::ResourceMode::Standard,
-        crate::memory_budget::measure(),
-    );
+    let policy = crate::memory_budget::shared_policy();
     if resident_bytes > policy.system_ceiling() {
-        return Err("Frame exceeds Standard memory budget".into());
+        return Err(format!(
+            "Frame exceeds {} memory budget ({resident_bytes} bytes needed, {} allowed)",
+            policy.mode.label(),
+            policy.system_ceiling()
+        ));
     }
     let mut output = Vec::new();
     output

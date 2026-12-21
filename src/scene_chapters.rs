@@ -2360,6 +2360,7 @@ mod tests {
 
     #[test]
     fn the_command_builds_a_chapter_list_from_a_source() {
+        let _env_lock = crate::overrides::test_env_lock();
         let _dir = TestDataDir::new("scene-chapters-cli");
         let dir = scratch("cli");
         let path = dir.join("capture.mpg");

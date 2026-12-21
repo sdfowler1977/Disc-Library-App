@@ -357,6 +357,8 @@ pub enum Rule {
     AnyInt,
     /// A number larger than zero.
     Positive,
+    /// A positive count that fits in an unsigned 32-bit integer.
+    PositiveU32,
     /// A number of zero or more.
     NonNegative,
     /// A picture size: larger than zero and even, because the frame is
@@ -395,6 +397,15 @@ impl Rule {
                 }
                 SettingValue::Float(v) if *v <= 0.0 => {
                     Err("the value must be larger than zero".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::PositiveU32 => match value {
+                SettingValue::Int(v) if *v <= 0 => {
+                    Err("the value must be larger than zero".to_owned())
+                }
+                SettingValue::Int(v) if *v > i64::from(u32::MAX) => {
+                    Err(format!("the value must not exceed {}", u32::MAX))
                 }
                 _ => Ok(()),
             },
@@ -728,6 +739,10 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::Fraction => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(1.0),
             quantity: "the whole picture",
+        },
+        Rule::PositiveU32 => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(i64::from(u32::MAX)),
+            quantity: "a 32-bit unsigned count",
         },
         _ => UpperBound::Unbounded,
     }
@@ -2483,6 +2498,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Disc identity from a mounted disc or an image (path, volume_label)",
         r#"{}"#,
     ),
+    (
+        "network_delivery",
+        "Deliver a file to a network or local destination (deliver, verify, recover; source, output, file_name, chunk_bytes, max_attempts, retry_backoff_ms, reserve_bytes)",
+        r#"{}"#,
+    ),
+    (
+        "memory_budget",
+        "Runtime memory budget (status, configure, policy, reserve, ceiling, load, unload, touch; mode, ceiling_bytes, reserve_bytes, name, system_bytes, accelerator_bytes)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -2570,6 +2595,85 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    // The network delivery: how a file is staged, verified and moved into
+    // place on the destination volume.
+    for (key, label, value, unit, rule) in [
+        (
+            "network_delivery.chunk_bytes",
+            "Delivery chunk size in bytes",
+            1 << 20,
+            Unit::Bytes,
+            Rule::Positive,
+        ),
+        (
+            "network_delivery.max_attempts",
+            "Delivery attempts before the job is refused",
+            5,
+            Unit::None,
+            Rule::PositiveU32,
+        ),
+        (
+            "network_delivery.retry_backoff_ms",
+            "Delivery retry backoff in milliseconds",
+            250,
+            Unit::Milliseconds,
+            Rule::NonNegative,
+        ),
+        (
+            "network_delivery.reserve_bytes",
+            "Free bytes kept on the destination volume beyond the file",
+            64 << 20,
+            Unit::Bytes,
+            Rule::NonNegative,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            unit,
+            SettingValue::Int(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    // The runtime memory budget: the ceiling the program runs under and the
+    // reservation kept for the operating system, the drivers, the device
+    // and safety needs.
+    entries.push(descriptor(
+        "memory_budget.mode",
+        "Memory resource mode",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("standard".into()),
+        Rule::Choice(&["standard", "performance"]),
+        BOTH_MODES,
+        1,
+    ));
+    for (key, label, value) in [
+        (
+            "memory_budget.ceiling_bytes",
+            "Resident system-memory ceiling in bytes (zero follows the host)",
+            0,
+        ),
+        (
+            "memory_budget.reserve_bytes",
+            "Bytes reserved for the operating system, drivers and device",
+            2 << 30,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(value),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ));
+    }
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,

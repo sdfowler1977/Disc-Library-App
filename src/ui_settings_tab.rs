@@ -661,6 +661,7 @@ impl App {
                         );
                     }
                     crate::settings_registry::Rule::Positive
+                    | crate::settings_registry::Rule::PositiveU32
                     | crate::settings_registry::Rule::NonNegative
                     | crate::settings_registry::Rule::AnyInt
                     | crate::settings_registry::Rule::PictureSize
@@ -892,11 +893,22 @@ impl App {
                 ) => {
                     let step = if n.abs() >= 1000 { 1000 } else if n.abs() >= 100 { 10 } else { 1 };
                     let floor = match rule {
-                        crate::settings_registry::Rule::Positive | crate::settings_registry::Rule::Port => 1,
+                        crate::settings_registry::Rule::Positive
+                        | crate::settings_registry::Rule::PositiveU32
+                        | crate::settings_registry::Rule::Port => 1,
                         crate::settings_registry::Rule::NonNegative => 0,
                         _ => i64::MIN / 2,
                     };
-                    let next = if inc { n.saturating_add(step) } else { (n - step).max(floor) };
+                    let next = if inc {
+                        let next = n.saturating_add(step);
+                        if rule == crate::settings_registry::Rule::PositiveU32 {
+                            next.min(i64::from(u32::MAX))
+                        } else {
+                            next
+                        }
+                    } else {
+                        (n - step).max(floor)
+                    };
                     next.to_string()
                 }
                 (

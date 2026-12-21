@@ -31,7 +31,9 @@ use crate::layout_scaling::{
     LayoutMetrics, LayoutScaling, Region, DESIGN_HEIGHT, DESIGN_WIDTH, DPI_BASELINE,
     MAX_DISPLAY_SCALE, MAX_LAYOUT_SCALE, MIN_DISPLAY_SCALE, MIN_LAYOUT_SCALE,
 };
-use crate::memory_budget::{BudgetBinding, ResourceMode, ResidencyLedger};
+use crate::memory_budget::{
+    BudgetBinding, ResidencyLedger, ResourceMode, UNBOUNDED_CEILING,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -1048,10 +1050,10 @@ pub fn focus_order(document: &Value) -> FocusNavigator {
 }
 
 /// The gauge fill for one budget axis: the resident share of the ceiling in
-/// percent. A zero ceiling means the axis carries no budget, and the gauge
-/// reports no fill rather than a false zero.
+/// percent. A zero or unbounded ceiling means the axis carries no finite
+/// bound, and the gauge reports no fill rather than a false zero.
 pub fn gauge_percent(resident: u64, ceiling: u64) -> Option<f64> {
-    if ceiling == 0 {
+    if ceiling == 0 || ceiling == UNBOUNDED_CEILING {
         None
     } else {
         Some((resident as f64 / ceiling as f64) * 100.0)
@@ -1067,8 +1069,7 @@ pub enum BudgetState {
     Empty,
     /// Measured capacities and residency within every ceiling.
     Ready,
-    /// The platform did not report capacity; the minimum supported budgets
-    /// are in force.
+    /// The platform did not report capacity; no invented ceiling is in force.
     Unmeasured,
     /// A ceiling is exceeded right now. Ledger enforcement keeps this false;
     /// the view reports the ledger's truth either way.
@@ -2213,13 +2214,16 @@ mod tests {
         let view = capture_memory_budget(&ledger);
         assert!(!view.measured);
         assert_eq!(view.state, BudgetState::Unmeasured);
-        // The minimum supported system stands in: a 16 GiB Standard ceiling.
-        assert_eq!(view.system_ceiling, 16 * GIB);
+        // An unmeasured host carries no invented ceiling and reports no
+        // gauge fill rather than fabricating a limit or a false zero.
+        assert_eq!(view.system_ceiling, UNBOUNDED_CEILING);
+        assert!(!ledger.policy().bounded());
+        assert_eq!(view.system_percent, None);
+        assert_eq!(view.combined_percent, None);
         // An unmeasured accelerator carries no budget: the gauge reports no
         // fill rather than a false zero.
         assert_eq!(view.accelerator_ceiling, 0);
         assert_eq!(view.accelerator_percent, None);
-        assert!(view.system_percent.is_some());
     }
 
     #[test]
