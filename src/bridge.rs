@@ -2010,15 +2010,7 @@ impl Studio {
                 .layers
                 .iter()
                 .map(|layer| {
-                    json!({
-                        "name": layer.name,
-                        "source": layer.source.id,
-                        "kind": layer.source.kind.name(),
-                        "x": layer.transform.x,
-                        "y": layer.transform.y,
-                        "width": layer.transform.width,
-                        "height": layer.transform.height,
-                    })
+                    json!({"name": layer.name, "source": layer.source.id, "kind": layer.source.kind.name()})
                 })
                 .collect();
             (json!({"scene": scene_name, "layers": layers}), event)

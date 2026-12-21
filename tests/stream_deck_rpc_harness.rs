@@ -327,7 +327,7 @@ fn stream_deck_rpc_harness() {
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
     // Shared, product, studio and picture tools plus registered file operations.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 14 + 27 + 4 + operations.len(), "the catalog carries every tool");
+    assert_eq!(tools.len(), 13 + 14 + 28 + 4 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
@@ -372,6 +372,7 @@ fn stream_deck_rpc_harness() {
         "studio_transition",
         "scene_new",
         "source_switch",
+        "layer_transform",
         "audio_mute",
         "audio_solo",
         "audio_gain",

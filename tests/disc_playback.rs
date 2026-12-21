@@ -69,8 +69,12 @@ fn filtered_readback(source: &Path, output: &Path) -> Vec<u8> {
 fn command_and_serve_play_disc_with_explicit_subtitle_selection() {
     let root = workspace();
     disc(&root);
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
     let plain = root.join("plain.mp4");
-    let command = Command::new(binary()).arg("--dvd-nav")
+    let command = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &data)
+        .arg("--dvd-nav")
         .arg(json!({"action":"play","source":root,"output":plain,"title":1}).to_string()).output().unwrap();
     assert!(command.status.success(), "DVD command: {}", String::from_utf8_lossy(&command.stderr));
     let result: Value = serde_json::from_slice(&command.stdout).unwrap();
@@ -78,8 +82,6 @@ fn command_and_serve_play_disc_with_explicit_subtitle_selection() {
     probe(&plain);
     let plain_frames = filtered_readback(&plain, &root.join("plain-readback.mp4"));
 
-    let data = root.join("data");
-    fs::create_dir_all(&data).unwrap();
     fs::write(data.join("settings"), "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n").unwrap();
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut server = Command::new(binary()).arg("--serve").arg(port.to_string())
