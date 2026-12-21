@@ -4987,7 +4987,7 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(k, "network_delivery" | "memory_budget") {
+            if matches!(k, "network_delivery" | "memory_budget" | "audio_waveform") {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());

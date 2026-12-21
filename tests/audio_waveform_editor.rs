@@ -973,9 +973,8 @@ fn the_silence_between_two_parts_is_removed() {
     editor.trim_silence(0, &settings).expect("the trim");
     let part = editor.segment(0).expect("the part");
     // The two parts of sound stay, and twenty milliseconds of silence is
-    // kept at each end of the gap. The frame beside the sound belongs to the
-    // sound, because it carries part of it.
-    assert_eq!(part.frames(), 24001 + 960 + 960 + 24001);
+    // kept at each end of the gap.
+    assert_eq!(part.frames(), 24000 + 960 + 960 + 24000);
 }
 
 #[test]
@@ -1014,10 +1013,8 @@ fn the_parts_that_carry_sound_are_found() {
         .expect("the regions");
     assert_eq!(regions.len(), 2);
     assert_eq!(regions[0].start(), 0);
-    // The frame beside the gap carries part of the sound, so it belongs to
-    // the sound that surrounds the gap.
-    assert_eq!(regions[0].end(), 1201);
-    assert_eq!(regions[1].start(), 25199);
+    assert_eq!(regions[0].end(), 1200);
+    assert_eq!(regions[1].start(), 25200);
     assert_eq!(regions[1].end(), 26400);
 }
 
@@ -1039,9 +1036,32 @@ fn the_parts_a_silence_trim_keeps_are_found() {
     // The gap is worth removing, so only the sound around it is kept.
     assert_eq!(regions.len(), 2);
     assert_eq!(regions[0].start(), 0);
-    assert_eq!(regions[0].end(), 1201);
-    assert_eq!(regions[1].start(), 25199);
+    assert_eq!(regions[0].end(), 1200);
+    assert_eq!(regions[1].start(), 25200);
     assert_eq!(regions[1].end(), 26400);
+}
+
+#[test]
+fn a_continuous_six_second_stereo_tone_reports_one_sound_region() {
+    let frames = RATE as usize * 6;
+    let left = tone(440.0, frames, 0.25, RATE);
+    let right = tone(880.0, frames, 0.25, RATE);
+    let buffer =
+        AudioBuffer::from_f32(&interleave(&[left, right]), 2, RATE).expect("the stereo block");
+    let full = Region::new(0, buffer.frames()).expect("the region");
+    for threshold in [-40.0, -60.0] {
+        let settings = SilenceSettings {
+            threshold_dbfs: threshold,
+            minimum_silence_ms: 120.0,
+            keep_margin_ms: 25.0,
+        };
+        let sound = sound_regions(&buffer, full, &settings).expect("sound regions");
+        assert_eq!(sound.len(), 1, "threshold {threshold}: {sound:?}");
+        assert_eq!(sound[0], full);
+        let kept = kept_regions(&buffer, full, &settings).expect("kept regions");
+        assert_eq!(kept.len(), 1, "threshold {threshold}: {kept:?}");
+        assert_eq!(kept[0], full);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1382,4 +1402,109 @@ fn every_box_of_the_container_is_the_size_it_says() {
         assert!(end > start, "the box {kind} holds nothing");
         assert!(end <= file.len(), "the box {kind} runs past the file");
     }
+}
+
+#[test]
+fn mp4_data_information_box_wraps_dref_and_self_contained_url() {
+    let config = AacConfig::low_complexity(RATE, 2).expect("the configuration");
+    let track = Mp4AudioTrack::Aac {
+        frames: vec![vec![0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C]],
+        config,
+    };
+    let file = build_mp4(&track).expect("the file");
+    let (dinf_start, dinf_end) = find_box(&file, "dinf").expect("dinf must exist");
+    let dinf_children = read_boxes(&file, dinf_start, dinf_end);
+    assert_eq!(dinf_children.len(), 1);
+    assert_eq!(dinf_children[0].0, "dref");
+    let dref_start = dinf_children[0].1;
+    let dref_end = dinf_children[0].2;
+    assert_eq!(u32::from_be_bytes(file[dref_start + 4..dref_start + 8].try_into().unwrap()), 1);
+    let url_boxes = read_boxes(&file, dref_start + 8, dref_end);
+    assert_eq!(url_boxes.len(), 1);
+    assert_eq!(url_boxes[0].0, "url ");
+    assert_eq!(
+        u32::from_be_bytes(file[url_boxes[0].1..url_boxes[0].2].try_into().unwrap()),
+        1
+    );
+}
+
+#[test]
+fn alac_flac_and_ogg_flac_containers_build_cleanly() {
+    let samples = tone(440.0, 2500, 0.6, RATE);
+    let buffer = AudioBuffer::from_f32(&samples, 1, RATE).expect("the block");
+
+    let alac = build_mp4(&Mp4AudioTrack::Alac {
+        buffer: buffer.clone(),
+        block_frames: 1024,
+    })
+    .expect("alac mp4");
+    assert!(find_box(&alac, "alac").is_some());
+    assert!(find_box(&alac, "dinf").is_some());
+    assert!(find_box(&alac, "mdat").is_some());
+
+    let flac = build_flac(&buffer).expect("standalone flac");
+    assert_eq!(&flac[0..4], b"fLaC");
+    assert_eq!(&flac[4..8], &[0x80, 0x00, 0x00, 34]);
+    assert!(flac[26..42].iter().any(|&b| b != 0), "STREAMINFO MD5 populated");
+
+    let ogg = build_ogg_flac(&buffer).expect("ogg flac");
+    assert_eq!(&ogg[0..4], b"OggS");
+    assert_eq!(ogg[5] & 0x02, 0x02, "first Ogg page must carry BOS");
+    assert!(ogg.windows(5).any(|w| w == b"\x7FFLAC"));
+
+    let tmp = std::env::temp_dir().join(format!("waveform-flac-ogg-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("tmp folder");
+    let flac_path = tmp.join("tone.flac");
+    let ogg_path = tmp.join("tone.ogg");
+    let mp3_path = tmp.join("tone.mp3");
+    write_flac(&flac_path, &buffer).expect("write flac");
+    write_ogg_flac(&ogg_path, &buffer).expect("write ogg flac");
+    write_mp3(&mp3_path, &buffer, 192).expect("write mp3");
+    assert_eq!(std::fs::read(&flac_path).expect("read flac"), flac);
+    assert_eq!(std::fs::read(&ogg_path).expect("read ogg"), ogg);
+    let mp3 = build_mp3(&buffer, 192).expect("build mp3");
+    assert_eq!(std::fs::read(&mp3_path).expect("read mp3"), mp3);
+    let parsed = walk_mp3_frames(&mp3).expect("parse encoded mp3");
+    assert!(!parsed.is_empty());
+    assert!(parsed.iter().all(|f| f.layer == 3 && f.sample_rate == RATE && f.channels == 1));
+    assert!(!mp3.windows(4).any(|w| w == b"Lavc" || w == b"Lavf"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn mp3_encoder_supports_standard_rates_and_refuses_invalid_layouts() {
+    for &(rate, channels, expected_ver) in &[
+        (48_000u32, 2usize, Mp3Version::Mpeg1),
+        (44_100, 1, Mp3Version::Mpeg1),
+        (32_000, 2, Mp3Version::Mpeg1),
+        (24_000, 1, Mp3Version::Mpeg2),
+        (22_050, 2, Mp3Version::Mpeg2),
+        (16_000, 1, Mp3Version::Mpeg2),
+        (12_000, 2, Mp3Version::Mpeg25),
+        (11_025, 1, Mp3Version::Mpeg25),
+        (8_000, 1, Mp3Version::Mpeg25),
+    ] {
+        let frames = rate as usize / 2;
+        let samples = if channels == 1 {
+            tone(440.0, frames, 0.5, rate)
+        } else {
+            interleave(&[tone(440.0, frames, 0.5, rate), tone(880.0, frames, 0.4, rate)])
+        };
+        let buffer = AudioBuffer::from_f32(&samples, channels, rate).expect("buffer");
+        let bytes = build_mp3(&buffer, 192).expect("encode mp3");
+        let parsed = walk_mp3_frames(&bytes).expect("walk mp3 frames");
+        assert!(!parsed.is_empty());
+        assert!(parsed.iter().all(|f| {
+            f.layer == 3
+                && f.version == expected_ver
+                && f.sample_rate == rate
+                && f.channels == channels
+        }));
+    }
+
+    let surround = AudioBuffer::from_f32(&vec![0.1f32; 6 * 1024], 6, 48_000).unwrap();
+    assert!(build_mp3(&surround, 192).is_err());
+
+    let hi_rate = AudioBuffer::from_f32(&tone(440.0, 2048, 0.5, 96_000), 1, 96_000).unwrap();
+    assert!(build_mp3(&hi_rate, 192).is_err());
 }

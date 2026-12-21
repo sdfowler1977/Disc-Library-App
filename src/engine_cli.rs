@@ -1064,8 +1064,32 @@ fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions
     Ok(options)
 }
 
-/// Validate that every key in an explicit `network_delivery` or
-/// `memory_budget` request belongs to the chosen action.
+const AUDIO_WAVEFORM_SAVED_FIELDS: [&str; 7] = [
+    "silence_threshold_db",
+    "min_silence_ms",
+    "keep_padding_ms",
+    "ringtone_seconds",
+    "aac_bitrate_kbps",
+    "output_format",
+    "output_folder",
+];
+const AUDIO_WAVEFORM_ALL_FIELDS: [&str; 12] = [
+    "action",
+    "source",
+    "output",
+    "start_seconds",
+    "end_seconds",
+    "silence_threshold_db",
+    "min_silence_ms",
+    "keep_padding_ms",
+    "ringtone_seconds",
+    "aac_bitrate_kbps",
+    "output_format",
+    "output_folder",
+];
+
+/// Validate that every key in an explicit `network_delivery`,
+/// `memory_budget`, or `audio_waveform` request belongs to the chosen action.
 fn validate_strict_operation_fields(
     name: &str,
     fields: &serde_json::Map<String, Value>,
@@ -1128,6 +1152,74 @@ fn validate_strict_operation_fields(
                     return Err(format!("Unknown memory_budget field {key:?}"));
                 }
             }
+        }
+        "audio_waveform" => {
+            let object = Value::Object(fields.clone());
+            let action = match fields.get("action") {
+                None => {
+                    reject_unknown_fields(&object, "audio_waveform", &AUDIO_WAVEFORM_ALL_FIELDS)?;
+                    return Err("Missing action".into());
+                }
+                Some(v) => v
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Missing action")?,
+            };
+            let allowed: &[&str] = match action {
+                "analyze" => &["action", "source"],
+                "regions" => &[
+                    "action",
+                    "source",
+                    "silence_threshold_db",
+                    "min_silence_ms",
+                    "keep_padding_ms",
+                ],
+                "trim_silence" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "silence_threshold_db",
+                    "min_silence_ms",
+                    "keep_padding_ms",
+                    "aac_bitrate_kbps",
+                    "output_format",
+                    "output_folder",
+                ],
+                "cut" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "start_seconds",
+                    "end_seconds",
+                    "aac_bitrate_kbps",
+                    "output_format",
+                    "output_folder",
+                ],
+                "ringtone" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "start_seconds",
+                    "ringtone_seconds",
+                    "aac_bitrate_kbps",
+                    "output_format",
+                    "output_folder",
+                ],
+                "export" => &[
+                    "action",
+                    "source",
+                    "output",
+                    "aac_bitrate_kbps",
+                    "output_format",
+                    "output_folder",
+                ],
+                other => {
+                    return Err(format!(
+                        "Unknown action {other}; the waveform editor runs analyze, regions, trim_silence, cut, ringtone or export"
+                    ))
+                }
+            };
+            reject_unknown_fields(&object, "audio_waveform", allowed)?;
         }
         _ => {}
     }
@@ -4334,6 +4426,13 @@ fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value
         )?;
         let _ = operation_path(&Value::Object(values.clone()), "path")?;
     }
+    if name == "audio_waveform" {
+        reject_unknown_fields(
+            &Value::Object(values.clone()),
+            "audio_waveform",
+            &AUDIO_WAVEFORM_SAVED_FIELDS,
+        )?;
+    }
     Ok(values)
 }
 
@@ -4411,7 +4510,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if matches!(name, "network_delivery" | "memory_budget") {
+    if matches!(name, "network_delivery" | "memory_budget" | "audio_waveform") {
         validate_strict_operation_fields(name, &explicit)?;
     }
     let delivery_action = if name == "network_delivery" {
@@ -4441,11 +4540,13 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         let saved_map =
             operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
-        if matches!(name, "network_delivery" | "memory_budget") {
-            let allowed_saved: &[&str] = if name == "network_delivery" {
-                &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
-            } else {
-                &["mode", "ceiling_bytes", "reserve_bytes"]
+        if matches!(name, "network_delivery" | "memory_budget" | "audio_waveform") {
+            let allowed_saved: &[&str] = match name {
+                "network_delivery" => {
+                    &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
+                }
+                "memory_budget" => &["mode", "ceiling_bytes", "reserve_bytes"],
+                _ => &AUDIO_WAVEFORM_SAVED_FIELDS,
             };
             for key in saved_map.keys() {
                 if !allowed_saved.contains(&key.as_str()) {
@@ -4463,6 +4564,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "audio_waveform" => Some("audio_waveform."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         _ => None,
     } {
@@ -4549,7 +4651,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             edit::operation(name, &x)
         }
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
-        | "time_remap" | "multicam_sync" => sound::operation(name, &x),
+        | "time_remap" | "multicam_sync" | "audio_waveform" => sound::operation(name, &x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.

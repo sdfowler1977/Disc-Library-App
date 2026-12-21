@@ -1006,6 +1006,167 @@ fn format_codec_widgets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_optional_lufs(value: &OperationValue) -> String {
+    value
+        .as_f64()
+        .filter(|n| n.is_finite())
+        .map(|n| format!("{n:.2} LUFS"))
+        .unwrap_or_else(|| "n/a".to_owned())
+}
+
+fn format_audio_waveform_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("analyze");
+    let header_detail = match action {
+        "analyze" => match response["carrier"].as_str() {
+            Some("mpeg_audio") => "MPEG Layer III stream".to_owned(),
+            _ => match response["sample_format"].as_str() {
+                Some(fmt) => format!("Decoded audio ({fmt})"),
+                None => "Decoded audio".to_owned(),
+            },
+        },
+        "regions" => {
+            let sound_n = response["sound_regions"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let kept_n = response["kept_regions"]
+                .as_array()
+                .map_or(0, Vec::len);
+            format!("{sound_n} sound / {kept_n} kept region(s)")
+        }
+        _ => {
+            let container = response["container"].as_str().unwrap_or("audio");
+            let codec = response["codec"].as_str().unwrap_or("unknown");
+            format!("{container} ({codec})")
+        }
+    };
+    push_wrapped(
+        &mut lines,
+        format!("Audio waveform  ·  Action: {action}  ·  {header_detail}"),
+    );
+
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+
+    let rate = response["sample_rate"].as_u64().unwrap_or(0);
+    let channels = response["channels"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let duration = response["duration_seconds"].as_f64().unwrap_or(0.0);
+    let mut signal = format!(
+        "Signal: {rate} Hz  ·  {channels} ch  ·  {frames} frames  ·  {duration:.3} s"
+    );
+    if let Some(mp3_frames) = response["mp3_frames"].as_u64() {
+        signal.push_str(&format!("  ·  {mp3_frames} MPEG frames"));
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        signal.push_str(&format!("  ·  {}", format_bytes_compact(bytes)));
+    }
+    push_wrapped(&mut lines, signal);
+
+    if let Some(m) = response.get("measurement").filter(|v| v.is_object()) {
+        let integrated = format_optional_lufs(&m["integrated_lufs"]);
+        let momentary = format_optional_lufs(&m["max_momentary_lufs"]);
+        let short_term = format_optional_lufs(&m["max_short_term_lufs"]);
+        push_wrapped(
+            &mut lines,
+            format!("Loudness: integrated {integrated}  ·  momentary {momentary}  ·  short-term {short_term}"),
+        );
+        let tp = m["true_peak_dbfs"].as_f64().unwrap_or(-120.0);
+        let sp = m["sample_peak_dbfs"].as_f64().unwrap_or(-120.0);
+        let rms = m["rms_dbfs"].as_f64().unwrap_or(-120.0);
+        push_wrapped(
+            &mut lines,
+            format!("Levels: true peak {tp:.2} dBFS  ·  sample peak {sp:.2} dBFS  ·  RMS {rms:.2} dBFS"),
+        );
+    }
+
+    if let Some(settings) = response.get("settings").filter(|v| v.is_object()) {
+        let threshold = settings["silence_threshold_db"].as_f64().unwrap_or(-40.0);
+        let min_ms = settings["min_silence_ms"].as_f64().unwrap_or(120.0);
+        let pad_ms = settings["keep_padding_ms"].as_f64().unwrap_or(25.0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Silence settings: threshold {threshold:.1} dBFS  ·  min silence {min_ms:.0} ms  ·  padding {pad_ms:.0} ms"
+            ),
+        );
+    }
+
+    if let Some(sound) = response["sound_regions"].as_array() {
+        if sound.is_empty() {
+            push_wrapped(&mut lines, "Sound regions: none above threshold".to_owned());
+        } else {
+            let preview: Vec<String> = sound
+                .iter()
+                .take(4)
+                .map(|r| {
+                    format!(
+                        "{:.3}s-{:.3}s ({:.3}s)",
+                        r["start_seconds"].as_f64().unwrap_or(0.0),
+                        r["end_seconds"].as_f64().unwrap_or(0.0),
+                        r["duration_seconds"].as_f64().unwrap_or(0.0)
+                    )
+                })
+                .collect();
+            let suffix = if sound.len() > 4 {
+                format!(" (+{} more)", sound.len() - 4)
+            } else {
+                String::new()
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Sound regions ({}): {}{suffix}", sound.len(), preview.join(", ")),
+            );
+        }
+    }
+
+    if let Some(kept) = response["kept_regions"].as_array() {
+        let kept_total: f64 = kept
+            .iter()
+            .filter_map(|r| r["duration_seconds"].as_f64())
+            .sum();
+        push_wrapped(
+            &mut lines,
+            format!("Kept regions: {} segment(s) totaling {kept_total:.3} s", kept.len()),
+        );
+    }
+
+    if let (Some(removed_frames), Some(removed_seconds)) = (
+        response["removed_frames"].as_u64(),
+        response["removed_seconds"].as_f64(),
+    ) {
+        push_wrapped(
+            &mut lines,
+            format!("Trimmed silence: removed {removed_frames} frames ({removed_seconds:.3} s)"),
+        );
+    }
+
+    if let (Some(start), Some(end)) = (
+        response["start_seconds"].as_f64(),
+        response["end_seconds"].as_f64(),
+    ) {
+        push_wrapped(
+            &mut lines,
+            format!("Cut span: {start:.3} s to {end:.3} s"),
+        );
+    }
+
+    if let Some(window) = response.get("window").filter(|v| v.is_object()) {
+        let start = window["start_seconds"].as_f64().unwrap_or(0.0);
+        let dur = window["duration_seconds"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!("Ringtone window: start {start:.3} s  ·  duration {dur:.3} s"),
+        );
+    }
+
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1069,6 +1230,12 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "audio_waveform" {
+            let lines = format_audio_waveform_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1111,6 +1278,7 @@ fn operation_result_lines(
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "codec_widgets"
+                | "audio_waveform"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1333,6 +1501,66 @@ impl OperationPanel {
                     "load" => matches!(key, "name" | "system_bytes" | "accelerator_bytes"),
                     "unload" | "touch" => key == "name",
                     _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "audio_waveform" {
+                let keep = match self.field("action") {
+                    "analyze" => matches!(key, "action" | "source"),
+                    "regions" => matches!(
+                        key,
+                        "action"
+                            | "source"
+                            | "silence_threshold_db"
+                            | "min_silence_ms"
+                            | "keep_padding_ms"
+                    ),
+                    "trim_silence" => matches!(
+                        key,
+                        "action"
+                            | "source"
+                            | "output"
+                            | "silence_threshold_db"
+                            | "min_silence_ms"
+                            | "keep_padding_ms"
+                            | "aac_bitrate_kbps"
+                            | "output_format"
+                            | "output_folder"
+                    ),
+                    "cut" => matches!(
+                        key,
+                        "action"
+                            | "source"
+                            | "output"
+                            | "start_seconds"
+                            | "end_seconds"
+                            | "aac_bitrate_kbps"
+                            | "output_format"
+                            | "output_folder"
+                    ),
+                    "ringtone" => matches!(
+                        key,
+                        "action"
+                            | "source"
+                            | "output"
+                            | "start_seconds"
+                            | "ringtone_seconds"
+                            | "aac_bitrate_kbps"
+                            | "output_format"
+                            | "output_folder"
+                    ),
+                    "export" => matches!(
+                        key,
+                        "action"
+                            | "source"
+                            | "output"
+                            | "aac_bitrate_kbps"
+                            | "output_format"
+                            | "output_folder"
+                    ),
+                    _ => true,
                 };
                 if !keep {
                     continue;
@@ -1726,6 +1954,7 @@ impl App {
                 );
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
+            if value == "audio_waveform" { self.operation.fields.insert("action".into(), "analyze".into()); }
             self.operation.rows.clear();
             self.operation.job_page = 0;
             self.operation.queue_updates = None;
@@ -2766,6 +2995,7 @@ impl App {
                                     | "workload_scheduler"
                                     | "accel_kernels"
                                     | "codec_widgets"
+                                    | "audio_waveform"
                             )
                         {
                             CYAN
@@ -4017,5 +4247,98 @@ mod operation_tests {
             "{widget_lines:?}"
         );
         assert!(widget_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{widget_lines:?}");
+    }
+
+    #[test]
+    fn audio_waveform_panel_runs_and_formats_human_readable_lines() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("audio-waveform-ui");
+        let dir = &data.path;
+        let source = dir.join("tone.wav");
+        let samples: Vec<f32> = (0..48_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5)
+            .collect();
+        let track = crate::audio_mastering::Soundtrack::new(48_000, 1, samples);
+        crate::audio_mastering::write_wave(
+            &source,
+            &track,
+            crate::audio_mastering::WaveFormat::Pcm16,
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_waveform").unwrap();
+        assert_eq!(app.operation.field("action"), "analyze");
+        app.operation.source = source.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(report["operation"], "audio_waveform");
+        assert_eq!(report["action"], "analyze");
+        let (analyze_lines, label) = operation_result_lines(
+            "audio_waveform",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_waveform analyze formats human-readable lines");
+        assert_eq!(label, "Details");
+        assert!(analyze_lines[0].starts_with("Audio waveform"), "{analyze_lines:?}");
+        assert!(
+            analyze_lines.iter().any(|l| l.starts_with("Loudness:")),
+            "{analyze_lines:?}"
+        );
+        assert!(
+            analyze_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{analyze_lines:?}"
+        );
+
+        let m4a_out = dir.join("exported.m4a");
+        app.action("op:choice:action:export").unwrap();
+        app.action("op:choice:output_format:m4a").unwrap();
+        app.operation.output = m4a_out.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let exported: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(exported["codec"], "aac-lc");
+        assert!(m4a_out.exists());
+        let (export_lines, _) = operation_result_lines(
+            "audio_waveform",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_waveform export formats human-readable lines");
+        assert!(export_lines[0].contains("aac-lc"), "{export_lines:?}");
+        assert!(
+            export_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{export_lines:?}"
+        );
+
+        let mp3_out = dir.join("exported.mp3");
+        app.action("op:choice:output_format:mp3").unwrap();
+        app.operation.output = mp3_out.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let exported_mp3: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(exported_mp3["container"], "mp3");
+        assert_eq!(exported_mp3["codec"], "mp3");
+        assert!(mp3_out.exists());
+
+        // Switching back to analyze with output/output_format still populated in UI state
+        // must strip non-analyze fields cleanly and succeed under strict field validation.
+        app.action("op:choice:action:analyze").unwrap();
+        execute(&mut app, &mut canvas);
+        let reanalyzed: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(reanalyzed["action"], "analyze");
+
+        let (err_lines, _) = operation_result_lines(
+            "audio_waveform",
+            None,
+            "Error: The output must name a flac file",
+        )
+        .expect("audio_waveform error formats human-readable lines");
+        assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
     }
 }
