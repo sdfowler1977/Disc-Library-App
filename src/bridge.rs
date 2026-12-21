@@ -338,14 +338,20 @@ impl StudioState {
         crate::engine_cli::sync_memory_budget_settings()?;
         let budget = crate::memory_budget::capture_ring_budget(
             &crate::memory_budget::shared_policy(),
-            DEFAULT_BUDGET_BYTES,
+            u64::try_from(
+                limits
+                    .get_int("replay.budget_bytes")
+                    .map_err(|e| format!("replay.budget_bytes: {e}"))?,
+            )
+            .map_err(|_| "replay.budget_bytes: expected a whole number".to_owned())?,
         );
         let config = ReplayConfig::new(
             CaptureMode::Professional,
-            crate::replay_buffer::DEFAULT_RETENTION_MS,
+            u64::try_from(limits.get_int("replay.retention_ms").map_err(|e| format!("replay.retention_ms: {e}"))?)
+                .map_err(|_| "replay.retention_ms: expected a whole number".to_owned())?,
             budget,
         )
-        .unwrap_or_else(|_| ReplayConfig::default_for(CaptureMode::Professional));
+        .map_err(|e| e.to_string())?;
         let track_count = limits.get_int("studio.audio_tracks").unwrap() as u64;
         let mut settings = EngineSettings::load();
         let mut profile = load_profile();
@@ -4066,6 +4072,8 @@ impl State {
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
         crate::dazzle_studio_shell::validate_shipped_studio_shell()
             .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
+        crate::dazzle_hdr_replay_widgets::validate_shipped_declarations()
+            .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
         let c = Config::load();
         if !c.mcp {
             return Err("Enable MCP in Connections first".into());

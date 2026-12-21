@@ -1364,7 +1364,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             SettingValue::Int(30000),
             Rule::Positive,
             BOTH_MODES,
-            2,
+            1,
         ),
         descriptor(
             "replay.budget_bytes",
@@ -1374,7 +1374,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             SettingValue::Int(268435456),
             Rule::Positive,
             BOTH_MODES,
-            2,
+            1,
         ),
         // The keys the user presses.
         descriptor(
@@ -2506,6 +2506,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "memory_budget",
         "Runtime memory budget (status, configure, policy, reserve, ceiling, load, unload, touch; mode, ceiling_bytes, reserve_bytes, name, system_bytes, accelerator_bytes)",
+        r#"{}"#,
+    ),
+    (
+        "crash_safe_recover",
+        "Crash-safe MP4 recovery (finish the interrupted hybrid recordings at a path, then report what each holds)",
         r#"{}"#,
     ),
 ];
