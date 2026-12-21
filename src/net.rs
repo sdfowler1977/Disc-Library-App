@@ -164,7 +164,12 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
         if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
         if matches!(
             name.as_str(),
-            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+            "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "workload_scheduler"
+                | "accel_kernels"
+                | "layout_scaling"
         ) {
             continue;
         }
@@ -324,7 +329,12 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         }
         if matches!(
             k,
-            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+            "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "workload_scheduler"
+                | "accel_kernels"
+                | "layout_scaling"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
@@ -336,21 +346,37 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 .as_str()
                 .is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
             Some("integer") => {
-                if d.get("minimum").and_then(V::as_i64) == Some(0) {
-                    v.is_u64()
-                } else {
-                    v.is_i64() || v.is_u64()
-                }
+                let min_ok = match d.get("minimum").and_then(V::as_i64) {
+                    Some(0) => v.is_u64(),
+                    Some(min) => {
+                        v.as_i64().is_some_and(|n| n >= min)
+                            || (min >= 0 && v.as_u64().is_some_and(|n| n >= min as u64))
+                    }
+                    None => v.is_i64() || v.is_u64(),
+                };
+                let max_ok = match d.get("maximum").and_then(V::as_i64) {
+                    Some(max) => {
+                        v.as_i64().is_some_and(|n| n <= max)
+                            || (max >= 0 && v.as_u64().is_some_and(|n| n <= max as u64))
+                    }
+                    None => true,
+                };
+                min_ok && max_ok
             }
-            Some("number") => {
-                if d.get("exclusiveMinimum").and_then(V::as_f64) == Some(0.0) {
-                    v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
-                } else {
-                    v.as_f64().is_some_and(f64::is_finite)
-                }
-            }
+            Some("number") => v.as_f64().is_some_and(|n| {
+                n.is_finite()
+                    && d.get("exclusiveMinimum")
+                        .and_then(V::as_f64)
+                        .is_none_or(|min| n > min)
+                    && d.get("minimum").and_then(V::as_f64).is_none_or(|min| n >= min)
+                    && d.get("maximum").and_then(V::as_f64).is_none_or(|max| n <= max)
+            }),
             Some("boolean") => v.is_boolean(),
-            Some("array") => v.is_array(),
+            Some("array") => v.as_array().is_some_and(|items| {
+                d.get("minItems")
+                    .and_then(V::as_u64)
+                    .is_none_or(|min| items.len() >= min as usize)
+            }),
             Some("object") => v.is_object(),
             None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| types.iter().any(|kind| match kind.as_str() {
                 Some("string") => v.as_str().is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
@@ -369,6 +395,9 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 .as_array()
                 .is_some_and(|choices| !choices.contains(v))
         {
+            if d["enum"].is_array() {
+                return Err(format!("Invalid {key}: {v}"));
+            }
             return Err(format!("Invalid {key}"));
         }
     }
@@ -505,9 +534,11 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                     || matches!(
                         method,
                         "network_delivery"
-                            | "memory_budget" | "library_catalog"
+                            | "memory_budget"
+                            | "library_catalog"
                             | "workload_scheduler"
                             | "accel_kernels"
+                            | "layout_scaling"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,

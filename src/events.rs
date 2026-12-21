@@ -7,9 +7,17 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
     crate::dazzle_monitor_picker::validate_shipped_declaration()
         .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-    let win = start(snapshot.is_some());
+    crate::dazzle_scaling_widgets::validate_shipped_scaling_declarations()
+        .map_err(|e| format!("the shipped display scale widget declarations drifted: {e}"))?;
+    let startup_target = crate::engine_cli::gui_layout_target()?;
+    let win = start_scaled(
+        snapshot.is_some(),
+        startup_target.physical_width,
+        startup_target.physical_height,
+        startup_target.physical_margin,
+    );
     let mut a = App::try_new(win)?;
-    let mut c = Canvas::new(1200, 750);
+    let mut c = a.create_canvas();
     if let Some(p) = snapshot {
         a.drives = drives();
         if screen == "advanced-main" {
@@ -398,8 +406,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         if dirty || last.elapsed().as_secs() >= 3 {
             let r = get_client_rect(win);
             if r.r > 16 && r.b > 16 {
-                if c.w != r.r || c.h != r.b {
-                    c = Canvas::new(r.r, r.b)
+                let target = a.layout_target();
+                let desired_scale = target.effective_scale_for_client(r.r as u32, r.b as u32);
+                if c.w != r.r || c.h != r.b || (c.scale - desired_scale).abs() > 1e-4 {
+                    c = Canvas::new_scaled(r.r, r.b, desired_scale);
                 }
                 a.draw(&mut c);
                 c.show(win)
