@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::disc::R;
 use crate::drive_health::{condition_name, BinSeverity, CareArea, GapSeverity};
@@ -720,8 +720,11 @@ fn care_area_name(area: CareArea) -> &'static str {
 pub fn verify_delivery(a: &[String]) -> R<String> {
     crate::dazzle_drive_widgets::validate_declarations()?;
     let usage = "usage: --verify-delivery SOURCE DESTINATION [FILE-NAME]";
-    let source = a.first().ok_or(usage)?;
-    let destination = a.get(1).ok_or(usage)?;
+    if a.len() > 3 {
+        return Err(usage.into());
+    }
+    let source = a.first().ok_or_else(|| usage.to_owned())?;
+    let destination = a.get(1).ok_or_else(|| usage.to_owned())?;
     let source = Path::new(source);
     let destination = Path::new(destination);
     let file_name = match a.get(2) {
@@ -731,21 +734,14 @@ pub fn verify_delivery(a: &[String]) -> R<String> {
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or_else(|| format!("{}: the source names no file", source.display()))?,
     };
+    // The saved network delivery settings decide the chunk size, attempts,
+    // backoff and reserve, exactly as they do for --deliver-network.
+    let resolved = operation_input("network_delivery", r#"{"action":"deliver"}"#, false)?;
+    let options = delivery_options(&resolved)?;
     let mut surface = crate::dazzle_drive_widgets::NetworkDeliverySurface::new();
     let recover = json!({ "destination": destination.display().to_string() }).to_string();
     surface.run("recover", Some(&recover))?;
-    let deliver = json!({
-        "source": source.display().to_string(),
-        "destination": destination.display().to_string(),
-        "file_name": file_name,
-    })
-    .to_string();
-    surface.run("deliver", Some(&deliver))?;
-    let receipt = surface
-        .receipts()
-        .last()
-        .cloned()
-        .ok_or("The delivery surface kept no receipt.")?;
+    let receipt = surface.deliver(source, destination, &file_name, Some(options))?;
     let rows = surface.delivery_rows();
     let recoveries = surface.recovery_rows();
     let geometry = surface.geometry()?;
@@ -757,7 +753,84 @@ pub fn verify_delivery(a: &[String]) -> R<String> {
     for row in &recoveries {
         lines.push(format!("Recovery {}: {} - {}", row.job, row.action, row.note));
     }
-    Ok(json!({
+    let mut document = delivery_receipt_json(&receipt);
+    document["widget"] = json!({
+        "id": surface.declaration().id,
+        "file": crate::dazzle_drive_widgets::NETWORK_DELIVERY_WIDGET_FILE,
+        "contract": crate::dazzle_drive_widgets::NETWORK_DELIVERY_DATA_CONTRACT,
+        "commands": declared.iter().map(|(node, command)| json!({
+            "node": node,
+            "command": command,
+        })).collect::<Vec<_>>(),
+        "status_lines": surface.status_lines(),
+        "delivery_rows": rows.iter().map(|row| json!({
+            "job": row.job,
+            "destination": row.destination,
+            "kind": row.kind,
+            "size": row.size,
+            "digest": row.digest,
+            "chunks": row.chunks,
+            "attempts": row.attempts,
+            "resumed": row.resumed,
+        })).collect::<Vec<_>>(),
+        "recovery_rows": recoveries.iter().map(|row| json!({
+            "job": row.job,
+            "action": row.action,
+            "note": row.note,
+        })).collect::<Vec<_>>(),
+        "recovery_outcomes": surface.recoveries().len(),
+        "geometry": {
+            "row_height_dip": geometry.row_height_dip,
+            "gap_dip": geometry.gap_dip,
+        },
+        "lines": lines,
+    });
+    Ok(document.to_string())
+}
+
+/// Deliver one file to a network or local destination folder and prove it.
+///
+/// `--deliver-network SOURCE DESTINATION [FILE-NAME]` copies the source into
+/// the destination folder through the delivery engine: the bytes are staged
+/// in chunks inside the destination volume, hashed as they are written,
+/// verified against the source digest, moved into place by an atomic
+/// no-replace rename and read back once more. The answer carries the
+/// receipt, the kind of destination the folder is and the share root it
+/// resolves to.
+pub fn deliver_network(a: &[String]) -> R<String> {
+    let usage = "usage: --deliver-network SOURCE DESTINATION [FILE-NAME]";
+    let receipt = deliver_to(a, usage)?;
+    Ok(delivery_receipt_json(&receipt).to_string())
+}
+
+/// Delivers the source named by the arguments and returns the receipt.
+fn deliver_to(
+    a: &[String],
+    usage: &str,
+) -> R<crate::network_delivery::DeliveryReceipt> {
+    if a.len() > 3 {
+        return Err(usage.into());
+    }
+    let source = a.first().ok_or_else(|| usage.to_owned())?;
+    let destination = a.get(1).ok_or_else(|| usage.to_owned())?;
+    let source = Path::new(source);
+    let destination = Path::new(destination);
+    let file_name = match a.get(2) {
+        Some(name) => name.clone(),
+        None => source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("{}: the source names no file", source.display()))?,
+    };
+    let resolved = operation_input("network_delivery", r#"{"action":"deliver"}"#, false)?;
+    let options = delivery_options(&resolved)?;
+    let engine = crate::network_delivery::Delivery::new(options);
+    engine.deliver(source, destination, &file_name)
+}
+
+/// The receipt of one delivery as the CLI reports it.
+fn delivery_receipt_json(receipt: &crate::network_delivery::DeliveryReceipt) -> Value {
+    json!({
         "verified": true,
         "job": receipt.job,
         "source": receipt.source,
@@ -801,7 +874,527 @@ pub fn verify_delivery(a: &[String]) -> R<String> {
             "lines": lines,
         },
     })
-    .to_string())
+}
+
+// ---------------------------------------------------------------------------
+// the delivery target and the memory budget
+// ---------------------------------------------------------------------------
+
+/// Verify a delivery target and prove the bytes it holds.
+///
+/// `--verify-network-target DIRECTORY` reads the target back: the files the
+/// delivery journal names are hashed against the digest the delivery
+/// recorded, and every other file in the target is hashed and reported as
+/// untracked. The answer names the kind of destination the folder is, the
+/// share root it resolves to, the filesystem type of the mount holding it
+/// and the free bytes on that volume.
+pub fn verify_network_target(a: &[String]) -> R<String> {
+    let usage = "usage: --verify-network-target DIRECTORY";
+    let root = a.first().ok_or_else(|| usage.to_owned())?;
+    if a.get(1).is_some() {
+        return Err(usage.into());
+    }
+    let report = crate::network_delivery::verify_target(Path::new(root))?;
+    Ok(target_report_json(&report).to_string())
+}
+
+/// The report of one target verification as the CLI reports it.
+fn target_report_json(report: &crate::network_delivery::TargetReport) -> Value {
+    json!({
+        "root": report.root,
+        "kind": report.kind,
+        "network_root": report.network_root,
+        "fstype": report.fstype,
+        "free_bytes": report.free_bytes,
+        "verified": report.verified,
+        "failed": report.failed,
+        "untracked": report.untracked,
+        "files": report.files.iter().map(|file| json!({
+            "name": file.name,
+            "size": file.size,
+            "digest": file.digest,
+            "job": file.job,
+            "verified": file.verified,
+            "note": file.note,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Report the memory budget in force and the residency under it.
+///
+/// `--memory-budget-status` answers with the resource mode, the resident
+/// system-memory ceiling and where it comes from, the reservation, the
+/// measured capacities the budget was derived from, the residency and
+/// headroom under it, and the modules the program holds.
+pub fn memory_budget_status(a: &[String]) -> R<String> {
+    let usage = "usage: --memory-budget-status";
+    if a.first().is_some_and(|value| !value.starts_with("--")) {
+        return Err(usage.into());
+    }
+    sync_memory_budget_settings()?;
+    Ok(memory_budget_json(&crate::memory_budget::shared_status()).to_string())
+}
+
+/// The telemetry of one memory budget as the CLI reports it.
+pub fn memory_budget_json(status: &crate::memory_budget::BudgetStatus) -> Value {
+    json!({
+        "mode": status.mode.label(),
+        "ceiling": status.ceiling.label(),
+        "ceiling_source": match status.ceiling_source {
+            crate::memory_budget::CeilingSource::Auto => "auto",
+            crate::memory_budget::CeilingSource::Configured => "configured",
+        },
+        "ceiling_bytes": status.ceiling.bytes(),
+        "reserve_bytes": status.reserve,
+        "system_ceiling": status.system_ceiling,
+        "accelerator_ceiling": status.accelerator_ceiling,
+        "combined_ceiling": status.combined_ceiling,
+        "measured": {
+            "system_total": status.measured_system_total,
+            "system_available": status.measured_system_available,
+            "accelerator_total": status.measured_accelerator_total,
+            "accelerator_available": status.measured_accelerator_available,
+            "unified": status.unified,
+        },
+        "resident_system": status.resident_system,
+        "resident_accelerator": status.resident_accelerator,
+        "resident_total": status.resident_total,
+        "headroom_system": status.headroom_system,
+        "headroom_accelerator": status.headroom_accelerator,
+        "over_budget": status.over_budget,
+        "modules": status.modules.iter().map(|module| json!({
+            "name": module.name,
+            "system_bytes": module.system_bytes,
+            "accelerator_bytes": module.accelerator_bytes,
+        })).collect::<Vec<_>>(),
+        "last_load": status.last_load.as_ref().map(|report| json!({
+            "name": report.name,
+            "resident_system": report.resident_system,
+            "resident_accelerator": report.resident_accelerator,
+            "headroom_system": report.headroom_system,
+            "headroom_accelerator": report.headroom_accelerator,
+            "evicted": report.evicted,
+        })),
+        "last_mode": status.last_mode.as_ref().map(|report| json!({
+            "mode": report.mode.label(),
+            "resident_system": report.resident_system,
+            "resident_accelerator": report.resident_accelerator,
+            "ceiling_system": report.ceiling_system,
+            "ceiling_accelerator": report.ceiling_accelerator,
+            "evicted": report.evicted,
+        })),
+    })
+}
+
+/// The network delivery operation: deliver a file to a destination folder,
+/// verify the bytes a target holds, or recover the jobs an interrupted
+/// delivery left behind.
+fn network_delivery_operation(input: &Value) -> R<Value> {
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("deliver");
+    match action {
+        "deliver" => {
+            let source = input
+                .get("source")
+                .and_then(Value::as_str)
+                .ok_or("The delivery names no source file")?;
+            let destination = input
+                .get("output")
+                .and_then(Value::as_str)
+                .ok_or("The delivery names no destination folder")?;
+            let file_name = input
+                .get("file_name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    Path::new(source)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                });
+            let receipt = crate::network_delivery::Delivery::new(delivery_options(input)?).deliver(
+                Path::new(source),
+                Path::new(destination),
+                &file_name,
+            )?;
+            Ok(delivery_receipt_json(&receipt))
+        }
+        "verify" => {
+            let target = input
+                .get("output")
+                .and_then(Value::as_str)
+                .ok_or("The verification names no target folder")?;
+            let report = crate::network_delivery::verify_target(Path::new(target))?;
+            Ok(target_report_json(&report))
+        }
+        "recover" => {
+            let target = input
+                .get("output")
+                .and_then(Value::as_str)
+                .ok_or("The recovery names no destination folder")?;
+            let outcomes =
+                crate::network_delivery::Delivery::new(delivery_options(input)?)
+                    .recover(Path::new(target))?;
+            Ok(json!({
+                "jobs": outcomes.iter().map(|outcome| json!({
+                    "job": outcome.job,
+                    "action": outcome.action.label(),
+                    "note": outcome.note,
+                })).collect::<Vec<_>>(),
+            }))
+        }
+        other => Err(format!("Unknown network delivery action {other}")),
+    }
+}
+
+/// The delivery options a request names, over the shipped defaults.
+fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions> {
+    let uint = |name: &str| -> R<Option<u64>> {
+        match input.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| format!("The delivery {name} must be a whole number")),
+        }
+    };
+    let mut options = crate::network_delivery::DeliveryOptions::default();
+    if let Some(chunk) = uint("chunk_bytes")? {
+        if chunk == 0 {
+            return Err("The delivery chunk_bytes must be at least one".into());
+        }
+        options.chunk_bytes = usize::try_from(chunk)
+            .map_err(|_| "The delivery chunk_bytes does not fit this host".to_owned())?;
+    }
+    if let Some(attempts) = uint("max_attempts")? {
+        if attempts == 0 {
+            return Err("The delivery max_attempts must be at least one".into());
+        }
+        options.max_attempts = u32::try_from(attempts)
+            .map_err(|_| "The delivery max_attempts does not fit a count".to_owned())?;
+    }
+    if let Some(backoff) = uint("retry_backoff_ms")? {
+        options.retry_base = Duration::from_millis(backoff);
+    }
+    if let Some(reserve) = uint("reserve_bytes")? {
+        options.space.reserve_bytes = reserve;
+    }
+    Ok(options)
+}
+
+/// Applies the saved and environment memory budget preferences to the
+/// running budget when they changed since the last apply. Unchanged
+/// preferences are not re-applied, so a mode configured through the served
+/// operation stays in force until the saved settings themselves change.
+fn sync_memory_budget_settings() -> R<()> {
+    use crate::settings_registry::{parse_text_value, Origin};
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let settings = runtime_settings()?;
+    let mut signature = String::new();
+    let mut mode = None;
+    let mut ceiling = None;
+    let mut reserve = None;
+    for key in [
+        "memory_budget.mode",
+        "memory_budget.ceiling_bytes",
+        "memory_budget.reserve_bytes",
+    ] {
+        let descriptor = settings
+            .descriptor(key)
+            .ok_or_else(|| format!("Unknown setting {key}"))?;
+        let value = match crate::overrides::studio_environment(key)? {
+            Some((variable, raw)) => {
+                let value = parse_text_value(descriptor.kind, &raw)
+                    .map_err(|e| format!("{variable}: {e}"))?;
+                descriptor
+                    .rule
+                    .check(descriptor.kind, &value)
+                    .map_err(|e| format!("{variable}: {e}"))?;
+                signature.push_str(&format!("{key}={variable}={raw};"));
+                Some(value)
+            }
+            None => {
+                let (saved, origin) = settings
+                    .get_with_origin(key)
+                    .map_err(|e| e.to_string())?;
+                if origin == Origin::BuiltInDefault {
+                    None
+                } else {
+                    signature.push_str(&format!("{key}={};", saved.to_json()));
+                    Some(saved)
+                }
+            }
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        match key {
+            "memory_budget.mode" => {
+                let name = value
+                    .as_text()
+                    .ok_or("memory_budget.mode must name a resource mode")?;
+                mode = Some(
+                    crate::memory_budget::ResourceMode::parse(name)
+                        .ok_or_else(|| format!("Unknown memory budget mode {name}"))?,
+                );
+            }
+            "memory_budget.ceiling_bytes" => {
+                let bytes = value
+                    .as_int()
+                    .ok_or("memory_budget.ceiling_bytes must be a whole number of bytes")?;
+                ceiling = Some(if bytes == 0 {
+                    crate::memory_budget::Ceiling::Auto
+                } else if bytes > 0 {
+                    crate::memory_budget::Ceiling::Bytes(bytes as u64)
+                } else {
+                    return Err("memory_budget.ceiling_bytes cannot be negative".into());
+                });
+            }
+            _ => {
+                let bytes = value
+                    .as_int()
+                    .ok_or("memory_budget.reserve_bytes must be a whole number of bytes")?;
+                reserve = Some(
+                    u64::try_from(bytes)
+                        .map_err(|_| "memory_budget.reserve_bytes cannot be negative".to_owned())?,
+                );
+            }
+        }
+    }
+    if signature.is_empty() {
+        return Ok(());
+    }
+    let mut last = LAST
+        .lock()
+        .map_err(|_| "The memory budget settings lock is poisoned".to_owned())?;
+    if last.as_deref() == Some(signature.as_str()) {
+        return Ok(());
+    }
+    let mut config = crate::memory_budget::shared_config();
+    if let Some(mode) = mode {
+        config.mode = mode;
+    }
+    if let Some(ceiling) = ceiling {
+        config.ceiling = ceiling;
+    }
+    if let Some(reserve) = reserve {
+        config.reserve = Some(reserve);
+    }
+    crate::memory_budget::apply_shared_config(config);
+    *last = Some(signature);
+    Ok(())
+}
+
+/// The memory budget operation: report the budget in force, configure the
+/// mode, the ceiling and the reservation, or drive the residency the running
+/// program keeps.
+fn memory_budget_operation(input: &Value) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("status");
+    match action {
+        "status" => Ok(memory_budget_json(&crate::memory_budget::shared_status())),
+        "configure" => {
+            let config = budget_config(input)?;
+            let source = match config.ceiling_source() {
+                crate::memory_budget::CeilingSource::Auto => "auto",
+                crate::memory_budget::CeilingSource::Configured => "configured",
+            };
+            let report = crate::memory_budget::apply_shared_config(config);
+            Ok(json!({
+                "mode": report.mode.label(),
+                "ceiling_source": source,
+                "evicted": report.evicted,
+                "resident_system": report.resident_system,
+                "resident_accelerator": report.resident_accelerator,
+                "ceiling_system": report.ceiling_system,
+                "ceiling_accelerator": report.ceiling_accelerator,
+                "status": memory_budget_json(&crate::memory_budget::shared_status()),
+            }))
+        }
+        "policy" => {
+            let mode = budget_mode(input)?;
+            Ok(memory_budget_policy_json(&crate::memory_budget::policy_for(mode)))
+        }
+        "reserve" => {
+            let reserve = input
+                .get("reserve_bytes")
+                .and_then(Value::as_u64)
+                .ok_or("The reservation names no byte count")?;
+            let report = crate::memory_budget::set_shared_reserve(reserve);
+            Ok(json!({
+                "mode": report.mode.label(),
+                "evicted": report.evicted,
+                "resident_system": report.resident_system,
+                "resident_accelerator": report.resident_accelerator,
+                "ceiling_system": report.ceiling_system,
+                "ceiling_accelerator": report.ceiling_accelerator,
+                "status": memory_budget_json(&crate::memory_budget::shared_status()),
+            }))
+        }
+        "ceiling" => {
+            let ceiling = budget_ceiling(input)?;
+            let report = crate::memory_budget::set_shared_ceiling(ceiling);
+            Ok(json!({
+                "mode": report.mode.label(),
+                "evicted": report.evicted,
+                "resident_system": report.resident_system,
+                "resident_accelerator": report.resident_accelerator,
+                "ceiling_system": report.ceiling_system,
+                "ceiling_accelerator": report.ceiling_accelerator,
+                "status": memory_budget_json(&crate::memory_budget::shared_status()),
+            }))
+        }
+        "load" => {
+            let name = input
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("The load names no module")?;
+            let system_bytes = match input.get("system_bytes") {
+                None | Some(Value::Null) => 0,
+                Some(value) => value
+                    .as_u64()
+                    .ok_or("The module system_bytes must be a whole number of bytes")?,
+            };
+            let accelerator_bytes = match input.get("accelerator_bytes") {
+                None | Some(Value::Null) => 0,
+                Some(value) => value
+                    .as_u64()
+                    .ok_or("The module accelerator_bytes must be a whole number of bytes")?,
+            };
+            match crate::memory_budget::load_shared(name, system_bytes, accelerator_bytes) {
+                Ok(report) => Ok(json!({
+                    "name": report.name,
+                    "resident_system": report.resident_system,
+                    "resident_accelerator": report.resident_accelerator,
+                    "headroom_system": report.headroom_system,
+                    "headroom_accelerator": report.headroom_accelerator,
+                    "evicted": report.evicted,
+                    "status": memory_budget_json(&crate::memory_budget::shared_status()),
+                })),
+                Err(failure) => Err(json!({
+                    "error": "the module does not fit the budget",
+                    "name": failure.name,
+                    "system_bytes": failure.system_bytes,
+                    "accelerator_bytes": failure.accelerator_bytes,
+                    "binding": format!("{:?}", failure.binding).to_lowercase(),
+                    "ceiling": failure.ceiling,
+                    "resident": failure.resident,
+                    "evicted": failure.evicted,
+                })
+                .to_string()),
+            }
+        }
+        "unload" => {
+            let name = input
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("The release names no module")?;
+            let released = crate::memory_budget::unload_shared(name);
+            Ok(json!({
+                "name": name,
+                "released": released,
+                "status": memory_budget_json(&crate::memory_budget::shared_status()),
+            }))
+        }
+        "touch" => {
+            let name = input
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("The touch names no module")?;
+            let resident = crate::memory_budget::touch_shared(name);
+            Ok(json!({
+                "name": name,
+                "resident": resident,
+                "status": memory_budget_json(&crate::memory_budget::shared_status()),
+            }))
+        }
+        other => Err(format!("Unknown memory budget action {other}")),
+    }
+}
+
+/// The telemetry of one effective budget policy.
+pub fn memory_budget_policy_json(policy: &crate::memory_budget::BudgetPolicy) -> Value {
+    let capacity = policy.effective_capacity();
+    json!({
+        "mode": policy.mode.label(),
+        "ceiling": policy.ceiling.label(),
+        "ceiling_bytes": policy.ceiling.bytes(),
+        "ceiling_source": match policy.ceiling_source() {
+            crate::memory_budget::CeilingSource::Auto => "auto",
+            crate::memory_budget::CeilingSource::Configured => "configured",
+        },
+        "bounded": policy.bounded(),
+        "reserve_bytes": policy.reserve,
+        "system_ceiling": policy.system_ceiling(),
+        "accelerator_ceiling": policy.accelerator_ceiling(),
+        "combined_ceiling": policy.combined_ceiling(),
+        "measured": {
+            "system_total": policy.capacity.system_total,
+            "system_available": policy.capacity.system_available,
+            "accelerator_total": policy.capacity.accelerator_total,
+            "accelerator_available": policy.capacity.accelerator_available,
+            "unified": policy.capacity.unified,
+        },
+        "effective": {
+            "system_total": capacity.system_total,
+            "system_available": capacity.system_available,
+            "accelerator_total": capacity.accelerator_total,
+            "accelerator_available": capacity.accelerator_available,
+            "unified": capacity.unified,
+        },
+    })
+}
+
+/// The resource mode a request names, over the mode in force.
+fn budget_mode(input: &Value) -> R<crate::memory_budget::ResourceMode> {
+    match input.get("mode").and_then(Value::as_str) {
+        Some(mode) => crate::memory_budget::ResourceMode::parse(mode)
+            .ok_or_else(|| format!("Unknown memory budget mode {mode}")),
+        None => Ok(crate::memory_budget::shared_config().mode),
+    }
+}
+
+/// The ceiling a request names: a byte count is the budget exactly, zero
+/// follows the host's measured memory, and a null ceiling removes the limit.
+fn budget_ceiling(input: &Value) -> R<crate::memory_budget::Ceiling> {
+    match input.get("ceiling_bytes") {
+        Some(Value::Null) => Ok(crate::memory_budget::Ceiling::Uncapped),
+        Some(Value::Number(number)) => {
+            let bytes = number
+                .as_u64()
+                .ok_or("The memory ceiling must be a whole number of bytes")?;
+            Ok(if bytes == 0 {
+                crate::memory_budget::Ceiling::Auto
+            } else {
+                crate::memory_budget::Ceiling::Bytes(bytes)
+            })
+        }
+        Some(_) => Err("The memory ceiling must be a whole number of bytes".into()),
+        None => Ok(crate::memory_budget::shared_config().ceiling),
+    }
+}
+
+/// The budget configuration a request names. A ceiling of zero follows the
+/// host's measured memory, a ceiling of bytes is the budget exactly, and a
+/// null ceiling removes the limit entirely.
+fn budget_config(input: &Value) -> R<crate::memory_budget::BudgetConfig> {
+    let mut config = crate::memory_budget::shared_config();
+    config.mode = budget_mode(input)?;
+    config.ceiling = budget_ceiling(input)?;
+    if let Some(value) = input.get("reserve_bytes") {
+        if !value.is_null() {
+            let reserve = value
+                .as_u64()
+                .ok_or("The memory reservation must be a whole number of bytes")?;
+            config.reserve = Some(reserve);
+        }
+    }
+    Ok(config)
 }
 
 // ---------------------------------------------------------------------------
@@ -3327,7 +3920,7 @@ pub fn help() -> String {
 --render-queue cancel   '{"id":1}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -3350,7 +3943,10 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         [action, body] => (action, body.as_str()),
         _ => return Err("Expected an operation and a JSON object".into()),
     };
-    if !matches!(name, "transport_srt" | "render_queue") {
+    if !matches!(
+        name,
+        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+    ) {
         return Err("Expected a JSON object".into());
     }
     let mut values: serde_json::Map<String, Value> =
@@ -3564,6 +4160,8 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "network_delivery" => Some("network_delivery."),
+        "memory_budget" => Some("memory_budget."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -3634,6 +4232,8 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "drive_health" => drive_health_operation(&x),
         "drive_watch" => drive_watch_operation(&x),
         "disc_identify" => disc_identify_operation(&x),
+        "network_delivery" => network_delivery_operation(&x),
+        "memory_budget" => memory_budget_operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
