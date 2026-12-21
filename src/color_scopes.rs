@@ -43,6 +43,35 @@
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+#[path = "color_scopes_media.rs"]
+mod media;
+
+/// Frame or timestamp selector when reading a multi-frame video container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoSelection {
+    /// Selects the first presentation frame (index 0).
+    Default,
+    /// Selects an explicit zero-based presentation frame index.
+    Frame(usize),
+    /// Selects the frame active at the given presentation timestamp in nanoseconds.
+    TimestampNs(u64),
+}
+
+/// Decoded 16-bit picture frame and container timing metadata from a source.
+pub struct VideoSourceFrame {
+    pub frame: Frame,
+    pub format: &'static str,
+    pub total_frames: usize,
+    pub selected_frame: usize,
+    pub timestamp_ms: u64,
+}
+
+/// Pure-Rust in-process video decoder callback registered by the binary crate.
+pub type VideoDecoderFn = fn(&Path, VideoSelection) -> R<VideoSourceFrame>;
+
+pub(crate) static VIDEO_DECODER: OnceLock<VideoDecoderFn> = OnceLock::new();
 
 /// The result of an operation that can fail.
 pub type R<T> = Result<T, String>;
@@ -2312,11 +2341,14 @@ const HISTOGRAM_BINS: usize = 256;
 const EXPORTED_TABLE_EDGE: usize = 33;
 
 /// Every field a request may carry across all actions.
-const FIELDS: [&str; 23] = [
+const FIELDS: [&str; 26] = [
     "action",
     "source",
     "output",
     "report",
+    "frame",
+    "timestamp_ms",
+    "timestamp_seconds",
     "lut",
     "lut_edge",
     "lut_intensity",
@@ -2339,10 +2371,14 @@ const FIELDS: [&str; 23] = [
 ];
 
 /// Exact fields accepted by the `measure` action.
-const MEASURE_FIELDS: [&str; 7] = [
+const MEASURE_FIELDS: [&str; 11] = [
     "action",
     "source",
+    "output",
     "report",
+    "frame",
+    "timestamp_ms",
+    "timestamp_seconds",
     "workers",
     "scopes",
     "vectorscope_cells",
@@ -2350,11 +2386,14 @@ const MEASURE_FIELDS: [&str; 7] = [
 ];
 
 /// Exact fields accepted by the `grade` action.
-const GRADE_FIELDS: [&str; 19] = [
+const GRADE_FIELDS: [&str; 22] = [
     "action",
     "source",
     "output",
     "report",
+    "frame",
+    "timestamp_ms",
+    "timestamp_seconds",
     "lut",
     "lut_intensity",
     "workers",
@@ -2416,7 +2455,16 @@ const DEFAULT_FIELDS: [&str; 18] = [
 ];
 
 /// Request-specific fields that must never be persisted as saved defaults.
-const REQUEST_ONLY_DEFAULT_FIELDS: [&str; 5] = ["action", "source", "output", "report", "lut"];
+const REQUEST_ONLY_DEFAULT_FIELDS: [&str; 8] = [
+    "action",
+    "source",
+    "output",
+    "report",
+    "lut",
+    "frame",
+    "timestamp_ms",
+    "timestamp_seconds",
+];
 
 /// Exact fields allowed on one curve point entry.
 const CURVE_POINT_FIELDS: [&str; 3] = ["channel", "position", "value"];
@@ -2483,11 +2531,13 @@ pub fn validate_request(input: &Value) -> R<String> {
     )?;
 
     let _ = validate_workers(input)?;
-    let _ = write_path_of(input, "report")?;
+    let _ = report_output_path_of(input)?;
 
     match action.as_str() {
         "measure" => {
             let _ = path_of(input, "source")?;
+            let _ = scope_output_path_of(input)?;
+            let _ = validate_video_selection(input)?;
             let _ = scopes_of(input)?;
             validate_vectorscope_cells(input)?;
             validate_histogram_bins(input)?;
@@ -2497,6 +2547,7 @@ pub fn validate_request(input: &Value) -> R<String> {
             if let Some(output) = write_path_of(input, "output")? {
                 validate_picture_output_path(&output)?;
             }
+            let _ = validate_video_selection(input)?;
             let _ = path_of(input, "lut")?;
             validate_lut_intensity(input)?;
             validate_grading_controls(input)?;
@@ -2647,48 +2698,136 @@ fn required_write_path(input: &Value, key: &str) -> R<PathBuf> {
     write_path_of(input, key)?.ok_or_else(|| format!("The request carries no {key}"))
 }
 
-/// Enforces an exact case-insensitive file extension on a destination path
-/// before any file is created or written.
-fn require_output_extension(path: &Path, expected: &str, format_description: &str) -> R<()> {
+/// Enforces one of `allowed` case-insensitive file extensions on a destination
+/// path before any file is created or written, returning the matched lowercase
+/// extension name from `allowed`.
+fn require_named_extensions<'a>(
+    path: &Path,
+    key: &str,
+    allowed: &[&'a str],
+    format_description: &str,
+) -> R<&'a str> {
+    let expected_list = allowed
+        .iter()
+        .map(|ext| format!(".{ext}"))
+        .collect::<Vec<_>>()
+        .join(" or ");
     let raw = path.as_os_str().to_string_lossy();
     if raw.ends_with(['/', '\\']) {
         return Err(format!(
-            "output at {} names a directory rather than a .{expected} file",
+            "{key} at {} names a directory rather than a {expected_list} file",
             path.display()
         ));
     }
     match path.extension() {
-        Some(ext)
-            if ext
-                .to_str()
-                .is_some_and(|text| text.eq_ignore_ascii_case(expected)) =>
-        {
-            Ok(())
+        Some(ext) => {
+            if let Some(text) = ext.to_str() {
+                for &candidate in allowed {
+                    if text.eq_ignore_ascii_case(candidate) {
+                        return Ok(candidate);
+                    }
+                }
+            }
+            if !ext.is_empty() {
+                Err(format!(
+                    "{key} at {} has unsupported extension '.{}'; {format_description} require a {expected_list} {key} path",
+                    path.display(),
+                    ext.to_string_lossy()
+                ))
+            } else {
+                Err(format!(
+                    "{key} at {} has no {expected_list} file extension; {format_description} require a {expected_list} {key} path",
+                    path.display()
+                ))
+            }
         }
-        Some(ext) if !ext.is_empty() => Err(format!(
-            "output at {} has unsupported extension '.{}'; {format_description} require a .{expected} output path",
-            path.display(),
-            ext.to_string_lossy()
-        )),
-        _ => Err(format!(
-            "output at {} has no .{expected} file extension; {format_description} require a .{expected} output path",
+        None => Err(format!(
+            "{key} at {} has no {expected_list} file extension; {format_description} require a {expected_list} {key} path",
             path.display()
         )),
     }
 }
 
-/// Refuses parent-directory traversal and enforces `.ppm` (case-insensitive)
-/// on a graded picture destination path.
-fn validate_picture_output_path(path: &Path) -> R<()> {
+/// Refuses to overwrite any existing regular file, directory, or symlink
+/// (including broken symlinks) by inspecting `symlink_metadata` directly.
+fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(format!(
+            "The {key} at {} already exists; existing files and symlinks are never overwritten",
+            path.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "The {key} destination at {} could not be created: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// Refuses parent-directory traversal and enforces `.ppm`, `.png`, `.bmp`,
+/// `.jpg`, or `.jpeg` (case-insensitive) on a graded picture destination path.
+fn validate_picture_output_path(path: &Path) -> R<&'static str> {
     refuse_parent_traversal(path, "output")?;
-    require_output_extension(path, "ppm", "graded pictures are written as P6 PPM bytes and")
+    require_named_extensions(
+        path,
+        "output",
+        &["ppm", "png", "bmp", "jpg", "jpeg"],
+        "graded pictures",
+    )
+}
+
+/// Refuses parent-directory traversal and enforces `.png` or `.ppm`
+/// (case-insensitive) on a rendered scope image destination path.
+fn validate_scope_output_path(path: &Path) -> R<&'static str> {
+    refuse_parent_traversal(path, "output")?;
+    require_named_extensions(
+        path,
+        "output",
+        &["png", "ppm"],
+        "rendered scope images",
+    )
 }
 
 /// Refuses parent-directory traversal and enforces `.cube` (case-insensitive)
 /// on an exported Cube LUT destination path.
 fn validate_cube_output_path(path: &Path) -> R<()> {
     refuse_parent_traversal(path, "output")?;
-    require_output_extension(path, "cube", "exported LUT tables are written in Cube format and")
+    let _ = require_named_extensions(
+        path,
+        "output",
+        &["cube"],
+        "exported LUT tables are written in Cube format and",
+    )?;
+    Ok(())
+}
+
+/// Refuses parent-directory traversal and enforces `.json` (case-insensitive)
+/// on a JSON report destination path (R5 anti-spoofing).
+fn validate_report_output_path(path: &Path) -> R<()> {
+    refuse_parent_traversal(path, "report")?;
+    let _ = require_named_extensions(
+        path,
+        "report",
+        &["json"],
+        "JSON operation reports",
+    )?;
+    Ok(())
+}
+
+fn scope_output_path_of(input: &Value) -> R<Option<PathBuf>> {
+    let Some(path) = write_path_of(input, "output")? else {
+        return Ok(None);
+    };
+    let _ = validate_scope_output_path(&path)?;
+    Ok(Some(path))
+}
+
+fn report_output_path_of(input: &Value) -> R<Option<PathBuf>> {
+    let Some(path) = write_path_of(input, "report")? else {
+        return Ok(None);
+    };
+    validate_report_output_path(&path)?;
+    Ok(Some(path))
 }
 
 /// The finite number a request carries for a field, when it carries one.
@@ -2725,6 +2864,51 @@ fn count_of(input: &Value, key: &str) -> R<Option<usize>> {
         }
         Some(value) => Err(format!("{key} carries {value}, which is not a whole count")),
     }
+}
+
+fn validate_video_selection(input: &Value) -> R<VideoSelection> {
+    let frame = count_of(input, "frame")?;
+    let ts_ms = count_of(input, "timestamp_ms")?;
+    let ts_sec = number_of(input, "timestamp_seconds")?;
+    if let Some(sec) = ts_sec {
+        if sec < 0.0 {
+            return Err(format!(
+                "timestamp_seconds carries {sec}, which cannot be negative"
+            ));
+        }
+        if sec * 1_000_000_000.0 > u64::MAX as f64 {
+            return Err(format!(
+                "timestamp_seconds carries {sec}, which exceeds supported timestamp range"
+            ));
+        }
+    }
+    let provided = usize::from(frame.is_some())
+        + usize::from(ts_ms.is_some())
+        + usize::from(ts_sec.is_some());
+    if provided > 1 {
+        return Err(
+            "Provide at most one of frame, timestamp_ms, or timestamp_seconds in a single request"
+                .into(),
+        );
+    }
+    if let Some(index) = frame {
+        return Ok(VideoSelection::Frame(index));
+    }
+    if let Some(ms) = ts_ms {
+        let ns = u64::try_from(ms)
+            .ok()
+            .and_then(|m| m.checked_mul(1_000_000))
+            .ok_or_else(|| {
+                format!("timestamp_ms carries {ms}, which exceeds supported timestamp range")
+            })?;
+        return Ok(VideoSelection::TimestampNs(ns));
+    }
+    if let Some(sec) = ts_sec {
+        return Ok(VideoSelection::TimestampNs(
+            (sec * 1_000_000_000.0).round() as u64,
+        ));
+    }
+    Ok(VideoSelection::Default)
 }
 
 fn validate_workers(input: &Value) -> R<usize> {
@@ -3141,137 +3325,169 @@ fn blend(source: &Frame, mapped: &Frame, intensity: f64) -> Frame {
     }
 }
 
-/// Reads a picture from a file in the plain sample format.
-///
-/// The reader takes the format the product's own pictures travel in: the
-/// magic number, the width, the height, the eight bit peak, one whitespace
-/// character and then the samples themselves, red first at every pixel. A
-/// comment line in the header is passed over.
-fn read_picture(path: &Path) -> R<Frame> {
-    let file_len = std::fs::metadata(path)
-        .map_err(|error| format!("The picture at {} could not be read: {error}", path.display()))?
-        .len();
+/// Decodes still-picture bytes (PNG, JPEG, BMP, or P6 PPM) into a 16-bit
+/// [`Frame`] and canonical format tag.
+pub(crate) fn decode_still_picture(path: &Path, bytes: &[u8]) -> R<(Frame, &'static str)> {
+    if bytes.starts_with(b"\x89PNG") {
+        return Ok((media::decode_png(path, bytes)?, "png"));
+    }
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return Ok((media::decode_jpeg(path, bytes)?, "jpeg"));
+    }
+    if let Some(decoded) = media::decode_still_bytes(path, bytes)? {
+        return Ok(decoded);
+    }
+    Err(format!(
+        "The picture at {} has a truncated or unrecognized PNG, JPEG, BMP, or P6 PPM header",
+        path.display()
+    ))
+}
+
+/// Reads a still picture (PNG, JPEG, BMP, or P6 PPM) or a selected frame from
+/// a real video container (MP4, MOV, MKV, AVI, MPEG-2) in pure Rust.
+fn read_source(path: &Path, selection: VideoSelection) -> R<VideoSourceFrame> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).map_err(|error| {
+        format!("The picture at {} could not be read: {error}", path.display())
+    })?;
+    if meta.is_dir() {
+        return Err(format!(
+            "The source at {} names a directory rather than a picture or video file",
+            path.display()
+        ));
+    }
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Err(format!("The source at {} is empty (0 bytes)", path.display()));
+    }
+
+    let mut head = [0u8; 64];
+    let head_len = {
+        let mut f = std::fs::File::open(path).map_err(|error| {
+            format!("The picture at {} could not be read: {error}", path.display())
+        })?;
+        f.read(&mut head).map_err(|error| {
+            format!("The picture at {} could not be read: {error}", path.display())
+        })?
+    };
+    let probe = &head[..head_len];
+
+    let is_still_header = probe.starts_with(b"\x89PNG")
+        || probe.starts_with(&[0xFF, 0xD8])
+        || (probe.len() >= 18
+            && &probe[0..2] == b"BM"
+            && matches!(
+                u32::from_le_bytes([probe[14], probe[15], probe[16], probe[17]]),
+                12 | 40 | 52 | 56 | 108 | 124
+            ))
+        || (probe.len() >= 3
+            && probe[0] == b'P'
+            && probe[1].is_ascii_digit()
+            && probe[2].is_ascii_whitespace());
+
+    if is_still_header {
+        let _file_lease = reserve_budget(file_len)?;
+        let bytes = std::fs::read(path).map_err(|error| {
+            format!("The picture at {} could not be read: {error}", path.display())
+        })?;
+        let (frame, format) = decode_still_picture(path, &bytes)?;
+        match selection {
+            VideoSelection::Default | VideoSelection::Frame(0) | VideoSelection::TimestampNs(0) => {
+                return Ok(VideoSourceFrame {
+                    frame,
+                    format,
+                    total_frames: 1,
+                    selected_frame: 0,
+                    timestamp_ms: 0,
+                });
+            }
+            VideoSelection::Frame(idx) => {
+                return Err(format!(
+                    "frame {idx} is out of range for still {format} image {} (only frame 0 exists)",
+                    path.display()
+                ));
+            }
+            VideoSelection::TimestampNs(ns) => {
+                return Err(format!(
+                    "timestamp {} ms exceeds the duration of still {format} image {} (0 ms)",
+                    ns / 1_000_000,
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    if let Some(video_decoder) = VIDEO_DECODER.get() {
+        return video_decoder(path, selection);
+    }
+
+    // Fallback when running standalone unit tests without the container mux/demux modules:
+    // attempt still decoding so corrupt still files still report precise format diagnostics.
     let _file_lease = reserve_budget(file_len)?;
     let bytes = std::fs::read(path).map_err(|error| {
         format!("The picture at {} could not be read: {error}", path.display())
     })?;
-    let mut at = 0usize;
-    let token = |at: &mut usize| -> R<String> {
-        while *at < bytes.len() {
-            let byte = bytes[*at];
-            if byte == b'#' {
-                while *at < bytes.len() && bytes[*at] != b'\n' {
-                    *at += 1;
-                }
-            } else if byte.is_ascii_whitespace() {
-                *at += 1;
-            } else {
-                break;
-            }
-        }
-        let start = *at;
-        while *at < bytes.len() && !bytes[*at].is_ascii_whitespace() {
-            *at += 1;
-        }
-        if start == *at {
-            return Err("The picture header ends before it names the picture".into());
-        }
-        String::from_utf8(bytes[start..*at].to_vec())
-            .map_err(|error| format!("The picture header carries text that is not text: {error}"))
-    };
-    let magic = token(&mut at)?;
-    if magic != "P6" {
-        return Err(format!(
-            "The picture at {} carries the magic number {magic}, and this operation reads the \
-             plain sample format P6",
-            path.display()
-        ));
+    if let Some((frame, format)) = media::decode_still_bytes(path, &bytes)? {
+        return Ok(VideoSourceFrame {
+            frame,
+            format,
+            total_frames: 1,
+            selected_frame: 0,
+            timestamp_ms: 0,
+        });
     }
-    let count = |what: &str, token: &str| -> R<usize> {
-        token
-            .parse::<usize>()
-            .map_err(|_| format!("The picture header carries {token} where {what} belongs"))
-    };
-    let width = count("the width", &token(&mut at)?)?;
-    let height = count("the height", &token(&mut at)?)?;
-    let peak = count("the peak", &token(&mut at)?)?;
-    if width == 0 || height == 0 {
-        return Err(format!(
-            "The picture at {} carries a picture with no samples",
-            path.display()
-        ));
-    }
-    if peak != EIGHT_BIT_LEVELS - 1 {
-        return Err(format!(
-            "The picture at {} carries a peak of {peak}, and this operation reads a picture at \
-             the eight bit peak of {}",
-            path.display(),
-            EIGHT_BIT_LEVELS - 1
-        ));
-    }
-    if bytes.get(at).is_none_or(|byte| !byte.is_ascii_whitespace()) {
-        return Err(format!(
-            "The picture at {} carries no separator between its header and its samples",
-            path.display()
-        ));
-    }
-    at += 1;
-    let need = width
-        .checked_mul(height)
-        .ok_or_else(|| format!("The picture at {} overflows host geometry", path.display()))?;
-    let need_bytes = need
-        .checked_mul(3)
-        .ok_or_else(|| format!("The picture at {} overflows host byte length", path.display()))?;
-    if bytes.len() - at != need_bytes {
-        return Err(format!(
-            "The picture at {} carries {} samples and holds room for {}",
-            path.display(),
-            (bytes.len() - at) / 3,
-            need
-        ));
-    }
-    let (mut red, mut green, mut blue) = (
-        try_zeroed_vec(need, 0u8, "the eight-bit red plane")?,
-        try_zeroed_vec(need, 0u8, "the eight-bit green plane")?,
-        try_zeroed_vec(need, 0u8, "the eight-bit blue plane")?,
-    );
-    for index in 0..need {
-        red[index] = bytes[at + index * 3];
-        green[index] = bytes[at + index * 3 + 1];
-        blue[index] = bytes[at + index * 3 + 2];
-    }
-    Frame::from_eight_bit(width, height, &red, &green, &blue)
+    Err(format!(
+        "The source at {} is not a supported PNG, JPEG, BMP, P6 PPM, MP4, MOV, or MKV file",
+        path.display()
+    ))
 }
 
-/// Writes a picture to a file in the plain sample format.
-pub(crate) fn write_picture(path: &Path, frame: &Frame) -> R<()> {
-    validate_picture_output_path(path)?;
-    let (red, green, blue) = frame.to_eight_bit();
-    let mut bytes = Vec::with_capacity(frame.width * frame.height * 3 + 32);
-    bytes.extend_from_slice(
-        format!("P6\n{} {}\n255\n", frame.width, frame.height).as_bytes(),
-    );
-    for index in 0..frame.width * frame.height {
-        bytes.push(red[index]);
-        bytes.push(green[index]);
-        bytes.push(blue[index]);
-    }
+fn write_atomic_new(path: &Path, key: &str, label: &str, bytes: &[u8]) -> R<()> {
+    refuse_existing_destination(path, key)?;
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
-        .map_err(|error| {
-            format!("The picture at {} could not be created: {error}", path.display())
-        })?
-        .write_all(&bytes)
-        .map_err(|error| {
-            format!("The picture at {} could not be written: {error}", path.display())
-        })
+        .map_err(|error| format!("The {label} at {} could not be created: {error}", path.display()))?
+        .write_all(bytes)
+        .map_err(|error| format!("The {label} at {} could not be written: {error}", path.display()))
+}
+
+/// Writes a graded picture to disk in the exact format matching its validated
+/// extension (`.ppm`, `.png`, `.bmp`, `.jpg`, or `.jpeg`), refusing traversal,
+/// mismatched extensions, and overwrites.
+pub(crate) fn write_picture(path: &Path, frame: &Frame) -> R<&'static str> {
+    let ext = validate_picture_output_path(path)?;
+    refuse_existing_destination(path, "output")?;
+    let (bytes, format) = match ext {
+        "ppm" => (media::encode_ppm(frame)?, "ppm"),
+        "png" => (media::encode_png(frame)?, "png"),
+        "bmp" => (media::encode_bmp(frame)?, "bmp"),
+        "jpg" | "jpeg" => (media::encode_jpeg(frame)?, "jpeg"),
+        _ => unreachable!(),
+    };
+    write_atomic_new(path, "output", "picture", &bytes)?;
+    Ok(format)
+}
+
+/// Writes a rendered scope image to disk as a genuine PNG (`.png`) or binary
+/// P6 PPM (`.ppm`), refusing traversal, mismatched extensions, and overwrites.
+fn write_scope_picture(path: &Path, frame: &Frame) -> R<&'static str> {
+    let ext = validate_scope_output_path(path)?;
+    refuse_existing_destination(path, "output")?;
+    let (bytes, format) = match ext {
+        "png" => (media::encode_png(frame)?, "png"),
+        "ppm" => (media::encode_ppm(frame)?, "ppm"),
+        _ => unreachable!(),
+    };
+    write_atomic_new(path, "output", "scope image", &bytes)?;
+    Ok(format)
 }
 
 /// Writes a cube table to a file in the standard table format.
 pub(crate) fn write_cube(path: &Path, table: &CubeLut) -> R<()> {
     validate_cube_output_path(path)?;
+    refuse_existing_destination(path, "output")?;
     let mut text = String::new();
     if let Some(title) = &table.title {
         text.push_str(&format!("TITLE \"{}\"\n", title.replace('"', "'")));
@@ -3286,17 +3502,7 @@ pub(crate) fn write_cube(path: &Path, table: &CubeLut) -> R<()> {
     for sample in &table.samples {
         text.push_str(&format!("{} {} {}\n", sample[0], sample[1], sample[2]));
     }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| {
-            format!("The table at {} could not be created: {error}", path.display())
-        })?
-        .write_all(text.as_bytes())
-        .map_err(|error| {
-            format!("The table at {} could not be written: {error}", path.display())
-        })
+    write_atomic_new(path, "output", "table", text.as_bytes())
 }
 
 /// A picture that carries every sample of a table grid of the given edge.
@@ -3325,24 +3531,14 @@ fn probe_frame(edge: usize) -> R<Frame> {
     Ok(frame)
 }
 
-/// Writes the result of a request to the report file it names.
+/// Writes the result of a request to the `.json` report file it names.
 fn write_report(input: &Value, result: &Value) -> R<()> {
-    let Some(path) = write_path_of(input, "report")? else {
+    let Some(path) = report_output_path_of(input)? else {
         return Ok(());
     };
     let text = serde_json::to_string_pretty(result)
         .map_err(|error| format!("The result could not be serialized: {error}"))?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|error| {
-            format!("The report at {} could not be created: {error}", path.display())
-        })?
-        .write_all(text.as_bytes())
-        .map_err(|error| {
-            format!("The report at {} could not be written: {error}", path.display())
-        })
+    write_atomic_new(&path, "report", "report", text.as_bytes())
 }
 
 /// The measurements of one set of samples, as JSON.
@@ -3368,14 +3564,33 @@ fn trace_json(trace: &ColumnTrace) -> Value {
     })
 }
 
-/// Measures the scopes of a picture and changes nothing.
+/// Measures the scopes of a still picture or selected video frame and renders
+/// a scope image when `output` is requested.
 fn measure(input: &Value, workers: usize) -> R<Value> {
-    let _ = write_path_of(input, "report")?;
     let source = required_path(input, "source")?;
+    let output = scope_output_path_of(input)?;
+    let report = report_output_path_of(input)?;
+    if let Some(ref out) = output {
+        if source == *out {
+            return Err("The source and the output are the same file".into());
+        }
+        if report.as_deref() == Some(out.as_path()) {
+            return Err("The report and the output are the same file".into());
+        }
+        refuse_existing_destination(out, "output")?;
+    }
+    if let Some(ref rep) = report {
+        if source == *rep {
+            return Err("The source and the report are the same file".into());
+        }
+        refuse_existing_destination(rep, "report")?;
+    }
+    let selection = validate_video_selection(input)?;
     let wanted = scopes_of(input)?;
     let cells = validate_vectorscope_cells(input)?;
     let bins = validate_histogram_bins(input)?;
-    let frame = read_picture(&source)?;
+    let decoded = read_source(&source, selection)?;
+    let frame = decoded.frame;
     let _frame_lease = reserve_budget(frame_resident_bytes(&frame))?;
     let band_count = row_bands(frame.height, workers).len() as u64;
     let plane_scope_bytes = ((LEVELS as u64)
@@ -3383,7 +3598,7 @@ fn measure(input: &Value, workers: usize) -> R<Value> {
         .saturating_add((frame.width as u64).saturating_mul(32)))
     .saturating_mul(band_count.saturating_add(1));
     let mut scopes = serde_json::Map::new();
-    if wanted[0] {
+    let parade_data = if wanted[0] {
         let _parade_lease = reserve_budget(plane_scope_bytes)?;
         let parade = measure_parade(&frame, workers);
         scopes.insert(
@@ -3403,8 +3618,11 @@ fn measure(input: &Value, workers: usize) -> R<Value> {
                 },
             }),
         );
-    }
-    if wanted[1] {
+        Some(parade)
+    } else {
+        None
+    };
+    let waveform_data = if wanted[1] {
         let luma_bytes = (frame.red.len() as u64).saturating_mul(std::mem::size_of::<u16>() as u64);
         let _waveform_lease = reserve_budget(plane_scope_bytes.saturating_add(luma_bytes))?;
         let waveform = measure_waveform(&frame, workers);
@@ -3415,8 +3633,11 @@ fn measure(input: &Value, workers: usize) -> R<Value> {
                 "traces": waveform.traces.iter().map(trace_json).collect::<Vec<_>>(),
             }),
         );
-    }
-    if wanted[2] {
+        Some(waveform)
+    } else {
+        None
+    };
+    let vectorscope_data = if wanted[2] {
         let vectorscope = measure_vectorscope(&frame, cells, workers)?;
         scopes.insert(
             "vectorscope".into(),
@@ -3432,8 +3653,11 @@ fn measure(input: &Value, workers: usize) -> R<Value> {
                 },
             }),
         );
-    }
-    if wanted[3] {
+        Some(vectorscope)
+    } else {
+        None
+    };
+    let histogram_data = if wanted[3] {
         let histogram = measure_histogram(&frame, bins, workers)?;
         scopes.insert(
             "histogram".into(),
@@ -3445,37 +3669,76 @@ fn measure(input: &Value, workers: usize) -> R<Value> {
                 "luma": histogram.luma,
             }),
         );
-    }
-    let result = json!({
+        Some(histogram)
+    } else {
+        None
+    };
+
+    let rendered_meta = if let Some(ref out) = output {
+        let scope_frame = media::render_scopes(
+            &frame,
+            wanted,
+            parade_data.as_ref(),
+            waveform_data.as_ref(),
+            vectorscope_data.as_ref(),
+            histogram_data.as_ref(),
+        )?;
+        let fmt = write_scope_picture(out, &scope_frame)?;
+        Some((out.clone(), fmt, scope_frame.width, scope_frame.height))
+    } else {
+        None
+    };
+
+    let mut result = json!({
         "action": "measure",
         "source": source,
+        "source_format": decoded.format,
         "width": frame.width,
         "height": frame.height,
-        "frames": 1,
+        "frames": decoded.total_frames,
+        "frame": decoded.selected_frame,
+        "timestamp_ms": decoded.timestamp_ms,
         "workers": workers,
         "scopes": Value::Object(scopes),
     });
+    if let Some((out_path, fmt, sw, sh)) = rendered_meta {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("output".into(), json!(out_path));
+            obj.insert("scope_format".into(), json!(fmt));
+            obj.insert("scope_width".into(), json!(sw));
+            obj.insert("scope_height".into(), json!(sh));
+        }
+    }
     write_report(input, &result)?;
     Ok(result)
 }
 
-/// Grades a picture, maps it through a table when the request names one, and
-/// writes the result.
+/// Grades a still picture or selected video frame, maps it through a table
+/// when the request names one, and writes the result.
 fn grade(input: &Value, workers: usize) -> R<Value> {
     let source = required_path(input, "source")?;
     let output = required_write_path(input, "output")?;
-    validate_picture_output_path(&output)?;
-    let report = write_path_of(input, "report")?;
+    let _ = validate_picture_output_path(&output)?;
+    let report = report_output_path_of(input)?;
     if source == output {
         return Err("The source and the output are the same file".into());
     }
     if report.as_deref() == Some(output.as_path()) {
         return Err("The report and the output are the same file".into());
     }
+    if Some(source.as_path()) == report.as_deref() {
+        return Err("The source and the report are the same file".into());
+    }
+    refuse_existing_destination(&output, "output")?;
+    if let Some(ref rep) = report {
+        refuse_existing_destination(rep, "report")?;
+    }
+    let selection = validate_video_selection(input)?;
     let intensity = validate_lut_intensity(input)?;
     let pipeline = validate_grading_controls(input)?;
     let table = table_of(input)?;
-    let frame = read_picture(&source)?;
+    let decoded = read_source(&source, selection)?;
+    let frame = decoded.frame;
     let working_bytes = frame_resident_bytes(&frame)
         .saturating_mul(3)
         .saturating_add((frame.red.len() as u64).saturating_mul(3));
@@ -3492,14 +3755,18 @@ fn grade(input: &Value, workers: usize) -> R<Value> {
         }
         None => graded,
     };
-    write_picture(&output, &graded)?;
+    let output_format = write_picture(&output, &graded)?;
     let result = json!({
         "action": "grade",
         "source": source,
+        "source_format": decoded.format,
         "output": output,
+        "output_format": output_format,
         "width": graded.width,
         "height": graded.height,
-        "frames": 1,
+        "frames": decoded.total_frames,
+        "frame": decoded.selected_frame,
+        "timestamp_ms": decoded.timestamp_ms,
         "lut": path_of(input, "lut")?,
         "lut_intensity": intensity,
         "workers": workers,
@@ -3513,9 +3780,13 @@ fn grade(input: &Value, workers: usize) -> R<Value> {
 fn export_lut(input: &Value, workers: usize) -> R<Value> {
     let output = required_write_path(input, "output")?;
     validate_cube_output_path(&output)?;
-    let report = write_path_of(input, "report")?;
+    let report = report_output_path_of(input)?;
     if report.as_deref() == Some(output.as_path()) {
         return Err("The report and the output are the same file".into());
+    }
+    refuse_existing_destination(&output, "output")?;
+    if let Some(ref rep) = report {
+        refuse_existing_destination(rep, "report")?;
     }
     let edge = validate_lut_edge(input)?;
     let samples_count = edge

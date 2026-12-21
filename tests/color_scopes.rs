@@ -1675,9 +1675,15 @@ fn the_operation_refuses_a_field_it_does_not_read() {
     assert!(color_scopes::allowed_fields_for_action("measure")
         .unwrap()
         .contains(&"scopes"));
-    assert!(!color_scopes::allowed_fields_for_action("measure")
+    assert!(color_scopes::allowed_fields_for_action("measure")
         .unwrap()
         .contains(&"output"));
+    assert!(color_scopes::allowed_fields_for_action("measure")
+        .unwrap()
+        .contains(&"frame"));
+    assert!(!color_scopes::allowed_fields_for_action("measure")
+        .unwrap()
+        .contains(&"lut"));
     assert!(color_scopes::allowed_fields_for_action("grade")
         .unwrap()
         .contains(&"lut_intensity"));
@@ -1690,6 +1696,9 @@ fn the_operation_refuses_a_field_it_does_not_read() {
     assert!(!color_scopes::allowed_fields_for_action("export_lut")
         .unwrap()
         .contains(&"source"));
+    assert!(!color_scopes::allowed_fields_for_action("export_lut")
+        .unwrap()
+        .contains(&"frame"));
     assert!(color_scopes::allowed_fields_for_action("shade").is_err());
 
     let error = color_scopes::operation(&json!({"action": "measure", "colur": "red"}))
@@ -1708,13 +1717,14 @@ fn the_operation_refuses_a_field_it_does_not_read() {
 
     // Cross-action fields are strictly rejected.
     for bad in [
-        json!({"action": "measure", "source": "a.ppm", "output": "b.ppm"}),
+        json!({"action": "measure", "source": "a.ppm", "lut": "in.cube"}),
         json!({"action": "measure", "source": "a.ppm", "shadow_red": 0.1}),
         json!({"action": "measure", "source": "a.ppm", "lut_edge": 5}),
         json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "scopes": "all"}),
         json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "histogram_bins": 16}),
         json!({"action": "grade", "source": "a.ppm", "output": "b.ppm", "lut_edge": 5}),
         json!({"action": "export_lut", "output": "b.cube", "source": "a.ppm"}),
+        json!({"action": "export_lut", "output": "b.cube", "frame": 0}),
         json!({"action": "export_lut", "output": "b.cube", "lut": "in.cube"}),
         json!({"action": "export_lut", "output": "b.cube", "lut_intensity": 0.5}),
         json!({"action": "export_lut", "output": "b.cube", "scopes": "parade"}),
@@ -1928,24 +1938,25 @@ fn output_extension_mismatches_are_refused_with_zero_bytes_written() {
     let table = identity_table(2);
     let report = dir.path().join("never-written-report.json");
 
-    // write_picture and grade strictly enforce .ppm (case-insensitive) and write zero bytes on mismatch.
+    // write_picture and grade strictly enforce picture extensions (.ppm, .png, .bmp, .jpg, .jpeg)
+    // and write zero bytes on unsupported/spoofed extensions (.mp4, .mov, .mkv, .txt, .cube, .json, none).
     for bad_name in [
         "spoofed.mp4",
-        "spoofed.png",
         "spoofed.mov",
-        "spoofed.jpg",
+        "spoofed.mkv",
         "spoofed.txt",
         "spoofed.cube",
+        "spoofed.json",
         "no_extension",
         "trailing_dot.",
         ".ppm",
     ] {
         let bad_out = dir.path().join(bad_name);
         let direct_err = color_scopes::write_picture(&bad_out, &frame)
-            .expect_err("write_picture must reject non-.ppm output");
+            .expect_err("write_picture must reject unsupported output extension");
         assert!(
-            direct_err.contains(".ppm"),
-            "{bad_name} refusal must cite .ppm: {direct_err}"
+            direct_err.contains(".ppm") && direct_err.contains(".png"),
+            "{bad_name} refusal must cite picture extensions: {direct_err}"
         );
         assert!(!bad_out.exists(), "{bad_name} must not be created");
 
@@ -1959,16 +1970,37 @@ fn output_extension_mismatches_are_refused_with_zero_bytes_written() {
             color_scopes::validate_request(&req).is_err(),
             "validate_request must reject {bad_name}"
         );
-        let op_err = color_scopes::operation(&req).expect_err("grade must reject non-.ppm output");
+        let op_err =
+            color_scopes::operation(&req).expect_err("grade must reject unsupported output");
         assert!(
-            op_err.contains(".ppm"),
-            "{bad_name} operation refusal must cite .ppm: {op_err}"
+            op_err.contains(".ppm") && op_err.contains(".png"),
+            "{bad_name} operation refusal must cite picture extensions: {op_err}"
         );
         assert!(!bad_out.exists(), "{bad_name} must not exist after refusal");
         assert!(
             !report.exists(),
             "report must not be written when grade output extension is rejected"
         );
+    }
+
+    // R5 report anti-spoofing: non-.json report paths (r.mp4, r.mov, r.png, r.txt, none) are rejected
+    // across measure, grade, and export_lut with zero bytes written to report or output.
+    for bad_rep_name in ["r.mp4", "r.mov", "r.mkv", "r.png", "r.ppm", "r.cube", "r.txt", "r_no_ext", ".json"] {
+        let bad_rep = dir.path().join(bad_rep_name);
+        let untouched_out = dir.path().join("untouched-by-bad-report.png");
+        let untouched_lut = dir.path().join("untouched-by-bad-report.cube");
+        for req in [
+            json!({"action": "measure", "source": source, "output": untouched_out, "report": bad_rep}),
+            json!({"action": "grade", "source": source, "output": untouched_out, "report": bad_rep}),
+            json!({"action": "export_lut", "output": untouched_lut, "lut_edge": 2, "report": bad_rep}),
+        ] {
+            assert!(color_scopes::validate_request(&req).is_err(), "{bad_rep_name}");
+            let err = color_scopes::operation(&req).expect_err("non-.json report must be refused");
+            assert!(err.contains("report") && err.contains(".json"), "{bad_rep_name}: {err}");
+            assert!(!bad_rep.exists(), "{bad_rep_name} must not be created");
+            assert!(!untouched_out.exists(), "output must not be created when report is rejected");
+            assert!(!untouched_lut.exists(), "lut must not be created when report is rejected");
+        }
     }
 
     let trailing_sep_ppm = format!("{}/", dir.path().join("dir.ppm").display());
