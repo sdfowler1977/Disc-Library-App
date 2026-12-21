@@ -21,7 +21,9 @@ mod ac3;
 mod mpeg2;
 
 use ac3::{decode_pcm, generate_ac3_stream, Ac3Role, FRAME_SAMPLES};
-use mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+use mpeg2::{
+    decode_mpeg2, frame_rate, generate_mpeg2_clip, picture_starts, Mpeg2ClipSpec, VideoAspect,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -152,6 +154,12 @@ fn changing_clip(product: &Product, name: &str, frames: u32) -> PathBuf {
             luma_level: level,
         }));
     }
+    assert!(frame_rate(&stream).is_some(), "the generated stream carries a frame rate");
+    assert_eq!(
+        picture_starts(&stream).len(),
+        (per * 3) as usize,
+        "every generated picture carries a start code"
+    );
     fs::write(&path, stream).expect("the clip is written");
     path
 }
@@ -721,6 +729,31 @@ impl Server {
         result["structuredContent"].clone()
     }
 
+    fn refuses(&self, name: &str, arguments: Value) -> String {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        });
+        let (status, value) = self.post(&body);
+        assert_eq!(status, 200, "the refused {name} call still returns HTTP 200 JSON-RPC");
+        let result = value
+            .get("result")
+            .unwrap_or_else(|| panic!("the {name} call returns a result: {value}"));
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "the {name} call must be refused with isError: true: {value}"
+        );
+        let text = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        assert!(!text.trim().is_empty(), "refusal must carry an explanation: {value}");
+        text
+    }
+
     fn tools(&self) -> Vec<String> {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
         let (status, value) = self.post(&body);
@@ -889,5 +922,388 @@ fn the_settings_registry_carries_the_three_operations_and_their_defaults() {
         answer["frames"],
         json!(24),
         "the saved bound bounds the operation: {answer}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R5 native format honesty, honest refusals, runtime configurability, and MP4.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn native_output_formats_and_honest_refusals_hold_across_cli_and_serve() {
+    let product = Product::new("r5-formats-refusals");
+    let source = program_stream(&product, "show.mpg", 36, 24);
+    let m2v_bytes = fs::read(product.path("show.mpg.m2v")).unwrap();
+    let decoded = decode_mpeg2(&m2v_bytes).expect("fixture MPEG-2 decodes");
+    assert!(decoded.iter().all(|f| !f.repeat_first_field), "progressive fixture frames");
+
+    let server = Server::start(&product.data);
+
+    // 1. scene_chapters genuine native exports: .txt, .json, .srt, .vtt.
+    for (name, ext) in [
+        ("ch.txt", "txt"),
+        ("ch.json", "json"),
+        ("ch.srt", "srt"),
+        ("ch.vtt", "vtt"),
+    ] {
+        let out = product.path(name);
+        let res = product.json(&[
+            "--scene-chapters",
+            &json!({
+                "source": source.display().to_string(),
+                "output": out.display().to_string(),
+                "min_chapter_frames": 6,
+            })
+            .to_string(),
+        ]);
+        assert_eq!(res["exported"]["format"], json!(ext), "{res}");
+        assert!(out.is_file(), "{name} must exist");
+        let text = fs::read_to_string(&out).unwrap();
+        match ext {
+            "json" => {
+                let parsed: Value = serde_json::from_str(&text).expect("valid JSON chapters");
+                assert!(parsed["chapters"].as_array().is_some_and(|a| !a.is_empty()));
+            }
+            "srt" => assert!(text.contains("-->") && text.contains(','), "{text}"),
+            "vtt" => assert!(text.starts_with("WEBVTT") && text.contains("-->"), "{text}"),
+            _ => assert!(text.lines().all(|l| l.contains(' ')), "{text}"),
+        }
+    }
+
+    // Unsupported scene_chapters output extensions refused on CLI (exit 1) & RPC (isError: true), no file written.
+    for bad in ["chapters.mp4", "chapters.bogus", "chapters_noext"] {
+        let out = product.path(bad);
+        product.refuses(&[
+            "--scene-chapters",
+            &json!({"source": source.display().to_string(), "output": out.display().to_string()})
+                .to_string(),
+        ]);
+        assert!(!out.exists(), "CLI refusal must not write {bad}");
+        server.refuses(
+            "scene_chapters",
+            json!({"source": source.display().to_string(), "output": out.display().to_string()}),
+        );
+        assert!(!out.exists(), "RPC refusal must not write {bad}");
+    }
+
+    // Positional CLI --scene-chapters / --scene-qc must exit 1 on missing/unsupported input.
+    let garbage = product.path("garbage.bin");
+    fs::write(&garbage, b"this is not valid video or subtitle media").unwrap();
+    product.refuses(&["--scene-chapters", garbage.to_str().unwrap()]);
+    product.refuses(&["--scene-qc", garbage.to_str().unwrap()]);
+    product.refuses(&["--scene-chapters", product.path("missing.mpg").to_str().unwrap()]);
+    product.refuses(&["--scene-qc", product.path("missing.mpg").to_str().unwrap()]);
+    server.refuses("scene_chapters", json!({"source": garbage.display().to_string()}));
+    server.refuses("scene_qc", json!({"source": garbage.display().to_string()}));
+
+    // 2. scene_qc JSON export & unsupported extension refusal.
+    let qc_json = product.path("qc-report.json");
+    let qc_res = product.json(&[
+        "--scene-qc",
+        &json!({
+            "source": source.display().to_string(),
+            "output": qc_json.display().to_string(),
+        })
+        .to_string(),
+    ]);
+    assert_eq!(qc_res["exported"]["format"], json!("json"));
+    let qc_disk: Value = serde_json::from_str(&fs::read_to_string(&qc_json).unwrap()).unwrap();
+    assert_eq!(qc_disk["frames"], json!(36));
+    let qc_bad = product.path("qc-report.mp4");
+    product.refuses(&[
+        "--scene-qc",
+        &json!({"source": source.display().to_string(), "output": qc_bad.display().to_string()})
+            .to_string(),
+    ]);
+    assert!(!qc_bad.exists(), "refused scene_qc output must not write file");
+    server.refuses(
+        "scene_qc",
+        json!({"source": source.display().to_string(), "output": qc_bad.display().to_string()}),
+    );
+    assert!(!qc_bad.exists(), "RPC refused scene_qc output must not write file");
+
+    // 3. subtitles_chapters genuine native exports (srt, vtt, binary tx3g round-trip, chapters json, cc srt/vtt/json)
+    // and strict refusal of mismatches, unsupported extensions, and garbage inputs.
+    let srt = product.path("sub.srt");
+    fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nLine one\n\n").unwrap();
+
+    // Binary .tx3g export and round-trip read back.
+    let tx3g_out = product.path("sub.tx3g");
+    let tx3g_res = server.call(
+        "subtitles_chapters",
+        json!({
+            "action": "subtitles",
+            "source": srt.display().to_string(),
+            "format": "tx3g",
+            "output": tx3g_out.display().to_string(),
+        }),
+    );
+    assert_eq!(tx3g_res["exported"]["format"], json!("tx3g"));
+    assert!(tx3g_out.is_file());
+    let tx3g_bytes = fs::read(&tx3g_out).unwrap();
+    assert!(!tx3g_bytes.starts_with(b"{"), "binary .tx3g must not be JSON text");
+    let tx3g_back = product.json(&[
+        "--subtitles-chapters",
+        &json!({"action": "subtitles", "source": tx3g_out.display().to_string()}).to_string(),
+    ]);
+    assert_eq!(tx3g_back["report"]["kind"], json!("tx3g"));
+    assert_eq!(tx3g_back["report"]["runs"][0]["text"], json!("Line one"));
+
+    // Mismatched format/extension refused with no file written.
+    let mismatch = product.path("wrong.srt");
+    product.refuses(&[
+        "--subtitles-chapters",
+        &json!({
+            "action": "subtitles",
+            "source": srt.display().to_string(),
+            "format": "vtt",
+            "output": mismatch.display().to_string(),
+        })
+        .to_string(),
+    ]);
+    assert!(!mismatch.exists(), "mismatched extension must not write file");
+    server.refuses(
+        "subtitles_chapters",
+        json!({
+            "action": "subtitles",
+            "source": srt.display().to_string(),
+            "format": "vtt",
+            "output": mismatch.display().to_string(),
+        }),
+    );
+    assert!(!mismatch.exists());
+
+    // Unsupported subtitle input refused (no fake empty mpeg-ps report).
+    let junk_out = product.path("junk_out.srt");
+    product.refuses(&[
+        "--subtitles-chapters",
+        &json!({
+            "action": "subtitles",
+            "source": garbage.display().to_string(),
+            "output": junk_out.display().to_string(),
+        })
+        .to_string(),
+    ]);
+    assert!(!junk_out.exists());
+    server.refuses(
+        "subtitles_chapters",
+        json!({"action": "subtitles", "source": garbage.display().to_string()}),
+    );
+
+    // Closed captions export to genuine .srt and .vtt and .json; refuse .mp4.
+    let cc = product.path("cc.txt");
+    fs::write(&cc, "14404849@1000\n142F@2000\n").unwrap();
+    let cc_vtt = product.path("cc.vtt");
+    let cc_res = product.json(&[
+        "--subtitles-chapters",
+        &json!({
+            "action": "closed_captions",
+            "source": cc.display().to_string(),
+            "output": cc_vtt.display().to_string(),
+        })
+        .to_string(),
+    ]);
+    assert_eq!(cc_res["exported"]["format"], json!("vtt"));
+    let cc_text = fs::read_to_string(&cc_vtt).unwrap();
+    assert!(cc_text.starts_with("WEBVTT") && cc_text.contains("HI"), "{cc_text}");
+    let cc_bad = product.path("cc.mp4");
+    server.refuses(
+        "subtitles_chapters",
+        json!({
+            "action": "closed_captions",
+            "source": cc.display().to_string(),
+            "output": cc_bad.display().to_string(),
+        }),
+    );
+    assert!(!cc_bad.exists());
+
+    // Chapters verification report exports only .json, refuses .srt.
+    let chap = product.path("timings.txt");
+    fs::write(&chap, "0 1000 Opening\n1000 2000 Ending\n").unwrap();
+    let chap_json = product.path("timings-report.json");
+    let chap_res = product.json(&[
+        "--subtitles-chapters",
+        &json!({
+            "action": "chapters",
+            "source": chap.display().to_string(),
+            "output": chap_json.display().to_string(),
+        })
+        .to_string(),
+    ]);
+    assert_eq!(chap_res["exported"]["format"], json!("json"));
+    let chap_disk: Value = serde_json::from_str(&fs::read_to_string(&chap_json).unwrap()).unwrap();
+    assert_eq!(chap_disk["entries"], json!(2));
+    let chap_bad = product.path("timings-report.srt");
+    product.refuses(&[
+        "--subtitles-chapters",
+        &json!({
+            "action": "chapters",
+            "source": chap.display().to_string(),
+            "output": chap_bad.display().to_string(),
+        })
+        .to_string(),
+    ]);
+    assert!(!chap_bad.exists());
+}
+
+#[test]
+fn runtime_settings_control_scene_qc_chapters_and_mp4_end_to_end() {
+    let product = Product::new("runtime-config-mp4");
+    let source = program_stream(&product, "show.mpg", 36, 24);
+
+    // 1. Runtime clip_ceiling triggers clipping finding AND updates the receipt honestly.
+    let baseline_qc = product.json(&["--scene-qc", source.to_str().unwrap()]);
+    let measured_peak = baseline_qc["clipping"]["peak"].as_i64().unwrap();
+    assert!(measured_peak > 100, "real decoded audio peak: {measured_peak}");
+    let strict_ceiling = (measured_peak / 2).max(1);
+    let clipped_qc = product.operation(
+        "scene_qc",
+        json!({
+            "source": source.display().to_string(),
+            "clip_ceiling": strict_ceiling,
+            "clip_percent": 1,
+            "clip_frames": 1,
+        }),
+    );
+    assert!(
+        clipped_qc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["defect"] == json!("clipping")),
+        "lowered clip_ceiling must raise audio clipping finding: {clipped_qc}"
+    );
+    assert!(
+        clipped_qc["receipt"]
+            .as_str()
+            .unwrap()
+            .contains("clipping"),
+        "receipt must honestly include audio clipping: {}",
+        clipped_qc["receipt"]
+    );
+
+    // Defect filter narrows findings honestly and rejects unknown defect names.
+    let only_clip = product.operation(
+        "scene_qc",
+        json!({
+            "source": source.display().to_string(),
+            "clip_ceiling": strict_ceiling,
+            "clip_percent": 1,
+            "clip_frames": 1,
+            "defects": ["clipping"],
+        }),
+    );
+    let defects: Vec<&str> = only_clip["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["defect"].as_str())
+        .collect();
+    assert!(
+        !defects.is_empty() && defects.iter().all(|&d| d == "clipping"),
+        "defect filter must retain only clipping findings: {only_clip}"
+    );
+    product.refuses_operation(
+        "scene_qc",
+        json!({"source": source.display().to_string(), "defects": ["nonexistent"]}),
+    );
+
+    // 2. Runtime min_chapter_frames and black_min_frames change the produced chapters and trims.
+    // Note: generate_mpeg2_clip uses `luma_level & 0x07` to pick scene luma base.
+    let multi_scene = product.path("four-scenes.m2v");
+    let mut four_stream = Vec::new();
+    for level in [0u8, 7, 1, 6] {
+        four_stream.extend_from_slice(&generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64,
+            height: 48,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 10,
+            telecined: false,
+            letterboxed: false,
+            luma_level: level,
+        }));
+    }
+    fs::write(&multi_scene, &four_stream).unwrap();
+    let fine = product.operation(
+        "scene_chapters",
+        json!({"source": multi_scene.display().to_string(), "min_chapter_frames": 5}),
+    );
+    let coarse = product.operation(
+        "scene_chapters",
+        json!({"source": multi_scene.display().to_string(), "min_chapter_frames": 25}),
+    );
+    let fine_n = fine["chapters"]["chapters"].as_array().unwrap().len();
+    let coarse_n = coarse["chapters"]["chapters"].as_array().unwrap().len();
+    assert!(fine_n > coarse_n, "fine ({fine_n}) must exceed coarse ({coarse_n}): fine={fine}, coarse={coarse}");
+    let trimmed = product.operation(
+        "scene_chapters",
+        json!({
+            "source": multi_scene.display().to_string(),
+            "black_luma": 100,
+            "black_spread": 120,
+            "black_chroma": 60,
+            "black_min_frames": 8,
+        }),
+    );
+    let untrimmed = product.operation(
+        "scene_chapters",
+        json!({
+            "source": multi_scene.display().to_string(),
+            "black_luma": 100,
+            "black_spread": 120,
+            "black_chroma": 60,
+            "black_min_frames": 20,
+        }),
+    );
+    assert!(
+        trimmed["chapters"]["trims"].as_array().unwrap().len()
+            > untrimmed["chapters"]["trims"].as_array().unwrap().len(),
+        "black_min_frames must control leading black trim: trimmed={trimmed}, untrimmed={untrimmed}"
+    );
+
+    // 3. Saved SettingsRegistry defaults apply to positional --scene-qc and refuse unknown/request-only fields.
+    product.refuses(&["--settings-set", r#"scene_qc={"reference":"/tmp/x"}"#]);
+    product.refuses(&["--settings-set", r#"scene_qc={"bogus_key":1}"#]);
+    product.refuses(&["--settings-set", r#"scene_chapters={"bogus_key":1}"#]);
+    product.refuses(&["--settings-set", r#"subtitles_chapters={"format":"ass"}"#]);
+    product.run(&["--settings-set", r#"scene_qc={"frames":18}"#]);
+    let positional = product.json(&["--scene-qc", source.to_str().unwrap()]);
+    assert_eq!(positional["frames"], json!(18), "saved settings must reach positional --scene-qc");
+    product.run(&["--settings-set", r#"scene_qc={"frames":600}"#]);
+
+    // 4. Real rendered MP4 (H.264 + AC-3) runs end-to-end through scene_chapters and scene_qc via CLI and --serve.
+    let mp4_path = product.path("rendered.mp4");
+    let rendered = product.operation(
+        "render_queue",
+        json!({
+            "action": "render",
+            "source": source.display().to_string(),
+            "output": mp4_path.display().to_string(),
+            "workers": 2,
+            "bitrate_kbps": 600,
+            "height": 0,
+        }),
+    );
+    assert!(rendered["frames"].as_u64().unwrap_or(0) > 0, "{rendered}");
+    assert!(mp4_path.is_file());
+
+    let server = Server::start(&product.data);
+    let mp4_chapters = server.call(
+        "scene_chapters",
+        json!({"source": mp4_path.display().to_string(), "min_chapter_frames": 5}),
+    );
+    assert!(
+        mp4_chapters["frames"].as_u64().unwrap_or(0) > 0,
+        "MP4 scene_chapters decodes real H.264 pictures: {mp4_chapters}"
+    );
+    let mp4_qc = server.call(
+        "scene_qc",
+        json!({"source": mp4_path.display().to_string()}),
+    );
+    assert_eq!(mp4_qc["frames"], mp4_chapters["frames"]);
+    assert_eq!(mp4_qc["size"], json!([64, 48]));
+    assert!(
+        mp4_qc["clipping"]["samples"].as_u64().unwrap_or(0) > 0,
+        "MP4 scene_qc measures real audio track: {mp4_qc}"
     );
 }

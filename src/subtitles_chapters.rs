@@ -2943,8 +2943,12 @@ fn cli_subtitles(a: &[String]) -> R<String> {
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
+        "srt" | "vtt" => Err(format!("{path} is not a valid subtitle file")),
         "idx" => {
             let idx = vobsub_idx_parse(&text)?;
+            if idx.entries.is_empty() {
+                return Err(format!("{path} carries no VobSub index entries"));
+            }
             Ok(serde_json::json!({
                 "kind": "vobsub-index",
                 "entries": idx.entries.iter().map(|e| serde_json::json!({
@@ -2956,6 +2960,9 @@ fn cli_subtitles(a: &[String]) -> R<String> {
         }
         "sup" => {
             let pics = sup_parse(&bytes)?;
+            if pics.is_empty() {
+                return Err(format!("{path} carries no presentation-sequence subpictures"));
+            }
             Ok(serde_json::json!({
                 "kind": "presentation-sequence",
                 "subpictures": subpicture_json(&pics),
@@ -2964,6 +2971,9 @@ fn cli_subtitles(a: &[String]) -> R<String> {
         }
         "sub" => {
             let packets = vobsub_raw_parse(&bytes)?;
+            if packets.is_empty() {
+                return Err(format!("{path} carries no raw VobSub packets"));
+            }
             Ok(serde_json::json!({
                 "kind": "vobsub-raw",
                 "packets": packets.iter().map(|p| {
@@ -2979,8 +2989,37 @@ fn cli_subtitles(a: &[String]) -> R<String> {
             })
             .to_string())
         }
+        "tx3g" => {
+            let runs = tx3g_parse(&bytes)?;
+            if runs.is_empty() {
+                return Err(format!("{path} carries no tx3g runs"));
+            }
+            Ok(serde_json::json!({
+                "kind": "tx3g",
+                "runs": runs.iter().enumerate().map(|(i, r)| serde_json::json!({
+                    "index": i + 1,
+                    "text": r.text,
+                    "font_size": r.style.font_size,
+                    "style_flags": r.style.style_flags,
+                    "text_color": format!("#{:06X}", r.style.text_color & 0x00FF_FFFF),
+                })).collect::<Vec<_>>(),
+            })
+            .to_string())
+        }
         _ => {
+            let has_ps_header = bytes.len() >= 4
+                && bytes[0] == 0
+                && bytes[1] == 0
+                && bytes[2] == 1
+                && (bytes[3] == 0xBA || is_subpicture_stream(bytes[3]));
+            let mpeg_ext = matches!(ext.as_str(), "mpg" | "mpeg" | "vob" | "ps" | "m2p");
+            if !has_ps_header && !mpeg_ext {
+                return Err(format!("unsupported subtitle input format: {path}"));
+            }
             let packets = scan_subpicture_pes(&bytes);
+            if packets.is_empty() && !(bytes.len() >= 4 && bytes[..4] == [0x00, 0x00, 0x01, 0xBA]) {
+                return Err(format!("unsupported subtitle input format: {path}"));
+            }
             let mut items = Vec::new();
             for packet in &packets {
                 let mut item = serde_json::json!({
@@ -3019,6 +3058,9 @@ fn cli_chapters(a: &[String]) -> R<String> {
     let path = a.get(2).ok_or("Give the chapter timing file")?;
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let entries = parse_timing_text(&text)?;
+    if entries.is_empty() {
+        return Err(format!("{path} carries no chapter timing entries"));
+    }
     let expected = option_value(a, "--expected")?
         .map(|v| v.parse::<u64>().map_err(|_| format!("bad --expected value {v:?}")))
         .transpose()?;
@@ -3050,6 +3092,12 @@ fn cli_cc(a: &[String]) -> R<String> {
         .map(|v| v.parse::<u8>().map_err(|_| format!("bad --service value {v:?}")))
         .transpose()?
         .unwrap_or(1);
+    if !(1..=4).contains(&channel) {
+        return Err(format!("CEA-608 channel must be between 1 and 4, not {channel}"));
+    }
+    if !(1..=63).contains(&service) {
+        return Err(format!("CEA-708 service must be between 1 and 63, not {service}"));
+    }
     let mut packets608: Vec<(Vec<u8>, u64)> = Vec::new();
     let mut packets708: Vec<(Vec<u8>, u64, u8)> = Vec::new();
     let mut last_ms = 0u64;
@@ -3075,6 +3123,9 @@ fn cli_cc(a: &[String]) -> R<String> {
         } else {
             packets608.push((data, ms));
         }
+    }
+    if (dtv && packets708.is_empty()) || (!dtv && packets608.is_empty()) {
+        return Err(format!("{path} carries no caption packets"));
     }
     if dtv {
         let cues = cea708_decode(&packets708);
@@ -3110,8 +3161,8 @@ fn cli_cc(a: &[String]) -> R<String> {
 /// Command-line entry point for the subtitle and chapter surfaces.
 ///
 /// * `--subtitles <file> [--format srt|vtt|tx3g]` parses an SRT, WebVTT,
-///   VobSub index, presentation-sequence, raw VobSub or MPEG program stream
-///   file and reports it, re-rendering text formats under `--format`;
+///   VobSub index, presentation-sequence, raw VobSub, tx3g or MPEG program
+///   stream file and reports it, re-rendering text formats under `--format`;
 /// * `--render <cues.json> [--format srt|vtt|tx3g]` renders a JSON cue array;
 /// * `--chapters <file> [--expected <ms>] [--tolerance <ms>]` verifies
 ///   boundary timings;
@@ -3133,43 +3184,36 @@ pub fn cli(a: &[String]) -> R<String> {
     }
 }
 
-/// The operation the settings, the bridge and the operations panel speak.
-///
-/// The request names the `action` — `subtitles` to read and re-render a
-/// subtitle file, `render` to render a JSON cue array, `chapters` to verify a
-/// chapter timing document and `closed_captions` to decode caption data — and
-/// the `source` the action runs on. It carries the same fields the command
-/// line carries: `format`, `output`, `expected_ms`, `tolerance_ms`, `channel`,
-/// `service` and `dtv`. The answer carries whichever kind of report the action
-/// answered with, and the document it rendered when an `output` was named.
-pub fn operation(request: &serde_json::Value) -> R<serde_json::Value> {
-    let action = request
-        .get("action")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("subtitles");
-    let source = request
-        .get("source")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("Name a source")?;
-    let format = request
-        .get("format")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("srt")
-        .to_ascii_lowercase();
+const SUBTITLES_CHAPTERS_FIELDS: &[&str] = &[
+    "action",
+    "source",
+    "output",
+    "format",
+    "expected_ms",
+    "tolerance_ms",
+    "channel",
+    "service",
+    "dtv",
+];
+
+fn parse_subtitles_chapters_options(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> R<(String, Option<u64>, Option<u64>, Option<u64>, Option<u64>, bool)> {
+    for key in map.keys() {
+        if !SUBTITLES_CHAPTERS_FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown subtitles_chapters field {key:?}"));
+        }
+    }
+    let format = match map.get("format") {
+        None | Some(serde_json::Value::Null) => "srt".to_owned(),
+        Some(serde_json::Value::String(s)) => s.to_ascii_lowercase(),
+        Some(_) => return Err("format must be srt, vtt or tx3g".into()),
+    };
     if !matches!(format.as_str(), "srt" | "vtt" | "tx3g") {
         return Err(format!("unknown format {format:?}, expected srt, vtt or tx3g"));
     }
-    let mut args: Vec<String> = vec![
-        "disc-library".to_owned(),
-        format!("--{action}"),
-        source.to_owned(),
-        "--format".to_owned(),
-        format.clone(),
-    ];
-    // The command line readers take their values positionally after the flag,
-    // so every field the action understands is appended once here.
-    let whole = |request: &serde_json::Value, key: &str| -> R<Option<u64>> {
-        match request.get(key) {
+    let whole = |key: &str| -> R<Option<u64>> {
+        match map.get(key) {
             None | Some(serde_json::Value::Null) => Ok(None),
             Some(value) => value
                 .as_u64()
@@ -3177,15 +3221,190 @@ pub fn operation(request: &serde_json::Value) -> R<serde_json::Value> {
                 .ok_or_else(|| format!("{key} needs a whole number")),
         }
     };
-    let expected = whole(request, "expected_ms")?;
-    let tolerance = whole(request, "tolerance_ms")?;
-    let channel = whole(request, "channel")?;
-    let service = whole(request, "service")?;
-    if request
-        .get("dtv")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
+    let expected = whole("expected_ms")?;
+    let tolerance = whole("tolerance_ms")?;
+    let channel = whole("channel")?;
+    if let Some(ch) = channel {
+        if !(1..=4).contains(&ch) {
+            return Err(format!("CEA-608 channel must be between 1 and 4, not {ch}"));
+        }
+    }
+    let service = whole("service")?;
+    if let Some(svc) = service {
+        if !(1..=63).contains(&svc) {
+            return Err(format!("CEA-708 service must be between 1 and 63, not {svc}"));
+        }
+    }
+    let dtv = match map.get("dtv") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(v)) => *v,
+        Some(_) => return Err("dtv must be true or false".into()),
+    };
+    Ok((format, expected, tolerance, channel, service, dtv))
+}
+
+/// Validate saved default settings for `subtitles_chapters` in `SettingsRegistry`.
+pub fn validate_defaults(values: &serde_json::Map<String, serde_json::Value>) -> R<()> {
+    parse_subtitles_chapters_options(values).map(|_| ())
+}
+
+fn closed_caption_cues_from_report(report: &serde_json::Value) -> Vec<Cue> {
+    let mut cues = Vec::new();
+    let Some(items) = report.get("cues").and_then(serde_json::Value::as_array) else {
+        return cues;
+    };
+    for item in items {
+        let start_ms = item.get("start_ms").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let end_ms = item.get("end_ms").and_then(serde_json::Value::as_u64).unwrap_or(start_ms + 1);
+        let text = if let Some(text) = item.get("text").and_then(serde_json::Value::as_str) {
+            text.to_owned()
+        } else if let Some(rows) = item.get("rows").and_then(serde_json::Value::as_array) {
+            rows.iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            String::new()
+        };
+        cues.push(Cue {
+            start_ms,
+            end_ms,
+            text,
+        });
+    }
+    cues
+}
+
+fn build_export_bytes(
+    action: &str,
+    format: &str,
+    report: &serde_json::Value,
+    document: &str,
+    ext: &str,
+) -> R<(Vec<u8>, &'static str)> {
+    match action {
+        "subtitles" | "render" => {
+            if let Some(rendered) = report.as_str() {
+                if ext != format {
+                    return Err(format!(
+                        "output extension .{ext} does not match subtitle format {format}"
+                    ));
+                }
+                let kind = if format == "vtt" { "vtt" } else { "srt" };
+                return Ok((rendered.as_bytes().to_vec(), kind));
+            }
+            if report.get("format").and_then(serde_json::Value::as_str) == Some("tx3g") {
+                return match ext {
+                    "tx3g" => {
+                        let samples = report
+                            .get("samples")
+                            .and_then(serde_json::Value::as_array)
+                            .ok_or("tx3g report carries no samples")?;
+                        let mut binary = Vec::new();
+                        for sample in samples {
+                            let hex = sample
+                                .get("hex")
+                                .and_then(serde_json::Value::as_str)
+                                .ok_or("tx3g sample missing hex payload")?;
+                            binary.extend_from_slice(&hex_decode(hex)?);
+                        }
+                        Ok((binary, "tx3g"))
+                    }
+                    "json" => Ok((document.as_bytes().to_vec(), "json")),
+                    _ => Err(format!(
+                        "unsupported output extension .{ext} for tx3g export: expected .tx3g or .json"
+                    )),
+                };
+            }
+            match ext {
+                "json" => Ok((document.as_bytes().to_vec(), "json")),
+                _ => Err(format!(
+                    "unsupported output extension .{ext} for subtitle report: expected .json"
+                )),
+            }
+        }
+        "chapters" => match ext {
+            "json" => Ok((document.as_bytes().to_vec(), "json")),
+            _ => Err(format!(
+                "unsupported output extension .{ext} for chapter verification report: expected .json"
+            )),
+        },
+        "closed_captions" => match ext {
+            "json" => Ok((document.as_bytes().to_vec(), "json")),
+            "srt" => {
+                let cues = closed_caption_cues_from_report(report);
+                Ok((srt_render(&cues).into_bytes(), "srt"))
+            }
+            "vtt" => {
+                let cues = closed_caption_cues_from_report(report);
+                Ok((vtt_render(&cues).into_bytes(), "vtt"))
+            }
+            _ => Err(format!(
+                "unsupported output extension .{ext} for closed captions: expected .json, .srt or .vtt"
+            )),
+        },
+        other => Err(format!(
+            "The action {other:?} is not a subtitles and chapters action."
+        )),
+    }
+}
+
+/// The operation the settings, the bridge and the operations panel speak.
+///
+/// The request names the `action` — `subtitles` to read and re-render a
+/// subtitle file, `render` to render a JSON cue array, `chapters` to verify a
+/// chapter timing document and `closed_captions` to decode caption data — and
+/// the `source` the action runs on. It carries the same fields the command
+/// line carries: `format`, `output`, `expected_ms`, `tolerance_ms`, `channel`,
+/// `service` and `dtv`. Exported outputs must match a genuine native extension
+/// for the selected action and format; unsupported extensions or inputs are
+/// refused with no file written.
+pub fn operation(request: &serde_json::Value) -> R<serde_json::Value> {
+    let map = request
+        .as_object()
+        .ok_or("subtitles_chapters input must be a JSON object")?;
+    let (format, expected, tolerance, channel, service, dtv) =
+        parse_subtitles_chapters_options(map)?;
+    let action = match map.get("action") {
+        None | Some(serde_json::Value::Null) => "subtitles",
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => return Err("action must be text".into()),
+    };
+    if !matches!(action, "subtitles" | "render" | "chapters" | "closed_captions") {
+        return Err(format!(
+            "The action {action:?} is not a subtitles and chapters action."
+        ));
+    }
+    let source = match map.get("source") {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.as_str(),
+        _ => return Err("Name a source".into()),
+    };
+    let output_spec = match map.get("output") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("output path cannot be empty".into());
+            }
+            let path = std::path::PathBuf::from(trimmed);
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .ok_or_else(|| format!("output path {trimmed:?} needs a file extension"))?;
+            Some((path, ext))
+        }
+        Some(_) => return Err("output must be a file path".into()),
+    };
+    let mut args: Vec<String> = vec![
+        "disc-library".to_owned(),
+        format!("--{action}"),
+        source.to_owned(),
+        "--format".to_owned(),
+        format.clone(),
+    ];
+    if dtv {
         args.push("--dtv".to_owned());
     }
     for (flag, value) in [
@@ -3208,27 +3427,29 @@ pub fn operation(request: &serde_json::Value) -> R<serde_json::Value> {
             "The action {other:?} is not a subtitles and chapters action."
         )),
     }?;
+    let report = match serde_json::from_str::<serde_json::Value>(&document) {
+        Ok(parsed) => parsed,
+        Err(_) => serde_json::Value::String(document.clone()),
+    };
     let mut value = serde_json::json!({
         "action": action,
         "source": source,
         "format": format,
+        "report": report,
     });
-    match serde_json::from_str::<serde_json::Value>(&document) {
-        Ok(report) => {
-            value["report"] = report;
+    if let Some((path, ext)) = output_spec {
+        let (bytes, export_format) =
+            build_export_bytes(action, &format, &value["report"], &document, &ext)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
         }
-        Err(_) => {
-            value["report"] = serde_json::Value::String(document.clone());
-        }
-    }
-    if let Some(output) = request.get("output").and_then(serde_json::Value::as_str) {
-        let path = std::path::Path::new(output);
-        std::fs::write(path, document.as_bytes())
-            .map_err(|e| format!("Cannot write {output}: {e}"))?;
+        std::fs::write(&path, &bytes)
+            .map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
         value["exported"] = serde_json::json!({
-            "path": output,
-            "bytes": document.len(),
-            "format": format,
+            "path": path.display().to_string(),
+            "bytes": bytes.len(),
+            "format": export_format,
         });
     }
     Ok(value)

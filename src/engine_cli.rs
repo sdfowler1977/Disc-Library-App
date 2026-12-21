@@ -1203,10 +1203,17 @@ fn item_json(item: &crate::batch_queue::Item) -> Value {
 /// measured facts alone.
 pub fn scene_qc_summary(a: &[String]) -> R<String> {
     let path = first_path(a, "--scene-qc-summary SOURCE")?;
-    let pictures = crate::scene_qc::pictures_of(path, SCENE_FRAME_LIMIT)?;
+    let limit = runtime_settings()
+        .ok()
+        .and_then(|s| s.get_text("scene_qc").ok())
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("frames").and_then(Value::as_u64))
+        .filter(|&n| n > 0)
+        .map(|n| n as usize)
+        .unwrap_or(SCENE_FRAME_LIMIT);
+    let pictures = crate::scene_qc::pictures_of(path, limit)?;
     let settings = crate::scene_qc::Settings::default();
     let report = crate::scene_qc::scan(&pictures, &settings);
-    let receipt = report.receipt().line().to_owned();
     let facts = crate::scene_qc::ReviewFacts::from_report(
         &crate::scene_qc::label_of(path),
         &pictures,
@@ -1214,6 +1221,13 @@ pub fn scene_qc_summary(a: &[String]) -> R<String> {
         report,
     )
     .with_audio(&crate::scene_qc::clipping_of(path), &settings);
+    let receipt = crate::scene_qc::Report {
+        frames: facts.frames,
+        findings: facts.findings.clone(),
+    }
+    .receipt()
+    .line()
+    .to_owned();
     Ok(json!({
         "source": path.display().to_string(),
         "label": facts.label,
@@ -3352,7 +3366,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         [action, body] => (action, body.as_str()),
         _ => return Err("Expected an operation and a JSON object".into()),
     };
-    if !matches!(name, "transport_srt" | "render_queue") {
+    if !matches!(name, "transport_srt" | "render_queue" | "subtitles_chapters") {
         return Err("Expected a JSON object".into());
     }
     let mut values: serde_json::Map<String, Value> =
@@ -3435,12 +3449,33 @@ fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, r
 fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
-    for field in ["source", "source_path", "output", "second", "action", "id", "passphrase", "passphrase_file", "packet", "palette"] {
+    for field in [
+        "source",
+        "source_path",
+        "reference",
+        "output",
+        "second",
+        "action",
+        "id",
+        "passphrase",
+        "passphrase_file",
+        "packet",
+        "palette",
+    ] {
         if values.contains_key(field) {
             return Err(format!(
                 "Provide {field} with the operation, not as a saved default"
             ));
         }
+    }
+    if name == "scene_chapters" {
+        crate::scene_chapters::validate_defaults(&values)?;
+    }
+    if name == "scene_qc" {
+        crate::scene_qc::validate_defaults(&values)?;
+    }
+    if name == "subtitles_chapters" {
+        crate::subtitles_chapters::validate_defaults(&values)?;
     }
     if name == "capture_playbooks" {
         if let Some(limits) = values.get("limits") {

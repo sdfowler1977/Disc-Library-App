@@ -253,6 +253,165 @@ fn format_drive_watch_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_scene_chapters_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let label = response["label"].as_str().unwrap_or("Recording");
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let chapters = response
+        .pointer("/chapters/chapters")
+        .and_then(OperationValue::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Scene chapters: {label}  ·  {chapters} chapter(s)  ·  {frames} frame(s)"),
+    );
+    if let Some(receipt) = response["receipt"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Receipt: {receipt}"));
+    }
+    if let Some(exported) = response.get("exported").filter(|v| v.is_object()) {
+        let path = exported["path"].as_str().unwrap_or("");
+        let fmt = exported["format"].as_str().unwrap_or("txt");
+        let count = exported["chapters"].as_u64().unwrap_or(chapters as u64);
+        push_wrapped(&mut lines, format!("Exported ({fmt}, {count} chapters): {path}"));
+    }
+    for item in response["list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(OperationValue::as_str)
+    {
+        push_wrapped(&mut lines, item);
+    }
+    lines
+}
+
+fn format_scene_qc_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let label = response["label"].as_str().unwrap_or("Recording");
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let w = response.pointer("/size/0").and_then(OperationValue::as_u64).unwrap_or(0);
+    let h = response.pointer("/size/1").and_then(OperationValue::as_u64).unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Scene QC: {label}  ·  {w}x{h}  ·  {frames} frame(s)"),
+    );
+    if let Some(receipt) = response["receipt"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Receipt: {receipt}"));
+    }
+    if let Some(clip) = response.get("clipping").filter(|v| v.is_object()) {
+        if let Some(note) = clip["note"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("Audio: {note}"));
+        } else {
+            let peak = clip["peak"].as_i64().unwrap_or(0);
+            let clipped = clip["clipped"].as_u64().unwrap_or(0);
+            let rate = clip["sample_rate"].as_u64().unwrap_or(0);
+            let ch = clip["channels"].as_u64().unwrap_or(0);
+            let headroom = clip["headroom_db"]
+                .as_f64()
+                .map(|db| format!("{db:.2} dB"))
+                .unwrap_or_else(|| "silent".to_owned());
+            push_wrapped(
+                &mut lines,
+                format!("Audio: {ch}ch {rate} Hz  ·  peak {peak}  ·  clipped {clipped}  ·  headroom {headroom}"),
+            );
+        }
+    }
+    if let Some(plan_receipt) = response["re_encode_plan_receipt"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        push_wrapped(&mut lines, format!("Re-encode plan: {plan_receipt}"));
+    }
+    if let Some(exported) = response.get("exported").filter(|v| v.is_object()) {
+        let path = exported["path"].as_str().unwrap_or("");
+        let bytes = exported["bytes"].as_u64().unwrap_or(0);
+        push_wrapped(&mut lines, format!("Exported JSON ({bytes} B): {path}"));
+    }
+    for finding in response["findings"].as_array().into_iter().flatten() {
+        let defect = finding["defect"].as_str().unwrap_or("finding");
+        let text = finding["receipt"].as_str().unwrap_or("");
+        push_wrapped(&mut lines, format!("[{defect}] {text}"));
+    }
+    lines
+}
+
+fn format_subtitles_chapters_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("subtitles");
+    let source = response["source"].as_str().unwrap_or("");
+    let fmt = response["format"].as_str().unwrap_or("srt");
+    push_wrapped(
+        &mut lines,
+        format!("Subtitles & chapters ({action}, format {fmt}): {source}"),
+    );
+    if let Some(exported) = response.get("exported").filter(|v| v.is_object()) {
+        let path = exported["path"].as_str().unwrap_or("");
+        let bytes = exported["bytes"].as_u64().unwrap_or(0);
+        let efmt = exported["format"].as_str().unwrap_or(fmt);
+        push_wrapped(&mut lines, format!("Exported ({efmt}, {bytes} B): {path}"));
+    }
+    match &response["report"] {
+        OperationValue::String(text) => {
+            for line in text.lines().take(24) {
+                if !line.trim().is_empty() {
+                    push_wrapped(&mut lines, line);
+                }
+            }
+        }
+        OperationValue::Object(obj) => {
+            if let Some(entries) = obj.get("entries").and_then(OperationValue::as_u64) {
+                let issues = obj
+                    .get("issues")
+                    .and_then(OperationValue::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                push_wrapped(&mut lines, format!("Entries: {entries}  ·  Issues: {issues}"));
+                for issue in obj
+                    .get("issues")
+                    .and_then(OperationValue::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let kind = issue["kind"].as_str().unwrap_or("issue");
+                    let detail = issue["detail"].as_str().unwrap_or("");
+                    push_wrapped(&mut lines, format!("[{kind}] {detail}"));
+                }
+            } else if let Some(samples) = obj.get("samples").and_then(OperationValue::as_array) {
+                push_wrapped(&mut lines, format!("tx3g samples: {}", samples.len()));
+                for sample in samples {
+                    let idx = sample["index"].as_u64().unwrap_or(0);
+                    let text = sample["text"].as_str().unwrap_or("");
+                    push_wrapped(&mut lines, format!("{idx}. {text}"));
+                }
+            } else if let Some(cues) = obj.get("cues").and_then(OperationValue::as_array) {
+                let kind = obj.get("kind").and_then(OperationValue::as_str).unwrap_or("captions");
+                push_wrapped(&mut lines, format!("Captions ({kind}): {} cue(s)", cues.len()));
+                for cue in cues {
+                    let start = cue["start_ms"].as_u64().unwrap_or(0);
+                    let text = cue["text"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            cue["rows"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(OperationValue::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" / ")
+                        });
+                    push_wrapped(&mut lines, format!("{start} ms  ·  {text}"));
+                }
+            } else if let Some(kind) = obj.get("kind").and_then(OperationValue::as_str) {
+                push_wrapped(&mut lines, format!("Kind: {kind}"));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -272,6 +431,24 @@ fn operation_result_lines(
             let lines = format_drive_watch_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Events"));
+            }
+        }
+        if kind == "scene_chapters" {
+            let lines = format_scene_chapters_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Chapters"));
+            }
+        }
+        if kind == "scene_qc" {
+            let lines = format_scene_qc_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Findings"));
+            }
+        }
+        if kind == "subtitles_chapters" {
+            let lines = format_subtitles_chapters_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Report"));
             }
         }
         if resp
@@ -305,7 +482,10 @@ fn operation_result_lines(
             push_wrapped(&mut lines, format!("Fault: {detail}"));
             return Some((lines, "Details"));
         }
-        if matches!(kind, "disc_identify" | "drive_watch") {
+        if matches!(
+            kind,
+            "disc_identify" | "drive_watch" | "scene_chapters" | "scene_qc" | "subtitles_chapters"
+        ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
             return Some((lines, "Details"));
@@ -427,6 +607,16 @@ impl OperationPanel {
         if self.kind == "dvd_nav" {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
+        }
+        if self.kind == "subtitles_chapters" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or_default();
+                match self.action {
+                    "chapters" => matches!(key, "source" | "output" | "expected_ms" | "tolerance_ms"),
+                    "closed_captions" => matches!(key, "source" | "output" | "channel" | "service" | "dtv"),
+                    _ => matches!(key, "source" | "output" | "format"),
+                }
+            });
         }
         fields
     }
@@ -1481,6 +1671,7 @@ impl App {
                     "play" => "Play DVD",
                     "menu_picture" => "DVD menu",
                     "subtitles" => "Subtitles",
+                    "render" if self.operation.kind == "subtitles_chapters" => "Render",
                     "chapters" => "Chapters",
                     "closed_captions" => "Closed captions",
                     _ => a,
@@ -1846,7 +2037,15 @@ impl App {
                     {
                         AMBER
                     } else if row == 0
-                        && matches!(self.operation.kind, "disc_identify" | "drive_watch" | "drive_health")
+                        && matches!(
+                            self.operation.kind,
+                            "disc_identify"
+                                | "drive_watch"
+                                | "drive_health"
+                                | "scene_chapters"
+                                | "scene_qc"
+                                | "subtitles_chapters"
+                        )
                     {
                         CYAN
                     } else {
@@ -2367,5 +2566,118 @@ mod operation_tests {
             crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn scene_chapters_qc_and_subtitles_work_end_to_end_in_operations_ui() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("scene-chapters-qc-ui");
+        let clip_path = data.path.join("scenes.m2v");
+        let mut stream = Vec::new();
+        for level in [16u8, 160, 70] {
+            stream.extend_from_slice(&generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 48,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 10,
+                telecined: false,
+                letterboxed: false,
+                luma_level: level,
+            }));
+        }
+        fs::write(&clip_path, &stream).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+
+        // 1. Scene chapters: selectable, runtime-configurable, writes real output, formats clean lines.
+        let out_txt = data.path.join("chapters.txt");
+        app.action("op:kind:scene_chapters").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(clip_path.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(out_txt.to_str().unwrap());
+        app.action("op:field:frames").unwrap();
+        app.input("24");
+        app.action("op:field:min_chapter_frames").unwrap();
+        app.input("5");
+        execute(&mut app, &mut canvas);
+        let (ch_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("scene_chapters formats labeled lines");
+        assert!(ch_lines.iter().any(|l| l.starts_with("Scene chapters:") && l.contains("24 frame")), "{ch_lines:?}");
+        assert!(ch_lines.iter().any(|l| l.starts_with("Exported (txt,")), "{ch_lines:?}");
+        assert!(out_txt.is_file());
+        assert!(!fs::read_to_string(&out_txt).unwrap().is_empty());
+
+        // Unsupported extension refused in UI with Error and no file created.
+        let bad_out = data.path.join("chapters.bogus");
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(bad_out.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.starts_with("Error:"), "{}", app.operation.result);
+        assert!(!bad_out.exists(), "refused extension must not write a file");
+
+        // 2. Scene QC: runs on real media, writes JSON report, formats findings cleanly.
+        let qc_json = data.path.join("qc.json");
+        app.action("op:kind:scene_qc").unwrap();
+        app.operation.source.clear();
+        app.operation.output.clear();
+        app.action("op:field:source").unwrap();
+        app.input(clip_path.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(qc_json.to_str().unwrap());
+        app.action("op:field:frames").unwrap();
+        app.input("20");
+        app.action("op:field:frozen_frames").unwrap();
+        app.input("3");
+        execute(&mut app, &mut canvas);
+        let (qc_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("scene_qc formats labeled lines");
+        assert!(qc_lines.iter().any(|l| l.starts_with("Scene QC:") && l.contains("64x48") && l.contains("20 frame")), "{qc_lines:?}");
+        assert!(qc_lines.iter().any(|l| l.starts_with("Exported JSON")), "{qc_lines:?}");
+        let parsed_qc: OperationValue = serde_json::from_str(&fs::read_to_string(&qc_json).unwrap()).unwrap();
+        assert_eq!(parsed_qc["frames"], 20);
+
+        // 3. Subtitles & chapters: action-scoped controls and real VTT export.
+        let srt_path = data.path.join("show.srt");
+        let vtt_path = data.path.join("show.vtt");
+        fs::write(&srt_path, "1\n00:00:01,000 --> 00:00:02,000\nHello UI\n\n").unwrap();
+        app.action("op:kind:subtitles_chapters").unwrap();
+        app.operation.source.clear();
+        app.operation.output.clear();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:action:chapters"));
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:format:vtt"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:expected_ms"));
+        app.action("op:field:source").unwrap();
+        app.input(srt_path.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(vtt_path.to_str().unwrap());
+        app.action("op:choice:format:vtt").unwrap();
+        execute(&mut app, &mut canvas);
+        let (sub_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("subtitles_chapters formats labeled lines");
+        assert!(sub_lines.iter().any(|l| l.contains("Exported (vtt,")), "{sub_lines:?}");
+        assert!(fs::read_to_string(&vtt_path).unwrap().starts_with("WEBVTT"));
+
+        // Switching to chapters action shows expected_ms and hides format.
+        app.action("op:action:chapters").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:expected_ms"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:choice:format:vtt"));
     }
 }

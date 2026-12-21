@@ -158,12 +158,32 @@ fn main() {
         println!("{}", autopilot::cli(&a).unwrap_or_default());
         return;
     }
-    if a.get(1).is_some_and(|s| s == "--scene-qc") {
-        println!("{}", scene_qc::cli(&a).unwrap_or_default());
+    if a.get(1).is_some_and(|s| s == "--scene-qc")
+        && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
+    {
+        match scene_qc::cli_args_to_request(&a)
+            .and_then(|req| engine_cli::operation("scene_qc", &req.to_string()))
+        {
+            Ok(value) => println!("{value}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
         return;
     }
-    if a.get(1).is_some_and(|s| s == "--scene-chapters") {
-        println!("{}", scene_chapters::cli(&a).unwrap_or_default());
+    if a.get(1).is_some_and(|s| s == "--scene-chapters")
+        && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
+    {
+        match scene_chapters::cli_args_to_request(&a)
+            .and_then(|req| engine_cli::operation("scene_chapters", &req.to_string()))
+        {
+            Ok(value) => println!("{value}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
         return;
     }
     if a.get(1).is_some_and(|s| s == "--series-plan") {

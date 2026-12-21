@@ -28,12 +28,13 @@ use crate::ai_providers;
 use crate::autopilot::{Advisor, AiRouter, DecisionSource, Receipt, VerifiedProposal};
 use crate::disc::R;
 use crate::media_pipeline::ac3::{decode_ac3, DecodedAc3Frame};
-use crate::media_pipeline::mpeg2::Mpeg2Reader;
+use crate::media_pipeline::mp4;
 use crate::media_pipeline::ps::{EsKind, PsDemuxer};
 use crate::media_pipeline::source::{self, SourceKind};
+use crate::media_pipeline::transport;
 use crate::scene_qc::{Picture, Run};
+use crate::subtitles_chapters::{srt_render, vtt_render, Cue};
 use serde_json::{json, Value};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Every bound the chaptering runs on. Each one is a whole number the product
@@ -1283,71 +1284,10 @@ fn label_of(path: &Path) -> String {
     clean_label(&stem)
 }
 
-/// The pictures of a source, up to a bound. The pictures are decoded with the
-/// in-process pipeline; no external program is started.
-fn pictures_of(path: &Path, limit: usize) -> R<Vec<Picture>> {
-    let stream = read_video_stream(path)?;
-    let mut reader = Mpeg2Reader::new();
-    reader.push(&stream);
-    reader.finish();
-    let mut pictures = Vec::new();
-    loop {
-        let frames = reader.next_pictures()?;
-        if frames.is_empty() {
-            break;
-        }
-        for frame in frames {
-            pictures.push(Picture::from_frame(&frame)?);
-            if pictures.len() >= limit {
-                return Ok(pictures);
-            }
-        }
-    }
-    Ok(pictures)
-}
-
-/// The video elementary stream of a source, up to eight megabytes.
-fn read_video_stream(path: &Path) -> R<Vec<u8>> {
-    match source::detect(path)? {
-        SourceKind::ProgramStream => {
-            let mut demuxer = PsDemuxer::open(path)?;
-            let mut video = Vec::new();
-            while let Some(chunk) = demuxer.next_chunk()? {
-                if chunk.kind == EsKind::Video {
-                    video.extend_from_slice(&chunk.data);
-                    if video.len() > 8 << 20 {
-                        break;
-                    }
-                }
-            }
-            Ok(video)
-        }
-        SourceKind::Mpeg2Elementary => {
-            let mut file =
-                std::fs::File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
-            let mut buffer = Vec::new();
-            let mut block = vec![0u8; 4 << 20];
-            loop {
-                let read = file
-                    .read(&mut block)
-                    .map_err(|e| format!("Cannot read the source: {e}"))?;
-                if read == 0 {
-                    break;
-                }
-                buffer.extend_from_slice(&block[..read]);
-                if buffer.len() > 8 << 20 {
-                    break;
-                }
-            }
-            Ok(buffer)
-        }
-        _ => Err("The source cannot be scanned".into()),
-    }
-}
-
 /// The audio of a source, measured frame by frame. A source without a decoded
 /// audio track yields empty levels and a note that says why; the chapter list
-/// then stands on the pictures alone.
+/// then stands on the pictures alone. No artificial byte cap truncates long
+/// recordings.
 fn audio_of(path: &Path) -> R<AudioReading> {
     let levels = match source::detect(path)? {
         SourceKind::ProgramStream => {
@@ -1356,9 +1296,6 @@ fn audio_of(path: &Path) -> R<AudioReading> {
             while let Some(chunk) = demuxer.next_chunk()? {
                 if chunk.kind == EsKind::Audio {
                     audio.extend_from_slice(&chunk.data);
-                    if audio.len() > 8 << 20 {
-                        break;
-                    }
                 }
             }
             if audio.is_empty() {
@@ -1369,23 +1306,25 @@ fn audio_of(path: &Path) -> R<AudioReading> {
             }
             decode_reading(&audio)?
         }
+        SourceKind::TransportStream => {
+            let bytes =
+                std::fs::read(path).map_err(|e| format!("Cannot read the source: {e}"))?;
+            let tracks = transport::demux(&bytes)?;
+            let Some(track) = tracks
+                .into_iter()
+                .find(|t| t.codec == transport::Codec::Ac3 && !t.bytes.is_empty())
+            else {
+                return Ok(AudioReading {
+                    levels: Vec::new(),
+                    note: Some("The source carries no decoded audio".to_owned()),
+                });
+            };
+            decode_reading(&track.bytes)?
+        }
+        SourceKind::Mp4 => audio_of_mp4(path)?,
         SourceKind::Ac3Elementary => {
-            let mut file =
-                std::fs::File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
-            let mut buffer = Vec::new();
-            let mut block = vec![0u8; 4 << 20];
-            loop {
-                let read = file
-                    .read(&mut block)
-                    .map_err(|e| format!("Cannot read the source: {e}"))?;
-                if read == 0 {
-                    break;
-                }
-                buffer.extend_from_slice(&block[..read]);
-                if buffer.len() > 8 << 20 {
-                    break;
-                }
-            }
+            let buffer =
+                std::fs::read(path).map_err(|e| format!("Cannot read the source: {e}"))?;
             if buffer.is_empty() {
                 return Ok(AudioReading {
                     levels: Vec::new(),
@@ -1406,6 +1345,56 @@ fn audio_of(path: &Path) -> R<AudioReading> {
     Ok(levels)
 }
 
+/// Read and measure per-block energy from an MP4 file's AC-3 or AAC audio track.
+fn audio_of_mp4(path: &Path) -> R<AudioReading> {
+    let tracks = mp4::read_tracks(path)?;
+    let Some(audio) = tracks.iter().find(|t| !t.is_video() && !t.sizes.is_empty()) else {
+        return Ok(AudioReading {
+            levels: Vec::new(),
+            note: Some("The source carries no audio".to_owned()),
+        });
+    };
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+    if audio.is_ac3 {
+        let mut stream = Vec::new();
+        for index in 0..audio.sizes.len() {
+            stream.extend_from_slice(&mp4::read_sample(&mut file, audio, index)?);
+        }
+        return decode_reading(&stream);
+    }
+    let channels = usize::from(audio.channels);
+    if channels == 0 {
+        return Ok(AudioReading {
+            levels: Vec::new(),
+            note: Some("The source carries no audio".to_owned()),
+        });
+    }
+    let mut samples = Vec::with_capacity(audio.sizes.len());
+    for index in 0..audio.sizes.len() {
+        samples.push(mp4::read_sample(&mut file, audio, index)?);
+    }
+    match crate::media_pipeline::decode_audio(&samples, channels) {
+        Ok(interleaved) => {
+            let block_samples = 256 * channels;
+            let mut levels = Vec::with_capacity(interleaved.len().div_ceil(block_samples));
+            for chunk in interleaved.chunks(block_samples) {
+                let mut energy = 0f64;
+                for &sample in chunk {
+                    let s = f64::from(sample);
+                    energy += s * s;
+                }
+                levels.push((energy * 1_000_000_000_000.0).min(u64::from(u32::MAX) as f64) as u32);
+            }
+            Ok(AudioReading { levels, note: None })
+        }
+        Err(fault) => Ok(AudioReading {
+            levels: Vec::new(),
+            note: Some(format!("The audio could not be decoded: {fault}")),
+        }),
+    }
+}
+
 /// Decodes one audio elementary stream into per-frame energy.
 fn decode_reading(stream: &[u8]) -> R<AudioReading> {
     match decode_ac3(stream) {
@@ -1420,56 +1409,271 @@ fn decode_reading(stream: &[u8]) -> R<AudioReading> {
     }
 }
 
-/// The command line entry for the chapter list.
-///
-/// `--scene-chapters <source>` builds the chapter list of a source;
-/// `--frames <count>` bounds how many pictures are scanned, up to the
-/// product's own limit of 600. The answer is one JSON object that carries the
-/// chapter list, the plain chapter list and the receipt of both.
-pub fn cli(a: &[String]) -> Option<String> {
-    if a.get(1).map(|s| s.as_str()) != Some("--scene-chapters") {
-        return None;
+const SCENE_CHAPTERS_FIELDS: &[&str] = &[
+    "source",
+    "output",
+    "frames",
+    "histogram_bins",
+    "block_step",
+    "block_change_level",
+    "cut_distance_percent",
+    "cut_change_percent",
+    "cut_dominant_percent",
+    "fade_distance_percent",
+    "fade_min_frames",
+    "fade_total_level",
+    "window",
+    "cut_gap_frames",
+    "black_luma",
+    "black_spread",
+    "black_chroma",
+    "black_min_frames",
+    "silence_level",
+    "silence_min_frames",
+    "min_chapter_frames",
+    "trim_interior_black",
+];
+
+fn opt_u8(map: &serde_json::Map<String, Value>, key: &str) -> R<Option<u8>> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be an integer between 0 and 255")),
     }
-    let path = match a.get(2) {
-        Some(path) => PathBuf::from(path),
-        None => return Some(json!({"error": "Name a source"}).to_string()),
-    };
-    let mut request = json!({ "source": path.display().to_string() });
-    if a.get(3).is_some_and(|flag| flag == "--frames") {
-        request["frames"] = match a.get(4).and_then(|v| v.parse::<u64>().ok()) {
-            Some(count) if count > 0 => json!(count),
-            _ => return Some(json!({"error": "--frames needs a count"}).to_string()),
-        };
-    }
-    Some(
-        match operation(&request) {
-            Ok(value) => value.to_string(),
-            Err(fault) => json!({"error": fault}).to_string(),
-        },
-    )
 }
 
-/// The operation the settings, the bridge and the operations panel speak.
-///
-/// The request names the `source`, may bound the pictures it scans with
-/// `frames`, and may name an `output` the chapter timing document is written
-/// to. It answers with the same object the `--scene-chapters` command line
-/// answers with, plus the export when one was asked for.
-pub fn operation(request: &Value) -> R<Value> {
-    let path = PathBuf::from(
-        request
-            .get("source")
-            .and_then(Value::as_str)
-            .ok_or("Name a source")?,
-    );
-    let limit = match request.get("frames") {
+fn opt_u32(map: &serde_json::Map<String, Value>, key: &str, min: u32) -> R<Option<u32>> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n >= min)
+            .map(Some)
+            .ok_or_else(|| {
+                if min > 0 {
+                    format!("{key} must be a positive integer")
+                } else {
+                    format!("{key} must be a non-negative integer")
+                }
+            }),
+    }
+}
+
+fn opt_bool(map: &serde_json::Map<String, Value>, key: &str) -> R<Option<bool>> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be true or false")),
+    }
+}
+
+fn parse_config(map: &serde_json::Map<String, Value>) -> R<(usize, ChapterSettings)> {
+    for key in map.keys() {
+        if !SCENE_CHAPTERS_FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown scene_chapters field {key:?}"));
+        }
+    }
+    let limit = match map.get("frames") {
         None | Some(Value::Null) => 600,
         Some(count) => count
             .as_u64()
             .filter(|count| *count > 0)
             .ok_or("frames needs a count")?,
     } as usize;
-    let pictures = pictures_of(&path, limit)?;
+    let mut settings = ChapterSettings::default();
+    if let Some(v) = opt_u32(map, "histogram_bins", 2)? { settings.histogram_bins = v; }
+    if let Some(v) = opt_u32(map, "block_step", 2)? { settings.block_step = v; }
+    if let Some(v) = opt_u8(map, "block_change_level")? { settings.block_change_level = v; }
+    if let Some(v) = opt_u32(map, "cut_distance_percent", 1)? { settings.cut_distance_percent = v; }
+    if let Some(v) = opt_u32(map, "cut_change_percent", 1)? { settings.cut_change_percent = v; }
+    if let Some(v) = opt_u32(map, "cut_dominant_percent", 1)? { settings.cut_dominant_percent = v; }
+    if let Some(v) = opt_u32(map, "fade_distance_percent", 1)? { settings.fade_distance_percent = v; }
+    if let Some(v) = opt_u32(map, "fade_min_frames", 1)? { settings.fade_min_frames = v; }
+    if let Some(v) = opt_u8(map, "fade_total_level")? { settings.fade_total_level = v; }
+    if let Some(v) = opt_u32(map, "window", 1)? { settings.window = v; }
+    if let Some(v) = opt_u32(map, "cut_gap_frames", 1)? { settings.cut_gap_frames = v; }
+    if let Some(v) = opt_u8(map, "black_luma")? { settings.black_luma = v; }
+    if let Some(v) = opt_u8(map, "black_spread")? { settings.black_spread = v; }
+    if let Some(v) = opt_u8(map, "black_chroma")? { settings.black_chroma = v; }
+    if let Some(v) = opt_u32(map, "black_min_frames", 1)? { settings.black_min_frames = v; }
+    if let Some(v) = opt_u32(map, "silence_level", 0)? { settings.silence_level = v; }
+    if let Some(v) = opt_u32(map, "silence_min_frames", 1)? { settings.silence_min_frames = v; }
+    if let Some(v) = opt_u32(map, "min_chapter_frames", 1)? { settings.min_chapter_frames = v; }
+    if let Some(v) = opt_bool(map, "trim_interior_black")? { settings.trim_interior_black = v; }
+    Ok((limit, settings))
+}
+
+/// Validate saved default settings for `scene_chapters` in `SettingsRegistry`.
+pub fn validate_defaults(values: &serde_json::Map<String, Value>) -> R<()> {
+    parse_config(values).map(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportKind {
+    Txt,
+    Json,
+    Srt,
+    Vtt,
+}
+
+impl ExportKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Txt => "txt",
+            Self::Json => "json",
+            Self::Srt => "srt",
+            Self::Vtt => "vtt",
+        }
+    }
+}
+
+fn validate_output_path(raw: &str) -> R<(PathBuf, ExportKind)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("output path cannot be empty".into());
+    }
+    let path = PathBuf::from(trimmed);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let kind = match ext.as_str() {
+        "txt" => ExportKind::Txt,
+        "json" => ExportKind::Json,
+        "srt" => ExportKind::Srt,
+        "vtt" => ExportKind::Vtt,
+        _ => {
+            return Err(format!(
+                "Unsupported scene_chapters output extension {ext:?}: expected .txt, .json, .srt or .vtt"
+            ))
+        }
+    };
+    Ok((path, kind))
+}
+
+fn export_chapters(chapters: &Chapters, path: &Path, kind: ExportKind) -> R<(u32, usize)> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    }
+    match kind {
+        ExportKind::Txt => {
+            let count = write_timing(chapters, path)?;
+            let bytes = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+            Ok((count, bytes))
+        }
+        ExportKind::Json => {
+            let rendered = serde_json::to_string_pretty(&chapters.to_value())
+                .map_err(|e| format!("Cannot serialize chapters: {e}"))?;
+            std::fs::write(path, rendered.as_bytes())
+                .map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+            Ok((chapters.chapters.len() as u32, rendered.len()))
+        }
+        ExportKind::Srt | ExportKind::Vtt => {
+            let cues: Vec<Cue> = chapters
+                .chapters
+                .iter()
+                .enumerate()
+                .map(|(index, chapter)| Cue {
+                    start_ms: chapters.milliseconds(chapter.start),
+                    end_ms: chapters.milliseconds(chapter.end),
+                    text: chapter
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| format!("Chapter {}", index + 1)),
+                })
+                .collect();
+            let rendered = if kind == ExportKind::Vtt {
+                vtt_render(&cues)
+            } else {
+                srt_render(&cues)
+            };
+            std::fs::write(path, rendered.as_bytes())
+                .map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+            Ok((chapters.chapters.len() as u32, rendered.len()))
+        }
+    }
+}
+
+/// Parse positional CLI arguments `--scene-chapters <source> [--frames N] [--output PATH]`
+/// into an operation JSON request.
+pub fn cli_args_to_request(a: &[String]) -> R<Value> {
+    let path = a
+        .get(2)
+        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+        .ok_or("Name a source")?;
+    let mut request = json!({ "source": path });
+    let mut index = 3;
+    while index < a.len() {
+        match a[index].as_str() {
+            "--frames" => {
+                let count = a
+                    .get(index + 1)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|&count| count > 0)
+                    .ok_or("--frames needs a count")?;
+                request["frames"] = json!(count);
+                index += 2;
+            }
+            "--output" => {
+                let output = a
+                    .get(index + 1)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("--output needs a file path")?;
+                request["output"] = json!(output);
+                index += 2;
+            }
+            other => return Err(format!("Unknown --scene-chapters argument {other:?}")),
+        }
+    }
+    Ok(request)
+}
+
+/// The command line entry for the chapter list (tested directly by unit tests).
+#[cfg(test)]
+pub fn cli(a: &[String]) -> Option<String> {
+    if a.get(1).map(|s| s.as_str()) != Some("--scene-chapters") {
+        return None;
+    }
+    let request = match cli_args_to_request(a) {
+        Ok(req) => req,
+        Err(fault) => return Some(json!({"error": fault}).to_string()),
+    };
+    Some(match operation(&request) {
+        Ok(value) => value.to_string(),
+        Err(fault) => json!({"error": fault}).to_string(),
+    })
+}
+
+/// The operation the settings, the bridge and the operations panel speak.
+///
+/// The request names the `source`, may bound the pictures it scans with
+/// `frames`, may configure any [`ChapterSettings`] field at runtime, and may
+/// name an `output` (`.txt`, `.json`, `.srt` or `.vtt`) to write the chapters
+/// to in genuine native format.
+pub fn operation(request: &Value) -> R<Value> {
+    let map = request
+        .as_object()
+        .ok_or("scene_chapters input must be a JSON object")?;
+    let (limit, settings) = parse_config(map)?;
+    let source = match map.get("source") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.as_str(),
+        _ => return Err("Name a source".into()),
+    };
+    let output_spec = match map.get("output") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(validate_output_path(raw)?),
+        Some(_) => return Err("output must be a file path".into()),
+    };
+    let path = PathBuf::from(source);
+    let pictures = crate::scene_qc::pictures_of(&path, limit)?;
     let audio = match audio_of(&path) {
         Ok(reading) => reading,
         Err(fault) => AudioReading {
@@ -1483,7 +1687,6 @@ pub fn operation(request: &Value) -> R<Value> {
             frame_rate_den: info.fps.1,
         })
         .unwrap_or_default();
-    let settings = ChapterSettings::default();
     let chapters = build(&pictures, Some(&audio), &settings, &timing);
     let facts = ChapterFacts::collect(label_of(&path), chapters);
     let home = crate::queue::home();
@@ -1514,12 +1717,13 @@ pub fn operation(request: &Value) -> R<Value> {
         },
         "fallback": verified.fallback,
     });
-    if let Some(output) = request.get("output").and_then(Value::as_str) {
-        let output = PathBuf::from(output);
-        let written = write_timing(&verified.proposal, &output)?;
+    if let Some((output, kind)) = output_spec {
+        let (written, bytes) = export_chapters(&verified.proposal, &output, kind)?;
         value["exported"] = json!({
             "path": output.display().to_string(),
             "chapters": written,
+            "bytes": bytes,
+            "format": kind.name(),
         });
     }
     Ok(value)

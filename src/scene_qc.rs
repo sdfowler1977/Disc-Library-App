@@ -22,10 +22,13 @@ use crate::ai_providers;
 use crate::autopilot::{Advisor, AiRouter, DecisionSource, Receipt, VerifiedProposal};
 use crate::disc::R;
 use crate::media_pipeline::ac3::FRAME_SAMPLES;
+use crate::media_pipeline::h264::BaselineH264Decoder;
+use crate::media_pipeline::mp4;
 use crate::media_pipeline::mpeg2::{DecodedFrame, Mpeg2Reader};
 use crate::media_pipeline::ps::{EsKind, PsDemuxer};
 use crate::media_pipeline::quality::{measure_sequence, SceneFrame};
 use crate::media_pipeline::source::{self, SourceKind};
+use crate::media_pipeline::transport;
 use serde_json::{json, Value};
 use std::cmp::{max, min};
 use std::io::Read;
@@ -63,20 +66,21 @@ impl Picture {
                 luma.len()
             ));
         }
-        let chroma = chroma_area(width, height);
-        if cb.len() != chroma || cr.len() != chroma {
-            return Err(format!(
-                "A colour plane carries {} bytes, the picture needs {chroma}",
-                cb.len().min(cr.len())
-            ));
-        }
-        Ok(Self {
+        let picture = Self {
             width,
             height,
             luma,
             cb,
             cr,
-        })
+        };
+        let chroma = picture.chroma_width() * ((height + 1) as usize / 2);
+        if picture.cb.len() != chroma || picture.cr.len() != chroma {
+            return Err(format!(
+                "A colour plane carries {} bytes, the picture needs {chroma}",
+                picture.cb.len().min(picture.cr.len())
+            ));
+        }
+        Ok(picture)
     }
 
     /// Own a picture from a decoded frame of the pipeline.
@@ -101,7 +105,7 @@ impl Picture {
 
     /// A flat picture at one luma level. A fixture the product uses to prove
     /// a detector stays quiet on a picture with no structure.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn solid(width: u32, height: u32, luma: u8) -> Self {
         Self {
             width,
@@ -114,7 +118,7 @@ impl Picture {
 
     /// A horizontal gradient quantised into a fixed number of bands. With
     /// few bands the picture shows colour banding; with many it is smooth.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn gradient(width: u32, height: u32, bands: usize) -> Self {
         let bands = bands.max(2);
         let mut luma = Vec::with_capacity(width as usize * height as usize);
@@ -135,7 +139,6 @@ impl Picture {
     }
 
     /// The width of a half-resolution colour plane.
-    #[allow(dead_code)]
     fn chroma_width(&self) -> usize {
         (self.width + 1) as usize / 2
     }
@@ -992,7 +995,6 @@ impl Defect {
     }
 
     /// Read a defect name back.
-    #[allow(dead_code)]
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s.trim().to_ascii_lowercase().as_str() {
             "black-frames" | "black" => Self::BlackFrames,
@@ -1223,7 +1225,6 @@ pub struct Report {
 
 impl Report {
     /// Whether the report carries a finding of one kind.
-    #[allow(dead_code)]
     pub fn finds(&self, defect: Defect) -> bool {
         self.findings.iter().any(|f| f.defect() == defect)
     }
@@ -1246,10 +1247,10 @@ impl Report {
         }
         let mut parts = Vec::new();
         for defect in Defect::ALL {
-            let found = self.findings_of(defect);
-            if found.is_empty() {
+            if !self.finds(defect) {
                 continue;
             }
+            let found = self.findings_of(defect);
             parts.push(describe_defect(defect, &found));
         }
         Receipt::new(&format!(
@@ -1899,14 +1900,31 @@ pub fn clip_findings(clip: &ClipMeasurement, settings: &Settings) -> Vec<Finding
     findings
 }
 
-/// The decoded sound of a source.
+/// The decoded sound of a source, measured against the default ceiling.
+pub fn clipping_of(path: &Path) -> ClipMeasurement {
+    clipping_of_with_ceiling(path, Settings::default().clip_ceiling)
+}
+
+/// The decoded sound of a source, measured against `ceiling`.
 ///
 /// The audio track is read through the pipeline's own demuxer and decoded with
 /// the pipeline's own decoder, so no external program is asked for anything. A
 /// source that carries no decoded audio yields an empty measurement with a note
 /// that says why, and the quality control then runs on the pictures alone.
-pub fn clipping_of(path: &Path) -> ClipMeasurement {
-    let stream = match audio_stream_of(path) {
+pub fn clipping_of_with_ceiling(path: &Path, ceiling: i32) -> ClipMeasurement {
+    let kind = match source::detect(path) {
+        Ok(kind) => kind,
+        Err(fault) => {
+            return ClipMeasurement {
+                note: Some(fault),
+                ..Default::default()
+            }
+        }
+    };
+    if kind == SourceKind::Mp4 {
+        return clipping_of_mp4(path, ceiling);
+    }
+    let stream = match audio_stream_of(path, kind) {
         Ok(Some(stream)) => stream,
         Ok(None) => {
             return ClipMeasurement {
@@ -1922,7 +1940,7 @@ pub fn clipping_of(path: &Path) -> ClipMeasurement {
         }
     };
     match crate::media_pipeline::ac3::decode_pcm(&stream) {
-        Ok(pcm) => measure_clipping(&pcm.planes, pcm.sample_rate, Settings::default().clip_ceiling),
+        Ok(pcm) => measure_clipping(&pcm.planes, pcm.sample_rate, ceiling),
         Err(fault) => ClipMeasurement {
             note: Some(format!("The audio could not be decoded: {fault}")),
             ..Default::default()
@@ -1930,39 +1948,118 @@ pub fn clipping_of(path: &Path) -> ClipMeasurement {
     }
 }
 
-/// The audio elementary stream of a source, up to eight megabytes.
-fn audio_stream_of(path: &Path) -> R<Option<Vec<u8>>> {
-    match source::detect(path)? {
+/// Measure audio clipping from an MP4 file carrying AC-3 or AAC audio.
+fn clipping_of_mp4(path: &Path, ceiling: i32) -> ClipMeasurement {
+    let tracks = match mp4::read_tracks(path) {
+        Ok(tracks) => tracks,
+        Err(fault) => {
+            return ClipMeasurement {
+                note: Some(fault),
+                ..Default::default()
+            }
+        }
+    };
+    let Some(audio) = tracks.iter().find(|t| !t.is_video() && !t.sizes.is_empty()) else {
+        return ClipMeasurement {
+            note: Some("The source carries no decoded audio".to_owned()),
+            ..Default::default()
+        };
+    };
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) => {
+            return ClipMeasurement {
+                note: Some(format!("Cannot open the source: {e}")),
+                ..Default::default()
+            }
+        }
+    };
+    if audio.is_ac3 {
+        let mut stream = Vec::new();
+        for index in 0..audio.sizes.len() {
+            match mp4::read_sample(&mut file, audio, index) {
+                Ok(sample) => stream.extend_from_slice(&sample),
+                Err(fault) => {
+                    return ClipMeasurement {
+                        note: Some(fault),
+                        ..Default::default()
+                    }
+                }
+            }
+        }
+        return match crate::media_pipeline::ac3::decode_pcm(&stream) {
+            Ok(pcm) => measure_clipping(&pcm.planes, pcm.sample_rate, ceiling),
+            Err(fault) => ClipMeasurement {
+                note: Some(format!("The audio could not be decoded: {fault}")),
+                ..Default::default()
+            },
+        };
+    }
+    let channels = usize::from(audio.channels);
+    if channels == 0 {
+        return ClipMeasurement {
+            note: Some("The source carries no decoded audio".to_owned()),
+            ..Default::default()
+        };
+    }
+    let mut samples = Vec::with_capacity(audio.sizes.len());
+    for index in 0..audio.sizes.len() {
+        match mp4::read_sample(&mut file, audio, index) {
+            Ok(sample) => samples.push(sample),
+            Err(fault) => {
+                return ClipMeasurement {
+                    note: Some(fault),
+                    ..Default::default()
+                }
+            }
+        }
+    }
+    match crate::media_pipeline::decode_audio(&samples, channels) {
+        Ok(interleaved) => {
+            let per_channel = interleaved.len() / channels;
+            let mut planes = vec![Vec::with_capacity(per_channel); channels];
+            for frame in interleaved.chunks_exact(channels) {
+                for (ch, &sample) in frame.iter().enumerate() {
+                    let scaled = (sample * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+                    planes[ch].push(scaled);
+                }
+            }
+            measure_clipping(&planes, audio.sample_rate.max(1), ceiling)
+        }
+        Err(fault) => ClipMeasurement {
+            note: Some(format!("The audio could not be decoded: {fault}")),
+            ..Default::default()
+        },
+    }
+}
+
+/// The complete AC-3 audio elementary stream of a source, with no artificial byte cap.
+fn audio_stream_of(path: &Path, kind: SourceKind) -> R<Option<Vec<u8>>> {
+    match kind {
         SourceKind::ProgramStream => {
             let mut demuxer = PsDemuxer::open(path)?;
             let mut audio = Vec::new();
             while let Some(chunk) = demuxer.next_chunk()? {
                 if chunk.kind == EsKind::Audio {
                     audio.extend_from_slice(&chunk.data);
-                    if audio.len() > 8 << 20 {
-                        break;
-                    }
                 }
             }
             Ok(if audio.is_empty() { None } else { Some(audio) })
         }
+        SourceKind::TransportStream => {
+            let bytes =
+                std::fs::read(path).map_err(|e| format!("Cannot read the source: {e}"))?;
+            let tracks = transport::demux(&bytes)?;
+            let audio = tracks
+                .into_iter()
+                .find(|track| track.codec == transport::Codec::Ac3)
+                .map(|track| track.bytes)
+                .filter(|data| !data.is_empty());
+            Ok(audio)
+        }
         SourceKind::Ac3Elementary => {
-            let mut file =
-                std::fs::File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
-            let mut buffer = Vec::new();
-            let mut block = vec![0u8; 4 << 20];
-            loop {
-                let read = file
-                    .read(&mut block)
-                    .map_err(|e| format!("Cannot read the source: {e}"))?;
-                if read == 0 {
-                    break;
-                }
-                buffer.extend_from_slice(&block[..read]);
-                if buffer.len() > 8 << 20 {
-                    break;
-                }
-            }
+            let buffer =
+                std::fs::read(path).map_err(|e| format!("Cannot read the source: {e}"))?;
             Ok(if buffer.is_empty() { None } else { Some(buffer) })
         }
         _ => Ok(None),
@@ -1993,7 +2090,6 @@ pub struct ReviewFacts {
 
 impl ReviewFacts {
     /// Measure a sequence of pictures into the facts a review runs on.
-    #[allow(dead_code)]
     pub fn collect(label: &str, pictures: &[Picture], settings: &Settings) -> Self {
         Self::from_report(label, pictures, settings, scan(pictures, settings))
     }
@@ -3518,50 +3614,58 @@ mod tests {
     }
 }
 
-/// The pictures of a source, up to a bound. The pictures are decoded with
-/// the in-process pipeline; no external program is started.
-pub(crate) fn pictures_of(path: &Path, limit: usize) -> R<Vec<Picture>> {
-    let stream = read_video_stream(path)?;
-    let mut reader = Mpeg2Reader::new();
-    reader.push(&stream);
-    reader.finish();
-    let mut pictures = Vec::new();
+/// Drain decoded MPEG-2 frames into `pictures` up to `limit`.
+fn drain_mpeg2(reader: &mut Mpeg2Reader, pictures: &mut Vec<Picture>, limit: usize) -> R<()> {
     loop {
+        if pictures.len() >= limit {
+            return Ok(());
+        }
         let frames = reader.next_pictures()?;
         if frames.is_empty() {
-            break;
+            return Ok(());
         }
         for frame in frames {
             pictures.push(Picture::from_frame(&frame)?);
             if pictures.len() >= limit {
-                return Ok(pictures);
+                return Ok(());
             }
         }
     }
-    Ok(pictures)
 }
 
-/// The video elementary stream of a source, up to eight megabytes.
-fn read_video_stream(path: &Path) -> R<Vec<u8>> {
-    match source::detect(path)? {
+/// The pictures of a source, up to a bound. The pictures are decoded with
+/// the in-process pipeline; no external program is started and no artificial
+/// byte cap truncates long recordings.
+pub(crate) fn pictures_of(path: &Path, limit: usize) -> R<Vec<Picture>> {
+    if limit == 0 {
+        return Err("frames needs a count".into());
+    }
+    let pictures = match source::detect(path)? {
         SourceKind::ProgramStream => {
             let mut demuxer = PsDemuxer::open(path)?;
-            let mut video = Vec::new();
+            let mut reader = Mpeg2Reader::new();
+            let mut pictures = Vec::new();
             while let Some(chunk) = demuxer.next_chunk()? {
                 if chunk.kind == EsKind::Video {
-                    video.extend_from_slice(&chunk.data);
-                    if video.len() > 8 << 20 {
+                    reader.push(&chunk.data);
+                    drain_mpeg2(&mut reader, &mut pictures, limit)?;
+                    if pictures.len() >= limit {
                         break;
                     }
                 }
             }
-            Ok(video)
+            if pictures.len() < limit {
+                reader.finish();
+                drain_mpeg2(&mut reader, &mut pictures, limit)?;
+            }
+            pictures
         }
         SourceKind::Mpeg2Elementary => {
             let mut file =
                 std::fs::File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
-            let mut buffer = Vec::new();
-            let mut block = vec![0u8; 4 << 20];
+            let mut reader = Mpeg2Reader::new();
+            let mut pictures = Vec::new();
+            let mut block = vec![0u8; 1 << 20];
             loop {
                 let read = file
                     .read(&mut block)
@@ -3569,15 +3673,66 @@ fn read_video_stream(path: &Path) -> R<Vec<u8>> {
                 if read == 0 {
                     break;
                 }
-                buffer.extend_from_slice(&block[..read]);
-                if buffer.len() > 8 << 20 {
+                reader.push(&block[..read]);
+                drain_mpeg2(&mut reader, &mut pictures, limit)?;
+                if pictures.len() >= limit {
                     break;
                 }
             }
-            Ok(buffer)
+            if pictures.len() < limit {
+                reader.finish();
+                drain_mpeg2(&mut reader, &mut pictures, limit)?;
+            }
+            pictures
         }
-        _ => Err("The source cannot be scanned".into()),
+        SourceKind::TransportStream => {
+            let bytes =
+                std::fs::read(path).map_err(|e| format!("Cannot read the source: {e}"))?;
+            let tracks = transport::demux(&bytes)?;
+            let video = tracks
+                .into_iter()
+                .find(|track| track.codec == transport::Codec::Video)
+                .ok_or("The source carries no video stream")?;
+            let mut reader = Mpeg2Reader::new();
+            reader.push(&video.bytes);
+            reader.finish();
+            let mut pictures = Vec::new();
+            drain_mpeg2(&mut reader, &mut pictures, limit)?;
+            pictures
+        }
+        SourceKind::Mp4 => {
+            let tracks = mp4::read_tracks(path)?;
+            let video = tracks
+                .iter()
+                .find(|t| t.is_video())
+                .ok_or("The source carries no video track")?;
+            if video.codec != "avc1" {
+                return Err(format!("Unsupported MP4 video codec {:?}", video.codec));
+            }
+            let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+            let mut file =
+                std::fs::File::open(path).map_err(|e| format!("Cannot open the source: {e}"))?;
+            let count = video.sizes.len().min(limit);
+            let mut pictures = Vec::with_capacity(count);
+            for index in 0..count {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let frame = decoder.decode_avcc_sample(&sample)?;
+                pictures.push(Picture::new(
+                    frame.width as u32,
+                    frame.height as u32,
+                    frame.y,
+                    frame.u,
+                    frame.v,
+                )?);
+            }
+            pictures
+        }
+        _ => return Err("The source cannot be scanned".into()),
+    };
+    if pictures.is_empty() {
+        return Err("The source carries no decodable video pictures".into());
     }
+    Ok(pictures)
 }
 
 /// The name a dropped file gives the review.
@@ -3589,80 +3744,291 @@ pub(crate) fn label_of(path: &Path) -> String {
     clean_label(&stem)
 }
 
-/// The command line entry for the scene review.
-///
-/// `--scene-qc <source>` scans the pictures of a source and reviews them;
-/// `--frames <count>` bounds how many pictures are scanned, up to the
-/// product's own limit of 600; `--re-encode-plan <reference>` measures the
-/// pictures of the source against the reference they came from and adds the
-/// targeted re-encode plan that names the micro-GOP stretches sitting below
-/// the quality floor. The answer is one JSON object that carries the
-/// findings, the review, the plan when it was asked for, and the receipt of
-/// each.
-pub fn cli(a: &[String]) -> Option<String> {
-    if a.get(1).map(|s| s.as_str()) != Some("--scene-qc") {
-        return None;
+const SCENE_QC_FIELDS: &[&str] = &[
+    "source",
+    "reference",
+    "output",
+    "frames",
+    "defects",
+    "black_luma",
+    "black_spread",
+    "black_chroma",
+    "still_difference",
+    "frozen_frames",
+    "comb_ratio_percent",
+    "comb_motion",
+    "comb_edges",
+    "comb_jump_level",
+    "comb_jump_percent",
+    "block_ratio_percent",
+    "block_edge_floor",
+    "band_plateau_percent",
+    "band_steps",
+    "band_run_min",
+    "border_luma",
+    "border_spread",
+    "scene_change_percent",
+    "scene_gap",
+    "title_frames",
+    "title_edge_pixels",
+    "micro_gop_frames",
+    "clip_ceiling",
+    "clip_percent",
+    "clip_frames",
+    "min_psnr_db",
+    "min_ssim",
+    "max_banding",
+    "min_perceptual",
+];
+
+fn opt_u8(map: &serde_json::Map<String, Value>, key: &str) -> R<Option<u8>> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be an integer between 0 and 255")),
     }
-    let path = match a.get(2) {
-        Some(path) => PathBuf::from(path),
-        None => return Some(json!({"error": "Name a source"}).to_string()),
-    };
-    let mut request = json!({ "source": path.display().to_string() });
-    let mut index = 3;
-    while index < a.len() {
-        match a[index].as_str() {
-            "--frames" => {
-                request["frames"] = match a.get(index + 1).and_then(|v| v.parse::<u64>().ok()) {
-                    Some(count) if count > 0 => json!(count),
-                    _ => return Some(json!({"error": "--frames needs a count"}).to_string()),
-                };
-                index += 2;
-            }
-            "--re-encode-plan" => {
-                request["reference"] = match a.get(index + 1) {
-                    Some(reference) => json!(reference.clone()),
-                    None => {
-                        return Some(json!({"error": "--re-encode-plan needs a reference"}).to_string())
-                    }
-                };
-                index += 2;
-            }
-            _ => index += 1,
-        }
-    }
-    Some(
-        match operation(&request) {
-            Ok(value) => value.to_string(),
-            Err(fault) => json!({"error": fault}).to_string(),
-        },
-    )
 }
 
-/// The operation the settings, the bridge and the operations panel speak.
-///
-/// The request names the `source`, and may bound the pictures it scans with
-/// `frames` and name a `reference` the re-encode plan is measured against. It
-/// answers with the same object the `--scene-qc` command line answers with.
-pub fn operation(request: &Value) -> R<Value> {
-    let path = PathBuf::from(
-        request
-            .get("source")
-            .and_then(Value::as_str)
-            .ok_or("Name a source")?,
-    );
-    let limit = match request.get("frames") {
+fn opt_u32(map: &serde_json::Map<String, Value>, key: &str, min: u32) -> R<Option<u32>> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n >= min)
+            .map(Some)
+            .ok_or_else(|| {
+                if min > 0 {
+                    format!("{key} must be a positive integer")
+                } else {
+                    format!("{key} must be a non-negative integer")
+                }
+            }),
+    }
+}
+
+fn opt_f64(map: &serde_json::Map<String, Value>, key: &str) -> R<Option<f64>> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be a finite number")),
+    }
+}
+
+fn parse_defects(map: &serde_json::Map<String, Value>) -> R<Option<Vec<Defect>>> {
+    match map.get("defects") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let raw = item
+                    .as_str()
+                    .ok_or("defects entries must be defect names")?;
+                let defect = Defect::parse(raw)
+                    .ok_or_else(|| format!("Unknown scene_qc defect {raw:?}"))?;
+                if !out.contains(&defect) {
+                    out.push(defect);
+                }
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err("defects must be an array of defect names".into()),
+    }
+}
+
+fn parse_settings_and_floor(
+    map: &serde_json::Map<String, Value>,
+) -> R<(usize, Settings, Floor, Option<Vec<Defect>>)> {
+    for key in map.keys() {
+        if !SCENE_QC_FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown scene_qc field {key:?}"));
+        }
+    }
+    let limit = match map.get("frames") {
         None | Some(Value::Null) => 600,
         Some(count) => count
             .as_u64()
             .filter(|count| *count > 0)
             .ok_or("frames needs a count")?,
     } as usize;
+    let mut settings = Settings::default();
+    if let Some(v) = opt_u8(map, "black_luma")? { settings.black_luma = v; }
+    if let Some(v) = opt_u8(map, "black_spread")? { settings.black_spread = v; }
+    if let Some(v) = opt_u8(map, "black_chroma")? { settings.black_chroma = v; }
+    if let Some(v) = opt_u8(map, "still_difference")? { settings.still_difference = v; }
+    if let Some(v) = opt_u32(map, "frozen_frames", 1)? { settings.frozen_frames = v; }
+    if let Some(v) = opt_u32(map, "comb_ratio_percent", 1)? { settings.comb_ratio_percent = v; }
+    if let Some(v) = opt_u32(map, "comb_motion", 0)? { settings.comb_motion = v; }
+    if let Some(v) = opt_u32(map, "comb_edges", 0)? { settings.comb_edges = v; }
+    if let Some(v) = opt_u8(map, "comb_jump_level")? { settings.comb_jump_level = v; }
+    if let Some(v) = opt_u32(map, "comb_jump_percent", 1)? { settings.comb_jump_percent = v; }
+    if let Some(v) = opt_u32(map, "block_ratio_percent", 1)? { settings.block_ratio_percent = v; }
+    if let Some(v) = opt_u32(map, "block_edge_floor", 0)? { settings.block_edge_floor = v; }
+    if let Some(v) = opt_u32(map, "band_plateau_percent", 1)? { settings.band_plateau_percent = v; }
+    if let Some(v) = opt_u32(map, "band_steps", 1)? { settings.band_steps = v; }
+    if let Some(v) = opt_u32(map, "band_run_min", 1)? { settings.band_run_min = v; }
+    if let Some(v) = opt_u8(map, "border_luma")? { settings.border_luma = v; }
+    if let Some(v) = opt_u8(map, "border_spread")? { settings.border_spread = v; }
+    if let Some(v) = opt_u32(map, "scene_change_percent", 1)? { settings.scene_change_percent = v; }
+    if let Some(v) = opt_u32(map, "scene_gap", 1)? { settings.scene_gap = v; }
+    if let Some(v) = opt_u32(map, "title_frames", 1)? { settings.title_frames = v; }
+    if let Some(v) = opt_u32(map, "title_edge_pixels", 0)? { settings.title_edge_pixels = v; }
+    if let Some(v) = opt_u32(map, "micro_gop_frames", 1)? { settings.micro_gop_frames = v; }
+    if let Some(v) = opt_u32(map, "clip_ceiling", 1)? {
+        if v > 32_768 {
+            return Err("clip_ceiling must be between 1 and 32768".into());
+        }
+        settings.clip_ceiling = v as i32;
+    }
+    if let Some(v) = opt_u32(map, "clip_percent", 0)? {
+        if v > 100 {
+            return Err("clip_percent must be between 0 and 100".into());
+        }
+        settings.clip_percent = v;
+    }
+    if let Some(v) = opt_u32(map, "clip_frames", 1)? { settings.clip_frames = v; }
+
+    let mut floor = Floor::default();
+    if let Some(v) = opt_f64(map, "min_psnr_db")? {
+        if v < 0.0 {
+            return Err("min_psnr_db must be non-negative".into());
+        }
+        floor.min_psnr_db = v;
+    }
+    if let Some(v) = opt_f64(map, "min_ssim")? {
+        if !(0.0..=1.0).contains(&v) {
+            return Err("min_ssim must be between 0 and 1".into());
+        }
+        floor.min_ssim = v;
+    }
+    if let Some(v) = opt_f64(map, "max_banding")? {
+        if !(0.0..=1.0).contains(&v) {
+            return Err("max_banding must be between 0 and 1".into());
+        }
+        floor.max_banding = v;
+    }
+    if let Some(v) = opt_f64(map, "min_perceptual")? {
+        if !(0.0..=100.0).contains(&v) {
+            return Err("min_perceptual must be between 0 and 100".into());
+        }
+        floor.min_perceptual = v;
+    }
+    let defects = parse_defects(map)?;
+    Ok((limit, settings, floor, defects))
+}
+
+/// Validate saved default settings for `scene_qc` in `SettingsRegistry`.
+pub fn validate_defaults(values: &serde_json::Map<String, Value>) -> R<()> {
+    parse_settings_and_floor(values).map(|_| ())
+}
+
+fn validate_output_path(raw: &str) -> R<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("output path cannot be empty".into());
+    }
+    let path = PathBuf::from(trimmed);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "json" {
+        return Err(format!(
+            "Unsupported scene_qc output extension {ext:?}: expected .json"
+        ));
+    }
+    Ok(path)
+}
+
+/// Parse positional CLI arguments `--scene-qc <source> [--frames N] [--re-encode-plan REF] [--output PATH]`
+/// into an operation JSON request.
+pub fn cli_args_to_request(a: &[String]) -> R<Value> {
+    let path = a
+        .get(2)
+        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+        .ok_or("Name a source")?;
+    let mut request = json!({ "source": path });
+    let mut index = 3;
+    while index < a.len() {
+        match a[index].as_str() {
+            "--frames" => {
+                let count = a
+                    .get(index + 1)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|&count| count > 0)
+                    .ok_or("--frames needs a count")?;
+                request["frames"] = json!(count);
+                index += 2;
+            }
+            "--re-encode-plan" => {
+                let reference = a
+                    .get(index + 1)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("--re-encode-plan needs a reference")?;
+                request["reference"] = json!(reference);
+                index += 2;
+            }
+            "--output" => {
+                let output = a
+                    .get(index + 1)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("--output needs a file path")?;
+                request["output"] = json!(output);
+                index += 2;
+            }
+            other => return Err(format!("Unknown --scene-qc argument {other:?}")),
+        }
+    }
+    Ok(request)
+}
+
+/// The operation the settings, the bridge and the operations panel speak.
+///
+/// The request names the `source`, and may bound the pictures it scans with
+/// `frames`, configure any QC threshold or quality floor at runtime, name a
+/// `reference` the re-encode plan is measured against, and optionally write
+/// the JSON report to `output` (`.json` only).
+pub fn operation(request: &Value) -> R<Value> {
+    let map = request
+        .as_object()
+        .ok_or("scene_qc input must be a JSON object")?;
+    let (limit, settings, floor, defects) = parse_settings_and_floor(map)?;
+    let source = match map.get("source") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.as_str(),
+        _ => return Err("Name a source".into()),
+    };
+    let output_path = match map.get("output") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(validate_output_path(raw)?),
+        Some(_) => return Err("output must be a file path".into()),
+    };
+    let reference_path = match map.get("reference") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) if !raw.trim().is_empty() => Some(PathBuf::from(raw)),
+        Some(_) => return Err("reference must be a non-empty file path".into()),
+    };
+    let path = PathBuf::from(source);
     let pictures = pictures_of(&path, limit)?;
-    let settings = Settings::default();
-    let report = scan(&pictures, &settings);
-    let receipt = report.receipt().line().to_owned();
-    let facts = ReviewFacts::from_report(&label_of(&path), &pictures, &settings, report)
-        .with_audio(&clipping_of(&path), &settings);
+    let clip = clipping_of_with_ceiling(&path, settings.clip_ceiling);
+    let mut facts =
+        ReviewFacts::collect(&label_of(&path), &pictures, &settings).with_audio(&clip, &settings);
+    if let Some(allowed) = defects {
+        facts.findings.retain(|finding| allowed.contains(&finding.defect()));
+    }
+    let receipt = Report {
+        frames: facts.frames,
+        findings: facts.findings.clone(),
+    }
+    .receipt()
+    .line()
+    .to_owned();
     let home = crate::queue::home();
     let verified = match ai_providers::Registry::read(&ai_providers::config_path(&home)) {
         Ok(registry) => {
@@ -3694,12 +4060,27 @@ pub fn operation(request: &Value) -> R<Value> {
         },
         "fallback": verified.fallback,
     });
-    if let Some(reference) = request.get("reference").and_then(Value::as_str) {
-        let reference = pictures_of(Path::new(reference), limit)?;
-        let plan = re_encode_plan(&reference, &pictures, &settings, &Floor::default())?;
+    if let Some(ref_path) = reference_path {
+        let reference = pictures_of(&ref_path, limit)?;
+        let plan = re_encode_plan(&reference, &pictures, &settings, &floor)?;
         let plan_receipt = plan.receipt().line().to_owned();
         value["re_encode_plan"] = plan.to_value();
         value["re_encode_plan_receipt"] = json!(plan_receipt);
+    }
+    if let Some(out_path) = output_path {
+        let rendered = serde_json::to_string_pretty(&value)
+            .map_err(|e| format!("Cannot serialize scene_qc report: {e}"))?;
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&out_path, rendered.as_bytes())
+            .map_err(|e| format!("Cannot write {}: {e}", out_path.display()))?;
+        value["exported"] = json!({
+            "path": out_path.display().to_string(),
+            "bytes": rendered.len(),
+            "format": "json",
+        });
     }
     Ok(value)
 }
