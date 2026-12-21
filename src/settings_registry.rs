@@ -345,6 +345,9 @@ pub enum Rule {
     Positive,
     /// A number of zero or more.
     NonNegative,
+    /// A whole number of either sign, such as a timing offset that may move
+    /// captions earlier or later.
+    Signed,
     /// A picture size: larger than zero and even, because the frame is
     /// carried on a 4:2:0 grid.
     PictureSize,
@@ -391,6 +394,11 @@ impl Rule {
                 SettingValue::Float(v) if *v < 0.0 => {
                     Err("the value must not be below zero".to_owned())
                 }
+                _ => Ok(()),
+            },
+            Rule::Signed => match value {
+                SettingValue::Float(v) if v.is_finite() => Ok(()),
+                SettingValue::Float(_) => Err("the value must be a finite number".to_owned()),
                 _ => Ok(()),
             },
             Rule::PictureSize => match value {
@@ -2415,6 +2423,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
     ),
+    (
+        "captions",
+        "Caption conversion, conform, shift, overlap repair, layout and CEA-608/708 decode (action, source, output)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -2664,5 +2677,85 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Rule::Positive,
         BOTH_MODES,
         2,
+    ));
+    entries.push(descriptor(
+        "captions.format",
+        "Output caption format",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("srt".to_owned()),
+        Rule::Choice(&["srt", "vtt", "ass"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "captions.source_frame_rate",
+        "Frame rate the source captions are timed on",
+        ValueType::Text,
+        Unit::FramesPerSecond,
+        SettingValue::Text("29.97".to_owned()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "captions.target_frame_rate",
+        "Frame rate the conformed captions are timed on",
+        ValueType::Text,
+        Unit::FramesPerSecond,
+        SettingValue::Text("25".to_owned()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "captions.timing_offset_ms",
+        "Caption timing offset in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(0),
+        Rule::Signed,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "captions.overlap_policy",
+        "How overlapping cues are resolved",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("report".to_owned()),
+        Rule::Choice(&["report", "trim", "merge", "drop"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "captions.max_chars_per_line",
+        "Characters on one caption line",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(42),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "captions.max_lines",
+        "Caption lines per cue",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(2),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "captions.cea_channel",
+        "CEA-608 channel or CEA-708 service to decode",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("cc1".to_owned()),
+        Rule::Choice(&["cc1", "cc2", "cc3", "cc4", "708"]),
+        BOTH_MODES,
+        1,
     ));
 }
