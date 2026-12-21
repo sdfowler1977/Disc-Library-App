@@ -3133,6 +3133,107 @@ pub fn cli(a: &[String]) -> R<String> {
     }
 }
 
+/// The operation the settings, the bridge and the operations panel speak.
+///
+/// The request names the `action` — `subtitles` to read and re-render a
+/// subtitle file, `render` to render a JSON cue array, `chapters` to verify a
+/// chapter timing document and `closed_captions` to decode caption data — and
+/// the `source` the action runs on. It carries the same fields the command
+/// line carries: `format`, `output`, `expected_ms`, `tolerance_ms`, `channel`,
+/// `service` and `dtv`. The answer carries whichever kind of report the action
+/// answered with, and the document it rendered when an `output` was named.
+pub fn operation(request: &serde_json::Value) -> R<serde_json::Value> {
+    let action = request
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("subtitles");
+    let source = request
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("Name a source")?;
+    let format = request
+        .get("format")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("srt")
+        .to_ascii_lowercase();
+    if !matches!(format.as_str(), "srt" | "vtt" | "tx3g") {
+        return Err(format!("unknown format {format:?}, expected srt, vtt or tx3g"));
+    }
+    let mut args: Vec<String> = vec![
+        "disc-library".to_owned(),
+        format!("--{action}"),
+        source.to_owned(),
+        "--format".to_owned(),
+        format.clone(),
+    ];
+    // The command line readers take their values positionally after the flag,
+    // so every field the action understands is appended once here.
+    let whole = |request: &serde_json::Value, key: &str| -> R<Option<u64>> {
+        match request.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| format!("{key} needs a whole number")),
+        }
+    };
+    let expected = whole(request, "expected_ms")?;
+    let tolerance = whole(request, "tolerance_ms")?;
+    let channel = whole(request, "channel")?;
+    let service = whole(request, "service")?;
+    if request
+        .get("dtv")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        args.push("--dtv".to_owned());
+    }
+    for (flag, value) in [
+        ("--expected", expected),
+        ("--tolerance", tolerance),
+        ("--channel", channel),
+        ("--service", service),
+    ] {
+        if let Some(value) = value {
+            args.push(flag.to_owned());
+            args.push(value.to_string());
+        }
+    }
+    let document = match action {
+        "subtitles" => cli_subtitles(&args),
+        "render" => cli_render(&args),
+        "chapters" => cli_chapters(&args),
+        "closed_captions" => cli_cc(&args),
+        other => Err(format!(
+            "The action {other:?} is not a subtitles and chapters action."
+        )),
+    }?;
+    let mut value = serde_json::json!({
+        "action": action,
+        "source": source,
+        "format": format,
+    });
+    match serde_json::from_str::<serde_json::Value>(&document) {
+        Ok(report) => {
+            value["report"] = report;
+        }
+        Err(_) => {
+            value["report"] = serde_json::Value::String(document.clone());
+        }
+    }
+    if let Some(output) = request.get("output").and_then(serde_json::Value::as_str) {
+        let path = std::path::Path::new(output);
+        std::fs::write(path, document.as_bytes())
+            .map_err(|e| format!("Cannot write {output}: {e}"))?;
+        value["exported"] = serde_json::json!({
+            "path": output,
+            "bytes": document.len(),
+            "format": format,
+        });
+    }
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

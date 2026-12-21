@@ -323,6 +323,27 @@ impl Chapters {
     }
 }
 
+/// Write the chapter list of a recording as a timing document.
+///
+/// The document carries one chapter per line: the start and the end of the
+/// chapter as clock readings, then the chapter title. That is the line form
+/// the boundary timing verifier reads back, so an exported list can be
+/// checked against a recording's own duration, and a list a reader wrote can
+/// be read back and re-exported unchanged.
+pub fn write_timing(chapters: &Chapters, path: &Path) -> R<u32> {
+    let mut text = String::new();
+    for chapter in &chapters.chapters {
+        text.push_str(&format!(
+            "{} {} {}\n",
+            chapters.stamp(chapter.start),
+            chapters.stamp(chapter.end),
+            chapter.title.as_deref().unwrap_or("Untitled"),
+        ));
+    }
+    std::fs::write(path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+    Ok(chapters.chapters.len() as u32)
+}
+
 /// A rounded integer division.
 fn round_div(value: u64, count: u64) -> u32 {
     if count == 0 {
@@ -1413,17 +1434,42 @@ pub fn cli(a: &[String]) -> Option<String> {
         Some(path) => PathBuf::from(path),
         None => return Some(json!({"error": "Name a source"}).to_string()),
     };
-    let limit = match a.get(3) {
-        Some(flag) if flag == "--frames" => match a.get(4).and_then(|v| v.parse::<usize>().ok()) {
-            Some(count) if count > 0 => count,
+    let mut request = json!({ "source": path.display().to_string() });
+    if a.get(3).is_some_and(|flag| flag == "--frames") {
+        request["frames"] = match a.get(4).and_then(|v| v.parse::<u64>().ok()) {
+            Some(count) if count > 0 => json!(count),
             _ => return Some(json!({"error": "--frames needs a count"}).to_string()),
+        };
+    }
+    Some(
+        match operation(&request) {
+            Ok(value) => value.to_string(),
+            Err(fault) => json!({"error": fault}).to_string(),
         },
-        _ => 600,
-    };
-    let pictures = match pictures_of(&path, limit) {
-        Ok(pictures) => pictures,
-        Err(fault) => return Some(json!({"error": fault}).to_string()),
-    };
+    )
+}
+
+/// The operation the settings, the bridge and the operations panel speak.
+///
+/// The request names the `source`, may bound the pictures it scans with
+/// `frames`, and may name an `output` the chapter timing document is written
+/// to. It answers with the same object the `--scene-chapters` command line
+/// answers with, plus the export when one was asked for.
+pub fn operation(request: &Value) -> R<Value> {
+    let path = PathBuf::from(
+        request
+            .get("source")
+            .and_then(Value::as_str)
+            .ok_or("Name a source")?,
+    );
+    let limit = match request.get("frames") {
+        None | Some(Value::Null) => 600,
+        Some(count) => count
+            .as_u64()
+            .filter(|count| *count > 0)
+            .ok_or("frames needs a count")?,
+    } as usize;
+    let pictures = pictures_of(&path, limit)?;
     let audio = match audio_of(&path) {
         Ok(reading) => reading,
         Err(fault) => AudioReading {
@@ -1456,21 +1502,27 @@ pub fn cli(a: &[String]) -> Option<String> {
             }
         }
     };
-    Some(
-        json!({
-            "label": facts.label,
-            "frames": facts.baseline.frames,
-            "receipt": verified.receipt().line(),
-            "chapters": verified.proposal.to_value(),
-            "list": verified.proposal.text_lines(),
-            "source": match verified.source {
-                DecisionSource::Refined => "refined",
-                DecisionSource::Deterministic => "deterministic",
-            },
-            "fallback": verified.fallback,
-        })
-        .to_string(),
-    )
+    let mut value = json!({
+        "label": facts.label,
+        "frames": facts.baseline.frames,
+        "receipt": verified.receipt().line(),
+        "chapters": verified.proposal.to_value(),
+        "list": verified.proposal.text_lines(),
+        "source": match verified.source {
+            DecisionSource::Refined => "refined",
+            DecisionSource::Deterministic => "deterministic",
+        },
+        "fallback": verified.fallback,
+    });
+    if let Some(output) = request.get("output").and_then(Value::as_str) {
+        let output = PathBuf::from(output);
+        let written = write_timing(&verified.proposal, &output)?;
+        value["exported"] = json!({
+            "path": output.display().to_string(),
+            "chapters": written,
+        });
+    }
+    Ok(value)
 }
 
 #[cfg(test)]

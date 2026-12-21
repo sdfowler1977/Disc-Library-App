@@ -10,6 +10,11 @@ pub enum Ac3Role {
 }
 
 pub const FRAME_BYTES: usize = 768;
+/// The samples one syncframe carries per channel: six blocks of 256.
+///
+/// A decoded track is measured a frame at a time, so the frame length is part
+/// of the product's knowledge of the codec rather than of any one stream.
+pub const FRAME_SAMPLES: usize = 1536;
 const CHBWCOD: u32 = 22;
 
 fn end_mant_for(chbwcod: u32) -> usize {

@@ -726,7 +726,7 @@ mod tests {
         forbidden_label, parse, version_number, CATALOG_SCHEMA_VERSION, VIEWPORT_WIDGET,
         VIEWPORT_WIDGET_CATALOG,
     };
-    use crate::scene_qc::{Run, SceneMark, TitleMark, ChapterMark};
+    use crate::scene_qc::{ClipMeasurement, Run, SceneMark, TitleMark, ChapterMark};
 
     /// A scratch queue under the shared scratch root, keyed by the process and
     /// the test name so concurrent runs never share a checkpoint.
@@ -1313,6 +1313,7 @@ mod tests {
             scene_starts: vec![0],
             title_cards: Vec::new(),
             borders: None,
+            clipping: ClipMeasurement::default(),
         };
         let flags = qc_flags(&facts);
         assert_eq!(flags.len(), 2);
