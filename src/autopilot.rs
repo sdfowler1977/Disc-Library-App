@@ -1353,67 +1353,97 @@ fn drop_filed(path: &Path) -> R<()> {
 /// plans a disc that has not been measured yet, `--autopilot --capture
 /// <name>` plans a capture session, and `--autopilot --undo` takes the last
 /// decision back.
-pub fn cli(a: &[String]) -> Option<String> {
+pub fn cli(a: &[String]) -> R<String> {
     if a.get(1).map(|s| s.as_str()) != Some("--autopilot") {
-        return None;
+        return Err(
+            "usage: --autopilot <file|JSON|--disc <name>|--capture <name>|--undo>".to_owned(),
+        );
     }
     let home = queue::home();
     let mut engine = engine();
     if a.get(2).map(|s| s.as_str()) == Some("--undo") {
-        return Some(match engine.undo() {
-            Some(undo) => json!({
+        if a.len() > 3 {
+            return Err(format!(
+                "Unexpected extra argument '{}' for --autopilot --undo",
+                a[3]
+            ));
+        }
+        return match engine.undo() {
+            Some(undo) => Ok(json!({
                 "undone": undo.subject,
                 "receipt": undo.receipt.line(),
                 "removed": undo.removed.map(|p| p.display().to_string()),
             })
-            .to_string(),
-            None => json!({"error": "There is nothing to undo"}).to_string(),
-        });
+            .to_string()),
+            None => Err("There is nothing to undo".to_owned()),
+        };
     }
-    let (obs, fault) = match subject(a) {
-        Ok(pair) => pair,
-        Err(fault) => return Some(json!({"error": fault}).to_string()),
-    };
+    let obs = subject(a)?;
     let (registry, transport) = match peer(&home) {
         Ok(pair) => pair,
         Err(fault) => {
             let decision = engine.decide(&obs);
-            return Some(report(&engine, &decision, false, Some(fault)).to_string());
+            return Ok(report(&engine, &decision, false, Some(fault)).to_string());
         }
     };
     let ai = AiRouter::new(&registry, &transport);
     let peer_ready = ai.is_ready();
     let decision = engine.decide_with_ai(&obs, &ai);
-    let reason = fault.or_else(|| decision.fallback.clone());
-    Some(report(&engine, &decision, peer_ready, reason).to_string())
+    let reason = decision.fallback.clone();
+    Ok(report(&engine, &decision, peer_ready, reason).to_string())
 }
 
-/// The source the command line names. A file the survey cannot read is not
-/// a source the autopilot can plan.
-fn subject(a: &[String]) -> R<(Observation, Option<String>)> {
+/// The source the command line names. A missing argument, unknown flag, or
+/// file the survey cannot read is refused without writing anything.
+fn subject(a: &[String]) -> R<Observation> {
     match a.get(2).map(|s| s.as_str()) {
-        Some("--disc") => match a.get(3) {
-            Some(name) => Ok((Observation::unmeasured(name, Origin::Disc), None)),
-            None => Ok((
-                Observation::unmeasured("", Origin::Disc),
-                Some("Give the disc a name".to_owned()),
-            )),
-        },
-        Some("--capture") => match a.get(3) {
-            Some(name) => Ok((Observation::unmeasured(name, Origin::Capture), None)),
-            None => Ok((
-                Observation::unmeasured("", Origin::Capture),
-                Some("Give the capture a name".to_owned()),
-            )),
-        },
-        Some(path) => {
-            let obs = Observation::probe_file(Path::new(path))?;
-            Ok((obs, None))
+        Some("--disc") => {
+            let name = a
+                .get(3)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Give the disc a name".to_owned())?;
+            if a.len() > 4 {
+                return Err(format!(
+                    "Unexpected extra argument '{}' for --autopilot --disc",
+                    a[4]
+                ));
+            }
+            Ok(Observation::unmeasured(name, Origin::Disc))
         }
-        None => Ok((
-            Observation::unmeasured("", Origin::File),
-            Some("Give the file to plan".to_owned()),
-        )),
+        Some("--capture") => {
+            let name = a
+                .get(3)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Give the capture a name".to_owned())?;
+            if a.len() > 4 {
+                return Err(format!(
+                    "Unexpected extra argument '{}' for --autopilot --capture",
+                    a[4]
+                ));
+            }
+            Ok(Observation::unmeasured(name, Origin::Capture))
+        }
+        Some(flag) if flag.starts_with('-') => {
+            Err(format!("Unknown flag '{flag}' for --autopilot"))
+        }
+        Some(path) => {
+            if path.trim().is_empty() {
+                return Err("Give the file to plan".to_owned());
+            }
+            if a.len() > 3 {
+                return Err(format!(
+                    "Unexpected extra argument '{}' for --autopilot",
+                    a[3]
+                ));
+            }
+            Observation::probe_file(Path::new(path))
+        }
+        None => Err(
+            "Give a file path, JSON request, --disc <name>, --capture <name>, or --undo for --autopilot"
+                .to_owned(),
+        ),
     }
 }
 
@@ -1480,6 +1510,76 @@ fn engine() -> Engine {
 /// The actions the operation answers.
 const ACTIONS: [&str; 3] = ["status", "plan", "undo"];
 
+/// The JSON fields `autopilot::operation` accepts.
+const OPERATION_FIELDS: [&str; 3] = ["action", "source", "peer_access"];
+
+/// Validate one JSON request to the autopilot operation (or saved defaults).
+///
+/// Rejects non-objects, unknown fields, wrong types for `action`, `source`,
+/// or `peer_access`, unknown action names, and `source` on actions that do
+/// not take a file.
+fn parse_operation_input(input: &Value) -> R<(&'static str, Option<&str>, bool)> {
+    let map = input
+        .as_object()
+        .ok_or_else(|| "autopilot: expected a JSON object".to_owned())?;
+    for key in map.keys() {
+        if !OPERATION_FIELDS.contains(&key.as_str()) {
+            return Err(format!("autopilot: unknown field {key:?}"));
+        }
+    }
+    let action = match map.get("action") {
+        None => "status",
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            match trimmed {
+                "status" => "status",
+                "plan" => "plan",
+                "undo" => "undo",
+                _ => {
+                    return Err(format!(
+                        "The autopilot action {trimmed} is not one of {}",
+                        names(ACTIONS.iter().copied())
+                    ));
+                }
+            }
+        }
+        Some(_) => {
+            return Err(format!(
+                "autopilot: action must be a string ({})",
+                names(ACTIONS.iter().copied())
+            ));
+        }
+    };
+    let peer_access = match map.get("peer_access") {
+        None => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err("autopilot: peer_access must be a boolean".to_owned()),
+    };
+    let source = match map.get("source") {
+        None => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        Some(_) => return Err("autopilot: source must be a string".to_owned()),
+    };
+    if action != "plan" && map.contains_key("source") {
+        return Err(format!(
+            "autopilot: source is only accepted for the plan action, not {action}"
+        ));
+    }
+    Ok((action, source, peer_access))
+}
+
+/// Validate a JSON object for the autopilot operation or its saved defaults.
+pub(crate) fn validate_operation_input(input: &Value) -> R<()> {
+    parse_operation_input(input).map(|_| ())
+}
+
 /// The operation entry the catalog, the RPC and the UI drive.
 ///
 /// `plan` measures one real file with the product's own container survey,
@@ -1488,28 +1588,17 @@ const ACTIONS: [&str; 3] = ["status", "plan", "undo"];
 /// document beside them. `undo` takes the last decision back. `status`
 /// reports what the engine holds and whether a peer can answer.
 pub fn operation(input: &Value) -> R<Value> {
-    let action = input["action"].as_str().unwrap_or("status").trim();
-    if !ACTIONS.contains(&action) {
-        return Err(format!(
-            "The autopilot action {action} is not one of {}",
-            names(ACTIONS.iter().copied())
-        ));
-    }
+    let (action, source, consult) = parse_operation_input(input)?;
     match action {
         "status" => Ok(status()),
-        "plan" => plan(input),
+        "plan" => plan(source, consult),
         _ => undo(),
     }
 }
 
 /// Measure one real file, decide its recipe and file the work.
-fn plan(value: &Value) -> R<Value> {
-    let source = value["source"]
-        .as_str()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or("The autopilot plan names no source file")?;
-    let consult = value["peer_access"].as_bool().unwrap_or(true);
+fn plan(source: Option<&str>, consult: bool) -> R<Value> {
+    let source = source.ok_or("The autopilot plan names no source file")?;
     let mut engine = engine();
     let obs = Observation::probe_file(Path::new(source))?;
     let mut peer_ready = false;
@@ -2085,15 +2174,76 @@ mod tests {
     fn the_command_line_refuses_a_file_it_cannot_read() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("autopilot-cli-bad");
-        let out = cli(&[
+        let err = cli(&[
             "disc-library".to_owned(),
             "--autopilot".to_owned(),
             data.path.join("nothing-here.mp4").display().to_string(),
         ])
-        .expect("the autopilot answers");
-        let value: Value = serde_json::from_str(&out).unwrap();
-        assert!(value["error"].as_str().is_some(), "{out}");
+        .expect_err("unreadable file must fail");
+        assert!(!err.is_empty());
         assert!(!data.path.join("Library").exists());
+        assert!(!data.path.join("autopilot-receipts.log").exists());
+    }
+
+    #[test]
+    fn the_command_line_refuses_dangling_and_unknown_flags_without_writing() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("autopilot-cli-dangling");
+        for args in [
+            vec!["disc-library".to_owned(), "--autopilot".to_owned()],
+            vec![
+                "disc-library".to_owned(),
+                "--autopilot".to_owned(),
+                "--bogus".to_owned(),
+            ],
+            vec![
+                "disc-library".to_owned(),
+                "--autopilot".to_owned(),
+                "--disc".to_owned(),
+            ],
+            vec![
+                "disc-library".to_owned(),
+                "--autopilot".to_owned(),
+                "--capture".to_owned(),
+            ],
+            vec![
+                "disc-library".to_owned(),
+                "--autopilot".to_owned(),
+                "--undo".to_owned(),
+            ],
+        ] {
+            let err = cli(&args).expect_err(&format!("{args:?} must fail"));
+            assert!(!err.is_empty(), "{args:?}");
+        }
+        assert!(!data.path.join("Library").exists());
+        assert!(!data.path.join("autopilot-receipts.log").exists());
+        assert!(!data.path.join("autopilot").exists());
+    }
+
+    #[test]
+    fn operation_rejects_wrong_types_and_unknown_fields() {
+        for bad in [
+            json!(123),
+            json!([]),
+            json!({"action": 123}),
+            json!({"action": null}),
+            json!({"action": true}),
+            json!({"action": "status", "bogus": 1}),
+            json!({"peer_access": "false"}),
+            json!({"action": "plan", "source": "/tmp/a.m2v", "peer_access": "false"}),
+            json!({"action": "plan", "source": 123}),
+            json!({"action": "status", "source": "/tmp/a.m2v"}),
+            json!({"action": "undo", "source": "/tmp/a.m2v"}),
+        ] {
+            assert!(
+                operation(&bad).is_err(),
+                "autopilot::operation must reject {bad}"
+            );
+            assert!(
+                validate_operation_input(&bad).is_err(),
+                "validate_operation_input must reject {bad}"
+            );
+        }
     }
 
     #[test]

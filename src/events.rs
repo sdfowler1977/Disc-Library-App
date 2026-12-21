@@ -68,6 +68,14 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                 if let Some(index) = operation_names().iter().position(|name| *name == kind) {
                     let _ = a.operation_action(&format!("op:kind:{kind}"));
                     a.operation.choices_page = index / 4;
+                    if kind == "autopilot" {
+                        let _ = a.operation_action("op:execute");
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while a.operation.running && Instant::now() < deadline {
+                            a.draw(&mut c);
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
                 }
             }
         } else if screen == "capture"

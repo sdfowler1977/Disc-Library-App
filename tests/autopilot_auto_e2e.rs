@@ -234,6 +234,26 @@ impl Rpc {
         result["structuredContent"].clone()
     }
 
+    /// Call one served tool expecting an error (`isError: true`).
+    fn tool_refused(&self, name: &str, input: Value) -> Value {
+        let result = self.call(
+            "tools/call",
+            json!({"name": name, "arguments": {"input": input.to_string()}}),
+        );
+        assert_eq!(result["isError"], true, "expected isError:true for {name} {input}, got: {result}");
+        result
+    }
+
+    /// Call one served tool with raw structured arguments expecting `isError: true`.
+    fn raw_tool_refused(&self, name: &str, arguments: Value) -> Value {
+        let result = self.call(
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        );
+        assert_eq!(result["isError"], true, "expected isError:true for {name} {arguments}, got: {result}");
+        result
+    }
+
     /// The names the served catalog offers.
     fn listed(&self) -> Vec<String> {
         let result = self.call("tools/list", json!({}));
@@ -523,4 +543,133 @@ fn a_refused_action_and_a_missing_source_are_reported() {
     assert!(scratch.documents().is_empty());
     assert!(!scratch.journal().exists());
     assert!(clip.exists());
+}
+
+#[test]
+fn strict_json_validation_and_settings_defaults_reject_bad_types_and_unknown_fields() {
+    let scratch = Scratch::new("strict-json");
+    let clip = scratch.clip("Strict.m2v");
+    let clip_str = clip.display().to_string();
+
+    let bad_requests = [
+        json!({"action": 123}),
+        json!({"action": null}),
+        json!({"action": true}),
+        json!({"action": "status", "bogus": 1}),
+        json!({"peer_access": "false"}),
+        json!({"action": "plan", "source": clip_str, "peer_access": "false"}),
+        json!({"action": "plan", "source": 123}),
+        json!({"action": "status", "source": clip_str}),
+        json!({"action": "undo", "source": clip_str}),
+    ];
+
+    // 1. CLI must exit with code 1 and write nothing for every invalid JSON request.
+    for req in &bad_requests {
+        let text = req.to_string();
+        let output = scratch.command().args(["--autopilot", &text]).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "CLI --autopilot {text} must exit 1, stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // 2. RPC --serve must return isError: true for every invalid JSON request.
+    let rpc = Rpc::start(&scratch);
+    for req in &bad_requests {
+        rpc.tool_refused("autopilot", req.clone());
+    }
+
+    // 3. --settings-set and RPC settings_set must validate autopilot defaults at set time.
+    let bad_defaults = [
+        r#"{"peer_access":"false"}"#,
+        r#"{"peer_access":1}"#,
+        r#"{"peer_access":null}"#,
+        r#"{"bogus":1}"#,
+        r#"{"action":"plan"}"#,
+        r#"{"source":"/tmp/clip.m2v"}"#,
+    ];
+    for bad in bad_defaults {
+        let arg = format!("autopilot={bad}");
+        let output = scratch
+            .command()
+            .args(["--settings-set", &arg])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "--settings-set {arg} must exit 1, stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        rpc.raw_tool_refused("settings_set", json!({"key": "autopilot", "value": bad}));
+    }
+    drop(rpc);
+
+    // 4. Corrupt persisted autopilot defaults in studio.json must fail without overwriting studio.json.
+    let studio_path = scratch.path("studio.json");
+    for corrupt in [
+        r#"{"overrides":{"autopilot":"{\"bogus\":1}"}}"#,
+        r#"{"overrides":{"autopilot":"{\"peer_access\":\"false\"}"}}"#,
+    ] {
+        fs::write(&studio_path, corrupt).unwrap();
+        let output = scratch
+            .command()
+            .args(["--autopilot", r#"{"action":"status"}"#])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "corrupt studio.json must fail: {corrupt}");
+        assert_eq!(fs::read_to_string(&studio_path).unwrap(), corrupt);
+    }
+    let _ = fs::remove_file(&studio_path);
+
+    // None of the rejected requests created any library filing, decision document, or receipt.
+    assert!(scratch.filed().is_empty());
+    assert!(scratch.documents().is_empty());
+    assert!(!scratch.journal().exists());
+}
+
+#[test]
+fn bare_cli_autopilot_exits_nonzero_and_writes_nothing_on_invalid_or_dangling_inputs() {
+    let scratch = Scratch::new("bare-cli-refused");
+    let missing = scratch.path("nonexistent.m2v").display().to_string();
+
+    let bad_invocations: Vec<Vec<&str>> = vec![
+        vec!["--autopilot"],
+        vec!["--autopilot", "--bogus"],
+        vec!["--autopilot", &missing],
+        vec!["--autopilot", "--disc"],
+        vec!["--autopilot", "--capture"],
+        vec!["--autopilot", "--undo"],
+    ];
+
+    for args in bad_invocations {
+        let output = scratch.command().args(&args).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "disc-library {args:?} must exit 1, stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).trim().is_empty(),
+            "disc-library {args:?} must write an error to stderr"
+        );
+        assert!(
+            !scratch.path("Library").exists(),
+            "disc-library {args:?} must not create Library/"
+        );
+        assert!(
+            !scratch.journal().exists(),
+            "disc-library {args:?} must not create autopilot-receipts.log"
+        );
+        assert!(
+            scratch.documents().is_empty(),
+            "disc-library {args:?} must not create decision documents"
+        );
+    }
 }

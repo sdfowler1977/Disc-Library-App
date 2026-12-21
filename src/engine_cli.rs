@@ -4151,7 +4151,7 @@ fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, r
     Ok(())
 }
 
-fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
+pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
     for field in ["source", "source_path", "output", "second", "action", "id", "passphrase", "passphrase_file", "packet", "palette"] {
@@ -4179,6 +4179,9 @@ fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value
     }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
+    }
+    if name == "autopilot" {
+        crate::autopilot::validate_operation_input(&Value::Object(values.clone()))?;
     }
     Ok(values)
 }

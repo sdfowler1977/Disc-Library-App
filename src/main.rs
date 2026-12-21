@@ -160,7 +160,13 @@ fn main() {
     if a.get(1).is_some_and(|s| s == "--autopilot")
         && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
     {
-        println!("{}", autopilot::cli(&a).unwrap_or_default());
+        match autopilot::cli(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     if a.get(1).is_some_and(|s| s == "--scene-qc") {

@@ -4740,6 +4740,9 @@ impl App for Desktop {
                         crate::settings_registry::SettingValue::Text(raw_val.clone())
                     }
                 };
+                if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
+                    crate::engine_cli::operation_defaults(key, &raw_val)?;
+                }
                 reg.set_user(key, parsed).map_err(|e| e.to_string())?;
                 crate::engine_cli::save_runtime_settings(&reg)?;
                 self.studio.refresh_settings()?;

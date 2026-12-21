@@ -253,6 +253,181 @@ fn format_drive_watch_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_autopilot_plan_summary(plan: &OperationValue) -> String {
+    let mut parts = Vec::new();
+    if let Some(source_class) = plan["source_class"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(source_class.to_owned());
+    }
+    let tier = plan["tier"].as_str().unwrap_or("");
+    let target = plan["target"].as_str().unwrap_or("");
+    match (tier.is_empty(), target.is_empty()) {
+        (false, false) => parts.push(format!("{tier} {target}")),
+        (false, true) => parts.push(tier.to_owned()),
+        (true, false) => parts.push(target.to_owned()),
+        (true, true) => {}
+    }
+    if let Some(chaptering) = plan["chaptering"].as_str().filter(|s| !s.is_empty()) {
+        if chaptering == "fixed" {
+            if let Some(mins) = plan["chapter_interval_minutes"].as_u64() {
+                parts.push(format!("chapters: fixed every {mins} min"));
+            } else {
+                parts.push("chapters: fixed".to_owned());
+            }
+        } else {
+            parts.push(format!("chapters: {chaptering}"));
+        }
+    }
+    if let Some(encoder) = plan["encoder"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(format!("encoder: {encoder}"));
+    }
+    if let Some(dest) = plan["destination"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(dest.to_owned());
+    }
+    parts.join("  ·  ")
+}
+
+fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str() {
+        Some("status") => {
+            let filed = response["filed"].as_u64().unwrap_or(0);
+            let peer = if response["peer_ready"].as_bool().unwrap_or(false) {
+                "ready"
+            } else {
+                "unavailable"
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Action: Status  ·  Filed: {filed}  ·  Peer: {peer}"),
+            );
+            if let Some(root) = response["library_root"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Library root: {root}"));
+            }
+            if let Some(journal) = response["journal"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Journal: {journal}"));
+            }
+            if let Some(store) = response["store"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Store: {store}"));
+            }
+            let plans = response["plans_in_force"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if plans.is_empty() {
+                lines.push("Plans in force: none".to_owned());
+            } else {
+                lines.push(format!("Plans in force: {}", plans.len()));
+                for entry in plans {
+                    let subject = entry["subject"].as_str().unwrap_or("Untitled");
+                    let summary = format_autopilot_plan_summary(&entry["plan"]);
+                    if summary.is_empty() {
+                        push_wrapped(&mut lines, format!("Plan: {subject}"));
+                    } else {
+                        push_wrapped(&mut lines, format!("Plan: {subject}  ·  {summary}"));
+                    }
+                }
+            }
+        }
+        Some("plan") => {
+            let subject = response["subject"]
+                .as_str()
+                .or_else(|| response.pointer("/plan/label").and_then(OperationValue::as_str))
+                .unwrap_or("Untitled");
+            let decision_source = response["source"].as_str().unwrap_or("deterministic");
+            push_wrapped(
+                &mut lines,
+                format!("Action: Plan  ·  Subject: {subject}  ·  Decision: {decision_source}"),
+            );
+            if let Some(receipt) = response["receipt"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Receipt: {receipt}"));
+            }
+            let summary = format_autopilot_plan_summary(&response["plan"]);
+            if !summary.is_empty() {
+                push_wrapped(&mut lines, format!("Recipe: {summary}"));
+            }
+            if let Some(delivery) = response["delivery"].as_object() {
+                let height = delivery
+                    .get("height")
+                    .and_then(OperationValue::as_u64)
+                    .unwrap_or(0);
+                let hw = if delivery
+                    .get("hardware_encoder")
+                    .and_then(OperationValue::as_bool)
+                    .unwrap_or(false)
+                {
+                    "on"
+                } else {
+                    "off"
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!("Delivery: {height}p  ·  Hardware encoder: {hw}"),
+                );
+            }
+            let peer_access = if response["peer_access"].as_bool().unwrap_or(true) {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            let peer_ready = if response["peer_ready"].as_bool().unwrap_or(false) {
+                "ready"
+            } else {
+                "unavailable"
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Peer access: {peer_access}  ·  Peer: {peer_ready}"),
+            );
+            if let Some(note) = response["fallback"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Peer note: {note}"));
+            }
+            if let Some(file) = response["file"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source file: {file}"));
+            }
+            if let Some(dest) = response["destination"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Destination: {dest}"));
+            }
+            if let Some(doc) = response["decision_document"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Decision document: {doc}"));
+            }
+            if let Some(count) = response["decisions"].as_u64() {
+                lines.push(format!("Decisions recorded: {count}"));
+            }
+            if let Some(jerr) = response["journal_error"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Fault: Journal write failed: {jerr}"));
+            }
+        }
+        Some("undo") => {
+            let undone = response["undone"].as_str().unwrap_or("Untitled");
+            push_wrapped(&mut lines, format!("Action: Undo  ·  Undone: {undone}"));
+            if let Some(receipt) = response["receipt"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Receipt: {receipt}"));
+            }
+            match response["removed"].as_str().filter(|s| !s.is_empty()) {
+                Some(removed) => push_wrapped(&mut lines, format!("Removed: {removed}")),
+                None => lines.push("Removed: none".to_owned()),
+            }
+            if response["restored"].is_object() {
+                let restored = format_autopilot_plan_summary(&response["restored"]);
+                if !restored.is_empty() {
+                    push_wrapped(&mut lines, format!("Restored plan: {restored}"));
+                }
+            } else {
+                lines.push("Restored plan: none".to_owned());
+            }
+        }
+        _ => {
+            if let Some(receipt) = response["receipt"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Receipt: {receipt}"));
+            }
+            if let Some(err) = response["error"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Error: {err}"));
+            }
+        }
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -272,6 +447,12 @@ fn operation_result_lines(
             let lines = format_drive_watch_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Events"));
+            }
+        }
+        if kind == "autopilot" {
+            let lines = format_autopilot_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
             }
         }
         if resp
@@ -305,7 +486,7 @@ fn operation_result_lines(
             push_wrapped(&mut lines, format!("Fault: {detail}"));
             return Some((lines, "Details"));
         }
-        if matches!(kind, "disc_identify" | "drive_watch") {
+        if matches!(kind, "disc_identify" | "drive_watch" | "autopilot") {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
             return Some((lines, "Details"));
@@ -1944,7 +2125,10 @@ impl App {
                         {
                             AMBER
                         } else if row == 0
-                            && matches!(self.operation.kind, "disc_identify" | "drive_watch" | "drive_health")
+                            && matches!(
+                                self.operation.kind,
+                                "disc_identify" | "drive_watch" | "drive_health" | "autopilot"
+                            )
                         {
                             CYAN
                         } else {
@@ -2965,5 +3149,211 @@ mod operation_tests {
         assert!(failed_lines.iter().any(|(t, _, _)| t.starts_with("Verify: 0 verified  ·  1 failed")));
         assert!(failed_lines.iter().any(|(t, _, _)| t.starts_with("FAILED  sample.bin")));
         assert!(failed_lines.iter().all(|(t, _, _)| !t.trim_start().starts_with('{')));
+    }
+
+    #[test]
+    fn autopilot_operations_panel_formats_status_plan_undo_and_errors_without_raw_json() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("autopilot-gui-results");
+        let clip = data.path.join("Evening News.m2v");
+        fs::write(
+            &clip,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 32,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 3,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 100,
+            }),
+        )
+        .unwrap();
+
+        let assert_no_raw_json = |label: &str, lines: &[String]| {
+            assert!(!lines.is_empty(), "{label} returned no lines");
+            for line in lines {
+                let trimmed = line.trim();
+                assert!(
+                    !trimmed.starts_with('{')
+                        && !trimmed.starts_with('}')
+                        && !trimmed.contains("\"action\"")
+                        && !trimmed.contains("\"plans_in_force\"")
+                        && !trimmed.contains("\"decision_document\"")
+                        && !trimmed.contains("\"plan_in_force\""),
+                    "{label} leaked raw JSON line: {line:?}\nall lines: {lines:?}"
+                );
+            }
+        };
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:autopilot").unwrap();
+        let snap_dir = data.path.join("snaps");
+        fs::create_dir_all(&snap_dir).unwrap();
+
+        // 1. Status (empty).
+        execute(&mut app, &mut canvas);
+        let (status_lines, status_label) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("autopilot status formats labeled lines");
+        assert_eq!(status_label, "Details");
+        assert_no_raw_json("status(empty)", &status_lines);
+        assert!(
+            status_lines
+                .iter()
+                .any(|l| l.starts_with("Action: Status") && l.contains("Filed: 0")),
+            "{status_lines:?}"
+        );
+        assert!(
+            status_lines.iter().any(|l| l == "Plans in force: none"),
+            "{status_lines:?}"
+        );
+        app.draw(&mut canvas);
+        fs::write(
+            snap_dir.join("gui-autopilot-status-empty.png"),
+            crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+        )
+        .unwrap();
+
+        // 2. Plan on a real MPEG-2 clip.
+        app.action("op:action:plan").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(clip.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let (plan_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("autopilot plan formats labeled lines");
+        assert_no_raw_json("plan", &plan_lines);
+        assert!(
+            plan_lines
+                .iter()
+                .any(|l| l.starts_with("Action: Plan") && l.contains("Evening News")),
+            "{plan_lines:?}"
+        );
+        assert!(
+            plan_lines.iter().any(|l| l.starts_with("Receipt:") && l.contains("faithful 1080p")),
+            "{plan_lines:?}"
+        );
+        assert!(
+            plan_lines.iter().any(|l| l.starts_with("Recipe:") && l.contains("broadcast")),
+            "{plan_lines:?}"
+        );
+        assert!(
+            plan_lines.iter().any(|l| l.starts_with("Delivery:") && l.contains("1080p")),
+            "{plan_lines:?}"
+        );
+        assert!(
+            plan_lines.iter().any(|l| l.starts_with("Destination:")),
+            "{plan_lines:?}"
+        );
+        app.draw(&mut canvas);
+        fs::write(
+            snap_dir.join("gui-autopilot-plan.png"),
+            crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+        )
+        .unwrap();
+
+        // 3. Status after filing shows the plan in force.
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        let (filled_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("autopilot status after plan formats labeled lines");
+        assert_no_raw_json("status(filled)", &filled_lines);
+        assert!(
+            filled_lines
+                .iter()
+                .any(|l| l.starts_with("Action: Status") && l.contains("Filed: 1")),
+            "{filled_lines:?}"
+        );
+        assert!(
+            filled_lines.iter().any(|l| l == "Plans in force: 1"),
+            "{filled_lines:?}"
+        );
+        assert!(
+            filled_lines
+                .iter()
+                .any(|l| l.starts_with("Plan: Evening News") && l.contains("faithful 1080p")),
+            "{filled_lines:?}"
+        );
+        app.draw(&mut canvas);
+        fs::write(
+            snap_dir.join("gui-autopilot-status-filled.png"),
+            crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+        )
+        .unwrap();
+
+        // 4. Undo removes the filing cleanly.
+        app.action("op:action:undo").unwrap();
+        execute(&mut app, &mut canvas);
+        let (undo_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("autopilot undo formats labeled lines");
+        assert_no_raw_json("undo", &undo_lines);
+        assert!(
+            undo_lines
+                .iter()
+                .any(|l| l.starts_with("Action: Undo") && l.contains("Evening News")),
+            "{undo_lines:?}"
+        );
+        assert!(
+            undo_lines.iter().any(|l| l.starts_with("Receipt:") && l.contains("undid")),
+            "{undo_lines:?}"
+        );
+        assert!(
+            undo_lines.iter().any(|l| l.starts_with("Removed:")),
+            "{undo_lines:?}"
+        );
+        assert!(
+            undo_lines.iter().any(|l| l == "Restored plan: none"),
+            "{undo_lines:?}"
+        );
+        app.draw(&mut canvas);
+        fs::write(
+            snap_dir.join("gui-autopilot-undo.png"),
+            crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+        )
+        .unwrap();
+
+        // 5. Error case (undo with nothing left) renders a clean labeled Error line.
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error: "),
+            "{}",
+            app.operation.result
+        );
+        let (err_lines, _) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("autopilot error formats labeled lines");
+        assert_no_raw_json("error", &err_lines);
+        assert!(
+            err_lines
+                .iter()
+                .any(|l| l.starts_with("Error:") && l.contains("nothing to undo")),
+            "{err_lines:?}"
+        );
+        app.draw(&mut canvas);
+        fs::write(
+            snap_dir.join("gui-autopilot-error.png"),
+            crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+        )
+        .unwrap();
     }
 }
