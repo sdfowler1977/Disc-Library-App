@@ -745,6 +745,7 @@ impl OperationPanel {
         if matches!(
             self.kind,
             "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+                | "ai_providers"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -790,6 +791,22 @@ impl OperationPanel {
                     "unload" | "touch" => key == "name",
                     _ => false,
                 };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "ai_providers" {
+                // The record location names the configuration for every
+                // action; the rest belongs to the action that reads it.
+                let keep = key == "path"
+                    || match self.action {
+                        "select" | "ask" => {
+                            matches!(key, "capability" | "question" | "tool" | "session" | "context")
+                        }
+                        "negotiate" | "enable" | "disable" | "remove" => key == "id",
+                        "register" => key == "provider",
+                        _ => false,
+                    };
                 if !keep {
                     continue;
                 }
@@ -1147,6 +1164,8 @@ impl App {
             } else if value == "network_delivery" {
                 "deliver"
             } else if value == "memory_budget" {
+                "status"
+            } else if value == "ai_providers" {
                 "status"
             } else {
                 "render"

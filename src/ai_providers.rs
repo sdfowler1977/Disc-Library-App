@@ -1170,6 +1170,95 @@ impl Registry {
             "selection": Value::Object(selections),
         })
     }
+
+    /// The registry as the configuration document holds it.
+    pub fn to_document(&self) -> Value {
+        json!({
+            "enabled": self.enabled,
+            "providers": self.providers
+                .iter()
+                .map(provider_document)
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    /// Write the registry to its configuration file. The file is replaced
+    /// through a temporary name, so a run that cannot finish never leaves a
+    /// half written record behind.
+    pub fn write(&self, path: &Path) -> R<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        let text = serde_json::to_string_pretty(&self.to_document()).map_err(|e| e.to_string())?;
+        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&temporary, format!("{text}\n")).map_err(|e| e.to_string())?;
+        fs::rename(&temporary, path).map_err(|e| {
+            let _ = fs::remove_file(&temporary);
+            e.to_string()
+        })
+    }
+}
+
+/// One peer as the configuration document holds it. A credential is written
+/// back in the shape the document reads, so a record round-trips through a
+/// save without changing what the peer needs.
+fn provider_document(provider: &Provider) -> Value {
+    let capabilities: Vec<&str> = provider.capabilities.iter().map(|c| c.name()).collect();
+    let mut document = serde_json::Map::new();
+    document.insert("id".to_owned(), json!(provider.id));
+    document.insert("kind".to_owned(), json!(provider.kind.name()));
+    document.insert("capabilities".to_owned(), json!(capabilities));
+    document.insert("priority".to_owned(), json!(provider.priority));
+    document.insert("enabled".to_owned(), json!(provider.enabled));
+    match &provider.endpoint {
+        Endpoint::Http { url, path } => {
+            document.insert("url".to_owned(), json!(url));
+            document.insert("path".to_owned(), json!(path));
+        }
+        Endpoint::Stdio { program, args } => {
+            document.insert("program".to_owned(), json!(program));
+            document.insert("args".to_owned(), json!(args));
+        }
+    }
+    if let Some(model) = &provider.model {
+        document.insert("model".to_owned(), json!(model));
+    }
+    if !provider.protocols.is_empty() {
+        document.insert("protocols".to_owned(), json!(provider.protocols));
+    }
+    match &provider.auth {
+        Auth::None => {}
+        Auth::ApiKey(secret) => {
+            document.insert("key".to_owned(), json!(secret.expose()));
+        }
+        Auth::OAuth(token) => {
+            let mut entry = serde_json::Map::new();
+            entry.insert("access_token".to_owned(), json!(token.access.expose()));
+            if let Some(refresh) = &token.refresh {
+                entry.insert("refresh_token".to_owned(), json!(refresh.expose()));
+            }
+            entry.insert("token_type".to_owned(), json!(token.token_type));
+            if let Some(expires_at) = token.expires_at {
+                entry.insert("expires_at".to_owned(), json!(expires_at));
+            }
+            document.insert("token".to_owned(), Value::Object(entry));
+        }
+    }
+    if let Some(url) = &provider.oauth.token_url {
+        document.insert("token_url".to_owned(), json!(url));
+    }
+    if let Some(client_id) = &provider.oauth.client_id {
+        document.insert("client_id".to_owned(), json!(client_id));
+    }
+    if let Some(secret) = &provider.oauth.client_secret {
+        document.insert("client_secret".to_owned(), json!(secret.expose()));
+    }
+    if let Some(scope) = &provider.oauth.scope {
+        document.insert("scope".to_owned(), json!(scope));
+    }
+    Value::Object(document)
 }
 
 fn describe(provider: &Provider) -> Value {
@@ -1180,6 +1269,7 @@ fn describe(provider: &Provider) -> Value {
         "capabilities": provider.capabilities.iter().map(|c| c.name()).collect::<Vec<_>>(),
         "local": provider.local(),
         "ready": provider.transport_ready(),
+        "enabled": provider.enabled,
         "priority": provider.priority,
         "protocol": provider.negotiate(),
         "endpoint": match &provider.endpoint {
@@ -1533,6 +1623,310 @@ fn refresh_peer(registry: &Registry) -> String {
 /// Where the registry file lives inside the application folder.
 pub fn config_path(app: &Path) -> PathBuf {
     app.join("providers.json")
+}
+
+/// The actions the operations entry exposes.
+pub const ACTIONS: [&str; 9] = [
+    "status",
+    "list",
+    "select",
+    "negotiate",
+    "register",
+    "enable",
+    "disable",
+    "remove",
+    "ask",
+];
+
+/// The fields the saved settings contribute to every call. A setting is a
+/// default for the configuration rather than an argument of one action, so
+/// every action tolerates them and the ones that read them say so.
+const SETTING_FIELDS: [&str; 3] = ["enabled", "path", "peers"];
+
+/// The fields one action accepts on top of the settings fields. A field the
+/// action does not name is a mistake the caller made, and it is refused
+/// rather than quietly ignored.
+fn action_fields(action: &str) -> &'static [&'static str] {
+    match action {
+        "status" | "list" => &["action"],
+        "select" => &["action", "capability"],
+        "negotiate" => &["action", "id"],
+        "register" => &["action", "provider"],
+        "enable" | "disable" => &["action", "id"],
+        "remove" => &["action", "id"],
+        "ask" => &[
+            "action",
+            "capability",
+            "question",
+            "tool",
+            "session",
+            "context",
+        ],
+        _ => &[],
+    }
+}
+
+/// Where the peer configuration lives. A request or a saved setting names the
+/// file; an empty name leaves the product's own application folder.
+fn config_location(fields: &Value, home: &Path) -> PathBuf {
+    match fields.get("path").and_then(Value::as_str).map(str::trim) {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => config_path(home),
+    }
+}
+
+/// The peer list a setting or a request carries. A setting holds the list as
+/// text, a request may carry it as an array.
+fn peer_list(value: Option<&Value>) -> R<Vec<Value>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let text = match value {
+        Value::Array(items) => return Ok(items.clone()),
+        Value::String(text) => text.trim().to_owned(),
+        other => {
+            return Err(format!(
+                "The peer list must be text or an array, not {other}"
+            ))
+        }
+    };
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    parsed
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "The peer list must be an array".to_owned())
+}
+
+/// Replace the peer carrying the same id, or append it.
+fn upsert(registry: &mut Registry, provider: Provider) {
+    match registry.providers.iter().position(|p| p.id == provider.id) {
+        Some(index) => registry.providers[index] = provider,
+        None => registry.providers.push(provider),
+    }
+}
+
+fn capability_field(fields: &Value) -> R<Capability> {
+    match fields.get("capability").and_then(Value::as_str) {
+        Some(name) => {
+            Capability::parse(name).ok_or_else(|| format!("Unknown AI capability {name}"))
+        }
+        None => Ok(Capability::Text),
+    }
+}
+
+fn selection_document(registry: &Registry, path: &Path, need: Capability) -> Value {
+    let selection = match registry.select(need) {
+        Selection::Ready(plan) => json!({
+            "ready": true,
+            "provider": plan.primary.id,
+            "protocol": plan.protocol,
+            "fallback": plan.fallback.iter().map(|p| p.id.clone()).collect::<Vec<_>>(),
+        }),
+        Selection::Unavailable { reason, note } => json!({
+            "ready": false,
+            "reason": reason.name(),
+            "note": note,
+        }),
+    };
+    json!({
+        "path": path.display().to_string(),
+        "capability": need.name(),
+        "selection": selection,
+    })
+}
+
+/// The operations entry for the optional AI peer registry. It reads and
+/// writes the peer configuration, chooses a peer for a capability, reports
+/// the protocol revision a peer and this build agree on, and asks a peer a
+/// question. Nothing here needs AI, and nothing here sits on the path of a
+/// deterministic workflow.
+pub fn operation(fields: &Value, home: &Path) -> R<Value> {
+    let action = match fields.get("action").and_then(Value::as_str) {
+        None => "status",
+        Some(action) if ACTIONS.contains(&action) => action,
+        Some(other) => return Err(format!("Unknown AI peer action {other}")),
+    };
+    if let Some(object) = fields.as_object() {
+        for key in object.keys() {
+            let known = SETTING_FIELDS.contains(&key.as_str())
+                || action_fields(action).contains(&key.as_str());
+            if !known {
+                return Err(format!("Unknown AI peer field {key:?} for {action}"));
+            }
+        }
+    }
+    let path = config_location(fields, home);
+    let base = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let stored = path.exists();
+    let mut registry = Registry::read(&path)?;
+    // A configuration that does not exist yet is seeded from the settings, so
+    // a first run is configurable without writing a file by hand. Once the
+    // file exists it is the record, and a switch the caller names overrides
+    // it.
+    if let Some(enabled) = fields.get("enabled").and_then(Value::as_bool) {
+        registry.enabled = enabled;
+    }
+    if !stored {
+        for item in peer_list(fields.get("peers"))? {
+            upsert(&mut registry, parse_provider(&item, &base)?);
+        }
+    }
+    let id = fields
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let reported = |registry: &Registry, written: bool| {
+        json!({
+            "path": path.display().to_string(),
+            "stored": stored,
+            "written": written,
+            "ai_enabled": registry.enabled,
+            "providers": registry.providers.iter().map(describe).collect::<Vec<_>>(),
+        })
+    };
+    match action {
+        "status" => {
+            let mut report = registry.report();
+            report["path"] = json!(path.display().to_string());
+            report["stored"] = json!(stored);
+            report["written"] = json!(false);
+            Ok(report)
+        }
+        "list" => Ok(reported(&registry, false)),
+        "negotiate" => {
+            let peers: Vec<&Provider> = match id {
+                Some(id) => registry.providers.iter().filter(|p| p.id == id).collect(),
+                None => registry.providers.iter().collect(),
+            };
+            if peers.is_empty() {
+                return Err(match id {
+                    Some(id) => format!("No AI peer is named {id}"),
+                    None => "No AI peer is configured".to_owned(),
+                });
+            }
+            Ok(json!({
+                "path": path.display().to_string(),
+                "providers": peers.iter().map(|peer| json!({
+                    "id": peer.id,
+                    "kind": peer.kind.name(),
+                    "understood": peer.kind.client_versions(),
+                    "declared": peer.protocols,
+                    "negotiated": peer.negotiate(),
+                })).collect::<Vec<_>>(),
+            }))
+        }
+        "select" => {
+            let need = capability_field(fields)?;
+            Ok(selection_document(&registry, &path, need))
+        }
+        "register" => {
+            let provider = fields
+                .get("provider")
+                .ok_or("Registering an AI peer needs a provider")?;
+            // A form field carries the peer as text; a caller may carry the
+            // peer as the object itself.
+            let provider = match provider {
+                Value::String(text) => {
+                    serde_json::from_str(text.trim()).map_err(|e| e.to_string())?
+                }
+                other => other.clone(),
+            };
+            upsert(&mut registry, parse_provider(&provider, &base)?);
+            registry.write(&path)?;
+            Ok(reported(&registry, true))
+        }
+        "enable" | "disable" => {
+            let on = action == "enable";
+            match id {
+                Some(id) => {
+                    let mut touched = false;
+                    for peer in &mut registry.providers {
+                        if peer.id == id {
+                            peer.enabled = on;
+                            touched = true;
+                        }
+                    }
+                    if !touched {
+                        return Err(format!("No AI peer is named {id}"));
+                    }
+                }
+                None => registry.enabled = on,
+            }
+            registry.write(&path)?;
+            Ok(reported(&registry, true))
+        }
+        "remove" => {
+            let id = id.ok_or("Removing an AI peer needs an id")?;
+            let before = registry.providers.len();
+            registry.providers.retain(|peer| peer.id != id);
+            if registry.providers.len() == before {
+                return Err(format!("No AI peer is named {id}"));
+            }
+            registry.write(&path)?;
+            Ok(reported(&registry, true))
+        }
+        _ => {
+            let question = fields
+                .get("question")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|question| !question.is_empty())
+                .ok_or("Asking an AI peer needs a question")?;
+            let need = capability_field(fields)?;
+            let mut task = Task::new(question);
+            if let Some(context) = fields.get("context").and_then(Value::as_str) {
+                task = task.with_context(context);
+            }
+            if let Some(tool) = fields.get("tool").and_then(Value::as_str) {
+                task = task.with_tool(tool, Value::Object(Default::default()));
+            }
+            if let Some(session) = fields.get("session").and_then(Value::as_str) {
+                task = task.with_session(session);
+            }
+            let plan = match registry.select(need) {
+                Selection::Ready(plan) => plan,
+                Selection::Unavailable { reason, note } => {
+                    return Ok(json!({
+                        "path": path.display().to_string(),
+                        "capability": need.name(),
+                        "ready": false,
+                        "reason": reason.name(),
+                        "note": note,
+                    }))
+                }
+            };
+            let transport: Box<dyn Transport> = match &plan.primary.endpoint {
+                Endpoint::Http { .. } => Box::new(HttpTransport),
+                Endpoint::Stdio { .. } => Box::new(StdioTransport::new()),
+            };
+            match plan.primary.call(&task, transport.as_ref()) {
+                Ok(reply) => Ok(json!({
+                    "path": path.display().to_string(),
+                    "capability": need.name(),
+                    "ready": true,
+                    "provider": plan.primary.id,
+                    "protocol": plan.protocol,
+                    "text": reply.text,
+                    "artifacts": reply.artifacts,
+                })),
+                Err(error) => Ok(json!({
+                    "path": path.display().to_string(),
+                    "capability": need.name(),
+                    "ready": true,
+                    "provider": plan.primary.id,
+                    "protocol": plan.protocol,
+                    "error": error,
+                })),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
