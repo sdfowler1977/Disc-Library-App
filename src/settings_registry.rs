@@ -2086,13 +2086,10 @@ impl SettingsRegistry {
             }
             return Ok(());
         }
-        descriptor
-            .rule
-            .check(descriptor.kind, value)
-            .map_err(|reason| RegistryError::Refused {
-                key: descriptor.key.to_owned(),
-                reason,
-            })?;
+        validate_descriptor_value(descriptor, value).map_err(|reason| RegistryError::Refused {
+            key: descriptor.key.to_owned(),
+            reason,
+        })?;
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -2398,7 +2395,7 @@ impl SettingsRegistry {
                     reason: "this setting carries a ceiling the program invented".to_owned(),
                 });
             }
-            if let Err(reason) = d.rule.check(d.kind, &d.default) {
+            if let Err(reason) = validate_descriptor_value(d, &d.default) {
                 findings.push(AuditFinding {
                     key: d.key.to_owned(),
                     reason: format!("the built-in default breaks the rule: {reason}"),
@@ -2441,7 +2438,7 @@ impl SettingsRegistry {
                                 ),
                             });
                         }
-                        if let Err(reason) = d.rule.check(d.kind, value) {
+                        if let Err(reason) = validate_descriptor_value(d, value) {
                             findings.push(AuditFinding {
                                 key: key.clone(),
                                 reason: format!("the {label} layer breaks the rule: {reason}"),
@@ -2653,6 +2650,22 @@ pub enum CliOutcome {
     Set(SettingView),
     /// The request was refused.
     Failed(String),
+}
+
+/// Validate a parsed setting value against its descriptor rule and any
+/// key-specific bounds (such as `restore_presets.target_height`).
+pub fn validate_descriptor_value(
+    descriptor: &SettingDescriptor,
+    value: &SettingValue,
+) -> Result<(), String> {
+    descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "restore_presets.target_height" {
+        let height = value.as_int().unwrap_or(-1);
+        if height != 0 && !(16..=4320).contains(&height) {
+            return Err("restore_presets target_height must be 0 or between 16 and 4320".into());
+        }
+    }
+    Ok(())
 }
 
 /// Read a value from the text of a command line.
@@ -3011,6 +3024,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Codec telemetry and HDR colour widgets (state, commands)",
         "{}",
     ),
+    (
+        "restore_presets",
+        "Restoration and upscale presets (list, show, plan, apply, status; id, source, output, preset, target_height, container)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3177,6 +3195,48 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // The restoration and upscale presets: the catalog entry the operations
+    // pick when a request names none, the picture height they drive when a
+    // request names none, and whether a registered peer may add refinement
+    // notes beside the deterministic recipe.
+    entries.push(descriptor(
+        "restore_presets.default_preset",
+        "Default restoration preset identifier",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("dvd-480-to-1080".into()),
+        Rule::Choice(&[
+            "dvd-480-to-1080",
+            "dvd-480-to-2160",
+            "hd-1080-to-2160",
+            "uhd-8k-ready",
+            "tape-interlaced",
+            "film-grain",
+            "animation",
+        ]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "restore_presets.target_height",
+        "Output picture height the restore operation drives (zero keeps the preset height)",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "restore_presets.ai_refine",
+        "Let a registered peer add refinement notes beside the deterministic recipe",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,

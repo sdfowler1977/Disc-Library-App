@@ -1142,6 +1142,20 @@ impl App {
             let next_str = match (desc.kind, desc.rule, val) {
                 (
                     crate::settings_registry::ValueType::Int,
+                    _,
+                    crate::settings_registry::SettingValue::Int(n),
+                ) if setting_key == "restore_presets.target_height" => {
+                    let next = if inc {
+                        if n < 16 { 16 } else { (n + 16).min(4320) }
+                    } else if n <= 16 {
+                        0
+                    } else {
+                        n - 16
+                    };
+                    next.to_string()
+                }
+                (
+                    crate::settings_registry::ValueType::Int,
                     crate::settings_registry::Rule::PictureSize | crate::settings_registry::Rule::PictureSizeOrKeep,
                     crate::settings_registry::SettingValue::Int(n),
                 ) => {

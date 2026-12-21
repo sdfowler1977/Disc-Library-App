@@ -152,6 +152,11 @@ fn main() {
         println!("{}", ai_providers::cli(&a, &path).unwrap_or_default());
         return;
     }
+    if a.get(1).is_some_and(|s| s == "--presets") {
+        let path = ai_providers::config_path(&queue::home());
+        println!("{}", restore_presets::cli(&a, &path).unwrap_or_default());
+        return;
+    }
     if a.get(1).is_some_and(|s| s == "--intake") {
         println!("{}", file_intake::cli(&a).unwrap_or_default());
         return;

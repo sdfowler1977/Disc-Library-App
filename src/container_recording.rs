@@ -38,6 +38,8 @@ use crate::media_pipeline::{
     },
     mp4::{AudioTrackSpec, Mp4Writer},
     types::{MediaTags, MemoryPolicy},
+    vorbis::VorbisStreamEncoder,
+    vp8::Vp8Encoder,
 };
 
 type R<T> = Result<T, String>;
@@ -53,6 +55,8 @@ pub enum RecordingContainer {
     FragmentedMp4,
     /// EBML Matroska (`.mkv`).
     Matroska,
+    /// EBML WebM (`.webm`), the Matroska profile with the webm document type.
+    WebM,
     /// Apple QuickTime (`.mov`).
     QuickTime,
     /// ISO/IEC 13818-1 MPEG-2 Transport Stream (`.ts`).
@@ -63,10 +67,11 @@ pub enum RecordingContainer {
 
 impl RecordingContainer {
     #[cfg(test)]
-    pub const ALL: [RecordingContainer; 7] = [
+    pub const ALL: [RecordingContainer; 8] = [
         Self::HybridMp4,
         Self::Mp4,
         Self::Matroska,
+        Self::WebM,
         Self::QuickTime,
         Self::MpegTs,
         Self::Flv,
@@ -79,6 +84,7 @@ impl RecordingContainer {
             "hybrid_mp4" | "hybrid-mp4" => Some(Self::HybridMp4),
             "fmp4" | "fragmented_mp4" => Some(Self::FragmentedMp4),
             "mkv" | "matroska" => Some(Self::Matroska),
+            "webm" => Some(Self::WebM),
             "mov" | "qt" | "quicktime" => Some(Self::QuickTime),
             "ts" | "mpegts" | "mpeg-ts" | "m2ts" => Some(Self::MpegTs),
             "flv" => Some(Self::Flv),
@@ -92,6 +98,7 @@ impl RecordingContainer {
             Self::HybridMp4 => "hybrid_mp4",
             Self::FragmentedMp4 => "fmp4",
             Self::Matroska => "mkv",
+            Self::WebM => "webm",
             Self::QuickTime => "mov",
             Self::MpegTs => "ts",
             Self::Flv => "flv",
@@ -102,6 +109,7 @@ impl RecordingContainer {
         match self {
             Self::Mp4 | Self::HybridMp4 | Self::FragmentedMp4 => "mp4",
             Self::Matroska => "mkv",
+            Self::WebM => "webm",
             Self::QuickTime => "mov",
             Self::MpegTs => "ts",
             Self::Flv => "flv",
@@ -114,6 +122,7 @@ impl RecordingContainer {
             Self::HybridMp4 => "Hybrid MP4 (crash-safe fMP4 -> MP4)",
             Self::FragmentedMp4 => "Fragmented MP4 (fMP4)",
             Self::Matroska => "Matroska (MKV)",
+            Self::WebM => "WebM (EBML)",
             Self::QuickTime => "QuickTime (MOV)",
             Self::MpegTs => "MPEG-TS",
             Self::Flv => "FLV",
@@ -1143,6 +1152,7 @@ fn flac_crc16(data: &[u8]) -> u16 {
 enum VideoCoder {
     H264(RealH264Encoder),
     Hevc(HevcIntraEncoder),
+    Vp8(Vp8Encoder),
 }
 
 enum AudioCoder {
@@ -1161,6 +1171,7 @@ enum AudioCoder {
         pending_samples: usize,
         frame_index: usize,
     },
+    Vorbis(VorbisStreamEncoder),
 }
 
 enum MuxBackend {
@@ -1221,58 +1232,67 @@ impl ContainerMediaSink {
             / u64::from(options.fps.1.max(1)))
         .max(1) as u32;
 
-        let video_coder = match options.video_codec {
-            RecordingVideoCodec::H264 => {
-                let mut hcfg = H264EncoderConfig::new(
-                    options.width,
-                    options.height,
-                    rounded_fps,
-                    options.video_bitrate_kbps,
-                );
-                hcfg.max_bitrate_kbps = options.max_bitrate_kbps.or_else(|| {
-                    options
-                        .buffer_size_kbps
-                        .map(|buf| options.video_bitrate_kbps.max(buf))
-                });
-                hcfg.keyframe_interval = options.keyframe_interval_frames.max(1);
-                hcfg.use_cabac = !options.profile.eq_ignore_ascii_case("baseline");
-                hcfg.rate_control = match options.rate_control.to_ascii_lowercase().as_str() {
-                    "cbr" => RateControlMode::Cbr,
-                    "cqp" | "crf" => RateControlMode::Cqp {
-                        qp: options.qp_crf.clamp(0, 51),
-                    },
-                    "lossless" => {
-                        hcfg.qp_min = 0;
-                        RateControlMode::Cqp { qp: 4 }
-                    }
-                    _ => RateControlMode::Vbr,
-                };
-                match options.preset.to_ascii_lowercase().as_str() {
-                    "ultrafast" | "low_latency" => {
-                        hcfg.max_ref_frames = 1;
-                    }
-                    "quality" | "max_quality" => {
-                        hcfg.max_ref_frames = 2;
-                        if options.psycho_visual {
-                            hcfg.texture_cleanup = TextureCleanup::Grain;
-                            hcfg.enhancement_mode = EnhancementMode::Adaptive;
+        let video_coder = if options.container == RecordingContainer::WebM {
+            VideoCoder::Vp8(Vp8Encoder::new(
+                options.width,
+                options.height,
+                options.qp_crf,
+                options.video_bitrate_kbps,
+            ))
+        } else {
+            match options.video_codec {
+                RecordingVideoCodec::H264 => {
+                    let mut hcfg = H264EncoderConfig::new(
+                        options.width,
+                        options.height,
+                        rounded_fps,
+                        options.video_bitrate_kbps,
+                    );
+                    hcfg.max_bitrate_kbps = options.max_bitrate_kbps.or_else(|| {
+                        options
+                            .buffer_size_kbps
+                            .map(|buf| options.video_bitrate_kbps.max(buf))
+                    });
+                    hcfg.keyframe_interval = options.keyframe_interval_frames.max(1);
+                    hcfg.use_cabac = !options.profile.eq_ignore_ascii_case("baseline");
+                    hcfg.rate_control = match options.rate_control.to_ascii_lowercase().as_str() {
+                        "cbr" => RateControlMode::Cbr,
+                        "cqp" | "crf" => RateControlMode::Cqp {
+                            qp: options.qp_crf.clamp(0, 51),
+                        },
+                        "lossless" => {
+                            hcfg.qp_min = 0;
+                            RateControlMode::Cqp { qp: 4 }
+                        }
+                        _ => RateControlMode::Vbr,
+                    };
+                    match options.preset.to_ascii_lowercase().as_str() {
+                        "ultrafast" | "low_latency" => {
+                            hcfg.max_ref_frames = 1;
+                        }
+                        "quality" | "max_quality" => {
+                            hcfg.max_ref_frames = 2;
+                            if options.psycho_visual {
+                                hcfg.texture_cleanup = TextureCleanup::Grain;
+                                hcfg.enhancement_mode = EnhancementMode::Adaptive;
+                            }
+                        }
+                        _ => {
+                            if options.psycho_visual {
+                                hcfg.texture_cleanup = TextureCleanup::Balanced;
+                            }
                         }
                     }
-                    _ => {
-                        if options.psycho_visual {
-                            hcfg.texture_cleanup = TextureCleanup::Balanced;
-                        }
+                    if matches!(options.multipass.as_str(), "quarter_res" | "full_res") {
+                        hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
+                        hcfg.enhancement_mode = EnhancementMode::Adaptive;
                     }
+                    hcfg.encoder_preference = H264Pref::PreferHardware;
+                    VideoCoder::H264(RealH264Encoder::with_config(hcfg))
                 }
-                if matches!(options.multipass.as_str(), "quarter_res" | "full_res") {
-                    hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
-                    hcfg.enhancement_mode = EnhancementMode::Adaptive;
+                RecordingVideoCodec::Hevc => {
+                    VideoCoder::Hevc(HevcIntraEncoder::new(options.width, options.height, options.fps))
                 }
-                hcfg.encoder_preference = H264Pref::PreferHardware;
-                VideoCoder::H264(RealH264Encoder::with_config(hcfg))
-            }
-            RecordingVideoCodec::Hevc => {
-                VideoCoder::Hevc(HevcIntraEncoder::new(options.width, options.height, options.fps))
             }
         };
 
@@ -1296,6 +1316,8 @@ impl ContainerMediaSink {
         let desired_channels = options.target_audio_channels.unwrap_or(input_channels);
         let audio_channels = if input_channels == 0 {
             0
+        } else if options.container == RecordingContainer::WebM {
+            desired_channels.clamp(1, 8)
         } else {
             match effective_audio_codec {
                 RecordingAudioCodec::Ac3 => 2,
@@ -1311,7 +1333,13 @@ impl ContainerMediaSink {
         };
         let requested_rate = options.target_sample_rate_hz.unwrap_or(input_rate);
         let output_rate = if options.audio_format.is_some() {
-            if effective_audio_codec == RecordingAudioCodec::Ac3 {
+            if options.container == RecordingContainer::WebM {
+                if requested_rate >= 8_000 && requested_rate <= 192_000 {
+                    requested_rate
+                } else {
+                    48_000
+                }
+            } else if effective_audio_codec == RecordingAudioCodec::Ac3 {
                 48_000
             } else if matches!(
                 requested_rate,
@@ -1340,36 +1368,44 @@ impl ContainerMediaSink {
         };
 
         let audio_coder = if options.audio_format.is_some() && audio_channels > 0 {
-            let ch = audio_channels.clamp(1, 6);
-            Some(match effective_audio_codec {
-                RecordingAudioCodec::Aac => {
-                    let enc = AacEncoder::new(output_rate, ch as u16, options.audio_bitrate_kbps.max(64));
-                    let asc = enc.audio_specific_config();
-                    AudioCoder::Aac {
-                        stream: AacPcmStream::new(enc),
-                        asc,
-                        bitrate_bps: options.audio_bitrate_kbps.max(64) * 1_000,
+            if options.container == RecordingContainer::WebM {
+                Some(AudioCoder::Vorbis(VorbisStreamEncoder::new(
+                    output_rate,
+                    audio_channels,
+                    options.audio_bitrate_kbps.max(64),
+                )))
+            } else {
+                let ch = audio_channels.clamp(1, 6);
+                Some(match effective_audio_codec {
+                    RecordingAudioCodec::Aac => {
+                        let enc = AacEncoder::new(output_rate, ch as u16, options.audio_bitrate_kbps.max(64));
+                        let asc = enc.audio_specific_config();
+                        AudioCoder::Aac {
+                            stream: AacPcmStream::new(enc),
+                            asc,
+                            bitrate_bps: options.audio_bitrate_kbps.max(64) * 1_000,
+                        }
                     }
-                }
-                RecordingAudioCodec::Pcm => AudioCoder::Pcm {
-                    bits_per_sample: if options.container == RecordingContainer::Flv {
-                        16
-                    } else if options.audio_bit_depth >= 24 {
-                        24
-                    } else {
-                        16
+                    RecordingAudioCodec::Pcm => AudioCoder::Pcm {
+                        bits_per_sample: if options.container == RecordingContainer::Flv {
+                            16
+                        } else if options.audio_bit_depth >= 24 {
+                            24
+                        } else {
+                            16
+                        },
+                        pending: Vec::new(),
+                        block_frames: 1024,
                     },
-                    pending: Vec::new(),
-                    block_frames: 1024,
-                },
-                RecordingAudioCodec::Flac => {
-                    AudioCoder::Flac(FlacStreamEncoder::new(output_rate, ch, options.audio_bit_depth))
-                }
-                RecordingAudioCodec::Ac3 => AudioCoder::Ac3 {
-                    pending_samples: 0,
-                    frame_index: 0,
-                },
-            })
+                    RecordingAudioCodec::Flac => {
+                        AudioCoder::Flac(FlacStreamEncoder::new(output_rate, ch, options.audio_bit_depth))
+                    }
+                    RecordingAudioCodec::Ac3 => AudioCoder::Ac3 {
+                        pending_samples: 0,
+                        frame_index: 0,
+                    },
+                })
+            }
         } else {
             None
         };
@@ -1436,6 +1472,7 @@ impl ContainerMediaSink {
         let (v_fourcc, v_config) = match video_coder {
             VideoCoder::H264(enc) => (*b"avc1", enc.avcc_record()),
             VideoCoder::Hevc(enc) => (*b"hvc1", enc.hvcc.clone()),
+            VideoCoder::Vp8(_) => (*b"vp08", Vec::new()),
         };
 
         match options.container {
@@ -1552,7 +1589,7 @@ impl ContainerMediaSink {
                             ));
                             has_audio = true;
                         }
-                        AudioCoder::Pcm { .. } => {}
+                        AudioCoder::Pcm { .. } | AudioCoder::Vorbis(_) => {}
                     }
                 }
                 let recorder = crash_safe_mp4::Recorder::create(path, &tracks)?;
@@ -1563,15 +1600,17 @@ impl ContainerMediaSink {
                     has_audio,
                 })
             }
-            RecordingContainer::Matroska => Ok(MuxBackend::Matroska(MatroskaWriter::create(
-                path,
-                options,
-                v_fourcc,
-                &v_config,
-                audio_coder,
-                output_rate,
-                audio_channels as u16,
-            )?)),
+            RecordingContainer::Matroska | RecordingContainer::WebM => {
+                Ok(MuxBackend::Matroska(MatroskaWriter::create(
+                    path,
+                    options,
+                    v_fourcc,
+                    &v_config,
+                    audio_coder,
+                    output_rate,
+                    audio_channels as u16,
+                )?))
+            }
             RecordingContainer::QuickTime => Ok(MuxBackend::QuickTime(QuickTimeWriter::create(
                 path,
                 true,
@@ -1666,6 +1705,7 @@ impl ContainerMediaSink {
                 self.last_hevc_sample = Some(idr.clone());
                 (idr, true)
             }
+            VideoCoder::Vp8(enc) => (enc.encode_keyframe(&y, &u, &v), true),
         };
         if self.options.split_mode != "none" {
             self.last_bgra = Some(bgra.to_vec());
@@ -1719,6 +1759,13 @@ impl ContainerMediaSink {
                     .last_hevc_sample
                     .clone()
                     .ok_or("No encoded HEVC picture available to hold")?;
+                (sample, true)
+            }
+            VideoCoder::Vp8(enc) => {
+                let sample = enc
+                    .last_frame()
+                    .map(ToOwned::to_owned)
+                    .ok_or("No encoded VP8 picture available to hold")?;
                 (sample, true)
             }
         };
@@ -1794,6 +1841,7 @@ impl ContainerMediaSink {
                 self.last_hevc_sample = Some(idr.clone());
                 (idr, true)
             }
+            VideoCoder::Vp8(enc) => (enc.encode_keyframe(&y, &u, &v), true),
         };
         self.vfr_durations.push(duration_90k);
         self.vfr_total_us = self.vfr_total_us.saturating_add(clamped_dur_us);
@@ -2105,6 +2153,14 @@ impl ContainerMediaSink {
                     let ac3_bytes = ac3::generate_ac3_stream(1, ac3::Ac3Role::Main);
                     *frame_index += 1;
                     out.push((ac3_bytes, 1536));
+                }
+            }
+            AudioCoder::Vorbis(vorbis) => {
+                if !samples.is_empty() {
+                    out.extend(vorbis.push_f32(samples));
+                }
+                if finish {
+                    out.extend(vorbis.flush());
                 }
             }
         }
@@ -2660,6 +2716,7 @@ impl QuickTimeWriter {
                     let sample_ac3 = ac3::generate_ac3_stream(1, ac3::Ac3Role::Main);
                     a_entry.extend_from_slice(&build_dac3_box(&sample_ac3));
                 }
+                AudioCoder::Vorbis(_) => {}
             }
         }
 
@@ -3057,7 +3114,14 @@ impl MatroskaWriter {
         ebml_push_uint(&mut ebml_body, 0x42F7, 1); // EBMLReadVersion = 1
         ebml_push_uint(&mut ebml_body, 0x42F2, 4); // EBMLMaxIDLength = 4
         ebml_push_uint(&mut ebml_body, 0x42F3, 8); // EBMLMaxSizeLength = 8
-        ebml_push_bytes(&mut ebml_body, 0x4282, b"matroska"); // DocType
+        // WebM is the Matroska profile with its own document type; everything
+        // else that reaches this writer is written as Matroska.
+        let doc_type: &[u8] = if options.container == RecordingContainer::WebM {
+            b"webm"
+        } else {
+            b"matroska"
+        };
+        ebml_push_bytes(&mut ebml_body, 0x4282, doc_type); // DocType
         ebml_push_uint(&mut ebml_body, 0x4287, 4); // DocTypeVersion = 4
         ebml_push_uint(&mut ebml_body, 0x4285, 2); // DocTypeReadVersion = 2
         let ebml_hdr = ebml_elem(0x1A45_DFA3, &ebml_body);
@@ -3071,12 +3135,10 @@ impl MatroskaWriter {
             .map_err(|e| e.to_string())?;
         let segment_data_start = segment_size_pos + 8;
 
-        // 3. Info (0x1549A966): TimestampScale = 1_000_000 ns (1 ms), Duration = 8-byte f64 placeholder
+        // 3. Info (0x1549A966): TimestampScale = 1_000_000 ns (1 ms), Duration = 8-byte f64 placeholder.
+        // Omit provenance elements so Matroska and WebM outputs stay strictly playback-only.
         let mut info_body = Vec::new();
         ebml_push_uint(&mut info_body, 0x2AD7B1, 1_000_000);
-        // Empty MuxingApp (0x4D80) and WritingApp (0x5741) satisfy Matroska v4 mandatory elements with zero digital trail.
-        ebml_push_bytes(&mut info_body, 0x4D80, b"");
-        ebml_push_bytes(&mut info_body, 0x5741, b"");
         // Duration (0x4489): 2-byte ID + 1-byte VINT size `0x88` + 8-byte f64
         let duration_rel_in_info = info_body.len() + 3;
         info_body.extend_from_slice(&[0x44, 0x89, 0x88]);
@@ -3096,13 +3158,17 @@ impl MatroskaWriter {
         let default_dur_ns =
             (1_000_000_000u64 * u64::from(options.fps.1.max(1))) / u64::from(options.fps.0.max(1));
         ebml_push_uint(&mut v_track, 0x23E383, default_dur_ns);
-        let codec_id: &[u8] = if v_fourcc == *b"hvc1" {
+        let codec_id: &[u8] = if v_fourcc == *b"vp08" {
+            b"V_VP8"
+        } else if v_fourcc == *b"hvc1" {
             b"V_MPEGH/ISO/HEVC"
         } else {
             b"V_MPEG4/ISO/AVC"
         };
         ebml_push_bytes(&mut v_track, 0x86, codec_id);
-        ebml_push_bytes(&mut v_track, 0x63A2, v_config); // CodecPrivate
+        if !v_config.is_empty() {
+            ebml_push_bytes(&mut v_track, 0x63A2, v_config); // CodecPrivate
+        }
         let mut v_settings = Vec::new();
         ebml_push_uint(&mut v_settings, 0xB0, options.width as u64); // PixelWidth
         ebml_push_uint(&mut v_settings, 0xBA, options.height as u64); // PixelHeight
@@ -3141,6 +3207,10 @@ impl MatroskaWriter {
                 }
                 AudioCoder::Ac3 { .. } => {
                     ebml_push_bytes(&mut a_track, 0x86, b"A_AC3");
+                }
+                AudioCoder::Vorbis(vorbis) => {
+                    ebml_push_bytes(&mut a_track, 0x86, b"A_VORBIS");
+                    ebml_push_bytes(&mut a_track, 0x63A2, vorbis.codec_private());
                 }
             }
             let mut a_settings = Vec::new();
@@ -3368,6 +3438,7 @@ impl MpegTsWriter {
         let video_stream_type = match video_coder {
             VideoCoder::H264(_) => 0x1B, // AVC
             VideoCoder::Hevc(_) => 0x24, // HEVC
+            VideoCoder::Vp8(_) => return Err("MPEG-TS does not carry VP8 video".into()),
         };
         let (audio_stream_type, adts_profile_sr_ch) = match audio_coder {
             Some(AudioCoder::Aac { .. }) => {
@@ -3500,6 +3571,7 @@ impl MpegTsWriter {
                     }
                 }
             }
+            VideoCoder::Vp8(_) => return Err("MPEG-TS does not carry VP8 video".into()),
         }
         let mut pos = 0usize;
         while pos + 4 <= length_prefixed_sample.len() {
@@ -3872,7 +3944,7 @@ mod tests {
     }
 
     #[test]
-    fn all_seven_containers_write_real_non_spoofed_magic_and_hybrid_survives_mid_stream_kill() {
+    fn all_eight_containers_write_real_non_spoofed_magic_and_hybrid_survives_mid_stream_kill() {
         let dir = std::env::temp_dir().join(format!("disc-container-rec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3927,6 +3999,19 @@ mod tests {
                 RecordingContainer::Matroska => {
                     assert_eq!(&bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
                     assert!(bytes.windows(8).any(|w| w == b"matroska"));
+                    let audit = crate::output_audit::audit_file(&out).unwrap();
+                    assert!(audit.clean, "Matroska must audit clean: {:?}", audit.findings);
+                }
+                RecordingContainer::WebM => {
+                    assert_eq!(&bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+                    assert!(bytes.windows(4).any(|w| w == b"webm"));
+                    assert!(!bytes.windows(8).any(|w| w == b"matroska"));
+                    assert!(bytes.windows(5).any(|w| w == b"V_VP8"));
+                    assert!(bytes.windows(8).any(|w| w == b"A_VORBIS"));
+                    assert!(!bytes.windows(15).any(|w| w == b"V_MPEG4/ISO/AVC"));
+                    assert!(!bytes.windows(5).any(|w| w == b"A_AAC"));
+                    let audit = crate::output_audit::audit_file(&out).unwrap();
+                    assert!(audit.clean, "WebM must audit clean: {:?}", audit.findings);
                 }
                 RecordingContainer::QuickTime => {
                     assert_eq!(&bytes[4..12], b"ftypqt  ");

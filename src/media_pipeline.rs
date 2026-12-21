@@ -36,6 +36,8 @@ pub mod scale;
 pub mod source;
 pub mod transport;
 pub mod types;
+pub mod vorbis;
+pub mod vp8;
 
 #[cfg(test)]
 mod tests;
@@ -206,7 +208,7 @@ fn padded_size(
 }
 
 /// The state the picture clean-up carries between pictures.
-struct PictureState<'a> {
+pub struct PictureState<'a> {
     temporal: cleanup::TemporalState,
     detail: crate::detail::Filter,
     detail_enabled: bool,
@@ -215,7 +217,7 @@ struct PictureState<'a> {
 }
 
 impl<'a> PictureState<'a> {
-    fn new(detail: bool, grain: Option<grain_dither::Settings>, neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>) -> Self {
+    pub fn new(detail: bool, grain: Option<grain_dither::Settings>, neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>) -> Self {
         Self {
             temporal: cleanup::TemporalState::default(),
             detail: crate::detail::Filter::default(),
@@ -268,7 +270,7 @@ impl Pictures {
 /// The clean-up runs at the size of the source, because that is where the
 /// blocking and the noise are. The picture is then scaled to the output
 /// size.
-fn prepare(
+pub fn prepare(
     luma_in: &[u8],
     cb_in: &[u8],
     cr_in: &[u8],
