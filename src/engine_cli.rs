@@ -2715,6 +2715,7 @@ pub fn help() -> String {
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
+         --studio CONNECTION_FILE disc_mastering JSON  Optical disc mastering and burn operation\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
@@ -2737,9 +2738,19 @@ pub fn help() -> String {
 --render-queue watch_stop
 --render-queue status   '{"id":1}'
 --render-queue cancel   '{"id":1}'
+--disc-mastering list_burners
+--disc-mastering master_iso '{"sources":["movie.mp4"],"output":"archive.iso","volume_label":"ARCHIVE","filesystem":"iso9660_udf"}'
+--disc-mastering append_session '{"image":"archive.iso","sources":["notes.txt"]}'
+--disc-mastering author_dvd '{"source":"clip.m2v","output":"dvd_out","volume_label":"MOVIE"}'
+--disc-mastering author_bdmv '{"source":"clip.m2v","output":"bdmv_out","volume_label":"MOVIE_HD"}'
+--disc-mastering author_cdda '{"tracks":[{"source":"track1.wav","title":"Opening"}],"output":"album.cue"}'
+--disc-mastering author_mp3_cd '{"tracks":[{"source":"track1.flac","title":"Opening"}],"output":"mp3_cd.iso"}'
+--disc-mastering verify '{"path":"archive.iso"}'
+--disc-mastering burn_disc '{"image":"archive.iso","device":"/dev/sr0"}'
+--disc-mastering burn_audio_cd '{"image":"album.cue","device":"/dev/sr0"}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -2752,7 +2763,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         [action, body] => (action, body.as_str()),
         _ => return Err("Expected an operation and a JSON object".into()),
     };
-    if !matches!(name, "transport_srt" | "render_queue") {
+    if !matches!(name, "transport_srt" | "render_queue" | "disc_mastering") {
         return Err("Expected a JSON object".into());
     }
     let mut values: serde_json::Map<String, Value> =
@@ -2916,6 +2927,14 @@ pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true)
 }
 
+pub fn gui_disc_mastering(
+    input: &str,
+    on_progress: &mut dyn FnMut(crate::disc_mastering::MasteringProgress),
+) -> R<Value> {
+    let x = operation_input("disc_mastering", input, true)?;
+    crate::disc_mastering::operation_with_progress(&x, on_progress)
+}
+
 pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     use crate::*;
     use settings_registry::{Origin, OPERATIONS};
@@ -2929,7 +2948,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if gui && name != "dvd_nav" {
+    if gui && !matches!(name, "dvd_nav" | "disc_mastering") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else {
@@ -2957,6 +2976,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "disc_mastering" => Some("burn."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -3007,6 +3027,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
         "render_queue" => render::operation(&x),
+        "disc_mastering" => disc_mastering::operation(&x),
         "transport_srt" => stream::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
             picture::operation(name, &x)

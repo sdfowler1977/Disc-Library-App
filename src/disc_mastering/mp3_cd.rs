@@ -1,0 +1,918 @@
+//! Pure-Rust MP3 CD authoring engine (ISO/IEC 11172-3 MPEG-1 Layer III encoder,
+//! bitstream verifier, playback-only ID3v2.3 tagger, M3U playlist generator,
+//! and atomic ISO 9660 / UDF disc image packager).
+
+use super::cdda::{decode_audio_file, resample_to_stereo};
+use super::flac::strip_leading_id3v2;
+use super::iso_udf::{
+    sanitize_volume_label, sha256_file, verify_iso_image, write_iso_image, DiscFilesystem,
+    ImageInputEntry, ImagePayload, IsoImageReceipt, IsoImageSpec,
+};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::f64::consts::PI;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Certified 256-entry ISO/IEC 11172-3 Huffman Table 15 (`16x16`, `linbits = 0`).
+const MP3_H15: [(u16, u8); 256] = [
+    (0x0007,  3), (0x000D,  4), (0x0013,  5), (0x001D,  6), (0x0034,  7), (0x004D,  8), (0x007D,  9), (0x006D,  9),
+    (0x005A,  9), (0x0047,  9), (0x006D, 10), (0x0056, 10), (0x0076, 11), (0x005B, 11), (0x007B, 12), (0x0047, 12),
+    (0x000C,  4), (0x0005,  3), (0x0011,  5), (0x001C,  6), (0x0016,  6), (0x0025,  7), (0x0020,  7), (0x0035,  8),
+    (0x002B,  8), (0x0022,  8), (0x0035,  9), (0x002A,  9), (0x0044, 10), (0x002C, 10), (0x003C, 11), (0x0025, 11),
+    (0x0012,  5), (0x0010,  5), (0x000F,  5), (0x0019,  6), (0x002A,  7), (0x0023,  7), (0x003C,  8), (0x0031,  8),
+    (0x0029,  8), (0x0043,  9), (0x0033,  9), (0x0028,  9), (0x001E,  9), (0x0027, 10), (0x003A, 11), (0x0022, 11),
+    (0x0035,  7), (0x001B,  6), (0x0018,  6), (0x002B,  7), (0x0028,  7), (0x0042,  8), (0x0038,  8), (0x005E,  9),
+    (0x004D,  9), (0x003C,  9), (0x002F,  9), (0x0025,  9), (0x0037, 10), (0x0026, 10), (0x0035, 11), (0x001E, 11),
+    (0x002F,  7), (0x002E,  7), (0x0029,  7), (0x0027,  7), (0x0043,  8), (0x003A,  8), (0x0032,  8), (0x0058,  9),
+    (0x0049,  9), (0x003A,  9), (0x005A, 10), (0x0046, 10), (0x0032, 10), (0x0022, 10), (0x002F, 11), (0x001C, 11),
+    (0x004C,  8), (0x0024,  7), (0x0022,  7), (0x003F,  8), (0x0039,  8), (0x0034,  8), (0x005C,  9), (0x004B,  9),
+    (0x003F,  9), (0x0031,  9), (0x0052, 10), (0x0040, 10), (0x002E, 10), (0x003F, 11), (0x002B, 11), (0x0014, 11),
+    (0x007C,  9), (0x003D,  8), (0x003B,  8), (0x0037,  8), (0x005F,  9), (0x005B,  9), (0x004E,  9), (0x0042,  9),
+    (0x0038,  9), (0x0058, 10), (0x003A, 10), (0x0034, 10), (0x004A, 11), (0x0034, 11), (0x0020, 11), (0x0011, 11),
+    (0x006C,  9), (0x0033,  8), (0x0030,  8), (0x005D,  9), (0x004F,  9), (0x004A,  9), (0x0041,  9), (0x007A, 10),
+    (0x005C, 10), (0x004C, 10), (0x0039, 10), (0x002B, 10), (0x0041, 11), (0x002D, 11), (0x0016, 11), (0x001A, 12),
+    (0x0059,  9), (0x002A,  8), (0x0028,  8), (0x004C,  9), (0x0048,  9), (0x003E,  9), (0x0037,  9), (0x005B, 10),
+    (0x004D, 10), (0x0043, 10), (0x0030, 10), (0x0046, 11), (0x0031, 11), (0x001F, 11), (0x0025, 12), (0x0015, 12),
+    (0x007B, 10), (0x0046,  9), (0x0040,  9), (0x003B,  9), (0x0039,  9), (0x0030,  9), (0x0057, 10), (0x0049, 10),
+    (0x0042, 10), (0x006A, 11), (0x0048, 11), (0x0037, 11), (0x0027, 11), (0x0034, 12), (0x0018, 12), (0x0010, 12),
+    (0x006C, 10), (0x0034,  9), (0x0032,  9), (0x005D, 10), (0x0059, 10), (0x004F, 10), (0x0047, 10), (0x0038, 10),
+    (0x002F, 10), (0x0047, 11), (0x0039, 11), (0x002A, 11), (0x0018, 11), (0x001C, 12), (0x0011, 12), (0x000A, 12),
+    (0x0077, 11), (0x0053, 10), (0x004E, 10), (0x0048, 10), (0x0045, 10), (0x003F, 10), (0x0033, 10), (0x002A, 10),
+    (0x0043, 11), (0x0036, 11), (0x0029, 11), (0x0019, 11), (0x0010, 11), (0x0013, 12), (0x000C, 12), (0x0006, 12),
+    (0x006B, 11), (0x0041, 10), (0x003E, 10), (0x0036, 10), (0x0031, 10), (0x005A, 11), (0x0049, 11), (0x0040, 11),
+    (0x0030, 11), (0x0026, 11), (0x0017, 11), (0x001D, 12), (0x0016, 12), (0x000E, 12), (0x000F, 13), (0x0008, 13),
+    (0x0051, 11), (0x0029, 10), (0x0050, 11), (0x004B, 11), (0x0042, 11), (0x003E, 11), (0x0033, 11), (0x002C, 11),
+    (0x0035, 12), (0x0027, 12), (0x001B, 12), (0x0012, 12), (0x000D, 12), (0x0008, 12), (0x000A, 13), (0x0006, 13),
+    (0x007A, 12), (0x003B, 11), (0x0038, 11), (0x0032, 11), (0x002E, 11), (0x0028, 11), (0x0046, 12), (0x0015, 11),
+    (0x0024, 12), (0x0017, 12), (0x003E, 13), (0x000B, 12), (0x000E, 13), (0x0009, 13), (0x0002, 12), (0x0002, 13),
+    (0x003F, 13), (0x0024, 11), (0x0021, 11), (0x001D, 11), (0x001B, 11), (0x0026, 12), (0x001E, 12), (0x0019, 12),
+    (0x0014, 12), (0x000F, 12), (0x0009, 12), (0x000B, 13), (0x0007, 13), (0x0003, 13), (0x0001, 13), (0x0000, 13),
+];
+
+/// ISO/IEC 11172-3 Table C.1 analysis/synthesis filterbank half-window `C[0..=256]` (Q16 fixed-point).
+const MP3_ENWINDOW_257: [i32; 257] = [
+    0, -1, -1, -1, -1, -1, -1, -2,
+    -2, -2, -2, -3, -3, -4, -4, -5,
+    -5, -6, -7, -7, -8, -9, -10, -11,
+    -13, -14, -16, -17, -19, -21, -24, -26,
+    -29, -31, -35, -38, -41, -45, -49, -53,
+    -58, -63, -68, -73, -79, -85, -91, -97,
+    -104, -111, -117, -125, -132, -139, -147, -154,
+    -161, -169, -176, -183, -190, -196, -202, -208,
+    213, 218, 222, 225, 227, 228, 228, 227,
+    224, 221, 215, 208, 200, 189, 177, 163,
+    146, 127, 106, 83, 57, 29, -2, -36,
+    -72, -111, -153, -197, -244, -294, -347, -401,
+    -459, -519, -581, -645, -711, -779, -848, -919,
+    -991, -1064, -1137, -1210, -1283, -1356, -1428, -1498,
+    -1567, -1634, -1698, -1759, -1817, -1870, -1919, -1962,
+    -2001, -2032, -2057, -2075, -2085, -2087, -2080, -2063,
+    2037, 2000, 1952, 1893, 1822, 1739, 1644, 1535,
+    1414, 1280, 1131, 970, 794, 605, 402, 185,
+    -45, -288, -545, -814, -1095, -1388, -1692, -2006,
+    -2330, -2663, -3004, -3351, -3705, -4063, -4425, -4788,
+    -5153, -5517, -5879, -6237, -6589, -6935, -7271, -7597,
+    -7910, -8209, -8491, -8755, -8998, -9219, -9416, -9585,
+    -9727, -9838, -9916, -9959, -9966, -9935, -9863, -9750,
+    -9592, -9389, -9139, -8840, -8492, -8092, -7640, -7134,
+    6574, 5959, 5288, 4561, 3776, 2935, 2037, 1082,
+    70, -998, -2122, -3300, -4533, -5818, -7154, -8540,
+    -9975, -11455, -12980, -14548, -16155, -17799, -19478, -21189,
+    -22929, -24694, -26482, -28289, -30112, -31947, -33791, -35640,
+    -37489, -39336, -41176, -43006, -44821, -46617, -48390, -50137,
+    -51853, -53534, -55178, -56778, -58333, -59838, -61289, -62684,
+    -64019, -65290, -66494, -67629, -68692, -69679, -70590, -71420,
+    -72169, -72835, -73415, -73908, -74313, -74630, -74856, -74992,
+    75038,
+];
+
+/// ISO/IEC 11172-3 Table B.9 alias-reduction butterfly coefficients `c_i`.
+const MP3_ALIAS_CI: [f64; 8] = [
+    -0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037,
+];
+
+/// Standard MPEG-1 Layer III bitrates (kbps), indexed by 4-bit `bitrate_index` (1..=14).
+const MPEG1_L3_BITRATES: [u32; 15] = [
+    0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+];
+
+/// Standard MPEG-2 / MPEG-2.5 Layer III bitrates (kbps), indexed by `1..=14`.
+const MPEG2_L3_BITRATES: [u32; 15] = [
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160,
+];
+
+/// Input track descriptor for authoring an MP3 CD.
+#[derive(Debug, Clone)]
+pub struct Mp3CdTrackSpec {
+    pub source_path: PathBuf,
+    pub title: String,
+    pub performer: String,
+}
+
+/// Complete specification for authoring an MP3 CD (directory and/or ISO 9660 + UDF `.iso`).
+#[derive(Debug, Clone)]
+pub struct Mp3CdAuthorSpec {
+    pub volume_label: String,
+    pub album_title: String,
+    pub album_performer: String,
+    pub genre: Option<String>,
+    pub date: Option<String>,
+    pub bitrate_kbps: u32,
+    pub write_playlist: bool,
+    pub tracks: Vec<Mp3CdTrackSpec>,
+    pub filesystem: DiscFilesystem,
+    pub finalize: bool,
+    pub iso_output: Option<PathBuf>,
+}
+
+/// Per-track receipt emitted by `author_mp3_cd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mp3CdTrackReceipt {
+    pub track_number: u16,
+    pub disc_path: String,
+    pub title: String,
+    pub performer: String,
+    pub source_kind: String,
+    pub bitrate_kbps: u32,
+    pub sample_rate: u32,
+    pub frame_count: u32,
+    pub duration_ms: u64,
+    pub byte_len: u64,
+    pub sha256: String,
+}
+
+/// Receipt returned after authoring an MP3 CD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mp3CdReceipt {
+    pub output_path: PathBuf,
+    pub volume_label: String,
+    pub album_title: String,
+    pub album_performer: String,
+    pub bitrate_kbps: u32,
+    pub track_count: usize,
+    pub total_bytes: u64,
+    pub duration_ms: u64,
+    pub playlist_written: bool,
+    pub tracks: Vec<Mp3CdTrackReceipt>,
+    pub file_sha256: BTreeMap<String, String>,
+    pub iso_receipt: Option<IsoImageReceipt>,
+}
+
+struct Mp3FilterTables {
+    c_win: [f64; 512],
+    ana_cos: [[f64; 64]; 32],
+    mdct_win: [f64; 36],
+    mdct_cos: [[f64; 36]; 18],
+    cs: [f64; 8],
+    ca: [f64; 8],
+}
+
+fn filter_tables() -> &'static Mp3FilterTables {
+    static TAB: OnceLock<Mp3FilterTables> = OnceLock::new();
+    TAB.get_or_init(|| {
+        let mut c_win = [0.0f64; 512];
+        for i in 0..=256 {
+            c_win[i] = (MP3_ENWINDOW_257[i] as f64) / 65536.0;
+        }
+        for i in 257..512 {
+            let mirror = (MP3_ENWINDOW_257[512 - i] as f64) / 65536.0;
+            c_win[i] = if (i & 63) == 0 { mirror } else { -mirror };
+        }
+        let mut ana_cos = [[0.0f64; 64]; 32];
+        for k in 0..32 {
+            for i in 0..64 {
+                ana_cos[k][i] = (((2 * k + 1) as f64) * ((i as f64) - 16.0) * PI / 64.0).cos();
+            }
+        }
+        let mut mdct_win = [0.0f64; 36];
+        for n in 0..36 {
+            mdct_win[n] = (PI * (n as f64 + 0.5) / 36.0).sin();
+        }
+        let mut mdct_cos = [[0.0f64; 36]; 18];
+        for m in 0..18 {
+            for n in 0..36 {
+                mdct_cos[m][n] =
+                    (PI / 36.0 * (2.0 * (n as f64) + 1.0 + 18.0) * (2.0 * (m as f64) + 1.0) * 0.5)
+                        .cos()
+                        / 9.0;
+            }
+        }
+        let mut cs = [0.0f64; 8];
+        let mut ca = [0.0f64; 8];
+        for (i, &ci) in MP3_ALIAS_CI.iter().enumerate() {
+            let denom = (1.0 + ci * ci).sqrt();
+            cs[i] = 1.0 / denom;
+            ca[i] = ci / denom;
+        }
+        Mp3FilterTables {
+            c_win,
+            ana_cos,
+            mdct_win,
+            mdct_cos,
+            cs,
+            ca,
+        }
+    })
+}
+
+struct Mp3BitWriter {
+    buf: Vec<u8>,
+    cur: u8,
+    nbits: u8,
+}
+
+impl Mp3BitWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+            cur: 0,
+            nbits: 0,
+        }
+    }
+
+    #[inline]
+    fn put(&mut self, val: u32, count: u8) {
+        for i in (0..count).rev() {
+            self.cur = (self.cur << 1) | (((val >> i) & 1) as u8);
+            self.nbits += 1;
+            if self.nbits == 8 {
+                self.buf.push(self.cur);
+                self.cur = 0;
+                self.nbits = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn bit_len(&self) -> usize {
+        self.buf.len() * 8 + usize::from(self.nbits)
+    }
+
+    fn append_bits_from(&mut self, other: &Mp3BitWriter) {
+        for &b in &other.buf {
+            self.put(u32::from(b), 8);
+        }
+        if other.nbits > 0 {
+            self.put(u32::from(other.cur), other.nbits);
+        }
+    }
+
+    fn into_padded_bytes(mut self, total_bytes: usize) -> Vec<u8> {
+        if self.nbits > 0 {
+            self.buf.push(self.cur << (8 - self.nbits));
+        }
+        self.buf.resize(total_bytes, 0);
+        self.buf
+    }
+}
+
+fn select_mpeg1_l3_bitrate_index(bitrate_kbps: u32) -> Result<(usize, u32), String> {
+    if bitrate_kbps < 32 || bitrate_kbps > 320 {
+        return Err(format!(
+            "MP3 bitrate {bitrate_kbps} kbps out of MPEG-1 Layer III range (32..=320 kbps)"
+        ));
+    }
+    let mut best_idx = 11usize; // 192 kbps
+    let mut best_diff = u32::MAX;
+    for (idx, &br) in MPEG1_L3_BITRATES.iter().enumerate().skip(1) {
+        let d = br.abs_diff(bitrate_kbps);
+        if d < best_diff {
+            best_diff = d;
+            best_idx = idx;
+        }
+    }
+    Ok((best_idx, MPEG1_L3_BITRATES[best_idx]))
+}
+
+struct PolyphaseChannelState {
+    fifo: [f64; 512],
+    prev_sb: [[f64; 18]; 32],
+}
+
+impl PolyphaseChannelState {
+    fn new() -> Self {
+        Self {
+            fifo: [0.0; 512],
+            prev_sb: [[0.0; 18]; 32],
+        }
+    }
+
+    /// Analyze 576 PCM samples (`[-1.0, 1.0]`) into 576 MDCT spectral coefficients.
+    fn analyze_granule(&mut self, samples_576: &[f64; 576]) -> [f64; 576] {
+        let tab = filter_tables();
+        let mut cur_sb = [[0.0f64; 18]; 32];
+
+        for t in 0..18 {
+            // Shift FIFO right by 32 and insert 32 new samples in reverse time order per ISO C.1.3.
+            self.fifo.copy_within(0..480, 32);
+            let base = t * 32;
+            for i in 0..32 {
+                self.fifo[31 - i] = samples_576[base + i];
+            }
+
+            let mut y = [0.0f64; 64];
+            for j in 0..8 {
+                let off = j * 64;
+                for i in 0..64 {
+                    y[i] += tab.c_win[off + i] * self.fifo[off + i];
+                }
+            }
+
+            for k in 0..32 {
+                let mut sum = 0.0f64;
+                let row = &tab.ana_cos[k];
+                for i in 0..64 {
+                    sum += row[i] * y[i];
+                }
+                // Frequency inversion compensation on odd subbands & odd subband time indices.
+                if (k & 1) != 0 && (t & 1) != 0 {
+                    sum = -sum;
+                }
+                cur_sb[k][t] = sum;
+            }
+        }
+
+        // 36-point sine-windowed MDCT per subband.
+        let mut xr = [0.0f64; 576];
+        for k in 0..32 {
+            let mut xw = [0.0f64; 36];
+            for n in 0..18 {
+                xw[n] = self.prev_sb[k][n] * tab.mdct_win[n];
+                xw[18 + n] = cur_sb[k][n] * tab.mdct_win[18 + n];
+            }
+            self.prev_sb[k] = cur_sb[k];
+
+            let out_base = k * 18;
+            for m in 0..18 {
+                let crow = &tab.mdct_cos[m];
+                let mut acc = 0.0f64;
+                for n in 0..36 {
+                    acc += xw[n] * crow[n];
+                }
+                xr[out_base + m] = acc;
+            }
+        }
+
+        // ISO/IEC 11172-3 Table B.9 alias-reduction butterfly across subband boundaries.
+        for sb in 0..31 {
+            let boundary = (sb + 1) * 18;
+            for i in 0..8 {
+                let lo = boundary - 1 - i;
+                let hi = boundary + i;
+                let bu = xr[lo];
+                let bd = xr[hi];
+                xr[lo] = bu * tab.cs[i] - bd * tab.ca[i];
+                xr[hi] = bd * tab.cs[i] + bu * tab.ca[i];
+            }
+        }
+
+        xr
+    }
+}
+
+fn encode_granule_h15(xr: &[f64; 576], max_bits: usize) -> (u8, u16, Mp3BitWriter) {
+    let max_abs = xr
+        .iter()
+        .fold(0.0f64, |acc, &v| acc.max(v.abs()));
+    if max_abs < 1e-9 {
+        return (0, 0, Mp3BitWriter::with_capacity(0));
+    }
+
+    // |xr| <= 15^(4/3) * 2^((gain - 210) / 4)  =>  gain >= 210 + 4 * log2(max_abs / 15^(4/3))
+    let max_h15_iq = 15.0f64.powf(4.0 / 3.0);
+    let min_gain_f = (210.0 + 4.0 * (max_abs / max_h15_iq).log2()).ceil();
+    let mut gain = (min_gain_f as i32).clamp(1, 255) as u8;
+
+    loop {
+        let inv_step = 2.0f64.powf(-0.25 * (f64::from(gain) - 210.0));
+        let mut q = [0i32; 576];
+        let mut last_nz_pair = 0usize;
+        for i in 0..576 {
+            let scaled = xr[i].abs() * inv_step;
+            // ISO 11172-3 Annex C quantization curve: floor(x^0.75 - 0.0946 + 0.5)
+            let mag = ((scaled.powf(0.75) + 0.4054).floor() as i32).clamp(0, 15);
+            if mag > 0 {
+                q[i] = if xr[i] < 0.0 { -mag } else { mag };
+                last_nz_pair = (i / 2) + 1;
+            }
+        }
+        let big_values = last_nz_pair.min(288) as u16;
+        let mut bw = Mp3BitWriter::with_capacity(max_bits / 8 + 8);
+        for pair in 0..usize::from(big_values) {
+            let x = q[pair * 2];
+            let y = q[pair * 2 + 1];
+            let ax = x.unsigned_abs() as usize;
+            let ay = y.unsigned_abs() as usize;
+            let (code, len) = MP3_H15[ax * 16 + ay];
+            bw.put(u32::from(code), len);
+            if ax > 0 {
+                bw.put(u32::from(x < 0), 1);
+            }
+            if ay > 0 {
+                bw.put(u32::from(y < 0), 1);
+            }
+        }
+
+        if bw.bit_len() <= max_bits || gain == 255 {
+            return (gain, big_values, bw);
+        }
+        gain = gain.saturating_add(1);
+    }
+}
+
+/// Encode 44,100 Hz stereo floating-point PCM (`[L, R]`) into a compliant MPEG-1 Layer III CBR stream.
+pub fn encode_stereo_44k1_to_mp3(stereo_44k1: &[[f32; 2]], bitrate_kbps: u32) -> Result<(Vec<u8>, u32, u32), String> {
+    if stereo_44k1.is_empty() {
+        return Err("Cannot encode empty audio track to MP3".to_owned());
+    }
+    let (br_idx, actual_kbps) = select_mpeg1_l3_bitrate_index(bitrate_kbps)?;
+    let mut states = [PolyphaseChannelState::new(), PolyphaseChannelState::new()];
+
+    let total_frames = stereo_44k1.len().div_ceil(1152);
+    let approx_frame_bytes = (144_000 * actual_kbps as usize) / 44_100 + 1;
+    let mut out = Vec::with_capacity(total_frames * approx_frame_bytes);
+    let mut slot_rem = 0usize;
+    let slot_num = (144_000 * actual_kbps as usize) % 44_100;
+
+    for frame_idx in 0..total_frames {
+        slot_rem += slot_num;
+        let pad = usize::from(slot_rem >= 44_100);
+        if pad != 0 {
+            slot_rem -= 44_100;
+        }
+        let frame_bytes = (144_000 * actual_kbps as usize) / 44_100 + pad;
+        let main_bytes = frame_bytes - 4 - 32;
+        let per_gr_ch_max_bits = (main_bytes * 8) / 4;
+        let base_sample = frame_idx * 1152;
+
+        // 4-byte MPEG-1 Layer III header: sync=0xFFE, ID=1 (MPEG-1), layer=01 (III), protection_bit=1 (no CRC),
+        // bitrate_index=br_idx, sampling_frequency=00 (44.1 kHz), padding_bit=pad, mode=00 (Stereo).
+        let hdr: [u8; 4] = [
+            0xFF,
+            0xFB,
+            ((br_idx as u8) << 4) | ((pad as u8) << 1),
+            0x00,
+        ];
+        out.extend_from_slice(&hdr);
+
+        let mut chunks: [[Mp3BitWriter; 2]; 2] = [
+            [Mp3BitWriter::with_capacity(0), Mp3BitWriter::with_capacity(0)],
+            [Mp3BitWriter::with_capacity(0), Mp3BitWriter::with_capacity(0)],
+        ];
+        let mut gains = [[0u8; 2]; 2];
+        let mut big_vals = [[0u16; 2]; 2];
+
+        for gr in 0..2 {
+            let gr_off = base_sample + gr * 576;
+            for ch in 0..2 {
+                let mut pcm_576 = [0.0f64; 576];
+                for i in 0..576 {
+                    if let Some(s) = stereo_44k1.get(gr_off + i) {
+                        pcm_576[i] = f64::from(s[ch]).clamp(-1.0, 1.0);
+                    }
+                }
+                let xr = states[ch].analyze_granule(&pcm_576);
+                let (g, bv, gbw) = encode_granule_h15(&xr, per_gr_ch_max_bits);
+                gains[gr][ch] = g;
+                big_vals[gr][ch] = bv;
+                chunks[gr][ch] = gbw;
+            }
+        }
+
+        // 32-byte stereo side information (256 bits) per ISO/IEC 11172-3 §2.4.1.7:
+        // main_data_begin(9) + private_bits(3) + scfsi[2][4](8) + 4 * 59-bit granule_info = 256 bits.
+        let mut si = Mp3BitWriter::with_capacity(32);
+        si.put(0, 9); // main_data_begin = 0 (self-contained CBR frame)
+        si.put(0, 3); // private_bits = 0
+        si.put(0, 8); // scfsi[0..2][0..4] = 0
+        for gr in 0..2 {
+            for ch in 0..2 {
+                let p23_len = chunks[gr][ch].bit_len() as u32;
+                let bv = u32::from(big_vals[gr][ch]);
+                let g = u32::from(gains[gr][ch]);
+                si.put(p23_len, 12); // part2_3_length
+                si.put(bv, 9); // big_values
+                si.put(g, 8); // global_gain
+                si.put(0, 4); // scalefac_compress = 0 (slen1=0, slen2=0)
+                si.put(0, 1); // window_switching_flag = 0
+                if bv > 0 {
+                    si.put(15, 5); // table_select[0] = 15
+                    si.put(15, 5); // table_select[1] = 15
+                    si.put(15, 5); // table_select[2] = 15
+                    si.put(7, 4); // region0_count = 7
+                    si.put(3, 3); // region1_count = 3
+                } else {
+                    si.put(0, 15);
+                    si.put(0, 4);
+                    si.put(0, 3);
+                }
+                si.put(0, 1); // preflag = 0
+                si.put(0, 1); // scalefac_scale = 0
+                si.put(0, 1); // count1table_select = 0
+            }
+        }
+        out.extend_from_slice(&si.into_padded_bytes(32));
+
+        let mut main_bw = Mp3BitWriter::with_capacity(main_bytes);
+        for gr in 0..2 {
+            for ch in 0..2 {
+                main_bw.append_bits_from(&chunks[gr][ch]);
+            }
+        }
+        out.extend_from_slice(&main_bw.into_padded_bytes(main_bytes));
+    }
+
+    Ok((out, actual_kbps, total_frames as u32))
+}
+
+/// Inspect and validate a raw MP3 byte stream, returning `(frame_count, sample_rate, avg_bitrate_kbps, duration_ms, audio_frames_slice)`.
+pub fn verify_mp3_bytes(bytes: &[u8]) -> Result<(u32, u32, u32, u64, &[u8]), String> {
+    let mut body = strip_leading_id3v2(bytes);
+    // Strip optional trailing 128-byte ID3v1 tag (`TAG`) so frame scanner sees clean audio end.
+    if body.len() >= 128 && &body[body.len() - 128..body.len() - 125] == b"TAG" {
+        body = &body[..body.len() - 128];
+    }
+    if body.len() < 4 {
+        return Err("MP3 stream is empty or truncated".to_owned());
+    }
+
+    let mut pos = 0usize;
+    // Allow up to 4 KiB leading zero/sync padding before first valid frame.
+    while pos + 4 <= body.len() && pos < 4096 {
+        if parse_mp3_frame_header(&body[pos..pos + 4]).is_some() {
+            break;
+        }
+        pos += 1;
+    }
+    let start_pos = pos;
+    let mut frames = 0u32;
+    let mut first_sr = 0u32;
+    let mut total_kbps = 0u64;
+    let mut total_samples = 0u64;
+
+    while pos + 4 <= body.len() {
+        let Some((frame_len, sr, kbps, spf)) = parse_mp3_frame_header(&body[pos..pos + 4]) else {
+            // Allow trailing zero padding at EOF after valid frames.
+            if frames > 0 && body[pos..].iter().all(|&b| b == 0) {
+                break;
+            }
+            return Err(format!(
+                "Invalid or corrupt MPEG Layer III frame header at byte offset {pos}"
+            ));
+        };
+        if pos + frame_len > body.len() {
+            return Err(format!(
+                "Truncated MPEG Layer III frame at byte offset {pos} (need {frame_len} bytes, remaining {})",
+                body.len() - pos
+            ));
+        }
+        if first_sr == 0 {
+            first_sr = sr;
+        } else if sr != first_sr {
+            return Err(format!(
+                "Inconsistent MP3 sample rate ({sr} Hz vs {first_sr} Hz)"
+            ));
+        }
+        frames += 1;
+        total_kbps += u64::from(kbps);
+        total_samples += u64::from(spf);
+        pos += frame_len;
+    }
+
+    if frames == 0 || first_sr == 0 {
+        return Err("Input contains zero valid MPEG Layer III audio frames".to_owned());
+    }
+    let avg_kbps = (total_kbps / u64::from(frames)) as u32;
+    let duration_ms = ((total_samples * 1000) / u64::from(first_sr)).max(1);
+    Ok((frames, first_sr, avg_kbps, duration_ms, &body[start_pos..pos]))
+}
+
+fn parse_mp3_frame_header(hdr: &[u8]) -> Option<(usize, u32, u32, u32)> {
+    if hdr.len() < 4 || hdr[0] != 0xFF || (hdr[1] & 0xE0) != 0xE0 {
+        return None;
+    }
+    let ver_bits = (hdr[1] >> 3) & 0x03;
+    if ver_bits == 0x01 {
+        return None; // reserved version
+    }
+    let layer_bits = (hdr[1] >> 1) & 0x03;
+    if layer_bits != 0x01 {
+        return None; // require Layer III
+    }
+    let br_idx = usize::from(hdr[2] >> 4);
+    if br_idx == 0 || br_idx == 15 {
+        return None;
+    }
+    let sr_idx = usize::from((hdr[2] >> 2) & 0x03);
+    if sr_idx == 3 {
+        return None;
+    }
+    let pad = usize::from((hdr[2] >> 1) & 0x01);
+
+    let (sr, kbps, spf, coeff) = match ver_bits {
+        0x03 => {
+            // MPEG-1 Layer III
+            let sr = [44_100u32, 48_000, 32_000][sr_idx];
+            (sr, MPEG1_L3_BITRATES[br_idx], 1152u32, 144_000usize)
+        }
+        0x02 => {
+            // MPEG-2 Layer III
+            let sr = [22_050u32, 24_000, 16_000][sr_idx];
+            (sr, MPEG2_L3_BITRATES[br_idx], 576u32, 72_000usize)
+        }
+        0x00 => {
+            // MPEG-2.5 Layer III
+            let sr = [11_025u32, 12_000, 8_000][sr_idx];
+            (sr, MPEG2_L3_BITRATES[br_idx], 576u32, 72_000usize)
+        }
+        _ => return None,
+    };
+    let frame_len = (coeff * (kbps as usize)) / (sr as usize) + pad;
+    if frame_len < 24 {
+        return None;
+    }
+    Some((frame_len, sr, kbps, spf))
+}
+
+/// Build a clean, playback-only ID3v2.3 header (TIT2, TPE1, TALB, TRCK, optional TYER & TCON).
+/// Zero encoder/application/provenance frames are ever written.
+fn build_playback_id3v23(
+    title: &str,
+    performer: &str,
+    album: &str,
+    track_no: u16,
+    total_tracks: u16,
+    date: Option<&str>,
+    genre: Option<&str>,
+) -> Vec<u8> {
+    let mut frames = Vec::new();
+    let push_text_frame = |dst: &mut Vec<u8>, id: &[u8; 4], val: &str| {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Use ISO-8859-1 (encoding 0x00) for pure ASCII, UTF-16 with BOM (encoding 0x01) otherwise.
+        let mut payload = Vec::new();
+        if trimmed.is_ascii() {
+            payload.push(0x00);
+            payload.extend_from_slice(trimmed.as_bytes());
+        } else {
+            payload.push(0x01);
+            payload.extend_from_slice(&[0xFF, 0xFE]);
+            for u in trimmed.encode_utf16() {
+                payload.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        dst.extend_from_slice(id);
+        dst.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        dst.extend_from_slice(&[0x00, 0x00]); // flags = 0
+        dst.extend_from_slice(&payload);
+    };
+
+    push_text_frame(&mut frames, b"TIT2", title);
+    push_text_frame(&mut frames, b"TPE1", performer);
+    push_text_frame(&mut frames, b"TALB", album);
+    push_text_frame(&mut frames, b"TRCK", &format!("{track_no}/{total_tracks}"));
+    if let Some(d) = date {
+        let yr: String = d.chars().filter(char::is_ascii_digit).take(4).collect();
+        if yr.len() == 4 {
+            push_text_frame(&mut frames, b"TYER", &yr);
+        }
+    }
+    if let Some(g) = genre {
+        push_text_frame(&mut frames, b"TCON", g);
+    }
+
+    let sz = frames.len() as u32;
+    let synchsafe = [
+        ((sz >> 21) & 0x7F) as u8,
+        ((sz >> 14) & 0x7F) as u8,
+        ((sz >> 7) & 0x7F) as u8,
+        (sz & 0x7F) as u8,
+    ];
+    let mut tag = Vec::with_capacity(10 + frames.len());
+    tag.extend_from_slice(b"ID3");
+    tag.extend_from_slice(&[0x03, 0x00]); // ID3v2.3.0
+    tag.push(0x00); // flags
+    tag.extend_from_slice(&synchsafe);
+    tag.extend_from_slice(&frames);
+    tag
+}
+
+fn sanitize_mp3_filename_title(title: &str, fallback_idx: usize) -> String {
+    let cleaned: String = title
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    if cleaned.is_empty() {
+        format!("Track_{fallback_idx:02}")
+    } else {
+        cleaned
+    }
+}
+
+/// Author a complete MP3 CD image (`.iso`) or directory (+ optional `.iso`) from WAV, FLAC, PCM, or MP3 inputs.
+pub fn author_mp3_cd(
+    spec: &Mp3CdAuthorSpec,
+    output_path: &Path,
+    on_progress: &mut dyn FnMut(&str, u64, u64),
+) -> Result<Mp3CdReceipt, String> {
+    if spec.tracks.is_empty() {
+        return Err("MP3 CD authoring requires at least 1 audio track".to_owned());
+    }
+    if spec.tracks.len() > 999 {
+        return Err(format!(
+            "MP3 CD track count {} exceeds 999-track indexing limit",
+            spec.tracks.len()
+        ));
+    }
+    let (_, target_kbps) = select_mpeg1_l3_bitrate_index(spec.bitrate_kbps)?;
+
+    let total_steps = (spec.tracks.len() as u64) + 2;
+    let total_tracks_u16 = spec.tracks.len() as u16;
+    let mut prepared_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(spec.tracks.len() + 1);
+    let mut track_receipts = Vec::with_capacity(spec.tracks.len());
+    let mut playlist_lines = vec!["#EXTM3U".to_owned()];
+    let mut total_bytes = 0u64;
+    let mut total_duration_ms = 0u64;
+    let mut file_sha256 = BTreeMap::new();
+
+    for (idx, trk) in spec.tracks.iter().enumerate() {
+        on_progress("encoding_mp3_tracks", idx as u64, total_steps);
+        let track_no = (idx + 1) as u16;
+        let is_mp3_ext = trk
+            .source_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp3"));
+
+        let (raw_mp3_frames, frame_count, sample_rate, kbps, dur_ms, source_kind) = if is_mp3_ext {
+            let src_bytes = fs::read(&trk.source_path).map_err(|e| {
+                format!("Cannot read MP3 source {}: {e}", trk.source_path.display())
+            })?;
+            let (fc, sr, br, dur, clean_frames) = verify_mp3_bytes(&src_bytes).map_err(|e| {
+                format!("Invalid MP3 source {}: {e}", trk.source_path.display())
+            })?;
+            (clean_frames.to_vec(), fc, sr, br, dur, "verified_mp3")
+        } else {
+            let pcm = decode_audio_file(&trk.source_path)?;
+            let stereo_44k1 = resample_to_stereo(&pcm, 44_100);
+            if stereo_44k1.is_empty() {
+                return Err(format!(
+                    "Track {} ({}) decoded to zero audio samples",
+                    track_no,
+                    trk.source_path.display()
+                ));
+            }
+            let dur = ((stereo_44k1.len() as u64) * 1000 / 44_100).max(1);
+            let (encoded, actual_kbps, fc) = encode_stereo_44k1_to_mp3(&stereo_44k1, target_kbps)?;
+            // Independently verify our own generated MP3 frames before packaging!
+            let (v_fc, v_sr, _, _, _) = verify_mp3_bytes(&encoded)?;
+            if v_fc != fc || v_sr != 44_100 {
+                return Err("Internal MP3 encoder verification mismatch".to_owned());
+            }
+            (encoded, fc, 44_100, actual_kbps, dur, "encoded_mp3")
+        };
+
+        let id3 = build_playback_id3v23(
+            &trk.title,
+            &trk.performer,
+            &spec.album_title,
+            track_no,
+            total_tracks_u16,
+            spec.date.as_deref(),
+            spec.genre.as_deref(),
+        );
+        let mut final_mp3 = Vec::with_capacity(id3.len() + raw_mp3_frames.len());
+        final_mp3.extend_from_slice(&id3);
+        final_mp3.extend_from_slice(&raw_mp3_frames);
+
+        let safe_title = sanitize_mp3_filename_title(&trk.title, idx + 1);
+        let file_name = format!("{track_no:02}_{safe_title}.mp3");
+        let sha = format!("{:x}", Sha256::digest(&final_mp3));
+        let byte_len = final_mp3.len() as u64;
+
+        let secs = (dur_ms / 1000).max(1);
+        playlist_lines.push(format!(
+            "#EXTINF:{secs},{} - {}",
+            trk.performer.trim(),
+            trk.title.trim()
+        ));
+        playlist_lines.push(file_name.clone());
+
+        file_sha256.insert(file_name.clone(), sha.clone());
+        total_bytes += byte_len;
+        total_duration_ms += dur_ms;
+        track_receipts.push(Mp3CdTrackReceipt {
+            track_number: track_no,
+            disc_path: file_name.clone(),
+            title: trk.title.clone(),
+            performer: trk.performer.clone(),
+            source_kind: source_kind.to_owned(),
+            bitrate_kbps: kbps,
+            sample_rate,
+            frame_count,
+            duration_ms: dur_ms,
+            byte_len,
+            sha256: sha,
+        });
+        prepared_files.push((file_name, final_mp3));
+    }
+
+    if spec.write_playlist {
+        let mut m3u = playlist_lines.join("\r\n");
+        m3u.push_str("\r\n");
+        let m3u_bytes = m3u.into_bytes();
+        let sha = format!("{:x}", Sha256::digest(&m3u_bytes));
+        total_bytes += m3u_bytes.len() as u64;
+        file_sha256.insert("PLAYLIST.M3U".to_owned(), sha);
+        prepared_files.push(("PLAYLIST.M3U".to_owned(), m3u_bytes));
+    }
+
+    let output_is_iso = output_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("iso"));
+
+    on_progress("packaging_mp3_cd", spec.tracks.len() as u64, total_steps);
+    let vol_label = sanitize_volume_label(&spec.volume_label);
+
+    let iso_receipt = if output_is_iso {
+        let entries: Vec<ImageInputEntry> = prepared_files
+            .into_iter()
+            .map(|(disc_path, bytes)| ImageInputEntry {
+                disc_path,
+                payload: ImagePayload::Bytes(bytes),
+            })
+            .collect();
+        let iso_spec = IsoImageSpec {
+            volume_label: vol_label.clone(),
+            filesystem: spec.filesystem,
+            entries,
+            finalize: spec.finalize,
+        };
+        let r = write_iso_image(&iso_spec, output_path, on_progress)?;
+        let _ = verify_iso_image(output_path)?;
+        Some(r)
+    } else {
+        fs::create_dir_all(output_path)
+            .map_err(|e| format!("Cannot create MP3 CD directory {}: {e}", output_path.display()))?;
+        let mut entries = Vec::with_capacity(prepared_files.len());
+        for (name, bytes) in &prepared_files {
+            let dst = output_path.join(name);
+            let tmp = dst.with_extension(format!("tmp.{}", std::process::id()));
+            fs::write(&tmp, bytes)
+                .map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
+            fs::rename(&tmp, &dst).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("Cannot publish {}: {e}", dst.display())
+            })?;
+            let _ = sha256_file(&dst)?;
+            entries.push(ImageInputEntry {
+                disc_path: name.clone(),
+                payload: ImagePayload::File(dst),
+            });
+        }
+        if let Some(ref iso_path) = spec.iso_output {
+            let iso_spec = IsoImageSpec {
+                volume_label: vol_label.clone(),
+                filesystem: spec.filesystem,
+                entries,
+                finalize: spec.finalize,
+            };
+            let r = write_iso_image(&iso_spec, iso_path, on_progress)?;
+            let _ = verify_iso_image(iso_path)?;
+            Some(r)
+        } else {
+            None
+        }
+    };
+
+    on_progress("mp3_cd_complete", total_steps, total_steps);
+    Ok(Mp3CdReceipt {
+        output_path: output_path.to_path_buf(),
+        volume_label: vol_label,
+        album_title: spec.album_title.clone(),
+        album_performer: spec.album_performer.clone(),
+        bitrate_kbps: target_kbps,
+        track_count: track_receipts.len(),
+        total_bytes,
+        duration_ms: total_duration_ms,
+        playlist_written: spec.write_playlist,
+        tracks: track_receipts,
+        file_sha256,
+        iso_receipt,
+    })
+}

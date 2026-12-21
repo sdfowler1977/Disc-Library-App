@@ -110,7 +110,7 @@ pub fn cli(a: &[String]) -> R<String> {
         if !matches!(method, "studio_status" | "studio_events" | "scene_new" | "scene_switch"
             | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
             | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run"
-            | "render_queue" | "dvd_nav") {
+            | "render_queue" | "dvd_nav" | "disc_mastering") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;

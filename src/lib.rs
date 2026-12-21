@@ -20,6 +20,39 @@ pub mod interchange_atoms;
 pub mod media_organizer;
 pub mod motion_graphics;
 pub mod audio_restoration;
+pub mod disc_mastering;
+pub mod hevc_av1;
+pub mod overrides;
+pub mod media_pipeline {
+    #[path = "aac.rs"]
+    pub mod aac;
+    #[path = "aac_lc.rs"]
+    pub mod aac_lc;
+    #[path = "ac3.rs"]
+    pub mod ac3;
+    #[path = "color.rs"]
+    pub mod color;
+    #[path = "compute.rs"]
+    pub mod compute;
+    #[path = "h264.rs"]
+    pub mod h264;
+    #[path = "h264_cabac.rs"]
+    pub mod h264_cabac;
+    #[path = "h264_deblock.rs"]
+    pub mod h264_deblock;
+    #[path = "../legacy_footage/hevc.rs"]
+    pub mod hevc;
+    #[path = "metadata.rs"]
+    pub mod metadata;
+    #[path = "mp4.rs"]
+    pub mod mp4;
+    #[path = "mpeg2.rs"]
+    pub mod mpeg2;
+    #[path = "scale.rs"]
+    pub mod scale;
+    #[path = "types.rs"]
+    pub mod types;
+}
 pub mod render_queue;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;

@@ -918,20 +918,76 @@ impl<'a> CabacDecoder<'a> {
         }
     }
 
-    /// Read the type of a macroblock in a B picture and return the reference
-    /// list it is predicted from.
-    ///
-    /// ITU-T H.264 Table 9-37 gives the two macroblock types that take a
-    /// single reference list the bin strings "1 0 0" for the first list and
-    /// "1 0 1" for the second one.
-    pub fn decode_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460], inc: usize) -> Result<u8, String> {
-        if self.decode_decision(&mut ctx[27 + inc]) != 1 {
-            return Err("a direct macroblock in a B picture is not supported".to_string());
+    /// Read the full macroblock type (0..=48) of a macroblock in a B picture (ITU-T H.264 Table 9-37).
+    pub fn decode_mb_type_b_full(&mut self, ctx: &mut [CabacCtx; 460], inc: usize) -> Result<u32, String> {
+        if self.decode_decision(&mut ctx[27 + inc]) == 0 {
+            return Ok(0); // B_Direct_16x16
         }
-        if self.decode_decision(&mut ctx[30]) != 0 {
-            return Err("a bi-predicted macroblock in a B picture is not supported".to_string());
+        if self.decode_decision(&mut ctx[30]) == 0 {
+            let dir = self.decode_decision(&mut ctx[32]);
+            return Ok(1 + u32::from(dir)); // 1 = B_L0_16x16, 2 = B_L1_16x16
         }
-        Ok(self.decode_decision(&mut ctx[32]))
+        if self.decode_decision(&mut ctx[31]) == 0 {
+            let b3 = u32::from(self.decode_decision(&mut ctx[32]));
+            let b4 = u32::from(self.decode_decision(&mut ctx[32]));
+            let b5 = u32::from(self.decode_decision(&mut ctx[32]));
+            return Ok(3 + (b3 << 2) + (b4 << 1) + b5); // 3..=10
+        }
+        let b3 = u32::from(self.decode_decision(&mut ctx[32]));
+        let b4 = u32::from(self.decode_decision(&mut ctx[32]));
+        if b3 == 1 && b4 == 1 {
+            let b5 = self.decode_decision(&mut ctx[32]);
+            if b5 == 1 {
+                return Ok(11); // B_L1_L0_8x16
+            }
+            let b6 = self.decode_decision(&mut ctx[32]);
+            if b6 == 0 {
+                return Ok(22); // B_8x8
+            }
+            // Intra macroblock inside B-slice (offset 23): suffix uses ctx[32..35]
+            if self.decode_decision(&mut ctx[32]) == 0 {
+                return Ok(23); // I_NxN (I_4x4 / I_8x8)
+            }
+            if self.decode_terminate() != 0 {
+                return Ok(48); // I_PCM
+            }
+            let cbp_luma = u32::from(self.decode_decision(&mut ctx[33]));
+            let cbp_chroma = if self.decode_decision(&mut ctx[34]) == 0 {
+                0
+            } else if self.decode_decision(&mut ctx[34]) == 0 {
+                1
+            } else {
+                2
+            };
+            let mode_hi = u32::from(self.decode_decision(&mut ctx[35]));
+            let mode_lo = u32::from(self.decode_decision(&mut ctx[35]));
+            let pred_mode = (mode_hi << 1) | mode_lo;
+            return Ok(24 + pred_mode + 4 * cbp_chroma + 12 * cbp_luma);
+        }
+        let b5 = u32::from(self.decode_decision(&mut ctx[32]));
+        let b6 = u32::from(self.decode_decision(&mut ctx[32]));
+        Ok(12 + (((b3 << 1) | b4) << 2) + (b5 << 1) + b6) // 12..=21
+    }
+
+    /// B-slice sub-macroblock type 0..=12 (ITU-T H.264 Table 9-38, ctx 36..39).
+    pub fn decode_sub_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460]) -> u8 {
+        if self.decode_decision(&mut ctx[36]) == 0 {
+            return 0; // B_Direct_8x8
+        }
+        if self.decode_decision(&mut ctx[37]) == 0 {
+            return 1 + self.decode_decision(&mut ctx[39]); // 1 = B_L0_8x8, 2 = B_L1_8x8
+        }
+        if self.decode_decision(&mut ctx[38]) == 0 {
+            let b3 = self.decode_decision(&mut ctx[39]);
+            let b4 = self.decode_decision(&mut ctx[39]);
+            return 3 + (b3 << 1) + b4; // 3..=6
+        }
+        if self.decode_decision(&mut ctx[39]) == 0 {
+            let b4 = self.decode_decision(&mut ctx[39]);
+            let b5 = self.decode_decision(&mut ctx[39]);
+            return 7 + (b4 << 1) + b5; // 7..=10
+        }
+        11 + self.decode_decision(&mut ctx[39]) // 11..=12
     }
 
     pub fn decode_intra_chroma_pred_mode(
@@ -1208,15 +1264,20 @@ impl CabacEncoder {
 
 impl<'a> CabacDecoder<'a> {
 
-    /// ITU-T H.264 §9.3.3.1.1.6: decode ref_idx_l0 (for num_ref_idx_l0_active_minus1 == 1, single bin 0 or 1).
+    /// ITU-T H.264 §9.3.2.1 & §9.3.3.1.1.6: decode ref_idx_l0 / ref_idx_l1 (unary binarization).
     pub fn decode_ref_idx_l0(&mut self, ctx: &mut [CabacCtx; 460], left_nz: bool, top_nz: bool) -> u8 {
         let inc = usize::from(left_nz) + 2 * usize::from(top_nz);
         if self.decode_decision(&mut ctx[54 + inc]) == 0 {
-            0
-        } else {
-            let _ = self.decode_decision(&mut ctx[58]);
-            1
+            return 0;
         }
+        if self.decode_decision(&mut ctx[58]) == 0 {
+            return 1;
+        }
+        let mut idx = 2u8;
+        while self.decode_decision(&mut ctx[59]) != 0 && idx < 31 {
+            idx += 1;
+        }
+        idx
     }
 
     pub fn decode_transform_size_8x8_flag(
