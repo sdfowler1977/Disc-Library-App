@@ -340,7 +340,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         {
             return Err("Use either input or direct operation arguments".into());
         }
-        if d.is_null() {
+        if k == "scene_collections" && d.is_null() {
             return Err(format!("Unknown {k} field '{key}'"));
         }
         let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
