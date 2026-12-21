@@ -166,7 +166,10 @@ fn main() {
         return;
     }
     if a.get(1).is_some_and(|s| s == "--series-plan") {
-        println!("{}", series_planner::cli(&a).unwrap_or_default());
+        match series_planner::cli(&a) {
+            Ok(plan) => println!("{plan}"),
+            Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+        }
         return;
     }
     if a.get(1).is_some_and(|s| s == "--smart-crop") {

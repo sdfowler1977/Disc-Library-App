@@ -3634,6 +3634,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "drive_health" => drive_health_operation(&x),
         "drive_watch" => drive_watch_operation(&x),
         "disc_identify" => disc_identify_operation(&x),
+        "series_planner" => series_planner::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

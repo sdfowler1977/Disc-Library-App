@@ -595,6 +595,7 @@ impl App {
             return;
         }
         if self.page == Page::Operations {self.operation.input(s);return}
+        if self.page == Page::Series {self.series.input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Settings {
             if let Some((_, draft)) = self.accelerator_editing.as_mut() {
@@ -897,6 +898,16 @@ impl App {
             "settings_page" => {
                 self.cap_editing.clear();
                 self.page = Page::Settings;
+            }
+            "series_page" => {
+                self.cap_editing.clear();
+                self.page = Page::Series;
+            }
+            "series_plan" => self.run_series_plan(),
+            "series_load" => self.run_series_load(),
+            "series_volume" => self.run_series_volume(),
+            k if k.starts_with("series:edit:") => {
+                self.series.editing = k["series:edit:".len()..].to_owned();
             }
             "capture_page" => {
                 self.cap_editing.clear();
