@@ -805,9 +805,11 @@ pub fn plan_output_path(
     directory: &Path,
     episode_title: Option<&str>,
     started: SystemTime,
-    _container: &str,
+    container: &str,
 ) -> PathBuf {
-    let ext = "mp4";
+    let ext = crate::container_recording::RecordingContainer::parse(container)
+        .unwrap_or(crate::container_recording::RecordingContainer::Mp4)
+        .extension();
     let slug = sanitize_title(episode_title.unwrap_or("capture"));
     let secs = started
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -924,7 +926,11 @@ pub fn load_sr_model() -> Option<SrModel> {
 /// entry point uses this to report an honest capability instead of failing
 /// mid-session.
 pub fn recording_supported() -> bool {
-    cfg!(windows)
+    if cfg!(windows) {
+        true
+    } else {
+        !disc_os_ffi::capture_devices::enumerate_monitors().is_empty()
+    }
 }
 
 /// A running Basic mode recording.
@@ -965,8 +971,14 @@ pub struct BasicSummary {
 }
 
 #[cfg(windows)]
+enum BasicWriterBackend {
+    Mf(disc_os_ffi::capture_win::Mp4SinkWriter),
+    Container(crate::container_recording::ContainerMediaSink),
+}
+
+#[cfg(windows)]
 struct BasicRecorder {
-    writer: disc_os_ffi::capture_win::Mp4SinkWriter,
+    writer: BasicWriterBackend,
     output: PathBuf,
     width: usize,
     height: usize,
@@ -1318,9 +1330,16 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
                 }
                 if !pcm.is_empty() {
                     let sample_frames = (pcm.len() / 4) as u64;
-                    let a_ts = (rec.audio_samples_written * 10_000_000 / 48000) as i64;
-                    let a_dur = (sample_frames * 10_000_000 / 48000) as i64;
-                    rec.writer.write_audio(&pcm, a_ts, a_dur)?;
+                    match &mut rec.writer {
+                        BasicWriterBackend::Mf(mf) => {
+                            let a_ts = (rec.audio_samples_written * 10_000_000 / 48000) as i64;
+                            let a_dur = (sample_frames * 10_000_000 / 48000) as i64;
+                            mf.write_audio(&pcm, a_ts, a_dur)?;
+                        }
+                        BasicWriterBackend::Container(sink) => {
+                            sink.push_audio_i16_le(&pcm)?;
+                        }
+                    }
                     rec.audio_samples_written += sample_frames;
                 }
                 frames_c.store(rec.v_idx, Ordering::Relaxed);
@@ -1370,26 +1389,41 @@ fn open_basic_recorder(
     use disc_os_ffi::capture_win as win;
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("Cannot create the capture folder {}: {e}", out_dir.display()))?;
-    let mut writer = win::Mp4SinkWriter::create()?;
-    match encoder {
-        EncoderPreference::Hardware => writer.enable_hardware_transforms()?,
-        // Auto prefers the hardware encoder and falls back to software on
-        // its own; Software simply never requests the hardware transform.
-        EncoderPreference::Auto | EncoderPreference::Software => {
-            let _ = writer.enable_hardware_transforms();
-        }
-    }
-    let out = plan_output_path(out_dir, episode_title, SystemTime::now(), container);
-    writer.open_url(&out)?;
-    // The encoder is configured from the runtime settings: the rate, the
-    // frame rate, the rate control, the codec, the keyframe interval and the
-    // audio tracks are all values the user, the environment or the command
-    // line chose, carried through uncapped.
-    writer.configure_video(video)?;
-    writer.configure_audio_tracks(audio)?;
-    writer.begin_writing()?;
+    let parsed_container = crate::container_recording::RecordingContainer::parse(container)
+        .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
+    let out = plan_output_path(out_dir, episode_title, SystemTime::now(), parsed_container.key());
     let width = video.width as usize;
     let height = video.height as usize;
+    let writer = if parsed_container == crate::container_recording::RecordingContainer::Mp4 {
+        let mut mf = win::Mp4SinkWriter::create()?;
+        match encoder {
+            EncoderPreference::Hardware => mf.enable_hardware_transforms()?,
+            EncoderPreference::Auto | EncoderPreference::Software => {
+                let _ = mf.enable_hardware_transforms();
+            }
+        }
+        mf.open_url(&out)?;
+        mf.configure_video(video)?;
+        mf.configure_audio_tracks(audio)?;
+        mf.begin_writing()?;
+        BasicWriterBackend::Mf(mf)
+    } else {
+        let a_fmt = audio.first().map(|a| (a.sample_rate, a.channels as usize));
+        let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+            parsed_container,
+            width,
+            height,
+            (video.fps.max(1), 1),
+            (video.bitrate_bps / 1_000).max(64) as u32,
+            a_fmt,
+        );
+        if let Ok(reg) = crate::engine_cli::runtime_settings() {
+            let _ = opts.apply_registry(&reg);
+        }
+        opts.container = parsed_container;
+        let sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
+        BasicWriterBackend::Container(sink)
+    };
     Ok(BasicRecorder {
         writer,
         output: out,
@@ -1420,8 +1454,15 @@ fn keep_last_output(last: &mut Option<PathBuf>, recorder: Option<BasicRecorder>)
 fn finish_basic_recorder(recorder: Option<BasicRecorder>) -> R<Option<PathBuf>> {
     match recorder {
         Some(rec) => {
-            rec.writer.finalize()?;
-            tag_captured_mp4(&rec.output);
+            match rec.writer {
+                BasicWriterBackend::Mf(mf) => {
+                    mf.finalize()?;
+                    tag_captured_mp4(&rec.output);
+                }
+                BasicWriterBackend::Container(sink) => {
+                    sink.finish()?;
+                }
+            }
             Ok(Some(rec.output))
         }
         None => Ok(None),
@@ -1447,48 +1488,281 @@ fn tag_captured_mp4(path: &Path) {
 #[cfg(windows)]
 fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, qpc_start: i64, freq: i64) -> R<()> {
     use disc_os_ffi::capture_win as win;
-    // A picture that already carries the encoder geometry is converted where
-    // it stands; only a picture that has to be fitted to the geometry is
-    // copied.
-    if frame.width == rec.width as u32 && frame.height == rec.height as u32 {
-        crate::capture::bgra_to_nv12(&frame.bgra, rec.width, rec.height, &mut rec.nv12);
+    let fitted_opt = if frame.width == rec.width as u32 && frame.height == rec.height as u32 {
+        None
     } else {
-        let fitted = fit_to_encoder(frame, rec.width as u32, rec.height as u32)?;
-        crate::capture::bgra_to_nv12(&fitted.bgra, rec.width, rec.height, &mut rec.nv12);
-    }
-    // A constant frame rate recording stamps each picture from its index and
-    // the frame rate, so the timeline is deterministic and a reader can
-    // reconstruct the whole recording from the frame rate alone; a variable
-    // frame rate recording stamps each picture as it arrives instead.
-    let (v_ts, v_dur) = if rec.cfr {
-        (
-            cfr_frame_timestamp_hns(rec.v_idx, rec.fps),
-            cfr_frame_duration_hns(rec.v_idx, rec.fps),
-        )
-    } else {
-        let now_hns = crate::capture::qpc_delta_to_hns(win::qpc_now() - qpc_start, freq);
-        let ts = if rec.v_idx == 0 {
-            0
-        } else {
-            now_hns.max(rec.last_v_ts + 1)
-        };
-        rec.last_v_ts = ts;
-        (ts, rec.frame_dur_hns)
+        Some(fit_to_encoder(frame, rec.width as u32, rec.height as u32)?)
     };
-    rec.writer.write_video(&rec.nv12, v_ts, v_dur)?;
+    let active_frame = fitted_opt.as_ref().unwrap_or(frame);
+    match &mut rec.writer {
+        BasicWriterBackend::Mf(mf) => {
+            crate::capture::bgra_to_nv12(&active_frame.bgra, rec.width, rec.height, &mut rec.nv12);
+            let (v_ts, v_dur) = if rec.cfr {
+                (
+                    cfr_frame_timestamp_hns(rec.v_idx, rec.fps),
+                    cfr_frame_duration_hns(rec.v_idx, rec.fps),
+                )
+            } else {
+                let now_hns = crate::capture::qpc_delta_to_hns(win::qpc_now() - qpc_start, freq);
+                let ts = if rec.v_idx == 0 {
+                    0
+                } else {
+                    now_hns.max(rec.last_v_ts + 1)
+                };
+                rec.last_v_ts = ts;
+                (ts, rec.frame_dur_hns)
+            };
+            mf.write_video(&rec.nv12, v_ts, v_dur)?;
+        }
+        BasicWriterBackend::Container(sink) => {
+            sink.push_bgra(&active_frame.bgra)?;
+        }
+    }
     rec.v_idx += 1;
     Ok(())
 }
 
-/// Off Windows there is no MP4 sink writer yet, so the Basic mode says so
-/// instead of pretending to record.
+/// On Linux / X11, Basic capture grabs the focused display region directly via
+/// `disc_os_ffi::capture_devices` and encodes into the selected container
+/// (`mp4`, `hybrid_mp4`, `fmp4`, `mkv`, `mov`, `ts`, or `flv`).
 #[cfg(not(windows))]
-pub fn start_basic_capture(_settings: &EngineSettings, _out_dir: PathBuf) -> R<BasicHandle> {
-    Err(
-        "Basic capture recording needs the Windows capture path (monitor region grab, WASAPI \
-         loopback and the Media Foundation MP4 writer); this platform has no video encoder yet"
-            .into(),
-    )
+pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<BasicHandle> {
+    settings.validate()?;
+    use disc_os_ffi::capture_devices as cd;
+    #[cfg(target_os = "linux")]
+    let mut x11_session = cd::X11CaptureSession::open()?;
+    #[cfg(target_os = "linux")]
+    let monitors = vec![cd::MonitorInfo {
+        id: "monitor:0".to_string(),
+        index: 0,
+        name: format!(
+            "X11 display ({}x{})",
+            x11_session.bounds().width,
+            x11_session.bounds().height
+        ),
+        bounds: x11_session.bounds(),
+        primary: true,
+        scale_percent: 100,
+    }];
+    #[cfg(not(target_os = "linux"))]
+    let monitors = cd::enumerate_monitors();
+    if monitors.is_empty() {
+        return Err(
+            "No X11 display is available for Basic screen capture on Linux (set DISPLAY or run under Xvfb)"
+                .into(),
+        );
+    }
+    let region = resolve_capture_region(&settings.basic.focus, &monitors)?.even();
+    if region.width < 16 || region.height < 16 {
+        return Err(format!(
+            "The focused capture area is {}x{}, too small to record",
+            region.width, region.height
+        ));
+    }
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("Cannot create the capture folder {}: {e}", out_dir.display()))?;
+
+    let container = crate::container_recording::RecordingContainer::parse(&settings.basic.container)
+        .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
+    let fps = settings.basic.fps.max(1);
+    let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let frames = Arc::new(AtomicU64::new(0));
+    let stop_c = stop.clone();
+    let frames_c = frames.clone();
+    let settings = settings.clone();
+
+    struct ActiveBasicSink {
+        sink: crate::container_recording::ContainerMediaSink,
+        path: PathBuf,
+        target_w: usize,
+        target_h: usize,
+        fps_num: u128,
+        fps_den: u128,
+        started: Instant,
+        sink_frames: u64,
+        vfr_pending: Option<(Vec<u8>, u64)>,
+    }
+
+    let finish_active_sink = |mut active: ActiveBasicSink,
+                              cfr: bool,
+                              recorded_frames: &mut u64,
+                              frames_c: &AtomicU64| -> R<Option<PathBuf>> {
+        if cfr {
+            if active.sink_frames > 0 {
+                let denom = 1_000_000_000 * active.fps_den;
+                let final_target = ((active.started.elapsed().as_nanos() * active.fps_num + denom / 2)
+                    / denom)
+                    .max(1) as u64;
+                while active.sink_frames < final_target {
+                    active.sink.push_duplicate_frame()?;
+                    active.sink_frames += 1;
+                    *recorded_frames += 1;
+                    frames_c.store(*recorded_frames, Ordering::Relaxed);
+                }
+                active.sink.finish()?;
+                return Ok(Some(active.path));
+            }
+        } else if let Some((last_bgra, last_pts_us)) = active.vfr_pending.take() {
+            let min_frame_us = ((1_000_000 * active.fps_den) / active.fps_num).max(1_000) as u64;
+            let end_us = active.started.elapsed().as_micros() as u64;
+            let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
+            active.sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
+            active.sink_frames += 1;
+            *recorded_frames += 1;
+            frames_c.store(*recorded_frames, Ordering::Relaxed);
+            active.sink.finish()?;
+            return Ok(Some(active.path));
+        }
+        Ok(None)
+    };
+
+    let inner = std::thread::spawn(move || -> R<BasicSummary> {
+        let started = Instant::now();
+        let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+        let mut session = BasicSession::new(&settings.basic);
+        session.set_model(load_sr_model());
+        let mut sink_opt: Option<ActiveBasicSink> = None;
+        let mut last_output: Option<PathBuf> = None;
+        let mut last_stop_reason = None;
+        let mut recorded_frames = 0u64;
+
+        while !stop_c.load(Ordering::Relaxed) {
+            let tick = Instant::now();
+            let pts_ms = started.elapsed().as_millis() as u64;
+            #[cfg(target_os = "linux")]
+            let (gw, gh, bgra) = x11_session.capture_region_bgra(region)?;
+            #[cfg(not(target_os = "linux"))]
+            let (gw, gh, bgra) = cd::capture_region_bgra(region)?;
+            let frame = Frame::from_bgra(gw as u32, gh as u32, pts_ms, bgra)?;
+
+            // When auto_start is off (or once recording starts), feed real screen frames directly;
+            // when auto_start is on, run BasicSession's hands-free classifier AND ensure direct
+            // manual Basic recording also writes frames even on a static desktop.
+            let step = session.step_owned(frame.clone(), None, None)?;
+            match step.action {
+                AutomationEvent::EpisodeChanged(_) | AutomationEvent::Stop(_) => {
+                    if let AutomationEvent::Stop(reason) = step.action {
+                        last_stop_reason = Some(reason);
+                    }
+                    if let Some(active) = sink_opt.take() {
+                        if let Some(path) = finish_active_sink(active, cfr, &mut recorded_frames, &frames_c)? {
+                            last_output = Some(path);
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            let out_frame = step.output.unwrap_or(frame);
+            if sink_opt.is_none() {
+                let w = (out_frame.width as usize) & !1;
+                let h = (out_frame.height as usize) & !1;
+                let out_path = plan_output_path(
+                    &out_dir,
+                    session.episode_title(),
+                    SystemTime::now(),
+                    container.key(),
+                );
+                let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+                    container,
+                    w,
+                    h,
+                    (fps, 1),
+                    settings.basic.video_bitrate_kbps.max(64),
+                    None,
+                );
+                if let Ok(reg) = crate::engine_cli::runtime_settings() {
+                    let _ = opts.apply_registry(&reg);
+                }
+                opts.container = container;
+                opts.cfr = cfr;
+                opts.rate_control = settings.basic.rate_control.clone();
+                opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(
+                    &settings.basic.video_codec,
+                )?;
+                let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
+                let created = crate::container_recording::ContainerMediaSink::create(&out_path, opts)?;
+                sink_opt = Some(ActiveBasicSink {
+                    sink: created,
+                    path: out_path,
+                    target_w: w,
+                    target_h: h,
+                    fps_num,
+                    fps_den,
+                    started: Instant::now(),
+                    sink_frames: 0,
+                    vfr_pending: None,
+                });
+            }
+
+            if let Some(active) = sink_opt.as_mut() {
+                let fitted = fit_to_encoder(&out_frame, active.target_w as u32, active.target_h as u32)?;
+                if cfr {
+                    if active.sink_frames > 0 {
+                        let slots_before = ((active.started.elapsed().as_nanos() * active.fps_num)
+                            / (1_000_000_000 * active.fps_den)) as u64;
+                        while active.sink_frames < slots_before {
+                            active.sink.push_duplicate_frame()?;
+                            active.sink_frames += 1;
+                            recorded_frames += 1;
+                            frames_c.store(recorded_frames, Ordering::Relaxed);
+                        }
+                    }
+                    active.sink.push_bgra(&fitted.bgra)?;
+                    active.sink_frames += 1;
+                    recorded_frames += 1;
+                    frames_c.store(recorded_frames, Ordering::Relaxed);
+                } else {
+                    let capture_pts_us = if active.vfr_pending.is_none() {
+                        0
+                    } else {
+                        active.started.elapsed().as_micros() as u64
+                    };
+                    if let Some((prev_bgra, prev_pts_us)) =
+                        active.vfr_pending.replace((fitted.bgra, capture_pts_us))
+                    {
+                        let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
+                        active.sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
+                        active.sink_frames += 1;
+                        recorded_frames += 1;
+                        frames_c.store(recorded_frames, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            let spent = tick.elapsed();
+            if spent < interval {
+                let mut remain = interval - spent;
+                while !remain.is_zero() && !stop_c.load(Ordering::Relaxed) {
+                    let step_sleep = remain.min(Duration::from_millis(10));
+                    std::thread::sleep(step_sleep);
+                    remain = remain.saturating_sub(step_sleep);
+                }
+            }
+        }
+
+        if let Some(active) = sink_opt.take() {
+            if let Some(path) = finish_active_sink(active, cfr, &mut recorded_frames, &frames_c)? {
+                last_output = Some(path);
+            }
+        }
+        let backend_label = format!("X11 display capture + owned Rust {}", container.label());
+        Ok(BasicSummary {
+            output: last_output.unwrap_or(out_dir),
+            frames: recorded_frames,
+            duration_ms: started.elapsed().as_millis() as u64,
+            backend: backend_label,
+            last_stop_reason,
+        })
+    });
+
+    Ok(BasicHandle {
+        stop,
+        started: Instant::now(),
+        frames,
+        worker: Some(inner),
+    })
 }
 
 #[cfg(test)]
@@ -1997,8 +2271,17 @@ mod tests {
         // Legacy selections do not change the new output format.
         let wmv = plan_output_path(&dir, Some("Show S01E02"), started, "wmv");
         assert_eq!(wmv.extension().unwrap(), "mp4");
+        // Supported containers produce their real container extension.
+        let mkv = plan_output_path(&dir, Some("Show S01E02"), started, "mkv");
+        assert_eq!(mkv.extension().unwrap(), "mkv");
+        let mov = plan_output_path(&dir, Some("Show S01E02"), started, "mov");
+        assert_eq!(mov.extension().unwrap(), "mov");
+        let ts = plan_output_path(&dir, Some("Show S01E02"), started, "ts");
+        assert_eq!(ts.extension().unwrap(), "ts");
+        let hybrid = plan_output_path(&dir, Some("Show S01E02"), started, "hybrid_mp4");
+        assert_eq!(hybrid.extension().unwrap(), "mp4");
         // An unknown container falls back to the product's own.
-        let odd = plan_output_path(&dir, Some("Show S01E02"), started, "mkv");
+        let odd = plan_output_path(&dir, Some("Show S01E02"), started, "unknown_box");
         assert_eq!(odd.extension().unwrap(), "mp4");
 
         fs::remove_dir_all(&dir).unwrap();
@@ -2037,18 +2320,18 @@ mod tests {
 
     #[test]
     fn recording_reports_an_honest_capability_error_off_windows() {
-        assert_eq!(recording_supported(), cfg!(windows));
         #[cfg(not(windows))]
         {
-            let err = start_basic_capture(&EngineSettings::default(), std::env::temp_dir())
-                .unwrap_err();
-            assert!(err.contains("Windows"), "the error must name the requirement: {err}");
-            assert!(err.contains("encoder"), "the error must name the missing piece: {err}");
+            let has_display = !disc_os_ffi::capture_devices::enumerate_monitors().is_empty();
+            assert_eq!(recording_supported(), has_display);
+            if !has_display {
+                let err = start_basic_capture(&EngineSettings::default(), std::env::temp_dir())
+                    .unwrap_err();
+                assert!(err.contains("display"), "the error must name the requirement: {err}");
+            }
         }
         #[cfg(windows)]
         {
-            // On Windows the real path runs; a headless check cannot start a
-            // recorder, but the capability must report true.
             assert!(recording_supported());
         }
     }

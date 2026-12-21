@@ -1,6 +1,8 @@
 pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
     crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
         .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
+    crate::dazzle_studio_shell::validate_shipped_studio_shell()
+        .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
     let win = start(snapshot.is_some());
     let mut a = App::try_new(win)?;
     let mut c = Canvas::new(1200, 750);
@@ -49,8 +51,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             a.page=Page::Quality
         }else if screen == "connections" {
             a.page = Page::Connections
-        } else if screen == "settings" {
-            a.page = Page::Settings
+        } else if screen == "settings" || screen.starts_with("settings-") {
+            a.page = Page::Settings;
+            a.settings_tab = match screen {
+                "settings-broadcast" => 1,
+                "settings-audio" => 2,
+                "settings-nle" => 3,
+                "settings-disc" => 4,
+                "settings-json" => 5,
+                _ => 0,
+            };
         } else if screen == "operations" || screen.starts_with("operations-") {
             a.page = Page::Operations;
             if let Some(operation) = screen.strip_prefix("operations-") {
@@ -60,11 +70,28 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     a.operation.choices_page = index / 4;
                 }
             }
-        } else if screen == "capture" || matches!(screen, "capture-professional" | "capture-advanced") {
+        } else if screen == "capture"
+            || matches!(
+                screen,
+                "capture-professional" | "capture-advanced" | "studio" | "pro-studio" | "studio-edit" | "studio-macros"
+            )
+        {
             a.page = Page::Capture;
             a.cap_sources = crate::capture::list_sources();
-            if matches!(screen, "capture-professional" | "capture-advanced") {
+            if screen != "capture" {
                 a.edit.extra.capture_mode = "professional".into();
+                a.studio_settings.set_mode(crate::settings_registry::Mode::Professional);
+                if screen == "studio-edit" {
+                    let _ = a.studio_settings.set_user(
+                        "pro.layout",
+                        crate::settings_registry::SettingValue::Text("edit_color".into()),
+                    );
+                } else if screen == "studio-macros" {
+                    let _ = a.studio_settings.set_user(
+                        "pro.layout",
+                        crate::settings_registry::SettingValue::Text("macros".into()),
+                    );
+                }
             }
         } else if let Some(j) = a.jobs.first() {
             a.selected = j.id.clone();
@@ -180,11 +207,18 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     } else if msg.id == 0x100 {
                         dirty = true;
                         match msg.wp {
+                            27 if a.page == Page::Settings && a.settings_editing.is_some() => {
+                                a.settings_editing = None;
+                                a.all = false;
+                            }
                             27 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
                                 a.accelerator_editing = None;
                                 a.all = false;
                             }
                             27 => a.close(),
+                            13 if a.page == Page::Settings && a.settings_editing.is_some() => {
+                                if let Err(error) = a.commit_studio_json_edit() { a.status = error; }
+                            }
                             13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
                                 if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
                             }

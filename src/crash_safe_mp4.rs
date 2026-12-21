@@ -418,6 +418,15 @@ impl Recorder {
         drop(self.file);
         recover(&path)
     }
+
+    /// Flush what is waiting and keep the fragmented MP4 (`ftyp` + `moov` +
+    /// `moof`/`mdat` sequence) on disk without collapsing fragments.
+    pub fn finish_fragmented(mut self) -> Result<Summary, String> {
+        self.flush_fragment()?;
+        let path = self.path.clone();
+        drop(self.file);
+        inspect(&path)
+    }
 }
 
 fn shape_of(track: &Track, track_id: u32, first_sound: bool) -> TrackShape {
@@ -883,7 +892,10 @@ fn build_moof(tracks: &[TrackState], sequence: u32, data_offsets: &[u64]) -> Vec
         let offset = data_offsets.get(index).copied().unwrap_or(0);
         // No default fields: every sample of the fragment is described by the
         // run header, so the track header carries only the track it belongs to.
-        let tfhd = full_box(b"tfhd", 0, 0, &state.shape.track_id.to_be_bytes());
+        // `0x020000` is ISO/IEC 14496-12 `default-base-is-moof` (`iso6`), so
+        // every track's `trun.data_offset` is measured from the start of this
+        // `moof` box rather than chaining after the previous track's run.
+        let tfhd = full_box(b"tfhd", 0, 0x020000, &state.shape.track_id.to_be_bytes());
         let tfdt = full_box(b"tfdt", 1, 0, &state.decoded.to_be_bytes());
 
         // Every sample of the fragment is described here: how long it lasts,
@@ -1083,7 +1095,6 @@ struct FoundSample {
 
 /// Everything a recovery needs, gathered from a recording.
 struct Collected {
-    file_length: u64,
     ftyp: Vec<u8>,
     shapes: Vec<TrackShape>,
     tables: Vec<TrackTables>,
@@ -1371,7 +1382,6 @@ fn collect(path: &Path) -> Result<Collected, String> {
 
     if parsed.is_empty() {
         return Ok(Collected {
-            file_length,
             ftyp,
             shapes: Vec::new(),
             tables: Vec::new(),
@@ -1397,7 +1407,6 @@ fn collect(path: &Path) -> Result<Collected, String> {
         .unwrap_or(0);
 
     Ok(Collected {
-        file_length,
         ftyp,
         shapes: parsed.iter().map(|track| track.shape.clone()).collect(),
         tables,
@@ -1907,9 +1916,14 @@ mod tests {
     use super::*;
     use crate::media_pipeline::mp4;
 
-    /// A scratch directory for one test, emptied before the test uses it.
+    /// A scratch directory for one test, isolated by process id and sequence.
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("crash-safe-mp4-{name}"));
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "crash-safe-mp4-{name}-{}-{seq}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         dir

@@ -79,6 +79,79 @@ pub struct StudioStepResult {
     pub packets_sent: usize,
 }
 
+/// Active program transition blending an outgoing scene into the active scene.
+#[derive(Clone, Debug)]
+pub struct ActiveTransition {
+    pub from_scene: usize,
+    pub kind: String,
+    pub duration_ms: u64,
+    pub start_pts_ms: Option<u64>,
+}
+
+/// Real frame-level video restoration, analog TBC/deinterlace, and canvas scaling
+/// configured from `studio.json` (`vhs.*` and `video.*`).
+#[derive(Clone, Debug)]
+pub struct StudioVideoProcessing {
+    pub deinterlace_mode: String,
+    pub tbc_enabled: bool,
+    pub tbc_line_lock: String,
+    pub dropout_concealment: bool,
+    pub chroma_shift_x: i32,
+    pub chroma_shift_y: i32,
+    pub restore_preset: String,
+    pub output_size: Option<(u32, u32)>,
+    pub downscale_filter: String,
+}
+
+impl Default for StudioVideoProcessing {
+    fn default() -> Self {
+        Self {
+            deinterlace_mode: "auto".into(),
+            tbc_enabled: false,
+            tbc_line_lock: "standard".into(),
+            dropout_concealment: true,
+            chroma_shift_x: 0,
+            chroma_shift_y: 0,
+            restore_preset: "none".into(),
+            output_size: None,
+            downscale_filter: "lanczos".into(),
+        }
+    }
+}
+
+impl StudioVideoProcessing {
+    pub fn from_registry(reg: &disc_library::settings_registry::SettingsRegistry) -> Self {
+        use disc_library::settings_registry::Origin;
+        let is_explicit = |k: &str| -> bool {
+            reg.get_with_origin(k).is_ok_and(|(_, o)| {
+                matches!(o, Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession)
+            })
+        };
+        let output_size = if is_explicit("video.output_width") || is_explicit("video.output_height") {
+            let ow = reg.get_int("video.output_width").unwrap_or(0);
+            let oh = reg.get_int("video.output_height").unwrap_or(0);
+            if ow >= 16 && oh >= 16 && ow % 2 == 0 && oh % 2 == 0 {
+                Some((ow as u32, oh as u32))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Self {
+            deinterlace_mode: reg.get_text("vhs.deinterlace_mode").unwrap_or_else(|_| "auto".into()),
+            tbc_enabled: reg.get_bool("vhs.tbc_enabled").unwrap_or(false),
+            tbc_line_lock: reg.get_text("vhs.tbc_line_lock").unwrap_or_else(|_| "standard".into()),
+            dropout_concealment: reg.get_bool("vhs.dropout_concealment").unwrap_or(true),
+            chroma_shift_x: reg.get_int("vhs.chroma_shift_x").unwrap_or(0).clamp(-32, 32) as i32,
+            chroma_shift_y: reg.get_int("vhs.chroma_shift_y").unwrap_or(0).clamp(-32, 32) as i32,
+            restore_preset: reg.get_text("vhs.restore_preset").unwrap_or_else(|_| "none".into()),
+            output_size,
+            downscale_filter: reg.get_text("video.downscale_filter").unwrap_or_else(|_| "lanczos".into()),
+        }
+    }
+}
+
 /// The Studio mode session: the persisted settings, the scene collection,
 /// the source registry, the packet scheduler and the output sinks. Pure and
 /// injectable - no FFI beyond the SDI capability probe - so the whole studio
@@ -95,14 +168,11 @@ pub struct StudioSession {
     model: Option<SrModel>,
     sdi: SdiSurface,
     frames: u64,
-    /// The picture buffers the video packets draw from. The session hands a
-    /// buffer to the packet and takes it back once the sinks have written
-    /// it, so a step does not allocate a fresh full size buffer every time.
     pictures: FrameRing,
-    /// How many times in a row each source failed to deliver a picture. A
-    /// source that fails once may have been busy; one that keeps failing has
-    /// lost its device.
     source_failures: HashMap<String, u32>,
+    active_transition: Option<ActiveTransition>,
+    video_processing: StudioVideoProcessing,
+    prev_processed_frame: Option<Frame>,
 }
 
 /// The encoder geometry: the scene canvas, or the shared upscale plan's
@@ -144,15 +214,91 @@ impl StudioSession {
             frames: 0,
             pictures: FrameRing::new(super::basic::CAPTURE_RING_SLOTS),
             source_failures: HashMap::new(),
+            active_transition: None,
+            video_processing: StudioVideoProcessing::default(),
+            prev_processed_frame: None,
         })
     }
 
     /// The production entry: load the persisted scene collection - falling
     /// back to a fresh set when the file is missing or broken - and build the
-    /// session from the persisted settings.
+    /// session from the persisted settings and active `studio.json` processing.
     pub fn load(settings: &EngineSettings) -> R<Self> {
         let scenes = SceneSet::load().unwrap_or_else(|_| SceneSet::default_set());
-        Self::new(settings, scenes)
+        let mut session = Self::new(settings, scenes)?;
+        if let Ok(reg) = crate::engine_cli::runtime_settings() {
+            let proc = StudioVideoProcessing::from_registry(&reg);
+            if let Some((ow, oh)) = proc.output_size {
+                if let Ok(enc) = EncoderConfig::from_settings(&settings.studio, ow, oh) {
+                    if let Ok(pkt) = Packetizer::new(enc, KEY_INTERVAL_SECONDS) {
+                        session.encoder = enc;
+                        session.packetizer = pkt;
+                    }
+                }
+            }
+            session.video_processing = proc;
+        }
+        Ok(session)
+    }
+
+    /// Trigger a live program transition from `from_scene` into the newly active scene.
+    pub fn begin_transition(
+        &mut self,
+        from_scene: usize,
+        kind: &str,
+        duration_ms: u64,
+        start_pts_ms: Option<u64>,
+    ) {
+        if kind.eq_ignore_ascii_case("cut") || duration_ms == 0 || from_scene == self.scenes.active {
+            self.active_transition = None;
+        } else {
+            self.active_transition = Some(ActiveTransition {
+                from_scene,
+                kind: kind.to_ascii_lowercase(),
+                duration_ms,
+                start_pts_ms,
+            });
+        }
+    }
+
+    /// Render any scene by index (`0..scenes.len()`) through the live source registry.
+    pub fn render_scene_frame(&mut self, scene_idx: usize, pts_ms: u64) -> R<Frame> {
+        let scene = self
+            .scenes
+            .scenes
+            .get(scene_idx)
+            .ok_or("Scene index out of range")?;
+        let sources = &mut self.registry;
+        let failures = &mut self.source_failures;
+        let camera_fx = &self.camera_fx;
+        let apply_camera = self.settings.studio.camera_effects;
+        let mut resolve = move |spec: &SourceSpec| -> R<Option<Frame>> {
+            let Some(source) = sources.get_mut(&spec.id) else {
+                return Ok(None);
+            };
+            let frame = match source.read_frame() {
+                Ok(frame) => {
+                    failures.remove(&spec.id);
+                    frame
+                }
+                Err(fault) => {
+                    let seen = failures.entry(spec.id.clone()).or_insert(0);
+                    *seen += 1;
+                    if *seen > SOURCE_LOST_ATTEMPTS {
+                        return Err(fault);
+                    }
+                    return Ok(None);
+                }
+            };
+            let Some(mut frame) = frame else {
+                return Ok(None);
+            };
+            if apply_camera && spec.kind == SourceKind::Camera {
+                apply_camera_effects(&mut frame, camera_fx);
+            }
+            Ok(Some(frame))
+        };
+        render_scene(scene, pts_ms, &mut resolve)
     }
 
     pub fn settings(&self) -> &EngineSettings {
@@ -277,62 +423,50 @@ impl StudioSession {
     /// whose source is not registered, or has no frame ready, is skipped -
     /// never fatal.
     pub fn step(&mut self, pts_ms: u64, audio: Option<&AudioChunk>) -> R<StudioStepResult> {
-        let scene = self
-            .scenes
-            .active_scene()
-            .ok_or("The scene set holds no active scene")?;
-        // Disjoint field borrows: the resolver reads the registry and the
-        // camera parameters while the compositor draws the scene.
-        let sources = &mut self.registry;
-        let failures = &mut self.source_failures;
-        let camera_fx = &self.camera_fx;
-        let apply_camera = self.settings.studio.camera_effects;
-        let mut resolve = move |spec: &SourceSpec| -> R<Option<Frame>> {
-            let Some(source) = sources.get_mut(&spec.id) else {
-                return Ok(None);
-            };
-            // A source that lost its device is skipped, not fatal: the layer
-            // comes back when the device does. A source that keeps failing
-            // across every attempt is gone, and the step says so.
-            let frame = match source.read_frame() {
-                Ok(frame) => {
-                    failures.remove(&spec.id);
-                    frame
+        if self.scenes.active_scene().is_none() {
+            return Err("The scene set holds no active scene".into());
+        }
+        let active_idx = self.scenes.active;
+        let mut canvas = self.render_scene_frame(active_idx, pts_ms)?;
+
+        // Execute live program transition (`cut`, `fade`, `swipe`, `luma_wipe`) using 16-bit SceneChange.
+        if let Some(mut tr) = self.active_transition.take() {
+            let start_ms = *tr.start_pts_ms.get_or_insert(pts_ms);
+            let elapsed = pts_ms.saturating_sub(start_ms);
+            if elapsed < tr.duration_ms && tr.from_scene < self.scenes.scenes.len() {
+                if let Ok(outgoing) = self.render_scene_frame(tr.from_scene, pts_ms) {
+                    canvas = blend_transition_frames(&outgoing, &canvas, &tr.kind, tr.duration_ms, elapsed)?;
                 }
-                Err(fault) => {
-                    let seen = failures.entry(spec.id.clone()).or_insert(0);
-                    *seen += 1;
-                    if *seen > SOURCE_LOST_ATTEMPTS {
-                        return Err(fault);
-                    }
-                    return Ok(None);
-                }
-            };
-            let Some(mut frame) = frame else {
-                return Ok(None);
-            };
-            if apply_camera && spec.kind == SourceKind::Camera {
-                apply_camera_effects(&mut frame, camera_fx);
+                self.active_transition = Some(tr);
             }
-            Ok(Some(frame))
-        };
-        let canvas = render_scene(scene, pts_ms, &mut resolve)?;
-        // The shared upscaling hook: the identical path the Basic mode runs,
-        // so a recording and a stream of one scene agree. A canvas that
-        // needs no upscale is the canvas itself, so it is handed on as it
-        // stands instead of being copied.
-        let canvas = match upscale::plan_dimensions(
-            canvas.width,
-            canvas.height,
-            self.settings.studio.upscale_target,
-        )? {
-            Some(_) => upscale::upscale_frame(
-                &canvas,
+        }
+
+        // Apply live VHS / TBC / deinterlace / chroma-shift / restoration filter chain.
+        apply_studio_video_filters(&mut canvas, &self.video_processing, self.prev_processed_frame.as_ref());
+
+        // Apply explicit output canvas scaling (`video.output_width` x `video.output_height` + `video.downscale_filter`)
+        // or the shared upscaling hook.
+        let canvas = if let Some((ow, oh)) = self.video_processing.output_size {
+            if ow != canvas.width || oh != canvas.height {
+                resize_bgra_frame(&canvas, ow, oh, &self.video_processing.downscale_filter)?
+            } else {
+                canvas
+            }
+        } else {
+            match upscale::plan_dimensions(
+                canvas.width,
+                canvas.height,
                 self.settings.studio.upscale_target,
-                self.model.as_ref(),
-            )?,
-            None => canvas,
+            )? {
+                Some(_) => upscale::upscale_frame(
+                    &canvas,
+                    self.settings.studio.upscale_target,
+                    self.model.as_ref(),
+                )?,
+                None => canvas,
+            }
         };
+        self.prev_processed_frame = Some(canvas.clone());
 
         let kind = self.packetizer.next_video(pts_ms)?;
         // The picture bytes come from the ring. The buffer is handed to the
@@ -414,6 +548,400 @@ pub fn backdrop_source(color: [u8; 4], width: u32, height: u32) -> ColorSource {
         height,
         pts_ms: 0,
     }
+}
+
+fn bgra_to_rgba_bytes(bgra: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bgra.len());
+    for px in bgra.chunks_exact(4) {
+        out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    out
+}
+
+fn rgba_to_bgra_bytes(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len());
+    for px in rgba.chunks_exact(4) {
+        out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    out
+}
+
+/// Blend `outgoing` and `incoming` BGRA frames at `elapsed_ms / duration_ms`
+/// through `disc_library::scene_transitions::SceneChange` (16-bit internal precision).
+pub fn blend_transition_frames(
+    outgoing: &Frame,
+    incoming: &Frame,
+    kind: &str,
+    duration_ms: u64,
+    elapsed_ms: u64,
+) -> R<Frame> {
+    use disc_library::scene_transitions::{
+        Direction, LumaMatte, Picture, SceneChange, Transition, TransitionKind,
+    };
+    let w = incoming.width;
+    let h = incoming.height;
+    let mut from_pic = Picture::from_rgba8(
+        outgoing.width,
+        outgoing.height,
+        &bgra_to_rgba_bytes(&outgoing.bgra),
+    )?;
+    if outgoing.width != w || outgoing.height != h {
+        from_pic = from_pic.resize_nearest(w, h);
+    }
+    let to_pic = Picture::from_rgba8(w, h, &bgra_to_rgba_bytes(&incoming.bgra))?;
+    let soft = (w / 16).max(2);
+    let tr_kind = match kind.to_ascii_lowercase().as_str() {
+        "cut" => TransitionKind::Cut,
+        "swipe" => TransitionKind::Swipe {
+            direction: Direction::Right,
+            softness_px: soft,
+        },
+        "luma_wipe" => TransitionKind::LumaWipe {
+            matte: LumaMatte::Ramp(Direction::Right),
+            softness_px: soft * 2,
+        },
+        _ => TransitionKind::CrossFade,
+    };
+    let change = SceneChange::new(from_pic, to_pic, Transition::new(tr_kind, duration_ms))?;
+    let blended = change.render(elapsed_ms);
+    Frame::from_bgra(w, h, incoming.pts_ms, rgba_to_bgra_bytes(&blended.to_rgba8()))
+}
+
+fn apply_studio_video_filters(
+    frame: &mut Frame,
+    proc: &StudioVideoProcessing,
+    prev: Option<&Frame>,
+) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w < 4 || h < 4 {
+        return;
+    }
+
+    // 1. Analog Time Base Corrector (line phase alignment + dropout spike concealment).
+    if proc.tbc_enabled && proc.tbc_line_lock != "off" {
+        let src = frame.bgra.clone();
+        let max_shift: isize = if proc.tbc_line_lock == "aggressive" { 6 } else { 3 };
+        // Compute reference vertical centroid column from median row luminance center.
+        let mut ref_sum = 0.0f64;
+        for y in 0..h {
+            let mut weighted = 0u64;
+            let mut total = 1u64;
+            for x in 0..w {
+                let p = (y * w + x) * 4;
+                let lum = u64::from(src[p]) + u64::from(src[p + 1]) * 2 + u64::from(src[p + 2]);
+                weighted += lum * (x as u64);
+                total += lum;
+            }
+            ref_sum += weighted as f64 / total as f64;
+        }
+        let target_cx = ref_sum / (h as f64);
+        for y in 0..h {
+            let mut weighted = 0u64;
+            let mut total = 1u64;
+            for x in 0..w {
+                let p = (y * w + x) * 4;
+                let lum = u64::from(src[p]) + u64::from(src[p + 1]) * 2 + u64::from(src[p + 2]);
+                weighted += lum * (x as u64);
+                total += lum;
+            }
+            let row_cx = weighted as f64 / total as f64;
+            let shift = ((row_cx - target_cx).round() as isize).clamp(-max_shift, max_shift);
+            if shift != 0 {
+                for x in 0..w {
+                    let sx = (x as isize + shift).clamp(0, (w - 1) as isize) as usize;
+                    let dst_p = (y * w + x) * 4;
+                    let src_p = (y * w + sx) * 4;
+                    frame.bgra[dst_p..dst_p + 4].copy_from_slice(&src[src_p..src_p + 4]);
+                }
+            }
+        }
+        if proc.dropout_concealment && h >= 3 {
+            let cur = frame.bgra.clone();
+            for y in 1..(h - 1) {
+                for x in 0..w {
+                    let p = (y * w + x) * 4;
+                    let pu = ((y - 1) * w + x) * 4;
+                    let pd = ((y + 1) * w + x) * 4;
+                    let l_cur = i32::from(cur[p]) + i32::from(cur[p + 1]) * 2 + i32::from(cur[p + 2]);
+                    let l_up = i32::from(cur[pu]) + i32::from(cur[pu + 1]) * 2 + i32::from(cur[pu + 2]);
+                    let l_dn = i32::from(cur[pd]) + i32::from(cur[pd + 1]) * 2 + i32::from(cur[pd + 2]);
+                    // White/black RF tape dropout spike isolated to a single scanline: conceal from vertical neighbors.
+                    if (l_cur - l_up).abs() > 360 && (l_cur - l_dn).abs() > 360 && (l_up - l_dn).abs() < 120 {
+                        for c in 0..3 {
+                            frame.bgra[p + c] = ((u16::from(cur[pu + c]) + u16::from(cur[pd + c])) / 2) as u8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Field deinterlacing (`bob`, `yadif`, `ivtc`).
+    match proc.deinterlace_mode.as_str() {
+        "bob" => {
+            let src = frame.bgra.clone();
+            for y in (1..h).step_by(2) {
+                let y0 = y - 1;
+                let y1 = (y + 1).min(h - 1);
+                for x in 0..w {
+                    let p = (y * w + x) * 4;
+                    let p0 = (y0 * w + x) * 4;
+                    let p1 = (y1 * w + x) * 4;
+                    for c in 0..3 {
+                        frame.bgra[p + c] = ((u16::from(src[p0 + c]) + u16::from(src[p1 + c])) / 2) as u8;
+                    }
+                }
+            }
+        }
+        "yadif" => {
+            let src = frame.bgra.clone();
+            let prev_bgra = prev
+                .filter(|pf| pf.width == frame.width && pf.height == frame.height)
+                .map(|pf| pf.bgra.as_slice());
+            for y in (1..h - 1).step_by(2) {
+                for x in 1..(w - 1) {
+                    let p = (y * w + x) * 4;
+                    let pu = ((y - 1) * w + x) * 4;
+                    let pd = ((y + 1) * w + x) * 4;
+                    for c in 0..3 {
+                        let spatial = (u16::from(src[pu + c]) + u16::from(src[pd + c])) / 2;
+                        if let Some(pb) = prev_bgra {
+                            let diff = (i32::from(pb[p + c]) - i32::from(src[p + c])).abs();
+                            if diff < 16 {
+                                frame.bgra[p + c] = ((u16::from(src[p + c]) + spatial) / 2) as u8;
+                            } else {
+                                frame.bgra[p + c] = spatial as u8;
+                            }
+                        } else {
+                            frame.bgra[p + c] = spatial as u8;
+                        }
+                    }
+                }
+            }
+        }
+        "ivtc" => {
+            // Adaptive comb detection: de-comb only pixels showing interline combing > threshold.
+            let src = frame.bgra.clone();
+            for y in 1..(h - 1) {
+                for x in 0..w {
+                    let p = (y * w + x) * 4;
+                    let pu = ((y - 1) * w + x) * 4;
+                    let pd = ((y + 1) * w + x) * 4;
+                    let comb = (i32::from(src[pu + 1]) - i32::from(src[p + 1]))
+                        * (i32::from(src[pd + 1]) - i32::from(src[p + 1]));
+                    if comb > 900 {
+                        for c in 0..3 {
+                            frame.bgra[p + c] =
+                                ((u16::from(src[pu + c]) + u16::from(src[pd + c])) / 2) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 3. Analog chroma delay / shift (`vhs.chroma_shift_x`, `vhs.chroma_shift_y`).
+    if proc.chroma_shift_x != 0 || proc.chroma_shift_y != 0 {
+        let src = frame.bgra.clone();
+        for y in 0..h {
+            let sy = (y as i32 - proc.chroma_shift_y).clamp(0, (h - 1) as i32) as usize;
+            for x in 0..w {
+                let sx = (x as i32 - proc.chroma_shift_x).clamp(0, (w - 1) as i32) as usize;
+                let p = (y * w + x) * 4;
+                let sp = (sy * w + sx) * 4;
+                // Keep Y luma at (x, y) while taking Cb/Cr color difference from (sx, sy).
+                let b0 = f32::from(src[p]);
+                let g0 = f32::from(src[p + 1]);
+                let r0 = f32::from(src[p + 2]);
+                let y_here = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
+
+                let bs = f32::from(src[sp]);
+                let gs = f32::from(src[sp + 1]);
+                let rs = f32::from(src[sp + 2]);
+                let y_shifted = 0.2126 * rs + 0.7152 * gs + 0.0722 * bs;
+                let dr = rs - y_shifted;
+                let dg = gs - y_shifted;
+                let db = bs - y_shifted;
+
+                frame.bgra[p] = (y_here + db).round().clamp(0.0, 255.0) as u8;
+                frame.bgra[p + 1] = (y_here + dg).round().clamp(0.0, 255.0) as u8;
+                frame.bgra[p + 2] = (y_here + dr).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    // 4. Media restoration preset (`clean_dvd`, `noisy_dvd`, `vhs_home`, `vhs_ep_lp`, `film_grain`, `animation`).
+    let (denoise_mix, sharpen_gain): (f32, f32) = match proc.restore_preset.as_str() {
+        "clean_dvd" => (0.15, 0.25),
+        "noisy_dvd" => (0.40, 0.20),
+        "vhs_home" => (0.55, 0.30),
+        "vhs_ep_lp" => (0.72, 0.22),
+        "film_grain" => (0.10, 0.18),
+        "animation" => (0.35, 0.45),
+        _ => (0.0, 0.0),
+    };
+    if denoise_mix > 0.0 || sharpen_gain > 0.0 {
+        let src = frame.bgra.clone();
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                let p = (y * w + x) * 4;
+                for c in 0..3 {
+                    let center = f32::from(src[p + c]);
+                    let sum = f32::from(src[((y - 1) * w + x) * 4 + c])
+                        + f32::from(src[((y + 1) * w + x) * 4 + c])
+                        + f32::from(src[(y * w + x - 1) * 4 + c])
+                        + f32::from(src[(y * w + x + 1) * 4 + c]);
+                    let avg = sum * 0.25;
+                    let diff = (center - avg).abs();
+                    let smoothed = if diff < 36.0 {
+                        center * (1.0 - denoise_mix) + avg * denoise_mix
+                    } else {
+                        center
+                    };
+                    let detail = center - avg;
+                    let out = if diff >= 12.0 {
+                        smoothed + detail * sharpen_gain
+                    } else {
+                        smoothed
+                    };
+                    frame.bgra[p + c] = out.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
+fn lanczos3(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1e-9 {
+        1.0
+    } else if ax >= 3.0 {
+        0.0
+    } else {
+        let pix = std::f64::consts::PI * ax;
+        let pix3 = pix / 3.0;
+        (pix.sin() / pix) * (pix3.sin() / pix3)
+    }
+}
+
+fn catmull_rom(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax <= 1.0 {
+        1.5 * ax * ax * ax - 2.5 * ax * ax + 1.0
+    } else if ax < 2.0 {
+        -0.5 * ax * ax * ax + 2.5 * ax * ax - 4.0 * ax + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// Resize a BGRA frame using `bilinear`, `area`, `bicubic`, or `lanczos`.
+pub fn resize_bgra_frame(src: &Frame, dst_w: u32, dst_h: u32, filter: &str) -> R<Frame> {
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    if dw == 0 || dh == 0 {
+        return Err("Target dimensions must be positive".into());
+    }
+    let mut out = vec![255u8; dw * dh * 4];
+    let sx_scale = sw as f64 / dw as f64;
+    let sy_scale = sh as f64 / dh as f64;
+
+    match filter {
+        "area" => {
+            for dy in 0..dh {
+                let y0 = ((dy as f64 * sy_scale).floor() as usize).min(sh - 1);
+                let y1 = (((dy + 1) as f64 * sy_scale).ceil() as usize).clamp(y0 + 1, sh);
+                for dx in 0..dw {
+                    let x0 = ((dx as f64 * sx_scale).floor() as usize).min(sw - 1);
+                    let x1 = (((dx + 1) as f64 * sx_scale).ceil() as usize).clamp(x0 + 1, sw);
+                    let mut sums = [0u64; 4];
+                    let count = ((y1 - y0) * (x1 - x0)).max(1) as u64;
+                    for sy in y0..y1 {
+                        for sx in x0..x1 {
+                            let p = (sy * sw + sx) * 4;
+                            for c in 0..4 {
+                                sums[c] += u64::from(src.bgra[p + c]);
+                            }
+                        }
+                    }
+                    let dp = (dy * dw + dx) * 4;
+                    for c in 0..4 {
+                        out[dp + c] = (sums[c] / count) as u8;
+                    }
+                }
+            }
+        }
+        "bilinear" => {
+            for dy in 0..dh {
+                let fy = ((dy as f64 + 0.5) * sy_scale - 0.5).clamp(0.0, (sh - 1) as f64);
+                let y0 = fy.floor() as usize;
+                let y1 = (y0 + 1).min(sh - 1);
+                let wy = fy - y0 as f64;
+                for dx in 0..dw {
+                    let fx = ((dx as f64 + 0.5) * sx_scale - 0.5).clamp(0.0, (sw - 1) as f64);
+                    let x0 = fx.floor() as usize;
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let wx = fx - x0 as f64;
+                    let dp = (dy * dw + dx) * 4;
+                    for c in 0..4 {
+                        let v00 = f64::from(src.bgra[(y0 * sw + x0) * 4 + c]);
+                        let v01 = f64::from(src.bgra[(y0 * sw + x1) * 4 + c]);
+                        let v10 = f64::from(src.bgra[(y1 * sw + x0) * 4 + c]);
+                        let v11 = f64::from(src.bgra[(y1 * sw + x1) * 4 + c]);
+                        let top = v00 * (1.0 - wx) + v01 * wx;
+                        let bot = v10 * (1.0 - wx) + v11 * wx;
+                        out[dp + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+        mode => {
+            let radius: isize = if mode == "bicubic" { 2 } else { 3 };
+            for dy in 0..dh {
+                let cy = (dy as f64 + 0.5) * sy_scale - 0.5;
+                let iy = cy.floor() as isize;
+                for dx in 0..dw {
+                    let cx = (dx as f64 + 0.5) * sx_scale - 0.5;
+                    let ix = cx.floor() as isize;
+                    let mut acc = [0.0f64; 3];
+                    let mut wsum = 0.0f64;
+                    for ky in (iy - radius + 1)..=(iy + radius) {
+                        let wy = if mode == "bicubic" {
+                            catmull_rom(cy - ky as f64)
+                        } else {
+                            lanczos3(cy - ky as f64)
+                        };
+                        let sy = ky.clamp(0, (sh - 1) as isize) as usize;
+                        for kx in (ix - radius + 1)..=(ix + radius) {
+                            let wx = if mode == "bicubic" {
+                                catmull_rom(cx - kx as f64)
+                            } else {
+                                lanczos3(cx - kx as f64)
+                            };
+                            let w = wx * wy;
+                            let sx = kx.clamp(0, (sw - 1) as isize) as usize;
+                            let p = (sy * sw + sx) * 4;
+                            acc[0] += f64::from(src.bgra[p]) * w;
+                            acc[1] += f64::from(src.bgra[p + 1]) * w;
+                            acc[2] += f64::from(src.bgra[p + 2]) * w;
+                            wsum += w;
+                        }
+                    }
+                    let dp = (dy * dw + dx) * 4;
+                    let norm = if wsum.abs() > 1e-9 { 1.0 / wsum } else { 1.0 };
+                    for c in 0..3 {
+                        out[dp + c] = (acc[c] * norm).round().clamp(0.0, 255.0) as u8;
+                    }
+                    out[dp + 3] = 255;
+                }
+            }
+        }
+    }
+    Frame::from_bgra(dst_w, dst_h, src.pts_ms, out)
 }
 
 #[cfg(test)]

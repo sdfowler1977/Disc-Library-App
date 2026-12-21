@@ -114,8 +114,22 @@ pub fn promote_extra(engine: &mut EngineSettings, extra: &ExtraSettings) {
     promote_u32(&mut s.lookahead_frames, 4, gui_lookahead);
     promote_str(&mut b.timing, "cfr", &extra.capture_timing);
     promote_str(&mut s.timing, "cfr", &extra.capture_timing);
-    b.container = "mp4".to_owned();
-    s.container = "mp4".to_owned();
+    if b.container.eq_ignore_ascii_case("wmv")
+        || crate::container_recording::RecordingContainer::parse(&b.container).is_none()
+    {
+        b.container = "mp4".to_owned();
+    }
+    if s.container.eq_ignore_ascii_case("wmv")
+        || crate::container_recording::RecordingContainer::parse(&s.container).is_none()
+    {
+        s.container = "mp4".to_owned();
+    }
+    let gui_container = match crate::container_recording::RecordingContainer::parse(&extra.capture_container) {
+        Some(c) => c.key(),
+        None => "",
+    };
+    promote_str(&mut b.container, "mp4", gui_container);
+    promote_str(&mut s.container, "mp4", gui_container);
     promote_audio(engine, extra);
 }
 
@@ -172,20 +186,205 @@ pub fn apply_studio(
 ) -> Result<(), String> {
     use crate::settings_registry::{Origin, SettingValue};
     use super::config::EncoderPreference;
+
+    // Mode-default and user-selected recording container (`output.container`):
+    // Basic Mode defaults to `mp4`; Professional Mode defaults to `hybrid_mp4`;
+    // explicit user/profile/session overrides apply to both capture engines.
+    if let Ok((SettingValue::Text(c), origin)) = registry.get_with_origin("output.container") {
+        if let Some(parsed) = crate::container_recording::RecordingContainer::parse(&c) {
+            let key = parsed.key().to_owned();
+            if matches!(origin, Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession) {
+                engine.basic.container = key.clone();
+                engine.studio.container = key;
+            } else {
+                // ModePreset / Default: apply mode default when no non-default container was pinned earlier.
+                if engine.basic.container == "mp4" {
+                    engine.basic.container = key.clone();
+                }
+                if engine.studio.container == "mp4" {
+                    engine.studio.container = key;
+                }
+            }
+        }
+    }
+
+    let is_explicit = |key: &str| -> Option<SettingValue> {
+        let (val, origin) = registry.get_with_origin(key).ok()?;
+        matches!(
+            origin,
+            Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession
+        )
+        .then_some(val)
+    };
+    let pixels_or_rate = |key: &str, n: i64| {
+        u32::try_from(n).map_err(|_| format!("studio.json: {key} exceeds the encoder field range"))
+    };
+
+    // Broadcast / Output / Video / Audio / Stream / NLE settings from `studio.json`
+    if let Some(SettingValue::Text(v)) = is_explicit("output.video_encoder") {
+        let mapped = if v.eq_ignore_ascii_case("auto") { "h264".to_owned() } else { v };
+        if disc_os_ffi::encode_settings::EncodeVideoCodec::parse(&mapped).is_some() {
+            engine.basic.video_codec = mapped.clone();
+            engine.studio.video_codec = mapped;
+        }
+    }
+    if let Some(SettingValue::Text(v)) = is_explicit("output.rate_control") {
+        let mapped = match v.as_str() {
+            "crf" => "cqp",
+            "abr" => "vbr",
+            other => other,
+        };
+        if disc_os_ffi::encode_settings::EncodeRateControl::parse(mapped).is_some() {
+            engine.basic.rate_control = mapped.to_owned();
+            engine.studio.rate_control = mapped.to_owned();
+        }
+    }
+    if let Some(SettingValue::Int(v)) = is_explicit("output.video_bitrate_kbps") {
+        let kbps = pixels_or_rate("output.video_bitrate_kbps", v)?;
+        engine.basic.video_bitrate_kbps = kbps;
+        engine.studio.video_bitrate_kbps = kbps;
+    }
+    if let Some(SettingValue::Int(v)) = is_explicit("output.audio_bitrate_kbps") {
+        let kbps = pixels_or_rate("output.audio_bitrate_kbps", v)?;
+        engine.studio.audio_bitrate_kbps = kbps;
+    }
+    if is_explicit("video.fps_num").is_some()
+        || is_explicit("video.fps_den").is_some()
+        || is_explicit("video.fps_mode").is_some()
+    {
+        let num = registry
+            .get_int("video.fps_num")
+            .unwrap_or(i64::from(engine.studio.fps.max(1)))
+            .max(1);
+        let den = registry.get_int("video.fps_den").unwrap_or(1).max(1);
+        let fps_mode = registry
+            .get_text("video.fps_mode")
+            .unwrap_or_else(|_| "common".to_owned());
+        let resolved_fps = match fps_mode.as_str() {
+            "integer" => ((num + den / 2) / den).max(1),
+            "common" => {
+                let ratio = (num as f64) / (den as f64);
+                let common = [24i64, 25, 30, 48, 50, 60, 120, 144, 240];
+                common
+                    .into_iter()
+                    .find(|&c| ((c as f64) - ratio).abs() <= (c as f64) * 0.015)
+                    .unwrap_or_else(|| ((num + den / 2) / den).max(1))
+            }
+            _ => (num / den).max(1),
+        };
+        let fps = pixels_or_rate("video.fps_num", resolved_fps)?;
+        engine.basic.fps = fps;
+        engine.studio.fps = fps;
+    }
+    if let Some(SettingValue::Int(v)) = is_explicit("output.keyframe_interval_sec") {
+        let sec = pixels_or_rate("output.keyframe_interval_sec", v)?;
+        engine.basic.keyframe_interval_frames = sec.saturating_mul(engine.basic.fps);
+        engine.studio.keyframe_interval_frames = sec.saturating_mul(engine.studio.fps);
+    }
+    if let Some(SettingValue::Int(v)) = is_explicit("output.bframes") {
+        let bf = pixels_or_rate("output.bframes", v)?;
+        engine.basic.bframes = bf;
+        engine.studio.bframes = bf;
+    }
+    if let Some(SettingValue::Int(v)) = is_explicit("output.lookahead_frames") {
+        let la = pixels_or_rate("output.lookahead_frames", v)?;
+        engine.basic.lookahead_frames = la;
+        engine.studio.lookahead_frames = la;
+    }
+    if let Some(SettingValue::Int(v)) = is_explicit("video.output_height") {
+        let h = pixels_or_rate("video.output_height", v)?;
+        if h >= 2 && h % 2 == 0 {
+            engine.studio.output_height = h;
+        }
+    }
+    if let Some(SettingValue::Text(v)) = is_explicit("nle.frame_timing") {
+        if v == "cfr" || v == "vfr" {
+            engine.basic.timing = v.clone();
+            engine.studio.timing = v;
+        }
+    }
+    if let Some(SettingValue::Text(cf)) = is_explicit("video.color_format") {
+        if matches!(cf.as_str(), "p010" | "p216") && is_explicit("output.video_encoder").is_none() {
+            engine.studio.video_codec = "hevc".to_owned();
+        }
+    }
+    // Synthesize `stream_endpoint` from `stream.protocol` + `stream.server` / `stream.service`
+    // (+ `stream.key_ref`) whenever configured in `studio.json`.
+    let service_preset_url = is_explicit("stream.service")
+        .and_then(|v| match v {
+            SettingValue::Text(s) => Some(s),
+            _ => None,
+        })
+        .and_then(|svc| match svc.trim().to_ascii_lowercase().as_str() {
+            "" | "custom" => None,
+            "twitch" => Some("rtmps://live.twitch.tv/app".to_owned()),
+            "youtube" => Some("rtmps://a.rtmp.youtube.com/live2".to_owned()),
+            "kick" => Some("rtmps://fa723fc1b171.global-contribute.live-video.net/app".to_owned()),
+            "restream" => Some("rtmps://live.restream.io/live".to_owned()),
+            "srt_local" | "srt local" => Some("srt://127.0.0.1:9710".to_owned()),
+            other if other.contains("://") || other.contains('.') || other.contains(':') => {
+                Some(svc.trim().to_owned())
+            }
+            _ => None,
+        });
+    let explicit_server = is_explicit("stream.server").and_then(|v| match v {
+        SettingValue::Text(s) if !s.trim().is_empty() => Some(s),
+        _ => None,
+    });
+    if let Some(server_raw) = explicit_server.or(service_preset_url) {
+        let server = server_raw.trim();
+        if !server.is_empty() {
+            let proto = registry
+                .get_text("stream.protocol")
+                .unwrap_or_else(|_| "rtmps".to_owned());
+            let key_ref = registry.get_text("stream.key_ref").unwrap_or_default();
+            let with_scheme = if server.contains("://") {
+                if matches!(proto.as_str(), "rtmp" | "rtmps" | "srt") {
+                    if let Some((_, rest)) = server.split_once("://") {
+                        format!("{proto}://{rest}")
+                    } else {
+                        server.to_owned()
+                    }
+                } else {
+                    server.to_owned()
+                }
+            } else {
+                let scheme = match proto.as_str() {
+                    "rtmp" | "rtmps" | "srt" => proto.as_str(),
+                    _ => "rtmps",
+                };
+                format!("{scheme}://{server}")
+            };
+            let full = if !key_ref.trim().is_empty()
+                && (with_scheme.starts_with("rtmp://") || with_scheme.starts_with("rtmps://"))
+                && !with_scheme.ends_with(key_ref.trim())
+            {
+                format!("{}/{}", with_scheme.trim_end_matches('/'), key_ref.trim())
+            } else {
+                with_scheme
+            };
+            if full.starts_with("rtmp://")
+                || full.starts_with("rtmps://")
+                || full.starts_with("srt://")
+            {
+                engine.studio.stream_endpoint = full;
+            }
+        }
+    }
+
     let studio = &mut engine.studio;
     for descriptor in registry.descriptors() {
         let key = descriptor.key;
         if !key.starts_with("cap.") { continue }
         let (value, origin) = registry.get_with_origin(key).map_err(|e| e.to_string())?;
         if !matches!(origin, Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession) {continue}
-        let pixels_or_rate = |n:i64| u32::try_from(n).map_err(|_|format!("studio.json: {key} exceeds the encoder field range"));
         match (key, value) {
-            ("cap.basic.fps", SettingValue::Int(v)) => engine.basic.fps = pixels_or_rate(v)?,
-            ("cap.pro.fps", SettingValue::Int(v)) => studio.fps = pixels_or_rate(v)?,
-            ("cap.pro.video_kbps", SettingValue::Int(v)) => studio.video_bitrate_kbps = pixels_or_rate(v)?,
-            ("cap.pro.audio_kbps", SettingValue::Int(v)) => studio.audio_bitrate_kbps = pixels_or_rate(v)?,
-            ("cap.pro.output_height", SettingValue::Int(v)) => studio.output_height = pixels_or_rate(v)?,
-            ("cap.pro.upscale_height", SettingValue::Int(v)) => studio.upscale_target = (v != 0).then_some(pixels_or_rate(v)?),
+            ("cap.basic.fps", SettingValue::Int(v)) => engine.basic.fps = pixels_or_rate(key, v)?,
+            ("cap.pro.fps", SettingValue::Int(v)) => studio.fps = pixels_or_rate(key, v)?,
+            ("cap.pro.video_kbps", SettingValue::Int(v)) => studio.video_bitrate_kbps = pixels_or_rate(key, v)?,
+            ("cap.pro.audio_kbps", SettingValue::Int(v)) => studio.audio_bitrate_kbps = pixels_or_rate(key, v)?,
+            ("cap.pro.output_height", SettingValue::Int(v)) => studio.output_height = pixels_or_rate(key, v)?,
+            ("cap.pro.upscale_height", SettingValue::Int(v)) => studio.upscale_target = (v != 0).then_some(pixels_or_rate(key, v)?),
             ("cap.pro.encoder", SettingValue::Text(v)) => studio.encoder = match v.as_str() {
                 "software" => EncoderPreference::Software,
                 "hardware" => EncoderPreference::Hardware,
@@ -255,10 +454,18 @@ pub fn apply_overrides(engine: &mut EngineSettings) {
         b.timing = v.clone();
         s.timing = v;
     }
-    // Capture writes only the product-owned MP4 container. Ignore old or
-    // unsupported command-line and environment selections at this boundary.
-    b.container = "mp4".to_owned();
-    s.container = "mp4".to_owned();
+    if crate::container_recording::RecordingContainer::parse(&b.container).is_none() {
+        b.container = "mp4".to_owned();
+    }
+    if crate::container_recording::RecordingContainer::parse(&s.container).is_none() {
+        s.container = "mp4".to_owned();
+    }
+    if let Some(v) = top_layer("capture_container", "DISC_CAPTURE_CONTAINER") {
+        if let Some(parsed) = crate::container_recording::RecordingContainer::parse(&v) {
+            b.container = parsed.key().to_owned();
+            s.container = parsed.key().to_owned();
+        }
+    }
     if let Some(v) = top_layer("capture_audio_tracks", "DISC_CAPTURE_AUDIO_TRACKS") {
         let tracks = parse_audio_tracks(&v);
         if !tracks.is_empty() {

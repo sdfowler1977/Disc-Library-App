@@ -660,6 +660,11 @@ impl RtmpConnection {
             .ok_or(format!("The endpoint {host}:{port} resolved to nothing"))?;
         let mut stream = TcpStream::connect_timeout(&address, timeout)
             .map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+        let low_latency = crate::engine_cli::runtime_settings()
+            .ok()
+            .and_then(|r| r.get_bool("stream.low_latency_network").ok())
+            .unwrap_or(true);
+        let _ = stream.set_nodelay(low_latency);
         stream
             .set_read_timeout(Some(timeout))
             .map_err(|e| format!("Could not set the RTMP read timeout: {e}"))?;
@@ -848,7 +853,21 @@ fn configured_srt_transport() -> R<(crate::transport_srt::TransportConfig, Durat
         let value = settings.get_int(name).map_err(|e| e.to_string())?;
         u64::try_from(value).map_err(|_| format!("{name} must be nonnegative"))
     };
-    let latency = u32::try_from(number("srt.latency_ms")?).map_err(|_| "invalid SRT latency")?;
+    let mut latency = u32::try_from(number("srt.latency_ms")?).map_err(|_| "invalid SRT latency")?;
+    if let Ok((val, origin)) = settings.get_with_origin("stream.low_latency_network") {
+        if matches!(
+            origin,
+            disc_library::settings_registry::Origin::UserOverride
+                | disc_library::settings_registry::Origin::Profile
+                | disc_library::settings_registry::Origin::CliOrServeSession
+        ) && settings.get_with_origin("srt.latency_ms").is_ok_and(|(_, o)| {
+            o == disc_library::settings_registry::Origin::BuiltInDefault
+        }) {
+            if val.as_bool() == Some(false) {
+                latency = latency.saturating_mul(2).max(240);
+            }
+        }
+    }
     let mtu = usize::try_from(number("srt.mtu")?).map_err(|_| "invalid SRT MTU")?;
     let window = usize::try_from(number("srt.window_packets")?).map_err(|_| "invalid SRT window")?;
     let timeout_ms = number("srt.timeout_ms")?;
@@ -993,11 +1012,19 @@ impl SrtConnection {
             .map_err(|e| format!("resolve SRT endpoint: {e}"))?.next()
             .ok_or("SRT endpoint has no address")?;
         let bind_text = text("srt.bind")?;
+        let stream_bind_ip = settings.get_text("stream.bind_ip").unwrap_or_default();
         let bind = if bind_text.trim().is_empty() {
             match role {
                 crate::transport_srt::PeerRole::Caller => {
-                    if endpoint_addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }
-                        .parse().map_err(|e| format!("SRT bind: {e}"))?
+                    if !stream_bind_ip.trim().is_empty() {
+                        format!("{}:0", stream_bind_ip.trim())
+                            .parse()
+                            .map_err(|e| format!("stream.bind_ip: {e}"))?
+                    } else if endpoint_addr.is_ipv4() {
+                        "0.0.0.0:0".parse().map_err(|e| format!("SRT bind: {e}"))?
+                    } else {
+                        "[::]:0".parse().map_err(|e| format!("SRT bind: {e}"))?
+                    }
                 }
                 crate::transport_srt::PeerRole::Listener => endpoint_addr,
                 crate::transport_srt::PeerRole::Rendezvous =>
@@ -1030,7 +1057,33 @@ impl SrtStreamSink {
                                   passphrase: &str, timeout: Duration) -> R<Self> {
         let connection = SrtConnection::from_endpoint(endpoint, timeout)?;
         let link = connection.open(passphrase)?;
-        let policy = crate::streaming_outputs::ReconnectPolicy::new(None, 100, 2.0, None, 0.0)?;
+        let policy = if let Ok(reg) = crate::engine_cli::runtime_settings() {
+            use disc_library::settings_registry::Origin;
+            let explicit = |k: &str| {
+                reg.get_with_origin(k).is_ok_and(|(_, o)| {
+                    matches!(o, Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession)
+                })
+            };
+            if explicit("stream.auto_reconnect")
+                || explicit("stream.reconnect_delay_sec")
+                || explicit("stream.reconnect_max_retries")
+            {
+                let auto = reg.get_bool("stream.auto_reconnect").unwrap_or(true);
+                let delay_ms = (reg.get_int("stream.reconnect_delay_sec").unwrap_or(2).max(1) as u64)
+                    .saturating_mul(1_000);
+                let max_retries = if !auto {
+                    Some(0u32)
+                } else {
+                    let r = reg.get_int("stream.reconnect_max_retries").unwrap_or(20).max(0);
+                    (r > 0).then_some(r as u32)
+                };
+                crate::streaming_outputs::ReconnectPolicy::new(max_retries, delay_ms, 2.0, None, 0.0)?
+            } else {
+                crate::streaming_outputs::ReconnectPolicy::new(None, 100, 2.0, None, 0.0)?
+            }
+        } else {
+            crate::streaming_outputs::ReconnectPolicy::new(None, 100, 2.0, None, 0.0)?
+        };
         Ok(Self {
             link: Some(link),
             connection,
@@ -1150,12 +1203,21 @@ impl PacketSink for SrtStreamSink {
 /// Ingest encoded packets from a peer into the studio's packet path.
 pub struct SrtStreamSource {
     link: Option<crate::stream::LiveLink>,
+    pending_accept: Option<std::sync::mpsc::Receiver<R<crate::stream::LiveLink>>>,
+    accept_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     role: crate::transport_srt::PeerRole,
     bind: std::net::SocketAddr,
     peer: Option<std::net::SocketAddr>,
     passphrase: String,
     timeout: Duration,
     generation: u64,
+}
+
+impl Drop for SrtStreamSource {
+    fn drop(&mut self) {
+        self.accept_stop
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl SrtStreamSource {
@@ -1165,11 +1227,124 @@ impl SrtStreamSource {
         let (config, configured_timeout) = configured_srt_transport()?;
         let link = crate::stream::LiveLink::open(role, bind, peer, passphrase, config,
             timeout.max(configured_timeout))?;
-        Ok(Self { link: Some(link), role, bind, peer, passphrase: passphrase.to_owned(), timeout,
-            generation: 0 })
+        Ok(Self {
+            link: Some(link),
+            pending_accept: None,
+            accept_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            role,
+            bind,
+            peer,
+            passphrase: passphrase.to_owned(),
+            timeout,
+            generation: 0,
+        })
+    }
+
+    /// Bind an SRT listener socket immediately so callers can connect at once,
+    /// then wait for the caller's SRT handshake (interruptible via `stop`) and
+    /// complete PBKDF2 passphrase negotiation before starting media capture.
+    pub fn open_listener_until_stopped(
+        bind: std::net::SocketAddr,
+        passphrase: &str,
+        timeout: Duration,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> R<Self> {
+        let (config, configured_timeout) = configured_srt_transport()?;
+        let effective_timeout = timeout.max(configured_timeout).max(Duration::from_secs(30));
+        let mut socket = crate::stream::LiveLink::bind_socket(
+            crate::transport_srt::PeerRole::Listener,
+            bind,
+            None,
+            passphrase,
+            config,
+        )?;
+        socket.accept_until_stopped(stop)?;
+        socket.negotiate_passphrase(passphrase, effective_timeout)?;
+        let link = crate::stream::LiveLink::from_established_socket(socket);
+        Ok(Self {
+            link: Some(link),
+            pending_accept: None,
+            accept_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            role: crate::transport_srt::PeerRole::Listener,
+            bind,
+            peer: None,
+            passphrase: passphrase.to_owned(),
+            timeout: effective_timeout,
+            generation: 0,
+        })
+    }
+
+    pub fn open_listener_async(
+        bind: std::net::SocketAddr,
+        passphrase: &str,
+        timeout: Duration,
+    ) -> R<Self> {
+        let (config, configured_timeout) = configured_srt_transport()?;
+        let effective_timeout = timeout.max(configured_timeout).max(Duration::from_secs(20));
+        let socket = crate::stream::LiveLink::bind_socket(
+            crate::transport_srt::PeerRole::Listener,
+            bind,
+            None,
+            passphrase,
+            config.clone(),
+        )?;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_worker = stop.clone();
+        let pass_owned = passphrase.to_owned();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("srt-listener-accept".into())
+            .spawn(move || {
+                let mut sock = socket;
+                match sock.accept_until_stopped(&stop_worker) {
+                    Ok(_) => {
+                        let res = sock
+                            .negotiate_passphrase(&pass_owned, effective_timeout)
+                            .map(|()| crate::stream::LiveLink::from_established_socket(sock));
+                        let _ = tx.send(res);
+                    }
+                    Err(e) if e == "listener stopped" => {}
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn SRT listener accept: {e}"))?;
+        Ok(Self {
+            link: None,
+            pending_accept: Some(rx),
+            accept_stop: stop,
+            role: crate::transport_srt::PeerRole::Listener,
+            bind,
+            peer: None,
+            passphrase: passphrase.to_owned(),
+            timeout: effective_timeout,
+            generation: 0,
+        })
     }
 
     pub fn receive(&mut self, wait: Duration) -> R<Vec<Packet>> {
+        if self.link.is_none() {
+            if let Some(rx) = &self.pending_accept {
+                match rx.try_recv() {
+                    Ok(Ok(established)) => {
+                        self.pending_accept = None;
+                        self.link = Some(established);
+                    }
+                    Ok(Err(err)) => {
+                        self.pending_accept = None;
+                        return Err(err);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        return Ok(Vec::new());
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.pending_accept = None;
+                        return Err("SRT listener accept terminated".into());
+                    }
+                }
+            }
+        }
         if self.link.as_ref().is_some_and(|link| link.peer_is_idle()) {
             self.reconnect()?;
         }
@@ -1186,9 +1361,22 @@ impl SrtStreamSource {
     pub fn reconnect(&mut self) -> R<()> {
         let (config, configured_timeout) = configured_srt_transport()?;
         self.link.take();
-        self.link = Some(crate::stream::LiveLink::open(self.role, self.bind, self.peer,
-            &self.passphrase, config, self.timeout.max(configured_timeout))?);
-        self.generation = self.generation.wrapping_add(1);
+        let next_gen = self.generation.wrapping_add(1);
+        if self.role == crate::transport_srt::PeerRole::Listener {
+            let mut reopened = Self::open_listener_async(self.bind, &self.passphrase, self.timeout)?;
+            reopened.generation = next_gen;
+            *self = reopened;
+        } else {
+            self.link = Some(crate::stream::LiveLink::open(
+                self.role,
+                self.bind,
+                self.peer,
+                &self.passphrase,
+                config,
+                self.timeout.max(configured_timeout),
+            )?);
+            self.generation = next_gen;
+        }
         Ok(())
     }
 

@@ -24,14 +24,13 @@ pub struct LiveLink {
 }
 
 impl LiveLink {
-    pub fn open(
+    pub fn bind_socket(
         role: PeerRole,
         bind: SocketAddr,
         peer: Option<SocketAddr>,
         passphrase: &str,
         config: TransportConfig,
-        timeout: Duration,
-    ) -> Result<Self, String> {
+    ) -> Result<SocketLink, String> {
         if passphrase.is_empty() {
             return Err("live link requires a passphrase".into());
         }
@@ -49,14 +48,38 @@ impl LiveLink {
         if let Some(peer) = peer {
             options = options.with_peer(peer);
         }
-        let mut socket = if role == PeerRole::Caller {
-            SocketLink::connect(options, config)?
+        if role == PeerRole::Caller {
+            SocketLink::connect(options, config)
         } else {
-            SocketLink::bind(options, config)?
-        };
-        socket.handshake(timeout)?;
-        socket.negotiate_passphrase(passphrase, timeout)?;
+            SocketLink::bind(options, config)
+        }
+    }
+
+    pub fn from_established_socket(socket: SocketLink) -> Self {
+        Self { socket }
+    }
+
+    pub fn from_bound_socket(
+        mut socket: SocketLink,
+        passphrase: &str,
+        handshake_timeout: Duration,
+        proof_timeout: Duration,
+    ) -> Result<Self, String> {
+        socket.handshake(handshake_timeout)?;
+        socket.negotiate_passphrase(passphrase, proof_timeout)?;
         Ok(Self { socket })
+    }
+
+    pub fn open(
+        role: PeerRole,
+        bind: SocketAddr,
+        peer: Option<SocketAddr>,
+        passphrase: &str,
+        config: TransportConfig,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let socket = Self::bind_socket(role, bind, peer, passphrase, config)?;
+        Self::from_bound_socket(socket, passphrase, timeout, timeout)
     }
 
     pub fn send(&mut self, packet: &LivePacket) -> Result<usize, String> {

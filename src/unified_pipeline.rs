@@ -291,6 +291,27 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     };
     let allow_encoded = request.soundtrack == SoundtrackSource::Auto
         && !request.audio_adjustment_explicit && request.loudness == -23.0;
+    let runtime_reg = crate::engine_cli::runtime_settings().ok();
+    let preferred_langs = parse_preferred_language_codes(
+        runtime_reg
+            .as_ref()
+            .and_then(|r| r.get_text("disc.preferred_languages").ok())
+            .as_deref()
+            .unwrap_or("eng"),
+    );
+    let multi_lang_audio = runtime_reg
+        .as_ref()
+        .and_then(|r| r.get_bool("disc.multi_language_audio").ok())
+        .unwrap_or(true);
+    let keep_subtitles = runtime_reg
+        .as_ref()
+        .and_then(|r| r.get_bool("disc.keep_subtitles").ok())
+        .unwrap_or(true);
+    let subtitle_mode = runtime_reg
+        .as_ref()
+        .and_then(|r| r.get_text("disc.subtitle_mode").ok())
+        .unwrap_or_else(|| "embedded".to_owned());
+
     let mut preserved_matroska = Vec::new();
     let clip = if fallback {
         match crate::footage::read(&request.source) {
@@ -299,24 +320,29 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
                 && error.contains("Unsupported AAC ") => {
                 preserved_matroska = crate::legacy_footage::matroska_compressed_audio(&request.source)?
                     .ok_or(error)?;
-                preserved_matroska.sort_by_key(|track| track.spec.language_iso639_2 != *b"eng");
+                preserved_matroska.sort_by_key(|track| {
+                    language_rank(&track.spec.language_iso639_2, &preferred_langs)
+                });
+                if !multi_lang_audio && preserved_matroska.len() > 1 {
+                    preserved_matroska.truncate(1);
+                }
                 Some(crate::footage::read_picture_only(&request.source)?)
             }
             Err(error) => return Err(error),
         }
     } else { None };
     let mut preserved = Vec::new();
-    let soundtracks = match (&request.soundtrack, &clip) {
+    let mut soundtracks = match (&request.soundtrack, &clip) {
         (SoundtrackSource::None, _) => Vec::new(),
         (SoundtrackSource::Wave(path), _) => vec![audio_mastering::read_wave(path)?],
         (_, Some(clip)) if !clip.audio.is_empty() => {
             let mut tracks = clip.audio.clone();
-            tracks.sort_by_key(|track| if track.language == *b"eng" { 0 } else { 1 });
+            tracks.sort_by_key(|track| language_rank(&track.language, &preferred_langs));
             tracks
         }
         (SoundtrackSource::FromSource, Some(_)) => return Err("The source has no soundtrack to deliver".into()),
         (SoundtrackSource::Auto, Some(_)) => Vec::new(),
-        (_, None) => match read_soundtracks(request, kind) {
+        (_, None) => match read_soundtracks(request, kind, &preferred_langs) {
             Ok(tracks) => tracks,
             Err(error) if kind == SourceKind::Mp4
                 && allow_encoded
@@ -331,12 +357,18 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
                     || track.media_start >= track.sample_durations.iter().map(|&n| u64::from(n)).sum()) {
                     return Err(error);
                 }
-                preserved.sort_by_key(|track| track.language != *b"eng");
+                preserved.sort_by_key(|track| language_rank(&track.language, &preferred_langs));
+                if !multi_lang_audio && preserved.len() > 1 {
+                    preserved.truncate(1);
+                }
                 Vec::new()
             }
             Err(error) => return Err(error),
         },
     };
+    if !multi_lang_audio && soundtracks.len() > 1 {
+        soundtracks.truncate(1);
+    }
     let channels = soundtracks.first().map(|t| t.channels as u32)
         .or_else(|| preserved.first().map(|t| u32::from(t.channels)))
         .or_else(|| preserved_matroska.first().map(|t| u32::from(t.spec.channels))).unwrap_or(0);
@@ -416,6 +448,9 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     let video_bytes = delivery.video_bytes;
     let audio_bytes = delivery.audio_bytes;
     let container = delivery.recorder.finish()?;
+    if keep_subtitles && matches!(subtitle_mode.as_str(), "sidecar_srt" | "all") {
+        deliver_subtitle_sidecar(&request.source, kind, &delivery.output);
+    }
 
     report(follower, Stage::Verify, 0, 0, "Checking the delivered file");
     verify_clean(&delivery.output)?;
@@ -1269,8 +1304,83 @@ fn source_transfer(source: &Profile) -> Option<TransferFunction> {
 // The soundtrack
 // ---------------------------------------------------------------------------
 
+fn parse_preferred_language_codes(raw: &str) -> Vec<[u8; 3]> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ';', ' ']) {
+        let trimmed = part.trim().to_ascii_lowercase();
+        let code: Option<[u8; 3]> = match trimmed.as_str() {
+            "en" | "eng" | "english" => Some(*b"eng"),
+            "es" | "spa" | "spanish" => Some(*b"spa"),
+            "fr" | "fra" | "fre" | "french" => Some(*b"fra"),
+            "de" | "deu" | "ger" | "german" => Some(*b"deu"),
+            "ja" | "jpn" | "japanese" => Some(*b"jpn"),
+            "it" | "ita" | "italian" => Some(*b"ita"),
+            "pt" | "por" | "portuguese" => Some(*b"por"),
+            s if s.len() == 3 && s.bytes().all(|b| b.is_ascii_lowercase()) => {
+                let b = s.as_bytes();
+                Some([b[0], b[1], b[2]])
+            }
+            _ => None,
+        };
+        if let Some(c) = code {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(*b"eng");
+    }
+    out
+}
+
+fn language_rank(code: &[u8; 3], preferred: &[[u8; 3]]) -> usize {
+    let lower = [
+        code[0].to_ascii_lowercase(),
+        code[1].to_ascii_lowercase(),
+        code[2].to_ascii_lowercase(),
+    ];
+    preferred
+        .iter()
+        .position(|p| *p == lower)
+        .unwrap_or(preferred.len())
+}
+
+fn deliver_subtitle_sidecar(source: &Path, kind: SourceKind, output: &Path) {
+    let sidecar_in = source.with_extension("srt");
+    let mut cues = Vec::new();
+    if let Ok(raw_srt) = std::fs::read_to_string(&sidecar_in) {
+        if let Ok(parsed) = crate::subtitles_chapters::srt_parse(&raw_srt) {
+            cues = parsed;
+        }
+    } else if kind == SourceKind::ProgramStream {
+        if let Ok(bytes) = std::fs::read(source) {
+            for (idx, pkt) in crate::subtitles_chapters::scan_subpicture_pes(&bytes)
+                .into_iter()
+                .enumerate()
+            {
+                let start_ms = pkt.pts_ms.unwrap_or((idx as u64) * 2_000);
+                cues.push(crate::subtitles_chapters::Cue {
+                    start_ms,
+                    end_ms: start_ms + 1_800,
+                    text: format!("Subpicture cue {}", idx + 1),
+                });
+            }
+        }
+    }
+    if !cues.is_empty() {
+        let rendered = crate::subtitles_chapters::srt_render(&cues);
+        let sidecar_out = output.with_extension("srt");
+        let _ = std::fs::write(sidecar_out, rendered);
+    }
+}
+
 /// Read the soundtrack the delivery carries.
-fn read_soundtracks(request: &Request, kind: SourceKind) -> R<Vec<Soundtrack>> {
+fn read_soundtracks(
+    request: &Request,
+    kind: SourceKind,
+    preferred_langs: &[[u8; 3]],
+) -> R<Vec<Soundtrack>> {
     match &request.soundtrack {
         SoundtrackSource::None => Ok(Vec::new()),
         SoundtrackSource::Wave(path) => Ok(vec![audio_mastering::read_wave(path)?]),
@@ -1297,7 +1407,7 @@ fn read_soundtracks(request: &Request, kind: SourceKind) -> R<Vec<Soundtrack>> {
                     }
                     tracks.push(track);
                 }
-                tracks.sort_by_key(|track| track.language != *b"eng");
+                tracks.sort_by_key(|track| language_rank(&track.language, preferred_langs));
                 Ok(tracks)
             }
             SourceKind::Mp4 => {
@@ -1321,7 +1431,7 @@ fn read_soundtracks(request: &Request, kind: SourceKind) -> R<Vec<Soundtrack>> {
                     return if request.soundtrack == SoundtrackSource::Auto { Ok(Vec::new()) }
                         else { Err("The source has no soundtrack to deliver".into()) };
                 }
-                tracks.sort_by_key(|track| if track.language == *b"eng" { 0 } else { 1 });
+                tracks.sort_by_key(|track| language_rank(&track.language, preferred_langs));
                 Ok(tracks)
             }
             _ if request.soundtrack == SoundtrackSource::Auto => Ok(Vec::new()),

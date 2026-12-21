@@ -27,7 +27,8 @@ mod dazzle_drive_widgets;
 #[allow(dead_code)] mod dazzle_series_widgets;
 mod command;
 mod content_match;
-#[allow(dead_code)] mod crash_safe_mp4;
+mod crash_safe_mp4;
+mod container_recording;
 mod dazzle_queue_widgets;
 #[allow(dead_code)] mod dazzle_restore_widgets;
 #[allow(dead_code)] mod disc_optical;
@@ -107,7 +108,7 @@ mod dazzle_viewport;
 mod queue;
 #[allow(dead_code)] mod serve_controls;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, settings_registry, transport_srt};
-use disc_library::{streaming_outputs, dazzle_studio_mixer_widgets, scene_transitions, timeline_edl, multicam_sync, quality_guard};
+use disc_library::{streaming_outputs, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
 use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, render_queue};
 mod ui;
 #[cfg(test)]
@@ -171,6 +172,10 @@ fn main() {
     }
     if a.get(1).is_some_and(|s| s == "--smart-crop") {
         println!("{}", smart_crop::cli(&a).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--output-audit") {
+        println!("{}", output_audit::cli(&a).unwrap_or_default());
         return;
     }
     if a.get(1).is_some_and(|s| s == "--subtitles" || s == "--render" || s == "--chapters" || s == "--cc") {

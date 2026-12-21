@@ -1758,6 +1758,74 @@ impl RealH264Encoder {
         self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr)
     }
 
+    /// Code a non-reference all-`P_Skip` duplicate of the latest reference
+    /// picture so CFR captures can hold a frame across missed intervals without
+    /// re-running motion estimation or pixel conversion.
+    pub fn encode_duplicate_frame(&mut self, pts_us: u64) -> Option<CompressedFrame> {
+        if !self.has_ref {
+            return None;
+        }
+        let qp = self.rate_ctrl.select_qp(false);
+        let qp_delta = i32::from(qp) - 26;
+        let total_mbs = self.mb_w * self.mb_h;
+        let raw_yuv_bytes = self.recon_y.len() + self.recon_u.len() + self.recon_v.len();
+
+        let mut bw = BitWriter::new();
+        bw.write_ue(0); // first_mb_in_slice
+        bw.write_ue(5); // slice_type = P (all P)
+        bw.write_ue(0); // pic_parameter_set_id
+        bw.write_bits(self.frame_num & 0x0F, 4); // frame_num (non-ref keeps next ref's frame_num)
+        bw.write_bits((self.poc_lsb() & 0xFF) as u32, 8); // pic_order_cnt_lsb
+        bw.write_bit(false); // num_ref_idx_active_override_flag = 0 (ref 0 = latest anchor)
+        bw.write_bit(false); // ref_pic_list_modification_flag_l0
+        if self.config.use_cabac {
+            bw.write_ue(0); // cabac_init_idc = 0
+        }
+        bw.write_se(qp_delta); // slice_qp_delta
+        bw.write_ue(0); // disable_deblocking_filter_idc = 0
+        bw.write_se(0); // slice_alpha_c0_offset_div2
+        bw.write_se(0); // slice_beta_offset_div2
+
+        if self.config.use_cabac {
+            bw.write_cabac_align_one_bits();
+            let mut cabac = CabacEncoder::new();
+            let mut ctx = init_cabac_contexts(CabacSliceType::P, qp);
+            for idx in 0..total_mbs {
+                cabac.encode_mb_skip_flag(&mut ctx, CabacSliceType::P, false, false, true);
+                cabac.encode_terminate(u8::from(idx + 1 == total_mbs));
+            }
+            for byte in cabac.into_bytes() {
+                bw.write_bits(u32::from(byte), 8);
+            }
+        } else {
+            bw.write_ue(total_mbs as u32); // mb_skip_run
+            bw.write_rbsp_trailing_bits();
+        }
+
+        let nal = rbsp_to_ebsp(0x01, &bw.into_bytes());
+        let mut avcc_sample = Vec::with_capacity(4 + nal.len());
+        avcc_sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        avcc_sample.extend_from_slice(&nal);
+
+        self.frame_count = self.frame_count.wrapping_add(1);
+        self.frames_since_idr = self.frames_since_idr.saturating_add(1);
+        self.rate_ctrl.update_after_frame((avcc_sample.len() as u64) * 8);
+        let composition_offset_frames = self.composition_offset();
+        self.pictures_coded = self.pictures_coded.wrapping_add(1);
+
+        Some(CompressedFrame {
+            avcc_sample,
+            keyframe: false,
+            qp_used: qp,
+            pts_us,
+            skipped_macroblocks: total_mbs,
+            intra_macroblocks: 0,
+            inter_macroblocks: 0,
+            raw_yuv_bytes,
+            composition_offset_frames,
+        })
+    }
+
     /// True when the picture that is about to be coded starts a new sequence.
     fn picture_is_idr(&self, y: &[u8], force_keyframe: bool) -> bool {
         let temporal_mad = self.compute_temporal_mad(y);

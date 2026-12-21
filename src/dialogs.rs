@@ -597,6 +597,30 @@ impl App {
         if self.page == Page::Operations {self.operation.input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Settings {
+            if let Some((active_key, draft)) = self.settings_editing.as_mut() {
+                let is_search = active_key == "@search";
+                for ch in s.chars() {
+                    if self.all && (ch == '\u{8}' || !ch.is_control()) {
+                        draft.clear();
+                        self.all = false;
+                    }
+                    if ch == '\u{8}' {
+                        draft.pop();
+                    } else if ch == '\r' || ch == '\n' {
+                        if let Err(error) = self.commit_studio_json_edit() {
+                            self.status = error;
+                        }
+                        return;
+                    } else if !ch.is_control() {
+                        draft.push(ch);
+                    }
+                }
+                if is_search {
+                    self.settings_search = draft.clone();
+                    self.settings_page = 0;
+                }
+                return;
+            }
             if let Some((_, draft)) = self.accelerator_editing.as_mut() {
                 for ch in s.chars() {
                     if self.all && (ch == '\u{8}' || !ch.is_control()) {
@@ -743,6 +767,7 @@ impl App {
     }
     fn apply(&mut self) -> R<()> {
         self.commit_accelerator_edit()?;
+        self.commit_studio_json_edit()?;
         if self.locked("apply") || self.mcp.busy() {
             return Err("Settings unlock when all jobs finish or stop.".into());
         }
@@ -773,6 +798,7 @@ impl App {
         }
         fs::create_dir_all(home()).msg()?;
         save(&home().join("settings"), &self.edit.data())?;
+        crate::engine_cli::save_runtime_settings(&self.studio_settings)?;
         crate::accelerator::configure(
             &accelerator.accelerator,
             accelerator.accelerator_tile,
@@ -809,7 +835,10 @@ impl App {
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
     fn action(&mut self, key: &str) -> R<()> {
-        if key == "reset" { self.accelerator_editing = None; }
+        if key == "reset" {
+            self.accelerator_editing = None;
+            self.settings_editing = None;
+        }
         if key == "operations_page" || key.starts_with("op:") {return self.operation_action(key)}
         if let Some(res) = self.handle_advanced_action(key) {
             return res;
@@ -817,6 +846,12 @@ impl App {
         self.focus = usize::MAX;
         if self.locked(key) {
             return Err("Settings unlock when all jobs finish or stop.".into());
+        }
+        if let Some(res) = self.handle_settings_studio_json_action(key) {
+            return res;
+        }
+        if let Some(res) = self.handle_pro_studio_action(key) {
+            return res;
         }
         if let Some(action)=key.strip_prefix("lib:"){
             if let Err(e)=self.library_action(action){self.lib.note=e.clone();return Err(e)}
@@ -893,9 +928,20 @@ impl App {
                 clip(self.win, Some(&self.mcp.key));
                 self.peer_status = "Harness token copied to clipboard.".into()
             }
+            "nav_home" => {
+                self.cap_editing.clear();
+                self.settings_editing = None;
+                self.page = Page::Main;
+            }
             "destination" => self.open(self.cfg.dest.clone().into())?,
             "settings_page" => {
                 self.cap_editing.clear();
+                if self.settings_editing.is_none() {
+                    if let Ok(reg) = crate::engine_cli::runtime_settings() {
+                        self.studio_settings = reg;
+                        self.refresh_settings_validation();
+                    }
+                }
                 self.page = Page::Settings;
             }
             "capture_page" => {
@@ -992,11 +1038,33 @@ impl App {
             }
             "capmode:basic" => {
                 self.edit.extra.capture_mode = "basic".into();
+                self.studio_settings.set_mode(crate::settings_registry::Mode::Basic);
+                self.capture_studio
+                    .set_mode(crate::dazzle_capture_studio_widgets::ProductMode::Basic);
+                self.stream_deck
+                    .set_mode(crate::dazzle_capture_studio_widgets::ProductMode::Basic);
+                let _ = crate::engine_cli::save_runtime_settings(&self.studio_settings);
+                let _ = self.mcp.studio_set_mode("basic");
+                self.refresh_settings_validation();
                 self.cap_editing.clear();
+                self.status = "Basic Mode active — streamlined disc intake and standard MP4 capture.".into();
             }
             "capmode:professional" => {
                 self.edit.extra.capture_mode = "professional".into();
+                self.studio_settings.set_mode(crate::settings_registry::Mode::Professional);
+                self.capture_studio
+                    .set_mode(crate::dazzle_capture_studio_widgets::ProductMode::Professional);
+                self.stream_deck
+                    .set_mode(crate::dazzle_capture_studio_widgets::ProductMode::Professional);
+                let _ = crate::engine_cli::save_runtime_settings(&self.studio_settings);
+                let _ = self.mcp.studio_set_mode("professional");
+                self.refresh_settings_validation();
                 self.cap_editing.clear();
+                if self.page == Page::Main {
+                    self.cap_sources = crate::capture::list_sources();
+                    self.page = Page::Capture;
+                }
+                self.status = "Professional Mode active — full multi-pane studio workspace (Hybrid MP4 default).".into();
             }
             "capautorec" => {
                 self.edit.extra.capture_auto_record = !self.edit.extra.capture_auto_record;
@@ -1017,7 +1085,26 @@ impl App {
             "capcodec:av1" => self.edit.extra.capture_codec = "av1".into(),
             "captiming:cfr" => self.edit.extra.capture_timing = "cfr".into(),
             "captiming:vfr" => self.edit.extra.capture_timing = "vfr".into(),
-            "capcontainer:mp4" => self.edit.extra.capture_container = "mp4".into(),
+            "capcontainer:mp4" => {
+                // Cycle operational recording containers in Basic Capture (MP4 default -> MKV -> MOV -> TS -> Hybrid MP4)
+                // or keep studio_settings + edit.extra.capture_container in sync.
+                let cur = self
+                    .studio_settings
+                    .get_text("output.container")
+                    .unwrap_or_else(|_| "mp4".into());
+                let ring = ["mp4", "mkv", "mov", "ts", "hybrid_mp4"];
+                let pos = ring.iter().position(|c| *c == cur).unwrap_or(0);
+                let next = ring[(pos + 1) % ring.len()];
+                self.edit.extra.capture_container = next.into();
+                self.apply_studio_json_setting("output.container", next)?;
+            }
+            k if k.starts_with("capcontainer:") => {
+                let target = &k["capcontainer:".len()..];
+                if let Some(parsed) = crate::container_recording::RecordingContainer::parse(target) {
+                    self.edit.extra.capture_container = parsed.key().into();
+                    self.apply_studio_json_setting("output.container", parsed.key())?;
+                }
+            }
             k if k.starts_with("capedit:") => {
                 self.cap_editing = k["capedit:".len()..].into();
             }
@@ -1063,20 +1150,46 @@ impl App {
             }
             "capture_toggle" => {
                 if self.capture.is_some() {
-                    self.stop_real_capture();
+                    if self
+                        .studio_settings
+                        .get_bool("studio.confirm_record_stop")
+                        .unwrap_or(false)
+                        && !self.pro_confirm_stop_record
+                    {
+                        self.pro_confirm_stop_record = true;
+                        self.status =
+                            "Confirm stop recording: click Stop Recording again to finish.".into();
+                    } else {
+                        self.pro_confirm_stop_record = false;
+                        self.stop_real_capture();
+                    }
                 } else {
+                    self.pro_confirm_stop_record = false;
                     let out_dir = self.capture_output_dir();
                     fs::create_dir_all(&out_dir).msg()?;
                     let base_name = self.capture_base_name();
                     match self.cap_mode {
                         crate::capture::CaptureMode::Window => {
                             let mut settings = capture_engine_settings();
+                            let runtime_reg = crate::engine_cli::runtime_settings()?;
                             self.apply_capture_studio_to_engine_settings(&mut settings)?;
                             crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
-                            crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
+                            crate::screen_capture::settings::apply_studio(&mut settings, &runtime_reg)?;
                             crate::screen_capture::settings::apply_overrides(&mut settings);
                             settings.validate()?;
-                            let ext = "mp4";
+                            let active_container_str = if self.is_professional() {
+                                &settings.studio.container
+                            } else {
+                                &settings.basic.container
+                            };
+                            let resolved_container =
+                                crate::container_recording::RecordingContainer::parse(active_container_str)
+                                    .unwrap_or(if self.is_professional() {
+                                        crate::container_recording::RecordingContainer::HybridMp4
+                                    } else {
+                                        crate::container_recording::RecordingContainer::Mp4
+                                    });
+                            let ext = resolved_container.extension();
                             let candidate = out_dir.join(format!("{base_name}.{ext}"));
                             let out_file = if candidate.exists() {
                                 out_dir.join(format!("{base_name}-{}.{ext}", id()))
@@ -1104,12 +1217,14 @@ impl App {
                                 crate::screen_capture::engine::EngineMode::Basic,
                             );
                             let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
-                            let handle = crate::capture::start_capture_with(
+                            let handle = crate::capture::start_capture_with_container(
                                 &src,
                                 out_file,
                                 video,
                                 audio,
                                 cfr,
+                                resolved_container,
+                                Some(&runtime_reg),
                             )?;
                             self.capture = Some(crate::capture::ActiveCapture::Window(handle));
                             if !self.capture_studio.recording() {
@@ -1236,15 +1351,41 @@ impl App {
             }
             "cs_record" => {
                 if self.capture.is_some() || self.capture_studio.recording() {
-                    self.stop_real_capture();
-                } else if let Err(e) = self.start_real_studio_capture() {
-                    self.status = format!("Capture error: {e}");
+                    if self
+                        .studio_settings
+                        .get_bool("studio.confirm_record_stop")
+                        .unwrap_or(false)
+                        && !self.pro_confirm_stop_record
+                    {
+                        self.pro_confirm_stop_record = true;
+                        self.status =
+                            "Confirm stop recording: click Stop Recording again to finish.".into();
+                    } else {
+                        self.pro_confirm_stop_record = false;
+                        self.stop_real_capture();
+                    }
+                } else {
+                    self.pro_confirm_stop_record = false;
+                    if let Err(e) = self.start_real_studio_capture() {
+                        self.status = format!("Capture error: {e}");
+                    }
                 }
             }
             "cs_stream" => {
                 if self.mcp.studio_streaming() || self.capture_studio.streaming() {
+                    self.pro_confirm_stream = false;
                     self.stop_real_stream();
+                } else if self
+                    .studio_settings
+                    .get_bool("studio.confirm_stream_start")
+                    .unwrap_or(false)
+                    && !self.pro_confirm_stream
+                {
+                    self.pro_confirm_stream = true;
+                    self.status =
+                        "Confirm stream start: click Start Streaming again to go live.".into();
                 } else {
+                    self.pro_confirm_stream = false;
                     self.start_real_stream();
                 }
             }
@@ -1274,6 +1415,13 @@ impl App {
                 match crate::dazzle_capture_studio_widgets::SceneTransition::parse(name) {
                     Some(transition) => match self.capture_studio.set_transition(transition) {
                         Ok(()) => {
+                            let _ = self.studio_settings.set_user(
+                                "video.transition_kind",
+                                crate::settings_registry::SettingValue::Text(
+                                    transition.label().to_owned(),
+                                ),
+                            );
+                            let _ = crate::engine_cli::save_runtime_settings(&self.studio_settings);
                             let _ = self.mcp.studio_apply_widget_settings(&self.capture_studio);
                             self.persist_capture_studio_widgets();
                             self.status = format!("Scenes switch with {}.", transition.label());

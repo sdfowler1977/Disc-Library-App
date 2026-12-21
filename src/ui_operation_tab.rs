@@ -1222,7 +1222,7 @@ impl App {
         }
         let x = 24;
         let width = w - 48;
-        c.panel(x, 88, width, h - 148, 16, PANEL, LINE);
+        c.panel(x, 64, width, h - 100, 6, PANEL, LINE);
         if self.operation.menu_open {
             if let Some(frame) = &self.operation.menu_frame {
                 let scale = (c.px(width - 48) as f64 / frame.width as f64)

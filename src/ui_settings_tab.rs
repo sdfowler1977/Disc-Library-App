@@ -1,12 +1,18 @@
 // The Settings tab: Live Config moved off the main page into its own tab.
-// Included inside ui.rs; matches the existing dark-slate PANEL/FIELD/CYAN/AMBER UI style.
+// Houses Settings overview (studio.json read/edit/validate/persist) plus complete
+// Broadcast & Output, Audio & Video, NLE & Color, Disc/Tape/Compute and Studio JSON
+// editors in one cohesive pro studio design language (zero blocky pill buttons).
+// Included inside ui.rs.
 impl App {
     fn start_settings_accelerator_probe(&mut self) {
         let requested = crate::accelerator::options().accelerator;
         let status = crate::dazzle_viewport::accelerator_status();
-        let pending_compute = status.get("reason").and_then(|v| v.as_str())
+        let pending_compute = status
+            .get("reason")
+            .and_then(|v| v.as_str())
             .is_some_and(|reason| reason.contains("probe pending"));
-        let pending_dsp = requested == "dsp" && status.get("unsigned").is_none_or(serde_json::Value::is_null);
+        let pending_dsp =
+            requested == "dsp" && status.get("unsigned").is_none_or(serde_json::Value::is_null);
         if (pending_compute || pending_dsp) && self.accel_probe_started.insert(requested.clone()) {
             std::thread::spawn(move || {
                 if requested == "dsp" {
@@ -17,6 +23,118 @@ impl App {
             });
         }
     }
+
+    fn settings_category_keys(&self, tab: usize) -> Vec<crate::settings_registry::SettingView> {
+        let filter = self.settings_search.trim().to_ascii_lowercase();
+        let cat = match tab {
+            1 => Some("broadcast_output"),
+            2 => Some("audio_video"),
+            3 => Some("nle_color"),
+            4 => Some("disc_tape_compute"),
+            _ => None,
+        };
+        let mut items: Vec<_> = self
+            .studio_settings
+            .describe()
+            .into_iter()
+            .filter(|v| {
+                if let Some(target_cat) = cat {
+                    if crate::settings_registry::setting_category(v.key) != target_cat {
+                        return false;
+                    }
+                }
+                if !filter.is_empty() {
+                    return v.key.to_ascii_lowercase().contains(&filter)
+                        || v.label.to_ascii_lowercase().contains(&filter);
+                }
+                true
+            })
+            .collect();
+        // Prioritize primary human-facing controls at the top of each category.
+        items.sort_by_key(|v| match tab {
+            1 => {
+                if v.key.starts_with("output.") { 0 }
+                else if v.key.starts_with("stream.") { 1 }
+                else if v.key.starts_with("studio.") || v.key.starts_with("pro.") { 2 }
+                else if v.key.starts_with("hotkeys.") || v.key.starts_with("automation.") { 3 }
+                else if v.key == crate::settings_registry::MODE_KEY { 4 }
+                else { 5 }
+            }
+            2 => {
+                if v.key.starts_with("video.") { 0 } else { 1 }
+            }
+            3 => {
+                if v.key.starts_with("nle.") { 0 } else { 1 }
+            }
+            4 => {
+                if v.key.starts_with("disc.") { 0 }
+                else if v.key.starts_with("vhs.") { 1 }
+                else if v.key.starts_with("compute.") || v.key.starts_with("accelerator") { 2 }
+                else { 3 }
+            }
+            _ => 0,
+        });
+        items
+    }
+
+    fn apply_studio_json_setting(&mut self, key: &str, raw: &str) -> R<()> {
+        if self.locked("apply") {
+            return Err("Settings unlock when all jobs finish or stop.".into());
+        }
+        let descriptor = self
+            .studio_settings
+            .descriptor(key)
+            .ok_or_else(|| format!("Unknown setting {key:?}"))?
+            .clone();
+        let parsed = crate::settings_registry::parse_text_value(descriptor.kind, raw)?;
+        if parsed.as_float().is_some_and(|n| !n.is_finite()) {
+            return Err(format!("{key} requires a finite number"));
+        }
+        if key == crate::settings_registry::MODE_KEY {
+            let mode = parsed
+                .as_text()
+                .and_then(crate::settings_registry::Mode::parse)
+                .ok_or_else(|| "Mode must be basic or professional".to_owned())?;
+            self.studio_settings.set_mode(mode);
+            self.edit.extra.capture_mode = mode.key().to_owned();
+        } else {
+            self.studio_settings
+                .set_user(key, parsed)
+                .map_err(|e| e.to_string())?;
+        }
+        crate::engine_cli::save_runtime_settings(&self.studio_settings)?;
+        self.refresh_settings_validation();
+        self.status = format!("Setting updated: {key} = {raw}");
+        Ok(())
+    }
+
+    fn refresh_settings_validation(&mut self) {
+        let findings = self.studio_settings.audit();
+        if findings.is_empty() {
+            self.settings_validation = format!(
+                "Valid · {} keys · {} overrides",
+                self.studio_settings.descriptors().len(),
+                self.studio_settings.override_count()
+            );
+        } else {
+            self.settings_validation = format!("Invalid · {} findings", findings.len());
+        }
+    }
+
+    fn commit_studio_json_edit(&mut self) -> R<()> {
+        let Some((key, draft)) = self.settings_editing.take() else {
+            return Ok(());
+        };
+        if key == "@search" {
+            self.settings_search = draft;
+            self.settings_page = 0;
+            return Ok(());
+        }
+        let res = self.apply_studio_json_setting(&key, draft.trim());
+        self.all = false;
+        res
+    }
+
     fn draw_settings_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
         self.start_settings_accelerator_probe();
         let active = self.jobs.iter().filter(|j| j.active()).count();
@@ -26,34 +144,49 @@ impl App {
             let left: Vec<_> = a.lines().collect();
             let right: Vec<_> = b.lines().collect();
             left.iter().zip(&right).filter(|(x, y)| x != y).count()
-                + left.len().max(right.len()) - left.len().min(right.len())
+                + left.len().max(right.len())
+                - left.len().min(right.len())
         };
-        let top = 118;
-        let bottom = h - 56;
-        // Panels stop above the Reset/Export/Apply footer row.
-        let ph = bottom - 96 - top;
-        let lw = 552;
-        let rx = 24 + lw + 48;
-        let rw = w - rx - 24;
-        // Page header: title, the Professional button for the 18 hidden settings, and the
-        // pending-changes badge.
-        c.icon(33, top - 30, "controls", CYAN);
-        c.txt(57, top - 42, 240, "Settings", 21, true, WHITE);
-        self.btn(c, w - 164, top - 44, 140, 28, "operations_page", "Operations", 0);
-        self.btn(c, 230, top - 44, 152, 28, "adv:open", "Professional Mode", if self.adv_open { 2 } else { 0 });
+        let left = 18;
+        let full_w = w - left * 2;
+
+        // Clean integrated Settings header & category strip (no dangling Professional Mode pill).
+        let bar_y = 54;
+        c.icon(left + 10, bar_y + 15, "controls", CYAN);
+        c.txt(left + 28, bar_y + 3, 96, "Settings", 18, true, WHITE);
+
+        let tabs_x = left + 124;
+        let tabs_w = (full_w - 446).max(540);
+        self.seg_row(
+            c,
+            tabs_x,
+            bar_y + 2,
+            tabs_w,
+            26,
+            &[
+                ("cfg:tab:0", "Overview", self.settings_tab == 0),
+                ("cfg:tab:1", "Broadcast & Output", self.settings_tab == 1),
+                ("cfg:tab:2", "Audio & Video", self.settings_tab == 2),
+                ("cfg:tab:3", "NLE & Color", self.settings_tab == 3),
+                ("cfg:tab:4", "Disc, Tape & Compute", self.settings_tab == 4),
+                ("cfg:tab:5", "Studio JSON", self.settings_tab == 5),
+            ],
+        );
+
+        let badge_txt = if active > 0 {
+            "Settings locked".into()
+        } else if changes > 0 {
+            format!("{changes} pending")
+        } else {
+            "Settings saved".into()
+        };
         c.text(
-            390,
-            top - 40,
-            240,
-            25,
-            &if active > 0 {
-                "Settings locked".into()
-            } else if changes > 0 {
-                format!("{changes} changed")
-            } else {
-                "Settings saved".into()
-            },
-            14,
+            w - left - 310,
+            bar_y + 5,
+            152,
+            20,
+            &badge_txt,
+            12,
             true,
             if active > 0 {
                 CYAN
@@ -64,209 +197,760 @@ impl App {
             },
             2,
         );
-        // Output column: movie folder, resolution and video quality.
-        c.panel(24, top, lw, ph, 14, PANEL, LINE);
-        let x = 48;
-        let sw = lw - 48;
-        c.txt(x, top + 14, sw, "Output", 15, true, WHITE);
-        c.txt(x, top + 52, sw, design::MOVIE_FOLDER, 15, true, WHITE);
-        let hot = self.hit(c, x, top + 83, sw, 46, "dest");
-        c.panel(
-            x,
-            top + 83,
-            sw,
-            46,
-            9,
-            FIELD,
-            if hot { CYAN } else { 0x30485e },
-        );
-        c.icon(x + 22, top + 106, "folder", CYAN);
-        c.txt(
-            x + 45,
-            top + 94,
-            sw - 75,
-            if self.edit.dest.is_empty() {
-                "Choose local or network folder"
-            } else {
-                &self.edit.dest
-            },
-            14,
-            false,
-            if self.edit.dest.is_empty() {
-                CYAN
-            } else {
-                WHITE
-            },
-        );
-        c.icon(x + sw - 17, top + 106, "go", SOFT);
-        c.txt(x, top + 147, sw, design::RESOLUTION, 15, true, WHITE);
-        c.txt(x + 103, top + 147, sw - 103, "Higher resolution stays original", 13, false, SOFT);
-        for (i, (s, n)) in [("Source", 0), ("1080p", 1080), ("4K", 2160)]
-            .iter()
-            .enumerate()
-        {
-            self.btn(
-                c,
-                x + i as i32 * 115,
-                top + 178,
-                108,
-                38,
-                &format!("size{n}"),
-                s,
-                if self.edit.height == *n { 2 } else { 0 },
-            )
-        }
-        let q = self.edit.quality;
-        let text = if self.edit.remote && self.edit.ai != "@paired" {
-            "Video quality     /     Worker controlled".into()
-        } else {
-            format!(
-                "Video quality    /    {}    /    {}",
-                crate::quality::RATE_LABELS[q.rate_id],
-                crate::quality::TEXTURE_LABELS[q.texture_id]
-            )
-        };
         self.btn(
             c,
-            x,
-            top + 232,
-            sw,
-            34,
-            "quality",
-            &text,
-            if (!self.edit.remote || self.edit.ai == "@paired") && q != Default::default() {
+            w - left - 150,
+            bar_y + 2,
+            150,
+            26,
+            "adv:open",
+            "Professional Mode",
+            if self.adv_open { 2 } else { 0 },
+        );
+
+        let top = 90;
+        let footer_y = h - 72;
+        let ph = (footer_y - 10 - top).max(260);
+
+        if self.settings_tab == 0 {
+            // =================================================================
+            // TAB 0: OVERVIEW (Core Output, Picture Engine, Automation,
+            // Enhancement + studio.json Summary & Quick Edit)
+            // =================================================================
+            let gap = 12;
+            let lw = (full_w - gap) / 2;
+            let rx = left + lw + gap;
+            let rw = full_w - lw - gap;
+
+            // Left Dock: Output & Picture Engine
+            let lb = c.dock_pane(left, top, lw, ph, "OUTPUT & PICTURE ENGINE", "OVERVIEW", CYAN);
+            let x = left + 16;
+            let sw = lw - 32;
+
+            c.txt(x, lb + 10, sw, "Output", 13, true, SOFT);
+            c.txt(x, lb + 30, sw, design::MOVIE_FOLDER, 13, true, WHITE);
+            let hot = self.hit(c, x, lb + 50, sw, 38, "dest");
+            c.panel(
+                x,
+                lb + 50,
+                sw,
+                38,
+                4,
+                FIELD,
+                if hot { CYAN } else { LINE_HI },
+            );
+            c.icon(x + 18, lb + 69, "folder", CYAN);
+            c.txt(
+                x + 38,
+                lb + 60,
+                sw - 68,
+                if self.edit.dest.is_empty() {
+                    "Choose local or network folder"
+                } else {
+                    &self.edit.dest
+                },
+                13,
+                false,
+                if self.edit.dest.is_empty() { CYAN } else { WHITE },
+            );
+            c.icon(x + sw - 16, lb + 69, "go", SOFT);
+
+            c.txt(x, lb + 100, 120, design::RESOLUTION, 13, true, WHITE);
+            c.txt(x + 96, lb + 101, sw - 96, "Higher resolution stays original", 11, false, MUTED);
+            let res_y = lb + 120;
+            c.seg_track(x, res_y, sw, 30);
+            let res_choices = [("Source", 0), ("1080p", 1080), ("4K", 2160)];
+            for (i, (s, n)) in res_choices.iter().enumerate() {
+                let sx = x + (i as i32 * sw) / 3;
+                let nx = x + ((i as i32 + 1) * sw) / 3;
+                self.seg_btn(c, sx, res_y, nx - sx, 30, &format!("size{n}"), s, self.edit.height == *n, i == 0);
+            }
+
+            let q = self.edit.quality;
+            let text = if self.edit.remote && self.edit.ai != "@paired" {
+                "Video quality   ·   Worker controlled".into()
+            } else {
+                format!(
+                    "Video quality   ·   {}   ·   {}",
+                    crate::quality::RATE_LABELS[q.rate_id],
+                    crate::quality::TEXTURE_LABELS[q.texture_id]
+                )
+            };
+            self.btn(
+                c,
+                x,
+                lb + 162,
+                sw,
+                30,
+                "quality",
+                &text,
+                if (!self.edit.remote || self.edit.ai == "@paired") && q != Default::default() { 2 } else { 0 },
+            );
+
+            c.fill_rect(x, lb + 204, sw, 1, LINE);
+            c.txt(x, lb + 214, sw, "Picture accelerator", 13, true, WHITE);
+            let requested = self.edit.extra.accelerator.clone();
+            let choices = crate::dazzle_catalog_widgets::accelerator_choices();
+            let accel_y = lb + 236;
+            c.seg_track(x, accel_y, sw, 30);
+            let count = choices.len().max(1) as i32;
+            for (i, value) in choices.iter().enumerate() {
+                let label = if value == "auto" { "Auto".into() } else { value.to_uppercase() };
+                let sx = x + (i as i32 * sw) / count;
+                let nx = x + ((i as i32 + 1) * sw) / count;
+                self.seg_btn(c, sx, accel_y, nx - sx, 30, &format!("accel:{value}"), &label, requested == *value, i == 0);
+            }
+            let status = crate::dazzle_viewport::accelerator_status();
+            let actual = status.get("selected").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let reason = status.get("reason").and_then(|v| v.as_str()).unwrap_or("No probe result");
+            c.txt(x, lb + 274, sw, &format!("Current engine: {actual}"), 12, true, CYAN);
+            if let Some((key, value)) = self.edit.extra.invalid_policy_rows.first() {
+                c.txt(x, lb + 292, sw, &format!("Invalid saved {key} value {value:?}"), 11, true, AMBER);
+            } else {
+                c.txt(x, lb + 292, sw, reason, 11, false, MUTED);
+            }
+
+            let controls = [
+                ("Tile size", self.edit.extra.accelerator_tile.to_string(), "tile:less", "tile:more"),
+                ("Tile halo", self.edit.extra.accelerator_halo.to_string(), "halo:less", "halo:more"),
+                ("Frame budget", format!("{} ms", self.edit.extra.accelerator_budget_ms), "budget:less", "budget:more"),
+            ];
+            for (index, (label, value, less, more)) in controls.iter().enumerate() {
+                let y = lb + 318 + index as i32 * 34;
+                c.txt(x, y + 6, sw - 216, label, 12, true, WHITE);
+                let field = ["tile", "halo", "budget"][index];
+                let shown = self
+                    .accelerator_editing
+                    .as_ref()
+                    .filter(|(active, _)| *active == field)
+                    .map(|(_, draft)| draft.clone())
+                    .unwrap_or_else(|| value.clone());
+                let hot = self.hit(c, x + sw - 212, y, 120, 26, &format!("{field}:edit"));
+                let editing = self.accelerator_editing.as_ref().is_some_and(|(key, _)| *key == field);
+                c.panel(
+                    x + sw - 212,
+                    y,
+                    120,
+                    26,
+                    4,
+                    if editing && self.all { CYAN_DIM } else { FIELD },
+                    if hot || editing { CYAN } else { LINE },
+                );
+                c.txt(x + sw - 204, y + 5, 104, &shown, 12, true, WHITE);
+                self.btn(c, x + sw - 86, y, 40, 26, less, "−", 0);
+                self.btn(c, x + sw - 40, y, 40, 26, more, "+", 0);
+            }
+
+            // Right Top Dock: Automation & Enhancement
+            let top_rh = 276;
+            let rb1 = c.dock_pane(rx, top, rw, top_rh, "AUTOMATION & ENHANCEMENT", "", SOFT);
+            let x2 = rx + 16;
+            let sw2 = rw - 32;
+            c.txt(x2, rb1 + 6, sw2, "Automation", 12, true, SOFT);
+            self.toggle(c, x2, rb1 + 22, sw2, "auto", design::AUTO_START_ON_INSERT, self.edit.auto);
+            self.toggle(
+                c,
+                x2,
+                rb1 + 54,
+                sw2,
+                "eject",
+                if self.edit.queen { "Eject after saving" } else { design::EJECT_AFTER_READING },
+                self.edit.eject,
+            );
+            self.toggle(c, x2, rb1 + 86, sw2, "hw", "Prefer hardware encoding", self.edit.hw);
+
+            c.fill_rect(x2, rb1 + 122, sw2, 1, LINE);
+            c.txt(x2, rb1 + 130, sw2, "Enhancement", 12, true, WHITE);
+            let mode = if self.edit.queen {
+                3
+            } else if self.edit.remote {
                 2
             } else {
-                0
-            },
-        );
-        c.txt(x, top + 278, sw, "Picture accelerator", 15, true, WHITE);
-        let requested = self.edit.extra.accelerator.clone();
-        let choices = crate::dazzle_catalog_widgets::accelerator_choices();
-        for (i, value) in choices.iter().enumerate() {
-            let label = if value == "auto" { "Auto".into() } else { value.to_uppercase() };
-            self.btn(c, x + i as i32 * 94, top + 306, 88, 32,
-                &format!("accel:{value}"), &label, if requested == *value { 2 } else { 0 });
-        }
-        let status = crate::dazzle_viewport::accelerator_status();
-        let actual = status.get("selected").and_then(|v| v.as_str()).unwrap_or("unknown");
-        let reason = status.get("reason").and_then(|v| v.as_str()).unwrap_or("No probe result");
-        c.txt(x, top + 339, sw, &format!("Current engine: {actual}"), 13, true, SOFT);
-        if let Some((key, value)) = self.edit.extra.invalid_policy_rows.first() {
-            c.txt(x, top + 356, sw, &format!("Invalid saved {key} value {value:?}"), 12, true, AMBER);
-        } else {
-            c.txt(x, top + 356, sw, reason, 12, false, MUTED);
-        }
-        let controls = [
-            ("Tile size", self.edit.extra.accelerator_tile.to_string(), "tile:less", "tile:more"),
-            ("Tile halo", self.edit.extra.accelerator_halo.to_string(), "halo:less", "halo:more"),
-            ("Frame budget", format!("{} ms", self.edit.extra.accelerator_budget_ms), "budget:less", "budget:more"),
-        ];
-        for (index, (label, value, less, more)) in controls.iter().enumerate() {
-            let y = top + 375 + index as i32 * 29;
-            c.txt(x, y + 5, sw - 225, label, 13, true, WHITE);
-            let field = ["tile", "halo", "budget"][index];
-            let shown = self.accelerator_editing.as_ref()
-                .filter(|(active, _)| *active == field)
-                .map(|(_, draft)| draft.clone()).unwrap_or_else(|| value.clone());
-            let hot = self.hit(c, x + sw - 222, y, 112, 25, &format!("{field}:edit"));
-            let editing = self.accelerator_editing.as_ref().is_some_and(|(key, _)| *key == field);
-            c.panel(x + sw - 222, y, 112, 25, 5, if editing && self.all { 0x20516b } else { FIELD }, if hot || editing { CYAN } else { LINE });
-            c.txt(x + sw - 216, y + 4, 100, &shown, 13, true, WHITE);
-            self.btn(c, x + sw - 102, y, 44, 25, less, "−", 0);
-            self.btn(c, x + sw - 50, y, 44, 25, more, "+", 0);
-        }
-        // Automation and enhancement column.
-        c.panel(rx, top, rw, ph, 14, PANEL, LINE);
-        let x2 = rx + 24;
-        let sw2 = rw - 48;
-        c.txt(x2, top + 14, sw2, "Automation", 15, true, WHITE);
-        self.toggle(
-            c,
-            x2,
-            top + 48,
-            sw2,
-            "auto",
-            design::AUTO_START_ON_INSERT,
-            self.edit.auto,
-        );
-        self.toggle(
-            c,
-            x2,
-            top + 92,
-            sw2,
-            "eject",
-            if self.edit.queen {
-                "Eject after saving"
-            } else {
-                design::EJECT_AFTER_READING
-            },
-            self.edit.eject,
-        );
-        self.toggle(
-            c,
-            x2,
-            top + 136,
-            sw2,
-            "hw",
-            "Prefer hardware encoding",
-            self.edit.hw,
-        );
-        c.txt(x2, top + 196, sw2, "Enhancement", 15, true, WHITE);
-        let mode = if self.edit.queen {
-            3
-        } else if self.edit.remote {
-            2
-        } else {
-            self.edit.detail as usize
-        };
-        for (i, s) in ["Standard", "Adaptive", "AI worker", "AI DVD"]
-            .iter()
-            .enumerate()
-        {
+                self.edit.detail as usize
+            };
+            let mode_y = rb1 + 148;
+            c.seg_track(x2, mode_y, sw2, 28);
+            let mode_labels = ["Standard", "Adaptive", "AI worker", "AI DVD"];
+            for (i, s) in mode_labels.iter().enumerate() {
+                let sx = x2 + (i as i32 * sw2) / 4;
+                let nx = x2 + ((i as i32 + 1) * sw2) / 4;
+                self.seg_btn(c, sx, mode_y, nx - sx, 28, &format!("mode{i}"), s, mode == i, i == 0);
+            }
+            c.txt(
+                x2,
+                rb1 + 180,
+                sw2,
+                [
+                    "Resize without extra sharpening.",
+                    "Learn a detail filter from the current film.",
+                    "Uses your selected worker in Connections.",
+                    "DVD Play / configured AI",
+                ][mode],
+                11,
+                false,
+                MUTED,
+            );
+
+            c.txt(x2, rb1 + 198, sw2, "Grain handling", 12, true, WHITE);
+            let grain_y = rb1 + 216;
+            c.seg_track(x2, grain_y, sw2, 28);
+            for (i, (value, label)) in [("off", "Off"), ("remove", "Remove"), ("preserve", "Preserve"), ("synthesize", "Synthesize")].iter().enumerate() {
+                let sx = x2 + (i as i32 * sw2) / 4;
+                let nx = x2 + ((i as i32 + 1) * sw2) / 4;
+                self.seg_btn(
+                    c,
+                    sx,
+                    grain_y,
+                    nx - sx,
+                    28,
+                    &format!("grain:{value}"),
+                    label,
+                    self.edit.extra.denoise_grain_mode == *value,
+                    i == 0,
+                );
+            }
+
+            // Right Bottom Dock: Runtime Settings Summary (studio.json)
+            let lc_y = top + top_rh + 10;
+            let lc_h = (top + ph - lc_y).max(168);
+            let lb2 = c.dock_pane(
+                rx,
+                lc_y,
+                rw,
+                lc_h,
+                "SETTINGS SUMMARY · studio.json",
+                if self.settings_validation.starts_with("Valid") { "VALID" } else { "CHECK" },
+                if self.settings_validation.starts_with("Valid") { GREEN } else { AMBER },
+            );
+            let path_str = crate::engine_cli::studio_settings_path().display().to_string();
+            c.txt(x2, lb2 + 6, sw2, &self.settings_validation, 12, true, CYAN);
+            c.txt(x2, lb2 + 23, sw2, &format!("File: {path_str}"), 11, false, MUTED);
+
+            // Live quick-toggle summary rows reading & editing real `studio.json` keys
+            let cur_container = self.studio_settings.get_text("output.container").unwrap_or_else(|_| "mp4".into());
+            let cur_timing = self.studio_settings.get_text("nle.frame_timing").unwrap_or_else(|_| "cfr".into());
+            let cur_space = self.studio_settings.get_text("video.color_space").unwrap_or_else(|_| "rec709".into());
+            let cur_layout = self.studio_settings.get_text("pro.layout").unwrap_or_else(|_| "broadcast".into());
+            let cur_audio_hz = self.studio_settings.get_int("audio.sample_rate_hz").unwrap_or(48000);
+            let cur_tbc = self.studio_settings.get_bool("vhs.tbc_enabled").unwrap_or(false);
+
+            let qrow_y = lb2 + 44;
+            let qw = (sw2 - 8) / 2;
             self.btn(
                 c,
-                x2 + i as i32 * 86,
-                top + 226,
-                80,
-                36,
-                &format!("mode{i}"),
-                s,
-                if mode == i { 2 } else { 0 },
-            )
+                x2,
+                qrow_y,
+                qw,
+                26,
+                "cfg:cycle:output.container",
+                &format!("Container: {}", cur_container.replace('_', " ").to_uppercase()),
+                0,
+            );
+            self.btn(
+                c,
+                x2 + qw + 8,
+                qrow_y,
+                qw,
+                26,
+                "cfg:cycle:nle.frame_timing",
+                &format!("NLE Timing: {}", cur_timing.to_uppercase()),
+                0,
+            );
+            self.btn(
+                c,
+                x2,
+                qrow_y + 32,
+                qw,
+                26,
+                "cfg:cycle:video.color_space",
+                &format!("Color: {}", cur_space.replace('_', " ").to_uppercase()),
+                0,
+            );
+            self.btn(
+                c,
+                x2 + qw + 8,
+                qrow_y + 32,
+                qw,
+                26,
+                "cfg:cycle:pro.layout",
+                &format!("Pro Layout: {}", cur_layout.replace('_', " ")),
+                0,
+            );
+
+            let qrow3_y = qrow_y + 64;
+            self.btn(
+                c,
+                x2,
+                qrow3_y,
+                qw,
+                26,
+                "cfg:toggle:vhs.tbc_enabled",
+                &format!("VHS TBC: {}  ·  {} Hz", if cur_tbc { "On" } else { "Off" }, cur_audio_hz),
+                if cur_tbc { 2 } else { 0 },
+            );
+            self.btn(
+                c,
+                x2 + qw + 8,
+                qrow3_y,
+                qw,
+                26,
+                "cfg:tab:5",
+                "Open Full Studio JSON Editor",
+                1,
+            );
+        } else {
+            // =================================================================
+            // TABS 1..5: FULL SETTINGS CATEGORY EDITOR & STUDIO JSON VIEW
+            // Exposes every Broadcast/Studio, Audio/Video, NLE/Color,
+            // Disc/Tape/Compute and studio.json registry key with live editing,
+            // validation, origin provenance, and atomic persistence.
+            // =================================================================
+            self.draw_settings_registry_browser(c, left, top, full_w, ph);
         }
-        c.txt(
-            x2,
-            top + 272,
-            sw2,
-            [
-                "Resize without extra sharpening.",
-                "Learn a detail filter from the current film.",
-                "Uses your selected worker in Connections.",
-                "DVD Play  /  configured AI",
-            ][mode],
-            13,
-            false,
-            SOFT,
-        );
-        c.txt(x2, top + 314, sw2, "Grain handling", 14, true, WHITE);
-        for (i, (value, label)) in [("off", "Off"), ("remove", "Remove"), ("preserve", "Preserve"), ("synthesize", "Synthesize")].iter().enumerate() {
-            self.btn(c, x2 + i as i32 * (sw2 / 4), top + 338, sw2 / 4 - 8, 32,
-                &format!("grain:{value}"), label,
-                if self.edit.extra.denoise_grain_mode == *value { 2 } else { 0 });
-        }
-        // Footer: revert, export and save the pending settings.
-        self.btn(c, 24, bottom - 60, 89, 40, "reset", "Reset", 0);
-        self.btn(c, 122, bottom - 60, 92, 40, "export", design::EXPORT, 0);
+
+        // Settings Footer Row: Reset, Export, Validate Settings, Save studio.json, Apply.
+        self.btn(c, left, footer_y, 88, 34, "reset", "Reset", 0);
+        self.btn(c, left + 96, footer_y, 92, 34, "export", design::EXPORT, 0);
+        self.btn(c, left + 196, footer_y, 136, 34, "cfg:validate", "Validate Config", 0);
+        self.btn(c, left + 340, footer_y, 120, 34, "cfg:reload", "Reload JSON", 0);
+        self.btn(c, left + 468, footer_y, 146, 34, "cfg:save", "Save studio.json", 2);
         self.btn(
             c,
-            223,
-            bottom - 60,
-            139,
-            40,
+            w - left - 152,
+            footer_y,
+            152,
+            34,
             "apply",
             if active > 0 { "Job running" } else { design::APPLY },
             1,
         );
+    }
+
+    fn draw_settings_registry_browser(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32) {
+        let is_json_tab = self.settings_tab == 5;
+        let title = match self.settings_tab {
+            1 => "BROADCAST · STREAMING · OUTPUT · HOTKEYS",
+            2 => "AUDIO MIXER · FILTERS · VIDEO CANVAS · COLOR",
+            3 => "NLE INTERCHANGE · TIMECODE · COLOR · PROXIES",
+            4 => "OPTICAL DISC · MULTI-LANGUAGE · VHS/TBC · COMPUTE",
+            _ => "ALL SETTINGS · STUDIO.JSON",
+        };
+        let list_w = if is_json_tab { (w * 60) / 100 } else { w };
+        let views = self.settings_category_keys(self.settings_tab);
+        let body = c.dock_pane(
+            x,
+            y,
+            list_w,
+            h,
+            title,
+            &format!("{} KEYS", views.len()),
+            CYAN,
+        );
+        let ix = x + 12;
+        let iw = list_w - 24;
+
+        // Filter search input + Clear + Mode info
+        let search_editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == "@search");
+        let shown_search = self
+            .settings_editing
+            .as_ref()
+            .filter(|(k, _)| k == "@search")
+            .map(|(_, d)| d.clone())
+            .unwrap_or_else(|| self.settings_search.clone());
+        let search_w = (iw - 220).max(160);
+        let search_hot = self.hit(c, ix, body + 6, search_w, 26, "cfg:search");
+        c.panel(
+            ix,
+            body + 6,
+            search_w,
+            26,
+            4,
+            FIELD,
+            if search_editing || search_hot { CYAN } else { LINE },
+        );
+        c.txt(
+            ix + 8,
+            body + 12,
+            search_w - 16,
+            if shown_search.is_empty() {
+                "Filter settings by key or label..."
+            } else {
+                &shown_search
+            },
+            12,
+            false,
+            if shown_search.is_empty() { MUTED } else { WHITE },
+        );
+        self.btn(c, ix + search_w + 8, body + 6, 74, 26, "cfg:search_clear", "Clear", 0);
+        self.btn(c, ix + search_w + 88, body + 6, (iw - search_w - 88).max(110), 26, "cfg:reset_overrides", "Reset overrides", 0);
+
+        // Paged editable rows
+        let rows_y = body + 40;
+        let foot_h = 34;
+        let row_h = 36;
+        let per_page = ((y + h - foot_h - rows_y) / row_h).max(1) as usize;
+        let pages = views.len().div_ceil(per_page).max(1);
+        self.settings_page = self.settings_page.min(pages - 1);
+        let start = self.settings_page * per_page;
+
+        for (slot, view) in views.iter().skip(start).take(per_page).enumerate() {
+            let ry = rows_y + slot as i32 * row_h;
+            let row_bg = if slot % 2 == 0 { FIELD } else { mix(FIELD, PANEL, 0.5) };
+            c.panel(ix, ry, iw, 32, 4, row_bg, LINE);
+
+            let origin_col = match view.origin {
+                crate::settings_registry::Origin::UserOverride => CYAN,
+                crate::settings_registry::Origin::CliOrServeSession => AMBER,
+                crate::settings_registry::Origin::ModePreset => GREEN,
+                _ => MUTED,
+            };
+            let label_w = (iw - 340).max(150);
+            c.txt(ix + 8, ry + 3, label_w, view.label, 12, true, if view.visible { WHITE } else { MUTED });
+            c.txt(
+                ix + 8,
+                ry + 17,
+                label_w,
+                &format!("{}  ·  {}", view.key, view.origin.label()),
+                10,
+                false,
+                origin_col,
+            );
+
+            let ctrl_x = ix + iw - 324;
+            let val_text = match &view.value {
+                crate::settings_registry::SettingValue::Bool(b) => if *b { "On".into() } else { "Off".into() },
+                crate::settings_registry::SettingValue::Int(n) => n.to_string(),
+                crate::settings_registry::SettingValue::Float(f) => format!("{f:.2}"),
+                crate::settings_registry::SettingValue::Text(s) => {
+                    if s.is_empty() { "(empty)".into() } else { s.chars().take(24).collect() }
+                }
+            };
+
+            if !view.visible {
+                self.btn(c, ctrl_x, ry + 3, 250, 26, "capmode:professional", "Professional Mode", 0);
+            } else {
+                let rule = self
+                    .studio_settings
+                    .descriptor(view.key)
+                    .map(|d| d.rule)
+                    .unwrap_or(crate::settings_registry::Rule::Text);
+                match rule {
+                    crate::settings_registry::Rule::Boolean => {
+                        let on = view.value.as_bool().unwrap_or(false);
+                        self.btn(
+                            c,
+                            ctrl_x,
+                            ry + 3,
+                            110,
+                            26,
+                            &format!("cfg:toggle:{}", view.key),
+                            if on { "Enabled" } else { "Disabled" },
+                            if on { 2 } else { 0 },
+                        );
+                    }
+                    crate::settings_registry::Rule::Choice(_) => {
+                        self.btn(
+                            c,
+                            ctrl_x,
+                            ry + 3,
+                            250,
+                            26,
+                            &format!("cfg:cycle:{}", view.key),
+                            &format!("{val_text}  ▸"),
+                            2,
+                        );
+                    }
+                    crate::settings_registry::Rule::Positive
+                    | crate::settings_registry::Rule::NonNegative
+                    | crate::settings_registry::Rule::AnyInt
+                    | crate::settings_registry::Rule::PictureSize
+                    | crate::settings_registry::Rule::PictureSizeOrKeep
+                    | crate::settings_registry::Rule::Port
+                    | crate::settings_registry::Rule::Fraction
+                    | crate::settings_registry::Rule::SoundLevel => {
+                        let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
+                        let shown = self
+                            .settings_editing
+                            .as_ref()
+                            .filter(|(k, _)| k == view.key)
+                            .map(|(_, d)| d.clone())
+                            .unwrap_or(val_text);
+                        let ehot = self.hit(c, ctrl_x, ry + 3, 184, 26, &format!("cfg:edit:{}", view.key));
+                        c.panel(
+                            ctrl_x,
+                            ry + 3,
+                            184,
+                            26,
+                            4,
+                            if editing && self.all { CYAN_DIM } else { PANEL },
+                            if editing || ehot { CYAN } else { LINE_HI },
+                        );
+                        c.txt(ctrl_x + 8, ry + 9, 168, &shown, 12, true, WHITE);
+                        self.btn(c, ctrl_x + 190, ry + 3, 28, 26, &format!("cfg:dec:{}", view.key), "−", 0);
+                        self.btn(c, ctrl_x + 222, ry + 3, 28, 26, &format!("cfg:inc:{}", view.key), "+", 0);
+                    }
+                    crate::settings_registry::Rule::Text => {
+                        let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
+                        let shown = self
+                            .settings_editing
+                            .as_ref()
+                            .filter(|(k, _)| k == view.key)
+                            .map(|(_, d)| d.clone())
+                            .unwrap_or(val_text);
+                        let ehot = self.hit(c, ctrl_x, ry + 3, 250, 26, &format!("cfg:edit:{}", view.key));
+                        c.panel(
+                            ctrl_x,
+                            ry + 3,
+                            250,
+                            26,
+                            4,
+                            if editing && self.all { CYAN_DIM } else { PANEL },
+                            if editing || ehot { CYAN } else { LINE_HI },
+                        );
+                        c.txt(ctrl_x + 8, ry + 9, 234, &shown, 12, false, WHITE);
+                    }
+                }
+            }
+
+            let is_override = view.origin == crate::settings_registry::Origin::UserOverride;
+            let clear_key = if is_override {
+                format!("cfg:clear:{}", view.key)
+            } else {
+                String::new()
+            };
+            self.btn(c, ix + iw - 66, ry + 3, 60, 26, &clear_key, "Default", 0);
+        }
+
+        // Pagination footer
+        let fy = y + h - foot_h + 4;
+        c.txt(
+            ix,
+            fy + 5,
+            240,
+            &format!("Page {} of {}   ·   {}", self.settings_page + 1, pages, self.settings_validation),
+            11,
+            false,
+            SOFT,
+        );
+        self.btn(c, ix + iw - 120, fy, 56, 26, if self.settings_page > 0 { "cfg:prev" } else { "" }, "Prev", 0);
+        self.btn(c, ix + iw - 58, fy, 58, 26, if self.settings_page + 1 < pages { "cfg:next" } else { "" }, "Next", 0);
+
+        // Right-side live studio.json document preview pane on Tab 5 ("Studio JSON")
+        if is_json_tab {
+            let gap = 10;
+            let jx = x + list_w + gap;
+            let jw = w - list_w - gap;
+            let jb = c.dock_pane(jx, y, jw, h, "LIVE studio.json DOCUMENT", "ATOMIC JSON", GREEN);
+            let pretty = serde_json::to_string_pretty(&self.studio_settings.to_json())
+                .unwrap_or_else(|_| self.studio_settings.to_json_string());
+            let max_lines = ((y + h - jb - 16) / 16).max(4) as usize;
+            for (idx, line) in pretty.lines().take(max_lines).enumerate() {
+                let clipped: String = line.chars().take(54).collect();
+                c.txt(
+                    jx + 10,
+                    jb + 8 + idx as i32 * 16,
+                    jw - 20,
+                    &clipped,
+                    11,
+                    false,
+                    if line.contains(':') { CYAN } else { SOFT },
+                );
+            }
+        }
+    }
+
+    fn handle_settings_studio_json_action(&mut self, key: &str) -> Option<R<()>> {
+        if let Some(tab_str) = key.strip_prefix("cfg:tab:") {
+            if let Ok(tab) = tab_str.parse::<usize>() {
+                let _ = self.commit_studio_json_edit();
+                self.settings_tab = tab.min(5);
+                self.settings_page = 0;
+                return Some(Ok(()));
+            }
+        }
+        match key {
+            "cfg:open_broadcast" => {
+                self.page = Page::Settings;
+                self.settings_tab = 1;
+                self.settings_page = 0;
+                return Some(Ok(()));
+            }
+            "cfg:open_audio" => {
+                self.page = Page::Settings;
+                self.settings_tab = 2;
+                self.settings_page = 0;
+                return Some(Ok(()));
+            }
+            "cfg:open_nle" => {
+                self.page = Page::Settings;
+                self.settings_tab = 3;
+                self.settings_page = 0;
+                return Some(Ok(()));
+            }
+            "cfg:prev" => {
+                self.settings_page = self.settings_page.saturating_sub(1);
+                return Some(Ok(()));
+            }
+            "cfg:next" => {
+                self.settings_page = self.settings_page.saturating_add(1);
+                return Some(Ok(()));
+            }
+            "cfg:search" => {
+                let _ = self.commit_studio_json_edit();
+                self.settings_editing = Some(("@search".into(), self.settings_search.clone()));
+                self.all = true;
+                return Some(Ok(()));
+            }
+            "cfg:search_clear" => {
+                self.settings_search.clear();
+                self.settings_editing = None;
+                self.settings_page = 0;
+                return Some(Ok(()));
+            }
+            "cfg:validate" => {
+                if let Err(e) = self.commit_studio_json_edit() {
+                    return Some(Err(e));
+                }
+                self.refresh_settings_validation();
+                let findings = self.studio_settings.audit();
+                if findings.is_empty() {
+                    self.status = format!("Settings validated cleanly ({}).", self.settings_validation);
+                    return Some(Ok(()));
+                }
+                return Some(Err(format!(
+                    "Settings validation found {}: {}",
+                    findings[0].key, findings[0].reason
+                )));
+            }
+            "cfg:reload" => {
+                self.settings_editing = None;
+                return Some(crate::engine_cli::runtime_settings().map(|reg| {
+                    self.studio_settings = reg;
+                    self.refresh_settings_validation();
+                    self.status = "Reloaded live studio.json configuration from disk.".into();
+                }));
+            }
+            "cfg:save" => {
+                if let Err(e) = self.commit_studio_json_edit() {
+                    return Some(Err(e));
+                }
+                return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
+                    self.refresh_settings_validation();
+                    self.status = format!(
+                        "Saved live studio.json ({}).",
+                        crate::engine_cli::studio_settings_path().display()
+                    );
+                }));
+            }
+            "cfg:reset_overrides" => {
+                if self.locked("apply") {
+                    return Some(Err("Settings unlock when all jobs finish or stop.".into()));
+                }
+                self.settings_editing = None;
+                self.studio_settings.reset_user_overrides();
+                return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
+                    self.refresh_settings_validation();
+                    self.status = "Reset studio.json overrides to mode presets and defaults.".into();
+                }));
+            }
+            _ => {}
+        }
+        if let Some(setting_key) = key.strip_prefix("cfg:toggle:") {
+            let cur = self.studio_settings.get_bool(setting_key).unwrap_or(false);
+            return Some(self.apply_studio_json_setting(setting_key, if cur { "false" } else { "true" }));
+        }
+        if let Some(setting_key) = key.strip_prefix("cfg:cycle:") {
+            let choices = match self.studio_settings.descriptor(setting_key).map(|d| d.rule) {
+                Some(crate::settings_registry::Rule::Choice(list)) if !list.is_empty() => list,
+                _ => return Some(Err(format!("Setting {setting_key} is not a choice list"))),
+            };
+            let cur = self.studio_settings.get_text(setting_key).unwrap_or_default();
+            let pos = choices.iter().position(|c| *c == cur).unwrap_or(0);
+            let next = choices[(pos + 1) % choices.len()];
+            return Some(self.apply_studio_json_setting(setting_key, next));
+        }
+        if let Some(setting_key) = key.strip_prefix("cfg:inc:").or_else(|| key.strip_prefix("cfg:dec:")) {
+            let inc = key.starts_with("cfg:inc:");
+            let Some(desc) = self.studio_settings.descriptor(setting_key).cloned() else {
+                return Some(Err(format!("Unknown setting {setting_key}")));
+            };
+            let val = self.studio_settings.get(setting_key).ok()?;
+            let next_str = match (desc.kind, desc.rule, val) {
+                (
+                    crate::settings_registry::ValueType::Int,
+                    crate::settings_registry::Rule::PictureSize | crate::settings_registry::Rule::PictureSizeOrKeep,
+                    crate::settings_registry::SettingValue::Int(n),
+                ) => {
+                    let step = 16i64;
+                    let next = if inc { n.saturating_add(step) } else { (n - step).max(2) };
+                    next.to_string()
+                }
+                (
+                    crate::settings_registry::ValueType::Int,
+                    rule,
+                    crate::settings_registry::SettingValue::Int(n),
+                ) => {
+                    let step = if n.abs() >= 1000 { 1000 } else if n.abs() >= 100 { 10 } else { 1 };
+                    let floor = match rule {
+                        crate::settings_registry::Rule::Positive | crate::settings_registry::Rule::Port => 1,
+                        crate::settings_registry::Rule::NonNegative => 0,
+                        _ => i64::MIN / 2,
+                    };
+                    let next = if inc { n.saturating_add(step) } else { (n - step).max(floor) };
+                    next.to_string()
+                }
+                (
+                    crate::settings_registry::ValueType::Float,
+                    rule,
+                    crate::settings_registry::SettingValue::Float(f),
+                ) => {
+                    let step = match rule {
+                        crate::settings_registry::Rule::Fraction => 0.05,
+                        _ => 1.0,
+                    };
+                    let mut next = if inc { f + step } else { f - step };
+                    if rule == crate::settings_registry::Rule::SoundLevel {
+                        next = next.min(0.0);
+                    } else if rule == crate::settings_registry::Rule::Fraction {
+                        next = next.clamp(0.0, 1.0);
+                    } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
+                        next = 0.5;
+                    }
+                    format!("{next:.2}")
+                }
+                _ => return Some(Err(format!("Cannot step setting {setting_key}"))),
+            };
+            return Some(self.apply_studio_json_setting(setting_key, &next_str));
+        }
+        if let Some(setting_key) = key.strip_prefix("cfg:edit:") {
+            if self.settings_editing.as_ref().is_some_and(|(k, _)| k == setting_key) {
+                return Some(self.commit_studio_json_edit());
+            }
+            if let Err(e) = self.commit_studio_json_edit() {
+                return Some(Err(e));
+            }
+            let cur = match self.studio_settings.get(setting_key) {
+                Ok(crate::settings_registry::SettingValue::Int(n)) => n.to_string(),
+                Ok(crate::settings_registry::SettingValue::Float(f)) => format!("{f}"),
+                Ok(crate::settings_registry::SettingValue::Text(s)) => s,
+                Ok(crate::settings_registry::SettingValue::Bool(b)) => b.to_string(),
+                Err(e) => return Some(Err(e.to_string())),
+            };
+            self.settings_editing = Some((setting_key.to_owned(), cur));
+            self.all = true;
+            self.status = format!("Editing {setting_key}. Type a value and press Enter.");
+            return Some(Ok(()));
+        }
+        if let Some(setting_key) = key.strip_prefix("cfg:clear:") {
+            if self.locked("apply") {
+                return Some(Err("Settings unlock when all jobs finish or stop.".into()));
+            }
+            self.studio_settings.clear_user_override(setting_key);
+            return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
+                self.refresh_settings_validation();
+                self.status = format!("Restored {setting_key} to mode preset / default.");
+            }));
+        }
+        None
     }
 }

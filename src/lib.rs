@@ -7,6 +7,7 @@ pub mod denoise_grain;
 pub mod streaming_outputs;
 pub mod dazzle_capture_studio_widgets;
 pub mod dazzle_studio_mixer_widgets;
+pub mod dazzle_studio_shell;
 pub mod scene_transitions;
 pub mod timeline_edl;
 pub mod multicam_sync;

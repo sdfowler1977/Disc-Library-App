@@ -3347,8 +3347,11 @@ impl SocketLink {
         self.send_message(&[b'P'].into_iter().chain(own_proof).collect::<Vec<_>>())?;
         let mut peer_input = Vec::from(peer); peer_input.extend_from_slice(&local);
         let expected = hmac_sha256(&proof_key, &peer_input);
+        let proof_deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or("timeout is too large")?;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = proof_deadline.saturating_duration_since(Instant::now());
             if left.is_zero() { return Err("passphrase proof timed out".into()); }
             for message in self.receive(left.min(Duration::from_millis(20)))? {
                 if message.payload.first() == Some(&b'P') {
@@ -3379,8 +3382,26 @@ impl SocketLink {
     }
 
     fn open(options: SocketOptions, config: TransportConfig, connect: bool) -> R<Self> {
-        let socket = UdpSocket::bind(options.local)
-            .map_err(|error| format!("bind the socket {}: {error}", options.local))?;
+        let socket = {
+            let mut attempts = 0u32;
+            loop {
+                match UdpSocket::bind(options.local) {
+                    Ok(sock) => break sock,
+                    Err(error)
+                        if !connect
+                            && options.local.port() != 0
+                            && error.kind() == std::io::ErrorKind::AddrInUse
+                            && attempts < 30 =>
+                    {
+                        attempts += 1;
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => {
+                        return Err(format!("bind the socket {}: {error}", options.local))
+                    }
+                }
+            }
+        };
         let mut peer = options.peer;
         let socket_connected = if connect {
             let address = peer.ok_or_else(|| {
@@ -3485,6 +3506,76 @@ impl SocketLink {
     /// back. The wait is bounded by the timeout the caller states; a peer
     /// that stays silent past it leaves the link closed and the reason is
     /// returned.
+    /// Accept an incoming peer on a bound listener socket until `stop` is set,
+    /// keeping the same UDP socket open and preserving any in-flight induction
+    /// exchange without a premature 5-second idle timeout.
+    pub fn accept_until_stopped(&mut self, stop: &std::sync::atomic::AtomicBool) -> R<HandshakePeer> {
+        let mut action = self.handshake.start(now_us());
+        let mut pending = None;
+        loop {
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("listener stopped".into());
+            }
+            match &action {
+                HandshakeAction::Send(packet) => {
+                    let encoded = packet.encode();
+                    self.transmit(&encoded)?;
+                    pending = Some(encoded);
+                }
+                HandshakeAction::Connected { peer, reply } => {
+                    if let Some(reply) = reply {
+                        self.transmit(&reply.encode())?;
+                    }
+                    self.established = true;
+                    return Ok(peer.clone());
+                }
+                HandshakeAction::Failed(_) => {
+                    self.peer = None;
+                    pending = None;
+                    action = self.handshake.start(now_us());
+                }
+                HandshakeAction::Wait => {}
+            }
+            self.socket
+                .set_read_timeout(Some(Duration::from_millis(80)))
+                .map_err(|error| format!("set the read timeout of the socket: {error}"))?;
+            let mut buffer = [0u8; 65_536];
+            match self.socket.recv_from(&mut buffer) {
+                Ok((read, from)) => {
+                    self.datagrams_received += 1;
+                    self.bytes_received += read as u64;
+                    if self.peer.is_some_and(|peer| peer != from) {
+                        self.discarded += 1;
+                        continue;
+                    }
+                    if self.peer.is_none() {
+                        self.peer = Some(from);
+                    }
+                    match Packet::decode(&buffer[..read]) {
+                        Ok(Packet::Control(control)) => {
+                            action = self.handshake.on_packet(&control, now_us());
+                        }
+                        Ok(Packet::Data(_)) => {
+                            self.discarded += 1;
+                        }
+                        Err(_) => self.discarded += 1,
+                    }
+                }
+                Err(error) if wait_expired(&error) || error.kind() == ErrorKind::ConnectionRefused => {
+                    if self.peer.is_some() {
+                        action = self.handshake.on_timer(now_us());
+                        if matches!(action, HandshakeAction::Wait) {
+                            if let Some(bytes) = &pending {
+                                let _ = self.transmit(bytes);
+                            }
+                        }
+                    }
+                }
+                Err(error) => return Err(format!("receive from the socket: {error}")),
+            }
+        }
+    }
+
     pub fn handshake(&mut self, timeout: Duration) -> R<HandshakePeer> {
         let deadline = Instant::now() + timeout;
         let mut action = self.handshake.start(now_us());
