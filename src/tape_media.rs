@@ -10,7 +10,6 @@ use crate::legacy_intake;
 use crate::media_pipeline::{
     aac::{self, AacEncoder, AacPcmStream},
     ac3,
-    compute::ComputeTopology,
     h264::{BaselineH264Decoder, H264EncoderConfig, H264FieldOrder, RealH264Encoder},
     metadata,
     mp2,
@@ -18,14 +17,14 @@ use crate::media_pipeline::{
     mpeg2::{self, Mpeg2Reader},
     ps::{EsKind, PsDemuxer},
     transport::{self, Codec as TsCodec},
-    types::{MediaTags, MemoryPolicy},
+    types::MediaTags,
 };
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Component, Path, PathBuf},
     sync::OnceLock,
 };
 
@@ -126,13 +125,205 @@ pub enum OutputContainer {
     Raw420,
 }
 
+/// Reject empty paths, control characters, and `..` (`Component::ParentDir`)
+/// directory traversal segments.
+pub fn validate_no_parent_or_control(path: &Path, role: &str) -> R<()> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("{role} path must be valid UTF-8"))?;
+    if text.trim().is_empty() {
+        return Err(format!("{role} path must not be empty"));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(format!(
+            "{role} path must not contain control characters"
+        ));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "{role} path must not contain '..' parent directory traversal: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that a source path contains no `..` traversal or control characters
+/// and refers directly to a regular file (never a symbolic link).
+pub fn validate_regular_source_path(path: &Path) -> R<()> {
+    validate_no_parent_or_control(path, "source")?;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing symbolic link source path: {}",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "Source path must be a regular file: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that a media source path (regular file or DVD folder) contains no
+/// `..` traversal or control characters and is not a symbolic link.
+pub fn validate_media_source_path(path: &Path) -> R<()> {
+    validate_no_parent_or_control(path, "source")?;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing symbolic link source path: {}",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() && !meta.file_type().is_dir() {
+        return Err(format!(
+            "Source path must be a regular file or DVD folder: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Precheck an output path for `..` traversal, control characters, symbolic
+/// links (including dangling symlinks), and `source == output` aliasing.
+pub fn validate_output_path_precheck(output: &Path, source: Option<&Path>) -> R<()> {
+    validate_no_parent_or_control(output, "output")?;
+    if output.file_name().is_none() {
+        return Err(format!(
+            "Output path must name a file: {}",
+            output.display()
+        ));
+    }
+    if let Some(src) = source {
+        if src == output {
+            return Err(format!(
+                "Refusing to overwrite source path with output: {}",
+                output.display()
+            ));
+        }
+        if let (Ok(abs_src), Ok(abs_out)) = (std::path::absolute(src), std::path::absolute(output))
+        {
+            if abs_src == abs_out {
+                return Err(format!(
+                    "Refusing to overwrite source path with output: {}",
+                    output.display()
+                ));
+            }
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(output) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to write through symbolic link output path: {}",
+                output.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Enforce full destructive-write safety on an output path: no `..` traversal,
+/// no control characters, no `source == output`, no symbolic link or dangling
+/// symbolic link, no existing regular file or hardlink overwrite, and a real
+/// non-symlink parent directory.
+pub fn validate_new_output_path(output: &Path, source: Option<&Path>) -> R<()> {
+    validate_output_path_precheck(output, source)?;
+    match std::fs::symlink_metadata(output) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to write through symbolic link output path: {}",
+                    output.display()
+                ));
+            }
+            return Err(format!(
+                "Refusing to overwrite existing output path: {}",
+                output.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Cannot inspect output path {}: {e}",
+                output.display()
+            ))
+        }
+    }
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pmeta = std::fs::symlink_metadata(parent).map_err(|e| {
+        format!(
+            "Output parent directory {} is not accessible: {e}",
+            parent.display()
+        )
+    })?;
+    if pmeta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing symbolic link output parent directory: {}",
+            parent.display()
+        ));
+    }
+    if !pmeta.is_dir() {
+        return Err(format!(
+            "Output parent {} is not a directory",
+            parent.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Write `bytes` to a brand-new output file atomically with `create_new(true)`,
+/// refusing existing files, hardlinks, symlinks, dangling symlinks, and `..`.
+pub fn write_bytes_exclusive(output: &Path, bytes: &[u8]) -> R<()> {
+    validate_new_output_path(output, None)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|e| format!("write {}: {e}", output.display()))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("write {}: {e}", output.display()))?;
+    file.flush()
+        .map_err(|e| format!("write {}: {e}", output.display()))
+}
+
+/// Verify an in-memory buffer request against the active R16 resource mode
+/// (`Standard`, `Performance`, or unbounded `YOLO`).
+pub fn check_tape_allocation_budget(bytes_needed: u64, context: &str) -> R<()> {
+    let policy = crate::memory_budget::shared_policy();
+    if !policy.bounded() {
+        return Ok(());
+    }
+    let ceiling = policy.system_ceiling();
+    if ceiling > 0 && bytes_needed > ceiling {
+        return Err(format!(
+            "{context} requires {bytes_needed} bytes, exceeding the {} resource mode ceiling of {ceiling} bytes",
+            policy.mode.label()
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve and validate the requested output container from its file extension,
-/// refusing unsupported extensions so raw or `DISCTAPE1` bytes are never spoofed
-/// under `.mkv`, `.avi`, `.webm`, `.ts`, `.wav`, `.flac`, or unknown extensions.
+/// refusing `..` traversal, control characters, symlinks, and unsupported
+/// extensions so raw or `DISCTAPE1` bytes are never spoofed under `.mkv`,
+/// `.avi`, `.webm`, `.ts`, `.wav`, `.flac`, or unknown extensions.
 pub fn resolve_output_container(
     path: &Path,
     default_when_extensionless: OutputContainer,
 ) -> R<OutputContainer> {
+    validate_output_path_precheck(path, None)?;
     let Some(ext_os) = path.extension() else {
         return Ok(default_when_extensionless);
     };
@@ -220,14 +411,20 @@ pub fn decode_preserved_track_to_pcm(track: &PreservedAudio) -> R<Option<Decoded
                 ch,
                 rate.max(1),
             )?;
-            let usable = (pcm.len() / ch) * ch;
+            let priming = 1024 * ch;
+            let trimmed = if frames.len() >= 2 && pcm.len() > priming {
+                &pcm[priming..]
+            } else {
+                pcm.as_slice()
+            };
+            let usable = (trimmed.len() / ch) * ch;
             if usable == 0 {
                 return Ok(None);
             }
             Ok(Some(DecodedTapeAudio {
                 channels: ch,
                 sample_rate: rate.max(1),
-                samples: pcm[..usable].to_vec(),
+                samples: trimmed[..usable].to_vec(),
                 language: *language,
                 name: name.clone(),
             }))
@@ -277,6 +474,77 @@ pub fn decode_preserved_track_to_pcm(track: &PreservedAudio) -> R<Option<Decoded
     }
 }
 
+/// Encode interleaved `f32` PCM samples into an owned ISO/IEC 14496-3 AAC-LC
+/// `PreservedAudio::Aac` track with a trailing MDCT flush block so every input
+/// sample reconstructs cleanly without double-encoding on mux.
+pub fn encode_pcm_to_preserved_aac(
+    samples: &[f32],
+    sample_rate: u32,
+    channels: u16,
+    language: [u8; 3],
+    name: String,
+) -> R<PreservedAudio> {
+    let out_ch = match channels {
+        1 => 1,
+        2 => 2,
+        _ => 6,
+    };
+    let out_rate = if matches!(
+        sample_rate,
+        32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+    ) {
+        sample_rate
+    } else {
+        48_000
+    };
+    let enc = AacEncoder::new(out_rate, out_ch, 192);
+    let config = enc.audio_specific_config();
+    if samples.is_empty() || channels == 0 {
+        return Ok(PreservedAudio::Aac {
+            frames: Vec::new(),
+            sample_rate: out_rate,
+            channels: out_ch,
+            config,
+            raw_config: config.to_vec(),
+            language,
+            name,
+        });
+    }
+    let mut pcm = f32_to_i16_pcm(samples);
+    let src_ch = channels.max(1);
+    if src_ch != out_ch {
+        pcm = adapt_channels_i16(&pcm, src_ch, out_ch);
+    }
+    if sample_rate.max(1) != out_rate {
+        pcm = aac::resample_pcm_i16(
+            &pcm,
+            usize::from(out_ch),
+            sample_rate.max(1),
+            out_rate,
+        );
+    }
+    let stride = 1024 * usize::from(out_ch);
+    let mut stream = AacPcmStream::new(enc);
+    let mut encoded_frames = stream.push(&pcm);
+    let had_remainder = pcm.len() % stride != 0;
+    encoded_frames.extend(stream.finish());
+    if !had_remainder {
+        // Flush the final 1024 samples held in the 50%-overlapped MDCT state.
+        let flush = vec![0i16; stride];
+        encoded_frames.extend(stream.push(&flush));
+    }
+    let frames: Vec<Vec<u8>> = encoded_frames.into_iter().map(|f| f.data).collect();
+    Ok(PreservedAudio::Aac {
+        frames,
+        sample_rate: out_rate,
+        channels: out_ch,
+        config,
+        raw_config: config.to_vec(),
+        language,
+        name,
+    })
+}
+
 /// Decode all preserved audio tracks (`PCM`, `AAC-LC`, `AC-3`) to verify their
 /// integrity and return the primary interleaved `f32` PCM stream for `DISCTAPE1`.
 pub fn extract_tape_pcm(audio_tracks: &[PreservedAudio]) -> R<Option<DecodedTapeAudio>> {
@@ -297,13 +565,14 @@ pub fn write_raw_420_output(output: &Path, frames: &[(&[u8], &[u8], &[u8])]) -> 
         .iter()
         .map(|(y, cb, cr)| y.len() + cb.len() + cr.len())
         .sum();
+    check_tape_allocation_budget(total as u64, "raw 4:2:0 output buffer")?;
     let mut out = Vec::with_capacity(total);
     for &(y, cb, cr) in frames {
         out.extend_from_slice(y);
         out.extend_from_slice(cb);
         out.extend_from_slice(cr);
     }
-    std::fs::write(output, out).map_err(|e| format!("write {}: {e}", output.display()))
+    write_bytes_exclusive(output, &out)
 }
 
 // ---------------------------------------------------------------------------
@@ -467,7 +736,9 @@ pub fn resolve_ifo_vobs(ifo_path: &Path) -> Vec<PathBuf> {
         let mut candidates: Vec<(String, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            if !std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
@@ -488,7 +759,9 @@ pub fn resolve_ifo_vobs(ifo_path: &Path) -> Vec<PathBuf> {
             let mut candidates: Vec<(String, PathBuf)> = Vec::new();
             for entry in entries.flatten() {
                 let path = entry.path();
-                if !path.is_file() {
+                if !std::fs::symlink_metadata(&path)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
@@ -1919,6 +2192,13 @@ fn load_transport_bytes(bytes: &[u8]) -> R<LoadedMedia> {
                 field_order,
             });
         }
+    } else if let Some(video) =
+        tracks.iter().find(|t| matches!(t.codec, TsCodec::Hevc | TsCodec::Vc1))
+    {
+        return Err(format!(
+            "This transport video codec ({}) is only supported in lossless preservation mode",
+            if video.codec == TsCodec::Hevc { "HEVC" } else { "VC-1" }
+        ));
     } else {
         return Err("Transport stream holds no video track".into());
     }
@@ -2000,7 +2280,38 @@ fn load_transport_bytes(bytes: &[u8]) -> R<LoadedMedia> {
                     });
                 }
             }
-            TsCodec::Video | TsCodec::H264 => {}
+            TsCodec::Lpcm => {
+                if track.bytes.is_empty() {
+                    continue;
+                }
+                // MPEG-TS LPCM follows the DVD convention: big-endian 16-bit PCM.
+                let mut samples = Vec::with_capacity(track.bytes.len() / 2);
+                for pair in track.bytes.chunks_exact(2) {
+                    let s = i16::from_be_bytes([pair[0], pair[1]]);
+                    samples.push(f32::from(s) / 32768.0);
+                }
+                if !samples.is_empty() {
+                    audio_tracks.push(PreservedAudio::Pcm {
+                        samples,
+                        sample_rate: 48_000,
+                        channels: 2,
+                        language: lang,
+                        name,
+                    });
+                }
+            }
+            TsCodec::Eac3 | TsCodec::Dts | TsCodec::TrueHd => {
+                return Err(format!(
+                    "Transport stream audio track {} uses {} which has no built-in preservation muxer",
+                    idx + 1,
+                    match track.codec {
+                        TsCodec::Eac3 => "E-AC-3",
+                        TsCodec::Dts => "DTS",
+                        _ => "TrueHD",
+                    }
+                ));
+            }
+            TsCodec::Video | TsCodec::H264 | TsCodec::Hevc | TsCodec::Vc1 | TsCodec::Pgs => {}
         }
     }
     Ok(LoadedMedia {
@@ -2631,18 +2942,26 @@ pub fn load_media(
     default_order: MediaFieldOrder,
 ) -> R<LoadedMedia> {
     let p = Path::new(path);
+    validate_media_source_path(p)?;
     if p.is_dir() {
         // Accept a VIDEO_TS directory or disc root containing VIDEO_TS.
-        let video_ts = if p.join("VIDEO_TS").is_dir() {
-            p.join("VIDEO_TS")
+        let sub_vts = p.join("VIDEO_TS");
+        let video_ts = if std::fs::symlink_metadata(&sub_vts)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        {
+            sub_vts
         } else {
             p.to_path_buf()
         };
         let ifo = video_ts.join("VTS_01_0.IFO");
         let fallback_ifo = video_ts.join("VIDEO_TS.IFO");
-        let chosen = if ifo.is_file() {
+        let is_reg = |cand: &Path| {
+            std::fs::symlink_metadata(cand)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        };
+        let chosen = if is_reg(&ifo) {
             ifo
-        } else if fallback_ifo.is_file() {
+        } else if is_reg(&fallback_ifo) {
             fallback_ifo
         } else {
             return Err(format!("{path} is a directory with no DVD IFO/VOB media"));
@@ -2674,7 +2993,11 @@ pub fn load_media(
         return read_disctape_file(p, size);
     }
     if is_dvd_ifo(&head) {
-        let bytes = std::fs::read(p).map_err(|e| format!("read {path}: {e}"))?;
+        let file_len = std::fs::symlink_metadata(p)
+        .map_err(|e| format!("read {path}: {e}"))?
+        .len();
+    check_tape_allocation_budget(file_len, "tape media file read")?;
+    let bytes = std::fs::read(p).map_err(|e| format!("read {path}: {e}"))?;
         let mut info = parse_ifo_info(&bytes)?;
         if &bytes[..12] == b"DVDVIDEO-VMG" {
             if let Some(vts_ifo) = p.parent().map(|d| d.join("VTS_01_0.IFO")) {
@@ -2749,6 +3072,10 @@ pub fn load_media(
         }
         return Ok(media);
     }
+    let file_len = std::fs::symlink_metadata(p)
+        .map_err(|e| format!("read {path}: {e}"))?
+        .len();
+    check_tape_allocation_budget(file_len, "tape media file read")?;
     let bytes = std::fs::read(p).map_err(|e| format!("read {path}: {e}"))?;
     if transport::packet_layout(&bytes).is_some() {
         let media = load_transport_bytes(&bytes)?;
@@ -2899,7 +3226,8 @@ pub fn write_mp4_output(
         / 2500)
         .max(1500)
         .min(u64::from(u32::MAX)) as u32;
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    validate_new_output_path(output, None)?;
+    let topology = crate::media_pipeline::active_topology(false);
     let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
         width,
         height,
@@ -2907,7 +3235,7 @@ pub fn write_mp4_output(
         bitrate_kbps,
     ));
     let tags = metadata::playback_tags(&MediaTags::default());
-    let mut writer = Mp4Writer::create(
+    let mut writer = Mp4Writer::create_exclusive(
         output,
         width as u32,
         height as u32,

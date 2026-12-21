@@ -706,24 +706,63 @@ pub fn measure(
     } else {
         BorderReport::default()
     };
-    let levels = measure_levels(pictures, settings)?;
+    // Measure levels, chroma delay, phase, and drift inside the active picture
+    // rows (excluding any detected head-switching border noise).
+    let cropped_storage: Option<Vec<Picture>> = if border.found {
+        pictures
+            .iter()
+            .map(|p| crop_border(p, &border))
+            .collect::<R<Vec<Picture>>>()
+            .ok()
+    } else {
+        None
+    };
+    let active_pictures: &[Picture] = cropped_storage.as_deref().unwrap_or(pictures);
+    let cropped_reference = if cropped_storage.is_some() {
+        reference.and_then(|r| crop_border(r, &border).ok())
+    } else {
+        None
+    };
+    let active_reference: Option<&Picture> = if cropped_storage.is_some() {
+        cropped_reference.as_ref()
+    } else {
+        reference
+    };
+    let levels = measure_levels(active_pictures, settings)?;
+    let (delay_samples, delay_confidence) = if settings.chroma_delay {
+        measure_chroma_delay(active_pictures, settings)
+    } else {
+        (0.0, 0.0)
+    };
     let (cb_drift, cr_drift) = if settings.chroma_dc {
-        measure_chroma_dc(pictures)
+        if delay_samples.abs() > 1e-6 {
+            let aligned: Vec<Picture> = active_pictures
+                .iter()
+                .map(|p| {
+                    let cw = p.chroma_width();
+                    Picture {
+                        width: p.width,
+                        height: p.height,
+                        luma: Vec::new(),
+                        cb: shift_chroma(&p.cb, cw, delay_samples),
+                        cr: shift_chroma(&p.cr, cw, delay_samples),
+                    }
+                })
+                .collect();
+            measure_chroma_dc(&aligned)
+        } else {
+            measure_chroma_dc(active_pictures)
+        }
     } else {
         (0.0, 0.0)
     };
     let (phase_error_deg, phase_locked, phase_samples) = if settings.chroma_phase {
-        match reference {
-            Some(reference) => measure_chroma_phase(pictures, reference, settings),
+        match active_reference {
+            Some(reference) => measure_chroma_phase(active_pictures, reference, settings),
             None => (0.0, false, 0),
         }
     } else {
         (0.0, false, 0)
-    };
-    let (delay_samples, delay_confidence) = if settings.chroma_delay {
-        measure_chroma_delay(pictures, settings)
-    } else {
-        (0.0, 0.0)
     };
     Ok(Calibration {
         border,
@@ -871,7 +910,39 @@ pub fn apply(picture: &Picture, calibration: &Calibration, crop: bool) -> R<Pict
     Ok(out)
 }
 
-// ---------------------------------------------------------------- command line
+pub fn apply_all(pictures: &[Picture], calibration: &Calibration, crop: bool) -> R<Vec<Picture>> {
+    let count = pictures.len();
+    if count <= 1 {
+        return pictures.iter().map(|p| apply(p, calibration, crop)).collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, count);
+    if workers <= 1 {
+        return pictures.iter().map(|p| apply(p, calibration, crop)).collect();
+    }
+    let chunk_size = count.div_ceil(workers);
+    let results: Vec<R<Vec<Picture>>> = std::thread::scope(|scope| {
+        pictures
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || chunk.iter().map(|p| apply(p, calibration, crop)).collect())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| "Calibration worker panicked".to_string())?
+            })
+            .collect()
+    });
+    let mut out = Vec::with_capacity(count);
+    for res in results {
+        out.extend(res?);
+    }
+    Ok(out)
+}
 
 #[cfg(test)]
 pub const CONTAINER_MAGIC: [u8; 9] = crate::tape_media::TAPE_CONTAINER_MAGIC;
@@ -1189,6 +1260,10 @@ pub fn run(args: &[String]) -> R<String> {
         std::path::Path::new(output),
         crate::tape_media::OutputContainer::Raw420,
     )?;
+    crate::tape_media::validate_output_path_precheck(
+        std::path::Path::new(output),
+        Some(std::path::Path::new(input)),
+    )?;
     let (pictures, media) = load_media_capture(input, size)?;
     let reference: Option<Picture> = match reference.as_deref() {
         Some(value) if value.eq_ignore_ascii_case("bars") => {
@@ -1206,12 +1281,13 @@ pub fn run(args: &[String]) -> R<String> {
         }
         None => None,
     };
+    crate::tape_media::validate_new_output_path(
+        std::path::Path::new(output),
+        Some(std::path::Path::new(input)),
+    )?;
     let calibration = measure(&pictures, &settings, reference.as_ref())?;
     let (width, height, count) = (pictures[0].width, pictures[0].height, pictures.len());
-    let mut corrected = Vec::with_capacity(count);
-    for picture in &pictures {
-        corrected.push(apply(picture, &calibration, crop)?);
-    }
+    let corrected = apply_all(&pictures, &calibration, crop)?;
     let audio_tracks = write_calibrated_output(output, container_kind, &corrected, &media)?;
     let (residual_drift, residual_phase, residual_black) =
         verify_correction(&corrected, &settings, reference.as_ref())?;
@@ -1428,6 +1504,10 @@ pub fn operation(x: &serde_json::Value) -> R<serde_json::Value> {
         std::path::Path::new(&output),
         crate::tape_media::OutputContainer::Raw420,
     )?;
+    crate::tape_media::validate_output_path_precheck(
+        std::path::Path::new(&output),
+        Some(std::path::Path::new(&source)),
+    )?;
     let settings = parsed.settings;
     let size = parsed.size;
     let crop = parsed.crop;
@@ -1448,12 +1528,13 @@ pub fn operation(x: &serde_json::Value) -> R<serde_json::Value> {
         }
         None => None,
     };
+    crate::tape_media::validate_new_output_path(
+        std::path::Path::new(&output),
+        Some(std::path::Path::new(&source)),
+    )?;
     let calibration = measure(&pictures, &settings, reference.as_ref())?;
     let (width, height, count) = (pictures[0].width, pictures[0].height, pictures.len());
-    let mut corrected = Vec::with_capacity(count);
-    for picture in &pictures {
-        corrected.push(apply(picture, &calibration, crop)?);
-    }
+    let corrected = apply_all(&pictures, &calibration, crop)?;
     let output_width = corrected[0].width;
     let output_height = corrected[0].height;
     let audio_tracks = write_calibrated_output(&output, container_kind, &corrected, &media)?;
@@ -1528,11 +1609,9 @@ mod tests {
         (x >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    /// A scratch path inside the project work tree, unique per call.
+    /// A scratch path inside the system temp directory, unique per call.
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::path::Path::new("target").join("vhs-calibration-scratch");
-        // Parallel tests race on the directory; EEXIST only means it is
-        // already there.
+        let dir = std::env::temp_dir().join("vhs-calibration-scratch");
         let _ = std::fs::create_dir_all(&dir);
         dir.join(format!(
             "{name}-{}-{}",

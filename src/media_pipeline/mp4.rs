@@ -178,6 +178,7 @@ pub struct Mp4Writer {
     tags: MediaTags,
     chapters: Vec<MarkerSpan>,
     quicktime_brand: bool,
+    exclusive: bool,
 }
 
 impl Mp4Writer {
@@ -191,13 +192,54 @@ impl Mp4Writer {
         tags: &MediaTags,
         chapters: &[MarkerSpan],
     ) -> R<Self> {
-        let video_scratch = scratch_path(target, "video");
-        let scratch_file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&video_scratch)
-            .map_err(|e| format!("Cannot open the scratch file: {e}"))?;
+        Self::create_with_policy(target, width, height, fps, tags, chapters, false)
+    }
+
+    /// Start a new MP4 or QuickTime `.mov` file that refuses any pre-existing
+    /// target path or symlink (`create_new`) and preserves exact source audio
+    /// track order.
+    pub fn create_exclusive(
+        target: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        tags: &MediaTags,
+        chapters: &[MarkerSpan],
+    ) -> R<Self> {
+        match std::fs::symlink_metadata(target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to write through symbolic link output path: {}",
+                        target.display()
+                    ));
+                }
+                return Err(format!(
+                    "Refusing to overwrite existing output path: {}",
+                    target.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Cannot inspect output path {}: {e}",
+                    target.display()
+                ))
+            }
+        }
+        Self::create_with_policy(target, width, height, fps, tags, chapters, true)
+    }
+
+    fn create_with_policy(
+        target: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        tags: &MediaTags,
+        chapters: &[MarkerSpan],
+        exclusive: bool,
+    ) -> R<Self> {
+        let (video_scratch, scratch_file) = open_unique_scratch_file(target, "video")?;
         let quicktime_brand = target
             .extension()
             .and_then(|e| e.to_str())
@@ -228,6 +270,7 @@ impl Mp4Writer {
             tags: tags.clone(),
             chapters: chapters.to_vec(),
             quicktime_brand,
+            exclusive,
         })
     }
 
@@ -249,15 +292,8 @@ impl Mp4Writer {
     /// sample is written.
     pub fn add_audio(&mut self, spec: AudioTrackSpec) -> usize {
         let index = self.audio.len();
-        let scratch = scratch_path(&self.target, &format!("audio{index}"));
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&scratch)
-            .map_err(|e| format!("Cannot open the scratch file: {e}"));
-        match file {
-            Ok(file) => {
+        match open_unique_scratch_file(&self.target, &format!("audio{index}")) {
+            Ok((scratch, file)) => {
                 self.audio_files.push(Some(BufWriter::new(file)));
                 self.audio_scratch.push(scratch.clone());
                 self.scratches.push(scratch);
@@ -266,8 +302,7 @@ impl Mp4Writer {
                 // The track cannot be written, so it is left empty and the
                 // write of its samples reports the failure.
                 self.audio_files.push(None);
-                self.audio_scratch.push(scratch.clone());
-                self.scratches.push(scratch);
+                self.audio_scratch.push(PathBuf::new());
             }
         }
         self.audio.push(AudioState {
@@ -392,23 +427,17 @@ impl Mp4Writer {
     /// Declare a selectable DVD VobSub (`subp` / `mp4s`) subtitle track.
     pub fn add_subtitle(&mut self, spec: SubtitleTrackSpec) -> usize {
         let index = self.subtitles.len();
-        let scratch = scratch_path(&self.target, &format!("sub{index}"));
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&scratch)
-            .map_err(|e| format!("Cannot open the subtitle scratch file: {e}"));
-        match file {
-            Ok(file) => {
+        match open_unique_scratch_file(&self.target, &format!("sub{index}")) {
+            Ok((scratch, file)) => {
                 self.subtitle_files.push(Some(BufWriter::new(file)));
                 self.subtitle_scratch.push(scratch.clone());
                 self.scratches.push(scratch);
             }
             Err(_) => {
+                // The track cannot be written, so it is left empty and the
+                // write of its samples reports the failure.
                 self.subtitle_files.push(None);
-                self.subtitle_scratch.push(scratch.clone());
-                self.scratches.push(scratch);
+                self.subtitle_scratch.push(PathBuf::new());
             }
         }
         self.subtitles.push(SubtitleState {
@@ -572,12 +601,19 @@ impl Mp4Writer {
             return Err("The movie header changed size between passes".into());
         }
 
-        let final_file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&self.target)
-            .map_err(|e| format!("Cannot create the output file: {e}"))?;
+        let final_file = if self.exclusive {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&self.target)
+        } else {
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&self.target)
+        }
+        .map_err(|e| format!("Cannot create the output file: {e}"))?;
         let mut out = BufWriter::new(final_file);
         out.write_all(&ftyp)
             .map_err(|e| format!("Cannot write the file header: {e}"))?;
@@ -598,6 +634,11 @@ impl Mp4Writer {
         // order the samples arrived in does not matter.
         let mut buffer = vec![0u8; 1 << 20];
         let mut copy = |path: &Path, out: &mut BufWriter<File>| -> R<()> {
+            let meta = std::fs::symlink_metadata(path)
+                .map_err(|e| format!("Cannot inspect the scratch file: {e}"))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err("Refusing non-regular scratch file".into());
+            }
             let mut payload = File::open(path)
                 .map_err(|e| format!("Cannot read the scratch file: {e}"))?;
             loop {
@@ -1236,14 +1277,56 @@ impl Drop for Mp4Writer {
     }
 }
 
-fn scratch_path(target: &Path, part: &str) -> PathBuf {
-    let mut name = target
+fn open_unique_scratch_file(target: &Path, part: &str) -> R<(PathBuf, File)> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let base = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "output.mp4".to_string());
-    name.push_str(".part.");
-    name.push_str(part);
-    target.with_file_name(name)
+    let pid = std::process::id();
+
+    for attempt in 0u64..32 {
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u32(pid);
+        h1.write_u64(seq);
+        h1.write_u128(nanos);
+        h1.write_u64(attempt);
+        let r1 = h1.finish();
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u64(r1 ^ 0x9E37_79B9_7F4A_7C15);
+        h2.write(part.as_bytes());
+        let r2 = h2.finish();
+
+        let candidate = target.with_file_name(format!(
+            ".{base}.tmp-{pid:x}-{seq:x}-{r1:016x}{r2:016x}.{part}"
+        ));
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot open the scratch file: {e}")),
+        }
+    }
+    Err("Cannot allocate a unique scratch file".into())
 }
 
 fn ilst_text(fourcc: &[u8; 4], text: &str) -> Vec<u8> {
@@ -2113,11 +2196,12 @@ pub fn set_mp4_title(path: &Path, new_title: &str) -> R<()> {
     drop(file);
     let mut shifted_moov = base_moov;
     shift_moov_chunk_offsets(&mut shifted_moov, grow as i64)?;
-    let tmp_path = scratch_path(path, "title-update");
+    let tmp_path;
     {
         let mut src = File::open(path).map_err(|e| format!("Cannot reopen MP4: {e}"))?;
-        let mut dst = File::create(&tmp_path)
+        let (candidate, mut dst) = open_unique_scratch_file(path, "title-update")
             .map_err(|e| format!("Cannot create temporary MP4 for title update: {e}"))?;
+        tmp_path = candidate;
         let mut buf = vec![0u8; 4 * 1024 * 1024];
         // Copy prefix before `moov` (e.g. `ftyp`).
         let mut rem = moov_atom.pos;
@@ -2964,9 +3048,14 @@ mod tests {
         writer
             .write_video_sample(&sample.avcc_sample, sample.keyframe)
             .expect("video");
+        let recorded_scratches = writer.scratches.clone();
+        assert!(
+            recorded_scratches.iter().all(|p| p.exists()),
+            "the unique scratch file must exist while open"
+        );
         writer.finish().expect("finish");
         assert!(
-            !scratch_path(&target, "video").exists(),
+            recorded_scratches.iter().all(|p| !p.exists()),
             "the scratch file must be removed"
         );
         let _ = std::fs::remove_dir_all(&dir);

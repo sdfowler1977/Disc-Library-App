@@ -1,6 +1,7 @@
 {
+  "content_digest": "sha256:578af05d6414b3f3cbc08e4bff97204bd4a6205e3019ca79935c133e5652a173",
   "declaration_kind": "main_page",
-  "description": "The tape restoration work: the legacy intake survey, the restoration presets and the VHS restoration pass.",
+  "description": "The tape restoration work: the legacy intake survey, the restoration presets, tape calibration and the VHS restoration pass.",
   "format": "dazzle.source.v3",
   "host_contract": {
     "caller_owned": true,

@@ -4309,6 +4309,10 @@ pub fn help() -> String {
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
+         --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
+         --vhs-restore INPUT OUTPUT [options]                       Restore interlaced tape video and audio\n\
+         --legacy-intake FILE [FILE ...]                            Survey and demux legacy tape/disc files\n\
+         --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );

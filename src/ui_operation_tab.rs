@@ -1404,17 +1404,25 @@ fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
         before["tracking_error"].as_f64().unwrap_or(0.0),
         after["tracking_error"].as_f64().unwrap_or(0.0),
     ));
-    lines.push(format!(
-        "Audio: hum {:.1} -> {:.1} dB · hiss {:.1} -> {:.1} dB · clicks {} -> {}",
-        before["hum_level"].as_f64().unwrap_or(0.0),
-        after["hum_level"].as_f64().unwrap_or(0.0),
-        before["hiss_level"].as_f64().unwrap_or(0.0),
-        after["hiss_level"].as_f64().unwrap_or(0.0),
-        before["clicks"].as_u64().unwrap_or(0),
-        after["clicks"].as_u64().unwrap_or(0),
-    ));
-    if let Some(audio_n) = response["audio_track_count"].as_u64().filter(|&n| n > 0) {
-        lines.push(format!("Audio tracks preserved: {audio_n}"));
+    let audio_count = response["audio_track_count"].as_u64().unwrap_or(0);
+    if audio_count == 0
+        && before["hum_level"].as_f64().unwrap_or(0.0) == 0.0
+        && after["hum_level"].as_f64().unwrap_or(0.0) == 0.0
+    {
+        lines.push("Audio: none".to_owned());
+    } else {
+        lines.push(format!(
+            "Audio: hum {:.1} -> {:.1} dB · hiss {:.1} -> {:.1} dB · clicks {} -> {}",
+            before["hum_level"].as_f64().unwrap_or(0.0),
+            after["hum_level"].as_f64().unwrap_or(0.0),
+            before["hiss_level"].as_f64().unwrap_or(0.0),
+            after["hiss_level"].as_f64().unwrap_or(0.0),
+            before["clicks"].as_u64().unwrap_or(0),
+            after["clicks"].as_u64().unwrap_or(0),
+        ));
+    }
+    if audio_count > 0 {
+        lines.push(format!("Audio tracks preserved: {audio_count}"));
     }
     lines
 }
@@ -1449,9 +1457,28 @@ fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
             };
             let audio_n = survey["audio"].as_array().map_or(0, Vec::len);
             let packets = file["demux"]["packets"].as_u64().unwrap_or(0);
+            let tc_suffix = if survey["timecode"].is_object() {
+                let tc = &survey["timecode"];
+                let drop = if tc["drop_frame"].as_bool().unwrap_or(false) {
+                    " drop"
+                } else {
+                    ""
+                };
+                format!(
+                    " · timecode {:02}:{:02}:{:02}:{:02}{drop}",
+                    tc["hours"].as_u64().unwrap_or(0),
+                    tc["minutes"].as_u64().unwrap_or(0),
+                    tc["seconds"].as_u64().unwrap_or(0),
+                    tc["frames"].as_u64().unwrap_or(0),
+                )
+            } else {
+                String::new()
+            };
             push_wrapped(
                 &mut lines,
-                format!("Source ({family}): {vdesc} · {audio_n} audio tracks · {packets} packets"),
+                format!(
+                    "Source ({family}): {vdesc} · {audio_n} audio tracks · {packets} packets{tc_suffix}"
+                ),
             );
         }
     }
@@ -1937,7 +1964,36 @@ impl OperationPanel {
                     OperationValue::String(raw.to_owned())
                 }
                 "list" => continue,
-                _ => OperationValue::String(raw.to_owned()),
+                _ => {
+                    if self.kind == "vhs_restore" && key == "head_switch" {
+                        crate::vhs_restore::HeadSwitch::parse(raw)?;
+                        if let Ok(n) = raw.trim().parse::<u64>() {
+                            OperationValue::from(n)
+                        } else {
+                            OperationValue::String(raw.trim().to_owned())
+                        }
+                    } else if self.kind == "vhs_restore" && key == "hum" {
+                        let lower = raw.trim().to_ascii_lowercase();
+                        if matches!(lower.as_str(), "auto" | "off" | "none") {
+                            OperationValue::String(lower)
+                        } else {
+                            let freq: f64 = raw.trim().parse().map_err(|_| {
+                                format!("hum needs auto, off or a frequency, got {raw}")
+                            })?;
+                            if !freq.is_finite()
+                                || !(0.0..=crate::vhs_restore::MAX_HUM_FREQUENCY).contains(&freq)
+                            {
+                                return Err(format!(
+                                    "hum needs auto, off or a frequency in 0..={}, got {raw}",
+                                    crate::vhs_restore::MAX_HUM_FREQUENCY
+                                ));
+                            }
+                            OperationValue::from(freq)
+                        }
+                    } else {
+                        OperationValue::String(raw.to_owned())
+                    }
+                }
             };
             if self.kind == "network_delivery" {
                 let keep = match self.action {
@@ -5349,6 +5405,36 @@ mod operation_tests {
             lines.iter().all(|l| !l.contains('{') && !l.contains('}')),
             "{lines:?}"
         );
+
+        // Numeric head_switch and numeric hum on Operations tab vhs_restore.
+        let res_num_out = data.path.join("restored_numeric.disctape");
+        app.action("op:kind:vhs_restore").unwrap();
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(res_num_out.to_str().unwrap());
+        app.action("op:field:head_switch").unwrap();
+        app.input("6");
+        app.action("op:field:hum").unwrap();
+        app.input("60");
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some() && res_num_out.exists(),
+            "Operations tab vhs_restore must accept numeric head_switch and hum: {}",
+            app.operation.result
+        );
+        // Out-of-bounds head_switch (9999999) in Operations tab must fail and clear last_response.
+        app.operation.fields.remove("head_switch");
+        app.action("op:field:head_switch").unwrap();
+        app.input("9999999");
+        app.action("op:execute").unwrap();
+        assert!(
+            app.operation.last_response.is_none()
+                && app.operation.result.starts_with("Error:"),
+            "Out-of-bounds head_switch must fail in Operations tab: {}",
+            app.operation.result
+        );
+        app.operation.fields.remove("head_switch");
+        app.operation.fields.remove("hum");
 
         // 3. legacy_intake (reuses populated source)
         app.action("op:kind:legacy_intake").unwrap();

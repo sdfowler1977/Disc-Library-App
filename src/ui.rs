@@ -2214,6 +2214,136 @@ mod ui_tests {
         let mov_bytes = std::fs::read(&saved_mov).unwrap();
         assert_eq!(&mov_bytes[4..12], b"ftypqt  ");
 
+        // Destructive file-safety on GUI Save Restored Media: refuse existing file overwrite and source == output.
+        a.action("restore:vhs:save").unwrap();
+        assert!(
+            a.restore.vhs_result.contains("Refusing to overwrite"),
+            "GUI must refuse existing output overwrite, got: {}",
+            a.restore.vhs_result
+        );
+        a.restore.capture_output.clear();
+        a.action("restore:vhs:output").unwrap();
+        a.input(tape_path.to_str().unwrap());
+        a.action("restore:vhs:save").unwrap();
+        assert!(
+            a.restore.vhs_result.contains("Refusing to overwrite"),
+            "GUI must refuse source == output clobber, got: {}",
+            a.restore.vhs_result
+        );
+
+        // Stale cached Plan must be cleared when invalid width/height/target is submitted.
+        a.action("restore:mode:presets").unwrap();
+        a.restore.width.clear();
+        a.action("restore:presets:field:width").unwrap();
+        a.input("not_a_num");
+        a.action("restore:presets:plan").unwrap();
+        assert!(a.restore.plan_result.contains("not a number"));
+        a.action("restore:presets:export").unwrap();
+        assert!(
+            a.restore.plan_result.contains("no plan to export"),
+            "Stale plan must not remain exportable after invalid width: {}",
+            a.restore.plan_result
+        );
+
+        // Full Calibrate mode parity on Page::Restore.
+        a.action("restore:mode:calibrate").unwrap();
+        a.draw(&mut c);
+        let cal_keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
+        for k in [
+            "restore:cal:source",
+            "restore:cal:output",
+            "restore:cal:size",
+            "restore:cal:reference",
+            "restore:cal:setup",
+            "restore:cal:delay_limit",
+            "restore:cal:run",
+        ] {
+            assert!(cal_keys.contains(&k), "Missing calibrate control {k}");
+        }
+        let cal_gui_out = data.path.join("gui_calibrated.mp4");
+        a.action("restore:cal:source").unwrap();
+        a.input(tape_path.to_str().unwrap());
+        a.action("restore:cal:output").unwrap();
+        a.input(cal_gui_out.to_str().unwrap());
+        a.action("restore:cal:ref:bars").unwrap();
+        a.action("restore:cal:levels:full").unwrap();
+        a.restore.cal_delay_limit.clear();
+        a.action("restore:cal:delay_limit").unwrap();
+        a.input("24");
+        a.action("restore:cal:run").unwrap();
+        assert!(
+            a.restore.cal_result.contains("Calibrated 64x48") && cal_gui_out.exists(),
+            "Calibrate mode on Page::Restore must calibrate and write output, got: {}",
+            a.restore.cal_result
+        );
+        // Re-running on existing output refuses overwrite.
+        a.action("restore:cal:run").unwrap();
+        assert!(
+            a.restore.cal_result.contains("Refusing to overwrite"),
+            "Calibrate mode must refuse overwrite, got: {}",
+            a.restore.cal_result
+        );
+
+        // Full Picture & Sound sub-page control parity on Page::Restore.
+        a.action("restore:mode:restore").unwrap();
+        a.action("restore:vhs:tab:picture").unwrap();
+        a.draw(&mut c);
+        let pic_keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
+        for k in [
+            "restore:vhs:field:motion",
+            "restore:vhs:field:luma",
+            "restore:vhs:field:chroma",
+            "restore:vhs:field:temporal",
+            "restore:vhs:field:tracking",
+            "restore:vhs:field:jitter_limit",
+            "restore:vhs:field:workers",
+            "restore:vhs:field:tune",
+        ] {
+            assert!(pic_keys.contains(&k), "Missing picture sub-tab control {k}");
+        }
+        a.restore.vhs_motion_text = 10.0f64.to_string();
+        a.restore.vhs_luma_text = 0.4f64.to_string();
+        a.restore.vhs_chroma_text = 0.5f64.to_string();
+        a.restore.vhs_temporal_text = 0.3f64.to_string();
+        a.restore.vhs_tracking_text = 0.8f64.to_string();
+        a.restore.vhs_jitter_limit_text = "12".into();
+        a.restore.vhs_workers_text = "2".into();
+        let tune_file = data.path.join("advisor.json");
+        std::fs::write(&tune_file, serde_json::json!({"hiss": 0.4}).to_string()).unwrap();
+        a.restore.vhs_tune = tune_file.to_str().unwrap().to_owned();
+
+        a.action("restore:vhs:tab:sound").unwrap();
+        a.draw(&mut c);
+        let snd_keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
+        for k in [
+            "restore:vhs:field:hum",
+            "restore:vhs:option:hum_harmonics:3",
+            "restore:vhs:field:hiss",
+            "restore:vhs:field:click_threshold",
+            "restore:vhs:option:clicks:on",
+            "restore:vhs:option:dc:on",
+        ] {
+            assert!(snd_keys.contains(&k), "Missing sound sub-tab control {k}");
+        }
+        a.action("restore:vhs:option:hum:60").unwrap();
+        a.action("restore:vhs:option:hum_harmonics:3").unwrap();
+        a.restore.vhs_hiss_text = 0.35f64.to_string();
+        a.restore.vhs_click_threshold_text = 4.5f64.to_string();
+        a.restore.vhs_head_switch_text = "4".into();
+
+        let tuned_out = data.path.join("gui_tuned.mp4");
+        a.restore.capture_output = tuned_out.to_str().unwrap().to_owned();
+        a.action("restore:vhs:restore").unwrap();
+        assert!(
+            a.restore.vhs_result.contains("advisor contributed")
+                && a.restore.vhs.settings().picture.jitter_limit == 12
+                && a.restore.vhs.settings().sound.hum_harmonics == 3,
+            "Deep picture/sound/tune settings must take effect: {}",
+            a.restore.vhs_result
+        );
+        a.action("restore:vhs:save").unwrap();
+        assert!(tuned_out.exists(), "Tuned MP4 must be written");
+
         a.action("close").unwrap();
         assert!(matches!(a.page, Page::Main));
     }

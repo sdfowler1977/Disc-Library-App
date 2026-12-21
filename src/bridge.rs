@@ -4501,6 +4501,8 @@ impl State {
             .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
         crate::dazzle_monitor_picker::validate_shipped_declaration()
             .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
+        crate::dazzle_restore_widgets::validate_shipped_restore_declarations()
+            .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
         let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
         let c = Config::load();
         if !c.mcp {

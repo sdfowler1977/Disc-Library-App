@@ -1766,12 +1766,27 @@ fn relocated_binary_runs_outside_repo_without_design_directory() {
             json!({"preset": "dvd-480-to-1080", "width": 720, "height": 480}).to_string(),
         ],
     ] {
-        let out = Command::new(&bin_dst)
-            .current_dir(&ext_dir)
-            .env("DISC_LIBRARY_DATA", &ext_dir)
-            .args(&args)
-            .output()
-            .unwrap();
+        // Under multi-threaded test execution on Linux, a concurrent sibling
+        // `fork()` while `fs::copy` had `bin_dst` open can briefly return
+        // ETXTBSY (os error 26) until the sibling child completes `execve`.
+        let out = {
+            let mut attempt = 0u32;
+            loop {
+                match Command::new(&bin_dst)
+                    .current_dir(&ext_dir)
+                    .env("DISC_LIBRARY_DATA", &ext_dir)
+                    .args(&args)
+                    .output()
+                {
+                    Ok(output) => break output,
+                    Err(e) if e.raw_os_error() == Some(26) && attempt < 40 => {
+                        attempt += 1;
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(e) => panic!("failed to execute relocated binary: {e}"),
+                }
+            }
+        };
         assert!(
             out.status.success(),
             "relocated binary failed on {args:?}: {}",
@@ -2435,4 +2450,921 @@ fn out_of_range_restore_numeric_bounds_rejected_across_cli_rpc_and_settings() {
         }),
     );
     assert_eq!(rep_hi["isError"], false, "{rep_hi}");
+}
+
+fn decode_mp4_audio_track_mono_f32(path: &Path, track_index: usize, rate: u32) -> Vec<f32> {
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-i",
+            path.to_str().unwrap(),
+            "-map",
+            &format!("0:a:{track_index}"),
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            &rate.to_string(),
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg decode audio track");
+    assert!(
+        out.status.success(),
+        "ffmpeg decode audio track {track_index} of {} failed: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn goertzel_amplitude(samples: &[f32], rate: f64, target_hz: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let n = samples.len() as f64;
+    let mean = samples.iter().map(|&v| v as f64).sum::<f64>() / n;
+    let mut re = 0.0f64;
+    let mut im = 0.0f64;
+    let w = 2.0 * std::f64::consts::PI * target_hz / rate;
+    for (i, &s) in samples.iter().enumerate() {
+        let x = s as f64 - mean;
+        let angle = w * i as f64;
+        re += x * angle.cos();
+        im -= x * angle.sin();
+    }
+    2.0 * (re * re + im * im).sqrt() / n
+}
+
+fn write_wav_stereo_i16(path: &Path, rate: u32, left: &[f32], right: &[f32]) {
+    assert_eq!(left.len(), right.len());
+    let frames = left.len();
+    let data_bytes = (frames * 4) as u32;
+    let riff_size = 36 + data_bytes;
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_size.to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    buf.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    buf.extend_from_slice(&rate.to_le_bytes());
+    buf.extend_from_slice(&(rate * 4).to_le_bytes());
+    buf.extend_from_slice(&4u16.to_le_bytes());
+    buf.extend_from_slice(&16u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..frames {
+        let l = (left[i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        let r = (right[i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        buf.extend_from_slice(&l.to_le_bytes());
+        buf.extend_from_slice(&r.to_le_bytes());
+    }
+    fs::write(path, buf).unwrap();
+}
+
+#[test]
+fn multitrack_vob_ac3_and_mp2_never_clobber_secondary_track_on_restore() {
+    let scratch = Scratch::new("multitrack-ac3-mp2-no-clobber");
+    let dir = scratch.path();
+    let mix_vob = dir.join("mix.vob");
+
+    // Track 0 = AC-3 (440 Hz), Track 1 = MP2 (1200 Hz, decoded internally to PCM).
+    ffmpeg_run(&[
+        "-f", "lavfi", "-i", "testsrc=size=64x48:rate=25:duration=0.4",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
+        "-f", "lavfi", "-i", "sine=frequency=1200:sample_rate=48000:duration=0.4",
+        "-map", "0:v", "-map", "1:a", "-map", "2:a",
+        "-c:v", "mpeg2video", "-pix_fmt", "yuv420p", "-b:v", "800k",
+        "-c:a:0", "ac3", "-b:a:0", "192k", "-ac:a:0", "2",
+        "-c:a:1", "mp2", "-b:a:1", "192k", "-ac:a:1", "2",
+        "-f", "vob",
+        mix_vob.to_str().unwrap(),
+    ]);
+
+    for (tag, extra) in [
+        ("passthrough", json!({"hum": "off", "clicks": false, "dc": false, "hiss": 0.0})),
+        ("cleaned", json!({"hum": "auto", "clicks": true, "dc": true, "hiss": 0.2})),
+    ] {
+        let out_mp4 = dir.join(format!("mix_{tag}.mp4"));
+        let mut payload = json!({
+            "source": mix_vob.to_str().unwrap(),
+            "output": out_mp4.to_str().unwrap(),
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            payload[k] = v.clone();
+        }
+        let rep = cli(dir, &["--vhs-restore", &payload.to_string()]);
+        assert_eq!(rep["audio_track_count"], 2, "{tag}: {rep}");
+        assert_ffmpeg_decodes_cleanly(&out_mp4);
+
+        let t0 = decode_mp4_audio_track_mono_f32(&out_mp4, 0, 48_000);
+        let t1 = decode_mp4_audio_track_mono_f32(&out_mp4, 1, 48_000);
+        let t0_440 = goertzel_amplitude(&t0, 48_000.0, 440.0);
+        let t0_1200 = goertzel_amplitude(&t0, 48_000.0, 1200.0);
+        let t1_440 = goertzel_amplitude(&t1, 48_000.0, 440.0);
+        let t1_1200 = goertzel_amplitude(&t1, 48_000.0, 1200.0);
+
+        assert!(
+            t0_440 > 0.03 && t0_440 > t0_1200 * 10.0,
+            "{tag}: Track 0 must carry 440 Hz (got 440={t0_440:.4}, 1200={t0_1200:.4})"
+        );
+        assert!(
+            t1_1200 > 0.03 && t1_1200 > t1_440 * 10.0,
+            "{tag}: Track 1 must carry 1200 Hz and NEVER be overwritten by Track 0's 440 Hz (got 440={t1_440:.4}, 1200={t1_1200:.4})"
+        );
+    }
+}
+
+#[test]
+fn compressed_aac_and_ac3_tracks_are_genuinely_cleaned_and_reencoded_matching_report() {
+    let scratch = Scratch::new("aac-ac3-genuine-clean");
+    let dir = scratch.path();
+
+    let rate = 48_000usize;
+    let frames = 24_576usize;
+    let mut sig = Vec::with_capacity(frames);
+    for i in 0..frames {
+        let t = i as f64 / rate as f64;
+        let v = 0.35 * (2.0 * std::f64::consts::PI * 60.0 * t).sin()
+            + 0.12 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()
+            + 0.20;
+        sig.push(v as f32);
+    }
+    for idx in [4_800usize, 12_000, 18_000] {
+        sig[idx] = 0.98;
+    }
+    let wav_path = dir.join("dirty_48k.wav");
+    write_wav_stereo_i16(&wav_path, rate as u32, &sig, &sig);
+
+    let aac_in = dir.join("aac_in.mp4");
+    ffmpeg_run(&[
+        "-f", "lavfi", "-i", "testsrc=size=128x96:rate=25:duration=0.512",
+        "-i", wav_path.to_str().unwrap(),
+        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
+        aac_in.to_str().unwrap(),
+    ]);
+
+    let ac3_in = dir.join("ac3_in.mp4");
+    ffmpeg_run(&[
+        "-f", "lavfi", "-i", "testsrc=size=128x96:rate=25:duration=0.512",
+        "-i", wav_path.to_str().unwrap(),
+        "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
+        "-c:a", "ac3", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        ac3_in.to_str().unwrap(),
+    ]);
+
+    for (codec_tag, src_mp4, hum_arg) in [
+        ("aac_explicit60", &aac_in, json!(60.0)),
+        ("aac_auto", &aac_in, json!("auto")),
+        ("ac3_auto", &ac3_in, json!("auto")),
+    ] {
+        let in_pcm = decode_mp4_audio_track_mono_f32(src_mp4, 0, 48_000);
+        let in_dc = (in_pcm.iter().copied().sum::<f32>() / in_pcm.len() as f32).abs();
+        let in_60 = goertzel_amplitude(&in_pcm, 48_000.0, 60.0);
+        let in_440 = goertzel_amplitude(&in_pcm, 48_000.0, 440.0);
+
+        let out_mp4 = dir.join(format!("cleaned_{codec_tag}.mp4"));
+        let rep = cli(
+            dir,
+            &[
+                "--vhs-restore",
+                &json!({
+                    "source": src_mp4.to_str().unwrap(),
+                    "output": out_mp4.to_str().unwrap(),
+                    "hum": hum_arg,
+                    "clicks": true,
+                    "dc": true,
+                    "hiss": 0.0,
+                })
+                .to_string(),
+            ],
+        );
+        assert_ffmpeg_decodes_cleanly(&out_mp4);
+
+        let before_hum = rep["before"]["hum_level"].as_f64().unwrap();
+        let after_hum = rep["after"]["hum_level"].as_f64().unwrap();
+        let clicks = rep["after"]["clicks"].as_u64().unwrap();
+        assert!(
+            after_hum < before_hum - 10.0,
+            "{codec_tag}: report hum_level must drop by >10 dB, got {before_hum:.2} -> {after_hum:.2}"
+        );
+        assert!(
+            clicks <= 20,
+            "{codec_tag}: click detector must not hallucinate hundreds of clicks on compressed tones, got {clicks}"
+        );
+
+        let out_pcm = decode_mp4_audio_track_mono_f32(&out_mp4, 0, 48_000);
+        let out_dc = (out_pcm.iter().copied().sum::<f32>() / out_pcm.len() as f32).abs();
+        let out_60 = goertzel_amplitude(&out_pcm, 48_000.0, 60.0);
+        let out_440 = goertzel_amplitude(&out_pcm, 48_000.0, 440.0);
+
+        assert!(
+            out_dc < 0.03 && out_dc < in_dc * 0.2,
+            "{codec_tag}: decoded output DC offset must be removed (in={in_dc:.4}, out={out_dc:.4})"
+        );
+        assert!(
+            out_60 < in_60 * 0.15,
+            "{codec_tag}: decoded output 60 Hz hum must actually drop >85% (in={in_60:.4}, out={out_60:.4})"
+        );
+        assert!(
+            out_440 > in_440 * 0.65,
+            "{codec_tag}: 440 Hz programme tone must survive (in={in_440:.4}, out={out_440:.4})"
+        );
+    }
+}
+
+#[test]
+fn hum_auto_detects_50_and_60_hz_at_48k_and_44k1_and_leaves_clean_tone_alone() {
+    let scratch = Scratch::new("hum-auto-48k-44k1");
+    let dir = scratch.path();
+
+    let build_hum_tape = |name: &str, rate: u32, hum_hz: Option<f64>| -> PathBuf {
+        let frames = (rate as usize) / 2; // 0.5s
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f64 / rate as f64;
+            let mut s = 0.20 * (2.0 * std::f64::consts::PI * 440.0 * t).sin();
+            if let Some(hz) = hum_hz {
+                s += 0.35 * (2.0 * std::f64::consts::PI * hz * t).sin();
+            }
+            samples.push(s as f32);
+            samples.push(s as f32);
+        }
+        let y = vec![128u8; 64 * 48];
+        let c = vec![128u8; 32 * 24];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"DISCTAPE1");
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&64u32.to_le_bytes());
+        raw.extend_from_slice(&48u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes()); // progressive
+        raw.extend_from_slice(&1u64.to_le_bytes());
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        raw.extend_from_slice(&rate.to_le_bytes());
+        raw.extend_from_slice(&(frames as u64).to_le_bytes());
+        raw.extend_from_slice(&y);
+        raw.extend_from_slice(&c);
+        raw.extend_from_slice(&c);
+        for v in &samples {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let p = dir.join(name);
+        fs::write(&p, raw).unwrap();
+        p
+    };
+
+    let read_disctape_mono = |path: &Path| -> Vec<f32> {
+        let bytes = fs::read(path).unwrap();
+        let w = u32::from_le_bytes(bytes[13..17].try_into().unwrap()) as usize;
+        let h = u32::from_le_bytes(bytes[17..21].try_into().unwrap()) as usize;
+        let fcount = u64::from_le_bytes(bytes[25..33].try_into().unwrap()) as usize;
+        let ch = u32::from_le_bytes(bytes[33..37].try_into().unwrap()) as usize;
+        let audio_start = 49 + fcount * (w * h * 3 / 2);
+        bytes[audio_start..]
+            .chunks_exact(4 * ch)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+
+    for (rate, hz) in [(48_000u32, 60.0), (48_000, 50.0), (44_100, 60.0), (44_100, 50.0)] {
+        let hz_u = hz as u32;
+        let src = build_hum_tape(&format!("in_{rate}_{hz_u}.disctape"), rate, Some(hz));
+        let dst = dir.join(format!("out_{rate}_{hz_u}.disctape"));
+        let before_mono = read_disctape_mono(&src);
+        let in_hum = goertzel_amplitude(&before_mono, rate as f64, hz);
+
+        let rep = cli(
+            dir,
+            &[
+                "--vhs-restore",
+                &json!({
+                    "source": src.to_str().unwrap(),
+                    "output": dst.to_str().unwrap(),
+                    "hum": "auto",
+                    "hiss": 0.0,
+                    "clicks": false,
+                    "dc": false,
+                    "luma": 0.0,
+                    "chroma": 0.0,
+                    "temporal": 0.0,
+                    "tracking": 0.0,
+                })
+                .to_string(),
+            ],
+        );
+        let after_mono = read_disctape_mono(&dst);
+        let out_hum = goertzel_amplitude(&after_mono, rate as f64, hz);
+        let out_440 = goertzel_amplitude(&after_mono, rate as f64, 440.0);
+        assert!(
+            out_hum < in_hum * 0.10,
+            "sr={rate} hz={hz}: hum:auto must suppress {hz} Hz by >90% (in={in_hum:.4}, out={out_hum:.4})"
+        );
+        assert!(
+            out_440 > 0.18,
+            "sr={rate} hz={hz}: 440 Hz tone must stay intact, got {out_440:.4}"
+        );
+        assert!(
+            rep["after"]["hum_level"].as_f64().unwrap()
+                < rep["before"]["hum_level"].as_f64().unwrap() - 12.0,
+            "sr={rate} hz={hz}: report hum_level must reflect >12 dB drop: {rep}"
+        );
+    }
+
+    // Hum-free 48 kHz 440 Hz clip must not trigger false hum removal.
+    let clean_src = build_hum_tape("clean_48k.disctape", 48_000, None);
+    let clean_dst = dir.join("clean_48k_out.disctape");
+    let _ = cli(
+        dir,
+        &[
+            "--vhs-restore",
+            &json!({
+                "source": clean_src.to_str().unwrap(),
+                "output": clean_dst.to_str().unwrap(),
+                "hum": "auto",
+                "hiss": 0.0,
+                "clicks": false,
+                "dc": false,
+            })
+            .to_string(),
+        ],
+    );
+    let clean_out = read_disctape_mono(&clean_dst);
+    assert!(
+        goertzel_amplitude(&clean_out, 48_000.0, 440.0) > 0.19,
+        "clean 440 Hz tone must remain untouched"
+    );
+}
+
+#[test]
+fn destructive_file_safety_guards_cli_and_rpc_across_all_containers_and_scratch_symlinks() {
+    let scratch = Scratch::new("file-safety-matrix");
+    let dir = scratch.path();
+    let sub = dir.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+
+    let src_tape = tape_capture(dir, "safe_in.disctape", 64, 48, 2, 2, 1600, 48_000);
+    let src_bytes = fs::read(&src_tape).unwrap();
+    let (_server, addr, key) = start_mcp_server(dir);
+
+    // 1. Path traversal (`..`) rejected across positional CLI, JSON CLI, and MCP RPC.
+    for ext in ["mp4", "mov", "disctape", "raw"] {
+        let escaped_cal = format!("{}/../escaped_cal.{ext}", sub.display());
+        let escaped_res = format!("{}/../escaped_res.{ext}", sub.display());
+        let (ok1, _, _) = run(dir, &["--vhs-calibrate", src_tape.to_str().unwrap(), &escaped_cal]);
+        assert!(!ok1 && !dir.join(format!("escaped_cal.{ext}")).exists());
+        let (ok2, _, _) = run(dir, &["--vhs-restore", src_tape.to_str().unwrap(), &escaped_res]);
+        assert!(!ok2 && !dir.join(format!("escaped_res.{ext}")).exists());
+
+        let r1 = mcp_rpc(
+            &addr,
+            &key,
+            "tools/call",
+            json!({"name": "vhs_calibration", "arguments": {"source": src_tape.to_str().unwrap(), "output": escaped_cal}}),
+        );
+        assert_eq!(r1["isError"], true, "{r1}");
+        let r2 = mcp_rpc(
+            &addr,
+            &key,
+            "tools/call",
+            json!({"name": "vhs_restore", "arguments": {"source": src_tape.to_str().unwrap(), "output": escaped_res}}),
+        );
+        assert_eq!(r2["isError"], true, "{r2}");
+    }
+    let dotdot_src = format!("{}/../safe_in.disctape", sub.display());
+    let (ok_intake_pos, _, _) = run(dir, &["--legacy-intake", &dotdot_src]);
+    assert!(!ok_intake_pos, "positional legacy_intake must reject ..");
+    let r_intake = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({"name": "legacy_intake", "arguments": {"source": dotdot_src}}),
+    );
+    assert_eq!(r_intake["isError"], true, "{r_intake}");
+
+    // 2. Existing regular file overwrite refused across .mp4, .mov, .disctape, .raw.
+    let sentinel = b"SENTINEL_DO_NOT_OVERWRITE";
+    for ext in ["mp4", "mov", "disctape", "raw"] {
+        let existing = dir.join(format!("existing.{ext}"));
+        fs::write(&existing, sentinel).unwrap();
+
+        let (ok_cal, _, _) = run(
+            dir,
+            &["--vhs-calibrate", src_tape.to_str().unwrap(), existing.to_str().unwrap()],
+        );
+        assert!(!ok_cal);
+        assert_eq!(fs::read(&existing).unwrap(), sentinel);
+
+        let (ok_res, _, _) = run(
+            dir,
+            &["--vhs-restore", src_tape.to_str().unwrap(), existing.to_str().unwrap()],
+        );
+        assert!(!ok_res);
+        assert_eq!(fs::read(&existing).unwrap(), sentinel);
+
+        let rpc_res = mcp_rpc(
+            &addr,
+            &key,
+            "tools/call",
+            json!({"name": "vhs_restore", "arguments": {"source": src_tape.to_str().unwrap(), "output": existing.to_str().unwrap()}}),
+        );
+        assert_eq!(rpc_res["isError"], true, "{rpc_res}");
+        assert_eq!(fs::read(&existing).unwrap(), sentinel);
+    }
+
+    // 3. `source == output` clobber refused; source remains byte-exact.
+    let (ok_self_cal, _, _) = run(
+        dir,
+        &["--vhs-calibrate", src_tape.to_str().unwrap(), src_tape.to_str().unwrap()],
+    );
+    assert!(!ok_self_cal);
+    let (ok_self_res, _, _) = run(
+        dir,
+        &["--vhs-restore", src_tape.to_str().unwrap(), src_tape.to_str().unwrap()],
+    );
+    assert!(!ok_self_res);
+    assert_eq!(fs::read(&src_tape).unwrap(), src_bytes);
+
+    // 4. Symlink output, dangling symlink output, hardlink output, scratch symlink, and symlink source.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, sentinel).unwrap();
+
+        for ext in ["mp4", "mov", "disctape", "raw"] {
+            let sym_out = dir.join(format!("sym_out.{ext}"));
+            symlink(&victim, &sym_out).unwrap();
+            let (ok_sym_cal, _, _) = run(
+                dir,
+                &["--vhs-calibrate", src_tape.to_str().unwrap(), sym_out.to_str().unwrap()],
+            );
+            assert!(!ok_sym_cal);
+            assert_eq!(fs::read(&victim).unwrap(), sentinel);
+
+            let rpc_sym_res = mcp_rpc(
+                &addr,
+                &key,
+                "tools/call",
+                json!({"name": "vhs_restore", "arguments": {"source": src_tape.to_str().unwrap(), "output": sym_out.to_str().unwrap()}}),
+            );
+            assert_eq!(rpc_sym_res["isError"], true);
+            assert_eq!(fs::read(&victim).unwrap(), sentinel);
+
+            let missing_target = dir.join(format!("missing_target.{ext}"));
+            let dangling = dir.join(format!("dangling_out.{ext}"));
+            symlink(&missing_target, &dangling).unwrap();
+            let (ok_dang, _, _) = run(
+                dir,
+                &["--vhs-restore", src_tape.to_str().unwrap(), dangling.to_str().unwrap()],
+            );
+            assert!(!ok_dang && !missing_target.exists());
+        }
+
+        // Hardlink output (`nlink == 2`) refused without touching victim.
+        let hardlink_out = dir.join("hardlink_out.mp4");
+        fs::hard_link(&victim, &hardlink_out).unwrap();
+        let (ok_hard, _, _) = run(
+            dir,
+            &["--vhs-restore", src_tape.to_str().unwrap(), hardlink_out.to_str().unwrap()],
+        );
+        assert!(!ok_hard);
+        assert_eq!(fs::read(&victim).unwrap(), sentinel);
+
+        // Pre-planted `<output>.part.video` and `<output>.part.audio0` scratch symlinks
+        // must NEVER clobber `victim.txt` when writing `<output>.mp4`!
+        let clean_mp4_out = dir.join("scratch_guarded.mp4");
+        symlink(&victim, dir.join("scratch_guarded.mp4.part.video")).unwrap();
+        symlink(&victim, dir.join("scratch_guarded.mp4.part.audio0")).unwrap();
+        let _ = cli(
+            dir,
+            &[
+                "--vhs-restore",
+                &json!({
+                    "source": src_tape.to_str().unwrap(),
+                    "output": clean_mp4_out.to_str().unwrap(),
+                })
+                .to_string(),
+            ],
+        );
+        assert!(clean_mp4_out.exists());
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            sentinel,
+            "Predictable .part.video / .part.audio0 symlinks must never be touched!"
+        );
+
+        // Symlink source refused across vhs_calibration, vhs_restore, and legacy_intake.
+        let sym_src = dir.join("sym_source.disctape");
+        symlink(&src_tape, &sym_src).unwrap();
+        let (ok_ss_cal, _, _) = run(
+            dir,
+            &[
+                "--vhs-calibrate",
+                sym_src.to_str().unwrap(),
+                dir.join("never_ss1.mp4").to_str().unwrap(),
+            ],
+        );
+        assert!(!ok_ss_cal && !dir.join("never_ss1.mp4").exists());
+        let (ok_ss_res, _, _) = run(
+            dir,
+            &[
+                "--vhs-restore",
+                sym_src.to_str().unwrap(),
+                dir.join("never_ss2.mp4").to_str().unwrap(),
+            ],
+        );
+        assert!(!ok_ss_res && !dir.join("never_ss2.mp4").exists());
+        let (ok_ss_int, _, _) = run(dir, &["--legacy-intake", sym_src.to_str().unwrap()]);
+        assert!(!ok_ss_int);
+        let rpc_ss_int = mcp_rpc(
+            &addr,
+            &key,
+            "tools/call",
+            json!({"name": "legacy_intake", "arguments": {"source": sym_src.to_str().unwrap()}}),
+        );
+        assert_eq!(rpc_ss_int["isError"], true);
+    }
+}
+
+#[test]
+fn legacy_intake_rejects_corrupt_avi_overflowing_disctape_and_magic_only_mkv_asf_in_cli_and_rpc() {
+    let scratch = Scratch::new("legacy-intake-anti-spoof");
+    let dir = scratch.path();
+    let (_server, addr, key) = start_mcp_server(dir);
+
+    // 1. Corrupt RIFF AVI carrying a header with no frame index (`demux` failure).
+    let fake_avi = dir.join("fake_riff_avi.avi");
+    {
+        let mut avih = vec![0u8; 56];
+        avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+        avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+        avih[32..36].copy_from_slice(&64u32.to_le_bytes());
+        avih[36..40].copy_from_slice(&48u32.to_le_bytes());
+        let hdrl = riff_list(b"hdrl", &riff_chunk(b"avih", &avih));
+        let movi = riff_list(b"movi", &[]);
+        let mut body = Vec::new();
+        body.extend_from_slice(b"AVI ");
+        body.extend_from_slice(&hdrl);
+        body.extend_from_slice(&movi);
+        let mut riff = b"RIFF".to_vec();
+        riff.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&body);
+        fs::write(&fake_avi, riff).unwrap();
+    }
+
+    // 2. Overflowing DISCTAPE1 sound_frames and video frame_count.
+    let overflow_sound = dir.join("overflow_sound.disctape");
+    {
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"DISCTAPE1");
+        hdr.extend_from_slice(&1u32.to_le_bytes());
+        hdr.extend_from_slice(&64u32.to_le_bytes());
+        hdr.extend_from_slice(&48u32.to_le_bytes());
+        hdr.extend_from_slice(&1u32.to_le_bytes());
+        hdr.extend_from_slice(&1u64.to_le_bytes());
+        hdr.extend_from_slice(&2u32.to_le_bytes());
+        hdr.extend_from_slice(&48_000u32.to_le_bytes());
+        hdr.extend_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&overflow_sound, hdr).unwrap();
+    }
+    let overflow_frames = dir.join("overflow_frames.disctape");
+    {
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"DISCTAPE1");
+        hdr.extend_from_slice(&1u32.to_le_bytes());
+        hdr.extend_from_slice(&64u32.to_le_bytes());
+        hdr.extend_from_slice(&48u32.to_le_bytes());
+        hdr.extend_from_slice(&1u32.to_le_bytes());
+        hdr.extend_from_slice(&u64::MAX.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        hdr.extend_from_slice(&0u64.to_le_bytes());
+        fs::write(&overflow_frames, hdr).unwrap();
+    }
+
+    // 3. Magic-only garbage .mkv (`\x1a\x45\xdf\xa3` + 32 x `\xff`) and .asf (ASF GUID + 32 x `\xff`).
+    let bad_mkv = dir.join("bad.mkv");
+    {
+        let mut b = vec![0x1A, 0x45, 0xDF, 0xA3];
+        b.extend(std::iter::repeat_n(0xFFu8, 32));
+        fs::write(&bad_mkv, b).unwrap();
+    }
+    let bad_asf = dir.join("bad.asf");
+    {
+        let mut b = vec![
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ];
+        b.extend(std::iter::repeat_n(0xFFu8, 32));
+        fs::write(&bad_asf, b).unwrap();
+    }
+
+    for bad in [&fake_avi, &overflow_sound, &overflow_frames, &bad_mkv, &bad_asf] {
+        let s = bad.to_str().unwrap();
+        let (ok_pos, stdout_pos, _) = run(dir, &["--legacy-intake", s]);
+        assert!(
+            !ok_pos,
+            "positional --legacy-intake must exit non-zero on {s}, stdout={stdout_pos}"
+        );
+        let (ok_json, stdout_json, _) =
+            run(dir, &["--legacy-intake", &json!({"source": s}).to_string()]);
+        assert!(
+            !ok_json,
+            "JSON --legacy-intake must exit non-zero on {s}, stdout={stdout_json}"
+        );
+        let rpc = mcp_rpc(
+            &addr,
+            &key,
+            "tools/call",
+            json!({"name": "legacy_intake", "arguments": {"source": s}}),
+        );
+        assert_eq!(
+            rpc["isError"], true,
+            "MCP tools/call legacy_intake must reject {s}: {rpc}"
+        );
+    }
+}
+
+#[test]
+fn head_switch_bounds_calibration_border_levels_tbc_sine_jitter_and_live_r16_memory_policy() {
+    let scratch = Scratch::new("p2-bounds-cal-tbc-r16");
+    let dir = scratch.path();
+    let src_tape = tape_capture(dir, "base.disctape", 64, 48, 2, 2, 1600, 48_000);
+    let (_server, addr, key) = start_mcp_server(dir);
+
+    // 1. Unbounded head_switch (9999999) and >= height/2 (24 on 64x48) rejected across CLI, RPC, and settings_set.
+    let (ok_pos_hs, _, _) = run(
+        dir,
+        &[
+            "--vhs-restore",
+            src_tape.to_str().unwrap(),
+            dir.join("never_hs1.disctape").to_str().unwrap(),
+            "--head-switch",
+            "9999999",
+        ],
+    );
+    assert!(!ok_pos_hs && !dir.join("never_hs1.disctape").exists());
+
+    let rpc_hs_huge = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "vhs_restore",
+            "arguments": {
+                "source": src_tape.to_str().unwrap(),
+                "output": dir.join("never_hs2.disctape").to_str().unwrap(),
+                "head_switch": 9999999
+            }
+        }),
+    );
+    assert_eq!(rpc_hs_huge["isError"], true, "{rpc_hs_huge}");
+
+    let rpc_hs_half = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "vhs_restore",
+            "arguments": {
+                "source": src_tape.to_str().unwrap(),
+                "output": dir.join("never_hs3.disctape").to_str().unwrap(),
+                "head_switch": 24
+            }
+        }),
+    );
+    assert_eq!(rpc_hs_half["isError"], true, "{rpc_hs_half}");
+
+    let (ok_set_hs, _, _) = run(
+        dir,
+        &["--settings-set", r#"vhs_restore={"head_switch":9999999}"#],
+    );
+    assert!(!ok_set_hs);
+
+    // 2. Calibration active-picture levels & drift unpolluted by noisy bottom border + 72-sample chroma delay.
+    let (w, h) = (400usize, 64usize);
+    let (cw, ch) = (w / 2, h / 2);
+    let mut y_plane = vec![36u8; w * h];
+    for y in 0..(h - 6) {
+        for x in 100..w {
+            y_plane[y * w + x] = 205;
+        }
+    }
+    // Bottom 6 lines hold noisy head-switch switching codes 16 / 240.
+    for y in (h - 6)..h {
+        for x in 0..w {
+            y_plane[y * w + x] = if (x + y * 3) % 2 == 0 { 16 } else { 240 };
+        }
+    }
+    // Symmetric left/right opposite chroma lobes around neutral 128, delayed by +72 samples.
+    let mut cb_true = vec![128u8; cw * ch];
+    for cy in 0..(ch - 3) {
+        for cx in 0..cw {
+            cb_true[cy * cw + cx] = if cx < 50 { 96 } else { 139 };
+        }
+    }
+    // Shift chroma right by +72 samples (`delayed[cx] = true[cx - 72]`) + +6 DC drift.
+    let mut cb_delayed = vec![128u8; cw * ch];
+    let cr_delayed = vec![134u8; cw * ch];
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let src_cx = cx.saturating_sub(72);
+            cb_delayed[cy * cw + cx] = (cb_true[cy * cw + src_cx] as i32 + 6).clamp(0, 255) as u8;
+        }
+    }
+    let cal_in = dir.join("border_delay72.raw");
+    let mut raw_pic = Vec::with_capacity(w * h + 2 * cw * ch);
+    raw_pic.extend_from_slice(&y_plane);
+    raw_pic.extend_from_slice(&cb_delayed);
+    raw_pic.extend_from_slice(&cr_delayed);
+    fs::write(&cal_in, &raw_pic).unwrap();
+
+    let cal_out = dir.join("border_delay72_out.raw");
+    let cal_rep = cli(
+        dir,
+        &[
+            "--vhs-calibration",
+            &json!({
+                "source": cal_in.to_str().unwrap(),
+                "output": cal_out.to_str().unwrap(),
+                "size": "400x64",
+                "delay_limit": 80,
+                "crop_border": true,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(cal_rep["output_height"], 58, "{cal_rep}");
+    assert!(
+        (cal_rep["chroma"]["delay_samples"].as_f64().unwrap() - 72.0).abs() < 1.5,
+        "{cal_rep}"
+    );
+    assert!(
+        cal_rep["verify"]["residual_black_code"].as_f64().unwrap() < 2.0,
+        "border noise must not pollute active picture black calibration: {cal_rep}"
+    );
+    assert!(
+        cal_rep["verify"]["residual_drift"].as_f64().unwrap() < 2.0,
+        "delay-aligned active picture must have near-zero residual chroma drift: {cal_rep}"
+    );
+
+    // 3. TBC horizontal sine-jitter stabilization on 128x64 (`±3 px` 6-line sine period).
+    let (jw, jh) = (128usize, 64usize);
+    let mut j_y = vec![40u8; jw * jh];
+    for y in 0..jh {
+        let shift = (3.0 * (2.0 * std::f64::consts::PI * y as f64 / 6.0).sin()).round() as i32;
+        let edge = (64 + shift) as usize;
+        for x in edge..jw {
+            j_y[y * jw + x] = 210;
+        }
+    }
+    let edge_std = |plane: &[u8]| -> f64 {
+        let cols: Vec<f64> = (2..jh - 2)
+            .map(|y| {
+                (0..jw)
+                    .find(|&x| plane[y * jw + x] >= 125)
+                    .unwrap_or(64) as f64
+            })
+            .collect();
+        let mean = cols.iter().sum::<f64>() / cols.len() as f64;
+        (cols.iter().map(|c| (c - mean).powi(2)).sum::<f64>() / cols.len() as f64).sqrt()
+    };
+    let before_std = edge_std(&j_y);
+    let j_c = vec![128u8; (jw / 2) * (jh / 2)];
+    let mut j_tape = Vec::new();
+    j_tape.extend_from_slice(b"DISCTAPE1");
+    j_tape.extend_from_slice(&1u32.to_le_bytes());
+    j_tape.extend_from_slice(&(jw as u32).to_le_bytes());
+    j_tape.extend_from_slice(&(jh as u32).to_le_bytes());
+    j_tape.extend_from_slice(&1u32.to_le_bytes());
+    j_tape.extend_from_slice(&1u64.to_le_bytes());
+    j_tape.extend_from_slice(&0u32.to_le_bytes());
+    j_tape.extend_from_slice(&0u32.to_le_bytes());
+    j_tape.extend_from_slice(&0u64.to_le_bytes());
+    j_tape.extend_from_slice(&j_y);
+    j_tape.extend_from_slice(&j_c);
+    j_tape.extend_from_slice(&j_c);
+    let jitter_in = dir.join("sine_jitter.disctape");
+    let jitter_out = dir.join("sine_jitter_out.disctape");
+    fs::write(&jitter_in, &j_tape).unwrap();
+
+    let _ = cli(
+        dir,
+        &[
+            "--vhs-restore",
+            &json!({
+                "source": jitter_in.to_str().unwrap(),
+                "output": jitter_out.to_str().unwrap(),
+                "deinterlace": "none",
+                "head_switch": "off",
+                "tracking": 1.0,
+                "jitter_limit": 8,
+                "luma": 0.0,
+                "chroma": 0.0,
+                "temporal": 0.0,
+            })
+            .to_string(),
+        ],
+    );
+    let restored_bytes = fs::read(&jitter_out).unwrap();
+    let after_std = edge_std(&restored_bytes[49..49 + jw * jh]);
+    assert!(
+        after_std < before_std * 0.55,
+        "TBC stabilization must substantially cut 6-line sine jitter std ({before_std:.2} -> {after_std:.2} px)"
+    );
+
+    // 4. R16 live MemoryPolicy (`performance` and `--yolo` CLI flags + tight ceiling enforcement in Standard vs YOLO).
+    let perf_mp4 = dir.join("perf_mode.mp4");
+    let (ok_perf, _, err_perf) = run(
+        dir,
+        &[
+            "--memory-budget-mode",
+            "performance",
+            "--vhs-restore",
+            &json!({"source": src_tape.to_str().unwrap(), "output": perf_mp4.to_str().unwrap()})
+                .to_string(),
+        ],
+    );
+    assert!(ok_perf && perf_mp4.exists(), "performance mode failed: {err_perf}");
+
+    let yolo_mp4 = dir.join("yolo_mode.mp4");
+    let (ok_yolo, _, err_yolo) = run(
+        dir,
+        &[
+            "--yolo",
+            "--vhs-calibration",
+            &json!({"source": src_tape.to_str().unwrap(), "output": yolo_mp4.to_str().unwrap()})
+                .to_string(),
+        ],
+    );
+    assert!(ok_yolo && yolo_mp4.exists(), "yolo mode failed: {err_yolo}");
+
+    // Configure a tiny 1 KiB ceiling via MCP `memory_budget` in Standard mode -> tape read is refused;
+    // then switch `memory_budget` to `yolo` -> software ceiling is lifted and restore succeeds!
+    let cfg_tight = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "memory_budget",
+            "arguments": {"action": "configure", "mode": "standard", "ceiling_bytes": 1024}
+        }),
+    );
+    assert_eq!(cfg_tight["isError"], false, "{cfg_tight}");
+
+    let tight_refused = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "vhs_restore",
+            "arguments": {
+                "source": src_tape.to_str().unwrap(),
+                "output": dir.join("tight_blocked.mp4").to_str().unwrap()
+            }
+        }),
+    );
+    assert_eq!(
+        tight_refused["isError"], true,
+        "Standard mode with 1 KiB ceiling must refuse multi-KiB tape buffer: {tight_refused}"
+    );
+    assert!(!dir.join("tight_blocked.mp4").exists());
+
+    let cfg_yolo = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "memory_budget",
+            "arguments": {"action": "configure", "mode": "yolo"}
+        }),
+    );
+    assert_eq!(cfg_yolo["isError"], false, "{cfg_yolo}");
+
+    let yolo_unbounded_out = dir.join("yolo_unbounded.mp4");
+    let yolo_passed = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "vhs_restore",
+            "arguments": {
+                "source": src_tape.to_str().unwrap(),
+                "output": yolo_unbounded_out.to_str().unwrap()
+            }
+        }),
+    );
+    assert_eq!(
+        yolo_passed["isError"], false,
+        "YOLO mode must lift software budget ceiling and succeed: {yolo_passed}"
+    );
+    assert!(yolo_unbounded_out.exists());
 }
