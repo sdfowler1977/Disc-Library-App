@@ -320,10 +320,11 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         {
             return Err("Use either input or direct operation arguments".into());
         }
+        let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
         let ok = match d["type"].as_str() {
             Some("string") => v
                 .as_str()
-                .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
+                .is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
             Some("integer") => {
                 if d.get("minimum").and_then(V::as_i64) == Some(0) {
                     v.is_u64()
@@ -342,7 +343,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             Some("array") => v.is_array(),
             Some("object") => v.is_object(),
             None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| types.iter().any(|kind| match kind.as_str() {
-                Some("string") => v.as_str().is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
+                Some("string") => v.as_str().is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
                 Some("number") => v.is_number(),
                 Some("integer") => v.is_i64() || v.is_u64(),
                 Some("boolean") => v.is_boolean(),

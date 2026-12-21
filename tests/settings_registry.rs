@@ -78,6 +78,45 @@ fn the_layers_are_walked_from_the_highest_to_the_lowest() {
         Origin::CliOrServeSession
     );
 
+    // Each layer holds its own value and reads on its own: the built-in
+    // default reads through the descriptor, and a layer that holds nothing
+    // reads as None.
+    assert_eq!(
+        registry.layer_value(Origin::BuiltInDefault, LAYER_KEY),
+        Some(SettingValue::Int(12))
+    );
+    assert_eq!(
+        registry.layer_value(Origin::Profile, LAYER_KEY),
+        Some(SettingValue::Int(20))
+    );
+    assert_eq!(
+        registry.layer_value(Origin::ModePreset, LAYER_KEY),
+        Some(SettingValue::Int(30))
+    );
+    assert_eq!(
+        registry.layer_value(Origin::DeterministicRecommendation, LAYER_KEY),
+        Some(SettingValue::Int(40))
+    );
+    assert_eq!(registry.layer_value(Origin::AiProposal, LAYER_KEY), None);
+    assert_eq!(
+        registry.layer_value(Origin::UserOverride, LAYER_KEY),
+        Some(SettingValue::Int(50))
+    );
+    assert_eq!(
+        registry.layer_value(Origin::CliOrServeSession, LAYER_KEY),
+        Some(SettingValue::Int(60))
+    );
+
+    // A key that no layer holds reads as None at every layer.
+    assert_eq!(
+        registry.layer_value(Origin::BuiltInDefault, "cap.no.such.key"),
+        None
+    );
+    assert_eq!(
+        registry.layer_value(Origin::CliOrServeSession, "cap.no.such.key"),
+        None
+    );
+
     // The order of the origins is the order of the layers.
     assert!(Origin::BuiltInDefault < Origin::Profile);
     assert!(Origin::Profile < Origin::ModePreset);
@@ -1006,4 +1045,30 @@ fn encode_device_is_uncapped_and_validated_against_dynamic_discovery() {
         .set_user("enc.device", SettingValue::Text("cuda:999".to_owned()))
         .is_err());
     assert_eq!(live_reg.get_text("enc.device").unwrap(), "auto");
+}
+
+#[test]
+fn clear_layer_removes_precedence_override_and_cli_rejects_extra_args() {
+    let mut registry = SettingsRegistry::new();
+    registry
+        .set_profile("capture.source", SettingValue::Text("monitor:HDMI-0".into()))
+        .unwrap();
+    registry
+        .set_user("capture.source", SettingValue::Text("monitor:DP-1".into()))
+        .unwrap();
+    assert_eq!(registry.get_text("capture.source").unwrap(), "monitor:DP-1");
+    registry.clear_layer(Origin::UserOverride, "capture.source");
+    assert_eq!(registry.get_text("capture.source").unwrap(), "monitor:HDMI-0");
+    registry.clear_layer(Origin::Profile, "capture.source");
+    assert_eq!(registry.get_text("capture.source").unwrap(), "auto");
+
+    let args: Vec<String> = vec![
+        "--settings-get".into(),
+        "capture.source".into(),
+        "--bogus".into(),
+    ];
+    match cli_dispatch(&args, &mut registry) {
+        CliOutcome::Failed(msg) => assert!(msg.contains("--bogus"), "unexpected: {msg}"),
+        other => panic!("expected Failed on extra CLI arg, got {other:?}"),
+    }
 }

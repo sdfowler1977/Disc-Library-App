@@ -4240,6 +4240,28 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
     }
 }
 
+/// Persist the shared `studio.json` registry document under `studio.lock`,
+/// retaining any legacy unified picture overrides verbatim.
+pub fn save_studio_settings(registry: &crate::settings_registry::SettingsRegistry) -> R<()> {
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(dir.join("studio.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    save_studio_settings_unlocked(registry, &dir)
+}
+
+fn save_studio_settings_unlocked(
+    registry: &crate::settings_registry::SettingsRegistry,
+    dir: &Path,
+) -> R<()> {
+    save_settings_store(registry, dir)
+}
+
 // Consult the unified picture store only for requested values. An invalid
 // row must not prevent unrelated Studio work or reads of other settings.
 fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, requested: Option<&str>) -> R<()> {
@@ -4606,7 +4628,7 @@ fn persist_widget_state(
             crate::settings_registry::SettingValue::Text(wrapped.to_string()),
         )
         .map_err(|e| e.to_string())?;
-    save_settings_store(settings, &dir)
+    save_studio_settings_unlocked(settings, &dir)
 }
 
 /// Persist the state produced by a capture studio widget operation result.
@@ -4691,14 +4713,6 @@ pub(crate) fn save_runtime_settings_and_encode_device(
     Ok(())
 }
 
-/// Path to the live `studio.json` configuration document.
-pub(crate) fn studio_settings_path() -> PathBuf {
-    crate::queue::home().join("studio.json")
-}
-
-/// Write the settings store to studio.json, retaining the older Studio values
-/// the unified picture store now owns, so the retained copies survive every
-/// save path.
 fn save_settings_store(
     settings: &crate::settings_registry::SettingsRegistry,
     dir: &std::path::Path,
@@ -4717,6 +4731,11 @@ fn save_settings_store(
         }
     }
     crate::queue::save(&dir.join("studio.json"), &document.to_string())
+}
+
+/// Path to the live `studio.json` configuration document.
+pub(crate) fn studio_settings_path() -> PathBuf {
+    crate::queue::home().join("studio.json")
 }
 
 pub fn settings_command(args: &[String]) -> R<String> {
@@ -4770,6 +4789,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
         }
         _ => {}
     }
+    let before_settings = settings.clone();
     let value = match cli_dispatch(args, &mut settings) {
         CliOutcome::Described(rows) => {
             for (key, _, _) in OPERATIONS {
@@ -4807,18 +4827,33 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 let defaults = settings.get_text(row.key).map_err(|e| e.to_string())?;
                 operation_defaults(row.key, &defaults)?;
             }
-            settings
-                .set_user(row.key, row.value.clone())
-                .map_err(|e| e.to_string())?;
+            let final_row = if crate::capture_select::is_capture_setting_key(row.key) {
+                let raw = args
+                    .get(1)
+                    .and_then(|pair| pair.split_once('='))
+                    .map(|(_, value)| value)
+                    .unwrap_or_default();
+                settings = crate::capture_select::apply_capture_updates_live(
+                    &before_settings,
+                    &[(row.key, raw)],
+                    crate::settings_registry::Origin::Profile,
+                )?;
+                settings.view(row.key).map_err(|e| e.to_string())?
+            } else {
+                settings
+                    .set_user(row.key, row.value.clone())
+                    .map_err(|e| e.to_string())?;
+                row
+            };
             let dir = crate::queue::home();
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             save_settings_store(&settings, &dir)?;
-            if row.key == "enc.device" {
-                if let Some(device) = row.value.as_text() {
+            if final_row.key == "enc.device" {
+                if let Some(device) = final_row.value.as_text() {
                     crate::overrides::save_encode_device(device)?;
                 }
             }
-            view_to_json(&row)
+            view_to_json(&final_row)
         }
     };
     Ok(value.to_string())

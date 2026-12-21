@@ -19,6 +19,10 @@ use std::fmt;
 pub const DECLARATION: &str =
     include_str!("../design/widgets/widget.disc-library.capture-monitor-picker.dzv3");
 
+/// The relative path of the shipped declaration inside `design/widgets`.
+pub const DOCUMENT_PATH: &str =
+    concat!("design", "/widgets/widget.disc-library.capture-monitor-picker.dzv3");
+
 /// The identifier of the widget this module binds.
 pub const WIDGET_ID: &str = "widget.disc-library.capture-monitor-picker";
 
@@ -41,7 +45,13 @@ const CATALOG_SCHEMA_VERSION: i64 = 2;
 pub const DATA_CONTRACTS: [&str; 2] = ["capture.monitor.focus", "capture.crop.bounds"];
 
 /// The actions the widget declares, in the order the catalog carries them.
-pub const ACTIONS: [&str; 2] = ["apply_crop", "reset_crop"];
+pub const ACTIONS: [&str; 5] = [
+    "apply_crop",
+    "reset_crop",
+    "detect_crop",
+    "accept_crop",
+    "refresh_sources",
+];
 
 /// What can stop the declaration from binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,13 +146,6 @@ impl Value {
     fn as_bool(&self) -> Option<bool> {
         match self {
             Value::Bool(value) => Some(*value),
-            _ => None,
-        }
-    }
-
-    fn as_array_mut(&mut self) -> Option<&mut Vec<Value>> {
-        match self {
-            Value::Array(items) => Some(items),
             _ => None,
         }
     }
@@ -763,6 +766,42 @@ const USER_TEXT_KEYS: [&str; 13] = [
     "summary_format",
 ];
 
+/// One validated node from the widget declaration's object tree, carrying
+/// its slot, component kind, widget class, layout order, action command,
+/// child indices, and typed text/number/boolean properties so the live UI
+/// renders directly from the `.dzv3` declaration without hardcoded drift.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclaredNode {
+    pub id: String,
+    pub stable_id: String,
+    pub slot: String,
+    pub kind: String,
+    pub widget_class: String,
+    pub order: i32,
+    pub command: Option<String>,
+    pub children: Vec<usize>,
+    pub text_props: BTreeMap<String, String>,
+    pub number_props: BTreeMap<String, i64>,
+    pub bool_props: BTreeMap<String, bool>,
+}
+
+impl DeclaredNode {
+    /// Read a string property declared on this node.
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.text_props.get(key).map(String::as_str)
+    }
+
+    /// Read a whole-number property declared on this node.
+    pub fn number(&self, key: &str) -> Option<i64> {
+        self.number_props.get(key).copied()
+    }
+
+    /// Read a boolean property declared on this node.
+    pub fn flag(&self, key: &str) -> Option<bool> {
+        self.bool_props.get(key).copied()
+    }
+}
+
 /// The binding's view of the validated declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declaration {
@@ -776,11 +815,94 @@ pub struct Declaration {
     pub actions: Vec<String>,
     /// The data contracts the widget consumes.
     pub data_contracts: Vec<String>,
+    /// Every node of the validated `.dzv3` object tree in walk order.
+    pub nodes: Vec<DeclaredNode>,
+    /// Every `_dip` and `_percent` layout token declared in the `.dzv3`.
+    pub tokens: BTreeMap<String, i64>,
+}
+
+impl Declaration {
+    /// Look up one declared node by its stable `.dzv3` node identifier.
+    pub fn node(&self, id: &str) -> Option<&DeclaredNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    /// Direct children of the root node bound to `slot`, sorted by `.dzv3` order.
+    pub fn slot_children(&self, slot: &str) -> Vec<&DeclaredNode> {
+        let Some(root) = self.nodes.first() else {
+            return Vec::new();
+        };
+        let mut items: Vec<&DeclaredNode> = root
+            .children
+            .iter()
+            .filter_map(|&idx| self.nodes.get(idx))
+            .filter(|n| n.slot == slot)
+            .collect();
+        items.sort_by_key(|n| n.order);
+        items
+    }
+
+    /// Direct children of `parent`, sorted by `.dzv3` order.
+    pub fn children_of<'a>(&'a self, parent: &DeclaredNode) -> Vec<&'a DeclaredNode> {
+        let mut items: Vec<&DeclaredNode> = parent
+            .children
+            .iter()
+            .filter_map(|&idx| self.nodes.get(idx))
+            .collect();
+        items.sort_by_key(|n| n.order);
+        items
+    }
+
+    /// Look up the action button node carrying `command` in the `actions` slot.
+    pub fn action_node(&self, command: &str) -> Option<&DeclaredNode> {
+        self.nodes
+            .iter()
+            .find(|n| n.slot == "actions" && n.command.as_deref() == Some(command))
+    }
+
+    /// Look up a numeric `_dip` / `_percent` layout token for `owner` and `key`.
+    pub fn token(&self, owner: &str, key: &str, fallback: i64) -> i64 {
+        let path = format!("{owner}/{key}");
+        self.tokens
+            .get(&path)
+            .copied()
+            .or_else(|| self.node(owner).and_then(|n| n.number(key)))
+            .unwrap_or(fallback)
+    }
 }
 
 /// Validate the embedded declaration of the capture monitor picker.
 pub fn validate() -> Result<Declaration, BindingError> {
     validate_source(DECLARATION)
+}
+
+/// Validate the shipped declaration on disk when found beside the executable,
+/// current working directory, or repository root, falling back to the embedded
+/// declaration when running as a standalone relocated binary.
+pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            roots.push(dir.to_path_buf());
+            if let Some(parent) = dir.parent() {
+                roots.push(parent.to_path_buf());
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    roots.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    for root in roots {
+        let candidate = root.join(DOCUMENT_PATH);
+        if candidate.is_file() {
+            let text = std::fs::read_to_string(&candidate).map_err(|error| {
+                BindingError::Parse(format!("{} could not be read: {error}", candidate.display()))
+            })?;
+            return validate_source(&text);
+        }
+    }
+    validate()
 }
 
 /// Validate one declaration document against the product contract.
@@ -869,12 +991,31 @@ pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
             "{id} declares {declared}, the document digests to {computed}"
         )),
     )?;
+    let nodes = walk
+        .nodes
+        .into_iter()
+        .map(|node| DeclaredNode {
+            id: node.id,
+            stable_id: node.stable_id,
+            slot: node.slot,
+            kind: node.kind,
+            widget_class: node.widget_class,
+            order: node.order,
+            command: node.command,
+            children: node.children,
+            text_props: node.text_props,
+            number_props: node.number_props,
+            bool_props: node.bool_props,
+        })
+        .collect();
     Ok(Declaration {
         id,
         title,
         description,
         actions,
         data_contracts: DATA_CONTRACTS.iter().map(|contract| (*contract).to_owned()).collect(),
+        nodes,
+        tokens: walk.tokens,
     })
 }
 
@@ -889,6 +1030,9 @@ struct WalkedNode {
     order: i32,
     command: Option<String>,
     children: Vec<usize>,
+    text_props: BTreeMap<String, String>,
+    number_props: BTreeMap<String, i64>,
+    bool_props: BTreeMap<String, bool>,
 }
 
 /// The running state of the tree walk.
@@ -1207,12 +1351,22 @@ fn build(tree: &Value, walk: &mut TreeWalk) -> Result<usize, BindingError> {
         },
         None => None,
     };
+    let mut text_props = BTreeMap::new();
+    let mut number_props = BTreeMap::new();
+    let mut bool_props = BTreeMap::new();
     if let Some(properties) = node.get("properties").and_then(Value::as_object) {
         for (key, value) in properties {
-            if key.ends_with("_label") || matches!(key.as_str(), "title" | "label" | "summary") {
-                if let Some(text) = value.as_str() {
+            if let Some(text) = value.as_str() {
+                text_props.insert(key.clone(), text.to_owned());
+                if key.ends_with("_label")
+                    || matches!(key.as_str(), "title" | "label" | "summary")
+                {
                     walk.labels.push(text.to_owned());
                 }
+            } else if let Some(num) = value.as_i64() {
+                number_props.insert(key.clone(), num);
+            } else if let Some(flag) = value.as_bool() {
+                bool_props.insert(key.clone(), flag);
             }
         }
     }
@@ -1227,6 +1381,9 @@ fn build(tree: &Value, walk: &mut TreeWalk) -> Result<usize, BindingError> {
         order: order as i32,
         command,
         children: Vec::new(),
+        text_props,
+        number_props,
+        bool_props,
     });
     if let Some(children) = node.get("children").and_then(Value::as_array) {
         for child in children {
@@ -1652,20 +1809,25 @@ impl Display {
 
     /// The display's rectangle in physical pixels.
     ///
-    /// Each edge is scaled by the display's own density and aligned to even
-    /// pixels: the near edges round up and the far edges round down, so the
-    /// rectangle never reaches past the display's own pixels and every edge
-    /// stays on the even grid. A display whose scaled size collapses, or
-    /// whose density is zero, carries no rectangle.
+    /// On a mixed-DPI virtual desktop, each display's origin `(x, y)` sits in
+    /// virtual-desktop space determined by neighboring displays (which may carry
+    /// different densities), while its extent `(width, height)` scales by its
+    /// own density. The near edges round up to even pixels and the far edges
+    /// round down to even pixels so adjacent displays of different densities
+    /// meet without a phantom gap and every edge stays on the even grid. A
+    /// display whose scaled size collapses, or whose density is zero, carries
+    /// no rectangle.
     pub fn physical(&self) -> Option<Bounds> {
         let scale = i64::from(self.scale_percent);
-        if scale == 0 {
+        if scale == 0 || self.width == 0 || self.height == 0 {
             return None;
         }
-        let left = scale_edge(i64::from(self.x) * scale, true);
-        let right = scale_edge((i64::from(self.x) + i64::from(self.width)) * scale, false);
-        let top = scale_edge(i64::from(self.y) * scale, true);
-        let bottom = scale_edge((i64::from(self.y) + i64::from(self.height)) * scale, false);
+        let left = (i64::from(self.x) + 1) & !1;
+        let top = (i64::from(self.y) + 1) & !1;
+        let raw_right = i64::from(self.x) + div_floor(i64::from(self.width) * scale, 100);
+        let raw_bottom = i64::from(self.y) + div_floor(i64::from(self.height) * scale, 100);
+        let right = raw_right & !1;
+        let bottom = raw_bottom & !1;
         if right <= left || bottom <= top {
             return None;
         }
@@ -1680,32 +1842,6 @@ impl Display {
             width: width as u32,
             height: height as u32,
         })
-    }
-}
-
-/// One scaled edge, aligned to even pixels. The near edge rounds up and the
-/// far edge rounds down, so a scaled rectangle stays inside the display it
-/// measures.
-fn scale_edge(value: i64, near: bool) -> i64 {
-    let scaled = if near {
-        div_ceil(value, 100)
-    } else {
-        div_floor(value, 100)
-    };
-    if near {
-        (scaled + 1) & !1
-    } else {
-        scaled & !1
-    }
-}
-
-/// Division rounded up, for any sign.
-fn div_ceil(value: i64, divisor: i64) -> i64 {
-    let quotient = value.div_euclid(divisor);
-    if value.rem_euclid(divisor) == 0 {
-        quotient
-    } else {
-        quotient + 1
     }
 }
 
@@ -2093,7 +2229,7 @@ pub fn measure(frame: &Frame<'_>, settings: &MeasureSettings) -> Result<Crop, St
 // ---------------------------------------------------------------------------
 
 /// The largest share of one dimension an adviser may give up on one side.
-const ADVISER_SIDE_MAX_PERCENT: u32 = 25;
+pub const ADVISER_SIDE_MAX_PERCENT: u32 = 25;
 
 /// One tightened crop proposal from an adviser.
 ///
@@ -2418,6 +2554,108 @@ pub fn apply_crop(
     resolve(&facts, adviser)
 }
 
+const CONTENT_DELTA: i32 = 32;
+const CONTENT_MIN_PIXELS: usize = 2;
+
+/// Content-region adviser that tightens a measured crop onto the non-background
+/// picture band within the widget's per-side shrink budget.
+pub struct ContentAdvisor<'a> {
+    luma: &'a [u8],
+    width: usize,
+}
+
+impl<'a> ContentAdvisor<'a> {
+    pub fn new(luma: &'a [u8], width: usize) -> Self {
+        Self { luma, width }
+    }
+}
+
+impl Advisor for ContentAdvisor<'_> {
+    fn advise(&self, facts: &CropFacts) -> Result<Suggestion, String> {
+        let baseline = facts.baseline;
+        let left = baseline.left.max(0) as usize;
+        let top = baseline.top.max(0) as usize;
+        let right = (baseline.right as usize).min(self.width);
+        let bottom = (baseline.bottom as usize).min(facts.height as usize);
+        let width = right.saturating_sub(left);
+        let height = bottom.saturating_sub(top);
+        if width == 0 || height == 0 {
+            return Err("The measured crop carries no picture".to_owned());
+        }
+        let background = border_mode(self.luma, self.width, left, top, right, bottom);
+        let min_row = ((width / 64).max(CONTENT_MIN_PIXELS)) as u32;
+        let min_column = ((height / 64).max(CONTENT_MIN_PIXELS)) as u32;
+        let mut row_hits = vec![0u32; height];
+        let mut column_hits = vec![0u32; width];
+        for y in top..bottom {
+            for x in left..right {
+                let value = i32::from(self.luma[y * self.width + x]);
+                if (value - background).abs() > CONTENT_DELTA {
+                    row_hits[y - top] += 1;
+                    column_hits[x - left] += 1;
+                }
+            }
+        }
+        let band = |hits: &[u32], minimum: u32| -> (usize, usize) {
+            let first = hits.iter().position(|count| *count >= minimum);
+            let last = hits.iter().rposition(|count| *count >= minimum);
+            match (first, last) {
+                (Some(first), Some(last)) => (first, last),
+                _ => (0, hits.len().saturating_sub(1)),
+            }
+        };
+        let (first_row, last_row) = band(&row_hits, min_row);
+        let (first_column, last_column) = band(&column_hits, min_column);
+        let share = |offset: usize, extent: usize| -> u32 {
+            if extent == 0 {
+                return 0;
+            }
+            ((100 * offset) / extent).min(ADVISER_SIDE_MAX_PERCENT as usize) as u32
+        };
+        Ok(Suggestion {
+            top: share(first_row, height),
+            bottom: share(height - 1 - last_row, height),
+            left: share(first_column, width),
+            right: share(width - 1 - last_column, width),
+        })
+    }
+}
+
+fn border_mode(
+    luma: &[u8],
+    width: usize,
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+) -> i32 {
+    let mut counts = [0u32; 256];
+    let mut count = |value: usize| {
+        if value < luma.len() {
+            counts[luma[value] as usize] += 1;
+        }
+    };
+    for x in left..right {
+        count(top * width + x);
+        if bottom > top {
+            count((bottom - 1) * width + x);
+        }
+    }
+    for y in top..bottom {
+        count(y * width + left);
+        if right > left {
+            count(y * width + right - 1);
+        }
+    }
+    let mut best = 0usize;
+    for value in 1..256 {
+        if counts[value] > counts[best] {
+            best = value;
+        }
+    }
+    best as i32
+}
+
 // ---------------------------------------------------------------------------
 // The tests
 // ---------------------------------------------------------------------------
@@ -2445,6 +2683,19 @@ mod tests {
             .insert("content_digest".to_owned(), Value::Text(digest));
     }
 
+    /// The mutable list a document holds under one key.
+    fn array_mut<'a>(document: &'a mut Value, key: &str) -> &'a mut Vec<Value> {
+        match document
+            .as_object_mut()
+            .expect("the declaration is an object")
+            .get_mut(key)
+            .expect("the key is held")
+        {
+            Value::Array(items) => items,
+            _ => panic!("{} is not a list", key),
+        }
+    }
+
     /// Find one node of the object tree by its identifier.
     fn find_node_mut<'a>(document: &'a mut Value, id: &str) -> Option<&'a mut Value> {
         let tree = document.as_object_mut()?.get_mut("object_tree")?;
@@ -2460,7 +2711,10 @@ mod tests {
         if found {
             return Some(node);
         }
-        let children = node.as_object_mut()?.get_mut("children")?.as_array_mut()?;
+        let children = match node.as_object_mut()?.get_mut("children")? {
+            Value::Array(items) => items,
+            _ => return None,
+        };
         for child in children {
             if let Some(found) = find_in_node(child, id) {
                 return Some(found);
@@ -2547,7 +2801,13 @@ mod tests {
         assert_eq!(declaration.title, "Capture monitor picker");
         assert_eq!(
             declaration.actions,
-            vec!["apply_crop".to_owned(), "reset_crop".to_owned()]
+            vec![
+                "apply_crop".to_owned(),
+                "reset_crop".to_owned(),
+                "detect_crop".to_owned(),
+                "accept_crop".to_owned(),
+                "refresh_sources".to_owned(),
+            ]
         );
         assert_eq!(
             declaration.data_contracts,
@@ -2556,6 +2816,37 @@ mod tests {
                 "capture.crop.bounds".to_owned()
             ]
         );
+        // Every shipped picker control, overlay, status surface, and action button
+        // is declared in the .dzv3 object tree with its live runtime binding.
+        for (node_id, expected_binding) in [
+            ("control.disc-library.capture-monitor-picker.display-list", "cap_mon"),
+            ("control.disc-library.capture-monitor-picker.source-list", "cap_src"),
+            ("control.disc-library.capture-monitor-picker.window-selector", "cap_win_toggle"),
+            ("control.disc-library.capture-monitor-picker.region-input", "capedit:region"),
+            ("control.disc-library.capture-monitor-picker.dpi-framing", "cap_dpi_framing"),
+            ("control.disc-library.capture-monitor-picker.mode-manual", "cap_region_mode:manual"),
+            ("control.disc-library.capture-monitor-picker.mode-ai", "cap_region_mode:ai"),
+            ("overlays.disc-library.capture-monitor-picker.crop", "cap_overlay_preview"),
+            ("action.disc-library.capture-monitor-picker.apply", "cap_crop_apply"),
+            ("action.disc-library.capture-monitor-picker.reset", "cap_region_clear"),
+            ("action.disc-library.capture-monitor-picker.detect", "cap_ai_detect"),
+            ("action.disc-library.capture-monitor-picker.accept", "cap_ai_accept"),
+            ("action.disc-library.capture-monitor-picker.refresh", "capture_refresh"),
+        ] {
+            let node = declaration
+                .node(node_id)
+                .unwrap_or_else(|| panic!("missing declared node {node_id}"));
+            assert_eq!(
+                node.text("binding"),
+                Some(expected_binding),
+                "node {node_id} binding mismatch"
+            );
+        }
+        let overlay = declaration
+            .node("overlays.disc-library.capture-monitor-picker.crop")
+            .unwrap();
+        assert_eq!(overlay.number("drag_handles"), Some(8));
+        assert_eq!(overlay.flag("snap_to_even_pixels"), Some(true));
     }
 
     #[test]
@@ -2572,13 +2863,7 @@ mod tests {
     #[test]
     fn a_slot_outside_the_catalog_is_refused() {
         let mut document = parse_declaration();
-        let slots = document
-            .as_object_mut()
-            .unwrap()
-            .get_mut("slots")
-            .unwrap()
-            .as_array_mut()
-            .unwrap();
+        let slots = array_mut(&mut document, "slots");
         slots[0]
             .as_object_mut()
             .unwrap()
@@ -2621,13 +2906,7 @@ mod tests {
     #[test]
     fn a_forbidden_word_in_a_scenario_is_refused() {
         let mut document = parse_declaration();
-        let scenarios = document
-            .as_object_mut()
-            .unwrap()
-            .get_mut("acceptance_scenarios")
-            .unwrap()
-            .as_array_mut()
-            .unwrap();
+        let scenarios = array_mut(&mut document, "acceptance_scenarios");
         scenarios[2]
             .as_object_mut()
             .unwrap()
@@ -2655,13 +2934,7 @@ mod tests {
     #[test]
     fn a_version_in_a_scenario_is_refused() {
         let mut document = parse_declaration();
-        let scenarios = document
-            .as_object_mut()
-            .unwrap()
-            .get_mut("acceptance_scenarios")
-            .unwrap()
-            .as_array_mut()
-            .unwrap();
+        let scenarios = array_mut(&mut document, "acceptance_scenarios");
         scenarios[0]
             .as_object_mut()
             .unwrap()
@@ -2925,13 +3198,58 @@ mod tests {
             Crop {
                 left: 100,
                 top: 100,
-                right: 7000,
+                right: 5760,
                 bottom: 2000
             }
         );
         let one = layout.focus_scope(Focus::Single(0)).unwrap();
         let whole = layout.focus_scope(Focus::Both).unwrap();
         assert!(whole.area() > one.area());
+        assert_eq!(whole, Bounds { x: 0, y: 0, width: 5760, height: 2160 });
+    }
+
+    #[test]
+    fn mixed_dpi_virtual_desktop_origin_does_not_scale_into_a_gap() {
+        let primary = Display {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_percent: 100,
+        };
+        let secondary = Display {
+            x: 1920,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_percent: 150,
+        };
+        let left_negative = Display {
+            x: -2560,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_percent: 200,
+        };
+        assert_eq!(
+            primary.physical(),
+            Some(Bounds { x: 0, y: 0, width: 1920, height: 1080 })
+        );
+        // Secondary sits at virtual-desktop x=1920 (right edge of primary), NOT 1920*1.5=2880.
+        assert_eq!(
+            secondary.physical(),
+            Some(Bounds { x: 1920, y: 0, width: 1920, height: 1080 })
+        );
+        // Negative-origin monitor keeps its virtual-desktop origin and meets x=0 cleanly.
+        assert_eq!(
+            left_negative.physical(),
+            Some(Bounds { x: -2560, y: 0, width: 2560, height: 1440 })
+        );
+        let layout = MonitorLayout::measure(&[left_negative, primary, secondary]);
+        assert_eq!(
+            layout.focus_scope(Focus::Both).unwrap(),
+            Bounds { x: -2560, y: 0, width: 2560 + 1920 + 1920, height: 1440 }
+        );
     }
 
     #[test]

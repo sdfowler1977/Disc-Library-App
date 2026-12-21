@@ -1374,6 +1374,7 @@ fn set_guid(t: &Com, k: G, v: G) -> R<()> {
 /// Returning the display's own bounds — not the whole virtual screen — is what keeps
 /// secondary-monitor captures free of black gaps.
 pub fn source_dimensions(hwnd: H) -> (i32, i32) {
+    let _ = crate::capture_devices::set_dpi_awareness();
     if let Some(idx) = display_index_for_hwnd(hwnd) {
         if let Some(d) = display_at(idx) {
             return ((d.right - d.left).max(64), (d.bottom - d.top).max(64));
@@ -1393,6 +1394,7 @@ pub fn source_dimensions(hwnd: H) -> (i32, i32) {
 /// BitBlt of the selected display's own region from the virtual-screen DC for display
 /// sources (hwnd == 0 primary, hwnd < 0 display index).
 pub fn capture_window_bgra(hwnd: H, w: i32, h: i32, out_bgra: &mut [u8]) -> R<()> {
+    let _ = crate::capture_devices::set_dpi_awareness();
     let (dc_target, sx, sy) = match display_index_for_hwnd(hwnd) {
         Some(idx) => {
             let (l, t) = display_at(idx).map(|d| (d.left, d.top)).unwrap_or((0, 0));
@@ -1444,6 +1446,9 @@ pub fn capture_window_bgra(hwnd: H, w: i32, h: i32, out_bgra: &mut [u8]) -> R<()
         DeleteObject(bmp);
         DeleteDC(mem_dc);
         ReleaseDC(dc_target, src_dc);
+    }
+    for px in out_bgra.chunks_exact_mut(4) {
+        px[3] = 0xFF;
     }
     Ok(())
 }

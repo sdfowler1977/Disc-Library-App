@@ -98,6 +98,23 @@ impl App {
                 .ok_or_else(|| "Mode must be basic or professional".to_owned())?;
             self.studio_settings.set_mode(mode);
             self.edit.extra.capture_mode = mode.key().to_owned();
+        } else if crate::capture_select::is_capture_setting_key(key) {
+            let updated = if self.cap_displays.is_empty() {
+                crate::capture_select::apply_capture_updates_live(
+                    &self.studio_settings,
+                    &[(key, raw)],
+                    crate::settings_registry::Origin::UserOverride,
+                )?
+            } else {
+                crate::capture_select::apply_capture_updates_with_desktop(
+                    &self.studio_settings,
+                    &[(key, raw)],
+                    crate::settings_registry::Origin::UserOverride,
+                    &self.cap_displays,
+                    &self.cap_windows,
+                )?
+            };
+            self.studio_settings = updated;
         } else {
             if changing_encode_device
                 && !matches!(raw, "cpu" | "auto")
@@ -126,6 +143,9 @@ impl App {
             self.edit.device = device.clone();
             self.cfg.device = device;
             self.connect();
+        }
+        if crate::capture_select::is_capture_setting_key(key) {
+            self.load_cap_selection();
         }
         self.refresh_settings_validation();
         self.status = format!("Setting updated: {key} = {raw}");
@@ -868,6 +888,7 @@ impl App {
                 self.settings_editing = None;
                 return Some(crate::engine_cli::runtime_settings().map(|reg| {
                     self.studio_settings = reg;
+                    self.load_cap_selection();
                     self.refresh_settings_validation();
                     self.status = "Reloaded live studio.json configuration from disk.".into();
                 }));
@@ -890,7 +911,19 @@ impl App {
                 }
                 self.settings_editing = None;
                 self.studio_settings.reset_user_overrides();
+                for cap_key in [
+                    crate::capture_select::SOURCE_KEY,
+                    crate::capture_select::REGION_KEY,
+                    crate::capture_select::REGION_MODE_KEY,
+                    crate::capture_select::DPI_FRAMING_KEY,
+                ] {
+                    self.studio_settings
+                        .clear_layer(crate::settings_registry::Origin::Profile, cap_key);
+                    self.studio_settings
+                        .clear_layer(crate::settings_registry::Origin::CliOrServeSession, cap_key);
+                }
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
+                    self.load_cap_selection();
                     self.refresh_settings_validation();
                     self.status = "Reset studio.json overrides to mode presets and defaults.".into();
                 }));
@@ -999,7 +1032,16 @@ impl App {
                 return Some(Err("Settings unlock when all jobs finish or stop.".into()));
             }
             self.studio_settings.clear_user_override(setting_key);
+            if crate::capture_select::is_capture_setting_key(setting_key) {
+                self.studio_settings
+                    .clear_layer(crate::settings_registry::Origin::Profile, setting_key);
+                self.studio_settings
+                    .clear_layer(crate::settings_registry::Origin::CliOrServeSession, setting_key);
+            }
             return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
+                if crate::capture_select::is_capture_setting_key(setting_key) {
+                    self.load_cap_selection();
+                }
                 self.refresh_settings_validation();
                 self.status = format!("Restored {setting_key} to mode preset / default.");
             }));
