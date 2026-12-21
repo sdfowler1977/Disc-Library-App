@@ -250,6 +250,24 @@ impl Server {
             .clone()
     }
 
+    fn rpc_error(&self, method: &str, params: Value) -> String {
+        let (status, value) = self.post(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        }));
+        assert_eq!(status, 200, "the {method} request is answered");
+        assert!(
+            value.get("error").is_some(),
+            "the {method} request must return a JSON-RPC error: {value}"
+        );
+        value["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    }
+
     fn handshake(&self) -> Value {
         self.rpc(
             "initialize",
@@ -449,21 +467,23 @@ fn cli_and_serve_agree_on_list_show_plan_and_status() {
         json!(false),
         "the restore_presets schema rejects unknown fields"
     );
-    for field in [
-        "action",
-        "id",
-        "preset",
-        "source",
-        "output",
-        "target_height",
-        "container",
-        "ai_refine",
-    ] {
-        assert!(
-            tool["inputSchema"]["properties"][field].is_object(),
-            "the restore_presets schema types the {field} field"
-        );
-    }
+    let expected_schema = json!({
+        "input": {"type": ["object", "string"]},
+        "action": {"type": "string"},
+        "id": {"type": "string"},
+        "preset": {"type": "string"},
+        "source": {"type": "string"},
+        "output": {"type": "string"},
+        "target_height": {"type": "integer", "minimum": 0},
+        "container": {"type": "string"},
+        "default_preset": {"type": "string"},
+        "ai_refine": {"type": "boolean"}
+    });
+    assert_eq!(
+        tool["inputSchema"]["properties"],
+        expected_schema,
+        "the restore_presets schema declares exact properties and types"
+    );
 
     // list: the whole catalog, identically on both surfaces and in both
     // request shapes (JSON body and bare action).
@@ -650,8 +670,13 @@ fn apply_writes_genuine_bytes_in_every_container_and_carries_the_sound() {
             "{container}: the receipt digest pins the receipt the auditor wrote"
         );
         match container {
-            "mp4" | "hybrid_mp4" | "mov" => {
-                assert_eq!(audit["clean"], json!(true), "{container}");
+            "mp4" | "hybrid_mp4" | "mov" | "mkv" | "webm" => {
+                assert_eq!(
+                    audit["clean"],
+                    json!(true),
+                    "{container} must audit clean: {:?}",
+                    audit["findings"]
+                );
                 assert_eq!(audit["findings"], json!([]), "{container}");
             }
             "fmp4" => {
@@ -668,23 +693,6 @@ fn apply_writes_genuine_bytes_in_every_container_and_carries_the_sound() {
                 assert!(
                     bytes.windows(4).any(|w| w == b"moof"),
                     "{container} writes real fragments"
-                );
-            }
-            "mkv" | "webm" => {
-                // The shared Matroska writer carries the empty MuxingApp and
-                // WritingApp elements Matroska v4 requires; the auditor
-                // refuses them by existence and the receipt reports that.
-                assert_eq!(audit["clean"], json!(false), "{container}");
-                let findings = audit["findings"].as_array().unwrap();
-                assert!(
-                    findings
-                        .iter()
-                        .any(|f| f.as_str().unwrap_or("").contains("MuxingApp")),
-                    "{container} reports the writer's required elements: {findings:?}"
-                );
-                assert!(
-                    !findings.iter().any(|f| f.as_str().unwrap_or("").contains("playable")),
-                    "{container} still carries playable tracks: {findings:?}"
                 );
             }
             "ts" | "flv" => {
@@ -717,6 +725,33 @@ fn apply_writes_genuine_bytes_in_every_container_and_carries_the_sound() {
             .collect();
         assert_eq!(video_streams.len(), 1, "{container} carries one video stream");
         assert_eq!(audio_streams.len(), 1, "{container} carries one audio stream");
+        if container == "webm" {
+            // WebM strictly permits only VP8/VP9/AV1 video and Vorbis/Opus audio.
+            let vcodec = video_streams[0]["codec_name"].as_str().unwrap_or("");
+            let acodec = audio_streams[0]["codec_name"].as_str().unwrap_or("");
+            assert!(
+                matches!(vcodec, "vp8" | "vp9" | "av1"),
+                "webm video codec must be WebM-compliant, got {vcodec:?}"
+            );
+            assert!(
+                matches!(acodec, "vorbis" | "opus"),
+                "webm audio codec must be WebM-compliant, got {acodec:?}"
+            );
+            assert_eq!(video_streams[0]["width"].as_u64(), Some(128));
+            assert_eq!(video_streams[0]["height"].as_u64(), Some(96));
+        }
+        if matches!(container, "webm" | "mkv") {
+            // Strict full-stream decode check with zero errors allowed.
+            let check = Command::new("ffmpeg")
+                .args(["-v", "error", "-xerror", "-i", output.to_str().unwrap(), "-f", "null", "-"])
+                .output()
+                .expect("ffmpeg must run");
+            assert!(
+                check.status.success() && check.stderr.is_empty(),
+                "{container} failed strict ffmpeg -xerror decode: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+        }
         assert_eq!(
             audio_streams[0]["channels"].as_u64(),
             Some(1),
@@ -782,6 +817,39 @@ fn apply_writes_genuine_bytes_in_every_container_and_carries_the_sound() {
         peak > 0.1,
         "the carried sound is the source tone, not silence (peak={peak})"
     );
+
+    // Verify the decoded WebM Vorbis soundtrack also carries the real source tone.
+    let webm_pcm_out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-xerror",
+            "-i",
+            data.join("out-webm.webm").to_str().unwrap(),
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            "44100",
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg decodes webm audio");
+    assert!(
+        webm_pcm_out.status.success(),
+        "ffmpeg webm audio decode failed: {}",
+        String::from_utf8_lossy(&webm_pcm_out.stderr)
+    );
+    let webm_peak = webm_pcm_out
+        .stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        webm_peak > 0.1,
+        "the carried WebM Vorbis sound is the source tone, not silence (peak={webm_peak})"
+    );
 }
 
 #[test]
@@ -834,6 +902,13 @@ fn serve_apply_matches_the_cli_receipt() {
         json!("matroska"),
         "the served audit recognises the WebM family"
     );
+    assert_eq!(
+        serve["audit"]["clean"],
+        json!(true),
+        "the served WebM output audits clean: {:?}",
+        serve["audit"]["findings"]
+    );
+    assert_eq!(serve["audit"]["findings"], json!([]));
     let serve_bytes = fs::read(&serve_output).unwrap();
     assert_eq!(&serve_bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
     assert_eq!(serve_bytes.len(), serve["audit"]["bytes"].as_u64().unwrap() as usize);
@@ -1062,6 +1137,11 @@ fn every_refusal_names_its_reason_on_both_surfaces() {
     // that refused.
     let wrong_types: Vec<(Value, String, String)> = vec![
         (
+            json!({"action": "plan", "id": "film-grain", "source": source.to_str().unwrap(), "target_height": -1}),
+            "The target_height field is not a whole number".to_owned(),
+            "Invalid target_height".to_owned(),
+        ),
+        (
             json!({"action": "plan", "id": "film-grain", "source": source.to_str().unwrap(), "target_height": "abc"}),
             "The target_height field is not a whole number".to_owned(),
             "Invalid target_height".to_owned(),
@@ -1175,4 +1255,78 @@ fn the_operations_widget_carries_restore_presets_with_validated_fields() {
             "the widget field {field} is validated by the operation"
         );
     }
+}
+
+#[test]
+fn operation_defaults_validation_matches_across_cli_mcp_and_dotted_settings_set() {
+    let scratch = Scratch::new("defaults-parity");
+    let data = scratch.data();
+    seed_settings(&data);
+    let server = Server::start(&data);
+    server.handshake();
+
+    // Valid saved defaults succeed across CLI --settings-set, MCP settings_set, and dotted settings.set.
+    let valid_cli = r#"{"default_preset":"animation","target_height":720,"ai_refine":false}"#;
+    let r_cli = settings_set(&data, &format!("restore_presets={valid_cli}"));
+    assert_eq!(r_cli["value"], json!(valid_cli));
+
+    let valid_mcp = r#"{"default_preset":"film-grain","target_height":1080,"ai_refine":true}"#;
+    let r_mcp = server.call(
+        "settings_set",
+        json!({"key": "restore_presets", "value": valid_mcp}),
+    );
+    assert_eq!(r_mcp["value"], json!(valid_mcp));
+
+    let valid_dotted = r#"{"default_preset":"tape-interlaced","target_height":0,"ai_refine":false}"#;
+    let r_dotted = server.rpc(
+        "settings.set",
+        json!({"key": "restore_presets", "value": valid_dotted}),
+    );
+    assert_eq!(r_dotted["value"], json!(valid_dotted));
+
+    // Invalid saved defaults are rejected identically across all three settings surfaces.
+    let invalid_cases = [
+        ("{broken", "key must be a string"),
+        (r#"{"source":"/tmp/a.mp4"}"#, "not as a saved default"),
+        (r#"{"action":"apply"}"#, "not as a saved default"),
+        (r#"{"id":"film-grain"}"#, "not as a saved default"),
+        (r#"{"bogus":1}"#, "Unknown restore_presets field"),
+        (r#"{"default_preset":"no-such-preset"}"#, "not in the catalog"),
+        (r#"{"default_preset":""}"#, "must be a preset name"),
+        (r#"{"target_height":-1}"#, "non-negative integer"),
+        (r#"{"target_height":"abc"}"#, "non-negative integer"),
+        (r#"{"target_height":8}"#, "between 16 and 4320"),
+        (r#"{"target_height":9999}"#, "between 16 and 4320"),
+        (r#"{"ai_refine":"yes"}"#, "must be true or false"),
+    ];
+    for (bad, needle) in invalid_cases {
+        let cli_err = cli_fails(&data, &["--settings-set", &format!("restore_presets={bad}")]);
+        assert!(
+            cli_err.contains(needle),
+            "CLI --settings-set for {bad} returned {cli_err:?}, expected {needle:?}"
+        );
+        let mcp_err = server.fails(
+            "settings_set",
+            json!({"key": "restore_presets", "value": bad}),
+        );
+        assert!(
+            mcp_err.contains(needle),
+            "MCP settings_set for {bad} returned {mcp_err:?}, expected {needle:?}"
+        );
+        let dotted_err = server.rpc_error(
+            "settings.set",
+            json!({"key": "restore_presets", "value": bad}),
+        );
+        assert!(
+            dotted_err.contains(needle),
+            "dotted settings.set for {bad} returned {dotted_err:?}, expected {needle:?}"
+        );
+    }
+
+    // Also verify the --presets CLI flag is wired on the shipped binary.
+    let presets_cli = cli_ok(&data, &["--presets"]);
+    assert_eq!(presets_cli["presets"].as_array().unwrap().len(), 7);
+    assert_eq!(presets_cli["classes"].as_array().unwrap().len(), 6);
+    let auto_cli = cli_ok(&data, &["--presets", "--auto", "720", "480"]);
+    assert_eq!(auto_cli["id"], json!("dvd-480-to-1080"));
 }

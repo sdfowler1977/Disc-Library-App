@@ -1706,6 +1706,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "restore_presets"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -2322,6 +2323,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
+            } else if value == "restore_presets" {
+                "list"
             } else {
                 "render"
             };
@@ -2546,6 +2549,9 @@ impl App {
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
+                    self.operation.preview = None;
+                    self.operation.last_response = None;
+                    self.operation.menu_frame = None;
                     self.operation.result = format!("Error: {e}");
                     return Ok(());
                 }
@@ -3415,6 +3421,7 @@ impl App {
                                     | "accel_kernels"
                                     | "codec_widgets"
                                     | "library_catalog"
+                                    | "restore_presets"
                             )
                         {
                             CYAN
@@ -5233,5 +5240,55 @@ mod operation_tests {
             .join("bloat/tmp/disc-library-restore-presets-ui.png");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+
+        // Invalid input after a successful run clears stale last_response and shows a clean Error line.
+        assert!(app.operation.last_response.is_some());
+        app.action("op:action:plan").unwrap();
+        app.operation.fields.insert("target_height".into(), "not-a-number".into());
+        app.action("op:execute").unwrap();
+        assert!(
+            app.operation.last_response.is_none(),
+            "invalid payload must clear stale last_response"
+        );
+        assert!(
+            app.operation.result.starts_with("Error: "),
+            "invalid payload must produce Error line, got {:?}",
+            app.operation.result
+        );
+        let (err_lines, label) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("restore_presets error renders structured Details lines");
+        assert_eq!(label, "Details");
+        assert!(err_lines.iter().any(|l| l.starts_with("Error: ")), "{err_lines:?}");
+        assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+
+        // Execution failure (unknown preset) also leaves last_response cleared and renders an Error line.
+        app.operation.fields.insert("target_height".into(), "".into());
+        app.operation.id = "no-such-preset".into();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_none(),
+            "failed execution must keep last_response cleared"
+        );
+        assert!(
+            app.operation.result.starts_with("Error: "),
+            "failed execution must show Error line, got {:?}",
+            app.operation.result
+        );
+        let (err_lines, label) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("restore_presets backend error renders structured Details lines");
+        assert_eq!(label, "Details");
+        assert!(
+            err_lines.iter().any(|l| l.starts_with("Error: ") && l.contains("no-such-preset")),
+            "{err_lines:?}"
+        );
+        assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
     }
 }

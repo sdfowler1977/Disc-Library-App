@@ -4466,6 +4466,46 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
             }
         }
     }
+    if name == "restore_presets" {
+        const ALLOWED: &[&str] = &["default_preset", "target_height", "ai_refine"];
+        for key in values.keys() {
+            if !ALLOWED.contains(&key.as_str()) {
+                return Err(format!("Unknown restore_presets field {key:?}"));
+            }
+        }
+        if let Some(value) = values.get("default_preset") {
+            let preset = value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("restore_presets default_preset must be a preset name")?;
+            if crate::restore_presets::by_id(preset).is_none() {
+                return Err(format!(
+                    "The default preset {preset} is not in the catalog"
+                ));
+            }
+        }
+        if let Some(value) = values.get("target_height") {
+            let height = value
+                .as_u64()
+                .ok_or("restore_presets target_height must be a non-negative integer")?;
+            if height != 0
+                && (height < u64::from(crate::restore_presets::MIN_DIM)
+                    || height > u64::from(crate::restore_presets::MAX_TARGET_HEIGHT))
+            {
+                return Err(format!(
+                    "restore_presets target_height must be 0 or between {} and {}",
+                    crate::restore_presets::MIN_DIM,
+                    crate::restore_presets::MAX_TARGET_HEIGHT
+                ));
+            }
+        }
+        if let Some(value) = values.get("ai_refine") {
+            if !value.is_boolean() {
+                return Err("restore_presets ai_refine must be true or false".into());
+            }
+        }
+    }
     Ok(values)
 }
 
@@ -4606,6 +4646,12 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
+        } else if gui && name == "restore_presets" {
+            for (k, v) in saved_map {
+                if !named_request_keys.iter().any(|named| named == &k) {
+                    fields.insert(k, v);
+                }
+            }
         } else {
             fields.extend(saved_map);
         }

@@ -849,6 +849,10 @@ fn describe_cleanup(cleanup: &Cleanup) -> Value {
 pub fn report(registry: &Registry) -> Value {
     json!({
         "presets": CATALOG.iter().map(describe_preset).collect::<Vec<_>>(),
+        "classes": SourceClass::ALL
+            .iter()
+            .map(|c| json!({"name": c.name(), "label": c.label()}))
+            .collect::<Vec<_>>(),
         "ai": ai_block(registry),
     })
 }
@@ -857,6 +861,11 @@ pub fn report(registry: &Registry) -> Value {
 fn preset_report(preset: &Preset, registry: &Registry) -> Value {
     json!({
         "preset": describe_preset(preset),
+        "labels": {
+            "class": preset.class.label(),
+            "resampler": preset.recipe.resampler.label(),
+            "field_policy": preset.recipe.field_policy.label(),
+        },
         "ai": ai_block(registry),
     })
 }
@@ -918,6 +927,7 @@ fn auto_plan(
     width: &str,
     height: &str,
     target: Option<&str>,
+    class_override: Option<SourceClass>,
     ask: bool,
     registry: &Registry,
 ) -> Value {
@@ -929,11 +939,11 @@ fn auto_plan(
         Ok(v) => v,
         Err(error) => return error,
     };
-    let class = match sh {
+    let class = class_override.unwrap_or(match sh {
         0..=576 => SourceClass::Dvd,
         577..=1080 => SourceClass::Hd,
         _ => SourceClass::Uhd,
-    };
+    });
     let requested = match target {
         None => None,
         Some(text) => match parse_dim(text, "output height") {
@@ -952,8 +962,9 @@ fn auto_plan(
 /// reports the whole catalog and the AI availability; with a preset id it
 /// reports that preset; with a preset id and a source geometry it builds the
 /// plan. The `--auto` flag replaces the preset id with the preset a source
-/// geometry selects on its own, and the `--ask` flag refines the recipe with
-/// a configured peer when one is available.
+/// geometry selects on its own, `--class` selects by material class,
+/// `--resampler` and `--field-policy` override the reported recipe policies,
+/// and `--ask` refines the recipe with a configured peer when one is available.
 pub fn cli(a: &[String], config: &Path) -> Option<String> {
     if a.get(1).map(|s| s.as_str()) != Some("--presets") {
         return None;
@@ -964,20 +975,79 @@ pub fn cli(a: &[String], config: &Path) -> Option<String> {
     };
     let mut ask = false;
     let mut auto = false;
+    let mut class_override: Option<SourceClass> = None;
+    let mut resampler_override: Option<Resampler> = None;
+    let mut field_policy_override: Option<FieldPolicy> = None;
     let mut positional: Vec<&str> = Vec::new();
-    for arg in a.iter().skip(2) {
-        match arg.as_str() {
+    let mut idx = 2usize;
+    while idx < a.len() {
+        match a[idx].as_str() {
             "--ask" => ask = true,
             "--auto" => auto = true,
-            _ => positional.push(arg.as_str()),
+            "--class" => {
+                let Some(raw) = a.get(idx + 1) else {
+                    return Some(json!({"error": "Provide a material class after --class"}).to_string());
+                };
+                match SourceClass::parse(raw) {
+                    Some(parsed) => class_override = Some(parsed),
+                    None => {
+                        return Some(
+                            json!({"error": format!("Unknown material class {raw}")}).to_string(),
+                        )
+                    }
+                }
+                idx += 1;
+            }
+            "--resampler" => {
+                let Some(raw) = a.get(idx + 1) else {
+                    return Some(json!({"error": "Provide a resampler after --resampler"}).to_string());
+                };
+                match Resampler::parse(raw) {
+                    Some(parsed) => resampler_override = Some(parsed),
+                    None => {
+                        return Some(
+                            json!({"error": format!("Unknown resampler {raw}")}).to_string(),
+                        )
+                    }
+                }
+                idx += 1;
+            }
+            "--field-policy" => {
+                let Some(raw) = a.get(idx + 1) else {
+                    return Some(
+                        json!({"error": "Provide a field policy after --field-policy"}).to_string(),
+                    );
+                };
+                match FieldPolicy::parse(raw) {
+                    Some(parsed) => field_policy_override = Some(parsed),
+                    None => {
+                        return Some(
+                            json!({"error": format!("Unknown field policy {raw}")}).to_string(),
+                        )
+                    }
+                }
+                idx += 1;
+            }
+            arg => positional.push(arg),
         }
+        idx += 1;
     }
-    let answer = match positional.as_slice() {
-        [] => report(&registry),
+    let mut answer = match positional.as_slice() {
+        [] => match class_override {
+            Some(class) => match select(class, None) {
+                Ok(preset) => preset_report(preset, &registry),
+                Err(error) => json!({"error": error}),
+            },
+            None => report(&registry),
+        },
         // The auto arms sit ahead of the preset-id arms: they take the same
         // shapes, and a guarded pattern only reaches them here.
-        [width, height] if auto => auto_plan(width, height, None, ask, &registry),
-        [width, height, target] if auto => auto_plan(width, height, Some(target), ask, &registry),
+        [width, height] if auto || class_override.is_some() => {
+            auto_plan(width, height, None, class_override, ask, &registry)
+        }
+        [width, height, target] if auto || class_override.is_some() => {
+            auto_plan(width, height, Some(target), class_override, ask, &registry)
+        }
         [id] => match by_id(id) {
             Some(preset) => preset_report(preset, &registry),
             None => json!({"error": format!("The catalog has no preset {id}")}),
@@ -1029,6 +1099,14 @@ pub fn cli(a: &[String], config: &Path) -> Option<String> {
 and an optional output height"
         }),
     };
+    if let Some(recipe) = answer.get_mut("recipe").and_then(Value::as_object_mut) {
+        if let Some(resampler) = resampler_override {
+            recipe.insert("resampler".to_owned(), json!(resampler.name()));
+        }
+        if let Some(policy) = field_policy_override {
+            recipe.insert("field_policy".to_owned(), json!(policy.name()));
+        }
+    }
     Some(answer.to_string())
 }
 

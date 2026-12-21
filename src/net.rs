@@ -317,7 +317,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             }
             continue;
         }
-        if matches!(k, "network_delivery" | "memory_budget" | "library_catalog")
+        if matches!(k, "network_delivery" | "memory_budget" | "library_catalog" | "restore_presets")
             && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
@@ -487,7 +487,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                 && (tool["inputSchema"]["additionalProperties"] == true
                     || matches!(
                         method,
-                        "network_delivery" | "memory_budget" | "library_catalog"
+                        "network_delivery" | "memory_budget" | "library_catalog" | "restore_presets"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,
