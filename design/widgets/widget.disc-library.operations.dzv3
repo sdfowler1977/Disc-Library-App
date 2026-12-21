@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:716a848f23f96fe74a04098548459da9a4740bc9bb51375597ebf71cc23517ac",
+  "content_digest": "sha256:ac4d098f272902a754287aa90d7244ebf97170df78cbccbacf931cfffaca5979",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -61,6 +61,16 @@
       "label": "Memory budget",
       "actions": ["status", "configure", "policy", "reserve", "ceiling", "load", "unload", "touch"],
       "fields": ["mode:choice:standard|performance", "ceiling_bytes:uint", "reserve_bytes:uint", "name:text", "system_bytes:uint", "accelerator_bytes:uint"]
+    },
+    "overlay_removal": {
+      "label": "Overlay removal",
+      "actions": ["detect", "remove"],
+      "fields": ["source:path", "frames:list:path.path", "output:path", "profile:choice:screen_capture|tape_restoration", "change_threshold:float", "relative_change:float", "ring_noise_floor:float", "min_region_area:uint", "max_region_fraction:float", "dilate_radius:uint", "ring_margin:uint", "corner_margin_fraction:float", "ticker_activity:float", "ticker_min_rows:uint", "ticker_max_height_fraction:float", "intermittent_shift:float", "intermittent_band:float", "intermittent_min_frames:uint", "temporal_half_life:float", "inpaint_radius:uint", "inpaint_iterations:uint", "inpaint_conductance:float", "inpaint_epsilon:float", "video_bitrate_kbps:uint"]
+    },
+    "smart_crop": {
+      "label": "Smart crop",
+      "actions": ["detect", "layout", "apply"],
+      "fields": ["source:path", "output:path", "black_luma:uint", "black_spread:uint", "min_bar:uint", "max_bar_percent:uint", "peer_max_shrink_percent:uint", "video_bitrate_kbps:uint"]
     }
   }
 }

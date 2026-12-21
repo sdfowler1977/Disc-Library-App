@@ -1055,16 +1055,10 @@ fn member_u32(value: &V, key: &str) -> R<u32> {
         .ok_or_else(|| format!("A display needs a {key}"))
 }
 
-/// The layout report the command line answers with.
-fn layout_report(a: &[String]) -> String {
-    let path = match a.get(3) {
-        Some(path) => PathBuf::from(path),
-        None => return json!({"error": "Name a layout"}).to_string(),
-    };
-    let layout = match layout_of(&path) {
-        Ok(layout) => layout,
-        Err(fault) => return json!({"error": fault}).to_string(),
-    };
+/// The layout report a layout file measures, for the command line and the
+/// framing operation alike.
+pub fn layout_value(path: &Path) -> R<V> {
+    let layout = layout_of(path)?;
     let space = layout.space.unwrap_or_else(desktop_space);
     let measured = DisplayLayout::new(&layout.displays, space);
     let mut report = json!({
@@ -1093,7 +1087,22 @@ fn layout_report(a: &[String]) -> String {
             None => V::Null,
         };
     }
-    report.to_string()
+    Ok(report)
+}
+
+/// The layout report the command line answers with.
+fn layout_report(a: &[String]) -> String {
+    if a.len() > 4 {
+        return json!({"error": "Unexpected extra or duplicate argument"}).to_string();
+    }
+    let path = match a.get(3) {
+        Some(path) if !path.trim().is_empty() && !path.starts_with("--") => PathBuf::from(path),
+        _ => return json!({"error": "Name a layout"}).to_string(),
+    };
+    match layout_value(&path) {
+        Ok(report) => report.to_string(),
+        Err(fault) => json!({"error": fault}).to_string(),
+    }
 }
 
 /// The energy each display of a layout carries between the first two
@@ -1147,9 +1156,12 @@ pub fn cli(a: &[String]) -> Option<String> {
     if a.get(2).map(|s| s.as_str()) == Some("--layout") {
         return Some(layout_report(a));
     }
+    if a.len() > 3 {
+        return Some(json!({"error": "Unexpected extra or duplicate argument"}).to_string());
+    }
     let path = match a.get(2) {
-        Some(path) => PathBuf::from(path),
-        None => return Some(json!({"error": "Name a source"}).to_string()),
+        Some(path) if !path.trim().is_empty() && !path.starts_with("--") => PathBuf::from(path),
+        _ => return Some(json!({"error": "Name a source"}).to_string()),
     };
     let pictures = match pictures_of(&path, 1) {
         Ok(pictures) => pictures,

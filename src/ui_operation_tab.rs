@@ -1314,6 +1314,195 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_overlay_removal_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("detect");
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let region_count = response["region_count"]
+        .as_u64()
+        .unwrap_or_else(|| response["regions"].as_array().map_or(0, Vec::len) as u64);
+    let source = response["source"].as_str().unwrap_or("");
+
+    if action == "remove" {
+        let rebuilt = response["reconstructed_pixels"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Overlay removal complete: {region_count} region(s) across {frames} frame(s) ({width}x{height})  ·  {rebuilt} pixel(s) rebuilt"
+            ),
+        );
+        if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+            let format = response["format"].as_str().unwrap_or("media").to_uppercase();
+            let size = format_bytes_human(response["bytes"].as_u64().unwrap_or(0));
+            push_wrapped(
+                &mut lines,
+                format!("Output: {output}  ·  Format: {format}  ·  Size: {size}"),
+            );
+        }
+    } else {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Overlay removal detect: {region_count} region(s) across {frames} frame(s) ({width}x{height})"
+            ),
+        );
+    }
+
+    if !source.is_empty() {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+
+    if let Some(regions) = response["regions"].as_array() {
+        if regions.is_empty() {
+            push_wrapped(
+                &mut lines,
+                "No static, ticker, or intermittent overlays detected.",
+            );
+        } else {
+            for (index, region) in regions.iter().enumerate() {
+                let kind = region["kind"].as_str().unwrap_or("overlay");
+                let x = region["x"].as_u64().unwrap_or(0);
+                let y = region["y"].as_u64().unwrap_or(0);
+                let rw = region["width"].as_u64().unwrap_or(0);
+                let rh = region["height"].as_u64().unwrap_or(0);
+                let opacity = region["opacity"].as_u64().unwrap_or(0);
+                let pixels = region["pixel_count"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Region {}: {kind} at ({x}, {y}) {rw}x{rh}  ·  Opacity: {opacity}/255  ·  {pixels} px",
+                        index + 1
+                    ),
+                );
+            }
+        }
+    }
+    lines
+}
+
+fn format_smart_crop_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("detect");
+    let source = response["source"].as_str().unwrap_or("");
+
+    if action == "layout" {
+        let space = response["space"].as_str().unwrap_or("physical");
+        let displays = response["displays"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Smart crop layout ({space}): {} display(s)",
+                displays.len()
+            ),
+        );
+        if !source.is_empty() {
+            push_wrapped(&mut lines, format!("Layout file: {source}"));
+        }
+        let bounds = &response["bounds"];
+        if let Some(err) = bounds["error"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("Error: {err}"));
+        } else if bounds.is_object() {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Capture bounds: ({}, {}) {}x{}",
+                    bounds["x"].as_i64().unwrap_or(0),
+                    bounds["y"].as_i64().unwrap_or(0),
+                    bounds["width"].as_u64().unwrap_or(0),
+                    bounds["height"].as_u64().unwrap_or(0)
+                ),
+            );
+        }
+        if let Some(focus) = response["focus"].as_u64() {
+            push_wrapped(&mut lines, format!("Focused display: #{focus}"));
+        }
+        for (index, display) in displays.iter().enumerate() {
+            if display.is_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Display #{index}: ({}, {}) {}x{}",
+                        display["x"].as_i64().unwrap_or(0),
+                        display["y"].as_i64().unwrap_or(0),
+                        display["width"].as_u64().unwrap_or(0),
+                        display["height"].as_u64().unwrap_or(0)
+                    ),
+                );
+            } else {
+                push_wrapped(&mut lines, format!("Display #{index}: empty"));
+            }
+        }
+        return lines;
+    }
+
+    let kind = response["kind"].as_str().unwrap_or("none");
+    let src_w = response["source_width"]
+        .as_u64()
+        .unwrap_or_else(|| response["width"].as_u64().unwrap_or(0));
+    let src_h = response["source_height"]
+        .as_u64()
+        .unwrap_or_else(|| response["height"].as_u64().unwrap_or(0));
+    let crop_w = response["crop_width"]
+        .as_u64()
+        .unwrap_or_else(|| response["width"].as_u64().unwrap_or(0));
+    let crop_h = response["crop_height"]
+        .as_u64()
+        .unwrap_or_else(|| response["height"].as_u64().unwrap_or(0));
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let cropped = response["cropped"].as_bool().unwrap_or(false);
+
+    if action == "apply" {
+        let format = response["format"].as_str().unwrap_or("media").to_uppercase();
+        let size = format_bytes_human(response["bytes"].as_u64().unwrap_or(0));
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Smart crop apply ({kind}): {crop_w}x{crop_h} from {src_w}x{src_h}  ·  {format} ({size})"
+            ),
+        );
+        if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("Output: {output}"));
+        }
+    } else {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Smart crop detect ({kind}): {crop_w}x{crop_h} from {src_w}x{src_h} ({frames} frame(s))"
+            ),
+        );
+    }
+
+    if !source.is_empty() {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    let borders = &response["borders"];
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Borders: top {}px  ·  bottom {}px  ·  left {}px  ·  right {}px",
+            borders["top"].as_u64().unwrap_or(0),
+            borders["bottom"].as_u64().unwrap_or(0),
+            borders["left"].as_u64().unwrap_or(0),
+            borders["right"].as_u64().unwrap_or(0)
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Content region: x={}, y={}, {crop_w}x{crop_h}  ·  Cropped: {}",
+            response["x"].as_i64().unwrap_or(0),
+            response["y"].as_i64().unwrap_or(0),
+            if cropped { "yes" } else { "no" }
+        ),
+    );
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1325,6 +1514,18 @@ fn operation_result_lines(
         }
         if kind == "library_catalog" {
             let lines = format_library_catalog_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "overlay_removal" {
+            let lines = format_overlay_removal_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "smart_crop" {
+            let lines = format_smart_crop_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -1426,6 +1627,8 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "overlay_removal"
+                | "smart_crop"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1557,6 +1760,23 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "overlay_removal" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "detect" => !matches!(key, "output" | "video_bitrate_kbps"),
+                    _ => true,
+                }
+            });
+        } else if self.kind == "smart_crop" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "layout" => key == "source",
+                    "detect" => !matches!(key, "output" | "video_bitrate_kbps"),
+                    _ => true,
+                }
+            });
         }
         fields
     }
@@ -1612,7 +1832,14 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog"
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "overlay_removal"
+                | "smart_crop"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -2031,6 +2258,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
+            } else if matches!(value, "overlay_removal" | "smart_crop") {
+                "detect"
             } else {
                 "render"
             };
@@ -2184,6 +2413,12 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                "detect" if matches!(self.operation.kind, "overlay_removal" | "smart_crop") => {
+                    "detect"
+                }
+                "remove" if self.operation.kind == "overlay_removal" => "remove",
+                "layout" if self.operation.kind == "smart_crop" => "layout",
+                "apply" if self.operation.kind == "smart_crop" => "apply",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -2252,6 +2487,8 @@ impl App {
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
+                    self.operation.last_response = None;
+                    self.operation.preview = None;
                     self.operation.result = format!("Error: {e}");
                     return Ok(());
                 }
@@ -2380,6 +2617,8 @@ impl App {
                         serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                     }
                     Err(e) => {
+                        self.operation.last_response = None;
+                        self.operation.preview = None;
                         if matches!(self.operation.kind, "network_delivery" | "memory_budget") {
                             if let Ok(parsed) = serde_json::from_str::<OperationValue>(&e) {
                                 if parsed.is_object() {
@@ -3121,6 +3360,8 @@ impl App {
                                     | "accel_kernels"
                                     | "codec_widgets"
                                     | "library_catalog"
+                                    | "overlay_removal"
+                                    | "smart_crop"
                             )
                         {
                             CYAN
@@ -4521,5 +4762,253 @@ mod operation_tests {
         .expect("library_catalog error formats wrapped lines");
         assert!(err_lines[0].starts_with("Error:") && err_lines[0].contains("bogus_field"), "{err_lines:?}");
         assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+    }
+
+    #[test]
+    fn overlay_and_smart_crop_operations_tab_outranks_settings_formats_human_lines_and_clears_stale_response() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("overlay-smartcrop-panel");
+        let dir = data.path.join("media");
+        fs::create_dir_all(&dir).unwrap();
+        let write_ppm = |path: &std::path::Path, rgb: &[u8]| {
+            let mut bytes = b"P6\n64 48\n255\n".to_vec();
+            bytes.extend_from_slice(rgb);
+            fs::write(path, bytes).unwrap();
+        };
+
+        let mut frames = Vec::new();
+        for frame in 0..4usize {
+            let mut rgb = Vec::with_capacity(64 * 48 * 3);
+            for y in 0..48 {
+                for x in 0..64 {
+                    let v = if (4..20).contains(&x) && (4..16).contains(&y) {
+                        128u8
+                    } else {
+                        let phase = 2.0
+                            * std::f32::consts::PI
+                            * ((x + y) as f32 / 32.0 - frame as f32 / 4.0);
+                        (128.0 + 100.0 * phase.sin()).round().clamp(0.0, 255.0) as u8
+                    };
+                    rgb.extend_from_slice(&[v, v, v]);
+                }
+            }
+            let path = dir.join(format!("panel-{frame}.ppm"));
+            write_ppm(&path, &rgb);
+            frames.push(path.display().to_string());
+        }
+        let letterbox = dir.join("panel-letterbox.ppm");
+        let mut rgb = Vec::with_capacity(64 * 48 * 3);
+        for y in 0..48usize {
+            for x in 0..64usize {
+                if y < 8 || y >= 40 {
+                    rgb.extend_from_slice(&[0, 0, 0]);
+                } else {
+                    rgb.extend_from_slice(&[
+                        ((x * 3) % 253 + 1) as u8,
+                        ((y * 4) % 251 + 2) as u8,
+                        ((x + y) % 249 + 3) as u8,
+                    ]);
+                }
+            }
+        }
+        write_ppm(&letterbox, &rgb);
+        let cropped = dir.join("panel-cropped.ppm");
+        let cleaned = dir.join("panel-cleaned.ppm");
+        let layout_file = dir.join("panel-layout.json");
+        fs::write(
+            &layout_file,
+            serde_json::json!({
+                "displays": [
+                    {"x": 0, "y": 0, "width": 1920, "height": 1080, "scale_percent": 100},
+                    {"x": 1920, "y": 0, "width": 1280, "height": 720, "scale_percent": 100}
+                ],
+                "active": [true, true],
+                "point": [100, 100],
+                "space": "physical"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let saved = |pair: &str| {
+            crate::engine_cli::settings_command(&[
+                "--settings-set".to_owned(),
+                pair.to_owned(),
+            ])
+            .unwrap();
+        };
+        saved("overlay.min_region_area=1000");
+        saved("crop.min_bar=10");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:overlay_removal").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.action, "detect");
+        // No Live Config controls on the Operations tab.
+        assert!(
+            !app.hits.iter().any(|h| h.action.starts_with("cfg:")),
+            "Live Config rail must never appear on Operations tab"
+        );
+        // `detect` hides output and video_bitrate_kbps.
+        assert!(!app.operation.visible_fields().iter().any(|f| f.starts_with("output:")));
+        assert!(!app.operation.visible_fields().iter().any(|f| f.starts_with("video_bitrate_kbps:")));
+
+        app.action("op:list:frames").unwrap();
+        for frame in &frames {
+            app.action("op:cell:path").unwrap();
+            app.input(frame.as_str());
+            app.action("op:row").unwrap();
+        }
+        app.action("op:row-close").unwrap();
+        app.action("op:field:min_region_area").unwrap();
+        app.input("20");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "detect");
+        assert_eq!(payload["frames"][0]["path"], frames[0]);
+        assert_eq!(payload["frames"][3]["path"], frames[3]);
+        assert_eq!(payload["min_region_area"], 20);
+        execute(&mut app, &mut canvas);
+        let resp = app.operation.last_response.as_ref().expect("detect response stored");
+        assert_eq!(resp["region_count"], 1);
+        assert_eq!(resp["regions"][0]["kind"], "bug");
+        let (detect_lines, _) = operation_result_lines(
+            "overlay_removal",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("overlay_removal detect formats human-readable lines");
+        assert!(detect_lines[0].starts_with("Overlay removal detect:"), "{detect_lines:?}");
+        assert!(detect_lines.iter().any(|l| l.contains("Region 1: bug")), "{detect_lines:?}");
+        assert!(detect_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{detect_lines:?}");
+
+        // Invalid input on op:execute must clear stale last_response and format an error line.
+        app.action("op:field:min_region_area").unwrap();
+        app.input("abc");
+        app.action("op:execute").unwrap();
+        assert!(
+            app.operation.last_response.is_none(),
+            "stale last_response must be cleared when payload validation fails"
+        );
+        assert!(app.operation.result.starts_with("Error:"), "{}", app.operation.result);
+        let (err_lines, _) = operation_result_lines(
+            "overlay_removal",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("overlay_removal error formats human-readable lines");
+        assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
+        assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+
+        // Fix min_region_area, switch to remove, run to real PPM, verify human-readable lines.
+        app.operation.fields.insert("min_region_area".into(), "20".into());
+        app.action("op:action:remove").unwrap();
+        assert!(app.operation.visible_fields().iter().any(|f| f.starts_with("output:")));
+        app.action("op:field:output").unwrap();
+        app.input(cleaned.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(cleaned.is_file());
+        let (remove_lines, _) = operation_result_lines(
+            "overlay_removal",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("overlay_removal remove formats human-readable lines");
+        assert!(remove_lines[0].starts_with("Overlay removal complete:"), "{remove_lines:?}");
+        assert!(remove_lines.iter().any(|l| l.starts_with("Output:")), "{remove_lines:?}");
+        assert!(remove_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{remove_lines:?}");
+
+        // Switch to smart_crop and test detect, invalid input clearing, layout, and apply.
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:smart_crop").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.action, "detect");
+        assert!(
+            !app.hits.iter().any(|h| h.action.starts_with("cfg:")),
+            "Live Config rail must never appear on Operations tab"
+        );
+        app.action("op:field:source").unwrap();
+        app.input(letterbox.to_str().unwrap());
+        app.action("op:field:min_bar").unwrap();
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        let resp = app.operation.last_response.as_ref().expect("smart_crop detect stored");
+        assert_eq!(resp["kind"], "letterbox");
+        let (crop_detect_lines, _) = operation_result_lines(
+            "smart_crop",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("smart_crop detect formats human-readable lines");
+        assert!(crop_detect_lines[0].starts_with("Smart crop detect (letterbox):"), "{crop_detect_lines:?}");
+        assert!(crop_detect_lines.iter().any(|l| l.starts_with("Borders:")), "{crop_detect_lines:?}");
+        assert!(crop_detect_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{crop_detect_lines:?}");
+
+        // Invalid input on smart_crop clears stale last_response.
+        app.action("op:field:min_bar").unwrap();
+        app.input("xyz");
+        app.action("op:execute").unwrap();
+        assert!(
+            app.operation.last_response.is_none(),
+            "stale smart_crop last_response must clear on invalid input"
+        );
+        assert!(app.operation.result.starts_with("Error:"));
+
+        // Layout action exposes only source and formats human-readable layout lines.
+        app.operation.fields.insert("min_bar".into(), "2".into());
+        app.action("op:action:layout").unwrap();
+        assert_eq!(app.operation.visible_fields(), vec!["source:path"]);
+        app.operation.source = layout_file.to_str().unwrap().to_owned();
+        execute(&mut app, &mut canvas);
+        let (layout_lines, _) = operation_result_lines(
+            "smart_crop",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("smart_crop layout formats human-readable lines");
+        assert!(layout_lines[0].starts_with("Smart crop layout (physical):"), "{layout_lines:?}");
+        assert!(layout_lines.iter().any(|l| l.starts_with("Capture bounds:")), "{layout_lines:?}");
+        assert!(layout_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{layout_lines:?}");
+
+        // Apply action writes cropped PPM and formats human-readable lines.
+        app.action("op:action:apply").unwrap();
+        app.operation.source = letterbox.to_str().unwrap().to_owned();
+        app.action("op:field:output").unwrap();
+        app.input(cropped.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let applied = app.operation.last_response.as_ref().expect("apply response stored");
+        assert_eq!(applied["kind"], "letterbox");
+        assert_eq!(applied["width"], 64);
+        assert_eq!(applied["height"], 32);
+        assert_eq!(applied["format"], "ppm");
+        let bytes = fs::read(&cropped).unwrap();
+        assert!(bytes.starts_with(b"P6\n64 32\n255\n"));
+        let (apply_lines, _) = operation_result_lines(
+            "smart_crop",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("smart_crop apply formats human-readable lines");
+        assert!(apply_lines[0].starts_with("Smart crop apply (letterbox):"), "{apply_lines:?}");
+        assert!(apply_lines.iter().any(|l| l.starts_with("Output:")), "{apply_lines:?}");
+        assert!(apply_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{apply_lines:?}");
+
+        // Runtime engine refusal (unsupported output extension) clears stale last_response and writes 0 bytes.
+        let bogus = dir.join("bad.avi");
+        app.operation.output = bogus.to_str().unwrap().to_owned();
+        execute(&mut app, &mut canvas);
+        assert!(!bogus.exists());
+        assert!(app.operation.last_response.is_none());
+        let (refusal_lines, _) = operation_result_lines(
+            "smart_crop",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("smart_crop refusal formats human-readable error lines");
+        assert!(refusal_lines[0].starts_with("Error:"), "{refusal_lines:?}");
+        assert!(refusal_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{refusal_lines:?}");
     }
 }

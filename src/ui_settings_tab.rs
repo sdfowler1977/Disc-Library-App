@@ -730,6 +730,9 @@ impl App {
                     }
                     crate::settings_registry::Rule::Positive
                     | crate::settings_registry::Rule::PositiveU32
+                    | crate::settings_registry::Rule::IntMin(_)
+                    | crate::settings_registry::Rule::IntRange(_, _)
+                    | crate::settings_registry::Rule::FloatRange { .. }
                     | crate::settings_registry::Rule::NonNegative
                     | crate::settings_registry::Rule::AnyInt
                     | crate::settings_registry::Rule::PictureSize
@@ -979,15 +982,19 @@ impl App {
                         crate::settings_registry::Rule::Positive
                         | crate::settings_registry::Rule::PositiveU32
                         | crate::settings_registry::Rule::Port => 1,
+                        crate::settings_registry::Rule::IntMin(min)
+                        | crate::settings_registry::Rule::IntRange(min, _) => min,
                         crate::settings_registry::Rule::NonNegative => 0,
                         _ => i64::MIN / 2,
                     };
                     let next = if inc {
                         let next = n.saturating_add(step);
-                        if rule == crate::settings_registry::Rule::PositiveU32 {
-                            next.min(i64::from(u32::MAX))
-                        } else {
-                            next
+                        match rule {
+                            crate::settings_registry::Rule::PositiveU32 => {
+                                next.min(i64::from(u32::MAX))
+                            }
+                            crate::settings_registry::Rule::IntRange(_, max) => next.min(max),
+                            _ => next,
                         }
                     } else {
                         (n - step).max(floor)
@@ -1001,6 +1008,10 @@ impl App {
                 ) => {
                     let step = match rule {
                         crate::settings_registry::Rule::Fraction => 0.05,
+                        crate::settings_registry::Rule::FloatRange {
+                            max: Some(max), ..
+                        } if max <= 1.0 => 0.05,
+                        crate::settings_registry::Rule::FloatRange { .. } => 0.5,
                         _ => 1.0,
                     };
                     let mut next = if inc { f + step } else { f - step };
@@ -1008,6 +1019,23 @@ impl App {
                         next = next.min(0.0);
                     } else if rule == crate::settings_registry::Rule::Fraction {
                         next = next.clamp(0.0, 1.0);
+                    } else if let crate::settings_registry::Rule::FloatRange {
+                        min,
+                        min_exclusive,
+                        max,
+                        max_exclusive,
+                    } = rule
+                    {
+                        let lo = if min_exclusive { min + 0.01 } else { min };
+                        if next < lo {
+                            next = lo;
+                        }
+                        if let Some(upper) = max {
+                            let hi = if max_exclusive { upper - 0.01 } else { upper };
+                            if next > hi {
+                                next = hi;
+                            }
+                        }
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
                         next = 0.5;
                     }

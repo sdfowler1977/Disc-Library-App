@@ -501,6 +501,21 @@ pub enum Rule {
     Positive,
     /// A positive count that fits in an unsigned 32-bit integer.
     PositiveU32,
+    /// A whole number at or above a physical floor.
+    IntMin(i64),
+    /// A whole number inside an inclusive physical range.
+    IntRange(i64, i64),
+    /// A finite real number inside a physical range.
+    FloatRange {
+        /// The lower limit.
+        min: f64,
+        /// Whether the lower limit is strictly excluded.
+        min_exclusive: bool,
+        /// Optional upper limit.
+        max: Option<f64>,
+        /// Whether the upper limit is strictly excluded.
+        max_exclusive: bool,
+    },
     /// A number of zero or more.
     NonNegative,
     /// A picture size: larger than zero and even, because the frame is
@@ -537,6 +552,11 @@ impl Rule {
                 kind.label()
             ));
         }
+        if let SettingValue::Float(v) = value {
+            if !v.is_finite() {
+                return Err("the value must be a finite number".to_owned());
+            }
+        }
         match self {
             Rule::Boolean | Rule::AnyInt => Ok(()),
             Rule::Positive => match value {
@@ -554,6 +574,47 @@ impl Rule {
                 }
                 SettingValue::Int(v) if *v > i64::from(u32::MAX) => {
                     Err(format!("the value must not exceed {}", u32::MAX))
+                }
+                _ => Ok(()),
+            },
+            Rule::IntMin(min) => match value {
+                SettingValue::Int(v) if *v < *min => {
+                    Err(format!("the value must be at least {min}"))
+                }
+                _ => Ok(()),
+            },
+            Rule::IntRange(min, max) => match value {
+                SettingValue::Int(v) if *v < *min || *v > *max => {
+                    Err(format!("the value must be between {min} and {max}"))
+                }
+                _ => Ok(()),
+            },
+            Rule::FloatRange {
+                min,
+                min_exclusive,
+                max,
+                max_exclusive,
+            } => match value {
+                SettingValue::Float(v) => {
+                    let below = if *min_exclusive { *v <= *min } else { *v < *min };
+                    if below {
+                        return Err(if *min_exclusive {
+                            format!("the value must be larger than {min}")
+                        } else {
+                            format!("the value must be at least {min}")
+                        });
+                    }
+                    if let Some(upper) = max {
+                        let above = if *max_exclusive { *v >= *upper } else { *v > *upper };
+                        if above {
+                            return Err(if *max_exclusive {
+                                format!("the value must be smaller than {upper}")
+                            } else {
+                                format!("the value must be at most {upper}")
+                            });
+                        }
+                    }
+                    Ok(())
                 }
                 _ => Ok(()),
             },
@@ -910,6 +971,14 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::PositiveU32 => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i64::from(u32::MAX)),
             quantity: "a 32-bit unsigned count",
+        },
+        Rule::IntRange(_, max) => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(*max),
+            quantity: "the physical measurement domain",
+        },
+        Rule::FloatRange { max: Some(max), .. } => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(*max),
+            quantity: "the physical measurement domain",
         },
         _ => UpperBound::Unbounded,
     }
@@ -2093,6 +2162,15 @@ impl SettingsRegistry {
                 key: descriptor.key.to_owned(),
                 reason,
             })?;
+        if matches!(descriptor.key, "overlay_removal" | "smart_crop") {
+            let text = value.as_text().unwrap_or("");
+            validate_overlay_or_crop_defaults(descriptor.key, text).map_err(|reason| {
+                RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                }
+            })?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -2965,7 +3043,175 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Codec telemetry and HDR colour widgets (state, commands)",
         "{}",
     ),
+    (
+        "overlay_removal",
+        "Broadcast overlay detection and removal (action, source, frames, output, profile, thresholds)",
+        r#"{}"#,
+    ),
+    (
+        "smart_crop",
+        "Black bar measurement and content crop (action, source, layout, output, thresholds)",
+        r#"{}"#,
+    ),
 ];
+
+fn strict_default_int(
+    value: &Value,
+    key: &str,
+    min: i64,
+    max: Option<i64>,
+) -> Result<i64, String> {
+    let n = if let Some(n) = value.as_i64() {
+        n
+    } else if let Some(u) = value.as_u64() {
+        i64::try_from(u).map_err(|_| format!("{key} is out of range"))?
+    } else {
+        return Err(format!("{key} must be an integer"));
+    };
+    if n < min {
+        return Err(format!("{key} must be at least {min}"));
+    }
+    if let Some(upper) = max {
+        if n > upper {
+            return Err(format!("{key} must be at most {upper}"));
+        }
+    }
+    Ok(n)
+}
+
+fn strict_default_float(
+    value: &Value,
+    key: &str,
+    min: f64,
+    min_exclusive: bool,
+    max: Option<f64>,
+    max_exclusive: bool,
+) -> Result<f64, String> {
+    let n = match value {
+        Value::Number(num) => num
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("{key} must be a finite number"))?,
+        _ => return Err(format!("{key} must be a finite number")),
+    };
+    if (min_exclusive && !(n > min)) || (!min_exclusive && !(n >= min)) {
+        return Err(format!("{key} is out of range"));
+    }
+    if let Some(upper) = max {
+        if (max_exclusive && !(n < upper)) || (!max_exclusive && !(n <= upper)) {
+            return Err(format!("{key} is out of range"));
+        }
+    }
+    Ok(n)
+}
+
+/// Validate saved JSON `operation_defaults` for `overlay_removal` and `smart_crop`.
+///
+/// Rejects malformed JSON, non-object documents, request-only paths/actions,
+/// unknown keys, nulls, blanks, wrong JSON types, and out-of-range values so
+/// CLI `--settings-set`, MCP `settings_set`, dotted `settings.set`, GUI Settings,
+/// and `studio.json` loading enforce one authoritative contract.
+pub fn validate_overlay_or_crop_defaults(
+    name: &str,
+    text: &str,
+) -> Result<Map<String, Value>, String> {
+    let values = serde_json::from_str::<Map<String, Value>>(text)
+        .map_err(|e| format!("{name}: expected a JSON object: {e}"))?;
+    match name {
+        "overlay_removal" => {
+            for (key, value) in &values {
+                match key.as_str() {
+                    "profile" => match value.as_str() {
+                        Some("screen_capture" | "tape_restoration") => {}
+                        Some(other) => {
+                            return Err(format!(
+                                "overlay_removal: unknown profile {other:?} (expected screen_capture or tape_restoration)"
+                            ))
+                        }
+                        None => {
+                            return Err(
+                                "overlay_removal: profile must be \"screen_capture\" or \"tape_restoration\""
+                                    .to_owned(),
+                            )
+                        }
+                    },
+                    "change_threshold" | "ring_noise_floor" | "ticker_activity" => {
+                        let _ = strict_default_float(value, key, 0.0, false, None, false)?;
+                    }
+                    "relative_change" | "max_region_fraction" | "ticker_max_height_fraction" => {
+                        let _ = strict_default_float(value, key, 0.0, true, Some(1.0), false)?;
+                    }
+                    "corner_margin_fraction" => {
+                        let _ = strict_default_float(value, key, 0.0, true, Some(1.0), true)?;
+                    }
+                    "intermittent_shift" => {
+                        let _ = strict_default_float(value, key, 1.0, false, None, false)?;
+                    }
+                    "intermittent_band" => {
+                        let _ = strict_default_float(value, key, 0.5, false, None, false)?;
+                    }
+                    "temporal_half_life" | "inpaint_conductance" | "inpaint_epsilon" => {
+                        let _ = strict_default_float(value, key, 0.0, true, None, false)?;
+                    }
+                    "min_region_area" | "ring_margin" | "ticker_min_rows" | "inpaint_radius"
+                    | "inpaint_iterations" => {
+                        let n = strict_default_int(value, key, 1, None)?;
+                        usize::try_from(n).map_err(|_| format!("{key} is out of range"))?;
+                    }
+                    "dilate_radius" => {
+                        let _ = strict_default_int(value, key, 0, Some(64))?;
+                    }
+                    "intermittent_min_frames" => {
+                        let n = strict_default_int(value, key, 2, None)?;
+                        usize::try_from(n).map_err(|_| format!("{key} is out of range"))?;
+                    }
+                    "video_bitrate_kbps" => {
+                        let _ = strict_default_int(value, key, 1, Some(i64::from(u32::MAX)))?;
+                    }
+                    "source" | "source_path" | "frames" | "output" | "output_path" | "action"
+                    | "id" | "layout" => {
+                        return Err(format!(
+                            "Provide {key} with the operation, not as a saved default"
+                        ))
+                    }
+                    other => {
+                        return Err(format!("overlay_removal: unknown field {other:?}"))
+                    }
+                }
+            }
+            Ok(values)
+        }
+        "smart_crop" => {
+            for (key, value) in &values {
+                match key.as_str() {
+                    "black_luma" | "black_spread" => {
+                        let _ = strict_default_int(value, key, 0, Some(255))?;
+                    }
+                    "min_bar" => {
+                        let _ = strict_default_int(value, key, 1, Some(i64::from(u32::MAX)))?;
+                    }
+                    "max_bar_percent" | "peer_max_shrink_percent" => {
+                        let _ = strict_default_int(value, key, 0, Some(100))?;
+                    }
+                    "video_bitrate_kbps" => {
+                        let _ = strict_default_int(value, key, 1, Some(i64::from(u32::MAX)))?;
+                    }
+                    "source" | "source_path" | "frames" | "output" | "output_path" | "action"
+                    | "id" | "layout" => {
+                        return Err(format!(
+                            "Provide {key} with the operation, not as a saved default"
+                        ))
+                    }
+                    other => {
+                        return Err(format!("smart_crop: unknown field {other:?}"))
+                    }
+                }
+            }
+            Ok(values)
+        }
+        _ => Ok(values),
+    }
+}
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
@@ -3759,6 +4005,126 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         3,
     ));
+    entries.push(descriptor(
+        "overlay.profile",
+        "Overlay detection profile",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("screen_capture".into()),
+        Rule::Choice(&["screen_capture", "tape_restoration"]),
+        BOTH_MODES,
+        1,
+    ));
+    for (key, label, value, rule) in [
+        ("overlay.change_threshold", "Overlay quiet-region luma spread", 4.0, Rule::NonNegative),
+        (
+            "overlay.relative_change",
+            "Overlay quiet-region fraction of the clip median",
+            0.8,
+            Rule::FloatRange {
+                min: 0.0,
+                min_exclusive: true,
+                max: Some(1.0),
+                max_exclusive: false,
+            },
+        ),
+        ("overlay.ring_noise_floor", "Overlay ring stationary-scene floor", 2.0, Rule::NonNegative),
+        (
+            "overlay.max_region_fraction",
+            "Largest overlay share of the picture",
+            0.5,
+            Rule::FloatRange {
+                min: 0.0,
+                min_exclusive: true,
+                max: Some(1.0),
+                max_exclusive: false,
+            },
+        ),
+        (
+            "overlay.corner_margin_fraction",
+            "Overlay corner box share of the picture",
+            0.25,
+            Rule::FloatRange {
+                min: 0.0,
+                min_exclusive: true,
+                max: Some(1.0),
+                max_exclusive: true,
+            },
+        ),
+        ("overlay.ticker_activity", "Overlay ticker row change in luma levels", 16.0, Rule::NonNegative),
+        (
+            "overlay.ticker_max_height_fraction",
+            "Largest overlay ticker share of the picture",
+            0.25,
+            Rule::FloatRange {
+                min: 0.0,
+                min_exclusive: true,
+                max: Some(1.0),
+                max_exclusive: false,
+            },
+        ),
+        (
+            "overlay.intermittent_shift",
+            "Overlay intermittent luma shift",
+            12.0,
+            Rule::FloatRange {
+                min: 1.0,
+                min_exclusive: false,
+                max: None,
+                max_exclusive: false,
+            },
+        ),
+        (
+            "overlay.intermittent_band",
+            "Overlay intermittent cluster half-width",
+            3.0,
+            Rule::FloatRange {
+                min: 0.5,
+                min_exclusive: false,
+                max: None,
+                max_exclusive: false,
+            },
+        ),
+        ("overlay.temporal_half_life", "Overlay temporal reconstruction half-life in frames", 4.0, Rule::Positive),
+        ("overlay.inpaint_conductance", "Overlay fill gradient at half conductance", 24.0, Rule::Positive),
+        ("overlay.inpaint_epsilon", "Overlay fill convergence step in luma levels", 0.25, Rule::Positive),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Float,
+            Unit::None,
+            SettingValue::Float(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value, rule) in [
+        ("overlay.min_region_area", "Smallest overlay region in pixels", 48, Rule::Positive),
+        ("overlay.dilate_radius", "Overlay mask closing radius in pixels", 2, Rule::IntRange(0, 64)),
+        ("overlay.ring_margin", "Overlay ring width in pixels", 4, Rule::Positive),
+        ("overlay.ticker_min_rows", "Smallest overlay ticker band in rows", 3, Rule::Positive),
+        ("overlay.intermittent_min_frames", "Smallest overlay intermittent frame count", 2, Rule::IntMin(2)),
+        ("overlay.inpaint_radius", "Overlay fill radius in pixels", 6, Rule::Positive),
+        ("overlay.inpaint_iterations", "Overlay fill sweep count", 24, Rule::Positive),
+        ("crop.black_luma", "Smart crop black level", 24, Rule::IntRange(0, 255)),
+        ("crop.black_spread", "Smart crop line luma spread", 12, Rule::IntRange(0, 255)),
+        ("crop.min_bar", "Smart crop shortest bar in pixels", 2, Rule::PositiveU32),
+        ("crop.max_bar_percent", "Smart crop largest bar share in percent", 45, Rule::IntRange(0, 100)),
+        ("crop.peer_max_shrink_percent", "Smart crop largest total peer shrink in percent", 50, Rule::IntRange(0, 100)),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
 }
 
 /// Group any registered setting key into its Settings tab category.
