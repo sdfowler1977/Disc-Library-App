@@ -164,6 +164,217 @@ impl Default for MatchSettings {
     }
 }
 
+/// The setting names the product exposes for the matcher, each paired with
+/// the [`MatchSettings`] field it configures. The setting names are stable
+/// across the settings registry and operation payloads; a payload may also
+/// address any field by its own name.
+pub const MATCH_SETTING_FIELDS: &[(&str, &str)] = &[
+    ("hash_width", "hash_width"),
+    ("hash_height", "hash_height"),
+    ("hash_block", "hash_block"),
+    ("scene_cut_threshold", "cut_difference"),
+    ("cut_gap_frames", "cut_gap_frames"),
+    ("scene_match_distance", "scene_match_distance"),
+    ("visual_threshold", "scene_match_fraction"),
+    ("fft_size", "fft_size"),
+    ("frame_hop", "frame_hop"),
+    ("peak_floor_percent", "peak_floor_percent"),
+    ("peaks_per_frame", "peaks_per_frame"),
+    ("peak_tolerance", "peak_tolerance"),
+    ("frame_match_threshold", "frame_match_fraction"),
+    ("audio_threshold", "audio_match_fraction"),
+    ("opening_seconds", "opening_seconds"),
+    ("card_motion", "card_motion"),
+    ("card_dark_level", "card_dark_level"),
+    ("card_bright_level", "card_bright_level"),
+    ("card_extreme_percent", "card_extreme_percent"),
+    ("card_min_frames", "card_min_frames"),
+    ("silence_level", "silence_level"),
+    ("silence_block_samples", "silence_block_samples"),
+    ("silence_min_blocks", "silence_min_blocks"),
+    ("series_opening_threshold", "series_opening_fraction"),
+    ("series_hint_threshold", "series_hint_fraction"),
+    ("hint_tolerance_percent", "hint_tolerance_percent"),
+];
+
+/// The [`MatchSettings`] field a setting name addresses, whether the name is
+/// the registry spelling or the field's own name.
+pub fn setting_canonical_field(name: &str) -> Option<&'static str> {
+    MATCH_SETTING_FIELDS
+        .iter()
+        .find_map(|&(key, field)| (key == name || field == name).then_some(field))
+}
+
+impl MatchSettings {
+    /// Reads one setting from a JSON request value into the matcher. A value
+    /// that is not a whole number in the field's range is refused; a name the
+    /// matcher does not own answers `false`.
+    pub fn apply_field(&mut self, name: &str, value: &serde_json::Value) -> Result<bool, String> {
+        let Some(field) = setting_canonical_field(name) else {
+            return Ok(false);
+        };
+        let raw = value.as_u64().ok_or_else(|| {
+            format!("{name}: the value must be a whole number")
+        })?;
+        let number = u32::try_from(raw)
+            .map_err(|_| format!("{name}: the value is above the range of a setting"))?;
+        match field {
+            "hash_width" => self.hash_width = number,
+            "hash_height" => self.hash_height = number,
+            "hash_block" => self.hash_block = number,
+            "cut_difference" => self.cut_difference = number,
+            "cut_gap_frames" => self.cut_gap_frames = number,
+            "scene_match_distance" => self.scene_match_distance = number,
+            "scene_match_fraction" => self.scene_match_fraction = number,
+            "fft_size" => self.fft_size = number,
+            "frame_hop" => self.frame_hop = number,
+            "peak_floor_percent" => self.peak_floor_percent = number,
+            "peaks_per_frame" => self.peaks_per_frame = number,
+            "peak_tolerance" => self.peak_tolerance = number,
+            "frame_match_fraction" => self.frame_match_fraction = number,
+            "audio_match_fraction" => self.audio_match_fraction = number,
+            "opening_seconds" => self.opening_seconds = number,
+            "card_motion" => self.card_motion = number,
+            "card_dark_level" => self.card_dark_level = number,
+            "card_bright_level" => self.card_bright_level = number,
+            "card_extreme_percent" => self.card_extreme_percent = number,
+            "card_min_frames" => self.card_min_frames = number,
+            "silence_level" => self.silence_level = number,
+            "silence_block_samples" => self.silence_block_samples = number,
+            "silence_min_blocks" => self.silence_min_blocks = number,
+            "series_opening_fraction" => self.series_opening_fraction = number,
+            "series_hint_fraction" => self.series_hint_fraction = number,
+            "hint_tolerance_percent" => self.hint_tolerance_percent = number,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The value of one field, addressed by setting name or field name.
+    pub fn setting_value(&self, name: &str) -> Option<u32> {
+        Some(match setting_canonical_field(name)? {
+            "hash_width" => self.hash_width,
+            "hash_height" => self.hash_height,
+            "hash_block" => self.hash_block,
+            "cut_difference" => self.cut_difference,
+            "cut_gap_frames" => self.cut_gap_frames,
+            "scene_match_distance" => self.scene_match_distance,
+            "scene_match_fraction" => self.scene_match_fraction,
+            "fft_size" => self.fft_size,
+            "frame_hop" => self.frame_hop,
+            "peak_floor_percent" => self.peak_floor_percent,
+            "peaks_per_frame" => self.peaks_per_frame,
+            "peak_tolerance" => self.peak_tolerance,
+            "frame_match_fraction" => self.frame_match_fraction,
+            "audio_match_fraction" => self.audio_match_fraction,
+            "opening_seconds" => self.opening_seconds,
+            "card_motion" => self.card_motion,
+            "card_dark_level" => self.card_dark_level,
+            "card_bright_level" => self.card_bright_level,
+            "card_extreme_percent" => self.card_extreme_percent,
+            "card_min_frames" => self.card_min_frames,
+            "silence_level" => self.silence_level,
+            "silence_block_samples" => self.silence_block_samples,
+            "silence_min_blocks" => self.silence_min_blocks,
+            "series_opening_fraction" => self.series_opening_fraction,
+            "series_hint_fraction" => self.series_hint_fraction,
+            "hint_tolerance_percent" => self.hint_tolerance_percent,
+            _ => return None,
+        })
+    }
+
+    /// Refuses settings that break the matcher's own span or cannot produce a
+    /// measurement at all. The limits here are the ranges the algorithms
+    /// operate in: a 64-bit scene hash holds at most an 8 by 8 block, the
+    /// spectral window must be a power of two of at least two samples, and
+    /// percentages stay within a whole span.
+    pub fn validate(&self) -> Result<(), String> {
+        const MAX_GRID: u32 = 4096;
+        const MAX_FFT_SIZE: u32 = 1 << 20;
+        if self.hash_width == 0 || self.hash_width > MAX_GRID {
+            return Err(format!("hash_width must be between 1 and {MAX_GRID}"));
+        }
+        if self.hash_height == 0 || self.hash_height > MAX_GRID {
+            return Err(format!("hash_height must be between 1 and {MAX_GRID}"));
+        }
+        if self.hash_block == 0 || self.hash_block > 8 {
+            return Err("hash_block must be between 1 and 8".into());
+        }
+        if self.hash_block > self.hash_width || self.hash_block > self.hash_height {
+            return Err("hash_block must not exceed hash_width or hash_height".into());
+        }
+        if self.cut_gap_frames == 0 {
+            return Err("cut_gap_frames must be larger than zero".into());
+        }
+        let hash_bits = self.hash_block * self.hash_block - 1;
+        if self.scene_match_distance > hash_bits {
+            return Err(format!(
+                "scene_match_distance must not exceed the {hash_bits} bits of one scene hash"
+            ));
+        }
+        if self.scene_match_fraction > 100 {
+            return Err("scene_match_fraction (visual_threshold) must be between 0 and 100".into());
+        }
+        if self.fft_size < 2 || self.fft_size > MAX_FFT_SIZE || !self.fft_size.is_power_of_two() {
+            return Err(format!(
+                "fft_size must be a power of two between 2 and {MAX_FFT_SIZE}"
+            ));
+        }
+        if self.frame_hop == 0 {
+            return Err("frame_hop must be larger than zero".into());
+        }
+        if self.peak_floor_percent > 100 {
+            return Err("peak_floor_percent must be between 0 and 100".into());
+        }
+        if self.peaks_per_frame == 0 {
+            return Err("peaks_per_frame must be larger than zero".into());
+        }
+        if self.frame_match_fraction > 100 {
+            return Err("frame_match_fraction must be between 0 and 100".into());
+        }
+        if self.audio_match_fraction > 100 {
+            return Err("audio_match_fraction (audio_threshold) must be between 0 and 100".into());
+        }
+        if self.opening_seconds == 0 {
+            return Err("opening_seconds must be larger than zero".into());
+        }
+        if self.card_dark_level > 255 {
+            return Err("card_dark_level must be between 0 and 255".into());
+        }
+        if self.card_bright_level > 255 {
+            return Err("card_bright_level must be between 0 and 255".into());
+        }
+        if self.card_dark_level >= self.card_bright_level {
+            return Err("card_dark_level must be below card_bright_level".into());
+        }
+        if self.card_extreme_percent > 100 {
+            return Err("card_extreme_percent must be between 0 and 100".into());
+        }
+        if self.card_min_frames == 0 {
+            return Err("card_min_frames must be larger than zero".into());
+        }
+        if self.silence_level > 1000 {
+            return Err("silence_level must be between 0 and 1000 thousandths".into());
+        }
+        if self.silence_block_samples == 0 {
+            return Err("silence_block_samples must be larger than zero".into());
+        }
+        if self.silence_min_blocks == 0 {
+            return Err("silence_min_blocks must be larger than zero".into());
+        }
+        if self.series_opening_fraction > 100 {
+            return Err("series_opening_fraction must be between 0 and 100".into());
+        }
+        if self.series_hint_fraction > 100 {
+            return Err("series_hint_fraction must be between 0 and 100".into());
+        }
+        if self.hint_tolerance_percent > 100 {
+            return Err("hint_tolerance_percent must be between 0 and 100".into());
+        }
+        Ok(())
+    }
+}
+
 /// The kind of chapter hint a recording carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HintKind {
@@ -1127,4 +1338,58 @@ pub fn series_grouping(recordings: &[Recording], settings: &MatchSettings) -> Gr
         }
     }
     assemble(&parents, count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn every_setting_field_is_addressable_by_registry_name_and_field_name() {
+        let defaults = MatchSettings::default();
+        for &(name, field) in MATCH_SETTING_FIELDS {
+            assert_eq!(setting_canonical_field(name), Some(field));
+            assert_eq!(setting_canonical_field(field), Some(field));
+            assert_eq!(defaults.setting_value(name), defaults.setting_value(field));
+        }
+    }
+
+    #[test]
+    fn settings_overrides_reach_the_matcher_and_validate() {
+        let mut settings = MatchSettings::default();
+        assert!(settings.apply_field("visual_threshold", &json!(72)).unwrap());
+        assert!(settings.apply_field("scene_match_fraction", &json!(73)).unwrap());
+        assert_eq!(settings.scene_match_fraction, 73);
+        assert_eq!(settings.setting_value("visual_threshold"), Some(73));
+        assert!(!settings.apply_field("not_a_setting", &json!(1)).unwrap());
+        assert!(settings.apply_field("visual_threshold", &json!(-1)).is_err());
+        assert!(settings.apply_field("visual_threshold", &json!("60")).is_err());
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn invalid_settings_are_refused() {
+        let mut settings = MatchSettings::default();
+        settings.hash_block = 9;
+        assert!(settings.validate().is_err());
+        settings = MatchSettings::default();
+        settings.scene_match_distance = 64;
+        assert!(settings.validate().is_err());
+        settings = MatchSettings::default();
+        settings.fft_size = 1000;
+        assert!(settings.validate().is_err());
+        settings = MatchSettings::default();
+        settings.scene_match_fraction = 101;
+        assert!(settings.validate().is_err());
+        settings = MatchSettings::default();
+        settings.card_dark_level = 220;
+        assert!(settings.validate().is_err());
+        settings = MatchSettings::default();
+        settings.opening_seconds = 0;
+        assert!(settings.validate().is_err());
+        settings = MatchSettings::default();
+        settings.silence_level = 1001;
+        assert!(settings.validate().is_err());
+    }
 }

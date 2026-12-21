@@ -298,6 +298,8 @@ pub enum Unit {
     Level,
     /// A fraction of the picture.
     Fraction,
+    /// A whole-number percentage.
+    Percent,
     /// A network port.
     Port,
     /// A count of presses.
@@ -331,6 +333,7 @@ impl Unit {
             Unit::Decibels => "decibels",
             Unit::Level => "level",
             Unit::Fraction => "fraction of the picture",
+            Unit::Percent => "percent",
             Unit::Port => "port",
             Unit::Count => "count",
             Unit::Folder => "path",
@@ -369,6 +372,12 @@ pub enum Rule {
     Port,
     /// A fraction of the picture, from nothing to all of it.
     Fraction,
+    /// A whole-number percentage, from nothing to the whole span.
+    Percent,
+    /// A whole-number sound level in thousandths of full scale.
+    PerMille,
+    /// A luma level, from black to white.
+    LumaLevel,
     /// A sound level, never above full scale.
     SoundLevel,
     /// One of a fixed set of names.
@@ -436,6 +445,24 @@ impl Rule {
             Rule::Fraction => match value {
                 SettingValue::Float(v) if *v < 0.0 || *v > 1.0 => {
                     Err("the fraction must be between zero and one".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::Percent => match value {
+                SettingValue::Int(v) if *v < 0 || *v > 100 => {
+                    Err("the percentage must be between 0 and 100".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::PerMille => match value {
+                SettingValue::Int(v) if *v < 0 || *v > 1000 => {
+                    Err("the level must be between 0 and 1000 thousandths".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::LumaLevel => match value {
+                SettingValue::Int(v) if *v < 0 || *v > 255 => {
+                    Err("the luma level must be between 0 and 255".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -728,6 +755,18 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::Fraction => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(1.0),
             quantity: "the whole picture",
+        },
+        Rule::Percent => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(100),
+            quantity: "the whole span",
+        },
+        Rule::PerMille => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(1000),
+            quantity: "full-scale sound",
+        },
+        Rule::LumaLevel => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(255),
+            quantity: "the range of one luma sample",
         },
         _ => UpperBound::Unbounded,
     }
@@ -2483,6 +2522,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Disc identity from a mounted disc or an image (path, volume_label)",
         r#"{}"#,
     ),
+    (
+        "content_match",
+        "Content matching (action fingerprint, compare, group_copies or group_series; source, other, sources, output, record_id, match thresholds)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3174,6 +3218,46 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Unit::Folder,
             SettingValue::Text(default_val.to_owned()),
             Rule::Text,
+            BOTH_MODES,
+            2,
+        ));
+    }
+
+    for (key, label, default, unit, rule) in [
+        ("content_match.hash_width", "Scene hash picture grid width", 32, Unit::Pixels, Rule::Positive),
+        ("content_match.hash_height", "Scene hash picture grid height", 32, Unit::Pixels, Rule::Positive),
+        ("content_match.hash_block", "Scene hash DCT block", 8, Unit::None, Rule::Positive),
+        ("content_match.scene_cut_threshold", "Scene cut movement threshold", 16, Unit::Level, Rule::NonNegative),
+        ("content_match.cut_gap_frames", "Frames between scene cuts", 4, Unit::Count, Rule::Positive),
+        ("content_match.scene_match_distance", "Scene hash distance that matches", 16, Unit::None, Rule::NonNegative),
+        ("content_match.visual_threshold", "Visual similarity that matches", 60, Unit::Percent, Rule::Percent),
+        ("content_match.fft_size", "Spectral window samples", 1024, Unit::Count, Rule::Positive),
+        ("content_match.frame_hop", "Spectral frame hop samples", 512, Unit::Count, Rule::Positive),
+        ("content_match.peak_floor_percent", "Spectral peak floor", 18, Unit::Percent, Rule::Percent),
+        ("content_match.peaks_per_frame", "Spectral peaks per frame", 10, Unit::Count, Rule::Positive),
+        ("content_match.peak_tolerance", "Spectral peak bin tolerance", 1, Unit::None, Rule::NonNegative),
+        ("content_match.frame_match_threshold", "Spectral frame agreement that matches", 55, Unit::Percent, Rule::Percent),
+        ("content_match.audio_threshold", "Audio similarity that matches", 85, Unit::Percent, Rule::Percent),
+        ("content_match.opening_seconds", "Opening audio window", 4, Unit::Seconds, Rule::Positive),
+        ("content_match.card_motion", "Title card movement ceiling", 10, Unit::Level, Rule::NonNegative),
+        ("content_match.card_dark_level", "Title card dark luma", 48, Unit::Level, Rule::LumaLevel),
+        ("content_match.card_bright_level", "Title card bright luma", 208, Unit::Level, Rule::LumaLevel),
+        ("content_match.card_extreme_percent", "Title card extreme pixel share", 55, Unit::Percent, Rule::Percent),
+        ("content_match.card_min_frames", "Title card minimum still frames", 12, Unit::Count, Rule::Positive),
+        ("content_match.silence_level", "Silence rms level", 30, Unit::Level, Rule::PerMille),
+        ("content_match.silence_block_samples", "Samples per silence block", 200, Unit::Count, Rule::Positive),
+        ("content_match.silence_min_blocks", "Silent blocks that separate a run", 24, Unit::Count, Rule::Positive),
+        ("content_match.series_opening_threshold", "Series opening audio agreement", 60, Unit::Percent, Rule::Percent),
+        ("content_match.series_hint_threshold", "Series chapter hint agreement", 60, Unit::Percent, Rule::Percent),
+        ("content_match.hint_tolerance_percent", "Chapter hint position slack", 4, Unit::Percent, Rule::Percent),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            unit,
+            SettingValue::Int(default),
+            rule,
             BOTH_MODES,
             2,
         ));
