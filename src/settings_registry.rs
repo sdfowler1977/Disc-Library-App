@@ -2411,6 +2411,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "audio_waveform",
+        "Waveform analysis, region finding, silence trim, cut, ringtone and export (action, source, output, format)",
+        r#"{}"#,
+    ),
+    (
         "render_queue",
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
@@ -2419,6 +2424,79 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
+    // The waveform editor reads its silence, ringtone, bitrate, format and
+    // folder settings from here; the operation input merges them under their
+    // field names.
+    entries.push(descriptor(
+        "audio_waveform.silence_threshold_db",
+        "Level below which the waveform editor calls a stretch silent",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-40.0),
+        Rule::SoundLevel,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_waveform.min_silence_ms",
+        "Shortest silent stretch the waveform editor removes",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(120),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_waveform.keep_padding_ms",
+        "Silence the waveform editor keeps at each end of a removed stretch",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(25),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_waveform.ringtone_seconds",
+        "Length of the ringtone the waveform editor cuts",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(15.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_waveform.aac_bitrate_kbps",
+        "Bitrate of the AAC track the waveform editor writes into MP4",
+        ValueType::Int,
+        Unit::KilobitsPerSecond,
+        SettingValue::Int(192),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_waveform.output_format",
+        "Format the waveform editor writes",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("wav".into()),
+        Rule::Choice(&["wav", "mp3", "m4a"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_waveform.output_folder",
+        "Folder the waveform editor writes its output into",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
     for (key, label, value, rule) in [
         ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
         ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),
