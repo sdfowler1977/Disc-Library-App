@@ -33,7 +33,7 @@ mod dazzle_queue_widgets;
 #[allow(dead_code)] mod dazzle_restore_widgets;
 #[allow(dead_code)] mod disc_optical;
 mod drive_health;
-#[allow(dead_code)] mod legacy_intake;
+mod legacy_intake;
 mod drive_watcher;
 #[allow(dead_code)] mod overrides;
 mod css;
@@ -151,7 +151,23 @@ fn main() {
         return;
     }
     if a.get(1).is_some_and(|s| s == "--legacy-intake") {
-        println!("{}", legacy_intake::cli(&a).unwrap_or_default());
+        let json_mode = a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
+            || (a.get(2).is_some_and(|s| {
+                matches!(s.as_str(), "probe" | "inspect" | "demux" | "convert" | "remux")
+            }) && a.get(3).is_some_and(|s| s.trim_start().starts_with('{')));
+        if json_mode {
+            let outcome = engine_cli::operation_arguments("legacy_intake", &a[2..])
+                .and_then(|input| engine_cli::operation("legacy_intake", &input));
+            match outcome {
+                Ok(result) => println!("{result}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            println!("{}", legacy_intake::cli(&a).unwrap_or_default());
+        }
         return;
     }
     if a.get(1).is_some_and(|s| s == "--autopilot") {

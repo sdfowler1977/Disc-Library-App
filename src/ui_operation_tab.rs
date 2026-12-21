@@ -1006,6 +1006,109 @@ fn format_codec_widgets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("probe");
+    let family = response["family"].as_str().unwrap_or("unknown");
+    let source = response["source"]
+        .as_str()
+        .or_else(|| response["source_path"].as_str())
+        .unwrap_or("");
+    let size = response["size"].as_u64().unwrap_or(0);
+    let mut header = format!("Legacy intake {action}: {family}  ·  {size} bytes");
+    if !source.is_empty() {
+        header.push_str(&format!("  ·  {source}"));
+    }
+    push_wrapped(&mut lines, header);
+    if let Some(video) = response.get("video").filter(|v| v.is_object()) {
+        let codec = video["codec"].as_str().unwrap_or("unknown");
+        let label = video["label"].as_str().unwrap_or("");
+        let width = video["width"].as_u64().unwrap_or(0);
+        let height = video["height"].as_u64().unwrap_or(0);
+        let fps = video["fps"].as_str().unwrap_or("");
+        let mut line = format!("Video: {codec}");
+        if !label.is_empty() {
+            line.push_str(&format!(" ({label})"));
+        }
+        line.push_str(&format!("  ·  {width}x{height}"));
+        if !fps.is_empty() {
+            line.push_str(&format!("  ·  {fps} fps"));
+        }
+        if video["interlaced"].as_bool() == Some(true) {
+            line.push_str("  ·  interlaced");
+        }
+        push_wrapped(&mut lines, line);
+    }
+    if let Some(audio) = response["audio"].as_array().filter(|a| !a.is_empty()) {
+        let summary = audio
+            .iter()
+            .map(|track| {
+                let codec = track["codec"].as_str().unwrap_or("unknown");
+                let rate = track["sample_rate"].as_u64().unwrap_or(0);
+                let channels = track["channels"].as_u64().unwrap_or(0);
+                let bits = track["bits"].as_u64().unwrap_or(0);
+                format!("{codec} {rate} Hz {channels} ch {bits}-bit")
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        push_wrapped(&mut lines, format!("Audio: {summary}"));
+    }
+    if let Some(timecode) = response.get("timecode").filter(|t| t.is_object()) {
+        let h = timecode["hours"].as_u64().unwrap_or(0);
+        let m = timecode["minutes"].as_u64().unwrap_or(0);
+        let s = timecode["seconds"].as_u64().unwrap_or(0);
+        let f = timecode["frames"].as_u64().unwrap_or(0);
+        let sep = if timecode["drop_frame"].as_bool() == Some(true) {
+            ';'
+        } else {
+            ':'
+        };
+        push_wrapped(&mut lines, format!("Timecode: {h:02}:{m:02}:{s:02}{sep}{f:02}"));
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let duration = response["duration_ms"].as_u64().unwrap_or(0);
+    if frames > 0 || duration > 0 {
+        let mut line = format!("Timing: {frames} frames");
+        if duration > 0 {
+            line.push_str(&format!("  ·  {duration} ms"));
+        }
+        push_wrapped(&mut lines, line);
+    }
+    let packets = response["packets"].as_u64().unwrap_or(0);
+    let video_packets = response["video_packets"].as_u64().unwrap_or(0);
+    let audio_packets = response["audio_packets"].as_u64().unwrap_or(0);
+    if packets > 0 || video_packets > 0 || audio_packets > 0 {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Packets: {packets} total  ·  {video_packets} video  ·  {audio_packets} audio"
+            ),
+        );
+    }
+    if let Some(output) = response["output"].as_str() {
+        let container = response["container"].as_str().unwrap_or("");
+        let bytes = response["output_bytes"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Output: {container}  ·  {bytes} bytes  ·  {output}"),
+        );
+    }
+    if let Some(manifest) = response["manifest"].as_str() {
+        let extracted = response["extracted_packets"].as_u64().unwrap_or(0);
+        let audio_files = response["audio_files"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Demux: {extracted} extracted packets  ·  {audio_files} audio files  ·  {manifest}"
+            ),
+        );
+    }
+    if let Some(tv) = response["tv_system"].as_str() {
+        push_wrapped(&mut lines, format!("TV system: {tv}"));
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1069,6 +1172,12 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "legacy_intake" {
+            let lines = format_legacy_intake_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1111,6 +1220,7 @@ fn operation_result_lines(
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "codec_widgets"
+                | "legacy_intake"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1288,7 +1398,12 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "network_delivery"
+                | "memory_budget"
+                | "legacy_intake"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -1692,6 +1807,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" {
                 "status"
+            } else if value == "legacy_intake" {
+                "probe"
             } else {
                 "render"
             };
@@ -1833,6 +1950,11 @@ impl App {
                 "load" => "load",
                 "unload" => "unload",
                 "touch" => "touch",
+                "probe" => "probe",
+                "inspect" => "inspect",
+                "demux" => "demux",
+                "convert" => "convert",
+                "remux" => "remux",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -2766,6 +2888,7 @@ impl App {
                                     | "workload_scheduler"
                                     | "accel_kernels"
                                     | "codec_widgets"
+                                    | "legacy_intake"
                             )
                         {
                             CYAN
