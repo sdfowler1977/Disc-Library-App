@@ -96,6 +96,7 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
     }
     let mut pmt_pid = None;
     let mut tracks = BTreeMap::<u16, Track>::new();
+    let mut private_streams = BTreeMap::<u16, ([u8; 3], Vec<u8>)>::new();
     let mut continuity = BTreeMap::<u16, u8>::new();
     let mut pending = BTreeMap::<u16, Vec<u8>>::new();
     let mut tables = BTreeMap::<u16, Vec<u8>>::new();
@@ -197,6 +198,14 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
                             language,
                             bytes: Vec::new(),
                         });
+                    } else if kind == 6 {
+                        // BDAV M2TS muxers place private-data audio streams
+                        // (such as ADTS AAC or AC-3 without a descriptor)
+                        // under stream type 0x06; probe their PES payload so
+                        // no audio track is silently dropped.
+                        private_streams
+                            .entry(stream_pid)
+                            .or_insert_with(|| (language, Vec::new()));
                     } else if matches!(kind, 0x11 | 0x80 | 0x82..=0x87) {
                         return Err(format!(
                             "Unsupported transport audio stream type {kind:#x} on PID {stream_pid}"
@@ -214,11 +223,55 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
             } else if let Some(current) = pending.get_mut(&pid) {
                 current.extend_from_slice(payload);
             }
+        } else if let Some((_, buf)) = private_streams.get_mut(&pid) {
+            if start {
+                if let Some(previous) = pending.remove(&pid) {
+                    if let Ok(pes) = pes_payload(&previous) {
+                        buf.extend_from_slice(pes);
+                    }
+                }
+                pending.insert(pid, payload.to_vec());
+            } else if let Some(current) = pending.get_mut(&pid) {
+                current.extend_from_slice(payload);
+            }
         }
     }
     for (pid, previous) in pending {
         if let Some(track) = tracks.get_mut(&pid) {
             track.bytes.extend_from_slice(pes_payload(&previous)?);
+        } else if let Some((_, buf)) = private_streams.get_mut(&pid) {
+            if let Ok(pes) = pes_payload(&previous) {
+                buf.extend_from_slice(pes);
+            }
+        }
+    }
+    for (pid, (language, bytes)) in private_streams {
+        if bytes.is_empty() || tracks.contains_key(&pid) {
+            continue;
+        }
+        let detected = if bytes.len() >= 2 && bytes[0] == 0x0B && bytes[1] == 0x77 {
+            Some(Codec::Ac3)
+        } else if bytes.len() >= 7 && bytes[0] == 0xFF && (bytes[1] & 0xF6) == 0xF0 {
+            Some(Codec::Aac)
+        } else if bytes.len() >= 4
+            && bytes[0] == 0xFF
+            && (bytes[1] & 0xE0) == 0xE0
+            && (bytes[1] & 0x06) != 0
+        {
+            Some(Codec::MpegAudio)
+        } else {
+            None
+        };
+        if let Some(codec) = detected {
+            tracks.insert(
+                pid,
+                Track {
+                    pid,
+                    codec,
+                    language,
+                    bytes,
+                },
+            );
         }
     }
     if let Some(missing) = tracks.values().find(|track| track.bytes.is_empty()) {

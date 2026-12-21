@@ -63,6 +63,24 @@ pub enum LegacyFamily {
     BinkFirst,
     /// A Bink video of the second generation.
     BinkSecond,
+    /// Native tape capture container (`DISCTAPE1`).
+    Tape,
+    /// MPEG-2 program stream / DVD Video Object (`.vob`, `.mpg`, `.mpeg`).
+    ProgramStream,
+    /// DVD-Video navigation information file (`.ifo`).
+    DvdIfo,
+    /// Blu-ray / AVCHD 192-byte MPEG transport stream (`.m2ts`, `.mts`).
+    M2ts,
+    /// Standard 188-byte MPEG transport stream (`.ts`).
+    TransportStream,
+    /// ISO base media container (`.mp4`, `.mov`, `.m4v`).
+    IsoBaseMedia,
+    /// Matroska / WebM container (`.mkv`, `.webm`).
+    Matroska,
+    /// Advanced Systems Format container (`.wmv`, `.asf`).
+    Asf,
+    /// Elementary MPEG-1/2 video stream (`.m2v`, `.mpv`).
+    Mpeg2Elementary,
 }
 
 impl LegacyFamily {
@@ -73,6 +91,15 @@ impl LegacyFamily {
             Self::Flv => "flv",
             Self::Avi => "avi",
             Self::BinkFirst | Self::BinkSecond => "bink",
+            Self::Tape => "disctape",
+            Self::ProgramStream => "vob",
+            Self::DvdIfo => "ifo",
+            Self::M2ts => "m2ts",
+            Self::TransportStream => "ts",
+            Self::IsoBaseMedia => "mp4",
+            Self::Matroska => "mkv",
+            Self::Asf => "asf",
+            Self::Mpeg2Elementary => "mpeg2",
         }
     }
 }
@@ -94,8 +121,16 @@ pub enum LegacyCodec {
     Mjpeg,
     /// The Bink coding.
     Bink,
+    /// MPEG-2 video coding.
+    Mpeg2,
+    /// MPEG-1 video coding.
+    Mpeg1,
+    /// Uncompressed 4:2:0 planar picture coding.
+    RawYuv,
     /// Pulse code modulation sound.
     Pcm,
+    /// MPEG Layer I/II sound.
+    Mp2,
     /// Layer three sound.
     Mp3,
     /// Advanced audio coding sound.
@@ -119,7 +154,11 @@ impl LegacyCodec {
             Self::Hevc => "hevc",
             Self::Mjpeg => "mjpeg",
             Self::Bink => "bink",
+            Self::Mpeg2 => "mpeg2",
+            Self::Mpeg1 => "mpeg1",
+            Self::RawYuv => "raw_yuv420",
             Self::Pcm => "pcm",
+            Self::Mp2 => "mp2",
             Self::Mp3 => "mp3",
             Self::Aac => "aac",
             Self::Ac3 => "ac3",
@@ -251,6 +290,48 @@ pub fn detect(head: &[u8]) -> Option<LegacyFamily> {
     if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"AVI " {
         return Some(LegacyFamily::Avi);
     }
+    if head.starts_with(&crate::tape_media::TAPE_CONTAINER_MAGIC) {
+        return Some(LegacyFamily::Tape);
+    }
+    if crate::tape_media::is_dvd_ifo(head) {
+        return Some(LegacyFamily::DvdIfo);
+    }
+    if head.len() >= 4 && head[..4] == [0x00, 0x00, 0x01, 0xBA] {
+        return Some(LegacyFamily::ProgramStream);
+    }
+    if let Some((pkt_size, _)) = crate::media_pipeline::transport::packet_layout(head) {
+        return Some(if pkt_size == 192 {
+            LegacyFamily::M2ts
+        } else {
+            LegacyFamily::TransportStream
+        });
+    }
+    if head.len() >= 8
+        && matches!(
+            &head[4..8],
+            b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot"
+        )
+    {
+        let first_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        if first_size == 1 || first_size >= 8 || (&head[4..8] == b"mdat" && first_size == 0) {
+            return Some(LegacyFamily::IsoBaseMedia);
+        }
+    }
+    if head.len() >= 4 && head[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return Some(LegacyFamily::Matroska);
+    }
+    if head.len() >= 16
+        && head[..16]
+            == [
+                0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+                0xCE, 0x6C,
+            ]
+    {
+        return Some(LegacyFamily::Asf);
+    }
+    if head.len() >= 12 && head[..4] == [0x00, 0x00, 0x01, 0xB3] {
+        return Some(LegacyFamily::Mpeg2Elementary);
+    }
     if is_dv(head) {
         return Some(LegacyFamily::Dv);
     }
@@ -295,10 +376,18 @@ pub fn probe(path: &Path) -> R<LegacySurvey> {
         return Err("The file is not one of the legacy containers this survey reads".into());
     };
     let mut survey = match family {
-        LegacyFamily::Dv => probe_dv(&head, size),
+        LegacyFamily::Dv => probe_dv(path, &head, size),
         LegacyFamily::Flv => probe_flv(path, size),
         LegacyFamily::Avi => probe_avi(path, size),
         LegacyFamily::BinkFirst | LegacyFamily::BinkSecond => probe_bink(&head, size),
+        LegacyFamily::Tape => probe_tape(&head, size),
+        LegacyFamily::ProgramStream => probe_program_stream(path, size),
+        LegacyFamily::DvdIfo => probe_ifo(path, size),
+        LegacyFamily::M2ts | LegacyFamily::TransportStream => probe_transport_file(path, family, size),
+        LegacyFamily::IsoBaseMedia => probe_mp4_file(path, size),
+        LegacyFamily::Matroska => probe_matroska_file(path, size),
+        LegacyFamily::Asf => probe_asf_file(path, size),
+        LegacyFamily::Mpeg2Elementary => probe_mpeg2_file(path, size),
     }?;
     survey.family = family;
     survey.size_bytes = size;
@@ -319,6 +408,13 @@ pub fn demux(path: &Path) -> R<LegacyDemux> {
         LegacyFamily::Flv => demux_flv(path, size)?,
         LegacyFamily::Avi => demux_avi(path)?,
         LegacyFamily::BinkFirst | LegacyFamily::BinkSecond => demux_bink(path, &head, size)?,
+        LegacyFamily::Tape => demux_tape(&head, size)?,
+        LegacyFamily::ProgramStream => demux_program_stream(path)?,
+        LegacyFamily::DvdIfo => demux_ifo(path)?,
+        LegacyFamily::M2ts | LegacyFamily::TransportStream => demux_transport_file(path)?,
+        LegacyFamily::IsoBaseMedia => demux_mp4_file(path)?,
+        LegacyFamily::Matroska | LegacyFamily::Asf => Vec::new(),
+        LegacyFamily::Mpeg2Elementary => demux_mpeg2_file(path)?,
     };
     Ok(LegacyDemux { family, packets })
 }
@@ -450,9 +546,59 @@ fn scan_dv_timecode(head: &[u8]) -> Option<LegacyTimecode> {
 }
 
 /// Read what a tape stream states about itself.
-fn probe_dv(head: &[u8], size: u64) -> R<LegacySurvey> {
+fn probe_dv(path: &Path, head: &[u8], size: u64) -> R<LegacySurvey> {
     if head.is_empty() {
         return Err("The tape file has no frame header".into());
+    }
+    if crate::tape_media::is_iec_dv_frame(head) {
+        // Read one full PAL/NTSC DV frame (up to 144,000 bytes) so 12-bit 4ch
+        // second stereo audio blocks in the second half of DIF sequences are detected.
+        let full_head = if size > head.len() as u64 {
+            read_head(path, 144_000).unwrap_or_else(|_| head.to_vec())
+        } else {
+            head.to_vec()
+        };
+        let info = crate::tape_media::probe_iec_dv(&full_head)?;
+        let frame_bytes = info.frame_bytes as u64;
+        let frames = size / frame_bytes;
+        let mut survey = LegacySurvey {
+            family: LegacyFamily::Dv,
+            size_bytes: size,
+            ..LegacySurvey::default()
+        };
+        survey.video = Some(LegacyVideo {
+            codec: LegacyCodec::Dv,
+            label: "dv".to_owned(),
+            width: info.width,
+            height: info.height,
+            fps: Some(info.fps),
+            interlaced: Some(true),
+        });
+        if let Some(sr) = info.audio_sample_rate {
+            for _ in 0..info.audio_tracks.max(1) {
+                survey.audio.push(LegacyAudio {
+                    codec: LegacyCodec::Pcm,
+                    label: "pcm".to_owned(),
+                    sample_rate: Some(sr),
+                    channels: info.audio_channels.map(u32::from),
+                    bits: info.audio_bits.map(u32::from),
+                });
+            }
+        }
+        survey.timecode = info.timecode.map(|(hours, minutes, seconds, frames, drop_frame)| {
+            LegacyTimecode {
+                hours,
+                minutes,
+                seconds,
+                frames,
+                drop_frame,
+            }
+        });
+        survey.frames = Some(frames);
+        if frames > 0 {
+            survey.duration_ms = Some(frame_millis(frames, info.fps.0, info.fps.1));
+        }
+        return Ok(survey);
     }
     let pal = dv_is_pal(head);
     let (width, height, num, den) = dv_geometry(pal);
@@ -487,6 +633,41 @@ fn probe_dv(head: &[u8], size: u64) -> R<LegacySurvey> {
 fn demux_dv(path: &Path, head: &[u8], size: u64) -> R<Vec<FramePacket>> {
     if head.is_empty() {
         return Err("The tape file has no frame header".into());
+    }
+    if crate::tape_media::is_iec_dv_frame(head) {
+        let full_head = if size > head.len() as u64 {
+            read_head(path, 144_000).unwrap_or_else(|_| head.to_vec())
+        } else {
+            head.to_vec()
+        };
+        let info = crate::tape_media::probe_iec_dv(&full_head)?;
+        let frame_bytes = info.frame_bytes as u64;
+        let frames = size / frame_bytes;
+        let mut packets = Vec::with_capacity(frames.min(1 << 24) as usize);
+        for frame in 0..frames {
+            let ts = Some(frame_millis(frame, info.fps.0, info.fps.1));
+            packets.push(FramePacket {
+                frame,
+                kind: PacketKind::Video,
+                track: None,
+                offset: frame * frame_bytes,
+                size: frame_bytes,
+                keyframe: true,
+                timestamp_ms: ts,
+            });
+            for track in 0..info.audio_tracks {
+                packets.push(FramePacket {
+                    frame,
+                    kind: PacketKind::Audio,
+                    track: Some(track as u32),
+                    offset: frame * frame_bytes,
+                    size: frame_bytes,
+                    keyframe: true,
+                    timestamp_ms: ts,
+                });
+            }
+        }
+        return Ok(packets);
     }
     let pal = dv_is_pal(head);
     let (_, _, num, den) = dv_geometry(pal);
@@ -1144,6 +1325,8 @@ struct AviScan {
     total_frames: u32,
     width: u32,
     height: u32,
+    movi_start: Option<u64>,
+    movi_end: Option<u64>,
     streams: Vec<AviStream>,
     index: Vec<AviIndexEntry>,
 }
@@ -1153,7 +1336,7 @@ fn avi_codec(label: &str) -> LegacyCodec {
     match label {
         "MJPG" | "MJPEG" | "mjpg" => LegacyCodec::Mjpeg,
         "avc1" | "AVC1" | "H264" | "h264" | "x264" => LegacyCodec::H264,
-        "dvhd" | "DVS " | "DVSD" => LegacyCodec::Dv,
+        "dvhd" | "DVS " | "DVSD" | "dvsd" | "dv25" | "DV25" | "cdvc" | "CDVC" => LegacyCodec::Dv,
         _ => LegacyCodec::Other,
     }
 }
@@ -1212,10 +1395,16 @@ fn walk_avi(file: &mut File, start: u64, end: u64, scan: &mut AviScan) -> R<()> 
             if filled == list_type.len() {
                 match &list_type {
                     b"hdrl" | b"strl" => walk_avi(file, body + 4, chunk_end, scan)?,
+                    b"movi" => {
+                        scan.movi_start = Some(body);
+                        scan.movi_end = Some(chunk_end);
+                    }
                     b"idx1" => read_avi_index(file, body + 4, chunk_end, scan)?,
                     _ => {}
                 }
             }
+        } else if kind == b"idx1" {
+            read_avi_index(file, body, chunk_end, scan)?;
         } else if kind == b"avih" && chunk_end >= body + 40 {
             let mut buffer = [0u8; 40];
             file.seek(SeekFrom::Start(body))
@@ -1236,18 +1425,19 @@ fn walk_avi(file: &mut File, start: u64, end: u64, scan: &mut AviScan) -> R<()> 
                 rate: le32(&buffer, 24).unwrap_or(0),
                 ..AviStream::default()
             });
-        } else if kind == b"strf" && chunk_end >= body + 18 {
+        } else if kind == b"strf" && chunk_end >= body + 16 {
             let mut buffer = [0u8; 40];
+            let to_read = (chunk_end - body).min(buffer.len() as u64) as usize;
             file.seek(SeekFrom::Start(body))
                 .map_err(|e| format!("Cannot read the file: {e}"))?;
-            let filled = read_partial(file, &mut buffer)?;
+            let filled = read_partial(file, &mut buffer[..to_read])?;
             if let Some(stream) = scan.streams.last_mut() {
                 if stream.fcc_type == "vids" && filled >= 20 {
                     stream.width = le32(&buffer, 4).unwrap_or(0);
                     stream.height = le32(&buffer, 8).unwrap_or(0);
                     stream.codec_label =
                         String::from_utf8_lossy(&buffer[16..20]).trim_end().to_owned();
-                } else if stream.fcc_type == "auds" && filled >= 18 {
+                } else if stream.fcc_type == "auds" && filled >= 16 {
                     stream.format_tag = le16(&buffer, 0);
                     stream.channels = le16(&buffer, 2).map(u32::from);
                     stream.sample_rate = le32(&buffer, 4);
@@ -1356,6 +1546,19 @@ fn demux_avi(path: &Path) -> R<Vec<FramePacket>> {
     if scan.streams.is_empty() {
         return Err("The interleaved file names no stream its index can belong to".into());
     }
+    let mut file = File::open(path).map_err(|e| format!("Cannot open the file: {e}"))?;
+    let has_movi_data = scan
+        .movi_start
+        .zip(scan.movi_end)
+        .is_some_and(|(s, e)| e > s + 4);
+    let mut audio_ordinals = std::collections::BTreeMap::<u8, u32>::new();
+    let mut next_audio_ord = 0u32;
+    for (idx, s) in scan.streams.iter().enumerate() {
+        if s.fcc_type == "auds" {
+            audio_ordinals.insert(idx as u8, next_audio_ord);
+            next_audio_ord += 1;
+        }
+    }
     let mut packets = Vec::with_capacity(scan.index.len());
     let mut video_frame = 0u64;
     let mut audio_frame = 0u64;
@@ -1388,14 +1591,31 @@ fn demux_avi(path: &Path) -> R<Vec<FramePacket>> {
                 (frame, None)
             }
         };
+        let mut resolved_offset = entry.offset;
+        if has_movi_data {
+            let movi = scan.movi_start.unwrap();
+            let ckid_bytes = entry.ckid.as_bytes();
+            let mut probe_tag = [0u8; 4];
+            if file.seek(SeekFrom::Start(movi + entry.offset)).is_ok()
+                && read_partial(&mut file, &mut probe_tag).unwrap_or(0) == 4
+                && probe_tag == ckid_bytes
+            {
+                resolved_offset = movi + entry.offset + 8;
+            } else if file.seek(SeekFrom::Start(entry.offset)).is_ok()
+                && read_partial(&mut file, &mut probe_tag).unwrap_or(0) == 4
+                && probe_tag == ckid_bytes
+            {
+                resolved_offset = entry.offset + 8;
+            }
+        }
         packets.push(FramePacket {
             frame,
             kind,
             track: match kind {
                 PacketKind::Video => None,
-                PacketKind::Audio => Some(0),
+                PacketKind::Audio => Some(audio_ordinals.get(&number).copied().unwrap_or(0)),
             },
-            offset: entry.offset,
+            offset: resolved_offset,
             size: entry.size,
             keyframe: entry.keyframe,
             timestamp_ms,
@@ -1634,6 +1854,684 @@ fn demux_bink(path: &Path, head: &[u8], size: u64) -> R<Vec<FramePacket>> {
 }
 
 // ---------------------------------------------------------------------------
+// Extended legacy formats: DISCTAPE1, VOB/MPEG-PS, DVD IFO, M2TS/TS, MP4,
+// MKV, ASF, and MPEG-2 elementary streams
+// ---------------------------------------------------------------------------
+
+fn probe_tape(head: &[u8], size: u64) -> R<LegacySurvey> {
+    if head.len() < 49 {
+        return Err("The tape capture header is cut short".into());
+    }
+    let version = le32(head, 9).ok_or("Truncated tape header")?;
+    if version != 1 {
+        return Err(format!("Unsupported tape capture version {version}"));
+    }
+    let width = le32(head, 13).ok_or("Truncated tape width")?;
+    let height = le32(head, 17).ok_or("Truncated tape height")?;
+    let order = le32(head, 21).ok_or("Truncated tape field order")?;
+    let frames = u64::from_le_bytes(head[25..33].try_into().unwrap());
+    let channels = le32(head, 33).ok_or("Truncated tape channels")?;
+    let sample_rate = le32(head, 37).ok_or("Truncated tape sample rate")?;
+    let mut survey = LegacySurvey {
+        family: LegacyFamily::Tape,
+        size_bytes: size,
+        frames: Some(frames),
+        duration_ms: (frames > 0).then(|| frame_millis(frames, 30000, 1001)),
+        ..LegacySurvey::default()
+    };
+    survey.video = Some(LegacyVideo {
+        codec: LegacyCodec::RawYuv,
+        label: "yuv420p".to_owned(),
+        width,
+        height,
+        fps: Some((30000, 1001)),
+        interlaced: Some(matches!(order, 2 | 3)),
+    });
+    if channels > 0 {
+        survey.audio.push(LegacyAudio {
+            codec: LegacyCodec::Pcm,
+            label: "pcm_f32le".to_owned(),
+            sample_rate: (sample_rate > 0).then_some(sample_rate),
+            channels: Some(channels),
+            bits: Some(32),
+        });
+    }
+    Ok(survey)
+}
+
+fn demux_tape(head: &[u8], size: u64) -> R<Vec<FramePacket>> {
+    if head.len() < 49 {
+        return Err("The tape capture header is cut short".into());
+    }
+    let version = le32(head, 9).ok_or("Truncated tape version")?;
+    if version != 1 {
+        return Err(format!("Unsupported tape capture version {version}"));
+    }
+    let width = u64::from(le32(head, 13).ok_or("Truncated tape width")?);
+    let height = u64::from(le32(head, 17).ok_or("Truncated tape height")?);
+    if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
+        return Err("Tape pictures use even 4:2:0 geometry".into());
+    }
+    let frames = u64::from_le_bytes(head[25..33].try_into().unwrap());
+    let channels = u64::from(le32(head, 33).ok_or("Truncated tape channels")?);
+    let sound_frames = u64::from_le_bytes(head[41..49].try_into().unwrap());
+    let ylen = width.checked_mul(height).ok_or("Tape geometry overflows")?;
+    let clen = (width / 2)
+        .checked_mul(height / 2)
+        .ok_or("Tape geometry overflows")?;
+    let frame_bytes = clen
+        .checked_mul(2)
+        .and_then(|c| ylen.checked_add(c))
+        .ok_or("Tape frame size overflows")?;
+    let video_bytes = frames
+        .checked_mul(frame_bytes)
+        .ok_or("Tape video size overflows")?;
+    let sound_bytes = sound_frames
+        .checked_mul(channels)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("Tape sound size overflows")?;
+    let total = 49u64
+        .checked_add(video_bytes)
+        .and_then(|n| n.checked_add(sound_bytes))
+        .ok_or("The tape capture is cut short")?;
+    if total > size {
+        return Err("The tape capture is cut short".into());
+    }
+    let packet_count = usize::try_from(frames)
+        .map_err(|_| "Tape frame count overflows")?
+        .saturating_add(usize::from(channels > 0 && sound_frames > 0));
+    let mut packets = Vec::with_capacity(packet_count);
+    let mut off = 49u64;
+    for f in 0..frames {
+        packets.push(FramePacket {
+            frame: f,
+            kind: PacketKind::Video,
+            track: None,
+            offset: off,
+            size: frame_bytes,
+            keyframe: true,
+            timestamp_ms: Some(frame_millis(f, 30000, 1001)),
+        });
+        off += frame_bytes;
+    }
+    if channels > 0 && sound_frames > 0 {
+        packets.push(FramePacket {
+            frame: 0,
+            kind: PacketKind::Audio,
+            track: Some(0),
+            offset: off,
+            size: sound_bytes,
+            keyframe: true,
+            timestamp_ms: Some(0),
+        });
+    }
+    Ok(packets)
+}
+
+fn probe_program_stream(path: &Path, size: u64) -> R<LegacySurvey> {
+    use crate::media_pipeline::{ac3, mp2, mpeg2, ps::{EsKind, PsDemuxer}};
+    let mut demuxer = PsDemuxer::open(path)?.all_audio();
+    let mut video_bytes = Vec::new();
+    let mut audio_map: std::collections::BTreeMap<(u8, Option<u8>), Vec<u8>> =
+        std::collections::BTreeMap::new();
+    while let Some(chunk) = demuxer.next_chunk()? {
+        match chunk.kind {
+            EsKind::Video => video_bytes.extend_from_slice(&chunk.data),
+            EsKind::Audio => audio_map
+                .entry((chunk.stream_id, chunk.substream_id))
+                .or_default()
+                .extend_from_slice(&chunk.data),
+        }
+    }
+    let mut survey = LegacySurvey {
+        family: LegacyFamily::ProgramStream,
+        size_bytes: size,
+        ..LegacySurvey::default()
+    };
+    if let Some(seq) = mpeg2::find_sequence_header(&video_bytes) {
+        let mpeg2_stream = crate::media_pipeline::legacy::has_sequence_extension(&video_bytes);
+        let pics = mpeg2::picture_starts(&video_bytes);
+        let frames = pics.len() as u64;
+        survey.video = Some(LegacyVideo {
+            codec: if mpeg2_stream { LegacyCodec::Mpeg2 } else { LegacyCodec::Mpeg1 },
+            label: if mpeg2_stream { "mpeg2video" } else { "mpeg1video" }.to_owned(),
+            width: seq.width as u32,
+            height: seq.height as u32,
+            fps: Some((seq.frame_rate_num, seq.frame_rate_den)),
+            interlaced: Some(true),
+        });
+        if frames > 0 {
+            survey.frames = Some(frames);
+            survey.duration_ms = Some(frame_millis(frames, seq.frame_rate_num, seq.frame_rate_den));
+        }
+    }
+    for ((stream_id, substream), data) in audio_map {
+        if matches!(substream, Some(0x80..=0x87)) {
+            let split = ac3::split_syncframes(&data);
+            let info = split.frames.first().and_then(|f| ac3::parse_frame_header(f));
+            survey.audio.push(LegacyAudio {
+                codec: LegacyCodec::Ac3,
+                label: "ac3".to_owned(),
+                sample_rate: info.as_ref().map(|i| i.sample_rate),
+                channels: info.as_ref().map(|i| u32::from(i.channels)),
+                bits: None,
+            });
+        } else if matches!(substream, Some(0x88..=0x8F)) {
+            survey.audio.push(LegacyAudio {
+                codec: LegacyCodec::Other,
+                label: "dts".to_owned(),
+                sample_rate: None,
+                channels: None,
+                bits: None,
+            });
+        } else if matches!(substream, Some(0xA0..=0xA7)) {
+            survey.audio.push(LegacyAudio {
+                codec: LegacyCodec::Pcm,
+                label: "lpcm".to_owned(),
+                sample_rate: Some(48_000),
+                channels: Some(2),
+                bits: Some(16),
+            });
+        } else if (0xC0..=0xDF).contains(&stream_id) {
+            let split = mp2::split_syncframes(&data);
+            let info = split.frames.first().and_then(|f| mp2::parse_frame_header(f));
+            survey.audio.push(LegacyAudio {
+                codec: LegacyCodec::Mp2,
+                label: "mp2".to_owned(),
+                sample_rate: info.as_ref().map(|i| i.sample_rate),
+                channels: info.as_ref().map(|i| u32::from(i.channels)),
+                bits: None,
+            });
+        }
+    }
+    if survey.video.is_none() && survey.audio.is_empty() {
+        return Err("The program stream holds no recognised video or audio streams".into());
+    }
+    Ok(survey)
+}
+
+fn demux_program_stream(path: &Path) -> R<Vec<FramePacket>> {
+    use crate::media_pipeline::ps::{EsKind, PsDemuxer};
+    let mut demuxer = PsDemuxer::open(path)?.all_audio();
+    let mut packets = Vec::new();
+    let mut v_idx = 0u64;
+    let mut a_indices: std::collections::BTreeMap<(u8, Option<u8>), (u32, u64)> =
+        std::collections::BTreeMap::new();
+    let mut next_track = 0u32;
+    while let Some(chunk) = demuxer.next_chunk()? {
+        let ts = chunk.pts.map(|p| p / 90);
+        match chunk.kind {
+            EsKind::Video => {
+                let keyframe = chunk
+                    .data
+                    .windows(4)
+                    .any(|w| w == [0x00, 0x00, 0x01, 0xB3] || w == [0x00, 0x00, 0x01, 0xB8]);
+                packets.push(FramePacket {
+                    frame: v_idx,
+                    kind: PacketKind::Video,
+                    track: None,
+                    offset: demuxer.bytes_read().saturating_sub(chunk.data.len() as u64),
+                    size: chunk.data.len() as u64,
+                    keyframe,
+                    timestamp_ms: ts,
+                });
+                v_idx += 1;
+            }
+            EsKind::Audio => {
+                let entry = a_indices
+                    .entry((chunk.stream_id, chunk.substream_id))
+                    .or_insert_with(|| {
+                        let id = next_track;
+                        next_track += 1;
+                        (id, 0)
+                    });
+                packets.push(FramePacket {
+                    frame: entry.1,
+                    kind: PacketKind::Audio,
+                    track: Some(entry.0),
+                    offset: demuxer.bytes_read().saturating_sub(chunk.data.len() as u64),
+                    size: chunk.data.len() as u64,
+                    keyframe: true,
+                    timestamp_ms: ts,
+                });
+                entry.1 += 1;
+            }
+        }
+    }
+    Ok(packets)
+}
+
+fn probe_ifo(path: &Path, size: u64) -> R<LegacySurvey> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+    let info = crate::tape_media::parse_ifo_info(&bytes)?;
+    let mut survey = LegacySurvey {
+        family: LegacyFamily::DvdIfo,
+        size_bytes: size,
+        ..LegacySurvey::default()
+    };
+    survey.video = Some(LegacyVideo {
+        codec: if info.codec == "mpeg2" {
+            LegacyCodec::Mpeg2
+        } else {
+            LegacyCodec::Mpeg1
+        },
+        label: info.codec.to_owned(),
+        width: info.width,
+        height: info.height,
+        fps: Some(info.fps),
+        interlaced: Some(true),
+    });
+    for a in &info.audio {
+        let codec = match a.codec {
+            "ac3" => LegacyCodec::Ac3,
+            "mp2" => LegacyCodec::Mp2,
+            "pcm" => LegacyCodec::Pcm,
+            _ => LegacyCodec::Other,
+        };
+        survey.audio.push(LegacyAudio {
+            codec,
+            label: a.codec.to_owned(),
+            sample_rate: Some(a.sample_rate),
+            channels: Some(u32::from(a.channels)),
+            bits: None,
+        });
+    }
+    // Enrich with sibling title VOB frame/audio counts when present alongside the IFO.
+    let vobs = crate::tape_media::resolve_ifo_vobs(path);
+    if let Some(first_vob) = vobs.first() {
+        if let Ok(vob_survey) = probe_program_stream(first_vob, size) {
+            if let Some(v) = vob_survey.video {
+                survey.video = Some(v);
+            }
+            if survey.audio.is_empty() {
+                survey.audio = vob_survey.audio;
+            }
+            survey.frames = vob_survey.frames;
+            survey.duration_ms = vob_survey.duration_ms;
+        }
+    }
+    Ok(survey)
+}
+
+fn demux_ifo(path: &Path) -> R<Vec<FramePacket>> {
+    let vobs = crate::tape_media::resolve_ifo_vobs(path);
+    let mut packets = Vec::new();
+    for vob in vobs {
+        if let Ok(mut sub) = demux_program_stream(&vob) {
+            packets.append(&mut sub);
+        }
+    }
+    Ok(packets)
+}
+
+fn probe_transport_file(path: &Path, family: LegacyFamily, size: u64) -> R<LegacySurvey> {
+    use crate::media_pipeline::{ac3, mp2, mpeg2, transport::{self, Codec as TsCodec}};
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+    let tracks = transport::demux(&bytes)?;
+    let mut survey = LegacySurvey {
+        family,
+        size_bytes: size,
+        ..LegacySurvey::default()
+    };
+    for track in &tracks {
+        match track.codec {
+            TsCodec::Video => {
+                if let Some(seq) = mpeg2::find_sequence_header(&track.bytes) {
+                    let is_m2 = crate::media_pipeline::legacy::has_sequence_extension(&track.bytes);
+                    let frames = mpeg2::picture_starts(&track.bytes).len() as u64;
+                    survey.video = Some(LegacyVideo {
+                        codec: if is_m2 { LegacyCodec::Mpeg2 } else { LegacyCodec::Mpeg1 },
+                        label: if is_m2 { "mpeg2video" } else { "mpeg1video" }.to_owned(),
+                        width: seq.width as u32,
+                        height: seq.height as u32,
+                        fps: Some((seq.frame_rate_num, seq.frame_rate_den)),
+                        interlaced: Some(true),
+                    });
+                    if frames > 0 {
+                        survey.frames = Some(frames);
+                        survey.duration_ms =
+                            Some(frame_millis(frames, seq.frame_rate_num, seq.frame_rate_den));
+                    }
+                }
+            }
+            TsCodec::H264 => {
+                let (w, h) = crate::media_pipeline::h264::BaselineH264Decoder::from_annexb(&track.bytes)
+                    .map(|d| (d.width() as u32, d.height() as u32))
+                    .unwrap_or((0, 0));
+                survey.video = Some(LegacyVideo {
+                    codec: LegacyCodec::H264,
+                    label: "h264".to_owned(),
+                    width: w,
+                    height: h,
+                    fps: Some((25, 1)),
+                    interlaced: Some(false),
+                });
+            }
+            TsCodec::Ac3 => {
+                let split = ac3::split_syncframes(&track.bytes);
+                let info = split.frames.first().and_then(|f| ac3::parse_frame_header(f));
+                survey.audio.push(LegacyAudio {
+                    codec: LegacyCodec::Ac3,
+                    label: "ac3".to_owned(),
+                    sample_rate: info.as_ref().map(|i| i.sample_rate),
+                    channels: info.as_ref().map(|i| u32::from(i.channels)),
+                    bits: None,
+                });
+            }
+            TsCodec::Aac => {
+                let probed = crate::tape_media::probe_adts_header(&track.bytes);
+                survey.audio.push(LegacyAudio {
+                    codec: LegacyCodec::Aac,
+                    label: "aac".to_owned(),
+                    sample_rate: probed.map(|(sr, _)| sr),
+                    channels: probed.map(|(_, ch)| u32::from(ch)),
+                    bits: None,
+                });
+            }
+            TsCodec::MpegAudio => {
+                let split = mp2::split_syncframes(&track.bytes);
+                let info = split.frames.first().and_then(|f| mp2::parse_frame_header(f));
+                survey.audio.push(LegacyAudio {
+                    codec: LegacyCodec::Mp2,
+                    label: "mp2".to_owned(),
+                    sample_rate: info.as_ref().map(|i| i.sample_rate),
+                    channels: info.as_ref().map(|i| u32::from(i.channels)),
+                    bits: None,
+                });
+            }
+        }
+    }
+    Ok(survey)
+}
+
+fn demux_transport_file(path: &Path) -> R<Vec<FramePacket>> {
+    use crate::media_pipeline::{ac3, mp2, mpeg2, transport::{self, Codec as TsCodec}};
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+    let tracks = transport::demux(&bytes)?;
+    let mut packets = Vec::new();
+    let mut audio_track = 0u32;
+    for track in &tracks {
+        match track.codec {
+            TsCodec::Video => {
+                let starts = mpeg2::picture_starts(&track.bytes);
+                let count = starts.len().max(1);
+                for (i, &(off, ptype)) in starts.iter().enumerate() {
+                    let end = starts.get(i + 1).map_or(track.bytes.len(), |n| n.0);
+                    packets.push(FramePacket {
+                        frame: i as u64,
+                        kind: PacketKind::Video,
+                        track: None,
+                        offset: off as u64,
+                        size: end.saturating_sub(off) as u64,
+                        keyframe: ptype == 1,
+                        timestamp_ms: None,
+                    });
+                }
+                if starts.is_empty() && count > 0 {
+                    packets.push(FramePacket {
+                        frame: 0,
+                        kind: PacketKind::Video,
+                        track: None,
+                        offset: 0,
+                        size: track.bytes.len() as u64,
+                        keyframe: true,
+                        timestamp_ms: None,
+                    });
+                }
+            }
+            TsCodec::H264 => {
+                packets.push(FramePacket {
+                    frame: 0,
+                    kind: PacketKind::Video,
+                    track: None,
+                    offset: 0,
+                    size: track.bytes.len() as u64,
+                    keyframe: true,
+                    timestamp_ms: None,
+                });
+            }
+            TsCodec::Ac3 => {
+                let split = ac3::split_syncframes(&track.bytes);
+                for (i, frame) in split.frames.iter().enumerate() {
+                    packets.push(FramePacket {
+                        frame: i as u64,
+                        kind: PacketKind::Audio,
+                        track: Some(audio_track),
+                        offset: 0,
+                        size: frame.len() as u64,
+                        keyframe: true,
+                        timestamp_ms: None,
+                    });
+                }
+                audio_track += 1;
+            }
+            TsCodec::MpegAudio => {
+                let split = mp2::split_syncframes(&track.bytes);
+                for (i, frame) in split.frames.iter().enumerate() {
+                    packets.push(FramePacket {
+                        frame: i as u64,
+                        kind: PacketKind::Audio,
+                        track: Some(audio_track),
+                        offset: 0,
+                        size: frame.len() as u64,
+                        keyframe: true,
+                        timestamp_ms: None,
+                    });
+                }
+                audio_track += 1;
+            }
+            TsCodec::Aac => {
+                packets.push(FramePacket {
+                    frame: 0,
+                    kind: PacketKind::Audio,
+                    track: Some(audio_track),
+                    offset: 0,
+                    size: track.bytes.len() as u64,
+                    keyframe: true,
+                    timestamp_ms: None,
+                });
+                audio_track += 1;
+            }
+        }
+    }
+    Ok(packets)
+}
+
+fn probe_mp4_file(path: &Path, size: u64) -> R<LegacySurvey> {
+    let tracks = crate::media_pipeline::mp4::read_tracks(path)?;
+    let mut survey = LegacySurvey {
+        family: LegacyFamily::IsoBaseMedia,
+        size_bytes: size,
+        ..LegacySurvey::default()
+    };
+    if let Some(v) = tracks.iter().find(|t| t.is_video()) {
+        let fps = if v.sample_delta > 0 && v.timescale > 0 {
+            Some((v.timescale, v.sample_delta))
+        } else {
+            None
+        };
+        let codec = match v.codec.as_str() {
+            "avc1" | "avc3" => LegacyCodec::H264,
+            "hvc1" | "hev1" => LegacyCodec::Hevc,
+            "mp4v" | "m2v1" | "mp2v" => LegacyCodec::Mpeg2,
+            _ => LegacyCodec::Other,
+        };
+        survey.video = Some(LegacyVideo {
+            codec,
+            label: v.codec.clone(),
+            width: v.width,
+            height: v.height,
+            fps,
+            interlaced: Some(false),
+        });
+        let frames = v.sizes.len() as u64;
+        survey.frames = Some(frames);
+        if v.timescale > 0 && v.duration_ticks > 0 {
+            survey.duration_ms = Some(v.duration_ticks.saturating_mul(1000) / u64::from(v.timescale));
+        }
+    }
+    for a in tracks.iter().filter(|t| &t.handler == b"soun") {
+        let codec = if a.is_ac3 {
+            LegacyCodec::Ac3
+        } else if matches!(a.codec.as_str(), ".mp2" | ".mp3") {
+            LegacyCodec::Mp2
+        } else if a.codec == "mp4a" || a.codec.is_empty() {
+            LegacyCodec::Aac
+        } else if matches!(
+            a.codec.as_str(),
+            "sowt" | "twos" | "lpcm" | "raw " | "in24" | "in32" | "fl32" | "fl64"
+        ) {
+            LegacyCodec::Pcm
+        } else {
+            LegacyCodec::Other
+        };
+        survey.audio.push(LegacyAudio {
+            codec,
+            label: a.codec.clone(),
+            sample_rate: (a.sample_rate > 0).then_some(a.sample_rate),
+            channels: (a.channels > 0).then_some(u32::from(a.channels)),
+            bits: None,
+        });
+    }
+    Ok(survey)
+}
+
+fn demux_mp4_file(path: &Path) -> R<Vec<FramePacket>> {
+    let tracks = crate::media_pipeline::mp4::read_tracks(path)?;
+    let mut packets = Vec::new();
+    let mut audio_idx = 0u32;
+    for t in &tracks {
+        let is_video = t.is_video();
+        let is_audio = &t.handler == b"soun";
+        if !is_video && !is_audio {
+            continue;
+        }
+        for (i, (&sz, &off)) in t.sizes.iter().zip(t.offsets.iter()).enumerate() {
+            let keyframe = !is_video
+                || t.sync_samples.is_empty()
+                || t.sync_samples.contains(&((i + 1) as u32));
+            let ts = if t.timescale > 0 && t.sample_delta > 0 {
+                Some(
+                    ((i as u128) * u128::from(t.sample_delta) * 1000 / u128::from(t.timescale))
+                        as u64,
+                )
+            } else {
+                None
+            };
+            packets.push(FramePacket {
+                frame: i as u64,
+                kind: if is_video { PacketKind::Video } else { PacketKind::Audio },
+                track: if is_video { None } else { Some(audio_idx) },
+                offset: off,
+                size: u64::from(sz),
+                keyframe,
+                timestamp_ms: ts,
+            });
+        }
+        if is_audio {
+            audio_idx += 1;
+        }
+    }
+    Ok(packets)
+}
+
+fn probe_matroska_file(path: &Path, size: u64) -> R<LegacySurvey> {
+    let info = crate::media_pipeline::containers::probe_matroska(path)?;
+    let mut survey = LegacySurvey {
+        family: LegacyFamily::Matroska,
+        size_bytes: size,
+        duration_ms: (info.ticks > 0).then_some(info.ticks / 10_000),
+        ..LegacySurvey::default()
+    };
+    if info.size.0 > 0 && info.size.1 > 0 {
+        let cname = crate::media_pipeline::source::codec_name(info.video);
+        survey.video = Some(LegacyVideo {
+            codec: match cname {
+                "h264" => LegacyCodec::H264,
+                "mpeg2video" => LegacyCodec::Mpeg2,
+                "mpeg1video" => LegacyCodec::Mpeg1,
+                _ => LegacyCodec::Other,
+            },
+            label: cname.to_owned(),
+            width: info.size.0,
+            height: info.size.1,
+            fps: Some(info.fps),
+            interlaced: None,
+        });
+    }
+    Ok(survey)
+}
+
+fn probe_asf_file(path: &Path, size: u64) -> R<LegacySurvey> {
+    let info = crate::media_pipeline::containers::probe_asf(path)?;
+    let mut survey = LegacySurvey {
+        family: LegacyFamily::Asf,
+        size_bytes: size,
+        duration_ms: (info.ticks > 0).then_some(info.ticks / 10_000),
+        ..LegacySurvey::default()
+    };
+    if info.size.0 > 0 && info.size.1 > 0 {
+        let cname = crate::media_pipeline::source::codec_name(info.video);
+        survey.video = Some(LegacyVideo {
+            codec: match cname {
+                "h264" => LegacyCodec::H264,
+                "mpeg2video" => LegacyCodec::Mpeg2,
+                _ => LegacyCodec::Other,
+            },
+            label: cname.to_owned(),
+            width: info.size.0,
+            height: info.size.1,
+            fps: Some(info.fps),
+            interlaced: None,
+        });
+    }
+    Ok(survey)
+}
+
+fn probe_mpeg2_file(path: &Path, size: u64) -> R<LegacySurvey> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+    let seq = crate::media_pipeline::mpeg2::find_sequence_header(&bytes)
+        .ok_or("MPEG-2 elementary stream has no sequence header")?;
+    let is_m2 = crate::media_pipeline::legacy::has_sequence_extension(&bytes);
+    let frames = crate::media_pipeline::mpeg2::picture_starts(&bytes).len() as u64;
+    Ok(LegacySurvey {
+        family: LegacyFamily::Mpeg2Elementary,
+        size_bytes: size,
+        video: Some(LegacyVideo {
+            codec: if is_m2 { LegacyCodec::Mpeg2 } else { LegacyCodec::Mpeg1 },
+            label: if is_m2 { "mpeg2video" } else { "mpeg1video" }.to_owned(),
+            width: seq.width as u32,
+            height: seq.height as u32,
+            fps: Some((seq.frame_rate_num, seq.frame_rate_den)),
+            interlaced: Some(true),
+        }),
+        audio: Vec::new(),
+        timecode: None,
+        frames: (frames > 0).then_some(frames),
+        duration_ms: (frames > 0).then(|| frame_millis(frames, seq.frame_rate_num, seq.frame_rate_den)),
+    })
+}
+
+fn demux_mpeg2_file(path: &Path) -> R<Vec<FramePacket>> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+    let starts = crate::media_pipeline::mpeg2::picture_starts(&bytes);
+    let mut packets = Vec::with_capacity(starts.len());
+    for (i, &(off, ptype)) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).map_or(bytes.len(), |n| n.0);
+        packets.push(FramePacket {
+            frame: i as u64,
+            kind: PacketKind::Video,
+            track: None,
+            offset: off as u64,
+            size: end.saturating_sub(off) as u64,
+            keyframe: ptype == 1,
+            timestamp_ms: None,
+        });
+    }
+    Ok(packets)
+}
+
+// ---------------------------------------------------------------------------
 // Reports
 // ---------------------------------------------------------------------------
 
@@ -1667,6 +2565,123 @@ pub fn report(survey: &LegacySurvey) -> Value {
         "frames": survey.frames,
         "duration_ms": survey.duration_ms,
     })
+}
+
+// ------------------------------------------------------------- operation
+
+/// Validate saved default settings for `legacy_intake`.
+pub fn validate_defaults(x: &Value) -> R<()> {
+    let obj = x
+        .as_object()
+        .ok_or("legacy_intake defaults must be a JSON object")?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "source" | "sources") {
+            return Err(format!("Unknown legacy_intake field {key:?}"));
+        }
+    }
+    if let Some(value) = obj.get("source") {
+        if !value.is_null() && !value.is_string() {
+            return Err("legacy_intake source must be a path string".into());
+        }
+    }
+    if let Some(value) = obj.get("sources") {
+        if !value.is_null() {
+            let items = value
+                .as_array()
+                .ok_or("legacy_intake sources must be an array of paths")?;
+            for item in items {
+                match item.as_str() {
+                    Some(s) if !s.trim().is_empty() => {}
+                    _ => return Err("Every source of the intake must be a path".into()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read the source list of the operation payload.
+fn operation_sources(x: &Value) -> R<Vec<String>> {
+    validate_defaults(x)?;
+    let mut sources = Vec::new();
+    if let Some(value) = x.get("source").and_then(|v| v.as_str()) {
+        if !value.trim().is_empty() {
+            sources.push(value.to_owned());
+        }
+    }
+    if let Some(value) = x.get("sources").and_then(|v| v.as_array()) {
+        for item in value {
+            match item.as_str() {
+                Some(path) if !path.trim().is_empty() => sources.push(path.to_owned()),
+                _ => return Err("Every source of the intake must be a path".into()),
+            }
+        }
+    }
+    if sources.is_empty() {
+        return Err("The intake needs a source or a list of sources".into());
+    }
+    Ok(sources)
+}
+
+/// The operation entry the command line, the bridge and the operations panel
+/// run: it surveys and demuxes the legacy files it is given and answers with
+/// the reports.
+pub fn operation(x: &Value) -> R<Value> {
+    let sources = operation_sources(x)?;
+    let mut files = Vec::with_capacity(sources.len());
+    let mut errors = Vec::new();
+    for source in &sources {
+        let path = Path::new(source);
+        let entry = match (probe(path), demux(path)) {
+            (Ok(survey), Ok(demux)) => {
+                let mut video = 0u64;
+                let mut audio = 0u64;
+                let mut video_keyframes = 0u64;
+                let mut first_ms = None;
+                let mut last_ms = None;
+                for packet in &demux.packets {
+                    match packet.kind {
+                        PacketKind::Video => {
+                            video += 1;
+                            if packet.keyframe {
+                                video_keyframes += 1;
+                            }
+                        }
+                        PacketKind::Audio => audio += 1,
+                    }
+                    if let Some(ms) = packet.timestamp_ms {
+                        first_ms = Some(first_ms.map_or(ms, |old: u64| old.min(ms)));
+                        last_ms = Some(last_ms.map_or(ms, |old: u64| old.max(ms)));
+                    }
+                }
+                json!({
+                    "path": source,
+                    "survey": report(&survey),
+                    "demux": {
+                        "family": demux.family.name(),
+                        "packets": demux.packets.len(),
+                        "video_packets": video,
+                        "audio_packets": audio,
+                        "video_keyframes": video_keyframes,
+                        "first_timestamp_ms": first_ms,
+                        "last_timestamp_ms": last_ms,
+                    },
+                })
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                errors.push(error.clone());
+                json!({"path": source, "error": error})
+            }
+        };
+        files.push(entry);
+    }
+    if files.len() == errors.len() {
+        return Err(errors.remove(0));
+    }
+    Ok(json!({
+        "sources": sources.len(),
+        "files": files,
+    }))
 }
 
 /// The command line entry for the legacy survey.
@@ -2559,6 +3574,55 @@ mod tests {
         assert!(answer.contains("Give the file to survey"));
         // Another entry point answers nothing.
         assert!(cli(&[String::new(), "--intake".to_owned()]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn operation_surveys_and_demuxes_a_list_of_legacy_files() {
+        let dir = scratch("operation");
+        let dv = put(&dir, "clip.dv", &build_dv(false, 3, Some((1, 2, 34, 5, false))));
+        let avi = put(&dir, "clip.avi", &build_avi(true, true, 25, 1));
+        let answer = operation(&json!({
+            "sources": [dv.display().to_string(), avi.display().to_string()],
+        }))
+        .expect("the intake must survey both files");
+        assert_eq!(answer["sources"], json!(2));
+        assert_eq!(answer["files"].as_array().unwrap().len(), 2);
+        let first = &answer["files"][0];
+        assert_eq!(first["path"], json!(dv.display().to_string()));
+        assert_eq!(first["survey"]["family"], json!("dv"));
+        assert_eq!(first["survey"]["video"]["width"], json!(720));
+        assert_eq!(first["survey"]["timecode"]["hours"], json!(1));
+        assert_eq!(first["demux"]["family"], json!("dv"));
+        assert!(first["demux"]["video_packets"].as_u64().unwrap() >= 3);
+        let second = &answer["files"][1];
+        assert_eq!(second["survey"]["family"], json!("avi"));
+        assert_eq!(second["survey"]["video"]["codec"], json!("mjpeg"));
+        assert!(second["demux"]["audio_packets"].as_u64().unwrap() > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn operation_surveys_one_source_and_refuses_bad_payloads() {
+        let dir = scratch("operation-one");
+        let dv = put(&dir, "clip.dv", &build_dv(false, 2, None));
+        let answer = operation(&json!({"source": dv.display().to_string()}))
+            .expect("the intake must survey the file");
+        assert_eq!(answer["sources"], json!(1));
+        assert_eq!(answer["files"][0]["survey"]["family"], json!("dv"));
+
+        assert!(operation(&json!({})).is_err());
+        assert!(operation(&json!({"source": 42})).is_err());
+        let plain = dir.join("notes.txt");
+        std::fs::write(&plain, b"not a tape").unwrap();
+        let answer = operation(&json!({
+            "sources": [dv.display().to_string(), plain.display().to_string()],
+        }))
+        .expect("one readable file keeps the intake alive");
+        assert_eq!(answer["sources"], json!(2));
+        assert!(answer["files"][1]["error"].as_str().unwrap().contains("legacy"));
+        let err = operation(&json!({"source": plain.display().to_string()})).unwrap_err();
+        assert!(err.contains("legacy"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

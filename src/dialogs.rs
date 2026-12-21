@@ -1229,6 +1229,7 @@ impl App {
             return;
         }
         if self.page == Page::Operations {self.operation.input(s);return}
+        if self.page == Page::Restore {self.restore_input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Settings {
             if let Some((active_key, draft)) = self.settings_editing.as_mut() {
@@ -1507,6 +1508,7 @@ impl App {
             self.settings_editing = None;
         }
         if key == "operations_page" || key.starts_with("op:") {return self.operation_action(key)}
+        if key == "restore_page" || key.starts_with("restore:") {return self.restore_action(key)}
         if let Some(res) = self.handle_advanced_action(key) {
             return res;
         }
