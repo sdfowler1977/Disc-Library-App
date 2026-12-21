@@ -33,13 +33,12 @@
 //! Pure state machine and accounting: no threads, no rendering, no unsafe.
 
 use crate::{
-    disc::{Io, R},
     memory_budget::{BudgetPolicy, MemoryCapacity, ResidencyLedger, ResourceMode},
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     cmp::Reverse,
     fs::{self, File},
     io::Write,
@@ -48,6 +47,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+type R<T> = Result<T, String>;
+
 /// The checkpoint file name used when no explicit path is given.
 pub const CHECKPOINT_FILE: &str = "batch-queue.json";
 /// The default resident-memory planning figure for one running item.
@@ -55,11 +56,30 @@ pub const DEFAULT_ITEM_RESIDENT_BYTES: u64 = 64 << 20;
 /// The smoothing constant of the completed-duration moving average.
 const DURATION_SMOOTHING: f64 = 0.3;
 
+/// Built-in defaults for the runtime-configurable batch queue settings.
+pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 1;
+pub const DEFAULT_RETRY_LIMIT: u32 = 3;
+pub const DEFAULT_RETRY_BACKOFF_MS: u64 = 1_000;
+pub const DEFAULT_AUTO_START: bool = false;
+pub const DEFAULT_STOP_ON_ERROR: bool = false;
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// The directory holding the batch queue checkpoint and its studio settings.
+/// `DISC_LIBRARY_DATA` selects an isolated directory; otherwise the platform
+/// data folder is used.
+pub fn data_root() -> PathBuf {
+    if let Some(value) = std::env::var_os("DISC_LIBRARY_DATA") {
+        if !value.is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    crate::overrides::default_data_dir()
 }
 
 fn ms_of(t: SystemTime) -> u64 {
@@ -179,12 +199,14 @@ pub enum Phase {
     Done,
     /// Failed with the attempt budget exhausted.
     Failed,
+    /// Cancelled by the consumer before completion.
+    Cancelled,
 }
 
 impl Phase {
-    /// True for the two terminal states.
+    /// True for the terminal states.
     pub fn terminal(self) -> bool {
-        matches!(self, Phase::Done | Phase::Failed)
+        matches!(self, Phase::Done | Phase::Failed | Phase::Cancelled)
     }
     /// The persisted state name.
     pub fn name(self) -> &'static str {
@@ -195,6 +217,7 @@ impl Phase {
             Phase::Waiting => "waiting",
             Phase::Done => "done",
             Phase::Failed => "failed",
+            Phase::Cancelled => "cancelled",
         }
     }
     fn parse(name: &str) -> R<Self> {
@@ -205,6 +228,7 @@ impl Phase {
             "waiting" => Ok(Phase::Waiting),
             "done" => Ok(Phase::Done),
             "failed" => Ok(Phase::Failed),
+            "cancelled" => Ok(Phase::Cancelled),
             other => Err(format!("Checkpoint phase {other:?} is not recognized")),
         }
     }
@@ -303,6 +327,35 @@ impl RetryPolicy {
     }
 }
 
+/// The attempt budget in force for one item: its own retry limit when set,
+/// otherwise the queue policy's.
+fn item_attempt_limit(policy: &Policy, item: &Item) -> u32 {
+    item.retry_limit
+        .unwrap_or(policy.retry.max_attempts)
+        .max(1)
+}
+
+fn item_can_retry(policy: &Policy, item: &Item) -> bool {
+    item.attempts < item_attempt_limit(policy, item)
+}
+
+/// The retry delay in force for one item: its own base backoff when set,
+/// otherwise the queue policy's schedule.
+fn item_retry_delay(policy: &Policy, item: &Item) -> Duration {
+    match item.retry_backoff_ms {
+        Some(ms) => {
+            let base = Duration::from_millis(ms);
+            let retry = RetryPolicy {
+                base_delay: base,
+                max_delay: policy.retry.max_delay.max(base),
+                ..policy.retry.clone()
+            };
+            retry.jittered_delay(&item.id, item.attempts)
+        }
+        None => policy.retry.jittered_delay(&item.id, item.attempts),
+    }
+}
+
 /// Queue-level settings. Auto-eject defaults to Off.
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -360,6 +413,14 @@ pub struct Item {
     pub finished_ms: Option<u64>,
     /// The duration of the last completed attempt, in milliseconds.
     pub completed_ms: Option<u64>,
+    /// The target output path for a queued processing job, when one is set.
+    pub output: Option<PathBuf>,
+    /// The processing profile/preset (video or audio).
+    pub preset: String,
+    /// Per-item retry attempt limit overriding the queue policy, when set.
+    pub retry_limit: Option<u32>,
+    /// Per-item retry base delay in milliseconds overriding the queue policy.
+    pub retry_backoff_ms: Option<u64>,
 }
 
 impl Item {
@@ -381,6 +442,10 @@ impl Item {
             "active_since_ms": self.active_since_ms,
             "finished_ms": self.finished_ms,
             "completed_ms": self.completed_ms,
+            "output": self.output.as_ref().map(|path| path.display().to_string()),
+            "preset": self.preset,
+            "retry_limit": self.retry_limit,
+            "retry_backoff_ms": self.retry_backoff_ms,
         })
     }
 }
@@ -428,6 +493,7 @@ pub struct Counts {
     pub waiting: usize,
     pub done: usize,
     pub failed: usize,
+    pub cancelled: usize,
 }
 
 /// A dispatch that the memory budget would not admit.
@@ -511,7 +577,7 @@ fn dispatch_key(item: &Item) -> (Reverse<i32>, u64, &str) {
 /// synced. A crash at any point leaves either the old target or the new one.
 fn write_atomic(path: &Path, data: &str) -> R<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).msg()?;
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = temporary_path(path);
     let result = (|| -> R<()> {
@@ -679,6 +745,17 @@ fn parse_item(row: &Value) -> R<Item> {
         active_since_ms: row.get("active_since_ms").and_then(Value::as_u64),
         finished_ms: row.get("finished_ms").and_then(Value::as_u64),
         completed_ms: row.get("completed_ms").and_then(Value::as_u64),
+        output: row
+            .get("output")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
+        preset: row.get("preset").and_then(Value::as_str).unwrap_or("").into(),
+        retry_limit: row
+            .get("retry_limit")
+            .and_then(Value::as_u64)
+            .map(|value| value as u32),
+        retry_backoff_ms: row.get("retry_backoff_ms").and_then(Value::as_u64),
     })
 }
 
@@ -744,7 +821,7 @@ fn from_checkpoint(text: &str, policy: Policy) -> R<BatchQueue> {
 impl BatchQueue {
     /// The checkpoint path used when no explicit path is given.
     pub fn default_path() -> PathBuf {
-        crate::queue::home().join(CHECKPOINT_FILE)
+        data_root().join(CHECKPOINT_FILE)
     }
 
     /// Open the queue at `path` with the default policy, recovering any
@@ -773,7 +850,7 @@ impl BatchQueue {
 
     fn open_inner(path: &Path, policy: Policy, quarantine: bool) -> R<(Self, Option<String>)> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).msg()?;
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         clean_stale_temporaries(path);
         let text = match fs::read_to_string(path) {
@@ -816,15 +893,11 @@ impl BatchQueue {
             item.finished_ms = Some(now_ms);
             item.last_error = "Interrupted by restart".into();
             item.note = "Interrupted by restart".into();
-            if self.policy.retry.can_retry(item.attempts) {
+            if item_can_retry(&self.policy, item) {
                 item.phase = Phase::Waiting;
                 item.retry_after_ms = Some(
                     now_ms
-                        + self
-                            .policy
-                            .retry
-                            .jittered_delay(&item.id, item.attempts)
-                            .as_millis() as u64,
+                        + item_retry_delay(&self.policy, item).as_millis() as u64,
                 );
             } else {
                 item.phase = Phase::Failed;
@@ -867,6 +940,42 @@ impl BatchQueue {
 
     /// Add an item to the queue.
     pub fn enqueue(&mut self, title: &str, origin: Origin) -> R<Item> {
+        self.enqueue_full(title, origin, 0, None, "", None, None)
+    }
+
+    /// Add a media-processing job with its output target, preset, dispatch
+    /// priority, and optional per-item retry policy.
+    pub fn enqueue_job(
+        &mut self,
+        title: &str,
+        source: &Path,
+        output: &Path,
+        preset: &str,
+        priority: i32,
+        retry_limit: Option<u32>,
+        retry_backoff_ms: Option<u64>,
+    ) -> R<Item> {
+        self.enqueue_full(
+            title,
+            Origin::file(source),
+            priority,
+            Some(output.to_path_buf()),
+            preset,
+            retry_limit,
+            retry_backoff_ms,
+        )
+    }
+
+    fn enqueue_full(
+        &mut self,
+        title: &str,
+        origin: Origin,
+        priority: i32,
+        output: Option<PathBuf>,
+        preset: &str,
+        retry_limit: Option<u32>,
+        retry_backoff_ms: Option<u64>,
+    ) -> R<Item> {
         let title = title.trim();
         if title.is_empty() {
             return Err("Give the batch item a name".into());
@@ -880,6 +989,9 @@ impl BatchQueue {
             }
             _ => {}
         }
+        if retry_limit.is_some_and(|limit| limit == 0) {
+            return Err("The retry limit must be at least one attempt".into());
+        }
         let work_bytes = match &origin {
             Origin::File { path } => fs::metadata(path).ok().map(|m| m.len()),
             Origin::Disc { .. } => None,
@@ -888,7 +1000,7 @@ impl BatchQueue {
             id: format!("{}-{}", now_ms(), self.next_id),
             title: title.into(),
             origin,
-            priority: 0,
+            priority,
             phase: Phase::Queued,
             attempts: 0,
             retry_after_ms: None,
@@ -901,6 +1013,10 @@ impl BatchQueue {
             active_since_ms: None,
             finished_ms: None,
             completed_ms: None,
+            output,
+            preset: preset.into(),
+            retry_limit,
+            retry_backoff_ms,
         };
         self.next_id += 1;
         let id = item.id.clone();
@@ -969,6 +1085,7 @@ impl BatchQueue {
                 Phase::Waiting => c.waiting += 1,
                 Phase::Done => c.done += 1,
                 Phase::Failed => c.failed += 1,
+                Phase::Cancelled => c.cancelled += 1,
             }
         }
         c
@@ -1015,6 +1132,110 @@ impl BatchQueue {
             }
         }
         self.checkpoint()
+    }
+
+    /// Reorder the pending items to match `ids`, keeping any pending items the
+    /// list omits in their current relative order afterward. Every id in the
+    /// list must name a pending item.
+    pub fn reorder_order(&mut self, ids: &[String]) -> R<()> {
+        if ids.is_empty() {
+            return Err("Give the reorder list at least one item id".into());
+        }
+        let pending: Vec<String> = self
+            .pending_items()
+            .into_iter()
+            .map(|item| item.id.clone())
+            .collect();
+        let pending_set: BTreeSet<&str> = pending.iter().map(String::as_str).collect();
+        let mut seen = BTreeSet::new();
+        for id in ids {
+            if !self.items.contains_key(id) {
+                return Err(format!("No batch item {id:?}"));
+            }
+            if !pending_set.contains(id.as_str()) {
+                return Err(format!("Cannot reorder finished item {id:?}"));
+            }
+            if !seen.insert(id.as_str()) {
+                return Err(format!("Item {id:?} appears twice in the reorder list"));
+            }
+        }
+        let mut target = ids.to_vec();
+        for id in pending {
+            if !seen.contains(id.as_str()) {
+                target.push(id);
+            }
+        }
+        let total = target.len() as i32;
+        for (position, item_id) in target.iter().enumerate() {
+            if let Some(item) = self.items.get_mut(item_id) {
+                item.priority = total - position as i32;
+            }
+        }
+        self.checkpoint()
+    }
+
+    /// Cancel a pending or running item. Finished items cannot be cancelled.
+    pub fn cancel(&mut self, id: &str) -> R<()> {
+        let phase = {
+            let item = self
+                .items
+                .get(id)
+                .ok_or_else(|| format!("No batch item {id:?}"))?;
+            item.phase
+        };
+        match phase {
+            Phase::Done => return Err(format!("Item {id:?} already completed")),
+            Phase::Failed => return Err(format!("Item {id:?} already failed")),
+            Phase::Cancelled => return Err(format!("Item {id:?} is already cancelled")),
+            _ => {}
+        }
+        if phase == Phase::Running {
+            self.ledger.unload(&ledger_name(id));
+        }
+        let now = now_ms();
+        let item = self.items.get_mut(id).expect("checked above");
+        item.phase = Phase::Cancelled;
+        item.retry_after_ms = None;
+        item.active_since_ms = None;
+        item.finished_ms = Some(now);
+        item.last_error = "Cancelled".into();
+        item.note = "Cancelled".into();
+        self.ejects.retain(|entry| entry != id);
+        self.checkpoint()
+    }
+
+    /// Return a failed, cancelled, or waiting item to the front of the queue
+    /// with a fresh attempt budget.
+    pub fn retry(&mut self, id: &str) -> R<()> {
+        let phase = {
+            let item = self
+                .items
+                .get(id)
+                .ok_or_else(|| format!("No batch item {id:?}"))?;
+            item.phase
+        };
+        if !matches!(phase, Phase::Failed | Phase::Cancelled | Phase::Waiting) {
+            return Err(format!(
+                "Item {id:?} is not failed, cancelled, or waiting (state: {})",
+                phase.name()
+            ));
+        }
+        let item = self.items.get_mut(id).expect("checked above");
+        item.phase = Phase::Queued;
+        item.attempts = 0;
+        item.retry_after_ms = None;
+        item.last_error.clear();
+        item.note.clear();
+        item.progress = 0.0;
+        item.active_since_ms = None;
+        item.finished_ms = None;
+        item.completed_ms = None;
+        self.checkpoint()
+    }
+
+    /// Remove finished entries while preserving active and pending jobs.
+    pub fn clear_completed(&mut self) -> R<usize> {
+        self.clear_finished()
     }
 
     /// Set an item's dispatch priority; higher runs first, ties broken by
@@ -1253,19 +1474,18 @@ impl BatchQueue {
         self.ledger.unload(&ledger_name(id));
         {
             let item = self.items.get_mut(id).expect("checked above");
+            let (can_retry, delay_ms) = {
+                let policy = &self.policy;
+                let retryable = item_can_retry(policy, item);
+                let delay = item_retry_delay(policy, item).as_millis() as u64;
+                (retryable, delay)
+            };
             item.phase = match &outcome {
                 Outcome::Done => Phase::Done,
                 Outcome::Retry { message } => {
                     item.last_error = message.clone();
-                    if self.policy.retry.can_retry(item.attempts) {
-                        item.retry_after_ms = Some(
-                            now_ms
-                                + self
-                                    .policy
-                                    .retry
-                                    .jittered_delay(id, item.attempts)
-                                    .as_millis() as u64,
-                        );
+                    if can_retry {
+                        item.retry_after_ms = Some(now_ms.saturating_add(delay_ms));
                         Phase::Waiting
                     } else {
                         item.retry_after_ms = None;
@@ -1376,6 +1596,90 @@ impl BatchQueue {
         Ok(report)
     }
 
+    /// Drive the queue with up to `max_concurrent` items executing together.
+    /// Every attempt is checkpointed as it transitions; `stop_on_error` ends
+    /// the pass after the wave in which a job failed terminally.
+    pub fn run_scheduled(
+        &mut self,
+        max_concurrent: usize,
+        stop_on_error: bool,
+        exec: &(dyn Fn(&Item) -> Outcome + Sync),
+    ) -> R<DriveReport> {
+        let limit = max_concurrent.max(1);
+        let mut report = DriveReport {
+            started: 0,
+            completed: 0,
+            retried: 0,
+            failed: 0,
+            stopped: Dispatch::Idle,
+        };
+        loop {
+            let now = SystemTime::now();
+            let mut batch: Vec<Item> = Vec::new();
+            let mut stop_kind: Option<Dispatch> = None;
+            while batch.len() < limit {
+                match self.next(now) {
+                    Dispatch::Ready(item) => {
+                        let id = item.id.clone();
+                        self.start(&id, now)?;
+                        report.started += 1;
+                        let live = self.get(&id).cloned().expect("started above");
+                        batch.push(live);
+                    }
+                    other => {
+                        stop_kind = Some(other);
+                        break;
+                    }
+                }
+            }
+            if batch.is_empty() {
+                report.stopped = stop_kind.unwrap_or(Dispatch::Idle);
+                break;
+            }
+            let outcomes: Vec<Outcome> = if batch.len() == 1 {
+                vec![exec(&batch[0])]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = batch
+                        .iter()
+                        .map(|item| {
+                            let item = item.clone();
+                            scope.spawn(move || exec(&item))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .unwrap_or_else(|_| Outcome::fail("Job worker thread panicked"))
+                        })
+                        .collect()
+                })
+            };
+            let finish_now = SystemTime::now();
+            let mut failed_now = false;
+            for (live, outcome) in batch.iter().zip(outcomes) {
+                let id = live.id.clone();
+                self.finish(&id, outcome, finish_now)?;
+                match self.items[&id].phase {
+                    Phase::Done => report.completed += 1,
+                    Phase::Waiting => report.retried += 1,
+                    Phase::Failed => {
+                        report.failed += 1;
+                        failed_now = true;
+                    }
+                    _ => {}
+                }
+            }
+            report.stopped = stop_kind.unwrap_or(Dispatch::Idle);
+            if stop_on_error && failed_now {
+                break;
+            }
+        }
+        Ok(report)
+    }
+
     /// Remove the completed and failed items from the queue. Returns how many
     /// were removed.
     pub fn clear_finished(&mut self) -> R<usize> {
@@ -1434,6 +1738,1004 @@ impl BatchQueue {
         Some(Duration::from_millis(
             self.telemetry.total_completed_ms / self.telemetry.completed,
         ))
+    }
+}
+
+/// The supported media-processing presets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobPreset {
+    Video,
+    Audio,
+}
+
+impl JobPreset {
+    fn parse(raw: &str) -> R<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "video" | "mp4" | "video_mp4" | "video-mp4" => Ok(JobPreset::Video),
+            "audio" | "wav" | "wave" | "audio_wav" | "audio-wav" => Ok(JobPreset::Audio),
+            other => Err(format!(
+                "Unknown batch preset {other:?}; expected video or audio"
+            )),
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            JobPreset::Video => "video",
+            JobPreset::Audio => "audio",
+        }
+    }
+    fn expected_extension(self) -> &'static str {
+        match self {
+            JobPreset::Video => "mp4",
+            JobPreset::Audio => "wav",
+        }
+    }
+}
+
+struct QueueConfig {
+    max_concurrent_jobs: usize,
+    retry_limit: u32,
+    retry_backoff_ms: u64,
+    auto_start: bool,
+    stop_on_error: bool,
+}
+
+struct JobSpec {
+    title: String,
+    source: PathBuf,
+    output: PathBuf,
+    preset: JobPreset,
+    priority: i32,
+    retry_limit: Option<u32>,
+    retry_backoff_ms: Option<u64>,
+}
+
+fn parse_json_int(key: &str, value: &Value) -> R<i64> {
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_u64().and_then(|n| i64::try_from(n).ok()))
+            .ok_or_else(|| format!("{key} must be a whole number")),
+        Value::String(text) => text
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| format!("{key} must be a whole number")),
+        _ => Err(format!("{key} must be a whole number")),
+    }
+}
+
+fn parse_json_bool(key: &str, value: &Value) -> R<bool> {
+    match value {
+        Value::Bool(flag) => Ok(*flag),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(format!("{key} must be true or false")),
+        },
+        Value::Number(number) => match number.as_i64() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(format!("{key} must be true or false")),
+        },
+        _ => Err(format!("{key} must be true or false")),
+    }
+}
+
+fn load_studio_registry() -> R<crate::settings_registry::SettingsRegistry> {
+    let path = data_root().join("studio.json");
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            let document: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("Cannot parse {}: {e}", path.display()))?;
+            crate::settings_registry::SettingsRegistry::from_json_value(&document)
+                .map_err(|e| format!("Cannot load {}: {e}", path.display()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(crate::settings_registry::SettingsRegistry::new())
+        }
+        Err(error) => Err(format!("Cannot read {}: {error}", path.display())),
+    }
+}
+
+fn resolve_config(fields: &serde_json::Map<String, Value>) -> R<QueueConfig> {
+    let keys = [
+        "max_concurrent_jobs",
+        "retry_limit",
+        "retry_backoff_ms",
+        "auto_start",
+        "stop_on_error",
+    ];
+    let missing = keys.iter().any(|key| !fields.contains_key(*key));
+    let settings = if missing {
+        Some(load_studio_registry()?)
+    } else {
+        None
+    };
+    let int_value = |field: &str, setting: &str, default: i64| -> R<i64> {
+        if let Some(value) = fields.get(field).filter(|value| !value.is_null()) {
+            parse_json_int(field, value)
+        } else if let Some(registry) = &settings {
+            registry
+                .get_int(setting)
+                .map_err(|e| format!("Setting {setting}: {e}"))
+        } else {
+            Ok(default)
+        }
+    };
+    let bool_value = |field: &str, setting: &str, default: bool| -> R<bool> {
+        if let Some(value) = fields.get(field).filter(|value| !value.is_null()) {
+            parse_json_bool(field, value)
+        } else if let Some(registry) = &settings {
+            registry
+                .get_bool(setting)
+                .map_err(|e| format!("Setting {setting}: {e}"))
+        } else {
+            Ok(default)
+        }
+    };
+    let max_concurrent_jobs = int_value(
+        "max_concurrent_jobs",
+        "batch_queue.max_concurrent_jobs",
+        DEFAULT_MAX_CONCURRENT_JOBS as i64,
+    )?;
+    if max_concurrent_jobs < 1 {
+        return Err("max_concurrent_jobs must be at least 1".into());
+    }
+    let max_concurrent_jobs = usize::try_from(max_concurrent_jobs)
+        .map_err(|_| "max_concurrent_jobs is too large".to_string())?;
+    let retry_limit = int_value(
+        "retry_limit",
+        "batch_queue.retry_limit",
+        DEFAULT_RETRY_LIMIT as i64,
+    )?;
+    if retry_limit < 1 {
+        return Err("retry_limit must be at least 1".into());
+    }
+    let retry_limit =
+        u32::try_from(retry_limit).map_err(|_| "retry_limit is too large".to_string())?;
+    let retry_backoff_ms = int_value(
+        "retry_backoff_ms",
+        "batch_queue.retry_backoff_ms",
+        DEFAULT_RETRY_BACKOFF_MS as i64,
+    )?;
+    if retry_backoff_ms < 0 {
+        return Err("retry_backoff_ms cannot be negative".into());
+    }
+    let retry_backoff_ms = retry_backoff_ms as u64;
+    let auto_start = bool_value("auto_start", "batch_queue.auto_start", DEFAULT_AUTO_START)?;
+    let stop_on_error = bool_value(
+        "stop_on_error",
+        "batch_queue.stop_on_error",
+        DEFAULT_STOP_ON_ERROR,
+    )?;
+    Ok(QueueConfig {
+        max_concurrent_jobs,
+        retry_limit,
+        retry_backoff_ms,
+        auto_start,
+        stop_on_error,
+    })
+}
+
+fn build_policy(config: &QueueConfig) -> Policy {
+    let base = Duration::from_millis(config.retry_backoff_ms);
+    Policy {
+        auto_eject: false,
+        retry: RetryPolicy {
+            base_delay: base,
+            factor: 2,
+            max_delay: Duration::from_millis(
+                config.retry_backoff_ms.saturating_mul(16).max(60_000),
+            ),
+            max_attempts: config.retry_limit,
+            jitter_percent: 0,
+        },
+        item_resident_bytes: DEFAULT_ITEM_RESIDENT_BYTES,
+    }
+}
+
+fn resolved_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    if let Ok(canonical) = fs::canonicalize(&absolute) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) {
+        if let Ok(canonical) = fs::canonicalize(parent) {
+            return canonical.join(name);
+        }
+    }
+    absolute
+}
+
+fn first_string<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| object.get(*key).and_then(Value::as_str))
+}
+
+fn parse_job_spec(value: &Value) -> R<JobSpec> {
+    let object = value
+        .as_object()
+        .ok_or("Each batch job must be a JSON object")?;
+    let source_text = first_string(object, &["source", "source_path", "path"])
+        .ok_or("A batch job requires a source path")?;
+    if source_text.trim().is_empty() {
+        return Err("A batch job source path cannot be empty".into());
+    }
+    let source = PathBuf::from(source_text);
+    let metadata = fs::metadata(&source)
+        .map_err(|e| format!("Invalid source {}: {e}", source.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "Invalid source {}: not a regular file",
+            source.display()
+        ));
+    }
+    if metadata.len() == 0 {
+        return Err(format!("Invalid source {}: the file is empty", source.display()));
+    }
+    let output_text = first_string(object, &["output", "output_path", "destination", "target"])
+        .ok_or("A batch job requires an output path")?;
+    if output_text.trim().is_empty() {
+        return Err("A batch job output path cannot be empty".into());
+    }
+    let output = PathBuf::from(output_text);
+    if resolved_path(&source) == resolved_path(&output) {
+        return Err("A batch job output must differ from its source".into());
+    }
+    if output.is_dir() {
+        return Err(format!(
+            "Output path {} is a directory",
+            output.display()
+        ));
+    }
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() && parent.exists() && !parent.is_dir() {
+            return Err(format!(
+                "Output folder {} is not a directory",
+                parent.display()
+            ));
+        }
+    }
+    let output_extension = output
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let preset = match first_string(object, &["preset", "profile"])
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => {
+            let preset = JobPreset::parse(name)?;
+            let expected = preset.expected_extension();
+            if output_extension != expected {
+                return Err(format!(
+                    "Output {} has extension {:?} but preset {:?} requires .{}",
+                    output.display(),
+                    if output_extension.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        format!(".{output_extension}")
+                    },
+                    preset.name(),
+                    expected
+                ));
+            }
+            preset
+        }
+        None => match output_extension.as_str() {
+            "mp4" => JobPreset::Video,
+            "wav" => JobPreset::Audio,
+            _ => {
+                return Err(format!(
+                    "Output {} must end with .mp4 (video) or .wav (audio)",
+                    output.display()
+                ))
+            }
+        },
+    };
+    match preset {
+        JobPreset::Audio => {
+            let track = crate::audio_mastering::read_wave(&source)
+                .map_err(|e| format!("Invalid audio source {}: {e}", source.display()))?;
+            if track.frames() == 0 {
+                return Err(format!(
+                    "Invalid audio source {}: the file holds no frames",
+                    source.display()
+                ));
+            }
+        }
+        JobPreset::Video => {
+            use crate::media_pipeline::SourceKind;
+            let kind = crate::media_pipeline::source::detect(&source)
+                .map_err(|e| format!("Invalid video source {}: {e}", source.display()))?;
+            match kind {
+                SourceKind::Mp4
+                | SourceKind::ProgramStream
+                | SourceKind::Mpeg2Elementary => {}
+                other => {
+                    return Err(format!(
+                        "Unsupported video source {}: {other:?}",
+                        source.display()
+                    ))
+                }
+            }
+        }
+    }
+    let priority = match object.get("priority").filter(|value| !value.is_null()) {
+        Some(value) => {
+            let parsed = parse_json_int("priority", value)?;
+            i32::try_from(parsed).map_err(|_| "priority is outside the supported range".to_string())?
+        }
+        None => 0,
+    };
+    let retry_limit = match object
+        .get("retry_limit")
+        .or_else(|| object.get("retry_max_attempts"))
+        .or_else(|| object.get("max_attempts"))
+        .filter(|value| !value.is_null())
+    {
+        Some(value) => {
+            let parsed = parse_json_int("retry_limit", value)?;
+            if parsed < 1 {
+                return Err("retry_limit must be at least 1".into());
+            }
+            Some(
+                u32::try_from(parsed)
+                    .map_err(|_| "retry_limit is too large".to_string())?,
+            )
+        }
+        None => None,
+    };
+    let retry_backoff_ms = match object
+        .get("retry_backoff_ms")
+        .or_else(|| object.get("backoff_ms"))
+        .or_else(|| object.get("base_delay_ms"))
+        .filter(|value| !value.is_null())
+    {
+        Some(value) => {
+            let parsed = parse_json_int("retry_backoff_ms", value)?;
+            if parsed < 0 {
+                return Err("retry_backoff_ms cannot be negative".into());
+            }
+            Some(parsed as u64)
+        }
+        None => None,
+    };
+    let title = object
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            source
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "Batch job".into());
+    Ok(JobSpec {
+        title,
+        source,
+        output,
+        preset,
+        priority,
+        retry_limit,
+        retry_backoff_ms,
+    })
+}
+
+fn sibling_temp(output: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQ.fetch_add(1, Ordering::SeqCst);
+    let extension = output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("tmp");
+    let stem = output
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("output");
+    output.with_file_name(format!(
+        ".{stem}.batch-{}-{sequence}.{extension}",
+        now_ms()
+    ))
+}
+
+fn land_output(temp: &Path, output: &Path) -> R<()> {
+    match fs::rename(temp, output) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if output.is_file() {
+                fs::remove_file(output)
+                    .map_err(|e| format!("Cannot replace {}: {e}", output.display()))?;
+                fs::rename(temp, output)
+                    .map_err(|e| format!("Cannot land {}: {e} (after {error})", output.display()))
+            } else {
+                Err(format!("Cannot land {}: {error}", output.display()))
+            }
+        }
+    }
+}
+
+fn execute_audio_job(source: &Path, output: &Path) -> Outcome {
+    if !output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+    {
+        return Outcome::fail("Audio preset requires a .wav output path");
+    }
+    let track = match crate::audio_mastering::read_wave(source) {
+        Ok(track) => track,
+        Err(error) => {
+            return Outcome::fail(format!(
+                "Cannot read WAV source {}: {error}",
+                source.display()
+            ))
+        }
+    };
+    if track.frames() == 0 {
+        return Outcome::fail("The WAV source holds no frames");
+    }
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                return Outcome::fail(format!(
+                    "Cannot create output folder {}: {error}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    let rendered = match crate::audio_mastering::master(
+        &track,
+        &crate::audio_mastering::MasteringRequest::default(),
+    ) {
+        Ok((finished, _report)) => finished,
+        Err(_) => track.clone(),
+    };
+    let temp = sibling_temp(output);
+    if let Err(error) = crate::audio_mastering::write_wave(
+        &temp,
+        &rendered,
+        crate::audio_mastering::WaveFormat::Pcm16,
+    ) {
+        let _ = fs::remove_file(&temp);
+        return Outcome::retry(format!("Cannot write audio output {}: {error}", output.display()));
+    }
+    let verified = match crate::audio_mastering::read_wave(&temp) {
+        Ok(back) => {
+            back.frames() == track.frames()
+                && back.channels == track.channels
+                && back.sample_rate == track.sample_rate
+        }
+        Err(_) => false,
+    };
+    if !verified {
+        let _ = fs::remove_file(&temp);
+        return Outcome::fail(
+            "Output verification failed: the written WAV does not match the source geometry",
+        );
+    }
+    if let Err(error) = land_output(&temp, output) {
+        let _ = fs::remove_file(&temp);
+        return Outcome::retry(format!("Cannot land audio output {}: {error}", output.display()));
+    }
+    Outcome::done()
+}
+
+fn execute_video_job(source: &Path, output: &Path) -> Outcome {
+    if !output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+    {
+        return Outcome::fail("Video preset requires a .mp4 output path");
+    }
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                return Outcome::fail(format!(
+                    "Cannot create output folder {}: {error}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    let temp = sibling_temp(output);
+    let result = {
+        let mut progress = |_fraction: f32| -> Result<(), String> { Ok(()) };
+        let mut request = crate::media_pipeline::EncodeRequest {
+            source,
+            output: &temp,
+            height: 0,
+            bitrate_kbps: 4_000,
+            tags: crate::media_pipeline::MediaTags::default(),
+            chapters: Vec::new(),
+            cleanup: crate::media_pipeline::cleanup::Cleanup::default(),
+            deinterlace: None,
+            resampler: crate::media_pipeline::scale::Resampler::Bicubic,
+            frame_rate: None,
+            target: None,
+            pad: None,
+            detail: false,
+            grain: None,
+            audio_stream: None,
+            audio_out: None,
+            neural: None,
+            progress: &mut progress,
+        };
+        crate::media_pipeline::transcode(&mut request)
+    };
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp);
+        return Outcome::fail(format!(
+            "Transcode failed for {}: {error}",
+            source.display()
+        ));
+    }
+    let frames = match crate::media_pipeline::mp4::read_tracks(&temp) {
+        Ok(tracks) => tracks
+            .iter()
+            .filter(|track| track.is_video() && track.codec == "avc1")
+            .map(|track| track.sizes.len())
+            .max()
+            .unwrap_or(0),
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            return Outcome::fail(format!("Output verification failed: {error}"));
+        }
+    };
+    if frames == 0 {
+        let _ = fs::remove_file(&temp);
+        return Outcome::fail(
+            "Output verification failed: the written MP4 holds no decodable video samples",
+        );
+    }
+    if fs::metadata(&temp).map(|meta| meta.len()).unwrap_or(0) == 0 {
+        let _ = fs::remove_file(&temp);
+        return Outcome::fail("Output verification failed: the written MP4 is empty");
+    }
+    if let Err(error) = land_output(&temp, output) {
+        let _ = fs::remove_file(&temp);
+        return Outcome::retry(format!(
+            "Cannot land video output {}: {error}",
+            output.display()
+        ));
+    }
+    Outcome::done()
+}
+
+fn execute_item(item: &Item) -> Outcome {
+    let Origin::File { path } = &item.origin else {
+        return Outcome::fail("The file queue cannot execute an optical-disc job");
+    };
+    let Some(output) = item.output.as_deref() else {
+        return Outcome::fail("The job has no configured output path");
+    };
+    if item.preset.trim().is_empty() {
+        return Outcome::fail("The job has no configured preset");
+    }
+    let preset = match JobPreset::parse(&item.preset) {
+        Ok(preset) => preset,
+        Err(error) => return Outcome::fail(error),
+    };
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return Outcome::fail(format!("Source {} is unavailable: {error}", path.display()))
+        }
+    };
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Outcome::fail(format!(
+            "Source {} is missing or empty",
+            path.display()
+        ));
+    }
+    match preset {
+        JobPreset::Video => execute_video_job(path, output),
+        JobPreset::Audio => execute_audio_job(path, output),
+    }
+}
+
+fn item_view(item: &Item) -> Value {
+    let mut view = item.to_json();
+    if let Value::Object(map) = &mut view {
+        map.insert("state".into(), json!(item.phase.name()));
+        map.insert("active".into(), json!(item.phase == Phase::Running));
+        map.insert(
+            "pending".into(),
+            json!(matches!(
+                item.phase,
+                Phase::Queued | Phase::Held | Phase::Waiting
+            )),
+        );
+        map.insert("completed".into(), json!(item.phase == Phase::Done));
+        map.insert("failed".into(), json!(item.phase == Phase::Failed));
+        map.insert("cancelled".into(), json!(item.phase == Phase::Cancelled));
+        map.insert("error".into(), json!(item.last_error));
+        map.insert("started_ms".into(), json!(item.active_since_ms));
+        map.insert("duration_ms".into(), json!(item.completed_ms));
+        if let Origin::File { path } = &item.origin {
+            map.insert("source".into(), json!(path.display().to_string()));
+        }
+    }
+    view
+}
+
+fn queue_state_name(queue: &BatchQueue) -> &'static str {
+    if queue.paused() {
+        return "paused";
+    }
+    let counts = queue.counts();
+    if counts.running > 0 {
+        "running"
+    } else if counts.queued > 0 || counts.held > 0 || counts.waiting > 0 {
+        if counts.waiting > 0 && counts.queued == 0 && counts.held == 0 {
+            "waiting"
+        } else {
+            "queued"
+        }
+    } else {
+        "idle"
+    }
+}
+
+fn snapshot(queue: &BatchQueue, config: &QueueConfig, action: &str) -> Value {
+    let counts = queue.counts();
+    let all = queue.list();
+    let views: Vec<Value> = all.iter().map(item_view).collect();
+    let active_items: Vec<Value> = all
+        .iter()
+        .filter(|item| item.phase == Phase::Running)
+        .map(item_view)
+        .collect();
+    let pending_items: Vec<Value> = all
+        .iter()
+        .filter(|item| matches!(item.phase, Phase::Queued | Phase::Held | Phase::Waiting))
+        .map(item_view)
+        .collect();
+    let completed_items: Vec<Value> = all
+        .iter()
+        .filter(|item| item.phase == Phase::Done)
+        .map(item_view)
+        .collect();
+    let failed_items: Vec<Value> = all
+        .iter()
+        .filter(|item| item.phase == Phase::Failed)
+        .map(item_view)
+        .collect();
+    let cancelled_items: Vec<Value> = all
+        .iter()
+        .filter(|item| item.phase == Phase::Cancelled)
+        .map(item_view)
+        .collect();
+    let total = all.len();
+    let pending_count = counts.queued + counts.held + counts.waiting;
+    let state = queue_state_name(queue);
+    let eta_ms = queue.eta().map(|duration| duration.as_millis() as u64);
+    let throughput = queue.throughput_items_per_hour();
+    let next_wakeup_ms = queue
+        .next_wakeup()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64);
+    let budget = queue.budget_state();
+    json!({
+        "action": action,
+        "paused": queue.paused(),
+        "state": state,
+        "queue_state": state,
+        "counts": {
+            "queued": counts.queued,
+            "held": counts.held,
+            "running": counts.running,
+            "waiting": counts.waiting,
+            "done": counts.done,
+            "failed": counts.failed,
+            "cancelled": counts.cancelled,
+            "total": total,
+            "active": counts.running,
+            "pending": pending_count,
+            "completed": counts.done,
+            "failed_items": counts.failed,
+        },
+        "queue": {
+            "queued": counts.queued,
+            "held": counts.held,
+            "running": counts.running,
+            "waiting": counts.waiting,
+            "completed": counts.done,
+            "failed": counts.failed,
+            "cancelled": counts.cancelled,
+            "total": total,
+            "depth": pending_count,
+            "paused": queue.paused(),
+            "throughput_per_hour": throughput,
+            "throughput_items_per_hour": throughput,
+            "eta_ms": eta_ms,
+            "next_wakeup_ms": next_wakeup_ms,
+        },
+        "items": views,
+        "jobs": views.clone(),
+        "active_items": active_items,
+        "pending_items": pending_items,
+        "completed_items": completed_items,
+        "failed_items": failed_items,
+        "cancelled_items": cancelled_items,
+        "telemetry": queue.telemetry().to_json(),
+        "budget": {
+            "ceiling_bytes": budget.ceiling_bytes,
+            "resident_bytes": budget.resident_bytes,
+            "headroom_bytes": budget.headroom_bytes,
+        },
+        "checkpoint": queue.path().display().to_string(),
+        "max_concurrent_jobs": config.max_concurrent_jobs,
+        "policy": {
+            "max_concurrent_jobs": config.max_concurrent_jobs,
+            "retry_limit": config.retry_limit,
+            "retry_backoff_ms": config.retry_backoff_ms,
+            "auto_start": config.auto_start,
+            "stop_on_error": config.stop_on_error,
+        },
+    })
+}
+
+fn run_queue(queue: &mut BatchQueue, config: &QueueConfig) -> R<Value> {
+    let report = queue.run_scheduled(
+        config.max_concurrent_jobs,
+        config.stop_on_error,
+        &execute_item,
+    )?;
+    let stopped = if config.stop_on_error && report.failed > 0 {
+        "stopped_on_error"
+    } else {
+        match &report.stopped {
+            Dispatch::Idle => "idle",
+            Dispatch::Paused => "paused",
+            Dispatch::Waiting { .. } => "waiting",
+            Dispatch::Blocked(_) => "blocked",
+            Dispatch::Ready(_) => "ready",
+        }
+    };
+    Ok(json!({
+        "executed": report.started,
+        "completed": report.completed,
+        "retried": report.retried,
+        "failed": report.failed,
+        "stopped": stopped,
+    }))
+}
+
+fn apply_report(mut response: Value, report: Value) -> Value {
+    if let Value::Object(map) = &mut response {
+        map.insert("report".into(), report.clone());
+        if let Value::Object(fields) = report {
+            for key in ["executed", "completed", "retried", "failed", "stopped"] {
+                if let Some(value) = fields.get(key) {
+                    map.insert(key.into(), value.clone());
+                }
+            }
+        }
+    }
+    response
+}
+
+fn job_identifier(fields: &serde_json::Map<String, Value>) -> Option<String> {
+    first_string(fields, &["job_id", "id"])
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn all_job_identifiers(fields: &serde_json::Map<String, Value>) -> R<Vec<String>> {
+    let mut ids = Vec::new();
+    if let Some(list) = fields.get("ids").and_then(Value::as_array) {
+        for (index, value) in list.iter().enumerate() {
+            let id = value
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| format!("ids[{index}] must be a non-empty job id"))?;
+            ids.push(id.to_owned());
+        }
+    }
+    if let Some(id) = job_identifier(fields) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        return Err("This batch action requires a job id".into());
+    }
+    Ok(ids)
+}
+
+/// Execute one batch-queue operation against the persistent queue under the
+/// data directory.
+///
+/// The supported actions are `enqueue`, `list`, `status`, `pause`, `resume`,
+/// `cancel`, `retry`, `reorder`, `run`, `drain`, and `clear_completed`.
+pub fn operation(input: &Value) -> Result<Value, String> {
+    let fields = input
+        .as_object()
+        .ok_or("The batch_queue input must be a JSON object")?;
+    let action = fields
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|action| !action.is_empty())
+        .map(|action| action.to_ascii_lowercase())
+        .ok_or("The batch_queue operation requires an action")?;
+    let config = resolve_config(fields)?;
+    let policy = build_policy(&config);
+    let path = data_root().join(CHECKPOINT_FILE);
+    let mut queue = BatchQueue::open_with(&path, policy)?;
+    match action.as_str() {
+        "enqueue" => {
+            let specs: Vec<JobSpec> = if let Some(jobs) = fields.get("jobs") {
+                let jobs = jobs
+                    .as_array()
+                    .ok_or("The jobs field must be an array of job objects")?;
+                if jobs.is_empty() {
+                    return Err("The jobs array must hold at least one job".into());
+                }
+                let mut specs = Vec::with_capacity(jobs.len());
+                for job in jobs {
+                    specs.push(parse_job_spec(job)?);
+                }
+                specs
+            } else {
+                vec![parse_job_spec(input)?]
+            };
+            let mut ids = Vec::with_capacity(specs.len());
+            let mut first_item: Option<Item> = None;
+            for spec in specs {
+                let item = queue.enqueue_job(
+                    &spec.title,
+                    &spec.source,
+                    &spec.output,
+                    spec.preset.name(),
+                    spec.priority,
+                    spec.retry_limit,
+                    spec.retry_backoff_ms,
+                )?;
+                if first_item.is_none() {
+                    first_item = Some(item.clone());
+                }
+                ids.push(item.id);
+            }
+            let mut response = snapshot(&queue, &config, "enqueue");
+            if config.auto_start {
+                let report = run_queue(&mut queue, &config)?;
+                response = snapshot(&queue, &config, "enqueue");
+                response = apply_report(response, report);
+            }
+            if let Value::Object(map) = &mut response {
+                map.insert("enqueued".into(), json!(ids.len()));
+                map.insert("enqueued_ids".into(), json!(ids));
+                if let Some(first_id) = ids.first() {
+                    map.insert("id".into(), json!(first_id));
+                }
+                if let Some(item) = &first_item {
+                    let current = queue.get(&item.id).unwrap_or(item);
+                    map.insert("job".into(), item_view(current));
+                }
+            }
+            Ok(response)
+        }
+        "list" | "status" => {
+            let mut response = snapshot(&queue, &config, &action);
+            if let Some(id) = job_identifier(fields) {
+                let item = queue
+                    .get(&id)
+                    .ok_or_else(|| format!("No batch item {id:?}"))?;
+                if let Value::Object(map) = &mut response {
+                    map.insert("item".into(), item_view(item));
+                }
+            }
+            Ok(response)
+        }
+        "pause" => {
+            if let Some(id) = job_identifier(fields) {
+                queue.hold(&id)?;
+            } else {
+                queue.pause()?;
+            }
+            Ok(snapshot(&queue, &config, "pause"))
+        }
+        "resume" => {
+            if let Some(id) = job_identifier(fields) {
+                queue.release(&id)?;
+            } else {
+                queue.resume()?;
+            }
+            Ok(snapshot(&queue, &config, "resume"))
+        }
+        "cancel" => {
+            let ids = all_job_identifiers(fields)?;
+            for id in &ids {
+                queue.cancel(id)?;
+            }
+            let mut response = snapshot(&queue, &config, "cancel");
+            if let (Some(id), Value::Object(map)) = (ids.first(), &mut response) {
+                if let Some(item) = queue.get(id) {
+                    map.insert("job_id".into(), json!(id));
+                    map.insert("item".into(), item_view(item));
+                }
+            }
+            Ok(response)
+        }
+        "retry" => {
+            let ids = all_job_identifiers(fields)?;
+            for id in &ids {
+                queue.retry(id)?;
+            }
+            let mut response = snapshot(&queue, &config, "retry");
+            if let (Some(id), Value::Object(map)) = (ids.first(), &mut response) {
+                if let Some(item) = queue.get(id) {
+                    map.insert("job_id".into(), json!(id));
+                    map.insert("item".into(), item_view(item));
+                }
+            }
+            Ok(response)
+        }
+        "reorder" => {
+            if let Some(order) = fields.get("order").or_else(|| fields.get("ids")) {
+                let list = order
+                    .as_array()
+                    .ok_or("The order field must be an array of job ids")?;
+                let mut ids = Vec::with_capacity(list.len());
+                for (index, value) in list.iter().enumerate() {
+                    let id = value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| format!("order[{index}] must be a non-empty job id"))?;
+                    ids.push(id.to_owned());
+                }
+                queue.reorder_order(&ids)?;
+            } else {
+                let id = job_identifier(fields)
+                    .ok_or("The reorder action requires an order list or a job id and index")?;
+                let index_value = fields
+                    .get("index")
+                    .or_else(|| fields.get("position"))
+                    .ok_or("The reorder action requires a target index")?;
+                let index = parse_json_int("index", index_value)?;
+                if index < 0 {
+                    return Err("The reorder index cannot be negative".into());
+                }
+                queue.reorder(&id, index as usize)?;
+            }
+            Ok(snapshot(&queue, &config, "reorder"))
+        }
+        "run" | "drain" => {
+            let report = run_queue(&mut queue, &config)?;
+            let response = snapshot(&queue, &config, &action);
+            Ok(apply_report(response, report))
+        }
+        "clear_completed" => {
+            let removed = queue.clear_completed()?;
+            let mut response = snapshot(&queue, &config, "clear_completed");
+            if let Value::Object(map) = &mut response {
+                map.insert("removed".into(), json!(removed));
+            }
+            Ok(response)
+        }
+        other => Err(format!(
+            "Unknown batch queue action {other:?}; expected enqueue, list, status, pause, \
+             resume, cancel, retry, reorder, run, drain, or clear_completed"
+        )),
     }
 }
 

@@ -3297,6 +3297,7 @@ pub fn help() -> String {
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
+         --studio CONNECTION_FILE batch_queue JSON     Batch queue operation\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
          --playbook-list | --playbook-run NAME [--var KEY=VALUE]    List or execute capture playbooks\n\
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
@@ -3350,7 +3351,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         [action, body] => (action, body.as_str()),
         _ => return Err("Expected an operation and a JSON object".into()),
     };
-    if !matches!(name, "transport_srt" | "render_queue") {
+    if !matches!(name, "transport_srt" | "render_queue" | "batch_queue") {
         return Err("Expected a JSON object".into());
     }
     let mut values: serde_json::Map<String, Value> =
@@ -3614,6 +3615,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
         "render_queue" => render::operation(&x),
+        "batch_queue" => batch_queue::operation(&x),
         "transport_srt" => stream::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
             picture::operation(name, &x)

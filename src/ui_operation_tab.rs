@@ -262,6 +262,23 @@ fn operation_result_lines(
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
         }
+        if kind == "batch_queue" && resp["jobs"].is_array() {
+            let lines = resp["jobs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|job| {
+                    format!(
+                        "Job {}  ·  {}  ·  priority {}  ·  {}",
+                        job["id"].as_u64().unwrap_or(0),
+                        job["state"].as_str().unwrap_or("unknown"),
+                        job["priority"].as_i64().unwrap_or(0),
+                        job["title"].as_str().unwrap_or("")
+                    )
+                })
+                .collect();
+            return Some((lines, "Jobs"));
+        }
         if kind == "disc_identify" {
             let lines = format_disc_identify_lines(resp);
             if !lines.is_empty() {
@@ -480,7 +497,10 @@ impl OperationPanel {
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
-        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav") {
+        if matches!(
+            self.kind,
+            "transport_srt" | "render_queue" | "batch_queue" | "dvd_nav"
+        ) {
             values.insert("action".into(), self.action.into());
         }
         if self.kind == "transport_srt" {
@@ -847,6 +867,8 @@ impl App {
                 "send"
             } else if value == "dvd_nav" {
                 "play"
+            } else if value == "batch_queue" {
+                "list"
             } else {
                 "render"
             };

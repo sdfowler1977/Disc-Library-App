@@ -2483,6 +2483,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Disc identity from a mounted disc or an image (path, volume_label)",
         r#"{}"#,
     ),
+    (
+        "batch_queue",
+        "Persistent multi-job queue (enqueue, list, status, pause, resume, cancel, retry, reorder, run, drain, clear_completed)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -2526,6 +2531,24 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "Transfer timeout in milliseconds",
             30000,
             Rule::Positive,
+        ),
+        (
+            "batch_queue.max_concurrent_jobs",
+            "Jobs the batch queue runs at the same time",
+            1,
+            Rule::Positive,
+        ),
+        (
+            "batch_queue.retry_limit",
+            "Attempts allowed for each batch queue job",
+            3,
+            Rule::Positive,
+        ),
+        (
+            "batch_queue.retry_backoff_ms",
+            "Base delay between batch queue retries in milliseconds",
+            1000,
+            Rule::NonNegative,
         ),
     ] {
         entries.push(descriptor(
@@ -2650,6 +2673,27 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         2,
     ));
+    for (key, label) in [
+        (
+            "batch_queue.auto_start",
+            "Run the batch queue as soon as jobs are enqueued",
+        ),
+        (
+            "batch_queue.stop_on_error",
+            "Stop dispatching batch queue jobs after a failure",
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ));
+    }
     entries.push(descriptor(
         "hotkeys.profile_path",
         "Hotkey and macro profile file (empty for default)",
