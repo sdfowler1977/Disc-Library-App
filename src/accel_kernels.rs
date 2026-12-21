@@ -2066,7 +2066,7 @@ fn parse_positive_u32_field(
     key: &str,
 ) -> R<Option<u32>> {
     match map.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
+        None => Ok(None),
         Some(serde_json::Value::Number(num)) => {
             let raw = num
                 .as_u64()
@@ -2087,10 +2087,38 @@ fn parse_text_field<'a>(
     key: &str,
 ) -> R<Option<&'a str>> {
     match map.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
+        None => Ok(None),
         Some(serde_json::Value::String(value)) => Ok(Some(value.as_str())),
         Some(_) => Err(format!("{key} must be a string")),
     }
+}
+
+/// Validate persisted `accel_kernels` defaults against the strict saved field
+/// allowlist, geometry bounds, and lowercase kernel names.
+pub fn validate_defaults(map: &serde_json::Map<String, serde_json::Value>) -> R<()> {
+    const SAVED_FIELDS: [&str; 5] = ["width", "height", "kernel", "tile_width", "tile_height"];
+    for key in map.keys() {
+        if !SAVED_FIELDS.contains(&key.as_str()) {
+            return Err(format!("accel_kernels: unknown field {key:?}"));
+        }
+    }
+    if let Some(width) = parse_positive_u32_field(map, "width")? {
+        width
+            .checked_mul(2)
+            .ok_or_else(|| "the target picture width overflows 32-bit pixel geometry".to_string())?;
+    }
+    if let Some(height) = parse_positive_u32_field(map, "height")? {
+        height
+            .checked_mul(2)
+            .ok_or_else(|| "the target picture height overflows 32-bit pixel geometry".to_string())?;
+    }
+    match parse_text_field(map, "kernel")? {
+        None | Some("lanczos3" | "nearest" | "bilinear" | "bicubic") => {}
+        Some(other) => return Err(format!("Unknown kernel {other:?}")),
+    }
+    let _ = parse_positive_u32_field(map, "tile_width")?;
+    let _ = parse_positive_u32_field(map, "tile_height")?;
+    Ok(())
 }
 
 pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
@@ -3515,5 +3543,57 @@ mod tests {
         let impossible = FrameSpec::new(FrameFormat::Gray8, 1_000_000, 1_000_000).unwrap();
         let err = Frame::try_blank(impossible).unwrap_err();
         assert!(err.contains("allocation failed"), "{err}");
+    }
+
+    #[test]
+    fn validate_defaults_and_operation_refuse_null_action_and_invalid_fields() {
+        let null_action = operation(&serde_json::json!({ "action": null })).unwrap_err();
+        assert!(null_action.contains("action must be a string"), "{null_action}");
+
+        let ok_empty = serde_json::Map::new();
+        validate_defaults(&ok_empty).expect("empty defaults are valid");
+        for kernel in ["nearest", "bilinear", "bicubic", "lanczos3"] {
+            let valid = serde_json::json!({
+                "width": 160,
+                "height": 120,
+                "kernel": kernel,
+                "tile_width": 64,
+                "tile_height": 64,
+            });
+            validate_defaults(valid.as_object().unwrap()).expect("valid defaults pass");
+        }
+
+        for bad in [
+            serde_json::json!({ "bogus": 1 }),
+            serde_json::json!({ "action": "scan" }),
+            serde_json::json!({ "mode": "YOLO" }),
+            serde_json::json!({ "ceiling_bytes": "abc" }),
+            serde_json::json!({ "width": "abc" }),
+            serde_json::json!({ "width": 0 }),
+            serde_json::json!({ "width": -1 }),
+            serde_json::json!({ "width": null }),
+            serde_json::json!({ "width": 3_000_000_000u64 }),
+            serde_json::json!({ "height": "abc" }),
+            serde_json::json!({ "height": 0 }),
+            serde_json::json!({ "height": null }),
+            serde_json::json!({ "height": 3_000_000_000u64 }),
+            serde_json::json!({ "tile_width": -1 }),
+            serde_json::json!({ "tile_width": 0 }),
+            serde_json::json!({ "tile_width": "abc" }),
+            serde_json::json!({ "tile_width": null }),
+            serde_json::json!({ "tile_height": -1 }),
+            serde_json::json!({ "tile_height": 0 }),
+            serde_json::json!({ "tile_height": null }),
+            serde_json::json!({ "kernel": "LANCZOS3" }),
+            serde_json::json!({ "kernel": "Nearest" }),
+            serde_json::json!({ "kernel": "YOLO" }),
+            serde_json::json!({ "kernel": 123 }),
+            serde_json::json!({ "kernel": null }),
+        ] {
+            assert!(
+                validate_defaults(bad.as_object().unwrap()).is_err(),
+                "expected validate_defaults to reject {bad}"
+            );
+        }
     }
 }

@@ -4864,6 +4864,27 @@ impl Desktop {
                     "system_bytes": {"type": "integer"},
                     "accelerator_bytes": {"type": "integer"}
                 });
+            } else if name == "workload_scheduler" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string"},
+                    "width": {"type": "integer"},
+                    "height": {"type": "integer"},
+                    "channels": {"type": "integer"},
+                    "preferred": {"type": "string"}
+                });
+            } else if name == "accel_kernels" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string"},
+                    "width": {"type": "integer"},
+                    "height": {"type": "integer"},
+                    "kernel": {"type": "string"},
+                    "tile_width": {"type": "integer"},
+                    "tile_height": {"type": "integer"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -4998,7 +5019,10 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(k, "network_delivery" | "memory_budget") {
+            if matches!(
+                k,
+                "network_delivery" | "memory_budget" | "workload_scheduler" | "accel_kernels"
+            ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());
@@ -5118,6 +5142,7 @@ impl App for Desktop {
                 if x.get("key").and_then(V::as_str) == Some("memory_budget.mode") {
                     self.studio.clear_replay_mode_override();
                 }
+                self.studio.refresh_settings()?;
                 if changing_encode_device {
                     if let Some(device) = result.get("value").and_then(V::as_str) {
                         let mut guard = self.cfg.lock().unwrap();
@@ -5212,6 +5237,12 @@ impl App for Desktop {
                     .descriptor(key)
                     .ok_or_else(|| format!("Unknown setting key '{key}'"))?;
                 let (val, origin) = reg.get_with_origin(key).map_err(|e| e.to_string())?;
+                if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
+                    if let Some(raw) = val.as_text() {
+                        crate::engine_cli::validate_operation_defaults(key, raw)
+                            .map_err(|e| format!("studio.json: {key}: {e}"))?;
+                    }
+                }
                 Ok(json!({
                     "key": desc.key,
                     "label": desc.label,
@@ -5332,6 +5363,12 @@ impl App for Desktop {
                         },
                     }
                 };
+                if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
+                    let raw = parsed
+                        .as_text()
+                        .ok_or_else(|| format!("Setting '{key}' expects text"))?;
+                    crate::engine_cli::validate_operation_defaults(key, raw)?;
+                }
                 let raw_device = raw_json.as_str().unwrap_or("");
                 if changing_encode_device
                     && !matches!(raw_device, "cpu" | "auto")

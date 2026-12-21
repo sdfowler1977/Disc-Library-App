@@ -1740,7 +1740,7 @@ fn scheduler_text<'a>(
     key: &str,
 ) -> R<Option<&'a str>> {
     match map.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
+        None => Ok(None),
         Some(serde_json::Value::String(value)) => Ok(Some(value.as_str())),
         Some(_) => Err(format!("{key} must be a string")),
     }
@@ -1751,7 +1751,7 @@ fn scheduler_positive_u32(
     key: &str,
 ) -> R<Option<u32>> {
     match map.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
+        None => Ok(None),
         Some(serde_json::Value::Number(num)) => {
             let raw = num
                 .as_u64()
@@ -1764,6 +1764,24 @@ fn scheduler_positive_u32(
             Ok(Some(parsed))
         }
         Some(_) => Err(format!("{key} must be a positive integer")),
+    }
+}
+
+/// Validate persisted `workload_scheduler` defaults against the strict saved
+/// field allowlist and lowercase accelerator modes.
+pub fn validate_defaults(map: &serde_json::Map<String, serde_json::Value>) -> R<()> {
+    const SAVED_FIELDS: [&str; 4] = ["width", "height", "channels", "preferred"];
+    for key in map.keys() {
+        if !SAVED_FIELDS.contains(&key.as_str()) {
+            return Err(format!("workload_scheduler: unknown field {key:?}"));
+        }
+    }
+    let _ = scheduler_positive_u32(map, "width")?;
+    let _ = scheduler_positive_u32(map, "height")?;
+    let _ = scheduler_positive_u32(map, "channels")?;
+    match scheduler_text(map, "preferred")? {
+        None | Some("auto" | "npu" | "gpu" | "cpu") => Ok(()),
+        Some(other) => Err(format!("Unknown accelerator {other:?}")),
     }
 }
 
@@ -3545,5 +3563,54 @@ mod tests {
         assert_eq!(yolo_huge.engine, Engine::Cpu);
         assert_eq!(yolo_huge.budget_bytes, crate::memory_budget::UNBOUNDED_CEILING);
         assert!(yolo_huge.total_dispatches > 0);
+    }
+
+    #[test]
+    fn validate_defaults_and_operation_refuse_null_action_and_invalid_fields() {
+        let null_action = operation(&serde_json::json!({ "action": null })).unwrap_err();
+        assert!(null_action.contains("action must be a string"), "{null_action}");
+
+        let ok_empty = serde_json::Map::new();
+        validate_defaults(&ok_empty).expect("empty defaults are valid");
+        for pref in ["auto", "npu", "gpu", "cpu"] {
+            let valid = serde_json::json!({
+                "width": 640,
+                "height": 360,
+                "channels": 3,
+                "preferred": pref,
+            });
+            validate_defaults(valid.as_object().unwrap()).expect("valid defaults pass");
+        }
+
+        for bad in [
+            serde_json::json!({ "bogus": 1 }),
+            serde_json::json!({ "action": "status" }),
+            serde_json::json!({ "mode": "YOLO" }),
+            serde_json::json!({ "ceiling_bytes": "abc" }),
+            serde_json::json!({ "tile_width": -1 }),
+            serde_json::json!({ "width": "abc" }),
+            serde_json::json!({ "width": 0 }),
+            serde_json::json!({ "width": -1 }),
+            serde_json::json!({ "width": null }),
+            serde_json::json!({ "height": "abc" }),
+            serde_json::json!({ "height": 0 }),
+            serde_json::json!({ "height": null }),
+            serde_json::json!({ "channels": 0 }),
+            serde_json::json!({ "channels": -1 }),
+            serde_json::json!({ "channels": null }),
+            serde_json::json!({ "preferred": "CPU" }),
+            serde_json::json!({ "preferred": "NPU" }),
+            serde_json::json!({ "preferred": "GPU" }),
+            serde_json::json!({ "preferred": "AUTO" }),
+            serde_json::json!({ "preferred": "YOLO" }),
+            serde_json::json!({ "preferred": "dsp" }),
+            serde_json::json!({ "preferred": 123 }),
+            serde_json::json!({ "preferred": null }),
+        ] {
+            assert!(
+                validate_defaults(bad.as_object().unwrap()).is_err(),
+                "expected validate_defaults to reject {bad}"
+            );
+        }
     }
 }
