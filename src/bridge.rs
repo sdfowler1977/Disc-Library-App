@@ -4459,6 +4459,8 @@ impl State {
             .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
         crate::dazzle_hdr_replay_widgets::validate_shipped_declarations()
             .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
+        crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
+            .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
         let c = Config::load();
         if !c.mcp {
             return Err("Enable MCP in Connections first".into());
