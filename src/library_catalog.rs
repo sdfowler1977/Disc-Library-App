@@ -44,12 +44,54 @@ const JOURNAL_FILE: &str = "journal.jsonl";
 // Titles
 // ---------------------------------------------------------------------------
 
-/// The file extensions the catalog recognizes as media, routed through the
-/// configurable `media_organizer` format union and signature prober.
-pub fn is_media(path: &Path) -> bool {
-    let extensions = crate::library::configured_extensions();
-    let probe = crate::library::configured_probe_content();
-    is_media_with(path, &extensions, probe)
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/// What a catalog scan reads from the configuration.
+///
+/// The module holds no setting of its own. Every value arrives from the
+/// caller, which resolves it through the product's own precedence ladder,
+/// so a catalog reads the same files and takes the same digests on the
+/// command line, over the request surface and in the interface.
+#[derive(Clone, Debug)]
+pub struct ScanOptions {
+    /// The file name suffixes a scan catalogues.
+    pub extensions: Vec<String>,
+    /// Whether a scan reads the head of a file to tell a real film from an
+    /// empty container.
+    pub probe_content: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            extensions: crate::media_organizer::DEFAULT_MEDIA_EXTENSIONS
+                .iter()
+                .map(|extension| (*extension).to_owned())
+                .collect(),
+            probe_content: true,
+        }
+    }
+}
+
+/// The configuration a catalog operation runs with: where the catalog keeps
+/// its state and its journal, and what a scan reads.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The directory that holds the catalog state and the save journal.
+    pub catalog_dir: PathBuf,
+    /// What a scan reads from the configuration.
+    pub scan: ScanOptions,
+    /// Whether a scan takes the content digest of every file the catalog
+    /// does not hold one for.
+    pub digest_content: bool,
+}
+
+/// Whether `path` is a media file: it carries one of the configured
+/// suffixes or, when the prober is on, a recognized media signature.
+pub fn is_media(path: &Path, options: &ScanOptions) -> bool {
+    is_media_with(path, &options.extensions, options.probe_content)
 }
 
 /// Whether `path` matches an explicit extension list or, when enabled, a
@@ -695,6 +737,16 @@ impl Catalog {
         })
     }
 
+    /// An empty catalog bound to a directory whose state has not been
+    /// written yet, so a reader reports the empty state honestly instead of
+    /// failing on a directory the product has not created.
+    pub fn empty(dir: &Path) -> Catalog {
+        Catalog {
+            dir: dir.to_path_buf(),
+            entries: BTreeMap::new(),
+        }
+    }
+
     /// The directory that holds the catalog state and the journal.
     pub fn dir(&self) -> &Path {
         &self.dir
@@ -722,7 +774,7 @@ impl Catalog {
     /// file that cannot be read is reported in the scan report rather
     /// than stopping the walk. A fingerprint is taken for every file
     /// found; the full content digest is taken by `digest_missing`.
-    pub fn scan(&mut self, root: &Path) -> R<ScanReport> {
+    pub fn scan(&mut self, root: &Path, options: &ScanOptions) -> R<ScanReport> {
         if !root.is_dir() {
             return Err("The library root is not a folder.".into());
         }
@@ -735,6 +787,7 @@ impl Catalog {
         walk(
             root,
             folder_season,
+            options,
             &mut seen,
             &mut self.entries,
             &mut report,
@@ -1254,6 +1307,319 @@ impl Catalog {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The product operation
+// ---------------------------------------------------------------------------
+
+/// The one entry point the command line, the request surface and the
+/// interface drive. One action per call, and every claim a result carries
+/// is computed from the files themselves.
+///
+/// * `scan` reads a library root, catalogues its movies and episodes,
+///   groups the duplicates the content signatures prove, and writes the
+///   catalog state into the configured directory.
+/// * `report` reports the catalog a scan wrote without reading the library
+///   root again.
+/// * `save` stages, verifies and commits one copy into a destination root.
+/// * `recover` reads the journal of one directory and resumes, commits,
+///   cleans or reports lost every job a crash left behind.
+/// * `status` reports the catalog state and the save journal of one
+///   directory.
+pub fn operation(input: &Value, config: &Config) -> R<Value> {
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|action| !action.is_empty())
+        .ok_or("The catalog operation needs an action: scan, report, save, recover or status.")?
+        .to_ascii_lowercase();
+    match action.as_str() {
+        "scan" => scan(input, config),
+        "report" => report(input, config),
+        "save" => save(input, config),
+        "recover" => recover(input, config),
+        "status" => status(input, config),
+        other => Err(format!("The catalog operation has no {other} action.")),
+    }
+}
+
+/// Reads a library root, reconciles the catalog with it and writes the
+/// catalog state. The content digest of every file the catalog does not
+/// hold one for is taken, so a duplicate group is proved by the bytes and
+/// not by a name.
+fn scan(input: &Value, config: &Config) -> R<Value> {
+    let root = argument_path(input, "root")?;
+    let mut catalog = Catalog::open(&config.catalog_dir)?;
+    let report = catalog.scan(&root, &config.scan)?;
+    let mut digests = 0;
+    if config.digest_content {
+        digests = catalog.digest_missing()?;
+    }
+    catalog.persist()?;
+    let duplicates = catalog.find_duplicates();
+    Ok(json!({
+        "action": "scan",
+        "root": root.display().to_string(),
+        "catalog_dir": config.catalog_dir.display().to_string(),
+        "scan": {
+            "added": report.added,
+            "updated": report.updated,
+            "unchanged": report.unchanged,
+            "removed": report.removed,
+            "digests_taken": digests,
+            "errors": report.errors,
+        },
+        "catalog": catalog_summary(&catalog),
+        "titles": titles_json(&catalog),
+        "series": catalog.series_report().iter().map(series_json).collect::<Vec<_>>(),
+        "duplicates": duplicates_json(&duplicates),
+        "quality_duplicates": quality_duplicates_json(&catalog),
+        "journal": journal_json(&catalog)?,
+    }))
+}
+
+/// Reports the catalog a scan wrote: what the machine holds, grouped by
+/// title and by show, with the duplicate groups the signatures prove.
+fn report(input: &Value, config: &Config) -> R<Value> {
+    let dir = argument_dir(input, config);
+    let catalog = Catalog::open(&dir)?;
+    let duplicates = catalog.find_duplicates();
+    Ok(json!({
+        "action": "report",
+        "catalog_dir": dir.display().to_string(),
+        "catalog": catalog_summary(&catalog),
+        "titles": titles_json(&catalog),
+        "series": catalog.series_report().iter().map(series_json).collect::<Vec<_>>(),
+        "duplicates": duplicates_json(&duplicates),
+        "quality_duplicates": quality_duplicates_json(&catalog),
+    }))
+}
+
+/// Stages, verifies and commits one copy into a destination root, and
+/// reports what the journal now holds.
+fn save(input: &Value, config: &Config) -> R<Value> {
+    let source = argument_path(input, "source")?;
+    let destination = argument_path(input, "destination")?;
+    let file_name = match input.get("file_name") {
+        None | Some(Value::Null) => source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or("The source names no file.")?,
+        Some(other) => other
+            .as_str()
+            .ok_or("The file name must be text.")?
+            .to_owned(),
+    };
+    let catalog = Catalog::open(&config.catalog_dir)?;
+    let receipt = catalog.save_to(&source, &destination, &file_name)?;
+    Ok(json!({
+        "action": "save",
+        "source": receipt.source,
+        "destination": receipt.destination,
+        "size": receipt.size,
+        "digest": receipt.digest,
+        "journal": journal_json(&catalog)?,
+    }))
+}
+
+/// Reads the journal of one directory and recovers every job it holds.
+fn recover(input: &Value, config: &Config) -> R<Value> {
+    let dir = argument_dir(input, config);
+    let catalog = Catalog::open(&dir)?;
+    let outcomes = catalog.recover_saves()?;
+    let jobs = outcomes
+        .iter()
+        .map(|outcome| {
+            json!({
+                "job": outcome.job,
+                "destination": outcome.destination,
+                "action": format!("{:?}", outcome.action),
+                "detail": outcome.detail,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "action": "recover",
+        "catalog_dir": dir.display().to_string(),
+        "recovered": jobs.len(),
+        "jobs": jobs,
+        "journal": journal_json(&catalog)?,
+    }))
+}
+
+/// Reports the catalog state and the save journal of one directory: what
+/// the catalog holds and which save jobs are in flight, committed, failed
+/// or lost.
+fn status(input: &Value, config: &Config) -> R<Value> {
+    let dir = argument_dir(input, config);
+    let catalog = Catalog::open(&dir)?;
+    let records = catalog.journal_records()?;
+    let mut states: BTreeMap<&str, usize> = BTreeMap::new();
+    for record in &records {
+        *states.entry(record.state.label()).or_default() += 1;
+    }
+    Ok(json!({
+        "action": "status",
+        "catalog_dir": dir.display().to_string(),
+        "catalog": catalog_summary(&catalog),
+        "jobs": records.len(),
+        "job_states": states,
+        "journal": journal_json(&catalog)?,
+    }))
+}
+
+/// What the catalog holds, as far as its state file says.
+fn catalog_summary(catalog: &Catalog) -> Value {
+    let movies = catalog
+        .entries()
+        .values()
+        .filter(|entry| !entry.title.is_episode())
+        .count();
+    let episodes = catalog
+        .entries()
+        .values()
+        .filter(|entry| entry.title.is_episode())
+        .count();
+    json!({
+        "entries": catalog.entries().len(),
+        "movies": movies,
+        "episodes": episodes,
+        "state": catalog.dir().join(STATE_FILE).display().to_string(),
+        "journal": catalog.journal_path().display().to_string(),
+    })
+}
+
+/// The duplicate groups the media organizer ranks by quality: the identity
+/// every copy states, and the copies highest quality first, so the first
+/// one is the copy the organizer keeps.
+fn quality_duplicates_json(catalog: &Catalog) -> Vec<Value> {
+    catalog
+        .organizer_duplicate_groups()
+        .iter()
+        .map(|group| {
+            json!({
+                "identity": group.key,
+                "keeper": group.keeper().file_name,
+                "copies": group
+                    .entries
+                    .iter()
+                    .map(|entry| entry.file_name.clone())
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+/// The files grouped under one title, as the operation reports them.
+fn titles_json(catalog: &Catalog) -> Vec<Value> {
+    catalog
+        .title_groups()
+        .into_values()
+        .map(|group| {
+            let seasons = group
+                .seasons
+                .iter()
+                .map(|(season, episodes)| json!({"season": season, "episodes": episodes}))
+                .collect::<Vec<_>>();
+            json!({
+                "title": group.title,
+                "episode": group.episode,
+                "files": group
+                    .paths
+                    .iter()
+                    .map(|path| json!({"name": file_name(path), "path": path}))
+                    .collect::<Vec<_>>(),
+                "seasons": seasons,
+                "repeated": group.repeated,
+            })
+        })
+        .collect()
+}
+
+/// What the catalog holds for every show, season by season.
+fn series_json(report: &SeriesStatus) -> Value {
+    let seasons = report
+        .seasons
+        .iter()
+        .map(|(season, held)| {
+            json!({
+                "season": season,
+                "episodes": held.episodes,
+                "missing": held.missing,
+                "repeated": held.repeated,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"show": report.show, "seasons": seasons})
+}
+
+/// The duplicate groups the catalog proves: the ones the content digests
+/// call exact, and the ones a fingerprint alone can only call probable.
+fn duplicates_json(report: &DuplicateReport) -> Value {
+    let group = |group: &DuplicateGroup| {
+        json!({
+            "basis": group.basis,
+            "value": group.value,
+            "keeper": group.keeper,
+            "files": group
+                .members
+                .iter()
+                .map(|path| json!(file_name(path)))
+                .collect::<Vec<_>>(),
+        })
+    };
+    json!({
+        "exact": report.exact.iter().map(group).collect::<Vec<_>>(),
+        "probable": report.probable.iter().map(group).collect::<Vec<_>>(),
+    })
+}
+
+/// The journal records of one catalog, as they stand.
+fn journal_json(catalog: &Catalog) -> R<Vec<Value>> {
+    Ok(catalog
+        .journal_records()?
+        .iter()
+        .map(|record| {
+            json!({
+                "job": record.job,
+                "source": record.source,
+                "destination": record.destination,
+                "state": record.state.label(),
+                "size": record.size,
+                "note": record.note,
+            })
+        })
+        .collect())
+}
+
+/// The file name of a path the catalog recorded.
+fn file_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Reads one required path argument.
+fn argument_path(input: &Value, key: &str) -> R<PathBuf> {
+    let text = input
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| format!("The catalog operation needs a {key}."))?;
+    Ok(PathBuf::from(text))
+}
+
+/// Reads the directory an action works in: the argument when it names one,
+/// the configured catalog directory when it does not.
+fn argument_dir(input: &Value, config: &Config) -> PathBuf {
+    match input.get("directory").and_then(Value::as_str) {
+        Some(text) if !text.trim().is_empty() => PathBuf::from(text.trim()),
+        _ => config.catalog_dir.clone(),
+    }
+}
+
 /// Parses a catalog state file into entries.
 fn parse_catalog(text: &str) -> R<BTreeMap<String, CatalogEntry>> {
     let value: Value =
@@ -1282,6 +1648,7 @@ fn catalog_json(entries: &BTreeMap<String, CatalogEntry>) -> String {
 fn walk(
     dir: &Path,
     folder_season: Option<u32>,
+    options: &ScanOptions,
     seen: &mut BTreeSet<String>,
     entries: &mut BTreeMap<String, CatalogEntry>,
     report: &mut ScanReport,
@@ -1317,11 +1684,12 @@ fn walk(
             walk(
                 &path,
                 season_from_folder(&name),
+                options,
                 seen,
                 entries,
                 report,
             );
-        } else if meta.is_file() && is_media(&path) {
+        } else if meta.is_file() && is_media(&path, options) {
             let key = path.display().to_string();
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let title = parse_title(stem, folder_season);
@@ -1468,10 +1836,16 @@ mod tests {
             "movie.mp4", "show.mkv", "clip.avi", "clip.m4v", "clip.mov", "tape.mpg",
             "tape.mpeg", "clip.ts", "clip.webm", "clip.wmv", "MOVIE.MP4",
         ] {
-            assert!(is_media(Path::new(name)), "{name} must be media");
+            assert!(
+                is_media(Path::new(name), &ScanOptions::default()),
+                "{name} must be media"
+            );
         }
         for name in ["notes.txt", "cover.jpg", "catalog.json", "journal.jsonl", "movie", ""] {
-            assert!(!is_media(Path::new(name)), "{name} must not be media");
+            assert!(
+                !is_media(Path::new(name), &ScanOptions::default()),
+                "{name} must not be media"
+            );
         }
     }
 
@@ -1692,7 +2066,7 @@ mod tests {
         write(&root, ".hidden/Hidden.S01E01.mkv", b"hidden");
 
         let mut catalog = Catalog::open(&dir.join("catalog")).unwrap();
-        let report = catalog.scan(&root).unwrap();
+        let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.added, 6);
         assert_eq!(report.updated, 0);
@@ -1729,21 +2103,21 @@ mod tests {
         let movie = write(&root, "The.Movie.mkv", b"movie");
         write(&root, "Other.mkv", b"other");
         let mut catalog = Catalog::open(&dir.join("catalog")).unwrap();
-        let report = catalog.scan(&root).unwrap();
+        let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
         assert_eq!((report.added, report.updated, report.unchanged, report.removed), (2, 0, 0, 0));
 
         // A second pass over untouched files changes nothing.
-        let report = catalog.scan(&root).unwrap();
+        let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
         assert_eq!((report.added, report.updated, report.unchanged, report.removed), (0, 0, 2, 0));
 
         // The movie grows: the entry is updated and its digest dropped.
         fs::write(&movie, b"a longer movie").unwrap();
-        let report = catalog.scan(&root).unwrap();
+        let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
         assert_eq!((report.added, report.updated, report.unchanged, report.removed), (0, 1, 1, 0));
 
         // A file removed from the folder leaves the catalog.
         fs::remove_file(&movie).unwrap();
-        let report = catalog.scan(&root).unwrap();
+        let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
         assert_eq!((report.added, report.updated, report.unchanged, report.removed), (0, 0, 1, 1));
         assert_eq!(catalog.entries().len(), 1);
     }
@@ -1753,8 +2127,8 @@ mod tests {
         let dir = scratch("badroot");
         let file = write(&dir, "file.txt", b"x");
         let mut catalog = Catalog::open(&dir.join("catalog")).unwrap();
-        assert!(catalog.scan(&file).is_err());
-        assert!(catalog.scan(&dir.join("absent")).is_err());
+        assert!(catalog.scan(&file, &ScanOptions::default()).is_err());
+        assert!(catalog.scan(&dir.join("absent"), &ScanOptions::default()).is_err());
     }
 
     #[test]

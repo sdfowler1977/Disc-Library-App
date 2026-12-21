@@ -1,0 +1,979 @@
+//! End-to-end tests for the Local Media Library Catalog and its
+//! crash-safe destination save journal.
+//!
+//! Every case builds real media files on disk, drives the real shipped
+//! binary over the command line and the served request surface, and then
+//! reads the bytes, the catalog state and the save journal back off the
+//! filesystem. Nothing is mocked, nothing is stubbed and no external
+//! program is started: the media files are written by the test, the
+//! content digests are SHA-256 computed here and compared against the
+//! digests the product recorded.
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The operation the library catalog is reached through on every surface.
+const OPERATION: &str = "library_catalog";
+
+static SCRATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// One scratch library: a data folder holding the catalog and its save
+/// journal, a library folder holding real media files, and a destination
+/// folder the saves land in.
+struct Scratch {
+    data: PathBuf,
+    library: PathBuf,
+    destination: PathBuf,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "disc-library-catalog-journal-e2e-{}-{}",
+            std::process::id(),
+            SCRATCHES.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&root).expect("the scratch root is created");
+        let data = root.join("data");
+        let library = root.join("library");
+        let destination = root.join("destination");
+        for dir in [&data, &library, &destination] {
+            fs::create_dir_all(dir).expect("every scratch folder is created");
+        }
+        // The catalog and its journal live in their own folder, placed by
+        // the library.catalog_dir setting exactly as the product places it.
+        fs::write(
+            data.join("studio.json"),
+            json!({
+                "overrides": {
+                    "library.catalog_dir": data.join("library-catalog").display().to_string(),
+                    "library.digest_content": true,
+                }
+            })
+            .to_string(),
+        )
+        .expect("the settings override is written");
+        Self {
+            data,
+            library,
+            destination,
+        }
+    }
+
+    /// The environment every run of the shipped binary sees: an empty
+    /// environment plus this scratch data folder, so no setting from the
+    /// live home can reach the catalog.
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+        command
+            .env_clear()
+            .env("DISC_LIBRARY_DATA", &self.data)
+            .env("HOME", &self.data)
+            .current_dir(&self.data);
+        command
+    }
+
+    fn operation(&self, input: Value) -> Value {
+        let output = self
+            .command()
+            .arg(format!("--{OPERATION}"))
+            .arg(input.to_string())
+            .output()
+            .expect("the shipped binary runs");
+        assert!(
+            output.status.success(),
+            "the catalog operation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("the operation reports JSON")
+    }
+
+    fn operation_error(&self, input: Value) -> String {
+        let output = self
+            .command()
+            .arg(format!("--{OPERATION}"))
+            .arg(input.to_string())
+            .output()
+            .expect("the shipped binary runs");
+        assert!(
+            !output.status.success(),
+            "the operation was expected to be refused"
+        );
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    fn catalog_dir(&self) -> PathBuf {
+        self.data.join("library-catalog")
+    }
+
+    fn journal_path(&self) -> PathBuf {
+        self.catalog_dir().join("journal.jsonl")
+    }
+
+    fn state_path(&self) -> PathBuf {
+        self.catalog_dir().join("catalog.json")
+    }
+
+    fn staging_dir(&self) -> PathBuf {
+        self.destination.join(".catalog-staging")
+    }
+
+    /// Appends one journal record exactly as the product writes it, so a
+    /// test can place the product mid-journey between two records.
+    fn append_journal(&self, record: Value) {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.journal_path())
+            .expect("the journal is open for append");
+        file.write_all(record.to_string().as_bytes())
+            .expect("the record is written");
+        file.write_all(b"\n").expect("the record is terminated");
+    }
+
+    fn journal_records(&self) -> Vec<Value> {
+        fs::read_to_string(self.journal_path())
+            .expect("the journal is on disk")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("every journal record parses"))
+            .collect()
+    }
+
+    fn cleanup(&self) {
+        let _ = fs::remove_dir_all(
+            self.data
+                .parent()
+                .expect("the scratch root holds the data folder"),
+        );
+    }
+}
+
+/// Deterministic bytes for one media file. The content is what a rip
+/// holds; only its length and its SHA-256 matter to the catalog.
+fn media_bytes(tag: &str, length: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(length);
+    while bytes.len() < length {
+        bytes.extend_from_slice(tag.as_bytes());
+    }
+    bytes.truncate(length);
+    bytes
+}
+
+fn digest_of(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// The library the scan catalogues: two copies of one film held under two
+/// folders, one film held once, and one show held over two seasons with
+/// episode one of the first season held twice. A non-media file sits
+/// beside them and must not be catalogued.
+fn library_tree(library: &Path) -> Vec<(&'static str, Vec<u8>)> {
+    let files = vec![
+        ("Movies/Dune.2021.mp4", media_bytes("DUNE-MASTER", 4096)),
+        ("Backup/Dune.2021.mp4", media_bytes("DUNE-MASTER", 4096)),
+        ("Movies/Holder.2024.mp4", media_bytes("HOLDER-ONE", 2048)),
+        (
+            "Shows/North/Season 01/North.S01E01.mkv",
+            media_bytes("NORTH-E01", 3072),
+        ),
+        (
+            "Shows/North/Season 01/North.S01E02.mkv",
+            media_bytes("NORTH-E02", 3072),
+        ),
+        ("Backup/North.S01E01.mkv", media_bytes("NORTH-E01", 3072)),
+        (
+            "Shows/North/Season 02/North.S02E01.mkv",
+            media_bytes("NORTH-E03", 3072),
+        ),
+        ("Movies/notes.txt", b"not a media file".to_vec()),
+    ];
+    for (relative, bytes) in &files {
+        let path = library.join(relative);
+        fs::create_dir_all(path.parent().expect("every file has a folder")).unwrap();
+        fs::write(&path, bytes).unwrap_or_else(|error| panic!("{} is written: {error}", path.display()));
+    }
+    files
+}
+
+fn source(library: &Path, relative: &str) -> String {
+    library.join(relative).display().to_string()
+}
+
+fn read_bytes(path: &Path) -> Vec<u8> {
+    fs::read(path).unwrap_or_else(|error| panic!("{} is readable: {error}", path.display()))
+}
+
+fn texts(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map_or_else(Vec::new, |items| {
+            items
+                .iter()
+                .map(|item| item.as_str().unwrap_or_default().to_owned())
+                .collect()
+        })
+}
+
+fn numbers(value: &Value) -> Vec<u64> {
+    value
+        .as_array()
+        .map_or_else(Vec::new, |items| {
+            items.iter().filter_map(Value::as_u64).collect()
+        })
+}
+
+fn title<'a>(result: &'a Value, wanted: &str) -> &'a Value {
+    result["titles"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the report holds titles"))
+        .iter()
+        .find(|title| title["title"].as_str() == Some(wanted))
+        .unwrap_or_else(|| panic!("the report holds the title {wanted}"))
+}
+
+/// A scan of a real library catalogues every real media file, groups the
+/// titles and seasons it found, and proves the duplicate groups from the
+/// SHA-256 of the bytes on disk.
+#[test]
+fn the_scan_catalogues_real_files_titles_seasons_and_content_duplicates() {
+    let scratch = Scratch::new();
+    let files = library_tree(&scratch.library);
+    let scan = scratch.operation(json!({
+        "action": "scan",
+        "root": scratch.library.display().to_string(),
+    }));
+
+    // Every media file was read from disk and hashed; the text file was not.
+    assert_eq!(scan["action"], "scan");
+    assert_eq!(scan["scan"]["added"], 7, "seven media files are catalogued");
+    assert_eq!(scan["scan"]["digests_taken"], 7);
+    assert_eq!(
+        scan["scan"]["errors"].as_array().map_or(0, Vec::len),
+        0,
+        "no file failed to read"
+    );
+    assert_eq!(scan["catalog"]["entries"], 7);
+    assert_eq!(scan["catalog"]["movies"], 3);
+    assert_eq!(scan["catalog"]["episodes"], 4);
+
+    // The state file is a real file in the configured folder. A scan makes
+    // no save job, so the journal is not created by a scan alone.
+    assert!(scratch.state_path().is_file(), "the catalog state is on disk");
+    assert!(
+        !scratch.journal_path().exists(),
+        "a scan writes no save journal record"
+    );
+
+    // The two copies of the film are one title holding two files, each
+    // carrying the path the catalog recorded.
+    let dune = title(&scan, "Dune 2021");
+    assert_eq!(dune["episode"], false);
+    let dune_files = dune["files"].as_array().expect("the files are listed");
+    assert_eq!(dune_files.len(), 2);
+    let dune_paths: Vec<&str> = dune_files
+        .iter()
+        .map(|file| file["path"].as_str().expect("the path is stated"))
+        .collect();
+    assert!(dune_paths.contains(&source(&scratch.library, "Movies/Dune.2021.mp4").as_str()));
+    assert!(dune_paths.contains(&source(&scratch.library, "Backup/Dune.2021.mp4").as_str()));
+    assert_eq!(
+        dune_files[0]["name"], "Dune.2021.mp4",
+        "the report names the file it holds"
+    );
+
+    // The show is one title holding four episode files over two seasons.
+    // Episode one of the first season is held twice: the season lists the
+    // held copies file by file, and the group flags the repeated number.
+    let north = title(&scan, "North");
+    assert_eq!(north["episode"], true);
+    assert_eq!(north["files"].as_array().map_or(0, Vec::len), 4);
+    let seasons = north["seasons"].as_array().expect("the seasons are listed");
+    assert_eq!(seasons.len(), 2);
+    assert_eq!(seasons[0]["season"], 1);
+    assert_eq!(numbers(&seasons[0]["episodes"]), vec![1, 1, 2]);
+    assert_eq!(seasons[1]["season"], 2);
+    assert_eq!(numbers(&seasons[1]["episodes"]), vec![1]);
+    assert_eq!(numbers(&north["repeated"]), vec![1]);
+
+    // The series report states the held episodes uniquely, with the gaps
+    // between the lowest and the highest held number and the repeated
+    // numbers, season by season.
+    let series = scan["series"].as_array().expect("the series are listed");
+    assert_eq!(series.len(), 1);
+    assert_eq!(series[0]["show"], "North");
+    let reported = series[0]["seasons"].as_array().expect("the seasons");
+    assert_eq!(reported.len(), 2);
+    assert_eq!(numbers(&reported[0]["episodes"]), vec![1, 2]);
+    assert_eq!(numbers(&reported[0]["missing"]), Vec::<u64>::new());
+    assert_eq!(numbers(&reported[0]["repeated"]), vec![1]);
+    assert_eq!(numbers(&reported[1]["episodes"]), vec![1]);
+    assert_eq!(numbers(&reported[1]["missing"]), Vec::<u64>::new());
+    assert_eq!(numbers(&reported[1]["repeated"]), Vec::<u64>::new());
+
+    // Two duplicate groups are proved from the content digests, and the
+    // quality sweep ranks the same files.
+    let exact = scan["duplicates"]["exact"]
+        .as_array()
+        .expect("the exact duplicate groups");
+    assert_eq!(exact.len(), 2, "two content duplicates are proved");
+    for group in exact {
+        assert_eq!(group["basis"], "digest");
+        let members = group["files"].as_array().expect("the members");
+        assert_eq!(members.len(), 2);
+        let digest = group["value"].as_str().expect("the digest");
+        assert_eq!(digest.len(), 64, "a SHA-256 is 64 hex characters");
+    }
+    let held = exact
+        .iter()
+        .flat_map(|group| texts(&group["files"]))
+        .collect::<Vec<_>>();
+    assert!(held.contains(&"Dune.2021.mp4".to_owned()));
+    assert!(held.contains(&"North.S01E01.mkv".to_owned()));
+
+    let quality = scan["quality_duplicates"]
+        .as_array()
+        .expect("the quality duplicates");
+    assert!(!quality.is_empty(), "the quality sweep reports the copies");
+    for group in quality {
+        assert!(group["identity"].as_str().is_some());
+        assert!(group["keeper"].as_str().is_some());
+        assert!(
+            group["copies"].as_array().map_or(0, Vec::len) >= 2,
+            "a group holds more than one copy"
+        );
+    }
+
+    // A second scan of the same library is idempotent: the bytes on disk
+    // did not change, so nothing is added and every file is unchanged.
+    let again = scratch.operation(json!({
+        "action": "scan",
+        "root": scratch.library.display().to_string(),
+    }));
+    assert_eq!(again["scan"]["added"], 0);
+    assert_eq!(again["scan"]["updated"], 0);
+    assert_eq!(again["scan"]["removed"], 0);
+    assert_eq!(again["scan"]["unchanged"], 7);
+    assert_eq!(again["scan"]["digests_taken"], 0);
+
+    // The reported digests are the SHA-256 of the bytes the test wrote.
+    // The state file holds the catalog entries as one list of records.
+    let state: Value =
+        serde_json::from_str(&fs::read_to_string(scratch.state_path()).unwrap())
+            .expect("the catalog state parses");
+    let entries = state["entries"]
+        .as_array()
+        .expect("the state holds the entry list");
+    assert_eq!(entries.len(), 7);
+    for (path, bytes) in &files {
+        if path.ends_with(".txt") {
+            continue;
+        }
+        let entry = entries
+            .iter()
+            .find(|entry| {
+                entry["path"]
+                    .as_str()
+                    .is_some_and(|held| held.ends_with(path))
+            })
+            .unwrap_or_else(|| panic!("{} is catalogued", path));
+        assert_eq!(
+            entry["digest"].as_str(),
+            Some(digest_of(bytes).as_str()),
+            "{} holds the digest of its own bytes",
+            path
+        );
+    }
+
+    scratch.cleanup();
+}
+
+/// A save stages the bytes inside the destination, proves them against the
+/// source digest, renames them into place and journals every step. The
+/// journal is the proof the destination holds the file.
+#[test]
+fn a_save_is_staged_verified_and_committed_and_the_journal_proves_it() {
+    let scratch = Scratch::new();
+    library_tree(&scratch.library);
+    scratch.operation(json!({
+        "action": "scan",
+        "root": scratch.library.display().to_string(),
+    }));
+
+    let saved = scratch.operation(json!({
+        "action": "save",
+        "source": source(&scratch.library, "Movies/Holder.2024.mp4"),
+        "destination": scratch.destination.display().to_string(),
+    }));
+
+    let landed = scratch.destination.join("Holder.2024.mp4");
+    assert_eq!(saved["action"], "save");
+    assert_eq!(saved["source"], source(&scratch.library, "Movies/Holder.2024.mp4"));
+    assert_eq!(saved["destination"], landed.display().to_string());
+    assert_eq!(saved["size"], 2048);
+    assert_eq!(
+        saved["digest"],
+        digest_of(&media_bytes("HOLDER-ONE", 2048))
+    );
+    assert_eq!(
+        saved["journal"].as_array().map_or(0, Vec::len),
+        4,
+        "the save reports the journal it wrote"
+    );
+    assert!(landed.is_file(), "the file landed on the destination");
+    assert_eq!(
+        read_bytes(&landed),
+        media_bytes("HOLDER-ONE", 2048),
+        "the destination holds the source bytes"
+    );
+
+    // The journal holds one record per step of the save, in order.
+    let journal = scratch.journal_records();
+    assert_eq!(journal.len(), 4, "planned, staged, verified, committed");
+    let states: Vec<&str> = journal
+        .iter()
+        .map(|record| record["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["planned", "staged", "verified", "committed"]);
+    for record in &journal {
+        assert_eq!(record["job"], journal[0]["job"], "one job, four records");
+        assert_eq!(record["destination"], landed.display().to_string());
+        assert_eq!(record["size"], 2048);
+        assert_eq!(
+            record["digest"],
+            digest_of(&media_bytes("HOLDER-ONE", 2048))
+        );
+        assert!(record["at_ns"].as_u64().unwrap() > 0);
+    }
+    assert!(
+        journal[1]["staging"]
+            .as_str()
+            .is_some_and(|path| path.starts_with(
+                scratch.staging_dir().display().to_string().as_str()
+            )),
+        "the staged bytes sat inside the destination root"
+    );
+    let staging_name = Path::new(journal[1]["staging"].as_str().unwrap())
+        .file_name()
+        .expect("the staging file has a name")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        !scratch.staging_dir().join(&staging_name).exists(),
+        "the staging file is renamed into place, not left behind"
+    );
+
+    // Saving the identical bytes again is proved without copying.
+    let again = scratch.operation(json!({
+        "action": "save",
+        "source": source(&scratch.library, "Movies/Holder.2024.mp4"),
+        "destination": scratch.destination.display().to_string(),
+    }));
+    assert_eq!(again["digest"], saved["digest"]);
+    assert_eq!(again["destination"], saved["destination"]);
+    assert_eq!(
+        scratch.journal_records().len(),
+        4,
+        "a proven save writes no new job"
+    );
+
+    // A foreign file of that name is refused rather than replaced.
+    fs::write(&landed, media_bytes("SOMETHING-ELSE", 2048)).unwrap();
+    let refused = scratch.operation_error(json!({
+        "action": "save",
+        "source": source(&scratch.library, "Movies/Holder.2024.mp4"),
+        "destination": scratch.destination.display().to_string(),
+    }));
+    assert!(
+        refused.contains("already holds a different file"),
+        "the refusal names the held file: {refused}"
+    );
+    assert_eq!(
+        read_bytes(&landed),
+        media_bytes("SOMETHING-ELSE", 2048),
+        "the refused save did not replace the held file"
+    );
+
+    // A destination that is not there is an error, never a folder created.
+    let missing = scratch.data.join("no-such-destination");
+    let refused = scratch.operation_error(json!({
+        "action": "save",
+        "source": source(&scratch.library, "Movies/Holder.2024.mp4"),
+        "destination": missing.display().to_string(),
+    }));
+    assert!(
+        refused.contains("destination folder is not present"),
+        "the refusal names the missing folder: {refused}"
+    );
+    assert!(!missing.exists(), "the missing destination was not created");
+
+    // The status action reports the journal the destination proved.
+    let status = scratch.operation(json!({ "action": "status" }));
+    assert_eq!(status["catalog_dir"], scratch.catalog_dir().display().to_string());
+    assert_eq!(status["jobs"], 4);
+    assert_eq!(status["job_states"]["committed"], 1);
+    assert_eq!(status["journal"].as_array().map_or(0, Vec::len), 4);
+    assert_eq!(
+        status["journal"][3]["state"], "committed",
+        "the last record states the committed save"
+    );
+
+    scratch.cleanup();
+}
+
+/// A save interrupted between two journal records is recovered: the staged
+/// bytes are moved into place and the job is committed, a job that never
+/// reached staging is offered for resume, a committed job whose file is
+/// gone is reported lost, and a journal record torn in half by a power cut
+/// is cut rather than trusted.
+#[test]
+fn recovery_resumes_an_interrupted_save_and_cuts_a_torn_journal_record() {
+    let scratch = Scratch::new();
+    let files = library_tree(&scratch.library);
+    scratch.operation(json!({
+        "action": "scan",
+        "root": scratch.library.display().to_string(),
+    }));
+
+    // One complete save, so the journal starts from a proven state.
+    scratch.operation(json!({
+        "action": "save",
+        "source": source(&scratch.library, "Movies/Holder.2024.mp4"),
+        "destination": scratch.destination.display().to_string(),
+    }));
+    let committed = scratch.journal_records();
+    assert_eq!(committed.len(), 4);
+    let job = committed[0]["job"].as_str().expect("the job id").to_owned();
+
+    // A job that was staged and then lost its process: the staged bytes
+    // are on disk and the journal stops at the staged record.
+    let interrupted_source = files
+        .iter()
+        .find(|(path, _)| path.ends_with("North.S01E02.mkv"))
+        .expect("the episode is in the library");
+    let interrupted_staging = scratch
+        .staging_dir()
+        .join("interrupted-1.part");
+    fs::create_dir_all(scratch.staging_dir()).unwrap();
+    fs::write(&interrupted_staging, &interrupted_source.1).unwrap();
+    let interrupted_destination = scratch.destination.join("North.S01E02.mkv");
+    scratch.append_journal(json!({
+        "job": "interrupted-1",
+        "source": source(&scratch.library, "Shows/North/Season 01/North.S01E02.mkv"),
+        "staging": interrupted_staging.display().to_string(),
+        "destination": interrupted_destination.display().to_string(),
+        "size": interrupted_source.1.len(),
+        "digest": digest_of(&interrupted_source.1),
+        "state": "staged",
+        "at_ns": 1_700_000_000_000_000_000u64,
+        "note": null,
+    }));
+
+    // A job that was planned but never staged, and whose destination never
+    // appeared: recovery can only offer to resume it.
+    scratch.append_journal(json!({
+        "job": "interrupted-2",
+        "source": source(&scratch.library, "Movies/Dune.2021.mp4"),
+        "staging": scratch
+            .staging_dir()
+            .join("interrupted-2.part")
+            .display()
+            .to_string(),
+        "destination": scratch.destination.join("Dune.2021.mp4").display().to_string(),
+        "size": 4096,
+        "digest": digest_of(&files[0].1),
+        "state": "planned",
+        "at_ns": 1_700_000_000_100_000_000u64,
+        "note": null,
+    }));
+
+    // A job the journal says committed, whose file is no longer there.
+    scratch.append_journal(json!({
+        "job": "interrupted-3",
+        "source": source(&scratch.library, "Movies/Holder.2024.mp4"),
+        "staging": scratch
+            .staging_dir()
+            .join("interrupted-3.part")
+            .display()
+            .to_string(),
+        "destination": scratch.destination.join("Holder.2024.gone.mp4").display().to_string(),
+        "size": 2048,
+        "digest": digest_of(&files[2].1),
+        "state": "committed",
+        "at_ns": 1_700_000_000_200_000_000u64,
+        "note": null,
+    }));
+
+    // A record the power cut in half: the last line holds no newline and
+    // ends mid-token, so the product must cut it rather than trust it.
+    let mut torn_record = json!({
+        "job": "torn-1",
+        "source": source(&scratch.library, "Movies/Holder.2024.mp4"),
+        "staging": scratch
+            .staging_dir()
+            .join("torn-1.part")
+            .display()
+            .to_string(),
+        "destination": scratch
+            .destination
+            .join("Holder.2024.torn.mp4")
+            .display()
+            .to_string(),
+        "size": 2048u64,
+        "digest": digest_of(&files[2].1),
+        "state": "committed",
+        "at_ns": 1_700_000_000_300_000_000u64,
+        "note": null,
+    })
+    .to_string();
+    torn_record.truncate(torn_record.len() - 14);
+    assert!(
+        !torn_record.ends_with('}'),
+        "the torn record really stops mid-object"
+    );
+    {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(scratch.journal_path())
+            .unwrap();
+        file.write_all(torn_record.as_bytes()).unwrap();
+    }
+    let torn = fs::read_to_string(scratch.journal_path()).unwrap();
+    assert!(
+        !torn.ends_with('\n'),
+        "the journal really ends mid-record"
+    );
+
+    let recovered = scratch.operation(json!({ "action": "recover" }));
+    let jobs = recovered["jobs"].as_array().expect("the recovery report");
+    assert_eq!(
+        recovered["catalog_dir"],
+        scratch.catalog_dir().display().to_string()
+    );
+
+    let action_of = |wanted: &str| {
+        jobs.iter()
+            .find(|row| row["job"].as_str() == Some(wanted))
+            .unwrap_or_else(|| panic!("the recovery report names {wanted}"))["action"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the report states an action for {wanted}"))
+            .to_owned()
+    };
+    assert_eq!(action_of("interrupted-1"), "Committed");
+    assert_eq!(action_of("interrupted-2"), "Resume");
+    assert_eq!(action_of("interrupted-3"), "Lost");
+    assert!(
+        jobs.iter()
+            .all(|row| row["job"].as_str() != Some("torn-1")),
+        "the torn record was cut before recovery ran"
+    );
+
+    // The staged bytes were moved into place and proved.
+    assert!(
+        interrupted_destination.is_file(),
+        "the interrupted save reached the destination"
+    );
+    assert_eq!(
+        read_bytes(&interrupted_destination),
+        interrupted_source.1,
+        "the recovered file holds the source bytes"
+    );
+    assert!(
+        !interrupted_staging.exists(),
+        "the staging file was renamed, not left behind"
+    );
+
+    // The torn record is gone from the journal and the recovered job is
+    // committed in its place.
+    let journal = scratch.journal_records();
+    assert!(
+        journal.iter().all(|record| record["job"] != "torn-1"),
+        "the torn record was cut from the journal"
+    );
+    assert_eq!(
+        journal
+            .iter()
+            .filter(|record| record["job"] == "interrupted-1")
+            .filter(|record| record["state"] == "committed")
+            .count(),
+        1,
+        "the interrupted job was committed by recovery"
+    );
+    assert_eq!(
+        journal
+            .iter()
+            .filter(|record| record["job"] == "interrupted-2")
+            .count(),
+        1,
+        "a job offered for resume keeps its one planned record"
+    );
+    assert_eq!(
+        journal
+            .iter()
+            .filter(|record| record["job"] == "interrupted-2")
+            .all(|record| record["state"] == "planned"),
+        true
+    );
+
+    // The status report counts the journal records the recovery left: the
+    // complete save, the interrupted job the recovery committed, the job
+    // offered for resume and the job the destination no longer holds.
+    let status = scratch.operation(json!({ "action": "status" }));
+    let states = status["job_states"].as_object().expect("the job states");
+    assert_eq!(status["jobs"], 8);
+    assert_eq!(states.get("committed").and_then(Value::as_u64), Some(3u64));
+    assert_eq!(states.get("planned").and_then(Value::as_u64), Some(2u64));
+    assert_eq!(states.get("staged").and_then(Value::as_u64), Some(2u64));
+    assert_eq!(states.get("verified").and_then(Value::as_u64), Some(1u64));
+    assert!(
+        states.get("lost").is_none(),
+        "a lost job is reported by the recovery, not written into the journal"
+    );
+    assert_eq!(job, journal[0]["job"], "the first job is untouched");
+
+    scratch.cleanup();
+}
+
+/// The served request surface carries the same operation, the same
+/// catalog and the same journal as the command line.
+#[test]
+fn the_served_request_surface_carries_the_same_catalog_as_the_command_line() {
+    let scratch = Scratch::new();
+    let files = library_tree(&scratch.library);
+    let mut server = LiveServer::start(&scratch.data);
+
+    let listed = server.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().expect("the tool list");
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["name"].as_str() == Some(OPERATION)),
+        "the operation is registered on the served surface"
+    );
+
+    let scanned = server.call(OPERATION, json!({
+        "action": "scan",
+        "root": scratch.library.display().to_string(),
+    }));
+    assert_eq!(scanned["scan"]["added"], 7);
+    assert_eq!(scanned["catalog"]["entries"], 7);
+    assert_eq!(
+        scanned["duplicates"]["exact"]
+            .as_array()
+            .map_or(0, Vec::len),
+        2
+    );
+
+    let saved = server.call(OPERATION, json!({
+        "action": "save",
+        "source": source(&scratch.library, "Shows/North/Season 01/North.S01E01.mkv"),
+        "destination": scratch.destination.display().to_string(),
+    }));
+    let landed = scratch.destination.join("North.S01E01.mkv");
+    assert!(landed.is_file(), "the served save landed");
+    assert_eq!(
+        read_bytes(&landed),
+        files
+            .iter()
+            .find(|(path, _)| path.ends_with("North.S01E01.mkv"))
+            .map(|(_, bytes)| bytes.clone())
+            .expect("the episode is in the library")
+    );
+    assert_eq!(saved["digest"], digest_of(&media_bytes("NORTH-E01", 3072)));
+
+    // The command line reads the very same catalog and journal the server
+    // wrote, in the very same folder.
+    let status = scratch.operation(json!({ "action": "status" }));
+    assert_eq!(status["jobs"], 4);
+    assert_eq!(status["job_states"]["committed"], 1);
+    assert_eq!(status["catalog"]["entries"], 7);
+
+    let recovered = scratch.operation(json!({ "action": "recover" }));
+    let jobs = recovered["jobs"].as_array().expect("the recovery report");
+    assert_eq!(jobs.len(), 1, "the server left exactly one job");
+    assert_eq!(jobs[0]["action"], "Confirmed");
+    assert_eq!(jobs[0]["job"], scratch.journal_records()[0]["job"]);
+
+    server.stop();
+    scratch.cleanup();
+}
+
+/// A real served process speaking the product's own request protocol.
+struct LiveServer {
+    data: PathBuf,
+    child: Child,
+    port: u16,
+    key: String,
+}
+
+impl LiveServer {
+    fn start(data: &Path) -> Self {
+        let port = free_port();
+        // The served surface only starts once the shipped settings turn MCP
+        // on, exactly as the Connections panel does.
+        let mut rows = vec!["127.0.0.1"; 11];
+        rows[9] = "true";
+        fs::write(data.join("settings"), rows.join("\n")).expect("the MCP switch is written");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env_clear()
+            .env("DISC_LIBRARY_DATA", data)
+            .env("HOME", data)
+            .arg("--serve")
+            .arg(port.to_string())
+            .current_dir(data)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the served process starts");
+        let stdout = child.stdout.as_mut().expect("the served stdout");
+        let mut lines = BufReader::new(stdout);
+        let mut banner = String::new();
+        lines.read_line(&mut banner).expect("the served banner");
+        let endpoint = banner
+            .split_whitespace()
+            .find(|word| word.contains("/mcp"))
+            .unwrap_or_else(|| panic!("the served banner names an endpoint: {banner}"))
+            .to_owned();
+        assert!(endpoint.contains("127.0.0.1"), "the endpoint is local");
+        assert!(endpoint.contains(&port.to_string()));
+        let key_path = data.join("harness-v2.key");
+        let mut key = String::new();
+        for _ in 0..200 {
+            if let Ok(text) = fs::read_to_string(&key_path) {
+                key = text.trim().to_owned();
+                if !key.is_empty() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!key.is_empty(), "the served key was written");
+        Self {
+            data: data.to_path_buf(),
+            child,
+            port,
+            key,
+        }
+    }
+
+    fn request(&self, method: &str, params: Value) -> Value {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the port answers");
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Authorization: Bearer {key}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {len}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {body}",
+            port = self.port,
+            key = self.key,
+            len = body.len(),
+        )
+        .expect("the request is written");
+        stream.flush().expect("the request is flushed");
+        let mut raw = Vec::new();
+        BufReader::new(stream)
+            .read_to_end(&mut raw)
+            .expect("the response is read");
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let split = text
+            .find("\r\n\r\n")
+            .expect("the served surface answers with a header block");
+        let head = &text[..split];
+        let body = &text[split + 4..];
+        assert!(
+            head.contains("200"),
+            "the served surface refused the request: {head}"
+        );
+        serde_json::from_str(body).expect("the response is JSON")
+    }
+
+    fn call(&self, tool: &str, input: Value) -> Value {
+        let response = self.request(
+            "tools/call",
+            json!({"name": tool, "arguments": {"input": input}}),
+        );
+        assert!(
+            response["result"]["isError"] != true,
+            "the served call was refused: {response}"
+        );
+        let content = &response["result"]["structuredContent"];
+        assert!(
+            content.is_object(),
+            "the served call reports structured content: {response}"
+        );
+        content.clone()
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(
+            self.data
+                .parent()
+                .expect("the scratch root holds the data folder"),
+        );
+    }
+}
+
+impl Drop for LiveServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port is reserved");
+    let port = listener.local_addr().expect("the port is known").port();
+    drop(listener);
+    port
+}
+
+/// The scratch folder survives until the test finishes, so a panic leaves
+/// the evidence behind for reading.
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if std::env::var_os("KEEP_LIBRARY_CATALOG_E2E").is_none() {
+            self.cleanup();
+        }
+    }
+}
+
+/// The scratch folder is created inside the system temporary directory and
+/// removed by its own drop, so no test leaves a folder behind.
+#[test]
+fn the_scratch_folder_holds_a_real_catalog_directory() {
+    let scratch = Scratch::new();
+    assert!(scratch.data.is_dir());
+    assert!(scratch.library.is_dir());
+    assert!(scratch.destination.is_dir());
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(scratch.data.join("studio.json")).unwrap())
+            .expect("the settings parse");
+    assert_eq!(
+        settings["overrides"]["library.catalog_dir"],
+        scratch.catalog_dir().display().to_string()
+    );
+    assert_eq!(settings["overrides"]["library.digest_content"], true);
+    let _ = SystemTime::now().duration_since(UNIX_EPOCH);
+    scratch.cleanup();
+}
