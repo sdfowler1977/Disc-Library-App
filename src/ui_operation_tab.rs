@@ -428,6 +428,14 @@ impl OperationPanel {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
         }
+        if self.kind == "content_match" {
+            let wanted: &[&str] = match self.action {
+                "fingerprint" => &["source:path", "record_id:text", "output:path"],
+                "compare" => &["source:path", "other:path", "sources:list:path.path", "output:path"],
+                _ => &["sources:list:path.path", "output:path"],
+            };
+            fields.retain(|field| wanted.contains(field));
+        }
         fields
     }
     fn effective_bool(&self, key: &str) -> bool {
@@ -480,13 +488,14 @@ impl OperationPanel {
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
-        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav") {
+        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav" | "content_match") {
             values.insert("action".into(), self.action.into());
         }
         if self.kind == "transport_srt" {
             values.insert("role".into(), self.role.into());
         }
-        for spec in self.visible_fields() {
+        let visible = self.visible_fields();
+        for spec in &visible {
             let mut parts = spec.split(':');
             let key = parts.next().unwrap_or("");
             let kind = parts.next().unwrap_or("text");
@@ -527,6 +536,7 @@ impl OperationPanel {
         }
         for (key, rows) in &self.rows {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
+            if !visible.iter().any(|spec| spec.split(':').next() == Some(key.as_str())) { continue; }
             if !rows.is_empty() {
                 if self.kind == "timeline_edl" && key == "sources" {
                     let mut map = serde_json::Map::new();
@@ -847,6 +857,8 @@ impl App {
                 "send"
             } else if value == "dvd_nav" {
                 "play"
+            } else if value == "content_match" {
+                "fingerprint"
             } else {
                 "render"
             };
@@ -962,6 +974,10 @@ impl App {
                 "watch_stop" => "watch_stop",
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
+                "fingerprint" => "fingerprint",
+                "compare" => "compare",
+                "group_copies" => "group_copies",
+                "group_series" => "group_series",
                 "summary" => "summary",
                 _ => return Err("Unknown action".into()),
             };
@@ -2347,5 +2363,79 @@ mod operation_tests {
             crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn content_match_operation_payloads_match_each_action() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("content-match-operation");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:content_match").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "fingerprint");
+        assert_eq!(payload.as_object().unwrap().len(), 1);
+
+        app.action("op:field:source").unwrap();
+        app.input("/media/episode-a.mp4");
+        app.action("op:field:record_id").unwrap();
+        app.input("episode-a");
+        app.action("op:field:output").unwrap();
+        app.input("/media/episode-a.json");
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "fingerprint");
+        assert_eq!(payload["source"], "/media/episode-a.mp4");
+        assert_eq!(payload["record_id"], "episode-a");
+        assert_eq!(payload["output"], "/media/episode-a.json");
+        assert!(payload.get("other").is_none());
+        assert!(payload.get("sources").is_none());
+
+        app.action("op:action:compare").unwrap();
+        app.action("op:field:other").unwrap();
+        app.input("/media/episode-a-copy.mp4");
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "compare");
+        assert_eq!(payload["source"], "/media/episode-a.mp4");
+        assert_eq!(payload["other"], "/media/episode-a-copy.mp4");
+        assert!(payload.get("record_id").is_none());
+        assert!(payload.get("sources").is_none());
+
+        app.action("op:action:group_copies").unwrap();
+        app.action("op:list:sources").unwrap();
+        for path in ["/media/episode-a.json", "/media/episode-a-copy.json"] {
+            app.action("op:cell:path").unwrap();
+            app.input(path);
+            app.action("op:row").unwrap();
+        }
+        app.action("op:row-close").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "group_copies");
+        assert_eq!(
+            payload["sources"],
+            serde_json::json!([
+                {"path": "/media/episode-a.json"},
+                {"path": "/media/episode-a-copy.json"}
+            ])
+        );
+        assert!(payload.get("source").is_none());
+        assert!(payload.get("other").is_none());
+        assert!(payload.get("record_id").is_none());
+
+        app.action("op:action:group_series").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "group_series");
+        assert_eq!(payload["sources"].as_array().unwrap().len(), 2);
+
+        app.action("op:action:fingerprint").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "fingerprint");
+        assert!(payload.get("sources").is_none());
+        app.draw(&mut canvas);
+        for action in ["fingerprint", "compare", "group_copies", "group_series"] {
+            app.action("op:action:compare").unwrap();
+            app.action(&format!("op:action:{action}")).unwrap();
+            let _ = app.operation.payload().unwrap();
+        }
     }
 }

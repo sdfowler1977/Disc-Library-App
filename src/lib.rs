@@ -1,4 +1,5 @@
 //! Caller-facing interfaces used by the desktop, command, and integration surfaces.
+pub mod content_match;
 pub mod capture_playbooks;
 pub mod transport_srt;
 pub mod hotkey_macros;
