@@ -648,6 +648,47 @@ impl AudioMasteringSurface {
         &self.request
     }
 
+    /// The arrangement name the request selects, the name the command and
+    /// the persisted store carry.
+    pub fn arrangement_name(&self) -> &'static str {
+        match self.request.target {
+            DownmixTarget::Source => "source",
+            DownmixTarget::Mono => "mono",
+            DownmixTarget::Stereo => "stereo",
+            DownmixTarget::SurroundFive => "surround_five",
+            DownmixTarget::SurroundSeven => "surround_seven",
+        }
+    }
+
+    /// The low-frequency routing name the request selects.
+    pub fn low_frequency_name(&self) -> &'static str {
+        match self.request.low_frequency {
+            LowFrequencyRouting::Drop => "drop",
+            LowFrequencyRouting::ToSurround => "to_surround",
+            LowFrequencyRouting::ToFront => "to_front",
+        }
+    }
+
+    /// Load one soundtrack file and replace the soundtrack the surface
+    /// holds; the measurement and the report belong to the old soundtrack
+    /// and are dropped with it.
+    pub fn load_wav(&mut self, path: &std::path::Path) -> R<()> {
+        let soundtrack = audio_mastering::read_wave(path)?;
+        self.soundtrack = soundtrack;
+        self.measurement = None;
+        self.report = None;
+        Ok(())
+    }
+
+    /// Write the soundtrack the last mastering pass produced into one WAV
+    /// file. Without a mastered pass there is nothing to write.
+    pub fn save_mastered_wav(&self, path: &std::path::Path) -> R<()> {
+        if self.report.is_none() {
+            return Err("Run the mastering before saving a file.".to_owned());
+        }
+        audio_mastering::write_wave(path, &self.soundtrack, audio_mastering::WaveFormat::Float32)
+    }
+
     /// The plain lines the loudness panel shows.
     pub fn measurement_lines(&self) -> Vec<String> {
         match &self.measurement {

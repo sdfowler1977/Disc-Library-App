@@ -2411,6 +2411,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "audio_loudness",
+        "EBU R128 loudness measurement and normalization of a soundtrack file (target_lufs, ceiling_db, dialogue, limit)",
+        r#"{"target_lufs":-23,"ceiling_db":-1,"dialogue":true,"limit":true}"#,
+    ),
+    (
+        "audio_mastering",
+        "Mastering EQ, loudness normalization, arrangement folding and true-peak limiting of a soundtrack file (target_lufs, ceiling_db, limit, arrangement, low_frequency, cleanup)",
+        r#"{"target_lufs":-16,"ceiling_db":-1,"limit":true,"arrangement":"source","low_frequency":"drop","cleanup":true}"#,
+    ),
+    (
+        "audio_route",
+        "Multi-bus routing of soundtrack files onto buses and stems (sources, buses)",
+        r#"{"buses":[]}"#,
+    ),
+    (
         "render_queue",
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,

@@ -360,6 +360,18 @@ fn commands_and_served_operations_share_settings_and_results() {
             json!({"source":wav,"output":dir.join("restoration.wav")}),
         ),
         (
+            "audio_loudness",
+            json!({"source":wav,"output":dir.join("loudness.wav")}),
+        ),
+        (
+            "audio_mastering",
+            json!({"source":wav,"output":dir.join("mastered.wav")}),
+        ),
+        (
+            "audio_route",
+            json!({"sources":[{"source":wav}],"buses":[{"name":"master","channels":2}],"output":dir.join("route.wav")}),
+        ),
+        (
             "time_remap",
             json!({"source":wav,"output":dir.join("remap.wav"),"speed":2}),
         ),

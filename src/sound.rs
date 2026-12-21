@@ -115,6 +115,14 @@ fn output_samples(frames: usize, channels: usize) -> Result<Vec<f32>, String> {
 /// Execute a file-backed audio workflow. `source` and `output` are WAV paths;
 /// transitions and synchronization also take `second`.
 pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
+    // The loudness, mastering and routing workflows carry their own sources
+    // and outputs; they never enter the media-operation gate.
+    match name {
+        "audio_loudness" => return audio_loudness_operation(x),
+        "audio_mastering" => return audio_mastering_operation(x),
+        "audio_route" => return audio_route_operation(x),
+        _ => {}
+    }
     if matches!(
         name,
         "studio_audio_mixer"
@@ -328,6 +336,367 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
         }
         _ => Err("Unknown audio operation".into()),
     }
+}
+
+/// EBU R128 loudness measurement and normalisation of one soundtrack file.
+///
+/// The soundtrack is measured with the gated EBU R128 engine, lifted to the
+/// target loudness — through the dialogue compressor when one is asked for —
+/// and held under the true-peak ceiling with the configured limiter timing.
+/// The report carries the measurement before and after the run.
+fn audio_loudness_operation(x: &Value) -> Result<Value, String> {
+    let input = source(x)?;
+    let target_lufs = number(x, "target_lufs", -23.0)?;
+    let ceiling_db = number(x, "ceiling_db", -1.0)?;
+    let dialogue = x.get("dialogue").and_then(Value::as_bool).unwrap_or(true);
+    let limit = x.get("limit").and_then(Value::as_bool).unwrap_or(true);
+    let attack_ms = number(x, "attack_ms", 1.0)?;
+    let release_ms = number(x, "release_ms", 60.0)?;
+    let lookahead_ms = number(x, "lookahead_ms", 5.0)?;
+    if attack_ms <= 0.0 || release_ms <= 0.0 || lookahead_ms < 0.0 {
+        return Err("Limiter timing must be positive".into());
+    }
+    let samples: Vec<f64> = input.samples.iter().copied().map(f64::from).collect();
+    let before = crate::planner::measure_soundtrack(&samples, input.channels, input.sample_rate)
+        .map_err(|e| e.to_string())?;
+    let gain_db = match before.integrated {
+        Some(loudness) => target_lufs - loudness,
+        None => 0.0,
+    };
+    let worked = if dialogue {
+        let mut compression = crate::planner::CompressionSettings::legacy_dialogue();
+        compression.makeup_db = gain_db;
+        crate::planner::compress(&samples, input.channels, input.sample_rate, &compression)
+            .map_err(|e| e.to_string())?
+    } else {
+        let linear = 10f64.powf(gain_db / 20.0);
+        samples.iter().map(|&value| value * linear).collect::<Vec<f64>>()
+    };
+    let worked = if limit {
+        let limiter = crate::planner::LimiterSettings {
+            attack_ms,
+            release_ms,
+            lookahead_ms,
+        };
+        crate::planner::limit_to_ceiling(
+            &worked,
+            input.channels,
+            input.sample_rate,
+            ceiling_db,
+            &limiter,
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        worked
+    };
+    let after = crate::planner::measure_soundtrack(&worked, input.channels, input.sample_rate)
+        .map_err(|e| e.to_string())?;
+    let output = Soundtrack::new(
+        input.sample_rate,
+        input.channels,
+        worked.iter().map(|&value| value as f32).collect(),
+    );
+    save(
+        x,
+        &output,
+        json!({
+            "target_lufs": target_lufs,
+            "measured_lufs": before.integrated,
+            "output_lufs": after.integrated,
+            "applied_gain_db": gain_db,
+            "true_peak_before_dbtp": before.true_peak,
+            "true_peak_after_dbtp": after.true_peak,
+            "dialogue": dialogue,
+            "limited": limit,
+        }),
+    )
+}
+
+/// The full mastering chain over one soundtrack file: speech clean-up
+/// equalisation, arrangement folding with low-frequency routing, loudness
+/// normalisation and true-peak limiting.
+fn audio_mastering_operation(x: &Value) -> Result<Value, String> {
+    use crate::audio_mastering::{
+        DownmixTarget, LowFrequencyRouting, MasteringRequest, SpeechCleanup,
+    };
+    let input = source(x)?;
+    let target_lufs = number(x, "target_lufs", -16.0)?;
+    let ceiling_db = number(x, "ceiling_db", -1.0)?;
+    let limit = x.get("limit").and_then(Value::as_bool).unwrap_or(true);
+    let arrangement = x.get("arrangement").and_then(Value::as_str).unwrap_or("source");
+    let low_frequency = x.get("low_frequency").and_then(Value::as_str).unwrap_or("drop");
+    let cleanup = x.get("cleanup").and_then(Value::as_bool).unwrap_or(true);
+    let target = match arrangement {
+        "source" => DownmixTarget::Source,
+        "mono" => DownmixTarget::Mono,
+        "stereo" => DownmixTarget::Stereo,
+        "surround_five" => DownmixTarget::SurroundFive,
+        "surround_seven" => DownmixTarget::SurroundSeven,
+        other => return Err(format!("Unknown arrangement {other}")),
+    };
+    let routing = match low_frequency {
+        "drop" => LowFrequencyRouting::Drop,
+        "to_surround" => LowFrequencyRouting::ToSurround,
+        "to_front" => LowFrequencyRouting::ToFront,
+        other => return Err(format!("Unknown low_frequency {other}")),
+    };
+    let cleanup_settings = if cleanup {
+        SpeechCleanup {
+            rumble_cutoff: number(x, "rumble_cutoff_hz", 40.0)?,
+            hum_frequency: number(x, "hum_frequency_hz", 50.0)?,
+            hum_harmonics: 2,
+            hum_resonance: 20.0,
+            presence_frequency: number(x, "presence_frequency_hz", 3_000.0)?,
+            presence_gain: number(x, "presence_gain_db", 2.0)?,
+            click_threshold: number(x, "click_threshold", 0.02)?,
+            gate_threshold: number(x, "gate_threshold", 0.001)?,
+            gate_ratio: number(x, "gate_ratio", 2.0)?,
+            gate_attack_ms: number(x, "gate_attack_ms", 5.0)?,
+            gate_release_ms: number(x, "gate_release_ms", 120.0)?,
+        }
+    } else {
+        SpeechCleanup::default()
+    };
+    let request = MasteringRequest {
+        target_loudness: target_lufs,
+        peak_ceiling: ceiling_db,
+        limit,
+        cleanup: cleanup_settings,
+        target,
+        low_frequency: routing,
+    };
+    let (mastered, report) =
+        crate::audio_mastering::master(&input, &request).map_err(|e| e.to_string())?;
+    save(
+        x,
+        &mastered,
+        json!({
+            "target_lufs": target_lufs,
+            "measured_lufs": report.before.integrated,
+            "output_lufs": report.after.integrated,
+            "applied_gain_db": report.gain,
+            "true_peak_before_dbtp": report.before.max_true_peak,
+            "true_peak_after_dbtp": report.after.max_true_peak,
+            "limited": report.limited,
+            "arrangement": arrangement,
+            "low_frequency": low_frequency,
+            "cleanup": cleanup,
+        }),
+    )
+}
+
+/// Multi-bus routing: every source file is a track on the desk, routed onto
+/// the buses the request names. Each bus is written as a stem and the program
+/// mix of the output buses is written as the operation's output.
+fn audio_route_operation(x: &Value) -> Result<Value, String> {
+    use crate::studio_audio_mixer::Destination;
+    let sources = x
+        .get("sources")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+        .ok_or("sources is required and must hold at least one source")?;
+    let output = field(x, "output")?.to_owned();
+    if !output.to_ascii_lowercase().ends_with(".wav") {
+        return Err("Output requires a .wav path".into());
+    }
+    if Path::new(&output).exists() {
+        return Err("Output must be a new path".into());
+    }
+    let stems_dir = x
+        .get("stems_dir")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_owned())
+        .unwrap_or_else(|| {
+            Path::new(&output)
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(|parent| parent.to_path_buf())
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
+    let mut tracks: Vec<Soundtrack> = Vec::with_capacity(sources.len());
+    for (index, item) in sources.iter().enumerate() {
+        let path = item
+            .get("source")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("sources[{index}] needs a source path"))?;
+        let track = if path.to_ascii_lowercase().ends_with(".wav") {
+            read_wave(Path::new(path)).map_err(|e| format!("sources[{index}]: {e}"))?
+        } else {
+            media_source(path)?
+                .audio
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("sources[{index}] has no audio"))?
+        };
+        if track.frames() == 0 || track.samples.iter().any(|value| !value.is_finite()) {
+            return Err(format!("sources[{index}] is empty or nonfinite"));
+        }
+        tracks.push(track);
+    }
+    let sample_rate = tracks[0].sample_rate;
+    for (index, track) in tracks.iter().enumerate().skip(1) {
+        if track.sample_rate != sample_rate {
+            return Err(format!("sources[{index}] has a different sample rate"));
+        }
+    }
+    let frames = tracks.iter().map(|track| track.frames()).max().unwrap_or(0);
+    let mut mixer = Mixer::new(sample_rate);
+    let mut bus_names: Vec<String> = Vec::new();
+    let mut output_buses = 0usize;
+    let bus_requests: Vec<&Value> = x
+        .get("buses")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().collect())
+        .unwrap_or_default();
+    if bus_requests.is_empty() {
+        mixer
+            .add_bus(BusSettings {
+                name: "master".to_owned(),
+                destination: Destination::Output,
+                channels: 2,
+                gain_db: 0.0,
+                mute: false,
+            })
+            .map_err(|e| e.to_string())?;
+        bus_names.push("master".to_owned());
+        output_buses += 1;
+    } else {
+        for (index, bus) in bus_requests.iter().enumerate() {
+            let name = bus
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_owned())
+                .unwrap_or_else(|| format!("bus-{}", index + 1));
+            let channels = bus
+                .get("channels")
+                .and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(2);
+            if !(1..=8).contains(&channels) {
+                return Err(format!("buses[{index}] channels must be between 1 and 8"));
+            }
+            let destination = match bus.get("destination").and_then(Value::as_str) {
+                None | Some("output") => Destination::Output,
+                Some("monitor") => Destination::Monitor,
+                Some(other) => {
+                    return Err(format!("buses[{index}] has an unknown destination {other}"))
+                }
+            };
+            let gain_db = bus.get("gain_db").and_then(Value::as_f64).unwrap_or(0.0);
+            let mute = bus.get("mute").and_then(Value::as_bool).unwrap_or(false);
+            if !gain_db.is_finite() || gain_db.abs() > 24.0 {
+                return Err(format!("buses[{index}] gain is outside +/- 24 dB"));
+            }
+            mixer
+                .add_bus(BusSettings {
+                    name: name.clone(),
+                    destination,
+                    channels,
+                    gain_db,
+                    mute,
+                })
+                .map_err(|e| e.to_string())?;
+            if destination == Destination::Output {
+                output_buses += 1;
+            }
+            bus_names.push(name);
+        }
+    }
+    if output_buses == 0 {
+        return Err("The routing needs at least one output bus".into());
+    }
+    for (index, track) in tracks.iter().enumerate() {
+        let item = &sources[index];
+        let bus = item
+            .get("bus")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(0);
+        if bus >= bus_names.len() {
+            return Err(format!("sources[{index}] routes to the missing bus {bus}"));
+        }
+        let gain_db = item.get("gain_db").and_then(Value::as_f64).unwrap_or(0.0);
+        let pan = item.get("pan").and_then(Value::as_f64).unwrap_or(0.0);
+        if !gain_db.is_finite() || gain_db.abs() > 24.0 {
+            return Err(format!("sources[{index}] gain is outside +/- 24 dB"));
+        }
+        if !pan.is_finite() || pan.abs() > 1.0 {
+            return Err(format!("sources[{index}] pan is outside +/- 1"));
+        }
+        let mute = item.get("mute").and_then(Value::as_bool).unwrap_or(false);
+        mixer
+            .add_track(TrackSettings {
+                name: format!("source-{}", index + 1),
+                channels: track.channels,
+                gain_db,
+                pan,
+                mute,
+                solo: false,
+                sync_offset_ms: 0.0,
+                eq: EqSettings::default(),
+                gate: None,
+                compressor: None,
+                routes: vec![Route::post_fader(bus, 0.0)],
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    // Every source is padded to the longest length so the desk mixes one
+    // block per track.
+    let blocks: Vec<Block> = tracks
+        .iter()
+        .map(|track| {
+            let mut samples = track.samples.clone();
+            samples.resize(frames * track.channels, 0.0);
+            Block::new(track.channels, samples).map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let report = mixer.mix(&blocks).map_err(|e| e.to_string())?;
+    let mut stems = Vec::with_capacity(bus_names.len());
+    for (index, name) in bus_names.iter().enumerate() {
+        let signal = &report.bus_signals[index];
+        let stem_path = if stems_dir.is_empty() {
+            format!("{name}.wav")
+        } else {
+            format!("{stems_dir}/{name}.wav")
+        };
+        // The stems are derived files: a re-run overwrites them the way a
+        // re-render overwrites a previous output, while the program mix keeps
+        // the new-path rule every file operation carries.
+        if let Some(parent) = Path::new(&stem_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        let stem = Soundtrack::new(sample_rate, signal.channels(), signal.samples().to_vec());
+        let loudness = crate::audio_mastering::measure(&stem);
+        write_wave(Path::new(&stem_path), &stem, WaveFormat::Float32)
+            .map_err(|e| e.to_string())?;
+        stems.push(json!({
+            "name": name,
+            "output": stem_path,
+            "frames": signal.frames(),
+            "channels": signal.channels(),
+            "peak": signal.peak(),
+            "loudness_lufs": loudness.integrated,
+        }));
+    }
+    let program = Soundtrack::new(sample_rate, report.output.channels(), report.output.samples().to_vec());
+    save(
+        x,
+        &program,
+        json!({
+            "source_count": tracks.len(),
+            "bus_count": bus_names.len(),
+            "output_lufs": report.output_loudness.integrated_lufs,
+            "output_limiter_reduction_db": report.output_gain_reduction_db,
+            "buses": stems,
+        }),
+    )
 }
 
 /// Optional user limits are shared by live track changes and file mixes.

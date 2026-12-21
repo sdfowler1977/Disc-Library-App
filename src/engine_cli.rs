@@ -2957,6 +2957,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        // The sound settings carry the delivery loudness, the peak ceiling
+        // and the limiter timing; they drive the loudness and mastering
+        // operations once the user has configured them.
+        "audio_loudness" | "audio_mastering" => Some("audio."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -3019,7 +3023,8 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             edit::operation(name, &x)
         }
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
-        | "time_remap" | "multicam_sync" => sound::operation(name, &x),
+        | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
+        | "audio_route" => sound::operation(name, &x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
@@ -3112,6 +3117,78 @@ pub(crate) fn save_capture_studio_widgets(
         }
     });
     persist_capture_studio_result(&result)
+}
+
+/// Save the audio mastering widget's target into the `audio_mastering`
+/// operation's persisted defaults, so the CLI and `--serve` operations master
+/// to the arrangement, low-frequency routing and target loudness the GUI
+/// holds.
+pub(crate) fn save_audio_mastering_target(
+    target_lufs: f64,
+    arrangement: &str,
+    low_frequency: &str,
+) -> R<()> {
+    let document = serde_json::json!({
+        "target_lufs": target_lufs,
+        "arrangement": arrangement,
+        "low_frequency": low_frequency,
+    });
+    let mut settings = runtime_settings()?;
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(dir.join("studio.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    settings
+        .set_user(
+            "audio_mastering",
+            crate::settings_registry::SettingValue::Text(document.to_string()),
+        )
+        .map_err(|e| e.to_string())?;
+    save_settings_store(&settings, &dir)
+}
+
+/// Read the persisted audio mastering widget target back from `studio.json`,
+/// returning the target loudness, arrangement and low-frequency routing the
+/// GUI left behind. Built-in streaming defaults when nothing was saved; an
+/// explicit failure when a saved document cannot be read.
+pub(crate) fn load_audio_mastering_target() -> R<(f64, String, String)> {
+    use crate::settings_registry::Origin;
+    let settings = runtime_settings()?;
+    let (value, origin) = settings
+        .get_with_origin("audio_mastering")
+        .map_err(|e| e.to_string())?;
+    if origin == Origin::BuiltInDefault {
+        return Ok((-16.0, "source".to_owned(), "drop".to_owned()));
+    }
+    let text = value
+        .as_text()
+        .ok_or_else(|| "studio.json: audio_mastering: expected text".to_owned())?;
+    let document: Value =
+        serde_json::from_str(text).map_err(|e| format!("studio.json: audio_mastering: {e}"))?;
+    let field = |name: &str| {
+        document
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("studio.json: audio_mastering: {name} is missing"))
+    };
+    Ok((
+        field("target_lufs")?
+            .as_f64()
+            .ok_or("studio.json: audio_mastering: target_lufs is not a number")?,
+        field("arrangement")?
+            .as_str()
+            .ok_or("studio.json: audio_mastering: arrangement is not text")?
+            .to_owned(),
+        field("low_frequency")?
+            .as_str()
+            .ok_or("studio.json: audio_mastering: low_frequency is not text")?
+            .to_owned(),
+    ))
 }
 
 /// Write the settings store to studio.json, retaining the older Studio values
