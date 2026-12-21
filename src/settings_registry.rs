@@ -2960,6 +2960,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Codec telemetry and HDR colour widgets (state, commands)",
         "{}",
     ),
+    (
+        "delivery_presets",
+        "Delivery presets and compatibility estimation (list, catalog, plan, add, replace, import, export; preset, duration_seconds, file, overrides)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3122,6 +3127,31 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Unit::Bytes,
             SettingValue::Int(value),
             Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    // The delivery presets operation: the catalog the runtime has extended
+    // and the override tokens applied to every delivery preset request. Both
+    // carry text; an empty value leaves the built-in catalog and no saved
+    // overrides in place.
+    for (key, label) in [
+        (
+            "delivery_presets.catalog",
+            "Delivery preset catalog the runtime carries (export shape)",
+        ),
+        (
+            "delivery_presets.overrides",
+            "Delivery preset override tokens applied to every request",
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
             BOTH_MODES,
             1,
         ));

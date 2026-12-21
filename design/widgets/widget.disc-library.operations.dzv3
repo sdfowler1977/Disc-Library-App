@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d3d435ac65f132be4d1c06420253629849ede13718db6456b548159df184de9e",
+  "content_digest": "sha256:7b8913efe784fcae5e74cf1c2a8514286ee7f4c513c530dd2c7e09fbece28c69",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -60,6 +60,11 @@
       "label": "Memory budget",
       "actions": ["status", "configure", "policy", "reserve", "ceiling", "load", "unload", "touch"],
       "fields": ["mode:choice:standard|performance", "ceiling_bytes:uint", "reserve_bytes:uint", "name:text", "system_bytes:uint", "accelerator_bytes:uint"]
+    },
+    "delivery_presets": {
+      "label": "Delivery presets",
+      "actions": ["list", "plan", "add", "replace", "import", "export"],
+      "fields": ["preset:text", "duration_seconds:float", "file:path", "id:text", "label:text", "target:choice:file|dvd|bluray", "container:text", "video.width:uint", "video.height:uint", "video.frame_rate:text", "video.codec:text", "video.bitrate_bps:uint", "video.gop_seconds:float", "audio.codec:text", "audio.channels:uint", "audio.sample_rate_hz:uint", "audio.bitrate_bps:uint"]
     }
   }
 }
