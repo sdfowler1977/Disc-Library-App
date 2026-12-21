@@ -4459,13 +4459,15 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             fields.extend(saved_map);
         }
     }
-    if let Some(prefix) = match name {
-        "render_queue" => Some("render."),
-        "transport_srt" => Some("srt."),
-        "time_remap" => Some("time_remap."),
-        "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
-        _ => None,
-    } {
+    let prefixes: &[&str] = match name {
+        "render_queue" => &["render."],
+        "transport_srt" => &["srt."],
+        "time_remap" => &["time_remap."],
+        "network_delivery" if delivery_action != "verify" => &["network_delivery."],
+        "detail_grain_finishing" => &["grain_dither.", "detail_reconstruct."],
+        _ => &[],
+    };
+    for prefix in prefixes {
         for descriptor in settings.descriptors() {
             let key = descriptor.key;
             let Some(field) = key.strip_prefix(prefix) else {
@@ -4568,6 +4570,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
+        "detail_grain_finishing" => detail_grain_finishing_operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
@@ -4580,6 +4583,483 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
     }
     result
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailGrainFormat {
+    Mp4,
+    Mov,
+    Mkv,
+    Png,
+    Ppm,
+}
+
+impl DetailGrainFormat {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mov => "mov",
+            Self::Mkv => "mkv",
+            Self::Png => "png",
+            Self::Ppm => "ppm",
+        }
+    }
+
+    fn is_video(self) -> bool {
+        !matches!(self, Self::Png | Self::Ppm)
+    }
+}
+
+fn detail_grain_number(x: &Value, key: &str, default: f64) -> R<f64> {
+    match x.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .ok_or_else(|| format!("Invalid {key}")),
+    }
+}
+
+fn detail_grain_uint(x: &Value, key: &str, default: u64) -> R<u64> {
+    match x.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| format!("Invalid {key}")),
+    }
+}
+
+fn detail_grain_usize(x: &Value, key: &str, default: usize) -> R<usize> {
+    let value = detail_grain_uint(x, key, default as u64)?;
+    usize::try_from(value).map_err(|_| format!("Invalid {key}"))
+}
+
+fn detail_grain_output_format(output: &Path, x: &Value) -> R<DetailGrainFormat> {
+    let extension = output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+    let parse = |name: &str| match name {
+        "mp4" => Ok(DetailGrainFormat::Mp4),
+        "mov" | "qt" | "quicktime" => Ok(DetailGrainFormat::Mov),
+        "mkv" | "matroska" => Ok(DetailGrainFormat::Mkv),
+        "png" => Ok(DetailGrainFormat::Png),
+        "ppm" => Ok(DetailGrainFormat::Ppm),
+        other => Err(format!(
+            "Unsupported output format '{other}'; use mp4, mov, mkv, png or ppm"
+        )),
+    };
+    let requested = x
+        .get("format")
+        .and_then(Value::as_str)
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty());
+    if let Some(requested) = requested.as_deref() {
+        let format = parse(requested)?;
+        if let Some(ext) = extension.as_deref() {
+            if parse(ext)? != format {
+                return Err(format!(
+                    "Output extension '.{ext}' does not match requested format '{}'",
+                    format.name()
+                ));
+            }
+        }
+        return Ok(format);
+    }
+    match extension.as_deref() {
+        None => Ok(DetailGrainFormat::Mp4),
+        Some(ext) => parse(ext),
+    }
+}
+
+fn detail_grain_sources(x: &Value) -> R<Vec<PathBuf>> {
+    let mut sources = Vec::new();
+    for key in ["source", "input", "path"] {
+        if let Some(value) = x.get(key).and_then(Value::as_str) {
+            let value = value.trim();
+            if !value.is_empty() {
+                sources.push(PathBuf::from(value));
+                break;
+            }
+        }
+    }
+    for key in ["copies", "second", "sources", "additional_sources"] {
+        match x.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(value)) => {
+                let value = value.trim();
+                if !value.is_empty() {
+                    sources.push(PathBuf::from(value));
+                }
+            }
+            Some(Value::Array(items)) => {
+                for item in items {
+                    if let Some(value) = item.as_str() {
+                        let value = value.trim();
+                        if !value.is_empty() {
+                            sources.push(PathBuf::from(value));
+                        }
+                    } else if let Some(object) = item.as_object() {
+                        let mut found = false;
+                        for name in ["source", "path", "file", "input"] {
+                            if let Some(value) = object.get(name).and_then(Value::as_str) {
+                                let value = value.trim();
+                                if !value.is_empty() {
+                                    sources.push(PathBuf::from(value));
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !found {
+                            return Err(format!("Invalid entry in {key}"));
+                        }
+                    } else {
+                        return Err(format!("Invalid entry in {key}"));
+                    }
+                }
+            }
+            Some(_) => return Err(format!("{key} must be a path or a list of paths")),
+        }
+    }
+    if sources.is_empty() {
+        return Err("Missing source".into());
+    }
+    Ok(sources)
+}
+
+fn detail_grain_decode_source(path: &Path) -> R<crate::footage::Clip> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ppm"))
+    {
+        let (width, height, rgb) =
+            crate::picture::read_ppm(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let width = width as usize;
+        let height = height as usize;
+        let expected = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(3))
+            .ok_or("Picture dimensions overflow")?;
+        if rgb.len() != expected {
+            return Err(format!("{}: PPM picture size mismatch", path.display()));
+        }
+        return Ok(crate::footage::Clip {
+            width,
+            height,
+            fps: (25, 1),
+            frames: vec![rgb],
+            audio: Vec::new(),
+        });
+    }
+    let clip =
+        crate::footage::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if clip.frames.is_empty() {
+        return Err(format!("{}: source carries no video pictures", path.display()));
+    }
+    let expected = clip
+        .width
+        .checked_mul(clip.height)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or("Picture dimensions overflow")?;
+    for (index, frame) in clip.frames.iter().enumerate() {
+        if frame.len() != expected {
+            return Err(format!(
+                "{}: picture {index} carries {} bytes, expected {expected}",
+                path.display(),
+                frame.len()
+            ));
+        }
+    }
+    Ok(clip)
+}
+
+fn detail_grain_write_new(path: &Path, bytes: &[u8]) -> R<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| error.to_string())?;
+    file.write_all(bytes).map_err(|error| error.to_string())
+}
+
+fn detail_grain_write_container(
+    output: &Path,
+    format: DetailGrainFormat,
+    width: usize,
+    height: usize,
+    fps: (u32, u32),
+    bitrate_kbps: u32,
+    frames: &[Vec<u8>],
+) -> R<()> {
+    let container = match format {
+        DetailGrainFormat::Mp4 => crate::container_recording::RecordingContainer::Mp4,
+        DetailGrainFormat::Mov => crate::container_recording::RecordingContainer::QuickTime,
+        DetailGrainFormat::Mkv => crate::container_recording::RecordingContainer::Matroska,
+        DetailGrainFormat::Png | DetailGrainFormat::Ppm => {
+            return Err("Container output requested for a still format".into())
+        }
+    };
+    let options = crate::container_recording::ContainerEncodeOptions::basic_default(
+        container,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        None,
+    );
+    let mut sink = crate::container_recording::ContainerMediaSink::create(output, options)?;
+    for rgb in frames {
+        let mut bgra = Vec::with_capacity(width * height * 4);
+        for pixel in rgb.chunks_exact(3) {
+            bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        }
+        sink.push_bgra(&bgra)?;
+    }
+    sink.finish()
+}
+
+fn detail_grain_finishing_operation(x: &Value) -> R<Value> {
+    let sources = detail_grain_sources(x)?;
+    let output = x
+        .get("output")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or("Missing output")?;
+    let output = PathBuf::from(output);
+    let format = detail_grain_output_format(&output, x)?;
+    if output.exists() {
+        return Err("The output already exists".into());
+    }
+    if sources.len() < 2 {
+        return Err(format!(
+            "Detail reconstruction needs at least two copies of the recording, {} were given",
+            sources.len()
+        ));
+    }
+    let bitrate_kbps = detail_grain_uint(x, "bitrate_kbps", 8000)?;
+    if bitrate_kbps == 0 || bitrate_kbps > u64::from(u32::MAX) {
+        return Err("Invalid bitrate_kbps".into());
+    }
+    let bitrate_kbps = bitrate_kbps as u32;
+
+    let mut detail = crate::detail_reconstruct::Settings::default();
+    detail.block_size = detail_grain_usize(x, "block_size", detail.block_size)?;
+    detail.search_radius = detail_grain_usize(x, "search_radius", detail.search_radius)?;
+    detail.outlier_sigma = detail_grain_number(x, "outlier_sigma", detail.outlier_sigma)?;
+    detail.motion_threshold =
+        detail_grain_number(x, "motion_threshold", detail.motion_threshold)?;
+    detail.min_frames = detail_grain_usize(x, "min_frames", detail.min_frames)?;
+    detail.workers = detail_grain_usize(x, "workers", detail.workers)?;
+    if detail.block_size == 0 {
+        return Err("block_size must be larger than zero".into());
+    }
+
+    let mut finishing = crate::grain_dither::Settings::default();
+    finishing.deband.max_step =
+        detail_grain_number(x, "deband_max_step", finishing.deband.max_step)?;
+    finishing.deband.strength =
+        detail_grain_number(x, "deband_strength", finishing.deband.strength)?;
+    finishing.deband.iterations =
+        detail_grain_usize(x, "deband_iterations", finishing.deband.iterations)?;
+    finishing.grain.amplitude =
+        detail_grain_number(x, "grain_amplitude", finishing.grain.amplitude)?;
+    finishing.grain.seed = detail_grain_uint(x, "grain_seed", finishing.grain.seed)?;
+    finishing.grain.chroma_scale =
+        detail_grain_number(x, "grain_chroma_scale", finishing.grain.chroma_scale)?;
+    finishing.dither.matrix_side =
+        detail_grain_usize(x, "dither_matrix_side", finishing.dither.matrix_side)?;
+    finishing.dither.phase_x =
+        detail_grain_usize(x, "dither_phase_x", finishing.dither.phase_x)?;
+    finishing.dither.phase_y =
+        detail_grain_usize(x, "dither_phase_y", finishing.dither.phase_y)?;
+
+    let mut clips = Vec::with_capacity(sources.len());
+    for source in &sources {
+        clips.push(detail_grain_decode_source(source)?);
+    }
+    let width = clips[0].width;
+    let height = clips[0].height;
+    if width == 0 || height == 0 {
+        return Err("Source carries no video pictures".into());
+    }
+    if width % 2 != 0 || height % 2 != 0 {
+        return Err("Detail and grain finishing needs even picture dimensions".into());
+    }
+    if format.is_video() && (width < 16 || height < 16) {
+        return Err("H.264 video output needs even picture dimensions of at least 16 pixels".into());
+    }
+    let mut frame_count = usize::MAX;
+    for (index, clip) in clips.iter().enumerate() {
+        if clip.width != width || clip.height != height {
+            return Err(format!(
+                "Copy {} is {} by {} and the anchor is {width} by {height}",
+                index, clip.width, clip.height
+            ));
+        }
+        if clip.frames.is_empty() {
+            return Err(format!("Copy {index} carries no video pictures"));
+        }
+        frame_count = frame_count.min(clip.frames.len());
+    }
+    if !format.is_video() && frame_count != 1 {
+        return Err(format!(
+            "PNG and PPM write one picture; the sources carry {frame_count} frames"
+        ));
+    }
+    let fps = if clips[0].fps.0 == 0 || clips[0].fps.1 == 0 {
+        (25, 1)
+    } else {
+        clips[0].fps
+    };
+
+    let mut output_frames = Vec::with_capacity(frame_count);
+    let mut changed_luma_samples = 0usize;
+    let mut detail_changed_pixels = 0usize;
+    let mut fallback_pixels = 0usize;
+    let mut rejected_samples = 0usize;
+    let mut envelope_violations = 0usize;
+    let mut anchor_index = 0usize;
+    let mut psnr_db = 0.0f64;
+    for frame_index in 0..frame_count {
+        let mut planes = Vec::with_capacity(clips.len());
+        let mut anchor_chroma: Option<(Vec<u8>, Vec<u8>)> = None;
+        for (copy_index, clip) in clips.iter().enumerate() {
+            let (luma, cb, cr) = crate::media_pipeline::color::rgb24_to_yuv420p(
+                &clip.frames[frame_index],
+                width,
+                height,
+            )?;
+            planes.push(crate::detail_reconstruct::Plane::from_u8(
+                width, height, &luma,
+            )?);
+            if copy_index == 0 {
+                anchor_chroma = Some((cb, cr));
+            }
+        }
+        let reconstruction = crate::detail_reconstruct::reconstruct(&planes, &detail)?;
+        let reconstructed_luma: Vec<u8> = reconstruction
+            .plane
+            .samples
+            .iter()
+            .map(|&sample| (((u32::from(sample) + 128) / u32::from(crate::detail_reconstruct::LIFT)).min(255)) as u8)
+            .collect();
+        let (cb, cr) = anchor_chroma.ok_or("The anchor frame carries no colour planes")?;
+        let picture = crate::grain_dither::Yuv::new(
+            crate::grain_dither::Plane::new(width, height, reconstructed_luma.clone()),
+            crate::grain_dither::Plane::new(width / 2, height / 2, cb),
+            crate::grain_dither::Plane::new(width / 2, height / 2, cr),
+        );
+        let mut frame_settings = finishing.clone();
+        frame_settings.grain.seed = frame_settings.grain.seed.wrapping_add(frame_index as u64);
+        let finished = crate::grain_dither::process(&picture, &frame_settings)?;
+        changed_luma_samples += finished
+            .luma
+            .samples
+            .iter()
+            .zip(&reconstructed_luma)
+            .filter(|(left, right)| left != right)
+            .count();
+        let rgb = crate::media_pipeline::color::yuv420p_to_rgb24(
+            &finished.luma.samples,
+            &finished.cb.samples,
+            &finished.cr.samples,
+            width,
+            height,
+        )?;
+        output_frames.push(rgb);
+        detail_changed_pixels += reconstruction.fidelity.changed_pixels;
+        fallback_pixels += reconstruction.fallback_pixels;
+        rejected_samples += reconstruction.rejected_samples;
+        envelope_violations += reconstruction.fidelity.envelope_violations;
+        anchor_index = reconstruction.anchor;
+        if reconstruction.fidelity.psnr_db.is_finite() {
+            psnr_db = reconstruction.fidelity.psnr_db;
+        }
+    }
+
+    let writing = match format {
+        DetailGrainFormat::Png => {
+            let pixels: Vec<u32> = output_frames[0]
+                .chunks_exact(3)
+                .map(|pixel| {
+                    (u32::from(pixel[0]) << 16)
+                        | (u32::from(pixel[1]) << 8)
+                        | u32::from(pixel[2])
+                })
+                .collect();
+            let bytes = crate::snapshot_png::encode(width, height, &pixels, &[]);
+            detail_grain_write_new(&output, &bytes)
+        }
+        DetailGrainFormat::Ppm => crate::picture::write_ppm(
+            &output,
+            u32::try_from(width).map_err(|_| "Picture width exceeds PPM range")?,
+            u32::try_from(height).map_err(|_| "Picture height exceeds PPM range")?,
+            &output_frames[0],
+        ),
+        DetailGrainFormat::Mp4 if output.extension().is_some() => {
+            let clip = crate::footage::Clip {
+                width,
+                height,
+                fps,
+                frames: output_frames,
+                audio: clips[0].audio.clone(),
+            };
+            crate::footage::write_with_tags(
+                &output,
+                &clip,
+                bitrate_kbps,
+                &crate::media_pipeline::types::MediaTags::default(),
+            )
+        }
+        DetailGrainFormat::Mp4 | DetailGrainFormat::Mov | DetailGrainFormat::Mkv => {
+            detail_grain_write_container(
+                &output,
+                format,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                &output_frames,
+            )
+        }
+    };
+    if let Err(error) = writing {
+        let _ = std::fs::remove_file(&output);
+        return Err(error);
+    }
+
+    Ok(json!({
+        "output": output.display().to_string(),
+        "format": format.name(),
+        "container": format.name(),
+        "width": width,
+        "height": height,
+        "frames": frame_count,
+        "copies": sources.len(),
+        "fps": [fps.0, fps.1],
+        "bitrate_kbps": bitrate_kbps,
+        "detail_reconstruction": {
+            "copies": sources.len(),
+            "frames": frame_count,
+            "anchor": anchor_index,
+            "changed_pixels": detail_changed_pixels,
+            "fallback_pixels": fallback_pixels,
+            "rejected_samples": rejected_samples,
+            "envelope_violations": envelope_violations,
+            "psnr_db": psnr_db,
+        },
+        "grain_dither": {
+            "frames": frame_count,
+            "changed_luma_samples": changed_luma_samples,
+            "grain_amplitude": finishing.grain.amplitude,
+            "grain_seed": finishing.grain.seed,
+            "dither_matrix_side": finishing.dither.matrix_side,
+        },
+    }))
 }
 
 /// Write the state a widget operation left behind into the settings store,

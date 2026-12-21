@@ -2960,6 +2960,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Codec telemetry and HDR colour widgets (state, commands)",
         "{}",
     ),
+    (
+        "detail_grain_finishing",
+        "Multi-copy detail reconstruction with deband, dither and film grain finishing (source, copies, output, bitrate_kbps)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3122,6 +3127,47 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Unit::Bytes,
             SettingValue::Int(value),
             Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value, rule) in [
+        ("grain_dither.deband_iterations", "Deband smoothing passes", 2, Rule::Positive),
+        ("grain_dither.grain_seed", "Film grain seed", 2654435769, Rule::NonNegative),
+        ("grain_dither.dither_matrix_side", "Dither matrix side in pixels", 16, Rule::Positive),
+        ("grain_dither.dither_phase_x", "Dither matrix horizontal phase", 0, Rule::NonNegative),
+        ("grain_dither.dither_phase_y", "Dither matrix vertical phase", 0, Rule::NonNegative),
+        ("detail_reconstruct.block_size", "Detail reconstruction block size in pixels", 16, Rule::Positive),
+        ("detail_reconstruct.search_radius", "Detail reconstruction search radius in pixels", 3, Rule::NonNegative),
+        ("detail_reconstruct.min_frames", "Detail reconstruction minimum agreeing copies", 2, Rule::Positive),
+        ("detail_reconstruct.workers", "Detail reconstruction worker count (zero for automatic)", 0, Rule::NonNegative),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value, rule) in [
+        ("grain_dither.deband_max_step", "Deband maximum smoothing step", 3.0, Rule::Positive),
+        ("grain_dither.deband_strength", "Deband blend strength", 1.0, Rule::Fraction),
+        ("grain_dither.grain_amplitude", "Film grain amplitude in code values", 2.0, Rule::NonNegative),
+        ("grain_dither.grain_chroma_scale", "Film grain chroma scale", 0.5, Rule::Fraction),
+        ("detail_reconstruct.outlier_sigma", "Detail reconstruction outlier rejection sigma", 3.0, Rule::Positive),
+        ("detail_reconstruct.motion_threshold", "Detail reconstruction motion threshold", 0.75, Rule::NonNegative),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Float,
+            Unit::None,
+            SettingValue::Float(value),
+            rule,
             BOTH_MODES,
             1,
         ));
@@ -3770,6 +3816,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("upscale.")
         || key.starts_with("restore.")
         || key.starts_with("denoise_grain")
+        || key.starts_with("grain_dither.")
+        || key.starts_with("detail_reconstruct.")
         || key.starts_with("enc.")
         || key.starts_with("render.")
         || key.starts_with("daemon.")
