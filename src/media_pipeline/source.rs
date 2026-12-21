@@ -67,8 +67,10 @@ impl Default for Info {
 /// The four character code of a video codec.
 pub const VIDEO_MPEG2: u32 = 0x0000_3231; // '12M2' reversed for the file order
 pub const VIDEO_H264: u32 = 0x3436_3248; // 'H264'
+pub const VIDEO_VP8: u32 = 0x3038_5056; // 'VP80'
 pub const AUDIO_AAC: u32 = 0x0000_1610;
 pub const AUDIO_AC3: u32 = 0x0000_0AC3;
+pub const AUDIO_VORBIS: u32 = 0x5342_5256; // 'VRBS'
 
 // The codes of the older codecs the library still holds. Each one is written
 // the same way as the codes above, so the little-endian bytes of the number
@@ -93,6 +95,7 @@ pub const VIDEO_INDEO: u32 = 0x3233_5649; // 'IV32'
 pub fn codec_name(code: u32) -> &'static str {
     match code {
         VIDEO_H264 => "h264",
+        VIDEO_VP8 => "vp8",
         VIDEO_MPEG2 => "mpeg2video",
         VIDEO_MPEG1 => "mpeg1video",
         VIDEO_BINK => "bink",
@@ -108,6 +111,7 @@ pub fn codec_name(code: u32) -> &'static str {
         VIDEO_INDEO => "iv32",
         AUDIO_AAC => "aac",
         AUDIO_AC3 => "ac3",
+        AUDIO_VORBIS => "vorbis",
         _ => "",
     }
 }

@@ -3,8 +3,7 @@
 //! that runs beside them, the camera the program hands pictures to, the keys
 //! that drive them and the numbers the program reports.
 
-#[path = "../src/streaming_outputs.rs"]
-mod streaming_outputs;
+use disc_library::streaming_outputs;
 
 use std::sync::{Arc, Mutex};
 

@@ -11,13 +11,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::profile::Colour;
-use super::source::{AUDIO_AAC, AUDIO_AC3, VIDEO_H264, VIDEO_MPEG2, Info};
+use super::source::{AUDIO_AAC, AUDIO_AC3, AUDIO_VORBIS, VIDEO_H264, VIDEO_MPEG2, VIDEO_VP8, Info};
 
 type R<T> = Result<T, String>;
 
 /// The Matroska file name of the video codec of a track.
 const MKV_VIDEO_H264: &[u8] = b"V_MPEG4/ISO/AVC";
 const MKV_VIDEO_MPEG2: &[u8] = b"V_MPEG2";
+const MKV_VIDEO_VP8: &[u8] = b"V_VP8";
 
 /// A file that is read a piece at a time.
 struct Reader {
@@ -572,6 +573,8 @@ fn read_matroska_track(
                 VIDEO_H264
             } else if codec.starts_with(MKV_VIDEO_MPEG2) {
                 VIDEO_MPEG2
+            } else if codec == MKV_VIDEO_VP8 {
+                VIDEO_VP8
             } else {
                 0
             };
@@ -581,6 +584,8 @@ fn read_matroska_track(
                 AUDIO_AC3
             } else if codec == b"A_AAC" || codec == b"A_AAC/MPEG4/LC" {
                 AUDIO_AAC
+            } else if codec == b"A_VORBIS" {
+                AUDIO_VORBIS
             } else {
                 0
             };

@@ -1353,10 +1353,12 @@ pub struct JobOutcome {
     pub bytes: u64,
 }
 
-/// The handlers the pool runs, one for each preset name.
+/// The handlers the pool runs, one for each preset name, with an optional
+/// fallback handler for custom named presets.
 #[derive(Clone, Default)]
 pub struct HandlerRegistry {
     handlers: BTreeMap<String, Arc<dyn JobHandler>>,
+    default_handler: Option<Arc<dyn JobHandler>>,
 }
 
 impl HandlerRegistry {
@@ -1364,6 +1366,7 @@ impl HandlerRegistry {
     pub fn new() -> Self {
         Self {
             handlers: BTreeMap::new(),
+            default_handler: None,
         }
     }
 
@@ -1372,9 +1375,22 @@ impl HandlerRegistry {
         self.handlers.insert(preset.to_owned(), handler);
     }
 
-    /// The handler for one preset.
+    /// Set a fallback handler used when a preset name has no exact match.
+    pub fn set_default(&mut self, handler: Arc<dyn JobHandler>) {
+        self.default_handler = Some(handler);
+    }
+
+    /// The handler registered explicitly for one preset.
     pub fn get(&self, preset: &str) -> Option<Arc<dyn JobHandler>> {
         self.handlers.get(preset).cloned()
+    }
+
+    /// Resolve the handler for a preset, falling back to the default handler.
+    pub fn resolve(&self, preset: &str) -> Option<Arc<dyn JobHandler>> {
+        self.handlers
+            .get(preset)
+            .cloned()
+            .or_else(|| self.default_handler.clone())
     }
 
     /// The names of the presets the registry carries a handler for.
@@ -1486,10 +1502,24 @@ impl RenderExecutor {
         self.workers.len()
     }
 
+    /// True while workers are spawned and the pool has not been told to stop.
+    pub fn is_running(&self) -> bool {
+        !self.workers.is_empty() && !lock(&self.shared.state).stopping
+    }
+
+    /// Current concurrency and retry policy in force.
+    pub fn policy(&self) -> RenderPolicy {
+        lock(&self.queue).policy().clone()
+    }
+
     /// Start the workers: one for every slot the policy allows.
     pub fn start(&mut self) -> Result<(), String> {
         if !self.workers.is_empty() {
             return Ok(());
+        }
+        {
+            let mut state = lock(&self.shared.state);
+            state.stopping = false;
         }
         let count = {
             let queue = lock(&self.queue);
@@ -1506,27 +1536,48 @@ impl RenderExecutor {
                 .map_err(|error| format!("start the render worker {index}: {error}"))?;
             self.workers.push(handle);
         }
+        self.shared.ready.notify_all();
         Ok(())
     }
 
-    /// Add one render job to the queue the pool runs.
+    /// Add one render job to the queue the pool runs and wake workers immediately.
     pub fn enqueue(
         &self,
         source: &Path,
         preset: RenderPreset,
         priority: i32,
     ) -> Result<u64, String> {
-        lock(&self.queue).enqueue(source, preset, priority)
+        let id = lock(&self.queue).enqueue(source, preset, priority)?;
+        self.shared.ready.notify_all();
+        Ok(id)
     }
 
-    /// Add every selected output profile for each newly settled source.
+    /// Fan one source out to every preset and wake workers immediately.
+    pub fn enqueue_fanout(
+        &self,
+        source: &Path,
+        presets: &[RenderPreset],
+        priority: i32,
+    ) -> Result<Vec<u64>, String> {
+        let ids = lock(&self.queue).enqueue_fanout(source, presets, priority)?;
+        if !ids.is_empty() {
+            self.shared.ready.notify_all();
+        }
+        Ok(ids)
+    }
+
+    /// Add every selected output profile for each newly settled source and wake workers.
     pub fn ingest_settled(
         &self,
         sources: &[PathBuf],
         presets: &[RenderPreset],
         priority: i32,
     ) -> Result<Vec<u64>, String> {
-        lock(&self.queue).ingest_settled(sources, presets, priority)
+        let ids = lock(&self.queue).ingest_settled(sources, presets, priority)?;
+        if !ids.is_empty() {
+            self.shared.ready.notify_all();
+        }
+        Ok(ids)
     }
 
     /// Current depth and measurements from the same state as dispatch.
@@ -1799,7 +1850,7 @@ fn run_job(
         queue: Arc::clone(queue),
         id,
     };
-    let handler = lock(handlers).get(&job.preset.name);
+    let handler = lock(handlers).resolve(&job.preset.name);
     let started = Instant::now();
     let outcome = match handler {
         Some(handler) => handler.run(&job, &context),
@@ -1900,12 +1951,19 @@ pub fn cancel_path(checkpoint: &Path, id: u64) -> PathBuf {
 /// The manifest records media types and output measurements without source
 /// or destination file names.
 pub fn manifest_text(job: &RenderJob, output_path: &Path, output: &[u8], frames: usize) -> String {
+    let ext = output_path
+        .extension()
+        .and_then(|part| part.to_str())
+        .unwrap_or("unknown");
+    let is_audio = job.preset.name == "audio"
+        || ext.eq_ignore_ascii_case("wav")
+        || ext.eq_ignore_ascii_case("flac");
     json!({
         "job": job.id,
         "preset": job.preset.name,
         "source": job.source.extension().and_then(|part| part.to_str()).unwrap_or("unknown"),
-        "output": output_path.extension().and_then(|part| part.to_str()).unwrap_or("unknown"),
-        (if job.preset.name == "audio" { "audio_frames" } else { "video_frames" }): frames,
+        "output": ext,
+        (if is_audio { "audio_frames" } else { "video_frames" }): frames,
         "output_bytes": output.len(),
         "output_sha256": digest_hex(output),
     })

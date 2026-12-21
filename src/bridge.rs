@@ -1465,6 +1465,52 @@ impl App for Desktop {
  tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n"),
  tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize")
  ];
+        for (name, description, spec) in [
+            (
+                "transport_start",
+                "Start a managed reliable UDP transport session (caller, listener, or rendezvous) with full TransportConfig.",
+                "role?:caller|listener|rendezvous bind? peer? session_id? latency_ms?:n mtu?:n fec_rows?:n fec_cols?:n overhead_percent?:n window_packets?:n late_drop?:b timeout_ms?:n passphrase? source? output? payload? payload_base64? beacon_addr? wait_connected?:b",
+            ),
+            (
+                "transport_stop",
+                "Stop one or all managed UDP transport sessions cleanly and return final delivery metrics.",
+                "session_id? all?:b",
+            ),
+            (
+                "transport_status",
+                "Inspect live state, endpoints, configuration, received messages, and metrics of a managed UDP transport session.",
+                "session_id?",
+            ),
+            (
+                "render_queue_enqueue",
+                "Enqueue a media render job or multi-preset fan-out into the render queue.",
+                "source output? container? profile? preset? height?:n bitrate_kbps?:n priority?:n workers?:n max_attempts?:n base_ms?:n factor?:n max_delay_ms?:n",
+            ),
+            (
+                "render_queue_status",
+                "Inspect live parallel render worker pool state, watch folder status, queue telemetry, and job progress.",
+                "id?:n workers?:n",
+            ),
+            (
+                "render_queue_start",
+                "Start the parallel render worker pool sized from RenderPolicy and dispatch queued jobs.",
+                "workers?:n max_attempts?:n base_ms?:n factor?:n max_delay_ms?:n",
+            ),
+            (
+                "render_queue_stop",
+                "Stop the parallel render worker pool and any active watch-folder scanner cleanly.",
+                "",
+            ),
+            (
+                "render_queue_watch",
+                "Start, inspect, or stop continuous watch-folder scanning and automatic rendering.",
+                "directory? action? stop?:b status?:b container? output_suffix? settle_ms?:n poll_ms?:n workers?:n max_attempts?:n base_ms?:n factor?:n max_delay_ms?:n height?:n bitrate_kbps?:n priority?:n",
+            ),
+        ] {
+            let mut entry = tool(name, description, spec);
+            entry["inputSchema"]["additionalProperties"] = json!(true);
+            tools.push(entry);
+        }
         let choices = V::Array(device_ids());
         for entry in &mut tools {
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
@@ -1560,6 +1606,68 @@ impl App for Desktop {
             .clone()
             .unwrap_or_else(Config::load);
         match k {
+            "transport_start" => {
+                let raw = match x.get("input") {
+                    Some(V::String(text)) => text.clone(),
+                    Some(V::Object(_)) => x["input"].to_string(),
+                    _ => x.to_string(),
+                };
+                let merged = crate::engine_cli::operation_input("transport_srt", &raw, false)?;
+                crate::stream::start_session(&merged)
+            }
+            "transport_stop" => {
+                let payload = match x.get("input") {
+                    Some(V::String(text)) => serde_json::from_str::<V>(text).map_err(|e| e.to_string())?,
+                    Some(V::Object(_)) => x["input"].clone(),
+                    _ => x.clone(),
+                };
+                crate::stream::stop_session(&payload)
+            }
+            "transport_status" => {
+                let payload = match x.get("input") {
+                    Some(V::String(text)) => serde_json::from_str::<V>(text).map_err(|e| e.to_string())?,
+                    Some(V::Object(_)) => x["input"].clone(),
+                    _ => x.clone(),
+                };
+                crate::stream::status_session(&payload)
+            }
+            "render_queue_enqueue" => {
+                let raw = match x.get("input") {
+                    Some(V::String(text)) => text.clone(),
+                    Some(V::Object(_)) => x["input"].to_string(),
+                    _ => x.to_string(),
+                };
+                let merged = crate::engine_cli::operation_input("render_queue", &raw, false)?;
+                crate::render::enqueue_job(&merged)
+            }
+            "render_queue_status" => {
+                let raw = match x.get("input") {
+                    Some(V::String(text)) => text.clone(),
+                    Some(V::Object(_)) => x["input"].to_string(),
+                    _ => x.to_string(),
+                };
+                let merged = crate::engine_cli::operation_input("render_queue", &raw, false)?;
+                crate::render::service_status(&merged)
+            }
+            "render_queue_start" => {
+                let raw = match x.get("input") {
+                    Some(V::String(text)) => text.clone(),
+                    Some(V::Object(_)) => x["input"].to_string(),
+                    _ => x.to_string(),
+                };
+                let merged = crate::engine_cli::operation_input("render_queue", &raw, false)?;
+                crate::render::start_service(&merged)
+            }
+            "render_queue_stop" => Ok(crate::render::stop_service()),
+            "render_queue_watch" => {
+                let raw = match x.get("input") {
+                    Some(V::String(text)) => text.clone(),
+                    Some(V::Object(_)) => x["input"].to_string(),
+                    _ => x.to_string(),
+                };
+                let merged = crate::engine_cli::operation_input("render_queue", &raw, false)?;
+                crate::render::watch_control(&merged)
+            }
             "accelerator.probe" | "accelerator.select" | "accelerator.bench" => crate::frame_bench::rpc(k, x),
             "denoise_grain.process" => denoise_frame(x),
             "disc_programs"=>{

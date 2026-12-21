@@ -34,7 +34,15 @@ use crate::scene_qc::{Borders, Finding, Picture, Review, ReviewFacts, SceneAdvis
 pub fn render_lines(response: &serde_json::Value) -> Vec<String> {
     let queue = response.get("queue").unwrap_or(&serde_json::Value::Null);
     let depth = queue.get("depth").and_then(serde_json::Value::as_u64).unwrap_or(0);
-    let mut lines = vec![format!("Render queue: {depth} active")];
+    let mut header = format!("Render queue: {depth} active");
+    if response.get("running").and_then(serde_json::Value::as_bool) == Some(true) {
+        let workers = response
+            .get("workers")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        header.push_str(&format!("  ·  pool running ({workers} workers)"));
+    }
+    let mut lines = vec![header];
     if let Some(rate) = queue.get("throughput_per_hour").and_then(serde_json::Value::as_f64) {
         lines.push(format!("Measured throughput: {rate:.1} jobs per hour"));
     }
@@ -47,7 +55,9 @@ pub fn render_lines(response: &serde_json::Value) -> Vec<String> {
         let state = job.get("state").and_then(serde_json::Value::as_str).unwrap_or("unknown");
         let progress = job.get("progress").and_then(serde_json::Value::as_f64);
         let output = job.get("output").and_then(serde_json::Value::as_str).unwrap_or("");
+        let container = job.get("container").and_then(serde_json::Value::as_str).unwrap_or("");
         let mut line = format!("{id}: {state}");
+        if !container.is_empty() { line.push_str(&format!(" [{container}]")); }
         if let Some(progress) = progress { line.push_str(&format!(" {:.0}%", progress * 100.0)); }
         if !output.is_empty() { line.push_str(&format!(" → {output}")); }
         if let Some(error) = job.get("error").and_then(serde_json::Value::as_str) {

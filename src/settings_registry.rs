@@ -2436,6 +2436,36 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Rule::Positive,
         ),
         (
+            "render.max_attempts",
+            "Render retry attempts (zero for unlimited)",
+            3,
+            Rule::NonNegative,
+        ),
+        (
+            "render.base_ms",
+            "Render retry base delay in milliseconds",
+            30000,
+            Rule::NonNegative,
+        ),
+        (
+            "render.factor",
+            "Render retry backoff factor",
+            2,
+            Rule::NonNegative,
+        ),
+        (
+            "render.max_delay_ms",
+            "Render retry delay ceiling in milliseconds (zero for unbounded)",
+            0,
+            Rule::NonNegative,
+        ),
+        (
+            "render.poll_ms",
+            "Watch folder scan interval in milliseconds",
+            500,
+            Rule::Positive,
+        ),
+        (
             "srt.latency_ms",
             "Transfer latency in milliseconds",
             200,
@@ -2454,6 +2484,24 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             30000,
             Rule::Positive,
         ),
+        (
+            "srt.fec_rows",
+            "Forward error correction matrix rows",
+            2,
+            Rule::Positive,
+        ),
+        (
+            "srt.fec_cols",
+            "Forward error correction matrix columns",
+            2,
+            Rule::Positive,
+        ),
+        (
+            "srt.overhead_percent",
+            "Transport bandwidth overhead percentage",
+            0,
+            Rule::NonNegative,
+        ),
     ] {
         entries.push(descriptor(
             key,
@@ -2466,15 +2514,43 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    entries.push(descriptor(
+        "srt.late_drop",
+        "Drop packets that miss the latency window",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
     for (key, label, rule) in [
         ("srt.passphrase_file", "Stream passphrase file", Rule::Text),
         ("srt.bind", "Local socket address", Rule::Text),
         ("srt.peer", "Remote socket address", Rule::Text),
+        ("srt.beacon_addr", "Discovery beacon target address", Rule::Text),
         (
             "srt.role",
             "Connection role",
             Rule::Choice(&["", "caller", "listener", "rendezvous"]),
         ),
+        (
+            "render.container",
+            "Default render container (empty to infer from output)",
+            Rule::Choice(&[
+                "",
+                "mp4",
+                "hybrid_mp4",
+                "mkv",
+                "mov",
+                "webm",
+                "ts",
+                "m2ts",
+                "flac",
+                "wav",
+            ]),
+        ),
+        ("render.profile", "Default delivery profile", Rule::Text),
     ] {
         entries.push(descriptor(
             key,

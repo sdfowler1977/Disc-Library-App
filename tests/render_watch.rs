@@ -35,7 +35,7 @@ fn watch_rejects_invalid_profiles_before_entering_service() {
     fs::create_dir_all(&home).unwrap();
     for request in [
         json!({"directory":home.clone(),"workers":0,"presets":[{"name":"audio","output_suffix":".wav"}]}),
-        json!({"directory":home.clone(),"workers":1,"presets":[{"name":"video","output_suffix":".mkv"}]}),
+        json!({"directory":home.clone(),"workers":1,"presets":[{"name":"video","output_suffix":".xyz"}]}),
     ] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
             .env("DISC_LIBRARY_DATA", &home)

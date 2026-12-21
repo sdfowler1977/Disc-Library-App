@@ -32,14 +32,14 @@
     "studio_status": {"label":"Studio status","fields":["track_offset:uint"]},
     "transport_srt": {
       "label": "SRT transport",
-      "actions": ["send", "receive", "listen", "live-send", "live-receive"],
+      "actions": ["send", "receive", "listen", "live-send", "live-receive", "start", "stop", "status", "discover"],
       "roles": ["caller", "listener", "rendezvous"],
-      "fields": ["source:path", "output:path", "peer:text", "bind:text", "passphrase:secret", "timeout_ms:uint", "latency_ms:uint", "mtu:uint", "window_packets:uint", "count:uint", "packets:list:kind.uint|pts_ms.uint|payload_base64.text"]
+      "fields": ["source:path", "output:path", "peer:text", "bind:text", "passphrase:secret", "timeout_ms:uint", "latency_ms:uint", "mtu:uint", "fec_rows:uint", "fec_cols:uint", "overhead_percent:uint", "late_drop:bool", "window_packets:uint", "beacon_addr:text", "session_id:text", "payload:text", "count:uint", "packets:list:kind.uint|pts_ms.uint|payload_base64.text"]
     },
     "render_queue": {
       "label": "Render queue",
-      "actions": ["render", "submit", "run", "status", "cancel", "list", "watch_start", "watch_status", "watch_stop"],
-      "fields": ["source:path", "output:path", "id:uint", "workers:uint", "bitrate_kbps:uint", "height:uint", "max_attempts:uint", "base_ms:uint", "factor:uint", "max_delay_ms:uint", "directory:path", "settle_ms:uint", "poll_ms:uint", "retries:uint", "priority:int", "preset:choice:video|audio","presets:list:name.text|output_suffix.text", "ignore_suffixes:text"]
+      "actions": ["render", "submit", "run", "start", "stop", "status", "cancel", "list", "watch_start", "watch_status", "watch_stop"],
+      "fields": ["source:path", "output:path", "container:choice:mp4|hybrid_mp4|mkv|mov|webm|ts|m2ts|flac|wav", "profile:text", "id:uint", "workers:uint", "bitrate_kbps:uint", "height:uint", "max_attempts:uint", "base_ms:uint", "factor:uint", "max_delay_ms:uint", "directory:path", "settle_ms:uint", "poll_ms:uint", "retries:uint", "priority:int", "preset:choice:video|audio","presets:list:name.text|output_suffix.text", "ignore_suffixes:text"]
     }
   }
 }

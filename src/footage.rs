@@ -373,11 +373,14 @@ fn read_transport(path: &Path) -> Result<Clip, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let tracks = transport::demux(&bytes)?;
     let mut video = Vec::new();
+    let mut h264_video = Vec::new();
     let mut audio = Vec::new();
     for track in tracks {
         match track.codec {
             transport::Codec::Video if video.is_empty() => video = track.bytes,
             transport::Codec::Video => continue,
+            transport::Codec::H264 if h264_video.is_empty() => h264_video = track.bytes,
+            transport::Codec::H264 => continue,
             codec => {
                 let mut sound = if codec == transport::Codec::Ac3 {
                     pcm_from_ac3(&track.bytes)?
@@ -391,6 +394,9 @@ fn read_transport(path: &Path) -> Result<Clip, String> {
         }
     }
     audio.sort_by_key(|track| if track.language.eq_ignore_ascii_case(b"eng") { 0 } else { 1 });
+    if !h264_video.is_empty() {
+        return crate::render_containers::decode_h264_annexb(&h264_video, (25, 1), audio);
+    }
     let sequence = crate::media_pipeline::mpeg2::find_sequence_header(&video)
         .ok_or("Transport stream has no MPEG-2 sequence header")?;
     decode_mpeg_video(&video, (sequence.frame_rate_num, sequence.frame_rate_den), audio)
@@ -425,6 +431,26 @@ pub fn read(path: &Path) -> Result<Clip, String> {
             frames: Vec::new(),
             audio: vec![crate::audio_mastering::read_wave(path)?],
         });
+    }
+    if length >= 4 && &header[..4] == b"fLaC" {
+        return Ok(Clip {
+            width: 0,
+            height: 0,
+            fps: (0, 1),
+            frames: Vec::new(),
+            audio: vec![crate::render_containers::read_flac(path)?],
+        });
+    }
+    if length >= 4 && header[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        let mut head = [0u8; 64];
+        let head_len = std::io::Read::read(
+            &mut std::fs::File::open(path).map_err(|e| e.to_string())?,
+            &mut head,
+        )
+        .map_err(|e| e.to_string())?;
+        if head[..head_len].windows(4).any(|w| w == b"webm") {
+            return crate::render_containers::read_webm(path);
+        }
     }
     if length >= 7 && header[0] == 0xff && header[1] & 0xf0 == 0xf0 && header[1] & 0x06 == 0 {
         return read_adts(path);

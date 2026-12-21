@@ -108,7 +108,10 @@ pub fn cli(a: &[String]) -> R<String> {
         if !matches!(method, "studio_status" | "studio_events" | "scene_new" | "scene_switch"
             | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
             | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run"
-            | "render_queue" | "dvd_nav") {
+            | "render_queue" | "dvd_nav"
+            | "transport_start" | "transport_stop" | "transport_status"
+            | "render_queue_enqueue" | "render_queue_status" | "render_queue_start"
+            | "render_queue_stop" | "render_queue_watch") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
@@ -119,6 +122,9 @@ pub fn cli(a: &[String]) -> R<String> {
         client.call(method, arguments).map(|v|v.to_string())
     },
     "--help" | "-h" => Ok(crate::engine_cli::help()),
+    "--transport-send" => crate::engine_cli::transport_command("send", &a[2..]),
+    "--transport-listen" => crate::engine_cli::transport_command("listen", &a[2..]),
+    "--transport-discover" => crate::engine_cli::transport_command("discover", &a[2..]),
     "--settings-get" | "--settings-set" | "--settings-describe" => crate::engine_cli::settings_command(&a[1..]),
     "--retry-disc"=>{
         let mut j=history().into_iter().find(|j|j.id==arg(2).unwrap_or("") && matches!(j.phase.as_str(),"Attention"|"Needs selection"|"Stopped")).ok_or("Select a stopped disc job")?;

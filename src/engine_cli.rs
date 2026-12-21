@@ -2725,29 +2725,374 @@ pub fn help() -> String {
         ));
     }
     lines.push_str(r#"
+--transport-send   [--role caller|listener|rendezvous] [--bind ADDR] [--peer ADDR] [--source FILE | --payload TEXT] [--latency-ms N] [--mtu N] [--fec-rows N] [--fec-cols N] [--overhead-percent N] [--window N] [--late-drop|--no-late-drop] [--passphrase SECRET | --passphrase-file FILE] [--timeout-ms N] [--beacon-addr ADDR]
+--transport-listen [--role listener|rendezvous|caller] [--bind ADDR] [--peer ADDR] [--output FILE] [--latency-ms N] [--mtu N] [--fec-rows N] [--fec-cols N] [--overhead-percent N] [--window N] [--late-drop|--no-late-drop] [--passphrase SECRET | --passphrase-file FILE] [--timeout-ms N] [--beacon-addr ADDR]
+--transport-discover [--bind ADDR] [--timeout-ms N]
 --transport-srt listen  '{"bind":"127.0.0.1:9000","output":"received.m2v"}'
 --transport-srt send    '{"peer":"127.0.0.1:9000","source":"source.m2v"}'
 --transport-srt receive '{"role":"rendezvous","bind":"127.0.0.1:9001","peer":"127.0.0.1:9000","output":"received.m2v"}'
 --render-queue render   '{"source":"source.m2v","output":"movie.mp4"}'
+--render-queue enqueue  --source source.m2v --output movie.mkv [--container mp4|hybrid_mp4|mkv|mov|webm|ts|m2ts|flac|wav] [--workers N] [--max-attempts N] [--priority N]
+--render-queue start    [--workers N] [--max-attempts N] [--base-ms N] [--factor N] [--max-delay-ms N]
+--render-queue stop
 --render-queue submit   '{"source":"source.m2v","output":"movie.mp4"}'
 --render-queue run
 --render-queue watch    '{"directory":"incoming","settle_ms":2000,"presets":[{"name":"video","output_suffix":".mp4"}]}'
 --render-queue watch_start '{"directory":"incoming","presets":[{"name":"video","output_suffix":".mp4"}]}'
 --render-queue watch_status
 --render-queue watch_stop
---render-queue status   '{"id":1}'
+--render-queue status   ['{"id":1}' | --id 1]
 --render-queue cancel   '{"id":1}'
 Enter stop to end the watch console.
-Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file.
+Transport roles are caller, listener and rendezvous. Render supports MP4, Hybrid MP4, MKV, MOV, WebM, TS, M2TS, FLAC and WAV outputs.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, render.poll_ms, render.max_attempts, render.base_ms, render.factor, render.max_delay_ms, render.container, render.profile, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.fec_rows, srt.fec_cols, srt.overhead_percent, srt.late_drop, srt.window_packets, srt.beacon_addr, srt.passphrase_file.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
 
+fn read_private_passphrase_file(path: &str) -> R<String> {
+    let mut input = File::open(path).map_err(|_| "Unable to open the stream passphrase file")?;
+    let meta = input
+        .metadata()
+        .map_err(|_| "Unable to inspect the stream passphrase file")?;
+    if !meta.is_file() {
+        return Err("Expected a regular stream passphrase file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err("Stream passphrase file must be private to its owner".into());
+        }
+    }
+    let mut text = String::new();
+    input
+        .read_to_string(&mut text)
+        .map_err(|_| "Unable to read the stream passphrase")?;
+    Ok(text.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+fn take_flag_value<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    inline: Option<&'a str>,
+    flag: &str,
+) -> R<&'a str> {
+    if let Some(value) = inline {
+        return Ok(value);
+    }
+    *index += 1;
+    args.get(*index)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn parse_u64_flag(raw: &str, flag: &str) -> R<u64> {
+    raw.parse::<u64>()
+        .map_err(|_| format!("{flag} must be a non-negative integer"))
+}
+
+fn parse_i64_flag(raw: &str, flag: &str) -> R<i64> {
+    raw.parse::<i64>()
+        .map_err(|_| format!("{flag} must be an integer"))
+}
+
+fn parse_transport_flags(
+    default_action: &str,
+    args: &[String],
+) -> R<serde_json::Map<String, Value>> {
+    if args.len() == 1 && args[0].trim_start().starts_with('{') {
+        let mut map: serde_json::Map<String, Value> =
+            serde_json::from_str(&args[0]).map_err(|e| e.to_string())?;
+        map.entry("action")
+            .or_insert_with(|| json!(default_action));
+        return Ok(map);
+    }
+    let mut map = serde_json::Map::new();
+    map.insert("action".into(), json!(default_action));
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (arg, None),
+        };
+        match flag {
+            "--action" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("action".into(), json!(v));
+            }
+            "--role" | "--mode" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("role".into(), json!(v));
+            }
+            "--bind" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("bind".into(), json!(v));
+            }
+            "--peer" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("peer".into(), json!(v));
+            }
+            "--source" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("source".into(), json!(v));
+            }
+            "--output" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("output".into(), json!(v));
+            }
+            "--payload" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("payload".into(), json!(v));
+            }
+            "--payload-base64" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("payload_base64".into(), json!(v));
+            }
+            "--session-id" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("session_id".into(), json!(v));
+            }
+            "--passphrase" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("passphrase".into(), json!(v));
+            }
+            "--passphrase-file" => {
+                let path = take_flag_value(args, &mut i, inline, flag)?;
+                let secret = read_private_passphrase_file(path)?;
+                map.insert("passphrase".into(), json!(secret));
+            }
+            "--beacon-addr" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("beacon_addr".into(), json!(v));
+            }
+            "--beacon-name" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("beacon_name".into(), json!(v));
+            }
+            "--beacon-device-id" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("beacon_device_id".into(), json!(v));
+            }
+            "--beacon-interval-ms" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("beacon_interval_ms".into(), json!(v));
+            }
+            "--latency-ms" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("latency_ms".into(), json!(v));
+            }
+            "--mtu" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("mtu".into(), json!(v));
+            }
+            "--fec-rows" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("fec_rows".into(), json!(v));
+            }
+            "--fec-cols" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("fec_cols".into(), json!(v));
+            }
+            "--overhead-percent" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("overhead_percent".into(), json!(v));
+            }
+            "--window" | "--window-packets" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("window_packets".into(), json!(v));
+            }
+            "--retransmit-after-ms" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("retransmit_after_ms".into(), json!(v));
+            }
+            "--handshake-timeout-ms" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("handshake_timeout_ms".into(), json!(v));
+            }
+            "--timeout-ms" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("timeout_ms".into(), json!(v));
+            }
+            "--count" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("count".into(), json!(v));
+            }
+            "--late-drop" => {
+                if let Some(raw) = inline {
+                    let b = raw
+                        .parse::<bool>()
+                        .map_err(|_| "--late-drop must be true or false")?;
+                    map.insert("late_drop".into(), json!(b));
+                } else {
+                    map.insert("late_drop".into(), json!(true));
+                }
+            }
+            "--no-late-drop" => {
+                map.insert("late_drop".into(), json!(false));
+            }
+            "--wait-connected" => {
+                map.insert("wait_connected".into(), json!(true));
+            }
+            other => return Err(format!("Unknown transport option {other:?}")),
+        }
+        i += 1;
+    }
+    Ok(map)
+}
+
+/// CLI entrypoint for `--transport-send`, `--transport-listen`, and `--transport-discover`.
+pub fn transport_command(default_action: &str, args: &[String]) -> R<String> {
+    let map = parse_transport_flags(default_action, args)?;
+    let input = Value::Object(map).to_string();
+    operation("transport_srt", &input).map(|value| value.to_string())
+}
+
+fn parse_render_queue_flags(
+    action: Option<&str>,
+    args: &[String],
+) -> R<serde_json::Map<String, Value>> {
+    let mut map = serde_json::Map::new();
+    if let Some(act) = action {
+        map.insert("action".into(), json!(act));
+    }
+    let mut presets: Vec<Value> = Vec::new();
+    let mut ignore_suffixes: Vec<Value> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (arg, None),
+        };
+        match flag {
+            "--action" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("action".into(), json!(v));
+            }
+            "--source" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("source".into(), json!(v));
+            }
+            "--output" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("output".into(), json!(v));
+            }
+            "--directory" | "--watch-dir" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("directory".into(), json!(v));
+            }
+            "--container" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("container".into(), json!(v));
+            }
+            "--profile" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                map.insert("profile".into(), json!(v));
+            }
+            "--preset" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                if let Some((name, suffix)) = v.split_once(':') {
+                    presets.push(json!({"name": name, "output_suffix": suffix}));
+                } else {
+                    map.insert("preset".into(), json!(v));
+                }
+            }
+            "--id" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("id".into(), json!(v));
+            }
+            "--workers" | "--concurrency" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("workers".into(), json!(v));
+            }
+            "--max-attempts" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("max_attempts".into(), json!(v));
+            }
+            "--base-ms" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("base_ms".into(), json!(v));
+            }
+            "--factor" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("factor".into(), json!(v));
+            }
+            "--max-delay-ms" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("max_delay_ms".into(), json!(v));
+            }
+            "--height" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("height".into(), json!(v));
+            }
+            "--bitrate-kbps" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("bitrate_kbps".into(), json!(v));
+            }
+            "--priority" => {
+                let v = parse_i64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("priority".into(), json!(v));
+            }
+            "--settle-ms" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("settle_ms".into(), json!(v));
+            }
+            "--poll-ms" => {
+                let v = parse_u64_flag(take_flag_value(args, &mut i, inline, flag)?, flag)?;
+                map.insert("poll_ms".into(), json!(v));
+            }
+            "--ignore-suffix" => {
+                let v = take_flag_value(args, &mut i, inline, flag)?;
+                ignore_suffixes.push(json!(v));
+            }
+            "--steps" => {
+                let raw = take_flag_value(args, &mut i, inline, flag)?;
+                let parsed: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+                map.insert("steps".into(), parsed);
+            }
+            other => return Err(format!("Unknown render queue option {other:?}")),
+        }
+        i += 1;
+    }
+    if !presets.is_empty() {
+        map.insert("presets".into(), Value::Array(presets));
+    }
+    if !ignore_suffixes.is_empty() {
+        map.insert("ignore_suffixes".into(), Value::Array(ignore_suffixes));
+    }
+    Ok(map)
+}
+
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    if args.is_empty() {
+        return Ok("{}".into());
+    }
+    if args.len() == 1 && args[0].trim_start().starts_with('{') {
+        return Ok(args[0].clone());
+    }
+    if name == "render_queue" {
+        if args[0].starts_with("--") {
+            let map = parse_render_queue_flags(None, args)?;
+            return Ok(Value::Object(map).to_string());
+        }
+        if args.len() >= 2 && args[1].starts_with("--") {
+            let map = parse_render_queue_flags(Some(&args[0]), &args[1..])?;
+            return Ok(Value::Object(map).to_string());
+        }
+    }
+    if name == "transport_srt" {
+        if args[0].starts_with("--") {
+            let map = parse_transport_flags("send", args)?;
+            return Ok(Value::Object(map).to_string());
+        }
+        if args.len() >= 2 && args[1].starts_with("--") {
+            let map = parse_transport_flags(&args[0], &args[1..])?;
+            return Ok(Value::Object(map).to_string());
+        }
+    }
     let (action, body) = match args {
-        [] => return Ok("{}".into()),
-        [value] if value.trim_start().starts_with('{') => return Ok(value.clone()),
         [action] => (action, "{}"),
         [action, body] => (action, body.as_str()),
         _ => return Err("Expected an operation and a JSON object".into()),

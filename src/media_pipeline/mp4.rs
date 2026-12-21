@@ -152,6 +152,7 @@ pub struct Mp4Writer {
     audio: Vec<AudioState>,
     tags: MediaTags,
     chapters: Vec<MarkerSpan>,
+    quicktime: bool,
 }
 
 impl Mp4Writer {
@@ -194,7 +195,13 @@ impl Mp4Writer {
             audio: Vec::new(),
             tags: tags.clone(),
             chapters: chapters.to_vec(),
+            quicktime: false,
         })
+    }
+
+    /// Emit QuickTime File Format (`ftyp` major brand `qt  `) instead of ISO MP4 (`isom`).
+    pub fn set_quicktime(&mut self, quicktime: bool) {
+        self.quicktime = quicktime;
     }
 
     /// Supply the `avcC` decoder configuration record for the H.264 track.
@@ -419,7 +426,11 @@ impl Mp4Writer {
             }
         }
 
-        let ftyp = build_ftyp();
+        let ftyp = if self.quicktime {
+            build_ftyp_quicktime()
+        } else {
+            build_ftyp()
+        };
         let order = self.ordered_audio();
 
         // Relative layout inside the mdat payload: video first, then each audio
@@ -1067,6 +1078,14 @@ fn build_ftyp() -> Vec<u8> {
     body.extend_from_slice(b"iso2");
     body.extend_from_slice(b"avc1");
     body.extend_from_slice(b"mp41");
+    box_wrap(b"ftyp", &body)
+}
+
+fn build_ftyp_quicktime() -> Vec<u8> {
+    let mut body = Vec::with_capacity(12);
+    body.extend_from_slice(b"qt  ");
+    body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+    body.extend_from_slice(b"qt  ");
     box_wrap(b"ftyp", &body)
 }
 

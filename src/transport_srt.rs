@@ -59,6 +59,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -600,6 +603,27 @@ pub enum PeerRole {
     Listener,
     /// The machine that opens and answers at the same time.
     Rendezvous,
+}
+
+impl PeerRole {
+    /// The canonical text label of the role.
+    pub const fn label(self) -> &'static str {
+        match self {
+            PeerRole::Caller => "caller",
+            PeerRole::Listener => "listener",
+            PeerRole::Rendezvous => "rendezvous",
+        }
+    }
+
+    /// Parse a role from text.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "caller" => Some(PeerRole::Caller),
+            "listener" => Some(PeerRole::Listener),
+            "rendezvous" => Some(PeerRole::Rendezvous),
+            _ => None,
+        }
+    }
 }
 
 /// The state a handshake machine is in.
@@ -2168,11 +2192,19 @@ pub struct KeyMaterial {
 impl KeyMaterial {
     /// Derive the key of a link from the passphrase.
     pub fn establish(config: &EncryptionConfig) -> R<Self> {
-        let secret_key = derive_key(config, 0)?;
-        let wrap_key = derive_key(config, 1)?;
-        let wrap_iv = derive_key(config, 2)?;
-        let data_iv = derive_key(config, 3)?;
-        let mac_key = derive_key(config, 4)?;
+        let (secret_key, wrap_key, wrap_iv, data_iv, mac_key) = thread::scope(|scope| {
+            let h0 = scope.spawn(|| derive_key(config, 0));
+            let h1 = scope.spawn(|| derive_key(config, 1));
+            let h2 = scope.spawn(|| derive_key(config, 2));
+            let h3 = scope.spawn(|| derive_key(config, 3));
+            let h4 = scope.spawn(|| derive_key(config, 4));
+            let r0 = h0.join().map_err(|_| "key derivation thread panicked".to_string())??;
+            let r1 = h1.join().map_err(|_| "key derivation thread panicked".to_string())??;
+            let r2 = h2.join().map_err(|_| "key derivation thread panicked".to_string())??;
+            let r3 = h3.join().map_err(|_| "key derivation thread panicked".to_string())??;
+            let r4 = h4.join().map_err(|_| "key derivation thread panicked".to_string())??;
+            Ok::<_, String>((r0, r1, r2, r3, r4))
+        })?;
         let wrapped_secret = ctr_apply(&wrap_key, &wrap_iv, &secret_key)?;
         Ok(Self {
             salt: config.salt,
@@ -2186,10 +2218,17 @@ impl KeyMaterial {
 
     /// Take the key of a link back from the wrapped form the peer sent.
     pub fn restore(config: &EncryptionConfig, wrapped_secret: &[u8]) -> R<Self> {
-        let wrap_key = derive_key(config, 1)?;
-        let wrap_iv = derive_key(config, 2)?;
-        let data_iv = derive_key(config, 3)?;
-        let mac_key = derive_key(config, 4)?;
+        let (wrap_key, wrap_iv, data_iv, mac_key) = thread::scope(|scope| {
+            let h1 = scope.spawn(|| derive_key(config, 1));
+            let h2 = scope.spawn(|| derive_key(config, 2));
+            let h3 = scope.spawn(|| derive_key(config, 3));
+            let h4 = scope.spawn(|| derive_key(config, 4));
+            let r1 = h1.join().map_err(|_| "key derivation thread panicked".to_string())??;
+            let r2 = h2.join().map_err(|_| "key derivation thread panicked".to_string())??;
+            let r3 = h3.join().map_err(|_| "key derivation thread panicked".to_string())??;
+            let r4 = h4.join().map_err(|_| "key derivation thread panicked".to_string())??;
+            Ok::<_, String>((r1, r2, r3, r4))
+        })?;
         let secret = ctr_apply(&wrap_key, &wrap_iv, wrapped_secret)?;
         if secret.len() != 16 {
             return Err("the wrapped key does not hold a session key".into());
@@ -2300,15 +2339,43 @@ pub fn pbkdf2_hmac_sha256(
     if length == 0 {
         return Err("the derived key has no length".into());
     }
+    let mut key_block = [0u8; 64];
+    if password.len() > 64 {
+        let digest = Sha256::digest(password);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..password.len()].copy_from_slice(password);
+    }
+    let mut inner_pad = [0x36u8; 64];
+    let mut outer_pad = [0x5cu8; 64];
+    for index in 0..64 {
+        inner_pad[index] ^= key_block[index];
+        outer_pad[index] ^= key_block[index];
+    }
+    let mut inner_base = Sha256::new();
+    inner_base.update(inner_pad);
+    let mut outer_base = Sha256::new();
+    outer_base.update(outer_pad);
+
     let mut out: Vec<u8> = Vec::with_capacity(length + 32);
     let mut block: u32 = 1;
     while out.len() < length {
-        let mut seeded = salt.to_vec();
-        seeded.extend_from_slice(&block.to_be_bytes());
-        let mut previous = hmac_sha256(password, &seeded);
+        let mut inner = inner_base.clone();
+        inner.update(salt);
+        inner.update(block.to_be_bytes());
+        let inner_digest = inner.finalize();
+        let mut outer = outer_base.clone();
+        outer.update(inner_digest);
+        let mut previous = [0u8; 32];
+        previous.copy_from_slice(&outer.finalize());
         let mut folded = previous;
         for _ in 1..iterations {
-            previous = hmac_sha256(password, &previous);
+            let mut inner = inner_base.clone();
+            inner.update(previous);
+            let inner_digest = inner.finalize();
+            let mut outer = outer_base.clone();
+            outer.update(inner_digest);
+            previous.copy_from_slice(&outer.finalize());
             for index in 0..32 {
                 folded[index] ^= previous[index];
             }
@@ -3320,6 +3387,18 @@ impl SocketLink {
     /// Prove both peers hold the same passphrase, then activate authenticated
     /// encryption. Both peers call this immediately after the socket handshake.
     pub fn negotiate_passphrase(&mut self, passphrase: &str, timeout: Duration) -> R<()> {
+        let never = AtomicBool::new(false);
+        self.negotiate_passphrase_until_stopped(passphrase, timeout, &never)
+    }
+
+    /// Prove both peers hold the same passphrase over the network and return
+    /// the agreed [`EncryptionConfig`], stopping early when `stop` is raised.
+    fn verify_passphrase_until_stopped(
+        &mut self,
+        passphrase: &str,
+        timeout: Duration,
+        stop: &AtomicBool,
+    ) -> R<EncryptionConfig> {
         if !self.established { return Err("handshake has not completed".into()); }
         if passphrase.is_empty() { return Err("passphrase is empty".into()); }
         let mut local = [0u8; 16];
@@ -3327,6 +3406,9 @@ impl SocketLink {
         let deadline = Instant::now().checked_add(timeout).ok_or("timeout is too large")?;
         self.send_message(&[b'N'].into_iter().chain(local).collect::<Vec<_>>())?;
         let peer = loop {
+            if stop.load(Ordering::Acquire) {
+                return Err("transport stopped during passphrase negotiation".into());
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() { return Err("passphrase negotiation timed out".into()); }
             if let Some(message) = self.receive(left.min(Duration::from_millis(20)))?
@@ -3347,8 +3429,14 @@ impl SocketLink {
         self.send_message(&[b'P'].into_iter().chain(own_proof).collect::<Vec<_>>())?;
         let mut peer_input = Vec::from(peer); peer_input.extend_from_slice(&local);
         let expected = hmac_sha256(&proof_key, &peer_input);
+        let proof_deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or("timeout is too large")?;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            if stop.load(Ordering::Acquire) {
+                return Err("transport stopped during passphrase proof".into());
+            }
+            let left = proof_deadline.saturating_duration_since(Instant::now());
             if left.is_zero() { return Err("passphrase proof timed out".into()); }
             for message in self.receive(left.min(Duration::from_millis(20)))? {
                 if message.payload.first() == Some(&b'P') {
@@ -3356,11 +3444,25 @@ impl SocketLink {
                     let mut diff = 0u8;
                     for (a,b) in message.payload[1..].iter().zip(expected) { diff |= a ^ b; }
                     if diff != 0 { return Err("passphrase proof failed".into()); }
-                    self.link.key = Some(KeyMaterial::establish(&config)?);
-                    return Ok(());
+                    return Ok(config);
                 }
             }
         }
+    }
+
+    /// Prove both peers hold the same passphrase, stopping early when `stop` is raised.
+    pub fn negotiate_passphrase_until_stopped(
+        &mut self,
+        passphrase: &str,
+        timeout: Duration,
+        stop: &AtomicBool,
+    ) -> R<()> {
+        let config = self.verify_passphrase_until_stopped(passphrase, timeout, stop)?;
+        if stop.load(Ordering::Acquire) {
+            return Err("transport stopped before key establishment".into());
+        }
+        self.link.key = Some(KeyMaterial::establish(&config)?);
+        Ok(())
     }
     /// Open a socket that waits for the peer to open the link.
     ///
@@ -3486,10 +3588,23 @@ impl SocketLink {
     /// that stays silent past it leaves the link closed and the reason is
     /// returned.
     pub fn handshake(&mut self, timeout: Duration) -> R<HandshakePeer> {
+        let never = AtomicBool::new(false);
+        self.handshake_until_stopped(timeout, &never)
+    }
+
+    /// Run the handshake over the socket, stopping early when `stop` is raised.
+    pub fn handshake_until_stopped(
+        &mut self,
+        timeout: Duration,
+        stop: &AtomicBool,
+    ) -> R<HandshakePeer> {
         let deadline = Instant::now() + timeout;
         let mut action = self.handshake.start(now_us());
         let mut pending = None;
         loop {
+            if stop.load(Ordering::Acquire) {
+                return Err("transport stopped during handshake".into());
+            }
             match &action {
                 HandshakeAction::Send(packet) => {
                     let encoded = packet.encode();
@@ -3511,7 +3626,7 @@ impl SocketLink {
                 return Err("the peer did not open the link in time".into());
             }
             self.socket
-                .set_read_timeout(Some(remaining.min(Duration::from_millis(100))))
+                .set_read_timeout(Some(remaining.min(Duration::from_millis(25))))
                 .map_err(|error| format!("set the read timeout of the socket: {error}"))?;
             let mut buffer = [0u8; 65_536];
             match self.socket.recv_from(&mut buffer) {
@@ -3549,6 +3664,72 @@ impl SocketLink {
                 Err(error) => return Err(format!("read from the socket: {error}")),
             }
         }
+    }
+
+    /// Notify the peer that the link is closing cleanly.
+    pub fn send_shutdown(&mut self) -> R<()> {
+        if self.peer.is_none() && !self.socket_connected {
+            return Ok(());
+        }
+        let dest_id = self.handshake.peer().map(|peer| peer.socket_id).unwrap_or(0);
+        let packet = ControlPacket::new(ControlType::Shutdown, now_us() as u32, dest_id);
+        self.transmit(&packet.encode())
+    }
+
+    /// Drive one socket tick: send pending poll datagrams, read incoming datagrams into
+    /// `Link::on_datagram`, run `Link::expire`, and flush newly generated control packets.
+    pub fn step(
+        &mut self,
+        read_wait: Duration,
+    ) -> R<(Vec<ReassembledMessage>, Vec<SequenceRange>, bool)> {
+        self.flush()?;
+        self.socket
+            .set_read_timeout(Some(read_wait.max(Duration::from_millis(1))))
+            .map_err(|error| format!("set the read timeout of the socket: {error}"))?;
+        let mut messages = Vec::new();
+        let mut peer_shutdown = false;
+        let deadline = Instant::now() + read_wait;
+        let mut buffer = [0u8; 65_536];
+        loop {
+            match self.socket.recv_from(&mut buffer) {
+                Ok((read, from)) => {
+                    self.datagrams_received += 1;
+                    self.bytes_received += read as u64;
+                    if self.peer.is_some_and(|peer| peer != from) {
+                        self.discarded += 1;
+                    } else {
+                        if self.peer.is_none() {
+                            self.peer = Some(from);
+                        }
+                        match self.link.on_datagram(&buffer[..read], now_us()) {
+                            Ok(LinkEvent::Data(whole)) => messages.extend(whole),
+                            Ok(LinkEvent::Control(ControlType::Shutdown)) => {
+                                peer_shutdown = true;
+                                break;
+                            }
+                            Ok(LinkEvent::Control(_)) => {}
+                            Err(_) => self.discarded += 1,
+                        }
+                    }
+                }
+                Err(error) if wait_expired(&error) => break,
+                Err(error) if error.kind() == ErrorKind::ConnectionRefused => break,
+                Err(error) => return Err(format!("read from the socket: {error}")),
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            self.socket
+                .set_read_timeout(Some(left))
+                .map_err(|error| format!("set the read timeout of the socket: {error}"))?;
+        }
+        let expired = self.link.expire(now_us());
+        self.flush()?;
+        Ok((messages, expired, peer_shutdown))
     }
 
     /// Send a message over the socket.
@@ -3673,5 +3854,870 @@ fn now_us() -> u64 {
 /// failed.
 fn wait_expired(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+// ---------------------------------------------------------------------------
+// LAN beacon discovery over UDP
+// ---------------------------------------------------------------------------
+
+/// One peer observed via a LAN UDP discovery beacon.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DiscoveredPeer {
+    /// The socket address the beacon arrived from.
+    pub from: SocketAddr,
+    /// The decoded discovery beacon payload.
+    pub beacon: DiscoveryBeacon,
+    /// When the beacon was observed, in unix microseconds.
+    pub observed_at_us: u64,
+}
+
+/// Owned UDP socket for sending and discovering LAN [`DiscoveryBeacon`] datagrams.
+pub struct BeaconSocket {
+    socket: UdpSocket,
+}
+
+impl BeaconSocket {
+    /// Bind a UDP socket for beacon announcements or discovery.
+    pub fn bind(local: SocketAddr) -> R<Self> {
+        let socket = UdpSocket::bind(local)
+            .map_err(|error| format!("bind beacon socket {local}: {error}"))?;
+        let _ = socket.set_broadcast(true);
+        Ok(Self { socket })
+    }
+
+    /// The bound local address.
+    pub fn local_addr(&self) -> R<SocketAddr> {
+        self.socket
+            .local_addr()
+            .map_err(|error| format!("read beacon socket address: {error}"))
+    }
+
+    /// Transmit one discovery beacon datagram to `target` (unicast, loopback, or LAN broadcast).
+    pub fn announce(&self, beacon: &DiscoveryBeacon, target: SocketAddr) -> R<usize> {
+        let encoded = beacon.encode();
+        self.socket
+            .send_to(&encoded, target)
+            .map_err(|error| format!("send discovery beacon to {target}: {error}"))
+    }
+
+    /// Listen for discovery beacons until `timeout` expires and return every unique peer observed.
+    pub fn discover(&self, timeout: Duration) -> R<Vec<DiscoveredPeer>> {
+        let deadline = Instant::now() + timeout;
+        let mut peers: BTreeMap<(SocketAddr, String, u16), DiscoveredPeer> = BTreeMap::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            self.socket
+                .set_read_timeout(Some(remaining.min(Duration::from_millis(25))))
+                .map_err(|error| format!("set beacon read timeout: {error}"))?;
+            match self.socket.recv_from(&mut buffer) {
+                Ok((read, from)) => {
+                    if let Ok(beacon) = DiscoveryBeacon::decode(&buffer[..read]) {
+                        let key = (from, beacon.device_id.clone(), beacon.port);
+                        peers.insert(
+                            key,
+                            DiscoveredPeer {
+                                from,
+                                beacon,
+                                observed_at_us: now_us(),
+                            },
+                        );
+                    }
+                }
+                Err(error) if wait_expired(&error) => {}
+                Err(error) => return Err(format!("read discovery beacon: {error}")),
+            }
+        }
+        Ok(peers.into_values().collect())
+    }
+}
+
+/// Configuration for periodic LAN beacon announcements alongside a transport session.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BeaconAnnouncement {
+    /// Local UDP address to bind the beacon transmitter on.
+    pub bind: SocketAddr,
+    /// Destination address (LAN broadcast or loopback/unicast receiver).
+    pub target: SocketAddr,
+    /// Beacon payload to advertise.
+    pub beacon: DiscoveryBeacon,
+    /// Interval between consecutive beacon transmissions.
+    pub interval: Duration,
+}
+
+/// Background thread that periodically emits [`DiscoveryBeacon`] datagrams until stopped.
+pub struct BeaconAdvertiser {
+    local_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    sent: Arc<AtomicU64>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl BeaconAdvertiser {
+    /// Start announcing `announcement.beacon` on a dedicated UDP socket thread.
+    pub fn start(announcement: BeaconAnnouncement) -> R<Self> {
+        let socket = BeaconSocket::bind(announcement.bind)?;
+        let local_addr = socket.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(AtomicU64::new(0));
+        let thread_stop = Arc::clone(&stop);
+        let thread_sent = Arc::clone(&sent);
+        let interval = announcement.interval.max(Duration::from_millis(10));
+        let handle = thread::Builder::new()
+            .name("transport-srt-beacon".into())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    if socket.announce(&announcement.beacon, announcement.target).is_ok() {
+                        thread_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let mut slept = Duration::ZERO;
+                    while slept < interval && !thread_stop.load(Ordering::Acquire) {
+                        let step = (interval - slept).min(Duration::from_millis(25));
+                        thread::sleep(step);
+                        slept += step;
+                    }
+                }
+            })
+            .map_err(|error| format!("start beacon advertiser thread: {error}"))?;
+        Ok(Self {
+            local_addr,
+            stop,
+            sent,
+            handle: Some(handle),
+        })
+    }
+
+    /// The bound local socket address of the beacon advertiser.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// How many beacon datagrams have been transmitted.
+    pub fn sent_count(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    /// Stop announcing and join the background thread cleanly.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for BeaconAdvertiser {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real-timer owned UDP socket runner
+// ---------------------------------------------------------------------------
+
+/// Lifecycle state of a [`TransportRunner`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TransportState {
+    Starting,
+    Handshaking,
+    Connected,
+    Stopping,
+    Stopped,
+    Failed(String),
+}
+
+impl TransportState {
+    /// Short stable label for CLI, RPC, and GUI status views.
+    pub fn label(&self) -> &'static str {
+        match self {
+            TransportState::Starting => "starting",
+            TransportState::Handshaking => "handshaking",
+            TransportState::Connected => "connected",
+            TransportState::Stopping => "stopping",
+            TransportState::Stopped => "stopped",
+            TransportState::Failed(_) => "failed",
+        }
+    }
+
+    /// Failure reason when the runner ended in [`TransportState::Failed`].
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            TransportState::Failed(reason) => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for [`TransportRunner`]. Every transport bound comes from the caller.
+#[derive(Clone, Debug)]
+pub struct TransportRunnerConfig {
+    pub role: PeerRole,
+    pub bind: SocketAddr,
+    pub peer: Option<SocketAddr>,
+    pub config: TransportConfig,
+    pub passphrase: Option<String>,
+    pub key: Option<KeyMaterial>,
+    pub handshake_timeout: Duration,
+    pub tick_interval: Duration,
+    pub beacon: Option<BeaconAnnouncement>,
+}
+
+impl TransportRunnerConfig {
+    /// Build a runner configuration with explicit role, bind address, and [`TransportConfig`].
+    pub fn new(role: PeerRole, bind: SocketAddr, config: TransportConfig) -> Self {
+        let handshake_timeout = Duration::from_millis(config.handshake_timeout_ms.max(1));
+        let tick_interval = Duration::from_millis((config.retransmit_after_ms / 2).clamp(2, 20));
+        Self {
+            role,
+            bind,
+            peer: None,
+            config,
+            passphrase: None,
+            key: None,
+            handshake_timeout,
+            tick_interval,
+            beacon: None,
+        }
+    }
+
+    /// Set the peer address (required for Caller and Rendezvous roles).
+    pub fn with_peer(mut self, peer: SocketAddr) -> Self {
+        self.peer = Some(peer);
+        self
+    }
+
+    /// Set the passphrase negotiated after the handshake.
+    pub fn with_passphrase(mut self, passphrase: impl Into<String>) -> Self {
+        let value = passphrase.into();
+        self.passphrase = (!value.is_empty()).then_some(value);
+        self
+    }
+
+    /// Attach a pre-established key material directly.
+    pub fn with_key(mut self, key: KeyMaterial) -> Self {
+        self.key = Some(key);
+        self
+    }
+
+    /// Set the handshake and passphrase negotiation timeout.
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Set the timer tick cadence for polling/expiring the underlying [`Link`].
+    pub fn with_tick_interval(mut self, interval: Duration) -> Self {
+        self.tick_interval = interval.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Enable periodic LAN beacon advertising while the runner is active.
+    pub fn with_beacon(mut self, announcement: BeaconAnnouncement) -> Self {
+        self.beacon = Some(announcement);
+        self
+    }
+}
+
+/// Live or final status snapshot of a [`TransportRunner`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TransportStatus {
+    pub state: TransportState,
+    pub role: PeerRole,
+    pub local_addr: SocketAddr,
+    pub peer_addr: Option<SocketAddr>,
+    pub latency_ms: u32,
+    pub peer_idle_timeout_ms: u64,
+    pub mtu: usize,
+    pub bandwidth_overhead_percent: u32,
+    pub fec_rows: usize,
+    pub fec_cols: usize,
+    pub late_drop: bool,
+    pub retransmit_after_ms: u64,
+    pub handshake_timeout_ms: u64,
+    pub send_window_packets: usize,
+    pub encrypted: bool,
+    pub datagrams_sent: u64,
+    pub datagrams_received: u64,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub discarded_datagrams: u64,
+    pub messages_sent: u64,
+    pub messages_received: u64,
+    pub retransmissions: u64,
+    pub loss_reports: u64,
+    pub loss_repairs: u64,
+    pub acknowledgements: u64,
+    pub expired_ranges: u64,
+    pub beacons_sent: u64,
+    pub peer_idle: bool,
+    pub uptime_ms: u64,
+}
+
+struct RunnerShared {
+    status: Mutex<TransportStatus>,
+    establishing_keys: AtomicBool,
+    state_changed: Condvar,
+}
+
+struct OutgoingItem {
+    payload: Vec<u8>,
+    reply: Option<mpsc::SyncSender<R<usize>>>,
+}
+
+/// Owned real-timer UDP socket runner that drives [`Link`] on a background thread:
+/// completes Caller/Listener/Rendezvous handshake and optional passphrase proof,
+/// sends outgoing messages as datagrams, feeds incoming datagrams into `on_datagram`,
+/// ticks `poll` and `expire` on a real timer, optionally advertises a LAN discovery
+/// beacon, and closes cleanly with a `Shutdown` control packet on `stop()`.
+pub struct TransportRunner {
+    local_addr: SocketAddr,
+    shared: Arc<RunnerShared>,
+    stop: Arc<AtomicBool>,
+    out_tx: mpsc::Sender<OutgoingItem>,
+    in_rx: Mutex<mpsc::Receiver<ReassembledMessage>>,
+    beacon: Option<BeaconAdvertiser>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TransportRunner {
+    /// Bind the UDP socket and start the background runner thread.
+    pub fn start(runner_config: TransportRunnerConfig) -> R<Self> {
+        if matches!(runner_config.role, PeerRole::Caller | PeerRole::Rendezvous)
+            && runner_config.peer.is_none()
+        {
+            return Err("peer address is required for caller and rendezvous roles".into());
+        }
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).map_err(|error| format!("generate link identity: {error}"))?;
+        let socket_id = u32::from_be_bytes([random[0], random[1], random[2], random[3]]);
+        let cookie = u32::from_be_bytes([random[4], random[5], random[6], random[7]]);
+        let mut options = SocketOptions::new(runner_config.role, runner_config.bind, socket_id, cookie);
+        if let Some(peer) = runner_config.peer {
+            options = options.with_peer(peer);
+        }
+        let encrypted_initially = runner_config.key.is_some();
+        if let Some(key) = runner_config.key.clone() {
+            options = options.with_key(key);
+        }
+        let mut socket_link = if runner_config.role == PeerRole::Caller {
+            SocketLink::connect(options, runner_config.config.clone())?
+        } else {
+            SocketLink::bind(options, runner_config.config.clone())?
+        };
+        let local_addr = socket_link.local_addr()?;
+
+        let beacon = match runner_config.beacon {
+            Some(mut announcement) => {
+                if announcement.beacon.port == 0 {
+                    announcement.beacon.port = local_addr.port();
+                }
+                Some(BeaconAdvertiser::start(announcement)?)
+            }
+            None => None,
+        };
+        let beacon_sent = beacon.as_ref().map(|advertiser| Arc::clone(&advertiser.sent));
+
+        let initial_status = TransportStatus {
+            state: TransportState::Starting,
+            role: runner_config.role,
+            local_addr,
+            peer_addr: socket_link.peer_addr(),
+            latency_ms: runner_config.config.latency_ms,
+            peer_idle_timeout_ms: runner_config.config.peer_idle_timeout_ms,
+            mtu: runner_config.config.mtu,
+            bandwidth_overhead_percent: runner_config.config.bandwidth_overhead_percent,
+            fec_rows: runner_config.config.fec.rows,
+            fec_cols: runner_config.config.fec.cols,
+            late_drop: runner_config.config.late_drop,
+            retransmit_after_ms: runner_config.config.retransmit_after_ms,
+            handshake_timeout_ms: runner_config.config.handshake_timeout_ms,
+            send_window_packets: runner_config.config.send_window_packets,
+            encrypted: encrypted_initially,
+            datagrams_sent: 0,
+            datagrams_received: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            discarded_datagrams: 0,
+            messages_sent: 0,
+            messages_received: 0,
+            retransmissions: 0,
+            loss_reports: 0,
+            loss_repairs: 0,
+            acknowledgements: 0,
+            expired_ranges: 0,
+            beacons_sent: 0,
+            peer_idle: false,
+            uptime_ms: 0,
+        };
+        let shared = Arc::new(RunnerShared {
+            status: Mutex::new(initial_status),
+            establishing_keys: AtomicBool::new(false),
+            state_changed: Condvar::new(),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (out_tx, out_rx) = mpsc::channel::<OutgoingItem>();
+        let (in_tx, in_rx) = mpsc::channel::<ReassembledMessage>();
+
+        let thread_shared = Arc::clone(&shared);
+        let thread_stop = Arc::clone(&stop);
+        let passphrase = runner_config.passphrase;
+        let handshake_timeout = runner_config.handshake_timeout;
+        let tick_interval = runner_config.tick_interval.max(Duration::from_millis(1));
+        let started = Instant::now();
+
+        let handle = thread::Builder::new()
+            .name("transport-srt-runner".into())
+            .spawn(move || {
+                let mut messages_sent = 0u64;
+                let mut messages_received = 0u64;
+                let mut expired_ranges = 0u64;
+
+                let sync_status = |link: &SocketLink,
+                                   state: TransportState,
+                                   encrypted: bool,
+                                   msgs_sent: u64,
+                                   msgs_recv: u64,
+                                   expired: u64| {
+                    let mut guard = thread_shared
+                        .status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.state = state;
+                    guard.peer_addr = link.peer_addr();
+                    guard.encrypted = encrypted;
+                    guard.datagrams_sent = link.datagrams_sent();
+                    guard.datagrams_received = link.datagrams_received();
+                    guard.bytes_sent = link.bytes_sent();
+                    guard.bytes_received = link.bytes_received();
+                    guard.discarded_datagrams = link.discarded_datagrams();
+                    guard.messages_sent = msgs_sent;
+                    guard.messages_received = msgs_recv;
+                    guard.retransmissions = link.link().retransmissions();
+                    guard.loss_reports = link.link().loss_reports();
+                    guard.loss_repairs = link.link().loss_repairs();
+                    guard.acknowledgements = link.link().acknowledgements();
+                    guard.expired_ranges = expired;
+                    guard.beacons_sent = beacon_sent
+                        .as_ref()
+                        .map_or(0, |counter| counter.load(Ordering::Relaxed));
+                    guard.peer_idle = link.peer_is_idle();
+                    guard.uptime_ms = started.elapsed().as_millis() as u64;
+                    thread_shared.state_changed.notify_all();
+                };
+
+                let mut encrypted = encrypted_initially;
+                sync_status(
+                    &socket_link,
+                    TransportState::Handshaking,
+                    encrypted,
+                    messages_sent,
+                    messages_received,
+                    expired_ranges,
+                );
+
+                if let Err(reason) =
+                    socket_link.handshake_until_stopped(handshake_timeout, &thread_stop)
+                {
+                    let final_state = if thread_stop.load(Ordering::Acquire) {
+                        TransportState::Stopped
+                    } else {
+                        TransportState::Failed(reason)
+                    };
+                    sync_status(
+                        &socket_link,
+                        final_state,
+                        encrypted,
+                        messages_sent,
+                        messages_received,
+                        expired_ranges,
+                    );
+                    return;
+                }
+                sync_status(
+                    &socket_link,
+                    TransportState::Handshaking,
+                    encrypted,
+                    messages_sent,
+                    messages_received,
+                    expired_ranges,
+                );
+
+                if let Some(secret) = passphrase.as_deref().filter(|s| !s.is_empty()) {
+                    if !encrypted {
+                        let enc_cfg = match socket_link.verify_passphrase_until_stopped(
+                            secret,
+                            handshake_timeout,
+                            &thread_stop,
+                        ) {
+                            Ok(cfg) => cfg,
+                            Err(reason) => {
+                                let final_state = if thread_stop.load(Ordering::Acquire) {
+                                    TransportState::Stopped
+                                } else {
+                                    TransportState::Failed(reason)
+                                };
+                                sync_status(
+                                    &socket_link,
+                                    final_state,
+                                    encrypted,
+                                    messages_sent,
+                                    messages_received,
+                                    expired_ranges,
+                                );
+                                return;
+                            }
+                        };
+                        if thread_stop.load(Ordering::Acquire) {
+                            sync_status(
+                                &socket_link,
+                                TransportState::Stopped,
+                                encrypted,
+                                messages_sent,
+                                messages_received,
+                                expired_ranges,
+                            );
+                            return;
+                        }
+                        thread_shared.establishing_keys.store(true, Ordering::Release);
+                        sync_status(
+                            &socket_link,
+                            TransportState::Handshaking,
+                            encrypted,
+                            messages_sent,
+                            messages_received,
+                            expired_ranges,
+                        );
+                        let key_result = KeyMaterial::establish(&enc_cfg);
+                        thread_shared.establishing_keys.store(false, Ordering::Release);
+                        match key_result {
+                            Ok(material) => {
+                                socket_link.link.key = Some(material);
+                                encrypted = true;
+                            }
+                            Err(reason) => {
+                                sync_status(
+                                    &socket_link,
+                                    TransportState::Failed(reason),
+                                    encrypted,
+                                    messages_sent,
+                                    messages_received,
+                                    expired_ranges,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                sync_status(
+                    &socket_link,
+                    TransportState::Connected,
+                    encrypted,
+                    messages_sent,
+                    messages_received,
+                    expired_ranges,
+                );
+
+                let mut deferred: VecDeque<OutgoingItem> = VecDeque::new();
+                while !thread_stop.load(Ordering::Acquire) {
+                    while let Ok(item) = out_rx.try_recv() {
+                        deferred.push_back(item);
+                    }
+                    while let Some(item) = deferred.pop_front() {
+                        match socket_link.send_message(&item.payload) {
+                            Ok(count) => {
+                                messages_sent += 1;
+                                if let Some(reply) = item.reply {
+                                    let _ = reply.send(Ok(count));
+                                }
+                            }
+                            Err(reason) if reason.contains("send window is full") => {
+                                deferred.push_front(item);
+                                break;
+                            }
+                            Err(reason) => {
+                                if let Some(reply) = item.reply {
+                                    let _ = reply.send(Err(reason.clone()));
+                                }
+                                sync_status(
+                                    &socket_link,
+                                    TransportState::Failed(reason),
+                                    encrypted,
+                                    messages_sent,
+                                    messages_received,
+                                    expired_ranges,
+                                );
+                                return;
+                            }
+                        }
+                    }
+
+                    match socket_link.step(tick_interval) {
+                        Ok((incoming, expired, peer_shutdown)) => {
+                            expired_ranges += expired.len() as u64;
+                            for message in incoming {
+                                messages_received += 1;
+                                let _ = in_tx.send(message);
+                            }
+                            if peer_shutdown {
+                                while let Some(item) = deferred.pop_front() {
+                                    if let Some(reply) = item.reply {
+                                        let _ = reply.send(Err("peer closed the transport link".into()));
+                                    }
+                                }
+                                sync_status(
+                                    &socket_link,
+                                    TransportState::Stopped,
+                                    encrypted,
+                                    messages_sent,
+                                    messages_received,
+                                    expired_ranges,
+                                );
+                                return;
+                            }
+                            sync_status(
+                                &socket_link,
+                                TransportState::Connected,
+                                encrypted,
+                                messages_sent,
+                                messages_received,
+                                expired_ranges,
+                            );
+                        }
+                        Err(reason) => {
+                            let final_state = if thread_stop.load(Ordering::Acquire) {
+                                TransportState::Stopped
+                            } else {
+                                TransportState::Failed(reason.clone())
+                            };
+                            while let Some(item) = deferred.pop_front() {
+                                if let Some(reply) = item.reply {
+                                    let _ = reply.send(Err(reason.clone()));
+                                }
+                            }
+                            sync_status(
+                                &socket_link,
+                                final_state,
+                                encrypted,
+                                messages_sent,
+                                messages_received,
+                                expired_ranges,
+                            );
+                            return;
+                        }
+                    }
+                }
+
+                // Drain any messages queued just before stop() and send Shutdown cleanly.
+                while let Ok(item) = out_rx.try_recv() {
+                    deferred.push_back(item);
+                }
+                while let Some(item) = deferred.pop_front() {
+                    match socket_link.send_message(&item.payload) {
+                        Ok(count) => {
+                            messages_sent += 1;
+                            if let Some(reply) = item.reply {
+                                let _ = reply.send(Ok(count));
+                            }
+                        }
+                        Err(reason) => {
+                            if let Some(reply) = item.reply {
+                                let _ = reply.send(Err(reason));
+                            }
+                            break;
+                        }
+                    }
+                }
+                let _ = socket_link.flush();
+                let _ = socket_link.send_shutdown();
+                sync_status(
+                    &socket_link,
+                    TransportState::Stopped,
+                    encrypted,
+                    messages_sent,
+                    messages_received,
+                    expired_ranges,
+                );
+            })
+            .map_err(|error| format!("start transport runner thread: {error}"))?;
+
+        Ok(Self {
+            local_addr,
+            shared,
+            stop,
+            out_tx,
+            in_rx: Mutex::new(in_rx),
+            beacon,
+            handle: Some(handle),
+        })
+    }
+
+    /// The bound local socket address.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Block until the runner connects, fails, stops, or `timeout` elapses.
+    pub fn wait_connected(&self, timeout: Duration) -> R<TransportStatus> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .shared
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            match &guard.state {
+                TransportState::Connected => return Ok(guard.clone()),
+                TransportState::Failed(reason) => return Err(reason.clone()),
+                TransportState::Stopped => return Err("transport stopped before connecting".into()),
+                _ => {}
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                if self.shared.establishing_keys.load(Ordering::Acquire) {
+                    let (next, _) = self
+                        .shared
+                        .state_changed
+                        .wait_timeout(guard, Duration::from_millis(50))
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard = next;
+                    continue;
+                }
+                return Err("timed out waiting for transport handshake".into());
+            }
+            let (next, _) = self
+                .shared
+                .state_changed
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        }
+    }
+
+    /// Queue an application message to be fragmented and transmitted over the UDP link.
+    pub fn send(&self, payload: Vec<u8>) -> R<()> {
+        let status = self.status();
+        if let TransportState::Failed(reason) = status.state {
+            return Err(reason);
+        }
+        if matches!(status.state, TransportState::Stopping | TransportState::Stopped) {
+            return Err("transport runner is stopped".into());
+        }
+        self.out_tx
+            .send(OutgoingItem {
+                payload,
+                reply: None,
+            })
+            .map_err(|_| "transport runner channel is closed".to_string())
+    }
+
+    /// Transmit an application message over the UDP link and wait up to `timeout`
+    /// for the runner to emit its datagrams, returning the datagram count sent.
+    pub fn send_sync(&self, payload: Vec<u8>, timeout: Duration) -> R<usize> {
+        let status = self.status();
+        if let TransportState::Failed(reason) = status.state {
+            return Err(reason);
+        }
+        if matches!(status.state, TransportState::Stopping | TransportState::Stopped) {
+            return Err("transport runner is stopped".into());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.out_tx
+            .send(OutgoingItem {
+                payload,
+                reply: Some(tx),
+            })
+            .map_err(|_| "transport runner channel is closed".to_string())?;
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err("timed out waiting for transport runner to transmit payload".into())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let final_status = self.status();
+                Err(final_status
+                    .state
+                    .error()
+                    .unwrap_or("transport runner stopped before transmitting payload")
+                    .to_owned())
+            }
+        }
+    }
+
+    /// Receive the next reassembled message, waiting up to `timeout`.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<ReassembledMessage> {
+        let guard = self
+            .in_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.recv_timeout(timeout).ok()
+    }
+
+    /// Non-blocking check for the next reassembled message.
+    pub fn try_recv(&self) -> Option<ReassembledMessage> {
+        let guard = self
+            .in_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.try_recv().ok()
+    }
+
+    /// Snapshot the current state and metrics of the runner.
+    pub fn status(&self) -> TransportStatus {
+        let mut status = self
+            .shared
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(advertiser) = &self.beacon {
+            status.beacons_sent = advertiser.sent_count();
+        }
+        status
+    }
+
+    /// Whether the background runner thread is still active.
+    pub fn is_running(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+    }
+
+    /// Stop the runner cleanly, send a Shutdown packet to the peer, join the
+    /// background thread, and return the final status snapshot.
+    pub fn stop(&mut self) -> TransportStatus {
+        if let Some(mut beacon) = self.beacon.take() {
+            beacon.stop();
+        }
+        {
+            let mut guard = self
+                .shared
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(
+                guard.state,
+                TransportState::Starting | TransportState::Handshaking | TransportState::Connected
+            ) {
+                guard.state = TransportState::Stopping;
+            }
+            self.shared.state_changed.notify_all();
+        }
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.status()
+    }
+}
+
+impl Drop for TransportRunner {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
 }
 

@@ -218,17 +218,27 @@ impl OperationPanel {
         if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav") {
             values.insert("action".into(), self.action.into());
         }
-        if self.kind == "transport_srt" {
+        if self.kind == "transport_srt"
+            && !matches!(self.action, "status" | "stop" | "discover")
+        {
             values.insert("role".into(), self.role.into());
         }
         for spec in self.visible_fields() {
             let mut parts = spec.split(':');
             let key = parts.next().unwrap_or("");
             let kind = parts.next().unwrap_or("text");
+            if self.kind == "transport_srt" {
+                match self.action {
+                    "status" | "stop" if key != "session_id" => continue,
+                    "discover" if !matches!(key, "bind" | "timeout_ms") => continue,
+                    _ => {}
+                }
+            }
             if self.kind == "render_queue" {
                 match self.action {
-                    "watch_status" | "watch_stop" | "list" if key != "action" => continue,
-                    "watch_start" if !matches!(key, "directory" | "presets" | "preset" | "priority" | "settle_ms" | "ignore_suffixes" | "bitrate_kbps" | "height" | "workers" | "poll_ms" | "retries") => continue,
+                    "watch_status" | "watch_stop" | "list" | "stop" if key != "action" => continue,
+                    "start" if !matches!(key, "workers" | "max_attempts" | "base_ms" | "factor" | "max_delay_ms") => continue,
+                    "watch_start" if !matches!(key, "directory" | "presets" | "preset" | "container" | "profile" | "priority" | "settle_ms" | "ignore_suffixes" | "bitrate_kbps" | "height" | "workers" | "poll_ms" | "max_attempts" | "base_ms" | "factor" | "max_delay_ms" | "retries") => continue,
                     _ => {}
                 }
             }
@@ -354,12 +364,21 @@ impl OperationPanel {
             }
         }
         if self.kind == "render_queue" && self.action == "watch_start" {
-            let preset = self.field("preset");
-            let preset = if preset.is_empty() { "video" } else { preset };
-            let suffix = if preset == "audio" {
-                ".master.wav"
+            let container_choice = self.field("container");
+            let (preset, suffix) = if let Some(container) =
+                crate::render_containers::OutputContainer::parse(container_choice)
+            {
+                let name = if container.is_audio_only() { "audio" } else { "video" };
+                (name.to_owned(), format!(".master{}", container.default_suffix()))
             } else {
-                ".master.mp4"
+                let preset = self.field("preset");
+                let preset = if preset.is_empty() { "video" } else { preset };
+                let suffix = if preset == "audio" {
+                    ".master.wav"
+                } else {
+                    ".master.mp4"
+                };
+                (preset.to_owned(), suffix.to_owned())
             };
             values.remove("preset");
             values
@@ -685,6 +704,9 @@ impl App {
                 "listen" => "listen",
                 "live-send" => "live-send",
                 "live-receive" => "live-receive",
+                "start" => "start",
+                "stop" => "stop",
+                "discover" => "discover",
                 "render" => "render",
                 "submit" => "submit",
                 "run" => "run",
@@ -1187,55 +1209,73 @@ impl App {
             "›",
             0,
         );
-        for (i, a) in widget_list(self.operation.kind, "actions")
-            .iter()
-            .enumerate()
-        {
+        let action_items = widget_list(self.operation.kind, "actions");
+        let per_action_row = 6usize;
+        for (i, a) in action_items.iter().enumerate() {
             self.btn(
                 c,
-                x + 24 + (i % 5) as i32 * 112,
-                216 + (i / 5) as i32 * 44,
-                105,
-                36,
+                x + 24 + (i % per_action_row) as i32 * 100,
+                216 + (i / per_action_row) as i32 * 40,
+                94,
+                34,
                 &format!("op:action:{a}"),
                 match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", _ => a },
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }
+        let action_rows = action_items.len().div_ceil(per_action_row) as i32;
         if self.operation.kind == "transport_srt" {
+            let roles_y = 216 + action_rows * 40 + 4;
             for (i, role) in widget_list("transport_srt", "roles").iter().enumerate() {
                 self.btn(
                     c,
                     x + 24 + i as i32 * 145,
-                    262,
+                    roles_y,
                     138,
-                    36,
+                    34,
                     &format!("op:role:{role}"),
                     role,
                     if self.operation.role == *role { 2 } else { 0 },
                 );
             }
         }
-        let top = if self.operation.kind == "transport_srt" || self.operation.kind == "render_queue" {
-            316
+        let top = if self.operation.kind == "transport_srt" {
+            216 + action_rows * 40 + 44
+        } else if self.operation.kind == "render_queue" {
+            216 + action_rows * 40 + 10
         } else {
             274
         };
         let col = (width - 64) / 3;
         let mut fields = self.operation.visible_fields();
+        if self.operation.kind == "transport_srt" {
+            fields.retain(|spec| {
+                let key = spec.split(':').next().unwrap_or_default();
+                match self.operation.action {
+                    "status" | "stop" => key == "session_id",
+                    "discover" => matches!(key, "bind" | "timeout_ms"),
+                    _ => true,
+                }
+            });
+        }
         if self.operation.kind == "render_queue" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
                 match self.operation.action {
                     "status" | "cancel" => key == "id",
-                    "watch_status" | "watch_stop" => false,
-                    "list" => false,
+                    "watch_status" | "watch_stop" | "stop" | "list" => false,
+                    "start" => matches!(
+                        key,
+                        "workers" | "max_attempts" | "base_ms" | "factor" | "max_delay_ms"
+                    ),
                     "run" => key == "workers",
                     "watch_start" => matches!(
                         key,
                         "directory"
                             | "presets"
                             | "preset"
+                            | "container"
+                            | "profile"
                             | "priority"
                             | "settle_ms"
                             | "ignore_suffixes"
@@ -1243,6 +1283,10 @@ impl App {
                             | "height"
                             | "workers"
                             | "poll_ms"
+                            | "max_attempts"
+                            | "base_ms"
+                            | "factor"
+                            | "max_delay_ms"
                             | "retries"
                     ),
                     _ => !matches!(
@@ -1449,6 +1493,47 @@ impl App {
                     &format!("Watch {}  ·  {}  ·  {count} jobs  ·  {errors} source errors",
                         if watching { "running" } else { "stopped" },
                         status["directory"].as_str().unwrap_or("No folder")), 13, true, CYAN);
+            }
+            if self.operation.kind == "transport_srt" {
+                if let Some(metrics) = self
+                    .operation
+                    .last_response
+                    .as_ref()
+                    .and_then(|v| v.get("metrics"))
+                {
+                    let resp = self.operation.last_response.as_ref().unwrap();
+                    let state = resp["state"].as_str().unwrap_or("unknown");
+                    let role = resp["role"].as_str().unwrap_or("");
+                    let local = resp["local_addr"].as_str().unwrap_or("—");
+                    let peer = resp["peer_addr"].as_str().unwrap_or("—");
+                    c.txt(
+                        x + 24,
+                        result_y + 22,
+                        width - 48,
+                        &format!("Link {state} ({role})  ·  local {local}  ·  peer {peer}"),
+                        13,
+                        true,
+                        CYAN,
+                    );
+                    c.txt(
+                        x + 24,
+                        result_y + 42,
+                        width - 48,
+                        &format!(
+                            "TX {} dgms ({} B)  ·  RX {} dgms ({} B)  ·  Retx {}  ·  ACK {}  ·  Beacons {}",
+                            metrics["datagrams_sent"].as_u64().unwrap_or(0),
+                            metrics["bytes_sent"].as_u64().unwrap_or(0),
+                            metrics["datagrams_received"].as_u64().unwrap_or(0),
+                            metrics["bytes_received"].as_u64().unwrap_or(0),
+                            metrics["retransmissions"].as_u64().unwrap_or(0),
+                            metrics["acknowledgements"].as_u64().unwrap_or(0),
+                            metrics["beacons_sent"].as_u64().unwrap_or(0),
+                        ),
+                        13,
+                        false,
+                        SOFT,
+                    );
+                }
             }
             if let Some(queue) = self
                 .operation
@@ -1945,5 +2030,90 @@ mod operation_tests {
         assert!(sent["packet_count"].as_u64().unwrap() > 0);
         assert_eq!(sent["bytes"], receiver.join().unwrap().unwrap()["bytes"]);
         assert_eq!(fs::read(received).unwrap(), fs::read(source).unwrap());
+    }
+
+    #[test]
+    fn gui_transport_and_render_queue_controls_bind_full_config_and_containers() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("gui-transport-render-controls");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:transport_srt").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:action:send",
+            "op:action:listen",
+            "op:action:start",
+            "op:action:stop",
+            "op:action:status",
+            "op:action:discover",
+            "op:role:caller",
+            "op:role:listener",
+            "op:role:rendezvous",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == action), "missing {action}");
+        }
+        app.action("op:action:start").unwrap();
+        app.action("op:role:rendezvous").unwrap();
+        app.action("op:field:bind").unwrap();
+        app.input("127.0.0.1:0");
+        app.action("op:field:peer").unwrap();
+        app.input("127.0.0.1:9455");
+        app.action("op:field:fec_rows").unwrap();
+        app.input("3");
+        app.action("op:field:fec_cols").unwrap();
+        app.input("4");
+        app.action("op:field:overhead_percent").unwrap();
+        app.input("15");
+        app.action("op:field:beacon_addr").unwrap();
+        app.input("127.0.0.1:9999");
+        let transport_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(transport_payload["action"], "start");
+        assert_eq!(transport_payload["role"], "rendezvous");
+        assert_eq!(transport_payload["fec_rows"], 3);
+        assert_eq!(transport_payload["fec_cols"], 4);
+        assert_eq!(transport_payload["overhead_percent"], 15);
+        assert_eq!(transport_payload["beacon_addr"], "127.0.0.1:9999");
+
+        app.action("op:action:discover").unwrap();
+        let discover_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(discover_payload["action"], "discover");
+        assert!(discover_payload.get("role").is_none());
+
+        app.action("op:kind:render_queue").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:action:render",
+            "op:action:submit",
+            "op:action:start",
+            "op:action:stop",
+            "op:action:watch_start",
+            "op:action:watch_stop",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == action), "missing {action}");
+        }
+        app.action("op:action:start").unwrap();
+        app.action("op:field:workers").unwrap();
+        app.input("4");
+        app.action("op:field:max_attempts").unwrap();
+        app.input("6");
+        let start_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(start_payload["action"], "start");
+        assert_eq!(start_payload["workers"], 4);
+        assert_eq!(start_payload["max_attempts"], 6);
+
+        app.action("op:action:watch_start").unwrap();
+        app.action("op:choice:container:mkv").unwrap();
+        app.action("op:field:directory").unwrap();
+        app.input("/tmp/incoming");
+        let watch_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(watch_payload["action"], "watch_start");
+        assert_eq!(watch_payload["container"], "mkv");
+        assert_eq!(watch_payload["presets"][0]["output_suffix"], ".master.mkv");
     }
 }

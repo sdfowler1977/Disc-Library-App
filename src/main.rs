@@ -94,6 +94,7 @@ mod edit;
 mod sound;
 mod picture;
 mod render;
+mod render_containers;
 mod stream;
 mod playback;
 mod overlay_removal;

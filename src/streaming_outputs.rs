@@ -50,7 +50,14 @@
 //! code.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::transport_srt::{
+    BeaconAnnouncement, FecMatrix, FrameCodec, FrameHeader, FrameKind, FramePacket, PeerRole,
+    TransportConfig, TransportRunner, TransportRunnerConfig, TransportStatus,
+};
 
 /// The result of an operation the module can refuse.
 pub type R<T> = Result<T, String>;
@@ -656,6 +663,31 @@ impl FanOutManager {
             sink,
         });
         Ok(())
+    }
+
+    /// Add an SRT destination backed by a real owned UDP [`TransportRunner`]
+    /// driving `transport_srt::Link`. Returns the bound local socket address.
+    pub fn add_srt_target(
+        &mut self,
+        mut target: StreamTarget,
+        options: SrtTransportOptions,
+    ) -> R<SocketAddr> {
+        if target.protocol != StreamProtocol::Srt {
+            return Err(format!(
+                "the destination {} uses {}, not SRT",
+                target.id,
+                target.protocol.label()
+            ));
+        }
+        if target.stream_key.is_empty() {
+            if let Some(secret) = &options.passphrase {
+                target.stream_key = secret.clone();
+            }
+        }
+        let sink = SrtFrameSink::from_target(&target, options)?;
+        let local_addr = sink.local_addr();
+        self.add_target(target, Box::new(sink))?;
+        Ok(local_addr)
     }
 
     /// Take a destination out of the manager.
@@ -2658,4 +2690,216 @@ fn percentile(sorted: &[u64], percent: f64) -> u64 {
     let rank = (percent / 100.0 * sorted.len() as f64).ceil() as usize;
     let index = rank.saturating_sub(1).min(sorted.len() - 1);
     sorted[index]
+}
+
+// ---------------------------------------------------------------------------
+// Real SRT UDP transport sink for streaming outputs
+// ---------------------------------------------------------------------------
+
+/// Full transport configuration for an SRT [`StreamTarget`] — exposes every
+/// [`TransportConfig`] setting (latency, MTU, FEC matrix, overhead, send
+/// window, late drop, timeouts), role, bind/peer addresses, optional
+/// passphrase, and optional LAN discovery beacon with zero hardcoded ceilings.
+#[derive(Clone, Debug)]
+pub struct SrtTransportOptions {
+    pub role: PeerRole,
+    pub bind: SocketAddr,
+    pub peer: Option<SocketAddr>,
+    pub transport: TransportConfig,
+    pub passphrase: Option<String>,
+    pub handshake_timeout: Duration,
+    pub send_timeout: Duration,
+    pub beacon: Option<BeaconAnnouncement>,
+}
+
+impl SrtTransportOptions {
+    /// Construct SRT transport options with explicit caller-supplied parameters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        role: PeerRole,
+        bind: SocketAddr,
+        peer: Option<SocketAddr>,
+        latency_ms: u32,
+        peer_idle_timeout_ms: u64,
+        mtu: usize,
+        bandwidth_overhead_percent: u32,
+        fec: FecMatrix,
+        send_window_packets: usize,
+    ) -> R<Self> {
+        let transport = TransportConfig::new(
+            latency_ms,
+            peer_idle_timeout_ms,
+            mtu,
+            bandwidth_overhead_percent,
+            fec,
+            send_window_packets,
+        )?;
+        Ok(Self::from_config(role, bind, peer, transport))
+    }
+
+    /// Construct SRT transport options around an existing [`TransportConfig`].
+    pub fn from_config(
+        role: PeerRole,
+        bind: SocketAddr,
+        peer: Option<SocketAddr>,
+        transport: TransportConfig,
+    ) -> Self {
+        let handshake_timeout = Duration::from_millis(transport.handshake_timeout_ms.max(1));
+        let send_timeout = Duration::from_millis(transport.peer_idle_timeout_ms.max(1));
+        Self {
+            role,
+            bind,
+            peer,
+            transport,
+            passphrase: None,
+            handshake_timeout,
+            send_timeout,
+            beacon: None,
+        }
+    }
+
+    /// Configure an authenticated passphrase for the link.
+    pub fn with_passphrase(mut self, passphrase: impl Into<String>) -> Self {
+        let value = passphrase.into();
+        self.passphrase = (!value.is_empty()).then_some(value);
+        self
+    }
+
+    /// Configure whether late packets are dropped after the latency window.
+    pub fn with_late_drop(mut self, late_drop: bool) -> Self {
+        self.transport.late_drop = late_drop;
+        self
+    }
+
+    /// Configure a periodic LAN discovery beacon for this output.
+    pub fn with_beacon(mut self, announcement: BeaconAnnouncement) -> Self {
+        self.beacon = Some(announcement);
+        self
+    }
+}
+
+/// A [`FrameSink`] backed by an owned UDP [`TransportRunner`] driving
+/// `transport_srt::Link`. Each submitted [`Frame`] is framed as a
+/// `transport_srt::FramePacket` and sent across the real UDP socket.
+pub struct SrtFrameSink {
+    runner: TransportRunner,
+    handshake_timeout: Duration,
+    send_timeout: Duration,
+    connected: bool,
+}
+
+impl SrtFrameSink {
+    /// Bind and start the real UDP transport runner for the given SRT options.
+    pub fn open(options: SrtTransportOptions) -> R<Self> {
+        let mut runner_cfg =
+            TransportRunnerConfig::new(options.role, options.bind, options.transport)
+                .with_handshake_timeout(options.handshake_timeout);
+        if let Some(peer) = options.peer {
+            runner_cfg = runner_cfg.with_peer(peer);
+        }
+        if let Some(secret) = options.passphrase {
+            runner_cfg = runner_cfg.with_passphrase(secret);
+        }
+        if let Some(beacon) = options.beacon {
+            runner_cfg = runner_cfg.with_beacon(beacon);
+        }
+        let runner = TransportRunner::start(runner_cfg)?;
+        Ok(Self {
+            runner,
+            handshake_timeout: options.handshake_timeout,
+            send_timeout: options.send_timeout,
+            connected: false,
+        })
+    }
+
+    /// Open an [`SrtFrameSink`] resolving its peer address from `target` when
+    /// `options.peer` is unset and the role requires a peer.
+    pub fn from_target(target: &StreamTarget, mut options: SrtTransportOptions) -> R<Self> {
+        if options.peer.is_none() && options.role != PeerRole::Listener {
+            let resolved = (target.host.as_str(), target.port)
+                .to_socket_addrs()
+                .map_err(|error| format!("resolve SRT target {}:{}: {error}", target.host, target.port))?
+                .next()
+                .ok_or_else(|| format!("SRT target {}:{} resolved to no address", target.host, target.port))?;
+            options.peer = Some(resolved);
+        }
+        if options.passphrase.is_none() && !target.stream_key.is_empty() {
+            options.passphrase = Some(target.stream_key.clone());
+        }
+        Self::open(options)
+    }
+
+    /// The bound local UDP address of this sink.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.runner.local_addr()
+    }
+
+    /// Wait until the UDP handshake (and passphrase proof, if set) finishes.
+    pub fn wait_connected(&mut self, timeout: Duration) -> R<TransportStatus> {
+        let status = self.runner.wait_connected(timeout)?;
+        self.connected = true;
+        Ok(status)
+    }
+
+    /// Live status and counters from the underlying UDP runner.
+    pub fn status(&self) -> TransportStatus {
+        self.runner.status()
+    }
+
+    /// Cleanly stop the UDP runner and return its final status snapshot.
+    pub fn stop(&mut self) -> TransportStatus {
+        self.connected = false;
+        self.runner.stop()
+    }
+}
+
+impl FrameSink for SrtFrameSink {
+    fn submit(&mut self, frame: &Frame) -> Result<(), String> {
+        if !self.connected {
+            self.runner.wait_connected(self.handshake_timeout)?;
+            self.connected = true;
+        }
+        let format_flag = match frame.format {
+            PixelFormat::Rgba => 0u16,
+            PixelFormat::Nv12 => 1u16,
+            PixelFormat::I420 => 2u16,
+        };
+        let timestamp_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64;
+        let packet = FramePacket::new(
+            FrameHeader {
+                kind: FrameKind::Raw,
+                codec: FrameCodec::Raw,
+                flags: format_flag,
+                width: frame.width,
+                height: frame.height,
+                frame_index: frame.sequence,
+                timestamp_us,
+            },
+            frame.as_slice().to_vec(),
+        );
+        self.runner
+            .send_sync(packet.encode(), self.send_timeout)
+            .map(|_| ())
+    }
+}
+
+/// Decode a `transport_srt::FramePacket` payload back into a streaming [`Frame`].
+pub fn decode_srt_frame(bytes: &[u8]) -> R<Frame> {
+    let packet = FramePacket::decode(bytes)?;
+    let format = match packet.header.flags {
+        0 => PixelFormat::Rgba,
+        1 => PixelFormat::Nv12,
+        2 => PixelFormat::I420,
+        other => return Err(format!("unknown frame pixel format flag {other}")),
+    };
+    Ok(Frame::new(
+        packet.header.frame_index,
+        packet.header.width,
+        packet.header.height,
+        format,
+        packet.payload,
+    ))
 }

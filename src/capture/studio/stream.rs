@@ -843,18 +843,40 @@ fn configured_srt_transport() -> R<(crate::transport_srt::TransportConfig, Durat
     let settings = crate::engine_cli::runtime_settings()?;
     let number = |name: &str| -> R<u64> {
         if let Some((variable, raw)) = crate::overrides::studio_environment(name)? {
-            return raw.parse::<u64>().map_err(|_| format!("{variable} must be a positive integer"));
+            return raw.parse::<u64>().map_err(|_| format!("{variable} must be a nonnegative integer"));
         }
         let value = settings.get_int(name).map_err(|e| e.to_string())?;
         u64::try_from(value).map_err(|_| format!("{name} must be nonnegative"))
+    };
+    let flag = |name: &str| -> R<bool> {
+        if let Some((variable, raw)) = crate::overrides::studio_environment(name)? {
+            return match raw.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => Ok(true),
+                "false" | "0" | "no" | "off" => Ok(false),
+                _ => Err(format!("{variable} must be true or false")),
+            };
+        }
+        settings.get_bool(name).map_err(|e| e.to_string())
     };
     let latency = u32::try_from(number("srt.latency_ms")?).map_err(|_| "invalid SRT latency")?;
     let mtu = usize::try_from(number("srt.mtu")?).map_err(|_| "invalid SRT MTU")?;
     let window = usize::try_from(number("srt.window_packets")?).map_err(|_| "invalid SRT window")?;
     let timeout_ms = number("srt.timeout_ms")?;
+    let fec_rows = usize::try_from(number("srt.fec_rows")?).map_err(|_| "invalid SRT FEC rows")?;
+    let fec_cols = usize::try_from(number("srt.fec_cols")?).map_err(|_| "invalid SRT FEC cols")?;
+    let overhead = u32::try_from(number("srt.overhead_percent")?)
+        .map_err(|_| "invalid SRT overhead percent")?;
+    let late_drop = flag("srt.late_drop")?;
     let timeout = Duration::from_millis(timeout_ms);
-    let config = crate::transport_srt::TransportConfig::new(latency, timeout_ms,
-        mtu, 0, crate::transport_srt::FecMatrix::new(2, 2)?, window)?;
+    let mut config = crate::transport_srt::TransportConfig::new(
+        latency,
+        timeout_ms,
+        mtu,
+        overhead,
+        crate::transport_srt::FecMatrix::new(fec_rows, fec_cols)?,
+        window,
+    )?;
+    config.late_drop = late_drop;
     Ok((config, timeout))
 }
 
@@ -1029,6 +1051,35 @@ impl SrtStreamSink {
     pub fn connect_with_passphrase(endpoint: &Endpoint, tracks: StreamTracks,
                                   passphrase: &str, timeout: Duration) -> R<Self> {
         let connection = SrtConnection::from_endpoint(endpoint, timeout)?;
+        Self::from_connection(connection, tracks, passphrase)
+    }
+
+    /// Connect with an explicit caller-provided `TransportConfig` (latency, MTU, FEC,
+    /// overhead, late drop, window), role, bind/peer addresses, and passphrase.
+    pub fn connect_with_config(
+        role: crate::transport_srt::PeerRole,
+        bind: SocketAddr,
+        peer: Option<SocketAddr>,
+        passphrase: &str,
+        config: crate::transport_srt::TransportConfig,
+        tracks: StreamTracks,
+        timeout: Duration,
+    ) -> R<Self> {
+        let connection = SrtConnection {
+            role,
+            bind,
+            peer,
+            config,
+            timeout,
+        };
+        Self::from_connection(connection, tracks, passphrase)
+    }
+
+    fn from_connection(
+        connection: SrtConnection,
+        tracks: StreamTracks,
+        passphrase: &str,
+    ) -> R<Self> {
         let link = connection.open(passphrase)?;
         let policy = crate::streaming_outputs::ReconnectPolicy::new(None, 100, 2.0, None, 0.0)?;
         Ok(Self {
@@ -1043,6 +1094,17 @@ impl SrtStreamSink {
             dropped_packets: 0,
             reconnect_result: None,
         })
+    }
+
+    pub fn transport_config(&self) -> &crate::transport_srt::TransportConfig {
+        &self.connection.config
+    }
+
+    pub fn local_addr(&self) -> R<SocketAddr> {
+        self.link
+            .as_ref()
+            .ok_or_else(|| "SRT link disconnected".to_string())?
+            .local_addr()
     }
 
     /// Carry one encoded packet over the authenticated link.
@@ -1143,6 +1205,7 @@ impl PacketSink for SrtStreamSink {
     }
 
     fn finish(&mut self) -> R<()> {
+        self.link.take();
         Ok(())
     }
 }
@@ -1154,6 +1217,7 @@ pub struct SrtStreamSource {
     bind: std::net::SocketAddr,
     peer: Option<std::net::SocketAddr>,
     passphrase: String,
+    config: Option<crate::transport_srt::TransportConfig>,
     timeout: Duration,
     generation: u64,
 }
@@ -1165,8 +1229,44 @@ impl SrtStreamSource {
         let (config, configured_timeout) = configured_srt_transport()?;
         let link = crate::stream::LiveLink::open(role, bind, peer, passphrase, config,
             timeout.max(configured_timeout))?;
-        Ok(Self { link: Some(link), role, bind, peer, passphrase: passphrase.to_owned(), timeout,
-            generation: 0 })
+        Ok(Self { link: Some(link), role, bind, peer, passphrase: passphrase.to_owned(),
+            config: None, timeout, generation: 0 })
+    }
+
+    /// Open an ingest source with an explicit caller-supplied `TransportConfig`.
+    pub fn open_with_config(
+        role: crate::transport_srt::PeerRole,
+        bind: std::net::SocketAddr,
+        peer: Option<std::net::SocketAddr>,
+        passphrase: &str,
+        config: crate::transport_srt::TransportConfig,
+        timeout: Duration,
+    ) -> R<Self> {
+        let link = crate::stream::LiveLink::open(
+            role,
+            bind,
+            peer,
+            passphrase,
+            config.clone(),
+            timeout,
+        )?;
+        Ok(Self {
+            link: Some(link),
+            role,
+            bind,
+            peer,
+            passphrase: passphrase.to_owned(),
+            config: Some(config),
+            timeout,
+            generation: 0,
+        })
+    }
+
+    pub fn local_addr(&self) -> R<SocketAddr> {
+        self.link
+            .as_ref()
+            .ok_or_else(|| "source disconnected".to_string())?
+            .local_addr()
     }
 
     pub fn receive(&mut self, wait: Duration) -> R<Vec<Packet>> {
@@ -1184,10 +1284,16 @@ impl SrtStreamSource {
     }
 
     pub fn reconnect(&mut self) -> R<()> {
-        let (config, configured_timeout) = configured_srt_transport()?;
+        let (config, timeout) = match &self.config {
+            Some(config) => (config.clone(), self.timeout),
+            None => {
+                let (cfg, configured_timeout) = configured_srt_transport()?;
+                (cfg, self.timeout.max(configured_timeout))
+            }
+        };
         self.link.take();
         self.link = Some(crate::stream::LiveLink::open(self.role, self.bind, self.peer,
-            &self.passphrase, config, self.timeout.max(configured_timeout))?);
+            &self.passphrase, config, timeout)?);
         self.generation = self.generation.wrapping_add(1);
         Ok(())
     }

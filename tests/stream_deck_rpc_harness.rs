@@ -325,9 +325,9 @@ fn stream_deck_rpc_harness() {
     let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
-    // Shared, product, studio and picture tools plus registered file operations.
+    // Shared, product, studio, picture, transport/render service tools plus registered file operations.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 14 + 13 + 4 + operations.len(), "the catalog carries every tool");
+    assert_eq!(tools.len(), 13 + 14 + 13 + 4 + 8 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
@@ -376,6 +376,14 @@ fn stream_deck_rpc_harness() {
         "playbook_run",
         "studio_events",
         "dvd_nav",
+        "transport_start",
+        "transport_stop",
+        "transport_status",
+        "render_queue_enqueue",
+        "render_queue_status",
+        "render_queue_start",
+        "render_queue_stop",
+        "render_queue_watch",
     ] {
         assert!(names.contains(&expected), "the {expected} tool is served");
     }
