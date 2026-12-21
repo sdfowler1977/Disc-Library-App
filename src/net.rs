@@ -415,8 +415,20 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
             json!({"protocolVersion":ver,"capabilities":{"tools":{},"resources":{"subscribe":true}},"serverInfo":{"name":a.name(),"version":VERSION},"instructions":"Call get_capabilities and list_upscalers. Use begin_upload, upload_video and finish_upload before conversion. Poll get_job_status or subscribe to movie://queue. Use validate_output then download_video. Hash-check the download. Subscribe to studio://events for the capture studio event stream."})
         }
         "ping" => json!({}),
-        "accelerator.probe" | "accelerator.select" | "accelerator.bench" | "denoise_grain.process" => {
+        "accelerator.probe"
+        | "accelerator.select"
+        | "accelerator.bench"
+        | "denoise_grain.process" => {
             match command(a, b["method"].as_str().unwrap(), p) {
+                Ok(value) => value,
+                Err(message) => return Some(err(-32602, &message)),
+            }
+        }
+        "settings.describe" | "settings.get" | "settings.set" => {
+            if !p.is_object() {
+                return Some(err(-32602, "Expected JSON object"));
+            }
+            match a.dispatch(b["method"].as_str().unwrap(), p) {
                 Ok(value) => value,
                 Err(message) => return Some(err(-32602, &message)),
             }
@@ -982,14 +994,26 @@ pub(crate) fn peer_device<'a>(capabilities: &'a V, requested: &str) -> R<&'a str
         }
         return Ok("cpu");
     }
-    if !matches!(requested.split(':').next(), Some("gpu" | "npu" | "dsp" | "cuda")) {
+    if !matches!(
+        requested.split(':').next(),
+        Some("gpu" | "npu" | "dsp" | "cuda" | "directml" | "dml" | "vulkan")
+    ) {
         return Err(format!("Unknown paired worker device {requested}"));
     }
     let explicit = requested.contains(':');
-    let class = requested.split(':').next().unwrap_or(requested);
-    let class = if class == "cuda" { "gpu" } else { class };
+    let raw_class = requested.split(':').next().unwrap_or(requested);
+    let class = if matches!(raw_class, "cuda" | "directml" | "dml" | "vulkan") {
+        "gpu"
+    } else {
+        raw_class
+    };
     if let Some(entries) = capabilities["devices"].as_array() {
-        let eligible = entries.iter().filter(|d| d["available"] == true && d["backend"] == class)
+        let eligible = entries
+            .iter()
+            .filter(|d| {
+                d["available"] == true
+                    && (d["backend"] == class || d["backend"] == raw_class)
+            })
             .filter_map(|d| d["id"].as_str());
         if let Some(id) = eligible.clone().find(|id| *id == requested) {
             return Ok(id);
@@ -1238,11 +1262,22 @@ mod checks {
             {"id":"gpu:offline","backend":"gpu","available":false},
             {"id":"gpu:local","backend":"gpu","available":true},
             {"id":"gpu:second","backend":"gpu","available":true},
+            {"id":"directml:0","backend":"directml","available":true},
+            {"id":"directml:offline","backend":"directml","available":false},
+            {"id":"vulkan:0","backend":"vulkan","available":true},
+            {"id":"cuda:2","backend":"gpu","available":true},
             {"id":"npu:offline","backend":"npu","available":false},
             {"id":"npu:ready","backend":"npu","available":true}]});
         assert!(peer_device(&peer, "gpu:other").is_err());
         assert_eq!(peer_device(&peer, "gpu:second").unwrap(), "gpu:second");
         assert!(peer_device(&peer, "gpu:offline").is_err());
+        assert_eq!(peer_device(&peer, "directml:0").unwrap(), "directml:0");
+        assert!(peer_device(&peer, "directml:offline").is_err());
+        assert!(peer_device(&peer, "directml:absent").is_err());
+        assert_eq!(peer_device(&peer, "vulkan:0").unwrap(), "vulkan:0");
+        assert!(peer_device(&peer, "vulkan:absent").is_err());
+        assert_eq!(peer_device(&peer, "cuda:2").unwrap(), "cuda:2");
+        assert!(peer_device(&peer, "cuda:9").is_err());
         assert!(peer_device(&peer, "npu:absent").is_err());
         assert!(peer_device(&peer, "npu:offline").is_err());
         assert_eq!(peer_device(&peer, "npu:ready").unwrap(), "npu:ready");

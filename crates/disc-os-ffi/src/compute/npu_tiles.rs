@@ -94,7 +94,6 @@ pub(super) fn dispatch(
         1,
     ];
     let filter_shape = [kernel as u32, kernel as u32, 1, channels as u32];
-    let _stdout_silence = super::StdoutSilence::enter();
     let (output, detail) =
         super::npu_graph::execute(&input, shape, &filters, filter_shape, scale as u32)?;
     let expected = product(&[width, height, channels])?;
@@ -191,7 +190,6 @@ pub(super) fn convolve(
         shape[3],
         u32::try_from(output_channels).map_err(|_| "NPU channels exceed u32")?,
     ];
-    let _stdout_silence = super::StdoutSilence::enter();
     let (output, detail) = super::npu_graph::execute(&input, shape, &filters, filter_shape, 1)?;
     let count = product(&[plane, output_channels])?;
     if output.len() != count {

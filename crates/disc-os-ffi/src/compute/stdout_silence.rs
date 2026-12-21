@@ -40,6 +40,12 @@ static REDIRECT: (Mutex<RedirectState>, Condvar) = (
 /// even when inner QNN helpers also acquire a guard.
 pub struct StdoutSilence {
     active: bool,
+    // Holds Rust's process-wide reentrant stdout lock while FD 1 is redirected
+    // so unrelated threads calling `println!` / `std::io::stdout()` wait until
+    // FD 1 is restored instead of losing output to the null sink. Rust drops
+    // struct fields strictly after `Drop::drop`, so FD 1 is always restored
+    // before the stdout lock is released.
+    _stdout_lock: Option<std::io::StdoutLock<'static>>,
     _not_send: PhantomData<*mut ()>,
 }
 
@@ -56,9 +62,11 @@ impl StdoutSilence {
         if !super::qnn_stdout_silence_for(log_env) {
             return Self {
                 active: false,
+                _stdout_lock: None,
                 _not_send: PhantomData,
             };
         }
+        let stdout_lock = std::io::stdout().lock();
         let current = std::thread::current().id();
         let (lock, cvar) = &REDIRECT;
         let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -77,6 +85,7 @@ impl StdoutSilence {
         drop(state);
         Self {
             active: true,
+            _stdout_lock: Some(stdout_lock),
             _not_send: PhantomData,
         }
     }
@@ -627,6 +636,13 @@ mod tests {
                                 }
                             });
                         }
+                        for peer in 0..4 {
+                            scope.spawn(move || {
+                                for step in 0..40 {
+                                    println!("PEER_STDOUT_LINE peer={peer} step={step}");
+                                }
+                            });
+                        }
                     });
                     emit_c_puts("CONCURRENT_RESTORED_C_MARKER");
                     flush_c_stdout();
@@ -674,12 +690,22 @@ mod tests {
             }
         }
 
-        // Concurrent worker threads must serialize cleanly with zero leaked trace lines.
+        // Concurrent worker threads must serialize cleanly with zero leaked trace lines,
+        // and unrelated peer threads writing to std::io::stdout() must not lose a single line.
         let concurrent_out = run_child("concurrent", None);
         assert!(
             !concurrent_out.contains("CONCURRENT_TRACE"),
             "concurrent guard leaked trace: {concurrent_out:?}"
         );
+        for peer in 0..4 {
+            for step in 0..40 {
+                let expected = format!("PEER_STDOUT_LINE peer={peer} step={step}");
+                assert!(
+                    concurrent_out.lines().any(|l| l == expected),
+                    "peer stdout line lost while another thread held StdoutSilence: missing {expected:?}"
+                );
+            }
+        }
         assert!(
             concurrent_out.lines().any(|l| l == "CONCURRENT_RESTORED_C_MARKER")
                 && concurrent_out

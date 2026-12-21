@@ -2198,10 +2198,16 @@ impl RecurrentSrEngine {
         let out_height = height * factor;
         let frame = match model {
             Some(model) => {
-                model.upscale_rgb24_report(&last.frame, width, height, out_width, out_height)?.0
+                if enlarge.engine() == Engine::Cpu {
+                    model.upscale_rgb24(&last.frame, width, height, out_width, out_height)?
+                } else {
+                    model
+                        .upscale_rgb24_report(&last.frame, width, height, out_width, out_height)?
+                        .0
+                }
             }
             None => {
-                if factor == 2 {
+                if factor == 2 && enlarge.engine() != Engine::Cpu {
                     match hardware_upscale_rgb24_report(&last.frame, width, height) {
                         Ok(Some((pixels, _))) => pixels,
                         _ => bicubic_enlarge(&last.frame, width, height, factor)?,
@@ -3357,28 +3363,12 @@ mod tests {
         );
         assert_eq!(engine.frames_folded(), 2);
 
-        // The same sequence produces the same enlargement. Automatic
-        // selection reads the tile times the first run recorded, so the
-        // second run can land on a different precision route (NPU FP16,
-        // GPU FP16, or the CPU fallback); those routes round the same
-        // bicubic within one code value, so the runs agree within one
-        // LSB per channel.
+        // The same sequence produces the same bytes.
         let mut again = RecurrentSrEngine::with_cpu_dispatch(RecurrentConfig::default());
         let repeated = again
             .upscale(None, &frames, width, height, factor)
             .unwrap();
-        assert_eq!(output.frame.len(), repeated.frame.len());
-        let drift = output
-            .frame
-            .iter()
-            .zip(&repeated.frame)
-            .map(|(a, b)| a.abs_diff(*b))
-            .max()
-            .unwrap_or(0);
-        assert!(
-            drift <= 1,
-            "the two runs drifted {drift} codes on the same sequence"
-        );
+        assert_eq!(output.frame, repeated.frame);
     }
 
     #[test]

@@ -3552,7 +3552,7 @@ fn change(c: &mut Config, x: &V) -> R<()> {
         }
     }
     if let Some(device) = x["device"].as_str() {
-        if device != "cpu" {
+        if !matches!(device, "cpu" | "auto") {
             let peer_path = home().join("worker.peer");
             if peer_path.is_file() {
                 let peer = net::Client::load(&peer_path)?;
@@ -3888,6 +3888,24 @@ impl App for Desktop {
             .unwrap_or_else(Config::load);
         match k {
             "accelerator.probe" | "accelerator.select" | "accelerator.bench" => crate::frame_bench::rpc(k, x),
+            "settings.describe" | "settings.get" => crate::engine_cli::settings_rpc(k, x),
+            "settings.set" => {
+                let changing_encode_device = x.get("key").and_then(V::as_str) == Some("enc.device");
+                if changing_encode_device && self.jobs.lock().unwrap().iter().any(Job::active) {
+                    return Err("Settings unlock when all jobs finish or stop.".into());
+                }
+                let result = crate::engine_cli::settings_rpc(k, x)?;
+                if changing_encode_device {
+                    if let Some(device) = result.get("value").and_then(V::as_str) {
+                        let mut guard = self.cfg.lock().unwrap();
+                        if let Some(cfg) = guard.as_mut() {
+                            cfg.device = device.to_owned();
+                            *self.changed.lock().unwrap() = Some(cfg.clone());
+                        }
+                    }
+                }
+                Ok(result)
+            }
             "denoise_grain.process" => denoise_frame(x),
             "disc_programs"=>{
                 let job=self.jobs.lock().unwrap().iter().find(|j|j.id==x["job_id"]).cloned().ok_or("Unknown job")?;
@@ -3917,6 +3935,9 @@ impl App for Desktop {
                 )
             }
             "get_configuration" => {
+                if home().join("settings").is_file() {
+                    c.device = Config::load().device;
+                }
                 let mut v = settings(&c);
                 v["devices"] = V::Array(crate::accelerator::devices());
                 v["settings_locked"] = json!(self.jobs.lock().unwrap().iter().any(Job::active));

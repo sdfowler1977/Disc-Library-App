@@ -37,13 +37,6 @@ pub fn qnn_stdout_silence_for(value: Option<&str>) -> bool {
     qnn_log_level_for(value) != QNN_LOG_LEVEL_VERBOSE
 }
 
-/// Whether native C/OS stdout is silenced under the live `DISC_LIBRARY_QNN_LOG`
-/// environment variable.
-pub fn qnn_stdout_silenced() -> bool {
-    let value = std::env::var(QNN_LOG_ENV).ok();
-    qnn_stdout_silence_for(value.as_deref())
-}
-
 thread_local! {
     /// A worker sets this only for the lifetime of its dedicated job thread.
     /// Local interactive work keeps automatic device placement.
@@ -88,6 +81,7 @@ pub(crate) mod interpolation;
 pub(crate) mod interpolation;
 #[cfg(any(windows, test))]
 mod npu_graph;
+mod npu_lock;
 #[cfg(any(windows, test))]
 mod npu_package;
 #[cfg(windows)]
@@ -98,6 +92,7 @@ mod npu_provider;
 mod npu_tiles;
 mod stdout_silence;
 
+pub use npu_lock::is_htp_contention_error;
 pub use stdout_silence::StdoutSilence;
 
 #[cfg(windows)]
@@ -131,7 +126,6 @@ pub fn probe() -> Report {
     {
         let mut report = adapters::probe();
         let verify_adapter = |npu: bool, device_id: &str| -> Result<(), String> {
-            let _stdout_silence = npu.then(StdoutSilence::enter);
             let prev = JOB_DEVICE.with_borrow(|c| c.clone());
             JOB_DEVICE.set(Some(format!("{}:{}", if npu { "npu" } else { "gpu" }, device_id)));
             let outcome = (|| {
@@ -169,6 +163,7 @@ pub fn probe() -> Report {
             outcome
         };
         let mut verified = Vec::with_capacity(report.devices.len());
+        let mut npu_verified: Option<String> = None;
         let mut npu_err: Vec<String> = Vec::new();
         let mut gpu_err: Vec<String> = Vec::new();
         for device in report.devices {
@@ -176,39 +171,39 @@ pub fn probe() -> Report {
             match verify_adapter(npu, &device.id) {
                 Ok(()) => {
                     if npu {
-                        if let Some(detail) = NPU_DETAIL.with_borrow(|d| d.clone()) {
-                            report.npu = Ok(format!("{}: {detail}", device.name));
-                        }
+                        let status = if let Some(detail) = NPU_DETAIL.with_borrow(|d| d.clone()) {
+                            format!("{}: {detail}", device.name)
+                        } else {
+                            device.name.clone()
+                        };
+                        npu_verified = Some(status);
                     }
                     verified.push(device)
                 }
                 Err(error) => {
                     if npu {
-                        npu_err.push(format!("{}: {error}", device.name));
+                        let summary = format!("{}: {error}", device.name);
+                        if is_htp_contention_error(&error) {
+                            // Keep a discovered NPU in `devices` when only the
+                            // bounded contention wait was exceeded so transient
+                            // contention is reported truthfully rather than
+                            // turning a present NPU into hardware absence.
+                            verified.push(device);
+                        }
+                        npu_err.push(summary);
                     } else {
                         gpu_err.push(format!("{}: {error}", device.name));
                     }
                 }
             }
         }
-        report.npu = verified
-            .iter()
-            .find(|d| d.backend == "npu")
-            .map(|d| {
-                report
-                    .npu
-                    .as_ref()
-                    .ok()
-                    .cloned()
-                    .unwrap_or_else(|| d.name.clone())
-            })
-            .ok_or_else(|| {
-                if npu_err.is_empty() {
-                    report.npu.err().unwrap_or_else(|| "NPU unavailable".into())
-                } else {
-                    npu_err.join("; ")
-                }
-            });
+        report.npu = npu_verified.ok_or_else(|| {
+            if npu_err.is_empty() {
+                report.npu.err().unwrap_or_else(|| "NPU unavailable".into())
+            } else {
+                npu_err.join("; ")
+            }
+        });
         report.gpu = verified
             .iter()
             .find(|d| d.backend == "gpu")
@@ -275,7 +270,6 @@ pub fn dispatch(
     #[cfg(windows)]
     {
         if npu {
-            let _stdout_silence = StdoutSilence::enter();
             let device = adapters::select_npu()?;
             let (values, detail) = npu_tiles::dispatch(pixels, width, height, scale)?;
             NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
@@ -335,7 +329,6 @@ pub fn convolve(
     #[cfg(windows)]
     {
         if npu {
-            let _stdout_silence = StdoutSilence::enter();
             let device = adapters::select_npu()?;
             let (values, detail) = npu_tiles::convolve(
                 pixels,

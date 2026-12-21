@@ -47,10 +47,36 @@ struct State {
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-static COMPUTE: OnceLock<disc_os_ffi::compute::Report> = OnceLock::new();
+static COMPUTE: Mutex<Option<disc_os_ffi::compute::Report>> = Mutex::new(None);
 static SIGNAL: OnceLock<disc_os_ffi::signal::Report> = OnceLock::new();
-fn compute_report() -> &'static disc_os_ffi::compute::Report {
-    COMPUTE.get_or_init(disc_os_ffi::compute::probe)
+fn compute_report() -> disc_os_ffi::compute::Report {
+    {
+        let guard = COMPUTE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(report) = guard.as_ref() {
+            let contended = report
+                .npu
+                .as_ref()
+                .err()
+                .is_some_and(|e| disc_os_ffi::compute::is_htp_contention_error(e));
+            if !contended {
+                return report.clone();
+            }
+        }
+    }
+    let fresh = disc_os_ffi::compute::probe();
+    let mut guard = COMPUTE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(fresh.clone());
+    fresh
+}
+fn cached_compute_report() -> Option<disc_os_ffi::compute::Report> {
+    COMPUTE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 fn signal_report() -> &'static disc_os_ffi::signal::Report {
     SIGNAL.get_or_init(disc_os_ffi::signal::probe)
@@ -273,6 +299,9 @@ fn selection(
     p95: Option<f64>,
 ) -> (&'static str, String) {
     let npu = compute.is_some_and(|c| c.npu.is_ok());
+    let npu_contended = compute
+        .and_then(|c| c.npu.as_ref().err())
+        .filter(|e| disc_os_ffi::compute::is_htp_contention_error(e));
     let gpu = compute.is_some_and(|c| c.gpu.is_ok());
     let dsp = signal.is_some_and(|s| s.unsigned.is_ok());
     let unavailable = |name: &str, result: Option<&Result<String, String>>| match result {
@@ -291,7 +320,21 @@ fn selection(
             ("npu", "NPU available within measured frame budget".into())
         }
         "auto" if gpu && npu => ("gpu", "NPU exceeded the measured frame budget".into()),
+        "auto" if gpu && npu_contended.is_some() => (
+            "gpu",
+            format!(
+                "NPU contended after bounded wait; falling back to GPU: {}",
+                npu_contended.unwrap()
+            ),
+        ),
         "auto" if gpu => ("gpu", "GPU available".into()),
+        "auto" if dsp && npu_contended.is_some() => (
+            "dsp",
+            format!(
+                "NPU contended after bounded wait; falling back to DSP: {}",
+                npu_contended.unwrap()
+            ),
+        ),
         "auto" if dsp => ("dsp", "DSP available".into()),
         "auto" if npu => (
             "cpu",
@@ -322,11 +365,12 @@ pub fn probe() -> Value {
     } else {
         SIGNAL.get()
     };
-    report(Some(c), s)
+    report(Some(&c), s)
 }
 
 pub fn devices() -> Vec<Value> {
-    inventory(Some(compute_report()), Some(signal_report()))
+    let c = compute_report();
+    inventory(Some(&c), Some(signal_report()))
 }
 
 fn inventory(
@@ -351,18 +395,34 @@ fn inventory(
             "gpu" => report.gpu.is_ok(),
             _ => false,
         };
-        let available = verified;
-        listed.push(
-            json!({"id":format!("{}:{}",device.backend, device.id),"name":device.name,
-            "backend":device.backend,"available":available,"dedicated_bytes":device.dedicated_bytes,
-            "shared_bytes":device.shared_bytes}),
-        );
+        let contended = device.backend == "npu"
+            && report
+                .npu
+                .as_ref()
+                .err()
+                .is_some_and(|e| disc_os_ffi::compute::is_htp_contention_error(e));
+        let mut entry = json!({
+            "id": format!("{}:{}", device.backend, device.id),
+            "name": device.name,
+            "backend": device.backend,
+            "available": verified,
+            "dedicated_bytes": device.dedicated_bytes,
+            "shared_bytes": device.shared_bytes
+        });
+        if contended {
+            entry["status"] = json!("contended");
+            if let Err(err) = &report.npu {
+                entry["contention_reason"] = json!(err);
+            }
+        }
+        listed.push(entry);
     }
     listed
 }
 
 pub fn status() -> Value {
-    report(COMPUTE.get(), SIGNAL.get())
+    let c = cached_compute_report();
+    report(c.as_ref(), SIGNAL.get())
 }
 
 fn report(
@@ -379,6 +439,12 @@ fn report(
         .contains(':')
         .then(|| exact_device(&options.accelerator).err())
         .flatten();
+    let npu_contended = c.is_some_and(|r| {
+        r.npu
+            .as_ref()
+            .err()
+            .is_some_and(|e| disc_os_ffi::compute::is_htp_contention_error(e))
+    });
     let (selected, reason) = if let Some(error) = invalid_pin {
         ("cpu", error)
     } else if c.is_none() && !matches!(backend_name(&options.accelerator), "cpu" | "dsp") {
@@ -391,7 +457,12 @@ fn report(
         "devices":inventory(c,s),"device_operators":guard.last_operators,
         "npu_tiles":guard.last_backend_tiles.0,"gpu_tiles":guard.last_backend_tiles.1,
         "dsp_tiles":guard.last_backend_tiles.2,"cpu_tiles":guard.last_backend_tiles.3,
-        "fallback_reason":guard.last_fallback_reason.as_ref().or_else(|| (selected != backend_name(&options.accelerator) && (options.accelerator != "auto" || selected == "cpu")).then_some(&reason)),
+        "fallback_reason":guard.last_fallback_reason.as_ref().or_else(|| {
+            ((selected != backend_name(&options.accelerator)
+                && (options.accelerator != "auto" || selected == "cpu"))
+                || (options.accelerator == "auto" && npu_contended && selected != "npu"))
+                .then_some(&reason)
+        }),
         "tiles":guard.last_execution.as_ref().map_or(0,|r| r.1+r.2),
         "active_backend":guard.last_execution.as_ref().map(|r|r.0.as_str()).unwrap_or("none"),
         "device_tile_count":guard.last_execution.as_ref().map_or(0,|r|r.1),
@@ -856,11 +927,12 @@ fn process_plane(
             }),
         ));
     }
-    let c = if matches!(backend_name(&o.accelerator), "cpu" | "dsp") {
+    let c_owned = if matches!(backend_name(&o.accelerator), "cpu" | "dsp") {
         None
     } else {
         Some(compute_report())
     };
+    let c = c_owned.as_ref();
     let s = if matches!(backend_name(&o.accelerator), "dsp" | "auto") {
         Some(signal_report())
     } else {
@@ -1055,7 +1127,15 @@ fn process_plane(
             selected = "npu";
         }
         if (o.accelerator != "auto" && selected != backend_name(&o.accelerator))
-            || (o.accelerator == "auto" && selected != "npu" && c.is_some_and(|r| r.npu.is_ok()))
+            || (o.accelerator == "auto"
+                && selected != "npu"
+                && c.is_some_and(|r| {
+                    r.npu.is_ok()
+                        || r.npu
+                            .as_ref()
+                            .err()
+                            .is_some_and(|e| disc_os_ffi::compute::is_htp_contention_error(e))
+                }))
         {
             fallback_reason.get_or_insert(reason);
         }
@@ -1282,5 +1362,73 @@ mod tests {
         assert_eq!(frame_estimate(None, 8, 3), None);
         assert!(frame_estimate(Some(1.0), 8, 1).unwrap() < 16.667);
         assert!(frame_estimate(Some(1.0), 8, 3).unwrap() > 16.667);
+    }
+
+    #[test]
+    fn contended_npu_remains_in_inventory_and_reports_contention_truthfully() {
+        let npu_dev = disc_os_ffi::compute::DeviceInfo {
+            id: "0000000000012c88".into(),
+            name: "Neural Processing Unit".into(),
+            backend: "npu".into(),
+            dedicated_bytes: None,
+            shared_bytes: Some(16 * 1024 * 1024 * 1024),
+        };
+        let gpu_dev = disc_os_ffi::compute::DeviceInfo {
+            id: "0000000000012c87".into(),
+            name: "Integrated GPU".into(),
+            backend: "gpu".into(),
+            dedicated_bytes: Some(512 * 1024 * 1024),
+            shared_bytes: Some(16 * 1024 * 1024 * 1024),
+        };
+
+        // Verified NPU: listed available, auto selects npu without contention status.
+        let verified = disc_os_ffi::compute::Report {
+            adapters: vec![npu_dev.name.clone(), gpu_dev.name.clone()],
+            devices: vec![npu_dev.clone(), gpu_dev.clone()],
+            npu: Ok("Neural Processing Unit: device=0000000000012c88".into()),
+            gpu: Ok(gpu_dev.name.clone()),
+            direct_ml: Ok("graph execution verified by impulse readback".into()),
+        };
+        let verified_inv = inventory(Some(&verified), None);
+        let npu_entry = verified_inv
+            .iter()
+            .find(|d| d["id"] == "npu:0000000000012c88")
+            .expect("verified NPU present");
+        assert_eq!(npu_entry["available"], true);
+        assert!(npu_entry.get("status").is_none());
+        let (selected, _) = selection(&Options::default(), Some(&verified), None, None);
+        assert_eq!(selected, "npu");
+
+        // Contended NPU (bounded wait / retries exhausted): stays in devices with
+        // status="contended" rather than disappearing, and auto fallback names contention.
+        let contended = disc_os_ffi::compute::Report {
+            adapters: vec![npu_dev.name.clone(), gpu_dev.name.clone()],
+            devices: vec![npu_dev, gpu_dev],
+            npu: Err(
+                "Neural Processing Unit: HTP contention after 7 attempts: graphExecute=0x178f"
+                    .into(),
+            ),
+            gpu: Ok("Integrated GPU".into()),
+            direct_ml: Ok("graph execution verified by impulse readback".into()),
+        };
+        let contended_inv = inventory(Some(&contended), None);
+        let npu_entry = contended_inv
+            .iter()
+            .find(|d| d["id"] == "npu:0000000000012c88")
+            .expect("contended NPU must not disappear from devices");
+        assert_eq!(npu_entry["available"], false);
+        assert_eq!(npu_entry["status"], "contended");
+        assert!(
+            npu_entry["contention_reason"]
+                .as_str()
+                .is_some_and(|s| s.contains("0x178f")),
+            "{npu_entry}"
+        );
+        let (selected, reason) = selection(&Options::default(), Some(&contended), None, None);
+        assert_eq!(selected, "gpu");
+        assert!(
+            reason.contains("NPU contended") && reason.contains("0x178f"),
+            "auto fallback must report contention truthfully: {reason}"
+        );
     }
 }

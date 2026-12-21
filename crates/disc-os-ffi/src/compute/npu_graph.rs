@@ -2,6 +2,7 @@
 use std::ffi::{c_char, c_void};
 use std::io::Write;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 
 type Raw = *mut c_void;
 #[cfg(windows)]
@@ -188,60 +189,378 @@ const _: () = {
     assert!(std::mem::offset_of!(HtpConfig, value) == 8);
 };
 
-/// Formats one QNN log message when its severity is within `max_level`.
+/// Bounded capture of formatted QNN error-level messages emitted during the
+/// active HTP session. Because `HtpSessionLock` serializes HTP sessions, each
+/// session clears this buffer on entry and drains it into any error diagnostic
+/// so callers and retry classification receive the formatted QNN reason while
+/// default runs keep stderr at 0 bytes.
+static SESSION_QNN_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+const MAX_SESSION_QNN_ERRORS: usize = 16;
+
+fn clear_session_errors() {
+    let mut guard = SESSION_QNN_ERRORS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.clear();
+}
+
+fn record_session_error(line: &str) {
+    let mut guard = SESSION_QNN_ERRORS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.len() < MAX_SESSION_QNN_ERRORS {
+        guard.push(line.to_owned());
+    }
+}
+
+fn take_session_errors() -> Vec<String> {
+    let mut guard = SESSION_QNN_ERRORS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::take(&mut *guard)
+}
+
+#[cfg(any(windows, test))]
+fn attach_session_errors(mut error: String, captured: &[String]) -> String {
+    if !captured.is_empty() {
+        error.push_str("; qnn_log=[");
+        error.push_str(&captured.join(" | "));
+        error.push(']');
+    }
+    error
+}
+
+/// Returns the index immediately after a C printf conversion specifier starting
+/// at `bytes[start]` (where `bytes[start] == b'%'`), or `None` if it is not a
+/// conversion specifier (`%%` is handled separately by callers).
+fn printf_specifier_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if i >= bytes.len() || bytes[i] == b'%' {
+        return None;
+    }
+    // Flags
+    while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+        i += 1;
+    }
+    // Width
+    if i < bytes.len() && bytes[i] == b'*' {
+        i += 1;
+    } else {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    // Precision
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        if i < bytes.len() && bytes[i] == b'*' {
+            i += 1;
+        } else {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+    }
+    // Length modifiers (ISO C + MSVC I32/I64/I)
+    if i + 2 < bytes.len()
+        && bytes[i] == b'I'
+        && ((bytes[i + 1] == b'6' && bytes[i + 2] == b'4')
+            || (bytes[i + 1] == b'3' && bytes[i + 2] == b'2'))
+    {
+        i += 3;
+    } else if i + 1 < bytes.len()
+        && ((bytes[i] == b'h' && bytes[i + 1] == b'h')
+            || (bytes[i] == b'l' && bytes[i + 1] == b'l'))
+    {
+        i += 2;
+    } else if i < bytes.len() && matches!(bytes[i], b'h' | b'l' | b'j' | b'z' | b't' | b'L' | b'I')
+    {
+        i += 1;
+    }
+    // Conversion specifier
+    if i < bytes.len()
+        && matches!(
+            bytes[i],
+            b'd' | b'i'
+                | b'u'
+                | b'o'
+                | b'x'
+                | b'X'
+                | b'f'
+                | b'F'
+                | b'e'
+                | b'E'
+                | b'g'
+                | b'G'
+                | b'a'
+                | b'A'
+                | b'c'
+                | b's'
+                | b'p'
+                | b'n'
+        )
+    {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `text` contains at least one unescaped C printf conversion
+/// specifier (e.g. `%d`, `%s`, `%#x`). Escaped `%%` does not count.
+fn has_printf_specifier(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if bytes.get(i + 1) == Some(&b'%') {
+                i += 2;
+                continue;
+            }
+            if printf_specifier_end(bytes, i).is_some() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Replaces any unexpanded C printf conversion specifiers with `<arg>` and
+/// unescapes `%%` to `%`, so raw `%d`/`%s` format tokens never leak when no
+/// `va_list` argument pointer is available.
+fn sanitize_unexpanded_format(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut chunk_start = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if bytes.get(i + 1) == Some(&b'%') {
+                out.push_str(&text[chunk_start..i]);
+                out.push('%');
+                i += 2;
+                chunk_start = i;
+                continue;
+            }
+            if let Some(end) = printf_specifier_end(bytes, i) {
+                out.push_str(&text[chunk_start..i]);
+                out.push_str("<arg>");
+                i = end;
+                chunk_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[chunk_start..]);
+    out
+}
+
+#[cfg(windows)]
+mod c_format {
+    use std::ffi::{c_char, c_void};
+    use std::ptr::null_mut;
+    use std::sync::OnceLock;
+
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    /// Microsoft UCRT `<corecrt_stdio_config.h>` option bit for C99-compliant
+    /// `vsnprintf` behavior (`1ULL << 1`).
+    const CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR: u64 = 1u64 << 1;
+
+    type StdioCommonVsprintf = unsafe extern "C" fn(
+        options: u64,
+        buffer: *mut c_char,
+        buffer_count: usize,
+        format: *const c_char,
+        locale: *mut c_void,
+        arglist: *mut c_void,
+    ) -> i32;
+
+    type MsvcrtVsnprintf = unsafe extern "C" fn(
+        buffer: *mut c_char,
+        buffer_count: usize,
+        format: *const c_char,
+        arglist: *mut c_void,
+    ) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(path: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+
+    #[derive(Clone, Copy)]
+    enum Formatter {
+        Ucrt(StdioCommonVsprintf),
+        Msvcrt(MsvcrtVsnprintf),
+        Unavailable,
+    }
+
+    fn resolve_symbol(dll: &str, symbol: &'static [u8]) -> Option<*mut c_void> {
+        let wide: Vec<u16> = dll.encode_utf16().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `LOAD_LIBRARY_SEARCH_SYSTEM32`
+        // confines resolution to the OS system directory. The handle stays loaded
+        // for the process lifetime because the symbol pointer is cached in OnceLock.
+        let module =
+            unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: `module` remains loaded and `symbol` is a NUL-terminated static string.
+        let proc = unsafe { GetProcAddress(module, symbol.as_ptr()) };
+        (!proc.is_null()).then_some(proc)
+    }
+
+    fn formatter() -> Formatter {
+        static FORMATTER: OnceLock<Formatter> = OnceLock::new();
+        *FORMATTER.get_or_init(|| {
+            if let Some(proc) = resolve_symbol("ucrtbase.dll", b"__stdio_common_vsprintf\0") {
+                // SAFETY: `ucrtbase.dll` exports `__stdio_common_vsprintf` with the
+                // exact Microsoft UCRT C ABI on Windows x64 and ARM64.
+                return Formatter::Ucrt(unsafe { std::mem::transmute(proc) });
+            }
+            if let Some(proc) = resolve_symbol("msvcrt.dll", b"_vsnprintf\0") {
+                // SAFETY: `msvcrt.dll` exports `_vsnprintf` with the standard C ABI.
+                return Formatter::Msvcrt(unsafe { std::mem::transmute(proc) });
+            }
+            Formatter::Unavailable
+        })
+    }
+
+    /// Formats `fmt` with a Windows `va_list` (`char*` on both x64 and ARM64)
+    /// into a bounded 4 KB stack buffer without creating a static linker
+    /// dependency on inline UCRT `vsnprintf`.
+    ///
+    /// # Safety
+    /// `fmt` must be a valid NUL-terminated C format string and `args` must be
+    /// a valid non-null Windows `va_list` matching `fmt`'s conversion specifiers.
+    pub(super) unsafe fn format_va_list(fmt: *const c_char, args: *mut c_void) -> Option<String> {
+        if fmt.is_null() || args.is_null() {
+            return None;
+        }
+        let mut buf = [0u8; 4096];
+        let kind = formatter();
+        let written = match kind {
+            Formatter::Ucrt(func) => unsafe {
+                func(
+                    CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    fmt,
+                    null_mut(),
+                    args,
+                )
+            },
+            Formatter::Msvcrt(func) => unsafe {
+                func(buf.as_mut_ptr().cast(), buf.len() - 1, fmt, args)
+            },
+            Formatter::Unavailable => return None,
+        };
+        *buf.last_mut().unwrap() = 0;
+        if written < 0 {
+            if matches!(kind, Formatter::Msvcrt(_)) {
+                let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(0);
+                if nul_pos > 0 {
+                    return Some(String::from_utf8_lossy(&buf[..nul_pos]).into_owned());
+                }
+            }
+            return None;
+        }
+        let max_len = (written as usize).min(buf.len() - 1);
+        let nul_pos = buf[..=max_len]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(max_len);
+        Some(String::from_utf8_lossy(&buf[..nul_pos]).into_owned())
+    }
+}
+
+/// Formats one QNN log message when its severity is within `max_level`,
+/// expanding `va_list` arguments on Windows via `ucrtbase.dll`
+/// `__stdio_common_vsprintf` and sanitizing any unexpandable format tokens so
+/// raw `%d`/`%s` specifiers never leak.
 ///
 /// # Safety
 /// `fmt` must be either null or a valid pointer to a NUL-terminated C string.
+/// When `args` is non-null on Windows, it must be a valid Windows `va_list`
+/// matching `fmt`'s conversion specifiers.
 unsafe fn format_log_line(
     fmt: *const c_char,
     level: u32,
     timestamp: u64,
+    args: *mut c_void,
     max_level: u32,
 ) -> Option<String> {
     if level > max_level {
         return None;
     }
-    // SAFETY: a null format has no string to read; a non-null one is the
-    // NUL-terminated string the runtime supplies.
     let text = if fmt.is_null() {
         String::from("(null)")
     } else {
-        unsafe { std::ffi::CStr::from_ptr(fmt) }
-            .to_string_lossy()
-            .into_owned()
+        // SAFETY: non-null `fmt` is a NUL-terminated C string per QNN contract.
+        let raw = unsafe { std::ffi::CStr::from_ptr(fmt) }.to_string_lossy();
+        let expanded = if has_printf_specifier(&raw) {
+            #[cfg(windows)]
+            {
+                // SAFETY: forwarded from QNN's callback contract when `args` is non-null.
+                let formatted = if !args.is_null() {
+                    unsafe { c_format::format_va_list(fmt, args) }
+                } else {
+                    None
+                };
+                formatted.unwrap_or_else(|| sanitize_unexpanded_format(&raw))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = args;
+                sanitize_unexpanded_format(&raw)
+            }
+        } else {
+            let _ = args;
+            if raw.contains("%%") {
+                sanitize_unexpanded_format(&raw)
+            } else {
+                raw.into_owned()
+            }
+        };
+        expanded.trim_end_matches(['\r', '\n']).to_owned()
     };
     Some(format!("[qnn level={level} ts={timestamp}] {text}"))
 }
 
-/// Renders one QNN log message to stderr, keeping the CLI's stdout as pure
-/// JSON. The QNN runtime may call this from several threads; every message is
-/// written as one line under the stderr lock, so lines never interleave.
+/// Renders one QNN log message from the runtime callback.
 ///
-/// Messages above the active `DISC_LIBRARY_QNN_LOG` ceiling (default
-/// `QNN_LOG_LEVEL_ERROR`, or `QNN_LOG_LEVEL_VERBOSE` when
-/// `DISC_LIBRARY_QNN_LOG=verbose`) are dropped before writing so piped stderr
-/// callers never deadlock on verbose runtime trace spam.
+/// Arguments are expanded with the platform `va_list` on Windows (via
+/// dynamically resolved `ucrtbase.dll::__stdio_common_vsprintf`, keeping
+/// static MSVC linking free of inline `vsnprintf` symbol errors).
 ///
-/// The line carries the message's own format string. The C `vsnprintf` that
-/// would expand the message arguments is an inline wrapper on the MSVC
-/// universal CRT and is not exported to the linker, so this logger names no
-/// C symbol at all and writes the text the runtime supplies.
+/// Default runs (`DISC_LIBRARY_QNN_LOG` unset or non-verbose) capture
+/// formatted error-level messages into the active session's diagnostic buffer
+/// while keeping stderr completely silent (0 bytes), so neither transient
+/// retries nor benign runtime notices pollute stderr. Setting
+/// `DISC_LIBRARY_QNN_LOG=verbose` emits readable, fully formatted diagnostics
+/// to stderr under the stderr lock.
 ///
 /// # Safety
-/// The runtime supplies the format string: a null pointer is reported as a
-/// null marker instead of being read, and a non-null pointer is the
-/// NUL-terminated string the runtime's contract supplies. The va_list that
-/// belongs to the format is passed but not consumed here.
+/// The runtime supplies `fmt` (null or NUL-terminated C string) and `args`
+/// (matching Windows `va_list` `char*` on x64 and ARM64).
 unsafe extern "C" fn log_to_stderr(
     fmt: *const c_char,
     level: u32,
     timestamp: u64,
-    _args: *mut c_void,
+    args: *mut c_void,
 ) {
     // SDK log levels: ERROR=1, WARN=2, INFO=3, VERBOSE=4, DEBUG=5.
+    let active_level = super::qnn_log_level();
     // SAFETY: forwarded from the QNN log callback contract.
-    if let Some(line) = unsafe { format_log_line(fmt, level, timestamp, super::qnn_log_level()) } {
-        let _ = writeln!(std::io::stderr(), "{line}");
+    if let Some(line) = unsafe { format_log_line(fmt, level, timestamp, args, active_level) } {
+        if level <= super::QNN_LOG_LEVEL_ERROR {
+            record_session_error(&line);
+        }
+        if active_level == super::QNN_LOG_LEVEL_VERBOSE {
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
     }
 }
 
@@ -345,6 +664,8 @@ fn check(name: &str, code: u64, trace: &mut String) -> Result<(), String> {
     trace.push_str(&format!("; {name}={code:#x}"));
     if code == 0 {
         Ok(())
+    } else if super::npu_lock::is_contention_status(code) {
+        Err(format!("{trace}; {name} failed with {code:#x} (HTP contention)"))
     } else {
         Err(format!("{trace}; {name} failed with {code:#x}"))
     }
@@ -485,26 +806,85 @@ pub(super) fn execute(
         u32::try_from(n.checked_mul(2).ok_or("byte length overflow")?)
             .map_err(|_| "QNN buffer exceeds u32 bytes".into())
     };
-    let input_bytes = bytes(input.len())?;
-    let filter_bytes = bytes(filters.len())?;
-    let conv_bytes = bytes(count(&conv_shape)?)?;
-    let output_bytes = bytes(output_len)?;
+    let plan = GraphPlan {
+        shape,
+        filter_shape,
+        scale,
+        conv_shape,
+        out_shape,
+        output_len,
+        input_bytes: bytes(input.len())?,
+        filter_bytes: bytes(filters.len())?,
+        conv_bytes: bytes(count(&conv_shape)?)?,
+        output_bytes: bytes(output_len)?,
+    };
+    super::npu_lock::retry_on_contention(
+        super::npu_lock::HTP_MAX_RETRIES,
+        std::process::id(),
+        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        || execute_once(input, filters, &plan),
+    )
+}
+
+#[cfg(windows)]
+struct GraphPlan {
+    shape: [u32; 4],
+    filter_shape: [u32; 4],
+    scale: u32,
+    conv_shape: [u32; 4],
+    out_shape: [u32; 4],
+    output_len: usize,
+    input_bytes: u32,
+    filter_bytes: u32,
+    conv_bytes: u32,
+    output_bytes: u32,
+}
+
+#[cfg(windows)]
+fn execute_once(input: &[u16], filters: &[u16], plan: &GraphPlan) -> Result<(Vec<u16>, String), String> {
     let mut output = Vec::new();
     output
-        .try_reserve_exact(output_len)
+        .try_reserve_exact(plan.output_len)
         .map_err(|e| format!("output allocation failed: {e}"))?;
     // A signaling NaN bit pattern marks output elements the provider did not write.
-    output.resize(output_len, 0x7d01u16);
-    // Qualcomm's QnnHtpPrepare writes graph-preparation stage summaries
-    // directly to C stdout (bypassing QnnLog_create). Declare this RAII guard
-    // before loading the provider library or creating QNN handles so every FFI
-    // entrypoint — DLL load, provider query, backend/device/context/graph
-    // creation, finalization, execution, and reverse-order handle/library Drop
-    // teardown on every return or unwind path — runs with stdout silenced
-    // unless DISC_LIBRARY_QNN_LOG=verbose is set.
+    output.resize(plan.output_len, 0x7d01u16);
+    // Lock order invariant: acquire the cross-process HTP mutex FIRST, then
+    // silence native C/OS stdout SECOND. Drop runs in strict reverse order
+    // (power -> handles -> library -> stdout silence -> cross-process mutex)
+    // across normal returns, errors, and panics.
+    let htp_lock = super::npu_lock::HtpSessionLock::acquire()?;
     let _stdout_silence = super::StdoutSilence::enter();
+    clear_session_errors();
+    let result = execute_locked(&htp_lock, input, filters, plan, &mut output);
+    let captured_errors = take_session_errors();
+    match result {
+        Ok(trace) => Ok((output, trace)),
+        Err(error) => Err(attach_session_errors(error, &captured_errors)),
+    }
+}
+
+#[cfg(windows)]
+fn execute_locked(
+    htp_lock: &super::npu_lock::HtpSessionLock,
+    input: &[u16],
+    filters: &[u16],
+    plan: &GraphPlan,
+    output: &mut [u16],
+) -> Result<String, String> {
+    let shape = plan.shape;
+    let filter_shape = plan.filter_shape;
+    let scale = plan.scale;
+    let conv_shape = plan.conv_shape;
+    let out_shape = plan.out_shape;
+    let input_bytes = plan.input_bytes;
+    let filter_bytes = plan.filter_bytes;
+    let conv_bytes = plan.conv_bytes;
+    let output_bytes = plan.output_bytes;
     let library = super::npu_package::load()?;
     let mut trace = format!("package={}; load=ok", library.path);
+    if htp_lock.was_abandoned() {
+        trace.push_str("; mutex=abandoned");
+    }
     // SAFETY: `load` resolved QnnInterface_getProviders from the live DLL.
     let providers: GetProviders = unsafe { std::mem::transmute(library.providers) };
     let mut list = null();
@@ -876,7 +1256,7 @@ pub(super) fn execute(
     h.close(&mut trace)?;
     drop(h);
     drop(library);
-    Ok((output, trace))
+    Ok(trace)
 }
 
 #[cfg(test)]
@@ -1001,6 +1381,7 @@ mod tests {
                     c"fatal".as_ptr(),
                     super::super::QNN_LOG_LEVEL_ERROR,
                     42,
+                    null_mut(),
                     super::super::QNN_LOG_LEVEL_ERROR,
                 )
             },
@@ -1013,6 +1394,7 @@ mod tests {
                         c"noisy".as_ptr(),
                         level,
                         42,
+                        null_mut(),
                         super::super::QNN_LOG_LEVEL_ERROR,
                     )
                 },
@@ -1028,6 +1410,7 @@ mod tests {
                         c"trace".as_ptr(),
                         level,
                         99,
+                        null_mut(),
                         super::super::QNN_LOG_LEVEL_VERBOSE,
                     )
                 },
@@ -1040,6 +1423,7 @@ mod tests {
                     c"debug".as_ptr(),
                     5,
                     99,
+                    null_mut(),
                     super::super::QNN_LOG_LEVEL_VERBOSE,
                 )
             },
@@ -1051,11 +1435,82 @@ mod tests {
                     null(),
                     super::super::QNN_LOG_LEVEL_ERROR,
                     7,
+                    null_mut(),
                     super::super::QNN_LOG_LEVEL_ERROR,
                 )
             },
             Some("[qnn level=1 ts=7] (null)".to_owned())
         );
+    }
+
+    #[test]
+    fn unexpanded_printf_format_tokens_never_leak_raw_specifiers() {
+        assert!(has_printf_specifier(
+            "queueMapping: Unable to import dspqueue on skel for priority %d err = %d res %d"
+        ));
+        assert!(has_printf_specifier(
+            "Graph %s failed in execution with err %d"
+        ));
+        assert!(has_printf_specifier("[ERROR] context %p size %zu status %#x"));
+        assert!(!has_printf_specifier("plain message 100%% ok"));
+        assert!(!has_printf_specifier("unexpected GraphHtpSettings option 66"));
+
+        let sanitized = unsafe {
+            format_log_line(
+                c" <E> queueMapping: Unable to import dspqueue on skel for priority %d err = %d res %d\n"
+                    .as_ptr(),
+                super::super::QNN_LOG_LEVEL_ERROR,
+                0,
+                null_mut(),
+                super::super::QNN_LOG_LEVEL_ERROR,
+            )
+            .unwrap()
+        };
+        assert!(!sanitized.contains("%d"), "leaked %d: {sanitized}");
+        assert!(!sanitized.contains("%s"), "leaked %s: {sanitized}");
+        assert!(!sanitized.ends_with('\n'), "trailing newline: {sanitized:?}");
+        assert!(
+            sanitized.contains("Unable to import dspqueue on skel"),
+            "lost contention text: {sanitized}"
+        );
+
+        let graph_sanitized = unsafe {
+            format_log_line(
+                c"Graph %s failed in execution with err %d".as_ptr(),
+                super::super::QNN_LOG_LEVEL_ERROR,
+                12,
+                null_mut(),
+                super::super::QNN_LOG_LEVEL_ERROR,
+            )
+            .unwrap()
+        };
+        assert!(!graph_sanitized.contains("%s"), "{graph_sanitized}");
+        assert!(!graph_sanitized.contains("%d"), "{graph_sanitized}");
+        assert!(
+            super::super::npu_lock::is_htp_contention_error(&graph_sanitized),
+            "sanitized line must still classify as HTP contention: {graph_sanitized}"
+        );
+
+        assert_eq!(
+            sanitize_unexpanded_format("done 100%%"),
+            "done 100%"
+        );
+    }
+
+    #[test]
+    fn session_error_capture_attaches_to_failed_diagnostics() {
+        clear_session_errors();
+        record_session_error("[qnn level=1 ts=0] Graph tile failed in execution with err 6031");
+        let captured = take_session_errors();
+        assert_eq!(captured.len(), 1);
+        assert!(take_session_errors().is_empty());
+        let attached = attach_session_errors("graphExecute failed with 0x178f".into(), &captured);
+        assert!(attached.contains("qnn_log=["), "{attached}");
+        assert!(
+            attached.contains("Graph tile failed in execution with err 6031"),
+            "{attached}"
+        );
+        assert!(super::super::npu_lock::is_htp_contention_error(&attached));
     }
 
     #[test]

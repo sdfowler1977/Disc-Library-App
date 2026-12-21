@@ -1442,3 +1442,145 @@ fn accel_probe_emits_strictly_valid_json_on_stdout() {
         assert!(parsed["devices"].is_array(), "args={args:?}: {parsed}");
     }
 }
+
+#[test]
+fn enc_device_honors_discovered_devices_and_rejects_unavailable_across_cli_and_serve() {
+    let data = data_dir();
+    let server = Server::start(&data);
+
+    let probe = server.call("accelerator.probe", json!({}));
+    assert_ne!(probe["isError"], true, "{probe}");
+    let devices = probe["structuredContent"]["devices"]
+        .as_array()
+        .expect("discovered devices array")
+        .clone();
+    let available_ids: Vec<String> = devices
+        .iter()
+        .filter(|d| d["available"] == true)
+        .filter_map(|d| d["id"].as_str().map(str::to_owned))
+        .collect();
+    assert!(available_ids.iter().any(|id| id == "cpu"));
+
+    let run_cli = |args: &[&str]| {
+        Command::new(binary())
+            .env("DISC_LIBRARY_DATA", &data)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Default enc.device is cpu across CLI and --serve JSON-RPC.
+    let get_default = run_cli(&["--settings-get", "enc.device"]);
+    assert!(
+        get_default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&get_default.stderr)
+    );
+    let parsed_default: Value = serde_json::from_slice(&get_default.stdout).unwrap();
+    assert_eq!(parsed_default["value"], "cpu");
+
+    let rpc_default = server.request(json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "settings.get",
+        "params": {"key": "enc.device"}
+    }));
+    assert!(rpc_default["error"].is_null(), "{rpc_default}");
+    assert_eq!(rpc_default["result"]["value"], "cpu");
+
+    // 2. Every dynamically discovered available device (cpu, plus any discovered NPU/GPU/DSP)
+    //    and "auto" are accepted by CLI --settings-set and reflected identically across
+    //    --settings-get, --serve settings.get, and --serve get_configuration.
+    let mut candidates = vec!["auto".to_owned()];
+    candidates.extend(available_ids.iter().cloned());
+    for id in &candidates {
+        let set_out = run_cli(&["--settings-set", &format!("enc.device={id}")]);
+        assert!(
+            set_out.status.success(),
+            "CLI --settings-set enc.device={id} failed: {}",
+            String::from_utf8_lossy(&set_out.stderr)
+        );
+        let set_json: Value = serde_json::from_slice(&set_out.stdout).unwrap();
+        assert_eq!(set_json["value"], json!(id));
+
+        let get_out = run_cli(&["--settings-get", "enc.device"]);
+        assert!(get_out.status.success());
+        let get_json: Value = serde_json::from_slice(&get_out.stdout).unwrap();
+        assert_eq!(get_json["value"], json!(id));
+
+        let rpc_get = server.request(json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "settings.get",
+            "params": {"key": "enc.device"}
+        }));
+        assert!(rpc_get["error"].is_null(), "{rpc_get}");
+        assert_eq!(rpc_get["result"]["value"], json!(id));
+
+        let cfg = server.call("get_configuration", json!({}));
+        assert_ne!(cfg["isError"], true, "{cfg}");
+        assert_eq!(cfg["structuredContent"]["device"], json!(id));
+    }
+
+    // 3. --serve JSON-RPC settings.set also accepts discovered devices and "auto",
+    //    persisting consistently back to CLI --settings-get and get_configuration.
+    let target = available_ids
+        .iter()
+        .find(|id| id.as_str() != "cpu")
+        .cloned()
+        .unwrap_or_else(|| "auto".to_owned());
+    let rpc_set = server.request(json!({
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "settings.set",
+        "params": {"key": "enc.device", "value": &target}
+    }));
+    assert!(rpc_set["error"].is_null(), "{rpc_set}");
+    assert_eq!(rpc_set["result"]["value"], json!(target));
+
+    let cli_after = run_cli(&["--settings-get", "enc.device"]);
+    assert!(cli_after.status.success());
+    let cli_after_json: Value = serde_json::from_slice(&cli_after.stdout).unwrap();
+    assert_eq!(cli_after_json["value"], json!(target));
+
+    // 4. Unknown and unavailable explicit device ids are strictly rejected on both
+    //    CLI --settings-set and --serve settings.set without mutating the saved value.
+    for invalid in [
+        "npu:unavailable-device",
+        "gpu:unavailable-device",
+        "vulkan:unavailable-device",
+        "directml:unavailable-device",
+        "cuda:999",
+        "bogus",
+    ] {
+        let bad_cli = run_cli(&["--settings-set", &format!("enc.device={invalid}")]);
+        assert!(
+            !bad_cli.status.success(),
+            "CLI --settings-set enc.device={invalid} unexpectedly succeeded"
+        );
+        let err_text = String::from_utf8_lossy(&bad_cli.stderr);
+        assert!(
+            err_text.contains("unavailable") || err_text.contains("unknown compute device"),
+            "missing clear error for {invalid}: {err_text}"
+        );
+
+        let bad_rpc = server.request(json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "settings.set",
+            "params": {"key": "enc.device", "value": invalid}
+        }));
+        assert!(
+            bad_rpc["error"].is_object(),
+            "RPC settings.set enc.device={invalid} unexpectedly succeeded: {bad_rpc}"
+        );
+
+        let unchanged = server.request(json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "settings.get",
+            "params": {"key": "enc.device"}
+        }));
+        assert_eq!(unchanged["result"]["value"], json!(target));
+    }
+}

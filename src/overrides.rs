@@ -861,6 +861,59 @@ pub fn save_accelerator_setting(key: &str, value: &str) -> Result<(), String> {
     save_setting_lines(&[(key, value.to_owned())])
 }
 
+/// Persist the selected compute device into base row 13 (index 12) of the
+/// unified settings file without modifying any other base, `adv.*`, or `cap.*`
+/// row.
+pub fn save_encode_device(device: &str) -> Result<(), String> {
+    let trimmed = device.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+        return Err("Invalid compute device".into());
+    }
+    let path = unified_data_dir().join("settings");
+    fs::create_dir_all(path.parent().ok_or("Missing settings directory")?)
+        .map_err(|e| e.to_string())?;
+    let current = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => default_base_rows().join("\n"),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut lines: Vec<String> = current.lines().map(str::to_owned).collect();
+    let base_count = lines
+        .iter()
+        .position(|line| {
+            line.split_once('=').is_some_and(|(key, _)| {
+                !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
+            })
+        })
+        .unwrap_or(lines.len())
+        .min(16);
+    if base_count < 16 {
+        let defaults = default_base_rows();
+        lines.splice(
+            base_count..base_count,
+            defaults[base_count..].iter().map(|row| (*row).to_owned()),
+        );
+    }
+    lines[12] = trimmed.to_owned();
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos()
+    ));
+    let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+    file.write_all(format!("{}\n", lines.join("\n")).as_bytes())
+        .map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
 fn save_setting_lines(changes: &[(&str, String)]) -> Result<(), String> {
     let path = unified_data_dir().join("settings");
     fs::create_dir_all(path.parent().ok_or("Missing settings directory")?).map_err(|e| e.to_string())?;

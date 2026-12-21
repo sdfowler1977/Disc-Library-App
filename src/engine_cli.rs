@@ -2786,6 +2786,83 @@ fn remove_unified_overrides(document: &mut Value) {
     }
 }
 
+fn compute_device_inventory() -> Vec<crate::settings_registry::ComputeDevice> {
+    let mut devices: Vec<crate::settings_registry::ComputeDevice> = crate::accelerator::devices()
+        .into_iter()
+        .filter_map(|entry| {
+            Some(crate::settings_registry::ComputeDevice {
+                id: entry["id"].as_str()?.to_owned(),
+                name: entry["name"].as_str().unwrap_or_default().to_owned(),
+                backend: entry["backend"].as_str().unwrap_or_default().to_owned(),
+                available: entry["available"] == true,
+            })
+        })
+        .collect();
+    let peer_path = crate::queue::home().join("worker.peer");
+    if peer_path.is_file() {
+        if let Ok(peer) = crate::net::Client::load(&peer_path) {
+            if let Ok(caps) = peer.negotiate() {
+                if let Some(entries) = caps["devices"].as_array() {
+                    for entry in entries {
+                        if let Some(id) = entry["id"].as_str() {
+                            if !devices.iter().any(|existing| existing.id == id) {
+                                devices.push(crate::settings_registry::ComputeDevice {
+                                    id: id.to_owned(),
+                                    name: entry["name"].as_str().unwrap_or(id).to_owned(),
+                                    backend: entry["backend"]
+                                        .as_str()
+                                        .unwrap_or("gpu")
+                                        .to_owned(),
+                                    available: entry["available"] == true,
+                                });
+                            }
+                        }
+                    }
+                } else if let Some(slots) = caps["optional_devices"].as_array() {
+                    for id in slots.iter().filter_map(Value::as_str) {
+                        if !devices.iter().any(|existing| existing.id == id) {
+                            devices.push(crate::settings_registry::ComputeDevice {
+                                id: id.to_owned(),
+                                name: id.to_owned(),
+                                backend: id.split(':').next().unwrap_or("gpu").to_owned(),
+                                available: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    devices
+}
+
+fn document_has_explicit_encode_device(document: &Value) -> bool {
+    ["profile", "overrides", "proposals"].iter().any(|section| {
+        document
+            .get(*section)
+            .and_then(|s| s.get("enc.device"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| !matches!(v, "cpu" | "auto"))
+    })
+}
+
+fn sync_encode_device_from_settings(settings: &mut crate::settings_registry::SettingsRegistry) {
+    if !crate::queue::home().join("settings").is_file() {
+        return;
+    }
+    let saved_device = crate::queue::Config::load().device;
+    if settings.get_text("enc.device").ok().as_deref() == Some(saved_device.as_str()) {
+        return;
+    }
+    if !matches!(saved_device.as_str(), "cpu" | "auto") {
+        settings.set_compute_devices(compute_device_inventory());
+    }
+    let _ = settings.set_user(
+        "enc.device",
+        crate::settings_registry::SettingValue::Text(saved_device),
+    );
+}
+
 pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
     use crate::settings_registry::SettingsRegistry;
     let path = crate::queue::home().join("studio.json");
@@ -2794,7 +2871,9 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
             let mut document: Value = serde_json::from_str(&text)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             remove_unified_overrides(&mut document);
-            SettingsRegistry::from_json_value(&document)
+            let devices = document_has_explicit_encode_device(&document)
+                .then(compute_device_inventory);
+            SettingsRegistry::from_json_value_with_devices(&document, devices)
                 .map_err(|e| format!("{}: {e}", path.display()))
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SettingsRegistry::new()),
@@ -3168,10 +3247,24 @@ pub fn settings_command(args: &[String]) -> R<String> {
         runtime_settings()?
     };
     match args.first().map(String::as_str) {
-        Some("--settings-describe") => picture_settings(&mut settings, None)?,
+        Some("--settings-describe") => {
+            picture_settings(&mut settings, None)?;
+            sync_encode_device_from_settings(&mut settings);
+        }
         Some("--settings-get") => {
-            if let Some(key) = args.get(1).filter(|key| UNIFIED_KEYS.contains(&key.as_str())) {
-                picture_settings(&mut settings, Some(key))?;
+            if let Some(key) = args.get(1) {
+                if UNIFIED_KEYS.contains(&key.as_str()) {
+                    picture_settings(&mut settings, Some(key))?;
+                } else if key == "enc.device" {
+                    sync_encode_device_from_settings(&mut settings);
+                }
+            }
+        }
+        Some("--settings-set") => {
+            if let Some((key, val)) = args.get(1).and_then(|pair| pair.split_once('=')) {
+                if key == "enc.device" && !matches!(val, "cpu" | "auto") {
+                    settings.set_compute_devices(compute_device_inventory());
+                }
             }
         }
         _ => {}
@@ -3219,10 +3312,54 @@ pub fn settings_command(args: &[String]) -> R<String> {
             let dir = crate::queue::home();
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             save_settings_store(&settings, &dir)?;
+            if row.key == "enc.device" {
+                if let Some(device) = row.value.as_text() {
+                    crate::overrides::save_encode_device(device)?;
+                }
+            }
             view_to_json(&row)
         }
     };
     Ok(value.to_string())
+}
+
+/// Handle `--serve` JSON-RPC `settings.describe`, `settings.get`, and
+/// `settings.set` requests through the exact same validation, live compute
+/// device discovery, and dual-store persistence as CLI `--settings-*`.
+pub(crate) fn settings_rpc(method: &str, params: &Value) -> R<Value> {
+    use crate::settings_registry::{SettingValue, SettingsRegistry};
+    let raw = match method {
+        "settings.describe" => settings_command(&["--settings-describe".to_owned()])?,
+        "settings.get" => {
+            let key = params
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or("Missing setting key")?;
+            settings_command(&["--settings-get".to_owned(), key.to_owned()])?
+        }
+        "settings.set" => {
+            let key = params
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or("Missing setting key")?;
+            let json_value = params.get("value").ok_or("Missing setting value")?;
+            let probe = SettingsRegistry::new();
+            let descriptor = probe
+                .descriptor(key)
+                .ok_or_else(|| format!("unknown setting: {key}"))?;
+            let typed = SettingValue::from_json(json_value, descriptor.kind)
+                .map_err(|e| e.to_string())?;
+            let text = match typed {
+                SettingValue::Bool(v) => v.to_string(),
+                SettingValue::Int(v) => v.to_string(),
+                SettingValue::Float(v) => v.to_string(),
+                SettingValue::Text(v) => v,
+            };
+            settings_command(&["--settings-set".to_owned(), format!("{key}={text}")])?
+        }
+        other => return Err(format!("Unknown settings method: {other}")),
+    };
+    serde_json::from_str(&raw).map_err(|e| e.to_string())
 }
 
 pub fn picture_option(

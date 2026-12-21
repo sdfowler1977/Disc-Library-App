@@ -335,6 +335,102 @@ impl Unit {
 // The rules
 // ---------------------------------------------------------------------------
 
+/// One dynamically discovered compute device entry matching the accelerator
+/// and peer-device inventory contract.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputeDevice {
+    /// Device identifier (e.g. `cpu`, `dsp`, `npu:<id>`, `gpu:<id>`, `vulkan:<id>`, `directml:<id>`, `cuda:<n>`).
+    pub id: String,
+    /// Human-readable adapter name reported by the OS or peer.
+    pub name: String,
+    /// Backend class (`cpu`, `npu`, `gpu`, `dsp`, `directml`, `vulkan`, `cuda`).
+    pub backend: String,
+    /// Whether the device passed verification and is currently available.
+    pub available: bool,
+}
+
+/// Checks whether `value` is a syntactically valid compute device identifier.
+///
+/// Accepts `cpu`, `auto`, `dsp`, or an explicit `<backend>:<id>` for any
+/// supported compute backend (`npu`, `gpu`, `directml`, `dml`, `vulkan`, or
+/// uncapped `cuda:<n>`). Bare backend class names like `gpu` or `npu`, empty
+/// ids, and malformed cuda indices are rejected.
+pub fn is_valid_compute_device_id(value: &str) -> bool {
+    if matches!(value, "cpu" | "auto" | "dsp") {
+        return true;
+    }
+    let Some((prefix, id)) = value.split_once(':') else {
+        return false;
+    };
+    if id.is_empty() || id.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return false;
+    }
+    match prefix {
+        "cuda" => id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u32>().is_ok(),
+        "npu" | "gpu" | "directml" | "dml" | "vulkan" => true,
+        _ => false,
+    }
+}
+
+/// Enumerates live compute devices from the operating-system discovery layer
+/// without any artificial device-count or backend cap.
+pub fn discover_compute_devices() -> Vec<ComputeDevice> {
+    let mut devices = vec![ComputeDevice {
+        id: "cpu".to_owned(),
+        name: "CPU".to_owned(),
+        backend: "cpu".to_owned(),
+        available: true,
+    }];
+    let signal = disc_os_ffi::signal::probe();
+    if signal.unsigned.is_ok() {
+        devices.push(ComputeDevice {
+            id: "dsp".to_owned(),
+            name: "Signal processor".to_owned(),
+            backend: "dsp".to_owned(),
+            available: true,
+        });
+    }
+    let compute = disc_os_ffi::compute::probe();
+    for device in compute.devices {
+        let available = match device.backend.as_str() {
+            "npu" => compute.npu.is_ok(),
+            "gpu" => compute.gpu.is_ok(),
+            _ => false,
+        };
+        devices.push(ComputeDevice {
+            id: format!("{}:{}", device.backend, device.id),
+            name: device.name,
+            backend: device.backend,
+            available,
+        });
+    }
+    devices
+}
+
+/// Validates a requested compute device against a dynamically discovered
+/// device inventory. `cpu` and `auto` are always permitted; explicit device
+/// ids must exist in `inventory` with `available == true`.
+pub fn validate_compute_device(
+    requested: &str,
+    inventory: &[ComputeDevice],
+) -> Result<(), String> {
+    if !is_valid_compute_device_id(requested) {
+        return Err(format!(
+            "unknown compute device {requested:?}; choose cpu, auto, or a discovered available device id"
+        ));
+    }
+    if matches!(requested, "cpu" | "auto") {
+        return Ok(());
+    }
+    match inventory.iter().find(|device| device.id == requested) {
+        Some(device) if device.available => Ok(()),
+        Some(_) => Err(format!("compute device {requested:?} is unavailable")),
+        None => Err(format!(
+            "compute device {requested:?} is unavailable; choose an available device from accelerator.probe"
+        )),
+    }
+}
+
 /// The rule a value has to satisfy. Every rule names a floor or a physical
 /// fact; none of them names a ceiling the program invented.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -361,6 +457,10 @@ pub enum Rule {
     Choice(&'static [&'static str]),
     /// A current picture compute route, including an exact discovered device.
     Accelerator,
+    /// Any dynamically discovered compute device (`cpu`, `auto`, `dsp`,
+    /// `npu:<id>`, `gpu:<id>`, `directml:<id>`, `vulkan:<id>`, uncapped
+    /// `cuda:<n>`), validated against live discovery.
+    ComputeDevice,
     /// A free name, an address or a path.
     Text,
 }
@@ -448,6 +548,13 @@ impl Rule {
                     Ok(())
                 }
                 Some(_) => Err("choose an available accelerator device".to_owned()),
+                None => Err("the value must be a name".to_owned()),
+            },
+            Rule::ComputeDevice => match value.as_text() {
+                Some(name) if is_valid_compute_device_id(name) => Ok(()),
+                Some(name) => Err(format!(
+                    "unknown compute device {name:?}; choose cpu, auto, or a discovered available device id"
+                )),
                 None => Err("the value must be a name".to_owned()),
             },
             Rule::Text => Ok(()),
@@ -1170,7 +1277,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Text,
             Unit::Choice,
             SettingValue::Text("cpu".to_owned()),
-            Rule::Choice(&["cpu", "cuda:0", "cuda:1"]),
+            Rule::ComputeDevice,
             BOTH_MODES,
             3,
         ),
@@ -1540,6 +1647,7 @@ pub struct SettingsRegistry {
     proposals: BTreeMap<String, SettingValue>,
     overrides: BTreeMap<String, SettingValue>,
     session: BTreeMap<String, SettingValue>,
+    compute_devices: Option<Vec<ComputeDevice>>,
 }
 
 impl Default for SettingsRegistry {
@@ -1560,6 +1668,7 @@ impl SettingsRegistry {
             proposals: BTreeMap::new(),
             overrides: BTreeMap::new(),
             session: BTreeMap::new(),
+            compute_devices: None,
         }
     }
 
@@ -1581,6 +1690,27 @@ impl SettingsRegistry {
             proposals: BTreeMap::new(),
             overrides: BTreeMap::new(),
             session: BTreeMap::new(),
+            compute_devices: None,
+        }
+    }
+
+    /// Attach a dynamically discovered compute device inventory so `enc.device`
+    /// validates against that inventory without re-probing hardware.
+    pub fn set_compute_devices(&mut self, devices: Vec<ComputeDevice>) {
+        self.compute_devices = Some(devices);
+    }
+
+    /// Builder variant of [`Self::set_compute_devices`].
+    pub fn with_compute_devices(mut self, devices: Vec<ComputeDevice>) -> Self {
+        self.compute_devices = Some(devices);
+        self
+    }
+
+    /// The active compute device inventory used to validate `enc.device`.
+    pub fn compute_devices(&self) -> Vec<ComputeDevice> {
+        match &self.compute_devices {
+            Some(devices) => devices.clone(),
+            None => discover_compute_devices(),
         }
     }
 
@@ -1766,7 +1896,25 @@ impl SettingsRegistry {
             .map_err(|reason| RegistryError::Refused {
                 key: descriptor.key.to_owned(),
                 reason,
-            })
+            })?;
+        if descriptor.rule == Rule::ComputeDevice {
+            if let Some(requested) = value.as_text() {
+                if !matches!(requested, "cpu" | "auto") {
+                    let result = match &self.compute_devices {
+                        Some(devices) => validate_compute_device(requested, devices),
+                        None => {
+                            let discovered = discover_compute_devices();
+                            validate_compute_device(requested, &discovered)
+                        }
+                    };
+                    result.map_err(|reason| RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason,
+                    })?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Put a value into a layer.
@@ -2095,12 +2243,24 @@ impl SettingsRegistry {
 
     /// Read a registry from a document.
     pub fn from_json_value(document: &Value) -> Result<Self, RegistryError> {
+        Self::from_json_value_with_devices(document, None)
+    }
+
+    /// Read a registry from a document using an already-discovered compute
+    /// device inventory for `enc.device` validation.
+    pub fn from_json_value_with_devices(
+        document: &Value,
+        compute_devices: Option<Vec<ComputeDevice>>,
+    ) -> Result<Self, RegistryError> {
         let object = document
             .as_object()
             .ok_or_else(|| RegistryError::Malformed {
                 reason: "the document is not an object".to_owned(),
             })?;
         let mut registry = SettingsRegistry::new();
+        if let Some(devices) = compute_devices {
+            registry.set_compute_devices(devices);
+        }
 
         // The running mode. The earlier builds saved it under another name
         // and under another name for the professional mode; both are read
