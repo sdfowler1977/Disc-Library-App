@@ -174,26 +174,14 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
                 Err(_) => decode_intra_hevc_samples(video, &samples)?,
             }
         } else if video.codec == "av01" {
-            // Every sample carries one length-prefixed frame unit; the
-            // sequence header the decoder needs lives in the av1C record.
+            // Every AV1-in-ISOBMFF sample carries raw OBUs (no 4-byte length
+            // prefix); the sequence header lives in `av1C` and/or in-band.
             let configuration = crate::hevc_av1::parse_av1c(&video.avcc_record)?;
             let mut pictures = Vec::with_capacity(video.sizes.len());
             for index in 0..video.sizes.len() {
                 let sample = mp4::read_sample(&mut file, video, index)?;
-                let length = u32::from_be_bytes(
-                    sample
-                        .get(..4)
-                        .ok_or("The AV1 sample carries no unit length")?
-                        .try_into()
-                        .map_err(|_| "The AV1 unit length is malformed")?,
-                ) as usize;
-                let unit = sample
-                    .get(4 + length..)
-                    .filter(|tail| tail.is_empty())
-                    .map(|_| &sample[4..4 + length])
-                    .ok_or("The AV1 sample carries more than one unit")?;
                 let picture =
-                    crate::hevc_av1::decode_av1_intra(&configuration.config_obus, unit)?;
+                    crate::hevc_av1::decode_av1_sample(&configuration.config_obus, &sample)?;
                 if picture.width != video.width as usize
                     || picture.height != video.height as usize
                 {
@@ -338,48 +326,19 @@ pub(crate) fn read_picture_only(path: &Path) -> Result<Clip, String> {
 }
 
 /// Decode HEVC pictures coded by the product's own intra coder: every sample
-/// carries one length-prefixed slice unit, and the parameter sets the decoder
+/// carries length-prefixed NAL units, and the parameter sets the decoder
 /// needs live in the decoder configuration record.
 fn decode_intra_hevc_samples(
     video: &mp4::Mp4Track,
     samples: &[Vec<u8>],
 ) -> Result<Vec<Vec<u8>>, String> {
-    let configuration = crate::hevc_av1::parse_hvcc(&video.avcc_record)?;
-    let mut parameter_sets: [Option<&Vec<u8>>; 3] = [None, None, None];
-    for array in &configuration.arrays {
-        let slot = match array.unit_type {
-            crate::hevc_av1::VIDEO_PARAMETER_SET => 0,
-            crate::hevc_av1::SEQUENCE_PARAMETER_SET => 1,
-            crate::hevc_av1::PICTURE_PARAMETER_SET => 2,
-            _ => continue,
-        };
-        let first = array
-            .units
-            .first()
-            .ok_or("The decoder configuration record carries an empty parameter set array")?;
-        parameter_sets[slot] = Some(first);
+    let (width, height, decoded) =
+        crate::hevc_av1::decode_hevc_hvcc_samples(&video.avcc_record, samples)?;
+    if width != video.width as usize || height != video.height as usize {
+        return Err("HEVC picture dimensions differ from the track".into());
     }
-    let [Some(vps), Some(sps), Some(pps)] = parameter_sets else {
-        return Err("The decoder configuration record carries no parameter sets".into());
-    };
-    let mut pictures = Vec::with_capacity(samples.len());
-    for sample in samples {
-        let length = u32::from_be_bytes(
-            sample
-                .get(..4)
-                .ok_or("The HEVC sample carries no unit length")?
-                .try_into()
-                .map_err(|_| "The HEVC unit length is malformed")?,
-        ) as usize;
-        let slice = sample
-            .get(4 + length..)
-            .filter(|tail| tail.is_empty())
-            .map(|_| &sample[4..4 + length])
-            .ok_or("The HEVC sample carries more than one unit")?;
-        let picture = crate::hevc_av1::decode_hevc_intra(vps, sps, pps, slice)?;
-        if picture.width != video.width as usize || picture.height != video.height as usize {
-            return Err("HEVC picture dimensions differ from the track".into());
-        }
+    let mut pictures = Vec::with_capacity(decoded.len());
+    for picture in decoded {
         pictures.push(color::yuv420p_to_rgb24(
             &picture.y,
             &picture.u,

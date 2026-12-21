@@ -1310,6 +1310,9 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "hevc_av1_upscale_sr" => {
+            crate::hevc_av1_upscale_sr::validate_request_map(fields)?;
+        }
         _ => {}
     }
     Ok(())
@@ -4704,6 +4707,9 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
     if name == "restore_presets" {
         crate::restore_presets::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "hevc_av1_upscale_sr" {
+        crate::hevc_av1_upscale_sr::validate_defaults(&values)?;
+    }
     Ok(values)
 }
 
@@ -4857,7 +4863,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let mut explicit = object(input)?;
     if matches!(
         name,
-        "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause"
+        "network_delivery"
+        | "memory_budget"
+        | "library_catalog"
+        | "recording_pause"
+        | "hevc_av1_upscale_sr"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -4899,12 +4909,14 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 })?;
         if matches!(
             name,
-            "network_delivery" | "memory_budget" | "library_catalog"
+            "network_delivery" | "memory_budget" | "library_catalog" | "hevc_av1_upscale_sr"
         ) {
             let allowed_saved: &[&str] = if name == "network_delivery" {
                 &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
             } else if name == "memory_budget" {
                 &["mode", "ceiling_bytes", "reserve_bytes"]
+            } else if name == "hevc_av1_upscale_sr" {
+                crate::hevc_av1_upscale_sr::ALLOWED_DEFAULT_FIELDS
             } else {
                 &["directory"]
             };

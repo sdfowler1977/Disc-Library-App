@@ -927,7 +927,10 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
         return Err("Matroska has no video track".into());
     }
     if let Some(video) = video {
-        if !matches!(video.codec.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC") {
+        if !matches!(
+            video.codec.as_str(),
+            "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC" | "V_AV1"
+        ) {
             return Err(format!("Unsupported Matroska video codec {}", video.codec));
         }
     }
@@ -1029,9 +1032,63 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
     }
     let (width, height, fps) = if let Some(video) = video {
         if decoder.is_none() {
-            let (w, h, decoded) = hevc::decode_hvcc_samples(&video.private, &video_samples)?;
-            shape = Some((w, h));
-            frames = decoded;
+            if video.codec == "V_AV1" {
+                let configuration = crate::hevc_av1::parse_av1c(&video.private)?;
+                let mut decoded = Vec::with_capacity(video_samples.len());
+                let mut dims: Option<(usize, usize)> = None;
+                for sample in &video_samples {
+                    let picture =
+                        crate::hevc_av1::decode_av1_sample(&configuration.config_obus, sample)?;
+                    if dims.is_some_and(|prev| prev != (picture.width, picture.height)) {
+                        return Err("Matroska AV1 picture dimensions change".into());
+                    }
+                    if (video.width > 0 && picture.width != video.width)
+                        || (video.height > 0 && picture.height != video.height)
+                    {
+                        return Err("Matroska AV1 picture dimensions differ from the track".into());
+                    }
+                    dims = Some((picture.width, picture.height));
+                    decoded.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                        &picture.y,
+                        &picture.u,
+                        &picture.v,
+                        picture.width,
+                        picture.height,
+                    )?);
+                }
+                let (w, h) = dims.ok_or("Matroska contains no decodable pictures")?;
+                shape = Some((w, h));
+                frames = decoded;
+            } else {
+                let (w, h, decoded) = match hevc::decode_hvcc_samples(&video.private, &video_samples)
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        let (w, h, pics) = crate::hevc_av1::decode_hevc_hvcc_samples(
+                            &video.private,
+                            &video_samples,
+                        )?;
+                        let mut rgb = Vec::with_capacity(pics.len());
+                        for picture in pics {
+                            rgb.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                                &picture.y,
+                                &picture.u,
+                                &picture.v,
+                                picture.width,
+                                picture.height,
+                            )?);
+                        }
+                        (w, h, rgb)
+                    }
+                };
+                if (video.width > 0 && w != video.width)
+                    || (video.height > 0 && h != video.height)
+                {
+                    return Err("Matroska HEVC picture dimensions differ from the track".into());
+                }
+                shape = Some((w, h));
+                frames = decoded;
+            }
         }
         if frames.is_empty() {
             return Err("Matroska contains no decodable pictures".into());
