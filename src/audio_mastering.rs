@@ -1592,10 +1592,12 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
         return Err("The wave file carries no channels".into());
     }
     let stride = match (code, bits) {
+        (1, 8) => 1,
         (1, 16) => 2,
         (1, 24) => 3,
         (1, 32) => 4,
         (3, 32) => 4,
+        (3, 64) => 8,
         _ => {
             return Err(format!(
                 "The wave file holds an encoding this module does not read: {code}/{bits}"
@@ -1608,6 +1610,7 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
         for channel in 0..channels {
             let at = (frame * channels + channel) * stride;
             samples[frame * channels + channel] = match (code, bits) {
+                (1, 8) => (f32::from(body[at]) - 128.0) / 128.0,
                 (1, 16) => f32::from(i16::from_le_bytes([body[at], body[at + 1]])) / 32768.0,
                 (1, 24) => {
                     let raw = u32::from_le_bytes([body[at], body[at + 1], body[at + 2], 0]);
@@ -1626,6 +1629,16 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
                 ]) as f32
                     / 2147483648.0,
                 (3, 32) => f32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]),
+                (3, 64) => f64::from_le_bytes([
+                    body[at],
+                    body[at + 1],
+                    body[at + 2],
+                    body[at + 3],
+                    body[at + 4],
+                    body[at + 5],
+                    body[at + 6],
+                    body[at + 7],
+                ]) as f32,
                 _ => 0.0,
             };
         }
@@ -1635,7 +1648,10 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
 
 /// Write a wave file.
 pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> {
-    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")) {
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("wave"))
+    {
         return Err("Wave output requires a .wav destination".into());
     }
     let frames = track.frames();
@@ -1643,6 +1659,7 @@ pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> 
     let body_len = frames * track.channels * stride;
     let extended = track.channels > 2;
     let code = format_code(format, extended);
+    let inner_code = format_code(format, false);
     let format_len = if extended { 40 } else { 18 };
     let mut out = Vec::with_capacity(12 + 8 + format_len + 8 + body_len);
     out.extend_from_slice(b"RIFF");
@@ -1662,7 +1679,7 @@ pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> 
         out.extend_from_slice(&format.bits().to_le_bytes());
         out.extend_from_slice(&channel_mask(track.channels).to_le_bytes());
         let mut subformat = [0u8; 16];
-        subformat[0..2].copy_from_slice(&code.to_le_bytes());
+        subformat[0..2].copy_from_slice(&inner_code.to_le_bytes());
         subformat[6] = 0x10;
         subformat[8] = 0x80;
         subformat[10] = 0xaa;

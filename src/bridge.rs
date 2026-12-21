@@ -4853,6 +4853,58 @@ impl Desktop {
                     "system_bytes": {"type": "integer"},
                     "accelerator_bytes": {"type": "integer"}
                 });
+            } else if name == "audio_loudness" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string"},
+                    "output": {"type": "string"},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "target_lufs": {"type": "number", "maximum": 0},
+                    "ceiling_db": {"type": "number", "maximum": 0},
+                    "dialogue": {"type": "boolean"},
+                    "limit": {"type": "boolean"},
+                    "attack_ms": {"type": "number", "exclusiveMinimum": 0},
+                    "release_ms": {"type": "number", "exclusiveMinimum": 0},
+                    "lookahead_ms": {"type": "number"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 0}
+                });
+            } else if name == "audio_mastering" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string"},
+                    "output": {"type": "string"},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "target_lufs": {"type": "number", "maximum": 0},
+                    "ceiling_db": {"type": "number", "maximum": 0},
+                    "limit": {"type": "boolean"},
+                    "arrangement": {"type": "string", "enum": ["source", "mono", "stereo", "surround_five", "surround_seven"]},
+                    "low_frequency": {"type": "string", "enum": ["drop", "to_surround", "to_front"]},
+                    "cleanup": {"type": "boolean"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "rumble_cutoff_hz": {"type": "number"},
+                    "hum_frequency_hz": {"type": "number"},
+                    "presence_frequency_hz": {"type": "number"},
+                    "presence_gain_db": {"type": "number"},
+                    "click_threshold": {"type": "number"},
+                    "gate_threshold": {"type": "number"},
+                    "gate_ratio": {"type": "number"},
+                    "gate_attack_ms": {"type": "number"},
+                    "gate_release_ms": {"type": "number"}
+                });
+            } else if name == "audio_route" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "sources": {"type": "array", "items": {"type": "object"}},
+                    "buses": {"type": "array", "items": {"type": "object"}},
+                    "output": {"type": "string"},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "stems_dir": {"type": "string", "minLength": 0},
+                    "stem_format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "bitrate_kbps": {"type": "integer", "minimum": 0}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -4987,7 +5039,10 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(k, "network_delivery" | "memory_budget") {
+            if matches!(
+                k,
+                "network_delivery" | "memory_budget" | "audio_loudness" | "audio_mastering" | "audio_route"
+            ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());
