@@ -4864,6 +4864,34 @@ impl Desktop {
                     "file_name": {"type": "string"},
                     "directory": {"type": "string"}
                 });
+            } else if name == "hdr_tone_map" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "source_peak_nits": {"type": "number", "exclusiveMinimum": 0},
+                    "target_peak_nits": {"type": "number", "exclusiveMinimum": 0},
+                    "gamut": {"type": "string", "enum": ["standard", "wide"]},
+                    "transfer": {"type": "string", "enum": ["auto", "pq", "hlg", "sdr"]}
+                });
+            } else if name == "hdr_gainmap" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "source_peak_nits": {"type": "number", "exclusiveMinimum": 0},
+                    "target_peak_nits": {"type": "number", "exclusiveMinimum": 0},
+                    "intensity": {"type": "number", "minimum": 0, "maximum": 1}
+                });
+            } else if name == "hdr_dynamic_meta" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "display_peak_nits": {"type": "number", "exclusiveMinimum": 0}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -4998,10 +5026,22 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(k, "network_delivery" | "memory_budget" | "library_catalog") {
+            let strict_op = matches!(
+                k,
+                "network_delivery"
+                    | "memory_budget"
+                    | "library_catalog"
+                    | "hdr_tone_map"
+                    | "hdr_gainmap"
+                    | "hdr_dynamic_meta"
+            );
+            if strict_op {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());
+                    }
+                    if obj.get("input").is_some_and(V::is_null) {
+                        return Err("Operation input must be a JSON object or JSON text".into());
                     }
                 }
             }
@@ -5283,6 +5323,17 @@ impl App for Desktop {
                     && crate::settings_registry::is_valid_compute_device_id(&raw_val)
                 {
                     reg.set_compute_devices(crate::engine_cli::compute_device_inventory_for(&raw_val));
+                }
+                if key == "hdr.dynamic_meta.display_peak_nits" {
+                    if let Some(v) = parsed.as_float() {
+                        let peak32 = v as f32;
+                        if !peak32.is_finite() || peak32 <= 0.0 {
+                            return Err("the peak of the display must stand above zero".into());
+                        }
+                    }
+                }
+                if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
+                    crate::engine_cli::operation_defaults(key, &raw_val)?;
                 }
                 reg.set_user(key, parsed).map_err(|e| e.to_string())?;
                 }

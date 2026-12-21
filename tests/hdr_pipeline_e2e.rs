@@ -1,0 +1,965 @@
+//! End-to-end verification of `hdr_tone_map`, `hdr_gainmap`, and
+//! `hdr_dynamic_meta` across CLI, `--serve` MCP RPC, `settings_registry`, and
+//! saved `operation_defaults` against real in-process MPEG-2 and MP4/H.264
+//! media frames.
+
+#[path = "../src/media_pipeline/types.rs"]
+mod types;
+#[path = "../src/overrides.rs"]
+pub mod overrides;
+#[path = "../src/media_pipeline/metadata.rs"]
+mod metadata;
+#[path = "../src/media_pipeline/compute.rs"]
+mod compute;
+#[path = "../src/media_pipeline/h264_cabac.rs"]
+mod h264_cabac;
+#[path = "../src/media_pipeline/h264_deblock.rs"]
+mod h264_deblock;
+#[path = "../src/media_pipeline/h264.rs"]
+mod h264;
+#[path = "../src/media_pipeline/mp4.rs"]
+mod mp4;
+#[path = "../src/media_pipeline/mpeg2.rs"]
+pub mod mpeg2;
+mod media_pipeline {
+    pub(crate) use crate::{compute, h264, types};
+}
+
+use compute::ComputeTopology;
+use h264::RealH264Encoder;
+use mp4::Mp4Writer;
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use types::{MediaTags, MemoryPolicy};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    fn new(name: &str) -> Self {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "disc-library-hdr-e2e-{name}-{}-{n}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn process(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    command.env("DISC_LIBRARY_DATA", dir);
+    command
+}
+
+fn cli(dir: &Path, args: &[&str]) -> Value {
+    let output = process(dir).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn cli_refuses(dir: &Path, args: &[&str]) -> String {
+    let output = process(dir).args(args).output().unwrap();
+    assert!(
+        !output.status.success(),
+        "{args:?} unexpectedly succeeded with stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+fn dir_entries(dir: &Path) -> BTreeSet<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn scene_clip(dir: &Path) -> PathBuf {
+    let path = dir.join("scene.m2v");
+    let clip = mpeg2::generate_mpeg2_clip(&mpeg2::Mpeg2ClipSpec {
+        width: 64,
+        height: 48,
+        aspect: mpeg2::VideoAspect::Ratio4x3,
+        frame_count: 6,
+        telecined: false,
+        letterboxed: false,
+        luma_level: 128,
+    });
+    fs::write(&path, &clip).unwrap();
+    path
+}
+
+fn bright_clip(dir: &Path) -> PathBuf {
+    let path = dir.join("scene.mp4");
+    let mut writer =
+        Mp4Writer::create(&path, 64, 48, 25, &MediaTags::default(), &[]).unwrap();
+    let mut encoder = RealH264Encoder::new(64, 48, 25, 1000);
+    writer.set_video_config(encoder.avcc_record());
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let y: Vec<u8> = (0..64 * 48)
+        .map(|index| {
+            let (col, row) = (index % 64, index / 64);
+            if (16..48).contains(&col) && (12..36).contains(&row) {
+                250
+            } else {
+                96
+            }
+        })
+        .collect();
+    let (u, v) = (vec![128u8; 32 * 24], vec![128u8; 32 * 24]);
+    for frame in 0..6u64 {
+        let (video, _) =
+            encoder.encode_yuv420p(&topology, &y, &u, &v, frame * 40_000, frame == 0);
+        writer
+            .write_video_sample(&video.avcc_sample, video.keyframe)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    path
+}
+
+fn colorful_clip(dir: &Path) -> PathBuf {
+    let path = dir.join("color.mp4");
+    let mut writer =
+        Mp4Writer::create(&path, 64, 48, 25, &MediaTags::default(), &[]).unwrap();
+    let mut encoder = RealH264Encoder::new(64, 48, 25, 1200);
+    writer.set_video_config(encoder.avcc_record());
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let y: Vec<u8> = (0..64 * 48)
+        .map(|index| {
+            let col = index % 64;
+            if col < 32 { 220 } else { 150 }
+        })
+        .collect();
+    let u: Vec<u8> = (0..32 * 24)
+        .map(|index| if index % 32 < 16 { 64 } else { 200 })
+        .collect();
+    let v: Vec<u8> = (0..32 * 24)
+        .map(|index| if index % 32 < 16 { 210 } else { 70 })
+        .collect();
+    for frame in 0..4u64 {
+        let (video, _) =
+            encoder.encode_yuv420p(&topology, &y, &u, &v, frame * 40_000, frame == 0);
+        writer
+            .write_video_sample(&video.avcc_sample, video.keyframe)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    path
+}
+
+struct McpServer {
+    child: Child,
+    addr: String,
+    key: String,
+}
+
+impl McpServer {
+    fn start(dir: &Path) -> Self {
+        let mut rows = [""; 11];
+        rows[9] = "true";
+        fs::write(dir.join("settings"), rows.join("\n")).unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut child = process(dir)
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut endpoint = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut endpoint)
+            .unwrap();
+        let addr = format!("127.0.0.1:{port}");
+        if endpoint.trim() != format!("http://{addr}/mcp") {
+            let mut err = String::new();
+            let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+            panic!("--serve failed to start on {addr}: stdout={endpoint:?} stderr={err:?}");
+        }
+        let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+        Self { child, addr, key }
+    }
+
+    fn rpc_raw(&self, method: &str, params: Value) -> Value {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        let mut stream = TcpStream::connect(&self.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+            self.addr,
+            self.key.trim(),
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        let reply = self.rpc_raw(method, params);
+        assert!(reply.get("error").is_none(), "{method} failed: {reply}");
+        reply["result"].clone()
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        self.rpc("tools/call", json!({"name": name, "arguments": arguments}))
+    }
+}
+
+impl Drop for McpServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn the_dynamic_metadata_operation_measures_the_light_a_source_carries() {
+    let dir = ScratchDir::new("dynamic-meta");
+    let media_dir = ScratchDir::new("dynamic-meta-media");
+    let m2v = scene_clip(media_dir.path());
+    let mp4 = bright_clip(media_dir.path());
+    let m2v_s = m2v.to_str().unwrap().to_owned();
+    let mp4_s = mp4.to_str().unwrap().to_owned();
+
+    // Read-only invariant: data folder starts empty and must stay empty (no
+    // studio.json, no studio.lock, no stray files) across JSON & positional runs.
+    assert!(dir_entries(dir.path()).is_empty());
+
+    let answer = cli(
+        dir.path(),
+        &["--hdr-dynamic-meta", &json!({"source": m2v_s}).to_string()],
+    );
+    assert_eq!(answer["source"], json!("scene.m2v"));
+    assert_eq!(answer["pictures"], json!(6));
+    assert!(answer["max_content_light_level"].as_f64().unwrap_or(0.0) > 0.0, "{answer}");
+    assert!(answer["percentiles"]["p50"].as_f64().unwrap_or(-1.0) >= 0.0, "{answer}");
+    assert_eq!(answer["frames"].as_array().unwrap().len(), 6);
+
+    let mp4_answer = cli(
+        dir.path(),
+        &["--hdr-dynamic-meta", &json!({"source": mp4_s}).to_string()],
+    );
+    assert_eq!(mp4_answer["source"], json!("scene.mp4"));
+    assert_eq!(mp4_answer["pictures"], json!(6));
+    assert!(
+        mp4_answer["max_content_light_level"].as_f64().unwrap_or(0.0)
+            > answer["max_content_light_level"].as_f64().unwrap_or(0.0),
+        "bright H.264 MP4 carries higher peak light than midtone clip: {mp4_answer}"
+    );
+
+    let positional = cli(dir.path(), &["--hdr-dynamic-meta", &m2v_s]);
+    assert_eq!(positional, answer);
+
+    let peaked = cli(
+        dir.path(),
+        &[
+            "--hdr-dynamic-meta",
+            &json!({"source": mp4_s, "display_peak_nits": 400.0}).to_string(),
+        ],
+    );
+    assert_eq!(peaked["display_peak"].as_f64().unwrap_or(0.0), 400.0);
+
+    // Still zero files created in data folder!
+    assert!(
+        dir_entries(dir.path()).is_empty(),
+        "hdr_dynamic_meta must never mutate studio.json or write stray files: {:?}",
+        dir_entries(dir.path())
+    );
+
+    // When studio.json already exists, hdr_dynamic_meta leaves it byte-for-byte intact.
+    let studio_path = dir.path().join("studio.json");
+    let sentinel = r#"{"overrides":{"hdr.dynamic_meta.display_peak_nits":550.0}}"#;
+    fs::write(&studio_path, sentinel).unwrap();
+    let from_saved = cli(
+        dir.path(),
+        &["--hdr-dynamic-meta", &json!({"source": mp4_s}).to_string()],
+    );
+    assert_eq!(from_saved["display_peak"].as_f64().unwrap_or(0.0), 550.0);
+    assert_eq!(fs::read_to_string(&studio_path).unwrap(), sentinel);
+
+    // Strict rejections: missing/blank/null/wrong-type fields, unknown fields,
+    // action: null/blank/invalid, out-of-range peaks, missing/corrupt source,
+    // and extra positional args.
+    let corrupt = media_dir.path().join("corrupt.mp4");
+    fs::write(&corrupt, b"not a valid video file").unwrap();
+    let missing = media_dir.path().join("does-not-exist.mp4");
+
+    assert!(cli_refuses(dir.path(), &["--hdr-dynamic-meta"]).contains("--hdr-dynamic-meta"));
+    assert!(cli_refuses(dir.path(), &["--hdr-dynamic-meta", "{}"]).contains("source"));
+    assert!(cli_refuses(dir.path(), &["--hdr-dynamic-meta", &json!({"source": ""}).to_string()]).contains("empty"));
+    assert!(cli_refuses(dir.path(), &["--hdr-dynamic-meta", &json!({"source": "   "}).to_string()]).contains("empty"));
+    assert!(cli_refuses(dir.path(), &["--hdr-dynamic-meta", &json!({"source": null}).to_string()]).contains("null"));
+    assert!(cli_refuses(dir.path(), &["--hdr-dynamic-meta", &json!({"source": 123}).to_string()]).contains("text"));
+    assert!(cli_refuses(dir.path(), &["--hdr-dynamic-meta", &json!({"source": missing.to_str().unwrap()}).to_string()]).contains("does-not-exist"));
+    assert!(cli_refuses(dir.path(), &["--hdr-dynamic-meta", &json!({"source": media_dir.path().to_str().unwrap()}).to_string()]).contains("regular file"));
+    assert!(!cli_refuses(dir.path(), &["--hdr-dynamic-meta", &json!({"source": corrupt.to_str().unwrap()}).to_string()]).is_empty());
+
+    for bad_peak in [json!(0.0), json!(-10.0), json!("400"), json!(null), json!(true), json!(1e300), json!(1e-300)] {
+        assert!(
+            !cli_refuses(
+                dir.path(),
+                &["--hdr-dynamic-meta", &json!({"source": mp4_s, "display_peak_nits": bad_peak}).to_string()]
+            )
+            .is_empty(),
+            "must refuse display_peak_nits={bad_peak}"
+        );
+    }
+    for bad_payload in [
+        json!({"source": mp4_s, "bogus": 1}),
+        json!({"source": mp4_s, "output": "x.bin"}),
+        json!({"source": mp4_s, "action": null}),
+        json!({"source": mp4_s, "action": ""}),
+        json!({"source": mp4_s, "action": "   "}),
+        json!({"source": mp4_s, "action": "inspect"}),
+    ] {
+        assert!(
+            !cli_refuses(dir.path(), &["--hdr-dynamic-meta", &bad_payload.to_string()]).is_empty(),
+            "must refuse {bad_payload}"
+        );
+    }
+    assert!(
+        cli_refuses(dir.path(), &["--hdr-dynamic-meta", &mp4_s, "extra-arg"]).contains("extra"),
+        "extra positional arg must be refused"
+    );
+    assert!(
+        !cli_refuses(
+            dir.path(),
+            &["--hdr-dynamic-meta", &json!({"source": mp4_s}).to_string(), "extra-arg"]
+        )
+        .is_empty(),
+        "extra arg after JSON object must be refused"
+    );
+}
+
+#[test]
+fn the_gain_map_operation_builds_the_map_and_expands_it() {
+    let dir = ScratchDir::new("gainmap");
+    let clip = bright_clip(dir.path());
+    let dark = scene_clip(dir.path());
+    let source = clip.to_str().unwrap().to_owned();
+    let dark_s = dark.to_str().unwrap().to_owned();
+    let output = dir.path().join("scene.map");
+
+    let answer = cli(
+        dir.path(),
+        &[
+            "--hdr-gainmap",
+            &json!({"source": source, "output": output.to_str().unwrap()}).to_string(),
+        ],
+    );
+    assert_eq!(answer["source"], json!("scene.mp4"));
+    assert_eq!(answer["width"], json!(64));
+    assert_eq!(answer["height"], json!(48));
+    assert_eq!(answer["pixels"], json!(64 * 48));
+    assert!(answer["max_gain"].as_f64().unwrap_or(0.0) > 1.0, "{answer}");
+    assert_eq!(answer["encoded_bytes"], json!(64 * 48 * 2));
+    assert!(
+        answer["round_trip_worst_sample_error"].as_f64().unwrap_or(1.0) < 0.05,
+        "round trip holds the picture: {answer}"
+    );
+    let encoded_bytes = fs::read(&output).unwrap();
+    assert_eq!(encoded_bytes.len(), 64 * 48 * 2);
+    assert!(encoded_bytes.iter().any(|&b| b != 0), "encoded gain map holds non-zero gain codes");
+
+    // Midtone/dark clip without highlights above the knee encodes cleanly at neutral gain.
+    let dark_out = dir.path().join("dark.map");
+    let dark_answer = cli(
+        dir.path(),
+        &[
+            "--hdr-gainmap",
+            &json!({"source": dark_s, "output": dark_out.to_str().unwrap()}).to_string(),
+        ],
+    );
+    assert_eq!(dark_answer["max_gain"].as_f64().unwrap_or(0.0), 1.0);
+    assert_eq!(fs::read(&dark_out).unwrap().len(), 64 * 48 * 2);
+
+    // Positional CLI form matches operation form and writes real map.
+    let positional_output = dir.path().join("positional.map");
+    let positional = cli(
+        dir.path(),
+        &["--hdr-gainmap", &source, positional_output.to_str().unwrap()],
+    );
+    assert_eq!(fs::read(&positional_output).unwrap(), encoded_bytes);
+    assert!(positional["max_gain"].as_f64().unwrap_or(0.0) > 1.0);
+
+    // Partial intensity withholds lift.
+    let partial = cli(
+        dir.path(),
+        &[
+            "--hdr-gainmap",
+            &json!({"source": source, "output": output.to_str().unwrap(), "intensity": 0.5})
+                .to_string(),
+        ],
+    );
+    assert_eq!(partial["intensity"].as_f64().unwrap_or(0.0), 0.5);
+    assert!(
+        partial["round_trip_worst_sample_error"].as_f64().unwrap_or(0.0)
+            > answer["round_trip_worst_sample_error"].as_f64().unwrap_or(1.0),
+        "half intensity withholds light: {partial}"
+    );
+
+    // Strict rejections must fail cleanly AND never write output.
+    let refused_out = dir.path().join("must-not-exist.map");
+    let refused_s = refused_out.to_str().unwrap().to_owned();
+    let corrupt = dir.path().join("corrupt.mp4");
+    fs::write(&corrupt, b"corrupt bytes").unwrap();
+
+    assert!(cli_refuses(
+        dir.path(),
+        &["--hdr-gainmap", &json!({"source": source, "output": refused_s, "intensity": 1.5}).to_string()]
+    ).contains("intensity"));
+    assert!(cli_refuses(
+        dir.path(),
+        &["--hdr-gainmap", &json!({"source": source, "output": refused_s, "intensity": -0.01}).to_string()]
+    ).contains("intensity"));
+    assert!(cli_refuses(
+        dir.path(),
+        &["--hdr-gainmap", &json!({"source": source, "output": refused_s, "source_peak_nits": 1000.0, "target_peak_nits": 100.0}).to_string()]
+    ).contains("target peak"));
+    assert!(cli_refuses(
+        dir.path(),
+        &["--hdr-gainmap", &json!({"source": source, "output": refused_s, "source_peak_nits": 500.0, "target_peak_nits": 500.0}).to_string()]
+    ).contains("target peak"));
+    assert!(cli_refuses(dir.path(), &["--hdr-gainmap", "{}"]).contains("source"));
+
+    for bad_payload in [
+        json!({"source": source, "output": refused_s, "intensity": "0.5"}),
+        json!({"source": source, "output": refused_s, "intensity": null}),
+        json!({"source": source, "output": refused_s, "intensity": true}),
+        json!({"source": source, "output": refused_s, "source_peak_nits": 0.0}),
+        json!({"source": source, "output": refused_s, "source_peak_nits": -5.0}),
+        json!({"source": source, "output": refused_s, "source_peak_nits": "100"}),
+        json!({"source": source, "output": refused_s, "target_peak_nits": 0.0}),
+        json!({"source": source, "output": refused_s, "target_peak_nits": null}),
+        json!({"source": source, "output": refused_s, "bogus": 1}),
+        json!({"source": source, "output": refused_s, "action": null}),
+        json!({"source": source, "output": refused_s, "action": ""}),
+        json!({"source": source, "output": refused_s, "action": "   "}),
+        json!({"source": source, "output": refused_s, "action": "expand"}),
+        json!({"source": source, "output": "   "}),
+        json!({"source": source, "output": dir.path().to_str().unwrap()}),
+        json!({"source": corrupt.to_str().unwrap(), "output": refused_s}),
+    ] {
+        assert!(
+            !cli_refuses(dir.path(), &["--hdr-gainmap", &bad_payload.to_string()]).is_empty(),
+            "must refuse {bad_payload}"
+        );
+    }
+    assert!(cli_refuses(dir.path(), &["--hdr-gainmap", &source]).contains("--hdr-gainmap"));
+    assert!(cli_refuses(dir.path(), &["--hdr-gainmap", &source, &refused_s, "extra"]).contains("extra"));
+    assert!(!cli_refuses(
+        dir.path(),
+        &["--hdr-gainmap", &json!({"source": source, "output": refused_s}).to_string(), "extra"]
+    ).is_empty());
+    assert!(!refused_out.exists(), "invalid calls must never write output file");
+}
+
+#[test]
+fn the_tone_map_operation_brings_the_picture_down_to_the_display() {
+    let dir = ScratchDir::new("tone-map");
+    let m2v = scene_clip(dir.path());
+    let color_mp4 = colorful_clip(dir.path());
+    let source = m2v.to_str().unwrap().to_owned();
+    let color_source = color_mp4.to_str().unwrap().to_owned();
+    let output = dir.path().join("tone-map.ppm");
+
+    let answer = cli(
+        dir.path(),
+        &[
+            "--hdr-tone-map",
+            &json!({"source": source, "output": output.to_str().unwrap()}).to_string(),
+        ],
+    );
+    assert_eq!(answer["source"], json!("scene.m2v"));
+    assert_eq!(answer["width"], json!(64));
+    assert_eq!(answer["height"], json!(48));
+    assert_eq!(answer["pixels"], json!(64 * 48));
+    assert_eq!(answer["gamut"], json!("wide"));
+    assert_eq!(answer["transfer"], json!("auto"));
+    let changed = answer["changed_pixels"].as_u64().unwrap_or(0);
+    assert!(
+        changed > 0 && changed <= 64 * 48,
+        "changed_pixels must count moved RGB pixels (<= pixels): {answer}"
+    );
+    assert!(answer["max_source_signal"].as_f64().unwrap_or(0.0) > 0.0, "{answer}");
+
+    let frame = fs::read(&output).unwrap();
+    assert!(frame.starts_with(b"P6\n64 48\n255\n"));
+    assert_eq!(frame.len(), 13 + 64 * 48 * 3);
+
+    // Colorful real MP4/H.264 clip preserves real RGB chroma through tone mapping.
+    let color_out = dir.path().join("color-tone-map.ppm");
+    let color_ans = cli(
+        dir.path(),
+        &[
+            "--hdr-tone-map",
+            &json!({"source": color_source, "output": color_out.to_str().unwrap(), "transfer": "pq", "gamut": "wide", "source_peak_nits": 1000.0, "target_peak_nits": 100.0}).to_string(),
+        ],
+    );
+    assert_eq!(color_ans["source"], json!("color.mp4"));
+    let color_ppm = fs::read(&color_out).unwrap();
+    assert!(color_ppm.starts_with(b"P6\n64 48\n255\n"));
+    assert_eq!(color_ppm.len(), 13 + 64 * 48 * 3);
+    let has_chroma = color_ppm[13..]
+        .chunks_exact(3)
+        .any(|rgb| rgb[0] != rgb[1] || rgb[1] != rgb[2]);
+    assert!(has_chroma, "tone mapped colorful MP4 must retain real non-greyscale RGB pixels");
+
+    // Named HLG transfer and standard gamut honored and produce distinct pixels.
+    let hlg_out = dir.path().join("hlg-tone-map.ppm");
+    let named = cli(
+        dir.path(),
+        &[
+            "--hdr-tone-map",
+            &json!({"source": color_source, "output": hlg_out.to_str().unwrap(), "transfer": "hlg", "gamut": "standard", "source_peak_nits": 1000.0, "target_peak_nits": 100.0}).to_string(),
+        ],
+    );
+    assert_eq!(named["transfer"], json!("hlg"));
+    assert_eq!(named["gamut"], json!("standard"));
+    assert_ne!(fs::read(&hlg_out).unwrap(), color_ppm);
+
+    // Strict rejections must never create output.
+    let refused_out = dir.path().join("bad-tone-map.ppm");
+    let refused_s = refused_out.to_str().unwrap().to_owned();
+    assert!(cli_refuses(
+        dir.path(),
+        &["--hdr-tone-map", &json!({"source": source, "output": refused_s, "gamut": "rec2020"}).to_string()]
+    ).contains("gamut"));
+    assert!(cli_refuses(dir.path(), &["--hdr-tone-map", "{}"]).contains("source"));
+
+    for bad_payload in [
+        json!({"source": source, "output": refused_s, "gamut": ""}),
+        json!({"source": source, "output": refused_s, "gamut": " wide "}),
+        json!({"source": source, "output": refused_s, "gamut": null}),
+        json!({"source": source, "output": refused_s, "gamut": 1}),
+        json!({"source": source, "output": refused_s, "transfer": "linear"}),
+        json!({"source": source, "output": refused_s, "transfer": ""}),
+        json!({"source": source, "output": refused_s, "transfer": null}),
+        json!({"source": source, "output": refused_s, "source_peak_nits": 0.0}),
+        json!({"source": source, "output": refused_s, "source_peak_nits": -100.0}),
+        json!({"source": source, "output": refused_s, "source_peak_nits": "1000"}),
+        json!({"source": source, "output": refused_s, "target_peak_nits": 0.0}),
+        json!({"source": source, "output": refused_s, "target_peak_nits": null}),
+        json!({"source": source, "output": refused_s, "bogus": true}),
+        json!({"source": source, "output": refused_s, "action": null}),
+        json!({"source": source, "output": refused_s, "action": ""}),
+        json!({"source": source, "output": refused_s, "action": "   "}),
+        json!({"source": source, "output": refused_s, "action": "convert"}),
+        json!({"source": source, "output": dir.path().to_str().unwrap()}),
+        json!({"source": dir.path().join("missing.mp4").to_str().unwrap(), "output": refused_s}),
+    ] {
+        assert!(
+            !cli_refuses(dir.path(), &["--hdr-tone-map", &bad_payload.to_string()]).is_empty(),
+            "must refuse {bad_payload}"
+        );
+    }
+    assert!(!cli_refuses(
+        dir.path(),
+        &["--hdr-tone-map", &json!({"source": source, "output": refused_s}).to_string(), "extra"]
+    ).is_empty());
+    assert!(!refused_out.exists(), "invalid tone map calls must not create output");
+}
+
+#[test]
+fn mcp_serve_schemas_call_forms_and_validation_match_cli() {
+    let dir = ScratchDir::new("mcp-parity");
+    let media_dir = ScratchDir::new("mcp-parity-media");
+    let mp4 = bright_clip(media_dir.path());
+    let color = colorful_clip(media_dir.path());
+    let mp4_s = mp4.to_str().unwrap().to_owned();
+    let color_s = color.to_str().unwrap().to_owned();
+
+    let server = McpServer::start(dir.path());
+    let tools = server.rpc("tools/list", json!({}))["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+
+    let find_tool = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing MCP tool {name}"))
+            .clone()
+    };
+
+    // 1. Explicit MCP schemas with additionalProperties: false and exact properties.
+    let tm = find_tool("hdr_tone_map");
+    assert_eq!(tm["inputSchema"]["additionalProperties"], json!(false));
+    let tm_props = tm["inputSchema"]["properties"].as_object().unwrap();
+    assert_eq!(
+        tm_props.keys().cloned().collect::<BTreeSet<_>>(),
+        ["gamut", "input", "output", "source", "source_peak_nits", "target_peak_nits", "transfer"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
+    assert_eq!(tm_props["gamut"]["enum"], json!(["standard", "wide"]));
+    assert_eq!(tm_props["transfer"]["enum"], json!(["auto", "pq", "hlg", "sdr"]));
+    assert_eq!(tm_props["source_peak_nits"]["exclusiveMinimum"], json!(0));
+
+    let gm = find_tool("hdr_gainmap");
+    assert_eq!(gm["inputSchema"]["additionalProperties"], json!(false));
+    let gm_props = gm["inputSchema"]["properties"].as_object().unwrap();
+    assert_eq!(
+        gm_props.keys().cloned().collect::<BTreeSet<_>>(),
+        ["input", "intensity", "output", "source", "source_peak_nits", "target_peak_nits"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
+    assert_eq!(gm_props["intensity"]["minimum"], json!(0));
+    assert_eq!(gm_props["intensity"]["maximum"], json!(1));
+
+    let dm = find_tool("hdr_dynamic_meta");
+    assert_eq!(dm["inputSchema"]["additionalProperties"], json!(false));
+    let dm_props = dm["inputSchema"]["properties"].as_object().unwrap();
+    assert_eq!(
+        dm_props.keys().cloned().collect::<BTreeSet<_>>(),
+        ["display_peak_nits", "input", "source"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
+    assert_eq!(dm_props["display_peak_nits"]["exclusiveMinimum"], json!(0));
+
+    // 2. All call forms (direct, input object, input text, direct RPC method) match CLI identically.
+    let cli_dm = cli(
+        dir.path(),
+        &["--hdr-dynamic-meta", &json!({"source": mp4_s, "display_peak_nits": 600.0}).to_string()],
+    );
+    let dm_direct = server.call("hdr_dynamic_meta", json!({"source": mp4_s, "display_peak_nits": 600.0}));
+    assert_eq!(dm_direct["isError"], false, "{dm_direct}");
+    assert_eq!(dm_direct["structuredContent"], cli_dm);
+
+    let dm_obj = server.call("hdr_dynamic_meta", json!({"input": {"source": mp4_s, "display_peak_nits": 600.0}}));
+    assert_eq!(dm_obj["isError"], false, "{dm_obj}");
+    assert_eq!(dm_obj["structuredContent"], cli_dm);
+
+    let dm_txt = server.call(
+        "hdr_dynamic_meta",
+        json!({"input": json!({"source": mp4_s, "display_peak_nits": 600.0}).to_string()}),
+    );
+    assert_eq!(dm_txt["isError"], false, "{dm_txt}");
+    assert_eq!(dm_txt["structuredContent"], cli_dm);
+
+    let dm_rpc = server.rpc("hdr_dynamic_meta", json!({"source": mp4_s, "display_peak_nits": 600.0}));
+    assert_eq!(dm_rpc, cli_dm);
+
+    // Read-only check over MCP: studio.json must NOT be created!
+    assert!(!dir.path().join("studio.json").exists(), "hdr_dynamic_meta over MCP must not create studio.json");
+
+    // hdr_tone_map parity across CLI + all 4 MCP forms.
+    let tm_cli_out = media_dir.path().join("tm-cli.ppm");
+    let tm_direct_out = media_dir.path().join("tm-direct.ppm");
+    let tm_obj_out = media_dir.path().join("tm-obj.ppm");
+    let tm_txt_out = media_dir.path().join("tm-txt.ppm");
+    let tm_rpc_out = media_dir.path().join("tm-rpc.ppm");
+    let cli_tm = cli(
+        dir.path(),
+        &[
+            "--hdr-tone-map",
+            &json!({"source": color_s, "output": tm_cli_out.to_str().unwrap(), "gamut": "wide", "transfer": "pq", "source_peak_nits": 1000.0, "target_peak_nits": 100.0}).to_string(),
+        ],
+    );
+    let cli_tm_bytes = fs::read(&tm_cli_out).unwrap();
+
+    for (mode, res, out_path) in [
+        (
+            "direct",
+            server.call("hdr_tone_map", json!({"source": color_s, "output": tm_direct_out.to_str().unwrap(), "gamut": "wide", "transfer": "pq", "source_peak_nits": 1000.0, "target_peak_nits": 100.0}))["structuredContent"].clone(),
+            &tm_direct_out,
+        ),
+        (
+            "input-obj",
+            server.call("hdr_tone_map", json!({"input": {"source": color_s, "output": tm_obj_out.to_str().unwrap(), "gamut": "wide", "transfer": "pq", "source_peak_nits": 1000.0, "target_peak_nits": 100.0}}))["structuredContent"].clone(),
+            &tm_obj_out,
+        ),
+        (
+            "input-txt",
+            server.call("hdr_tone_map", json!({"input": json!({"source": color_s, "output": tm_txt_out.to_str().unwrap(), "gamut": "wide", "transfer": "pq", "source_peak_nits": 1000.0, "target_peak_nits": 100.0}).to_string()}))["structuredContent"].clone(),
+            &tm_txt_out,
+        ),
+        (
+            "rpc",
+            server.rpc("hdr_tone_map", json!({"source": color_s, "output": tm_rpc_out.to_str().unwrap(), "gamut": "wide", "transfer": "pq", "source_peak_nits": 1000.0, "target_peak_nits": 100.0})),
+            &tm_rpc_out,
+        ),
+    ] {
+        let mut expected = cli_tm.clone();
+        expected["output"] = json!(out_path.file_name().unwrap().to_str().unwrap());
+        assert_eq!(res, expected, "hdr_tone_map mismatch for {mode}");
+        assert_eq!(fs::read(out_path).unwrap(), cli_tm_bytes, "pixel mismatch for {mode}");
+    }
+
+    // hdr_gainmap parity across CLI + all 4 MCP forms.
+    let gm_cli_out = media_dir.path().join("gm-cli.map");
+    let gm_direct_out = media_dir.path().join("gm-direct.map");
+    let gm_obj_out = media_dir.path().join("gm-obj.map");
+    let gm_txt_out = media_dir.path().join("gm-txt.map");
+    let gm_rpc_out = media_dir.path().join("gm-rpc.map");
+    let cli_gm = cli(
+        dir.path(),
+        &[
+            "--hdr-gainmap",
+            &json!({"source": mp4_s, "output": gm_cli_out.to_str().unwrap(), "intensity": 0.75}).to_string(),
+        ],
+    );
+    let cli_gm_bytes = fs::read(&gm_cli_out).unwrap();
+
+    for (mode, res, out_path) in [
+        (
+            "direct",
+            server.call("hdr_gainmap", json!({"source": mp4_s, "output": gm_direct_out.to_str().unwrap(), "intensity": 0.75}))["structuredContent"].clone(),
+            &gm_direct_out,
+        ),
+        (
+            "input-obj",
+            server.call("hdr_gainmap", json!({"input": {"source": mp4_s, "output": gm_obj_out.to_str().unwrap(), "intensity": 0.75}}))["structuredContent"].clone(),
+            &gm_obj_out,
+        ),
+        (
+            "input-txt",
+            server.call("hdr_gainmap", json!({"input": json!({"source": mp4_s, "output": gm_txt_out.to_str().unwrap(), "intensity": 0.75}).to_string()}))["structuredContent"].clone(),
+            &gm_txt_out,
+        ),
+        (
+            "rpc",
+            server.rpc("hdr_gainmap", json!({"source": mp4_s, "output": gm_rpc_out.to_str().unwrap(), "intensity": 0.75})),
+            &gm_rpc_out,
+        ),
+    ] {
+        let mut expected = cli_gm.clone();
+        expected["output"] = json!(out_path.file_name().unwrap().to_str().unwrap());
+        assert_eq!(res, expected, "hdr_gainmap mismatch for {mode}");
+        assert_eq!(fs::read(out_path).unwrap(), cli_gm_bytes, "map mismatch for {mode}");
+    }
+
+    // 3. Strict MCP rejections across direct, input object, and input text.
+    let bad_out = media_dir.path().join("mcp-must-not-write.ppm");
+    let bad_out_s = bad_out.to_str().unwrap().to_owned();
+    let bad_calls: Vec<(&str, Value)> = vec![
+        ("hdr_tone_map", json!({"input": {"source": color_s, "output": bad_out_s}, "source": color_s})),
+        ("hdr_tone_map", json!({"input": null})),
+        ("hdr_tone_map", json!({"input": 123})),
+        ("hdr_tone_map", json!({"input": ""})),
+        ("hdr_tone_map", json!({"source": color_s, "output": bad_out_s, "bogus": 1})),
+        ("hdr_tone_map", json!({"input": {"source": color_s, "output": bad_out_s, "bogus": 1}})),
+        ("hdr_tone_map", json!({"input": json!({"source": color_s, "output": bad_out_s, "action": null}).to_string()})),
+        ("hdr_tone_map", json!({"source": color_s, "output": bad_out_s, "action": ""})),
+        ("hdr_tone_map", json!({"source": color_s, "output": bad_out_s, "source_peak_nits": -5.0})),
+        ("hdr_tone_map", json!({"input": {"source": color_s, "output": bad_out_s, "source_peak_nits": "1000"}})),
+        ("hdr_gainmap", json!({"source": mp4_s, "output": bad_out_s, "intensity": 1.2})),
+        ("hdr_gainmap", json!({"input": {"source": mp4_s, "output": bad_out_s, "intensity": -0.1}})),
+        ("hdr_gainmap", json!({"input": json!({"source": mp4_s, "output": bad_out_s, "action": "   "}).to_string()})),
+        ("hdr_gainmap", json!({"source": mp4_s, "output": bad_out_s, "source_peak_nits": 1000, "target_peak_nits": 100})),
+        ("hdr_dynamic_meta", json!({"source": mp4_s, "display_peak_nits": 0})),
+        ("hdr_dynamic_meta", json!({"input": {"source": mp4_s, "bogus": 1}})),
+        ("hdr_dynamic_meta", json!({"input": json!({"source": mp4_s, "action": null}).to_string()})),
+        ("hdr_dynamic_meta", json!({"source": mp4_s, "display_peak_nits": "400"})),
+    ];
+    for (tool, args) in bad_calls {
+        let reply = server.call(tool, args.clone());
+        assert_eq!(reply["isError"], true, "{tool}({args}) unexpectedly succeeded: {reply}");
+    }
+    // Direct RPC method must also return JSON-RPC -32602 error for invalid args.
+    let rpc_err = server.rpc_raw("hdr_tone_map", json!({"source": color_s, "output": bad_out_s, "bogus": 1}));
+    assert_eq!(rpc_err["error"]["code"], json!(-32602), "{rpc_err}");
+    assert!(!bad_out.exists(), "refused MCP calls must not write output");
+}
+
+#[test]
+fn saved_settings_and_operation_defaults_parity_across_cli_mcp_and_dotted_rpc() {
+    let dir = ScratchDir::new("settings-parity");
+    let media_dir = ScratchDir::new("settings-parity-media");
+    let clip = bright_clip(media_dir.path());
+    let source = clip.to_str().unwrap().to_owned();
+    let gm_out = media_dir.path().join("gm.map");
+    let tm_out = media_dir.path().join("tm.ppm");
+
+    let server = McpServer::start(dir.path());
+
+    // 1. Scalar hdr.* settings reach operations and are outranked by explicit args.
+    cli(dir.path(), &["--settings-set", "hdr.gain_map.intensity=0.25"]);
+    let gm = cli(
+        dir.path(),
+        &["--hdr-gainmap", &json!({"source": source, "output": gm_out.to_str().unwrap()}).to_string()],
+    );
+    assert_eq!(gm["intensity"].as_f64().unwrap(), 0.25);
+
+    let explicit = cli(
+        dir.path(),
+        &["--hdr-gainmap", &json!({"source": source, "output": gm_out.to_str().unwrap(), "intensity": 1.0}).to_string()],
+    );
+    assert_eq!(explicit["intensity"].as_f64().unwrap(), 1.0);
+
+    // 2. Valid operation_defaults across CLI --settings-set, MCP settings_set, and dotted settings.set.
+    cli(
+        dir.path(),
+        &["--settings-set", r#"hdr_tone_map={"gamut":"standard","transfer":"hlg","target_peak_nits":250}"#],
+    );
+    let tm = cli(
+        dir.path(),
+        &["--hdr-tone-map", &json!({"source": source, "output": tm_out.to_str().unwrap()}).to_string()],
+    );
+    assert_eq!(tm["gamut"], json!("standard"));
+    assert_eq!(tm["transfer"], json!("hlg"));
+    assert_eq!(tm["target_peak_nits"].as_f64().unwrap(), 250.0);
+
+    let mcp_set_dm = server.call(
+        "settings_set",
+        json!({"key": "hdr_dynamic_meta", "value": r#"{"display_peak_nits":450}"#}),
+    );
+    assert_eq!(mcp_set_dm["isError"], false, "{mcp_set_dm}");
+    let dm = server.call("hdr_dynamic_meta", json!({"source": source}));
+    assert_eq!(dm["isError"], false, "{dm}");
+    assert_eq!(dm["structuredContent"]["display_peak"].as_f64().unwrap(), 450.0);
+
+    let dotted_set_gm = server.rpc(
+        "settings.set",
+        json!({"key": "hdr_gainmap", "value": r#"{"target_peak_nits":2000,"intensity":0.6}"#}),
+    );
+    assert_eq!(dotted_set_gm["key"], json!("hdr_gainmap"));
+    // Reset hdr.gain_map.intensity back via dotted settings.set so operation_defaults or scalar applies cleanly.
+    let _ = server.rpc("settings.set", json!({"key": "hdr.gain_map.intensity", "value": 0.6}));
+    let gm2 = server.call("hdr_gainmap", json!({"source": source, "output": gm_out.to_str().unwrap()}));
+    assert_eq!(gm2["isError"], false, "{gm2}");
+    assert_eq!(gm2["structuredContent"]["target_peak_nits"].as_f64().unwrap(), 2000.0);
+    assert_eq!(gm2["structuredContent"]["intensity"].as_f64().unwrap(), 0.6);
+
+    // 3. Invalid operation_defaults MUST be rejected identically on CLI, MCP settings_set,
+    //    and dotted settings.set, AND must never poison studio.json or break later calls!
+    let bad_defaults: &[(&str, &str)] = &[
+        ("hdr_tone_map", r#"{"bogus":1}"#),
+        ("hdr_tone_map", r#"{"source":"a.mp4"}"#),
+        ("hdr_tone_map", r#"{"output":"b.ppm"}"#),
+        ("hdr_tone_map", r#"{"action":null}"#),
+        ("hdr_tone_map", r#"{"action":""}"#),
+        ("hdr_tone_map", r#"{"source_peak_nits":0}"#),
+        ("hdr_tone_map", r#"{"source_peak_nits":-5}"#),
+        ("hdr_tone_map", r#"{"source_peak_nits":"1000"}"#),
+        ("hdr_tone_map", r#"{"source_peak_nits":null}"#),
+        ("hdr_tone_map", r#"{"target_peak_nits":0}"#),
+        ("hdr_tone_map", r#"{"gamut":"rec2020"}"#),
+        ("hdr_tone_map", r#"{"gamut":""}"#),
+        ("hdr_tone_map", r#"{"gamut":null}"#),
+        ("hdr_tone_map", r#"{"transfer":"linear"}"#),
+        ("hdr_tone_map", r#"not-json"#),
+        ("hdr_gainmap", r#"{"bogus":1}"#),
+        ("hdr_gainmap", r#"{"source":"a.mp4"}"#),
+        ("hdr_gainmap", r#"{"output":"b.map"}"#),
+        ("hdr_gainmap", r#"{"action":"run"}"#),
+        ("hdr_gainmap", r#"{"intensity":1.5}"#),
+        ("hdr_gainmap", r#"{"intensity":-0.1}"#),
+        ("hdr_gainmap", r#"{"intensity":"0.5"}"#),
+        ("hdr_gainmap", r#"{"intensity":null}"#),
+        ("hdr_gainmap", r#"{"source_peak_nits":1000,"target_peak_nits":100}"#),
+        ("hdr_gainmap", r#"{"target_peak_nits":50}"#),
+        ("hdr_gainmap", r#"{"source_peak_nits":2000}"#),
+        ("hdr_gainmap", r#"{"source_peak_nits":0}"#),
+        ("hdr_dynamic_meta", r#"{"bogus":1}"#),
+        ("hdr_dynamic_meta", r#"{"source":"a.mp4"}"#),
+        ("hdr_dynamic_meta", r#"{"action":null}"#),
+        ("hdr_dynamic_meta", r#"{"display_peak_nits":0}"#),
+        ("hdr_dynamic_meta", r#"{"display_peak_nits":-10}"#),
+        ("hdr_dynamic_meta", r#"{"display_peak_nits":"400"}"#),
+        ("hdr_dynamic_meta", r#"{"display_peak_nits":null}"#),
+        ("hdr_dynamic_meta", r#"{"display_peak_nits":1e300}"#),
+        ("hdr_dynamic_meta", r#""#),
+    ];
+
+    for &(key, bad_val) in bad_defaults {
+        // CLI --settings-set
+        let cli_err = cli_refuses(dir.path(), &["--settings-set", &format!("{key}={bad_val}")]);
+        assert!(!cli_err.is_empty(), "CLI must refuse {key}={bad_val}");
+
+        // MCP tools/call settings_set
+        let mcp_err = server.call("settings_set", json!({"key": key, "value": bad_val}));
+        assert_eq!(mcp_err["isError"], true, "MCP settings_set must refuse {key}={bad_val}: {mcp_err}");
+
+        // Dotted JSON-RPC settings.set
+        let dotted_err = server.rpc_raw("settings.set", json!({"key": key, "value": bad_val}));
+        assert!(dotted_err.get("error").is_some(), "dotted settings.set must refuse {key}={bad_val}: {dotted_err}");
+    }
+
+    // 4. Invalid scalar hdr.* values rejected across CLI, MCP settings_set, and dotted settings.set.
+    let bad_scalars: &[(&str, &str, Value)] = &[
+        ("hdr.tone_map.source_peak_nits", "0", json!(0.0)),
+        ("hdr.tone_map.source_peak_nits", "-10", json!(-10.0)),
+        ("hdr.tone_map.source_peak_nits", "NaN", json!("NaN")),
+        ("hdr.tone_map.source_peak_nits", "inf", json!("inf")),
+        ("hdr.tone_map.target_peak_nits", "0", json!(0.0)),
+        ("hdr.tone_map.gamut", "rec2020", json!("rec2020")),
+        ("hdr.tone_map.gamut", "", json!("")),
+        ("hdr.tone_map.transfer", "linear", json!("linear")),
+        ("hdr.gain_map.intensity", "1.5", json!(1.5)),
+        ("hdr.gain_map.intensity", "-0.1", json!(-0.1)),
+        ("hdr.gain_map.intensity", "NaN", json!("NaN")),
+        ("hdr.dynamic_meta.display_peak_nits", "0", json!(0.0)),
+        ("hdr.dynamic_meta.display_peak_nits", "1e300", json!(1e300)),
+    ];
+    for &(key, cli_val, ref rpc_val) in bad_scalars {
+        assert!(!cli_refuses(dir.path(), &["--settings-set", &format!("{key}={cli_val}")]).is_empty());
+        let mcp_err = server.call("settings_set", json!({"key": key, "value": rpc_val}));
+        assert_eq!(mcp_err["isError"], true, "MCP settings_set must refuse {key}={rpc_val}: {mcp_err}");
+        let dotted_err = server.rpc_raw("settings.set", json!({"key": key, "value": rpc_val}));
+        assert!(dotted_err.get("error").is_some(), "dotted settings.set must refuse {key}={rpc_val}: {dotted_err}");
+    }
+
+    // 5. Non-poisoning verification: every operation still works cleanly after all refused writes!
+    let tm_after = server.call("hdr_tone_map", json!({"source": source, "output": tm_out.to_str().unwrap()}));
+    assert_eq!(tm_after["isError"], false, "{tm_after}");
+    assert_eq!(tm_after["structuredContent"]["gamut"], json!("standard"));
+    assert_eq!(tm_after["structuredContent"]["target_peak_nits"].as_f64().unwrap(), 250.0);
+
+    let gm_after = server.call("hdr_gainmap", json!({"source": source, "output": gm_out.to_str().unwrap()}));
+    assert_eq!(gm_after["isError"], false, "{gm_after}");
+    assert_eq!(gm_after["structuredContent"]["intensity"].as_f64().unwrap(), 0.6);
+
+    let dm_after = server.call("hdr_dynamic_meta", json!({"source": source}));
+    assert_eq!(dm_after["isError"], false, "{dm_after}");
+    assert_eq!(dm_after["structuredContent"]["display_peak"].as_f64().unwrap(), 450.0);
+}
