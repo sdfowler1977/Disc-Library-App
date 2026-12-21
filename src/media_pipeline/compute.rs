@@ -26,6 +26,7 @@ impl MemoryBudget {
         let ceiling = match policy {
             MemoryPolicy::Standard => total_system_bytes / 2,
             MemoryPolicy::Performance => total_system_bytes.saturating_mul(9) / 10,
+            MemoryPolicy::Yolo => u64::MAX,
         };
         Self {
             policy,

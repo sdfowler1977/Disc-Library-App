@@ -1384,10 +1384,16 @@ impl ContainerMediaSink {
             audio_channels,
         )?;
 
-        let mem_policy = if options.memory_budget_mb >= 4096 {
-            MemoryPolicy::Performance
-        } else {
-            MemoryPolicy::Standard
+        let mem_policy = match crate::memory_budget::shared_policy().mode {
+            crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
+            crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
+            crate::memory_budget::ResourceMode::Standard => {
+                if options.memory_budget_mb >= 4096 {
+                    MemoryPolicy::Performance
+                } else {
+                    MemoryPolicy::Standard
+                }
+            }
         };
 
         Ok(Self {

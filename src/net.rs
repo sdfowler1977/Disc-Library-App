@@ -284,9 +284,14 @@ fn chunk(p: &Path, start: u64, len: u64) -> R<(Vec<u8>, u64)> {
     Ok((data, n))
 }
 fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
+    let schema_name = match k {
+        "settings.get" => "settings_get",
+        "settings.set" => "settings_set",
+        other => other,
+    };
     let t = catalog(a)
         .into_iter()
-        .find(|t| t["name"] == k)
+        .find(|t| t["name"] == schema_name)
         .ok_or("Unknown tool")?;
     let schema = &t["inputSchema"];
     let args = x.as_object().ok_or("Expected an argument object")?;
@@ -425,7 +430,14 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
             json!({"protocolVersion":ver,"capabilities":{"tools":{},"resources":{"subscribe":true}},"serverInfo":{"name":a.name(),"version":VERSION},"instructions":"Call get_capabilities and list_upscalers. Use begin_upload, upload_video and finish_upload before conversion. Poll get_job_status or subscribe to movie://queue. Use validate_output then download_video. Hash-check the download. Subscribe to studio://events for the capture studio event stream."})
         }
         "ping" => json!({}),
-        "accelerator.probe" | "accelerator.select" | "accelerator.bench" | "denoise_grain.process" => {
+        "accelerator.probe"
+        | "accelerator.select"
+        | "accelerator.bench"
+        | "denoise_grain.process"
+        | "settings.get"
+        | "settings.set"
+        | "settings_get"
+        | "settings_set" => {
             match command(a, b["method"].as_str().unwrap(), p) {
                 Ok(value) => value,
                 Err(message) => return Some(err(-32602, &message)),
