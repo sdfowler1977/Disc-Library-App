@@ -949,18 +949,54 @@ pub fn operation(
             if data.is_empty() {
                 return Err(format!("{path}: the file carries no picture data"));
             }
-            let (report, codec) = if leads_with_start_code(&data) {
+            let (report, stream_info) = if leads_with_start_code(&data) {
+                let parsed = parse_hevc_stream(&data)?;
                 (
-                    ColourReport::from_hevc_stream(&parse_hevc_stream(&data)?),
-                    "hevc",
+                    ColourReport::from_hevc_stream(&parsed),
+                    json!({ "path": path, "codec": "hevc", "bytes": data.len() }),
                 )
             } else {
+                let parsed = parse_av1_stream(&data)?;
+                let sequence_header = parsed.sequence_header.as_ref().map(|header| {
+                    json!({
+                        "profile": header.profile,
+                        "profile_name": header.profile_name(),
+                        "level_index": header.level_index,
+                        "level": header.level_name(),
+                        "tier": header.tier,
+                        "bit_depth": header.bit_depth,
+                        "monochrome": header.monochrome,
+                        "chroma_subsampling_x": header.chroma_subsampling_x,
+                        "chroma_subsampling_y": header.chroma_subsampling_y,
+                        "chroma_sample_position": header.chroma_sample_position,
+                        "width": header.width,
+                        "height": header.height,
+                        "frame_rate": header.frame_rate.map(|(numerator, denominator)| json!({
+                            "numerator": numerator,
+                            "denominator": denominator,
+                        })),
+                        "film_grain_params_present": header.film_grain_params_present,
+                        "colour": header.colour.as_ref().map(|c| json!({
+                            "primaries": c.primaries,
+                            "transfer_characteristics": c.transfer_characteristics,
+                            "matrix_coefficients": c.matrix_coefficients,
+                            "full_range": c.full_range,
+                        })),
+                        "high_dynamic_range": header.is_high_dynamic_range(),
+                    })
+                });
                 (
-                    ColourReport::from_av1_stream(&parse_av1_stream(&data)?),
-                    "av1",
+                    ColourReport::from_av1_stream(&parsed),
+                    json!({
+                        "path": path,
+                        "codec": "av1",
+                        "bytes": data.len(),
+                        "units": parsed.units.len(),
+                        "sequence_header": sequence_header,
+                    }),
                 )
             };
-            (report, json!({ "path": path, "codec": codec, "bytes": data.len() }))
+            (report, stream_info)
         }
     };
     let mut outcomes = Vec::new();
