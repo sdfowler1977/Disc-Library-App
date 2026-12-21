@@ -759,7 +759,39 @@ impl App {
         let scene_name = self.edit.extra.capture_scene.clone();
         self.cap_field(c, ix, body + 4, iw, 24, "capedit:scene", &scene_name, "Active scene name");
 
-        let list_y = body + 34;
+        let collection_dir = crate::queue::home()
+            .join(crate::scene_collections::COLLECTIONS_FOLDER);
+        let names: Vec<String> = crate::scene_collections::list(&collection_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|collection| collection.name)
+            .collect();
+        let active_collection = crate::engine_cli::runtime_settings()
+            .ok()
+            .and_then(|settings| settings.get_text("scene_collections.active_collection").ok())
+            .unwrap_or_default();
+        let shown_collection = names
+            .iter()
+            .find(|name| **name == active_collection)
+            .cloned()
+            .or_else(|| names.first().cloned())
+            .unwrap_or_else(|| "No collections".to_owned());
+        let collection_label: String = format!("Collection: {shown_collection} ⇄")
+            .chars()
+            .take(28)
+            .collect();
+        self.btn(
+            c,
+            ix,
+            body + 32,
+            iw,
+            22,
+            if names.is_empty() { "" } else { "pro:collection_next" },
+            &collection_label,
+            0,
+        );
+
+        let list_y = body + 60;
         let foot_h = 32;
         let per_page = ((y + h - foot_h - list_y) / 28).max(1) as usize;
         let pages = scenes.len().div_ceil(per_page).max(1);
@@ -1416,6 +1448,55 @@ impl App {
                     self.pro_preview_scene = scenes.len();
                     self.status = format!("Created studio scene '{name}'.");
                 }))
+            }
+            "pro:collection_next" => {
+                let collection_dir = crate::queue::home()
+                    .join(crate::scene_collections::COLLECTIONS_FOLDER);
+                let names: Vec<String> = match crate::scene_collections::list(&collection_dir) {
+                    Ok(collections) => collections
+                        .into_iter()
+                        .map(|collection| collection.name)
+                        .collect(),
+                    Err(error) => {
+                        self.status = error;
+                        return Some(Ok(()));
+                    }
+                };
+                if names.is_empty() {
+                    self.status = "No saved scene collections found.".into();
+                    return Some(Ok(()));
+                }
+                let active = crate::engine_cli::runtime_settings()
+                    .ok()
+                    .and_then(|settings| {
+                        settings.get_text("scene_collections.active_collection").ok()
+                    })
+                    .unwrap_or_default();
+                let next_index = names
+                    .iter()
+                    .position(|name| *name == active)
+                    .map(|index| (index + 1) % names.len())
+                    .unwrap_or(0);
+                let next = names[next_index].clone();
+                let result = crate::engine_cli::operation(
+                    "scene_collections",
+                    &serde_json::json!({"action": "switch", "collection": next}).to_string(),
+                );
+                match result {
+                    Ok(_) => {
+                        let _ = self.mcp.studio_reload_scenes();
+                        let (scenes, active_scene, _) = self.mcp.studio_scenes_snapshot();
+                        self.pro_preview_scene = active_scene.min(scenes.len().saturating_sub(1));
+                        self.pro_scene_page = 0;
+                        self.pro_scene_frame_cache.clear();
+                        self.status = format!("Switched scene collection to '{next}'.");
+                        Some(Ok(()))
+                    }
+                    Err(error) => {
+                        self.status = error;
+                        Some(Ok(()))
+                    }
+                }
             }
             "pro:scene_prev" => {
                 self.pro_scene_page = self.pro_scene_page.saturating_sub(1);

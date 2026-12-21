@@ -2780,6 +2780,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"shape":"equal_power"}"#,
     ),
     (
+        "scene_collections",
+        "Scene collections and profiles (list, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_export, profiles_import, profiles_apply)",
+        r#"{}"#,
+    ),
+    (
         "mixer_widgets",
         "WAV gain, EQ and loudness measurement",
         r#"{}"#,
@@ -3020,6 +3025,61 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    for (key, label, value_type, unit, default, rule) in [
+        (
+            "scene_collections.directory",
+            "Scene collections folder (blank uses the data folder's scene-collections)",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "scene_collections.active_collection",
+            "Active scene collection name",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "scene_collections.active_profile",
+            "Active profile name",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "scene_collections.relink_search_folder",
+            "Folder searched recursively when relinking missing media",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            value_type,
+            unit,
+            default,
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    entries.push(descriptor(
+        "scene_collections.export_format",
+        "Scene collection and profile export format",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("native".into()),
+        Rule::Choice(&["native", "obs_json"]),
+        BOTH_MODES,
+        1,
+    ));
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,
