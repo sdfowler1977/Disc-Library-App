@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8f65b932a7958e34755f59bafa1ef582d506489992c8fca214b68233a651c45a",
+  "content_digest": "sha256:dd7173da22af3acebc01d0ca90bc9a3ef94ee31c4ece04eb81a43c5ee0ca5422",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -45,6 +45,9 @@
       "label": "Render queue",
       "actions": ["render", "submit", "run", "status", "cancel", "list", "watch_start", "watch_status", "watch_stop"],
       "fields": ["source:path", "output:path", "id:uint", "workers:uint", "bitrate_kbps:uint", "height:uint", "max_attempts:uint", "base_ms:uint", "factor:uint", "max_delay_ms:uint", "directory:path", "settle_ms:uint", "poll_ms:uint", "retries:uint", "priority:int", "preset:choice:video|audio","presets:list:name.text|output_suffix.text", "ignore_suffixes:text"]
-    }
+    },
+    "overlay_removal": {"label":"Overlay removal","actions":["detect","remove"],"fields":["source:path","frames:list:path.path","output:path","profile:choice:screen_capture|tape_restoration","change_threshold:float","relative_change:float","ring_noise_floor:float","min_region_area:uint","max_region_fraction:float","dilate_radius:uint","ring_margin:uint","corner_margin_fraction:float","ticker_activity:float","ticker_min_rows:uint","ticker_max_height_fraction:float","intermittent_shift:float","intermittent_band:float","intermittent_min_frames:uint","temporal_half_life:float","inpaint_radius:uint","inpaint_iterations:uint","inpaint_conductance:float","inpaint_epsilon:float"]},
+    "smart_crop": {"label":"Smart crop","actions":["detect","layout","apply"],"fields":["source:path","output:path","black_luma:uint","black_spread:uint","min_bar:uint","max_bar_percent:uint","peer_max_shrink_percent:uint","video_bitrate_kbps:uint"]}
+
   }
 }

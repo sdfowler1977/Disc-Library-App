@@ -480,7 +480,7 @@ impl OperationPanel {
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
-        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav") {
+        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav" | "overlay_removal" | "smart_crop") {
             values.insert("action".into(), self.action.into());
         }
         if self.kind == "transport_srt" {
@@ -847,6 +847,8 @@ impl App {
                 "send"
             } else if value == "dvd_nav" {
                 "play"
+            } else if matches!(value, "overlay_removal" | "smart_crop") {
+                "detect"
             } else {
                 "render"
             };
@@ -962,6 +964,10 @@ impl App {
                 "watch_stop" => "watch_stop",
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
+                "detect" if matches!(self.operation.kind, "overlay_removal" | "smart_crop") => "detect",
+                "remove" if self.operation.kind == "overlay_removal" => "remove",
+                "layout" if self.operation.kind == "smart_crop" => "layout",
+                "apply" if self.operation.kind == "smart_crop" => "apply",
                 "summary" => "summary",
                 _ => return Err("Unknown action".into()),
             };
@@ -2347,5 +2353,128 @@ mod operation_tests {
             crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn overlay_and_smart_crop_panels_build_payloads_that_outrank_saved_settings() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("overlay-smartcrop-panel");
+        let dir = std::env::temp_dir().join(format!(
+            "disc-library-overlay-panel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_ppm = |path: &std::path::Path, rgb: &[u8]| {
+            let mut bytes = b"P6\n64 48\n255\n".to_vec();
+            bytes.extend_from_slice(rgb);
+            std::fs::write(path, bytes).unwrap();
+        };
+
+        let mut frames = Vec::new();
+        for frame in 0..4usize {
+            let mut rgb = Vec::with_capacity(64 * 48 * 3);
+            for y in 0..48 {
+                for x in 0..64 {
+                    let v = if (4..20).contains(&x) && (4..16).contains(&y) {
+                        128u8
+                    } else {
+                        let phase = 2.0
+                            * std::f32::consts::PI
+                            * ((x + y) as f32 / 32.0 - frame as f32 / 4.0);
+                        (128.0 + 100.0 * phase.sin()).round().clamp(0.0, 255.0) as u8
+                    };
+                    rgb.extend_from_slice(&[v, v, v]);
+                }
+            }
+            let path = dir.join(format!("panel-{frame}.ppm"));
+            write_ppm(&path, &rgb);
+            frames.push(path.display().to_string());
+        }
+        let letterbox = dir.join("panel-letterbox.ppm");
+        let mut rgb = Vec::with_capacity(64 * 48 * 3);
+        for y in 0..48usize {
+            for x in 0..64usize {
+                if y < 8 || y >= 40 {
+                    rgb.extend_from_slice(&[0, 0, 0]);
+                } else {
+                    rgb.extend_from_slice(&[
+                        ((x * 3) % 253 + 1) as u8,
+                        ((y * 4) % 251 + 2) as u8,
+                        ((x + y) % 249 + 3) as u8,
+                    ]);
+                }
+            }
+        }
+        write_ppm(&letterbox, &rgb);
+        let cropped = dir.join("panel-cropped.ppm");
+
+        let saved = |pair: &str| {
+            crate::engine_cli::settings_command(&[
+                "--settings-set".to_owned(),
+                pair.to_owned(),
+            ])
+            .unwrap();
+        };
+        saved("overlay.min_region_area=1000");
+        saved("crop.min_bar=10");
+
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+
+        app.action("op:kind:overlay_removal").unwrap();
+        assert_eq!(app.operation.action, "detect");
+        app.action("op:field:source").unwrap();
+        app.input(frames[0].as_str());
+        app.action("op:list:frames").unwrap();
+        for frame in &frames {
+            app.action("op:cell:path").unwrap();
+            app.input(frame.as_str());
+            app.action("op:row").unwrap();
+        }
+        app.action("op:row-close").unwrap();
+        app.action("op:field:min_region_area").unwrap();
+        app.input("20");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "detect");
+        assert_eq!(payload["frames"][0]["path"], frames[0]);
+        assert_eq!(payload["frames"][3]["path"], frames[3]);
+        assert_eq!(payload["min_region_area"], 20);
+        let detected = crate::engine_cli::gui_operation("overlay_removal", &payload.to_string()).unwrap();
+        assert_eq!(detected["region_count"], 1);
+        assert_eq!(detected["regions"][0]["kind"], "bug");
+        app.action("op:action:remove").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "remove");
+
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:smart_crop").unwrap();
+        assert_eq!(app.operation.action, "detect");
+        app.action("op:field:source").unwrap();
+        app.input(letterbox.to_str().unwrap());
+        app.action("op:field:min_bar").unwrap();
+        app.input("2");
+        app.action("op:action:apply").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input(cropped.to_str().unwrap());
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "apply");
+        assert_eq!(payload["min_bar"], 2);
+        let applied = crate::engine_cli::gui_operation("smart_crop", &payload.to_string()).unwrap();
+        assert_eq!(applied["kind"], "letterbox");
+        assert_eq!(applied["width"], 64);
+        assert_eq!(applied["height"], 32);
+        assert_eq!(applied["format"], "ppm");
+        let bytes = std::fs::read(&cropped).unwrap();
+        assert!(bytes.starts_with(b"P6\n64 32\n255\n"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

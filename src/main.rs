@@ -171,8 +171,17 @@ fn main() {
         return;
     }
     if a.get(1).is_some_and(|s| s == "--smart-crop") {
-        println!("{}", smart_crop::cli(&a).unwrap_or_default());
-        return;
+        let unified = matches!(
+            a.get(2).map(String::as_str),
+            Some(arg) if arg.trim_start().starts_with('{')
+        ) || matches!(
+            a.get(2).map(String::as_str),
+            Some("detect" | "measure" | "apply" | "crop" | "layout")
+        );
+        if !unified {
+            println!("{}", smart_crop::cli(&a).unwrap_or_default());
+            return;
+        }
     }
     if a.get(1).is_some_and(|s| s == "--output-audit") {
         println!("{}", output_audit::cli(&a).unwrap_or_default());

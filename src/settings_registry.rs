@@ -2483,6 +2483,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Disc identity from a mounted disc or an image (path, volume_label)",
         r#"{}"#,
     ),
+    (
+        "overlay_removal",
+        "Broadcast overlay detection and removal (action, source, output, profile, thresholds)",
+        r#"{}"#,
+    ),
+    (
+        "smart_crop",
+        "Black bar measurement and content crop (action, source, output, thresholds)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -2570,6 +2580,66 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    entries.push(descriptor(
+        "overlay.profile",
+        "Overlay detection profile",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("screen_capture".into()),
+        Rule::Choice(&["screen_capture", "tape_restoration"]),
+        BOTH_MODES,
+        1,
+    ));
+    for (key, label, value, rule) in [
+        ("overlay.change_threshold", "Overlay quiet-region luma spread", 4.0, Rule::NonNegative),
+        ("overlay.relative_change", "Overlay quiet-region fraction of the clip median", 0.8, Rule::Fraction),
+        ("overlay.ring_noise_floor", "Overlay ring stationary-scene floor", 2.0, Rule::NonNegative),
+        ("overlay.max_region_fraction", "Largest overlay share of the picture", 0.5, Rule::Fraction),
+        ("overlay.corner_margin_fraction", "Overlay corner box share of the picture", 0.25, Rule::Fraction),
+        ("overlay.ticker_activity", "Overlay ticker row change in luma levels", 16.0, Rule::NonNegative),
+        ("overlay.ticker_max_height_fraction", "Largest overlay ticker share of the picture", 0.25, Rule::Fraction),
+        ("overlay.intermittent_shift", "Overlay intermittent luma shift", 12.0, Rule::Positive),
+        ("overlay.intermittent_band", "Overlay intermittent cluster half-width", 3.0, Rule::Positive),
+        ("overlay.temporal_half_life", "Overlay temporal reconstruction half-life in frames", 4.0, Rule::Positive),
+        ("overlay.inpaint_conductance", "Overlay fill gradient at half conductance", 24.0, Rule::Positive),
+        ("overlay.inpaint_epsilon", "Overlay fill convergence step in luma levels", 0.25, Rule::Positive),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Float,
+            Unit::None,
+            SettingValue::Float(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value, rule) in [
+        ("overlay.min_region_area", "Smallest overlay region in pixels", 48, Rule::Positive),
+        ("overlay.dilate_radius", "Overlay mask closing radius in pixels", 2, Rule::NonNegative),
+        ("overlay.ring_margin", "Overlay ring width in pixels", 4, Rule::Positive),
+        ("overlay.ticker_min_rows", "Smallest overlay ticker band in rows", 3, Rule::Positive),
+        ("overlay.intermittent_min_frames", "Smallest overlay intermittent frame count", 2, Rule::Positive),
+        ("overlay.inpaint_radius", "Overlay fill radius in pixels", 6, Rule::Positive),
+        ("overlay.inpaint_iterations", "Overlay fill sweep count", 24, Rule::Positive),
+        ("crop.black_luma", "Smart crop black level", 24, Rule::NonNegative),
+        ("crop.black_spread", "Smart crop line luma spread", 12, Rule::NonNegative),
+        ("crop.min_bar", "Smart crop shortest bar in pixels", 2, Rule::Positive),
+        ("crop.max_bar_percent", "Smart crop largest bar share in percent", 45, Rule::NonNegative),
+        ("crop.peer_max_shrink_percent", "Smart crop largest total peer shrink in percent", 50, Rule::NonNegative),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,

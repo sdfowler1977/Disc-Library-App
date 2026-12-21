@@ -2018,6 +2018,776 @@ fn region_kind_name(kind: crate::overlay_removal::RegionKind) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// overlay removal and smart crop
+// ---------------------------------------------------------------------------
+
+/// The pictures one overlay removal or smart crop request names, with their
+/// geometry, picture rate and soundtrack.
+struct EngineMedia {
+    width: u32,
+    height: u32,
+    fps: (u32, u32),
+    frames: Vec<Vec<u8>>,
+    audio: Vec<crate::audio_mastering::Soundtrack>,
+    still: bool,
+}
+
+/// The output container or picture format a request names by extension.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EngineOutputFormat {
+    Mp4,
+    Mov,
+    Mkv,
+    Png,
+    Ppm,
+}
+
+impl EngineOutputFormat {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mov => "mov",
+            Self::Mkv => "mkv",
+            Self::Png => "png",
+            Self::Ppm => "ppm",
+        }
+    }
+
+    fn from_path(path: &Path) -> R<Self> {
+        let ext = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "mp4" | "m4v" => Ok(Self::Mp4),
+            "mov" | "qt" => Ok(Self::Mov),
+            "mkv" => Ok(Self::Mkv),
+            "png" => Ok(Self::Png),
+            "ppm" => Ok(Self::Ppm),
+            _ => Err(format!(
+                "{}: unsupported output extension {:?} (use mp4, mov, mkv, png or ppm)",
+                path.display(),
+                ext
+            )),
+        }
+    }
+}
+
+/// The string one request supplies under any of the accepted field names.
+fn engine_text<'a>(x: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| x.get(*key).and_then(Value::as_str))
+}
+
+/// A finite number the request supplies under any of the accepted names.
+fn engine_number(x: &Value, keys: &[&str]) -> R<Option<f64>> {
+    for key in keys {
+        let Some(value) = x.get(*key) else { continue };
+        if value.is_null() {
+            continue;
+        }
+        let number = match value {
+            Value::Number(number) => number
+                .as_f64()
+                .ok_or_else(|| format!("{key} is not a number"))?,
+            Value::String(text) => text
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("{key} is not a number"))?,
+            _ => return Err(format!("{key} is not a number")),
+        };
+        if !number.is_finite() {
+            return Err(format!("{key} must be finite"));
+        }
+        return Ok(Some(number));
+    }
+    Ok(None)
+}
+
+/// A whole number the request supplies under any of the accepted names.
+fn engine_integer(x: &Value, keys: &[&str]) -> R<Option<i64>> {
+    match engine_number(x, keys)? {
+        None => Ok(None),
+        Some(number) => {
+            if number.fract() != 0.0 || number < i64::MIN as f64 || number > i64::MAX as f64 {
+                return Err(format!("{} must be a whole number", keys[0]));
+            }
+            Ok(Some(number as i64))
+        }
+    }
+}
+
+/// A non-negative whole number the request supplies.
+fn engine_count(x: &Value, keys: &[&str]) -> R<Option<usize>> {
+    match engine_integer(x, keys)? {
+        None => Ok(None),
+        Some(number) => usize::try_from(number)
+            .map(Some)
+            .map_err(|_| format!("{} must be a non-negative whole number", keys[0])),
+    }
+}
+
+/// The least common divisor of two positive numbers.
+fn engine_gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let next = a % b;
+        a = b;
+        b = next;
+    }
+    a.max(1)
+}
+
+/// The picture rate a request names, or 25 frames per second.
+fn engine_fps(x: &Value) -> R<(u32, u32)> {
+    let Some(value) = x.get("fps") else {
+        return Ok((25, 1));
+    };
+    let (num, den) = match value {
+        Value::Number(number) => {
+            if let Some(whole) = number.as_u64() {
+                (whole, 1)
+            } else {
+                let rate = number
+                    .as_f64()
+                    .ok_or_else(|| "fps is not a number".to_string())?;
+                if !rate.is_finite() || rate <= 0.0 {
+                    return Err("fps must be positive".into());
+                }
+                ((rate * 1000.0).round() as u64, 1000)
+            }
+        }
+        Value::String(text) => {
+            let text = text.trim();
+            if let Some((left, right)) = text.split_once('/') {
+                (
+                    left.trim()
+                        .parse::<u64>()
+                        .map_err(|_| "fps is not a number")?,
+                    right
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| "fps is not a number")?,
+                )
+            } else if let Some((left, right)) = text.split_once('.') {
+                if !right.is_empty() && right.chars().all(|c| c.is_ascii_digit()) {
+                    let whole = left
+                        .parse::<u64>()
+                        .map_err(|_| "fps is not a number")?;
+                    let scale = 10u64.pow(right.len() as u32);
+                    let fraction = right
+                        .parse::<u64>()
+                        .map_err(|_| "fps is not a number")?;
+                    (whole * scale + fraction, scale)
+                } else {
+                    return Err("fps is not a number".into());
+                }
+            } else {
+                (
+                    text.parse::<u64>()
+                        .map_err(|_| "fps is not a number")?,
+                    1,
+                )
+            }
+        }
+        _ => return Err("fps must be a number or a fraction".into()),
+    };
+    if num == 0 || den == 0 {
+        return Err("fps must be positive".into());
+    }
+    let divisor = engine_gcd(num, den);
+    let num = u32::try_from(num / divisor).map_err(|_| "fps numerator overflows")?;
+    let den = u32::try_from(den / divisor).map_err(|_| "fps denominator overflows")?;
+    Ok((num, den))
+}
+
+/// The next token of a PPM header.
+fn engine_ppm_token<'a>(bytes: &'a [u8], at: &mut usize) -> R<&'a str> {
+    while *at < bytes.len() {
+        if bytes[*at] == b'#' {
+            while *at < bytes.len() && bytes[*at] != b'\n' {
+                *at += 1;
+            }
+        } else if bytes[*at].is_ascii_whitespace() {
+            *at += 1;
+        } else {
+            break;
+        }
+    }
+    let start = *at;
+    while *at < bytes.len() && !bytes[*at].is_ascii_whitespace() {
+        *at += 1;
+    }
+    if start == *at {
+        return Err("Truncated PPM header".into());
+    }
+    std::str::from_utf8(&bytes[start..*at]).map_err(|e| e.to_string())
+}
+
+/// A binary P6 PPM picture read into packed RGB24 bytes.
+fn engine_read_ppm(path: &Path) -> R<(u32, u32, Vec<u8>)> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut at = 0;
+    if engine_ppm_token(&bytes, &mut at)? != "P6" {
+        return Err(format!(
+            "{}: only binary P6 PPM pictures are supported",
+            path.display()
+        ));
+    }
+    let width = engine_ppm_token(&bytes, &mut at)?
+        .parse::<u32>()
+        .map_err(|_| "Invalid PPM width")?;
+    let height = engine_ppm_token(&bytes, &mut at)?
+        .parse::<u32>()
+        .map_err(|_| "Invalid PPM height")?;
+    if engine_ppm_token(&bytes, &mut at)? != "255" {
+        return Err("Only 8-bit PPM pictures are supported".into());
+    }
+    if width == 0 || height == 0 {
+        return Err("The picture has no size".into());
+    }
+    let len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or("Picture dimensions overflow")?;
+    if bytes.get(at).is_none_or(|b| !b.is_ascii_whitespace()) {
+        return Err("Invalid PPM data separator".into());
+    }
+    at += 1;
+    if bytes.len() - at != len {
+        return Err("PPM pixel count mismatch".into());
+    }
+    Ok((width, height, bytes[at..].to_vec()))
+}
+
+/// Write a brand new file; an existing path is refused instead of overwritten.
+fn engine_write_new(path: &Path, bytes: &[u8]) -> R<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Load the source of an overlay removal or smart crop request. A request
+/// names a media file, a PPM picture, or a frame list of PPM pictures.
+fn engine_load_media(x: &Value) -> R<(EngineMedia, String)> {
+    if let Some(frame_list) = x.get("frames") {
+        let items = frame_list
+            .as_array()
+            .ok_or("frames must be an array of picture paths")?;
+        if items.is_empty() {
+            return Err("frames must carry at least one picture".into());
+        }
+        let mut frames = Vec::with_capacity(items.len());
+        let mut geometry: Option<(u32, u32)> = None;
+        let mut first_path = String::new();
+        for item in items {
+            let text = match item {
+                Value::String(text) => text.as_str(),
+                Value::Object(map) => map
+                    .get("path")
+                    .or_else(|| map.get("source"))
+                    .or_else(|| map.get("file"))
+                    .and_then(Value::as_str)
+                    .ok_or("Each frame must name a picture path")?,
+                _ => return Err("Each frame must name a picture path".into()),
+            };
+            if first_path.is_empty() {
+                first_path = text.to_owned();
+            }
+            let (width, height, rgb) = engine_read_ppm(Path::new(text))?;
+            match geometry {
+                Some(expected) if expected != (width, height) => {
+                    return Err("All frame pictures must share one size".into())
+                }
+                Some(_) => {}
+                None => geometry = Some((width, height)),
+            }
+            frames.push(rgb);
+        }
+        let (width, height) = geometry.ok_or("frames must carry at least one picture")?;
+        let source = format!("{} frames", frames.len());
+        return Ok((
+            EngineMedia {
+                width,
+                height,
+                fps: engine_fps(x)?,
+                frames,
+                audio: Vec::new(),
+                still: false,
+            },
+            source,
+        ));
+    }
+    let source = engine_text(x, &["source", "source_path", "input"])
+        .ok_or("Supply source (a media file or a PPM picture)")?;
+    let path = Path::new(source);
+    if path
+        .extension()
+        .is_some_and(|value| value.eq_ignore_ascii_case("ppm"))
+    {
+        let (width, height, rgb) = engine_read_ppm(path)?;
+        return Ok((
+            EngineMedia {
+                width,
+                height,
+                fps: engine_fps(x)?,
+                frames: vec![rgb],
+                audio: Vec::new(),
+                still: true,
+            },
+            source.to_owned(),
+        ));
+    }
+    let clip = crate::footage::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if clip.frames.is_empty() {
+        return Err(format!("{}: the source carries no pictures", path.display()));
+    }
+    let width = u32::try_from(clip.width).map_err(|_| "Picture width overflows")?;
+    let height = u32::try_from(clip.height).map_err(|_| "Picture height overflows")?;
+    let expected = clip
+        .width
+        .checked_mul(clip.height)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or("Picture dimensions overflow")?;
+    if clip.frames.iter().any(|frame| frame.len() != expected) {
+        return Err("A source picture has an invalid RGB24 length".into());
+    }
+    let fps = if clip.fps.0 > 0 && clip.fps.1 > 0 {
+        clip.fps
+    } else {
+        engine_fps(x)?
+    };
+    Ok((
+        EngineMedia {
+            width,
+            height,
+            fps,
+            frames: clip.frames,
+            audio: clip.audio,
+            still: false,
+        },
+        source.to_owned(),
+    ))
+}
+
+/// Luma byte of one RGB24 triple, rounded with the integer BT.601 weights.
+fn engine_rgb_luma(pixel: &[u8]) -> u8 {
+    let y = (77 * u32::from(pixel[0])
+        + 150 * u32::from(pixel[1])
+        + 29 * u32::from(pixel[2])
+        + 128)
+        >> 8;
+    y.min(255) as u8
+}
+
+/// The luma plane of one packed RGB24 picture.
+fn engine_luma_plane(rgb: &[u8]) -> Vec<u8> {
+    rgb.chunks_exact(3).map(engine_rgb_luma).collect()
+}
+
+/// Write processed RGB24 pictures to a real file of the requested format.
+fn engine_write_media(
+    path: &Path,
+    format: EngineOutputFormat,
+    media: &EngineMedia,
+    frames: &[Vec<u8>],
+    width: u32,
+    height: u32,
+    bitrate_kbps: u32,
+) -> R<u64> {
+    if path.exists() {
+        return Err(format!("{}: the output already exists", path.display()));
+    }
+    let Some(first) = frames.first() else {
+        return Err("The output carries no pictures".into());
+    };
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or("Picture dimensions overflow")?;
+    if frames.iter().any(|frame| frame.len() != expected) {
+        return Err("A processed picture has an invalid RGB24 length".into());
+    }
+    match format {
+        EngineOutputFormat::Png => {
+            let pixels: Vec<u32> = first
+                .chunks_exact(3)
+                .map(|pixel| {
+                    (u32::from(pixel[0]) << 16)
+                        | (u32::from(pixel[1]) << 8)
+                        | u32::from(pixel[2])
+                })
+                .collect();
+            let bytes = crate::snapshot_png::encode(width as usize, height as usize, &pixels, &[]);
+            engine_write_new(path, &bytes)?;
+            Ok(bytes.len() as u64)
+        }
+        EngineOutputFormat::Ppm => {
+            let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
+            bytes.extend_from_slice(first);
+            engine_write_new(path, &bytes)?;
+            Ok(bytes.len() as u64)
+        }
+        EngineOutputFormat::Mp4 | EngineOutputFormat::Mov | EngineOutputFormat::Mkv => {
+            if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
+                return Err(format!(
+                    "Container output needs even dimensions of at least 16 pixels (requested {width}x{height})"
+                ));
+            }
+            if media.fps.0 == 0 || media.fps.1 == 0 {
+                return Err("The picture rate is invalid".into());
+            }
+            if media.audio.len() > 1 {
+                return Err(format!(
+                    "Container output carries one soundtrack; the source carries {}",
+                    media.audio.len()
+                ));
+            }
+            let container = match format {
+                EngineOutputFormat::Mp4 => crate::container_recording::RecordingContainer::Mp4,
+                EngineOutputFormat::Mov => crate::container_recording::RecordingContainer::QuickTime,
+                EngineOutputFormat::Mkv => crate::container_recording::RecordingContainer::Matroska,
+                EngineOutputFormat::Png | EngineOutputFormat::Ppm => {
+                    return Err("The picture format is not a container".into());
+                }
+            };
+            let audio = media
+                .audio
+                .first()
+                .map(|track| (track.sample_rate, track.channels));
+            let options = crate::container_recording::ContainerEncodeOptions::basic_default(
+                container,
+                width as usize,
+                height as usize,
+                media.fps,
+                bitrate_kbps,
+                audio,
+            );
+            let mut sink = crate::container_recording::ContainerMediaSink::create(path, options)?;
+            let written = (|| -> R<u64> {
+                if let Some(track) = media.audio.first() {
+                    sink.push_audio(&track.samples)?;
+                }
+                for rgb in frames {
+                    let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
+                    for pixel in rgb.chunks_exact(3) {
+                        bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+                    }
+                    sink.push_bgra(&bgra)?;
+                }
+                sink.finish()?;
+                std::fs::metadata(path)
+                    .map(|meta| meta.len())
+                    .map_err(|e| e.to_string())
+            })();
+            if written.is_err() {
+                let _ = std::fs::remove_file(path);
+            }
+            written
+        }
+    }
+}
+
+/// Build the overlay removal settings from a request and its saved defaults.
+fn overlay_operation_settings(x: &Value) -> R<crate::overlay_removal::Settings> {
+    let profile = engine_text(x, &["overlay.profile", "profile"]).unwrap_or("screen_capture");
+    let mut settings = match profile {
+        "screen_capture" => crate::overlay_removal::Settings::screen_capture(),
+        "tape_restoration" => crate::overlay_removal::Settings::tape_restoration(),
+        other => {
+            return Err(format!(
+                "overlay_removal: unknown profile {other:?} (expected screen_capture or tape_restoration)"
+            ))
+        }
+    };
+    let float = |keys: &[&str], slot: &mut f64| -> R<()> {
+        if let Some(value) = engine_number(x, keys)? {
+            *slot = value;
+        }
+        Ok(())
+    };
+    float(&["overlay.change_threshold", "change_threshold"], &mut settings.change_threshold)?;
+    float(&["overlay.relative_change", "relative_change"], &mut settings.relative_change)?;
+    float(&["overlay.ring_noise_floor", "ring_noise_floor"], &mut settings.ring_noise_floor)?;
+    float(&["overlay.max_region_fraction", "max_region_fraction"], &mut settings.max_region_fraction)?;
+    float(&["overlay.corner_margin_fraction", "corner_margin_fraction"], &mut settings.corner_margin_fraction)?;
+    float(&["overlay.ticker_activity", "ticker_activity"], &mut settings.ticker_activity)?;
+    float(&["overlay.ticker_max_height_fraction", "ticker_max_height_fraction"], &mut settings.ticker_max_height_fraction)?;
+    float(&["overlay.intermittent_shift", "intermittent_shift"], &mut settings.intermittent_shift)?;
+    float(&["overlay.intermittent_band", "intermittent_band"], &mut settings.intermittent_band)?;
+    float(&["overlay.temporal_half_life", "temporal_half_life"], &mut settings.temporal_half_life)?;
+    float(&["overlay.inpaint_conductance", "inpaint_conductance"], &mut settings.inpaint_conductance)?;
+    float(&["overlay.inpaint_epsilon", "inpaint_epsilon"], &mut settings.inpaint_epsilon)?;
+    let count = |keys: &[&str], slot: &mut usize| -> R<()> {
+        if let Some(value) = engine_count(x, keys)? {
+            *slot = value;
+        }
+        Ok(())
+    };
+    count(&["overlay.min_region_area", "min_region_area"], &mut settings.min_region_area)?;
+    count(&["overlay.dilate_radius", "dilate_radius"], &mut settings.dilate_radius)?;
+    count(&["overlay.ring_margin", "ring_margin"], &mut settings.ring_margin)?;
+    count(&["overlay.ticker_min_rows", "ticker_min_rows"], &mut settings.ticker_min_rows)?;
+    count(&["overlay.intermittent_min_frames", "intermittent_min_frames"], &mut settings.intermittent_min_frames)?;
+    count(&["overlay.inpaint_radius", "inpaint_radius"], &mut settings.inpaint_radius)?;
+    count(&["overlay.inpaint_iterations", "inpaint_iterations"], &mut settings.inpaint_iterations)?;
+    settings.validate()?;
+    Ok(settings)
+}
+
+/// Build the smart crop settings from a request and its saved defaults.
+fn smart_crop_operation_settings(x: &Value) -> R<crate::smart_crop::Settings> {
+    let mut settings = crate::smart_crop::Settings::default();
+    if let Some(value) = engine_integer(x, &["crop.black_luma", "black_luma"])? {
+        settings.black_luma = u8::try_from(value)
+            .map_err(|_| "smart_crop: black_luma must sit in 0..=255")?;
+    }
+    if let Some(value) = engine_integer(x, &["crop.black_spread", "black_spread"])? {
+        settings.black_spread = u8::try_from(value)
+            .map_err(|_| "smart_crop: black_spread must sit in 0..=255")?;
+    }
+    if let Some(value) = engine_count(x, &["crop.min_bar", "min_bar"])? {
+        if value == 0 {
+            return Err("smart_crop: min_bar must be at least 1".into());
+        }
+        settings.min_bar = u32::try_from(value).map_err(|_| "smart_crop: min_bar overflows")?;
+    }
+    if let Some(value) = engine_count(x, &["crop.max_bar_percent", "max_bar_percent"])? {
+        if value > 100 {
+            return Err("smart_crop: max_bar_percent must sit in 0..=100".into());
+        }
+        settings.max_bar_percent =
+            u32::try_from(value).map_err(|_| "smart_crop: max_bar_percent overflows")?;
+    }
+    if let Some(value) = engine_count(x, &["crop.peer_max_shrink_percent", "peer_max_shrink_percent"])? {
+        if value > 100 {
+            return Err("smart_crop: peer_max_shrink_percent must sit in 0..=100".into());
+        }
+        settings.peer_max_shrink_percent = u32::try_from(value)
+            .map_err(|_| "smart_crop: peer_max_shrink_percent overflows")?;
+    }
+    Ok(settings)
+}
+
+/// The overlay removal operation: `detect` reads the overlay map a real
+/// source carries, `remove` rebuilds the covered pixels and writes the result
+/// as a real media file of the requested container or format.
+fn overlay_removal_operation(x: &Value) -> R<Value> {
+    let action = engine_text(x, &["action"]).unwrap_or("detect");
+    let action = match action {
+        "detect" | "analyze" | "analyse" => "detect",
+        "remove" | "apply" | "clean" => "remove",
+        other => {
+            return Err(format!(
+                "overlay_removal: unknown action {other:?} (expected detect or remove)"
+            ))
+        }
+    };
+    let (media, source) = engine_load_media(x)?;
+    let settings = overlay_operation_settings(x)?;
+    let luma: Vec<crate::overlay_removal::LumaFrame> = media
+        .frames
+        .iter()
+        .map(|rgb| crate::overlay_removal::LumaFrame {
+            width: media.width as usize,
+            height: media.height as usize,
+            samples: engine_luma_plane(rgb),
+        })
+        .collect();
+    let clip = crate::overlay_removal::detect(&luma, &settings)?;
+    let regions = clip
+        .regions
+        .iter()
+        .map(|region| {
+            json!({
+                "kind": region_kind_name(region.kind),
+                "x": region.bounds.x0,
+                "y": region.bounds.y0,
+                "width": region.bounds.x1.saturating_sub(region.bounds.x0) + 1,
+                "height": region.bounds.y1.saturating_sub(region.bounds.y0) + 1,
+                "bounds": {
+                    "x0": region.bounds.x0,
+                    "y0": region.bounds.y0,
+                    "x1": region.bounds.x1,
+                    "y1": region.bounds.y1,
+                },
+                "opacity": region.opacity,
+                "pixel_count": region.pixel_count,
+                "mean_change": region.mean_change,
+                "ring_change": region.ring_change,
+            })
+        })
+        .collect::<Vec<Value>>();
+    let mut report = json!({
+        "operation": "overlay_removal",
+        "action": action,
+        "source": source,
+        "width": media.width,
+        "height": media.height,
+        "frames": media.frames.len(),
+        "still": media.still,
+        "region_count": regions.len(),
+        "regions": regions,
+    });
+    if action == "detect" {
+        return Ok(report);
+    }
+    let output = engine_text(x, &["output", "output_path"])
+        .ok_or("overlay_removal: remove needs an output path")?;
+    let output = Path::new(output);
+    let format = EngineOutputFormat::from_path(output)?;
+    let bitrate = match engine_count(x, &["video_bitrate_kbps", "bitrate_kbps"])? {
+        Some(0) | None => 8000,
+        Some(value) => u32::try_from(value).map_err(|_| "video_bitrate_kbps overflows")?,
+    };
+    let rebuilt = crate::overlay_removal::reconstruct(&luma, &clip, &settings)?;
+    let reconstructed_pixels: usize = rebuilt
+        .iter()
+        .zip(&luma)
+        .map(|(clean, original)| {
+            clean
+                .samples
+                .iter()
+                .zip(&original.samples)
+                .filter(|(new, old)| new != old)
+                .count()
+        })
+        .sum();
+    let mut processed = Vec::with_capacity(media.frames.len());
+    for (rgb, clean) in media.frames.iter().zip(&rebuilt) {
+        let mut out = Vec::with_capacity(rgb.len());
+        for (pixel, &new_y) in rgb.chunks_exact(3).zip(&clean.samples) {
+            let old_y = engine_rgb_luma(pixel);
+            let delta = i16::from(new_y) - i16::from(old_y);
+            for channel in pixel {
+                out.push((i16::from(*channel) + delta).clamp(0, 255) as u8);
+            }
+        }
+        processed.push(out);
+    }
+    let bytes = engine_write_media(
+        output,
+        format,
+        &media,
+        &processed,
+        media.width,
+        media.height,
+        bitrate,
+    )?;
+    report["output"] = json!(output.display().to_string());
+    report["format"] = json!(format.key());
+    report["bytes"] = json!(bytes);
+    report["width"] = json!(media.width);
+    report["height"] = json!(media.height);
+    report["reconstructed_pixels"] = json!(reconstructed_pixels);
+    Ok(report)
+}
+
+/// The smart crop operation: `detect` measures the black bars of a real
+/// source, `apply` writes the cropped result as a real media file of the
+/// requested container or format, and `layout` measures a desktop layout.
+fn smart_crop_operation(x: &Value) -> R<Value> {
+    let action = engine_text(x, &["action"]).unwrap_or("detect");
+    let action = match action {
+        "detect" | "measure" => "detect",
+        "apply" | "crop" => "apply",
+        "layout" => "layout",
+        other => {
+            return Err(format!(
+                "smart_crop: unknown action {other:?} (expected detect, apply or layout)"
+            ))
+        }
+    };
+    if action == "layout" {
+        let source = engine_text(x, &["source", "source_path", "layout", "input"])
+            .ok_or("smart_crop: layout needs a layout file")?;
+        let mut report = crate::smart_crop::layout_value(Path::new(source))?;
+        if let Some(object) = report.as_object_mut() {
+            object.insert("operation".into(), json!("smart_crop"));
+            object.insert("action".into(), json!("layout"));
+            object.insert("source".into(), json!(source));
+        }
+        return Ok(report);
+    }
+    let (media, source) = engine_load_media(x)?;
+    let settings = smart_crop_operation_settings(x)?;
+    let luma = engine_luma_plane(&media.frames[0]);
+    let view = crate::smart_crop::Frame::new(media.width, media.height, &luma)?;
+    let crop = crate::smart_crop::detect(&view, &settings);
+    let content = crop.content;
+    let mut report = json!({
+        "operation": "smart_crop",
+        "action": action,
+        "source": source,
+        "width": media.width,
+        "height": media.height,
+        "source_width": media.width,
+        "source_height": media.height,
+        "frames": media.frames.len(),
+        "still": media.still,
+        "kind": crop.kind().name(),
+        "borders": crop.borders.to_value(),
+        "content": content.to_value(),
+        "x": content.x,
+        "y": content.y,
+        "crop_width": content.width,
+        "crop_height": content.height,
+        "cropped": content.width != media.width || content.height != media.height,
+    });
+    if action == "detect" {
+        return Ok(report);
+    }
+    let output = engine_text(x, &["output", "output_path"])
+        .ok_or("smart_crop: apply needs an output path")?;
+    let output = Path::new(output);
+    let format = EngineOutputFormat::from_path(output)?;
+    if content.x < 0 || content.y < 0 || content.width == 0 || content.height == 0 {
+        return Err("smart_crop: the measured crop leaves no picture".into());
+    }
+    let x0 = content.x as u32;
+    let y0 = content.y as u32;
+    let crop_width = content.width;
+    let crop_height = content.height;
+    if x0.checked_add(crop_width).is_none_or(|edge| edge > media.width)
+        || y0.checked_add(crop_height).is_none_or(|edge| edge > media.height)
+    {
+        return Err("smart_crop: the measured crop lies outside the picture".into());
+    }
+    let mut processed = Vec::with_capacity(media.frames.len());
+    for rgb in &media.frames {
+        let mut out = Vec::with_capacity((crop_width as usize) * (crop_height as usize) * 3);
+        for row in 0..crop_height {
+            let start = (((y0 + row) as usize) * (media.width as usize) + x0 as usize) * 3;
+            out.extend_from_slice(&rgb[start..start + (crop_width as usize) * 3]);
+        }
+        processed.push(out);
+    }
+    let bitrate = match engine_count(x, &["video_bitrate_kbps", "bitrate_kbps"])? {
+        Some(0) | None => 8000,
+        Some(value) => u32::try_from(value).map_err(|_| "video_bitrate_kbps overflows")?,
+    };
+    let bytes = engine_write_media(
+        output,
+        format,
+        &media,
+        &processed,
+        crop_width,
+        crop_height,
+        bitrate,
+    )?;
+    report["output"] = json!(output.display().to_string());
+    report["format"] = json!(format.key());
+    report["bytes"] = json!(bytes);
+    report["width"] = json!(crop_width);
+    report["height"] = json!(crop_height);
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
 // the quality guard
 // ---------------------------------------------------------------------------
 
@@ -3350,7 +4120,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         [action, body] => (action, body.as_str()),
         _ => return Err("Expected an operation and a JSON object".into()),
     };
-    if !matches!(name, "transport_srt" | "render_queue") {
+    if !matches!(name, "transport_srt" | "render_queue" | "overlay_removal" | "smart_crop") {
         return Err("Expected a JSON object".into());
     }
     let mut values: serde_json::Map<String, Value> =
@@ -3539,6 +4309,8 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     if gui && name != "dvd_nav" {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
+        } else if matches!(name, "overlay_removal" | "smart_crop") {
+            fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
         }
@@ -3564,6 +4336,8 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "overlay_removal" => Some("overlay."),
+        "smart_crop" => Some("crop."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -3634,6 +4408,8 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "drive_health" => drive_health_operation(&x),
         "drive_watch" => drive_watch_operation(&x),
         "disc_identify" => disc_identify_operation(&x),
+        "overlay_removal" => overlay_removal_operation(&x),
+        "smart_crop" => smart_crop_operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

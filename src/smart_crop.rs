@@ -1055,16 +1055,10 @@ fn member_u32(value: &V, key: &str) -> R<u32> {
         .ok_or_else(|| format!("A display needs a {key}"))
 }
 
-/// The layout report the command line answers with.
-fn layout_report(a: &[String]) -> String {
-    let path = match a.get(3) {
-        Some(path) => PathBuf::from(path),
-        None => return json!({"error": "Name a layout"}).to_string(),
-    };
-    let layout = match layout_of(&path) {
-        Ok(layout) => layout,
-        Err(fault) => return json!({"error": fault}).to_string(),
-    };
+/// The layout report a layout file measures, for the command line and the
+/// `smart_crop` operation alike.
+pub fn layout_value(path: &Path) -> R<V> {
+    let layout = layout_of(path)?;
     let space = layout.space.unwrap_or_else(desktop_space);
     let measured = DisplayLayout::new(&layout.displays, space);
     let mut report = json!({
@@ -1093,7 +1087,19 @@ fn layout_report(a: &[String]) -> String {
             None => V::Null,
         };
     }
-    report.to_string()
+    Ok(report)
+}
+
+/// The layout report the command line answers with.
+fn layout_report(a: &[String]) -> String {
+    let path = match a.get(3) {
+        Some(path) => PathBuf::from(path),
+        None => return json!({"error": "Name a layout"}).to_string(),
+    };
+    match layout_value(&path) {
+        Ok(report) => report.to_string(),
+        Err(fault) => json!({"error": fault}).to_string(),
+    }
 }
 
 /// The energy each display of a layout carries between the first two
