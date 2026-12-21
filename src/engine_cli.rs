@@ -1106,6 +1106,31 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "scene_collections" => {
+            const ALLOWED: &[&str] = &[
+                "action",
+                "directory",
+                "collection",
+                "name",
+                "new_name",
+                "profile",
+                "path",
+                "format",
+                "search_folder",
+                "overwrite",
+                "dry_run",
+                "active_collection",
+                "active_profile",
+                "export_format",
+                "relink_search_folder",
+                "replacements",
+            ];
+            for key in fields.keys() {
+                if !ALLOWED.contains(&key.as_str()) {
+                    return Err(format!("Unknown scene_collections field '{key}'"));
+                }
+            }
+        }
         "memory_budget" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -4078,7 +4103,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "scene_collections"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4411,7 +4436,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if matches!(name, "network_delivery" | "memory_budget") {
+    if matches!(name, "network_delivery" | "memory_budget" | "scene_collections") {
         validate_strict_operation_fields(name, &explicit)?;
     }
     let delivery_action = if name == "network_delivery" {
@@ -4426,6 +4451,8 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     if gui && name != "dvd_nav" {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
+        } else if name == "scene_collections" {
+            fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
         }
@@ -4464,6 +4491,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "scene_collections" => Some("scene_collections."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -4550,6 +4578,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
+        "scene_collections" => scene_collections_operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
@@ -4580,6 +4609,201 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
     }
     result
+}
+
+/// Persist scene-collections preferences into studio.json under the settings lock.
+fn persist_scene_collection_settings(updates: &[(&str, String)]) -> R<()> {
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(dir.join("studio.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let mut settings = runtime_settings()?;
+    for (key, value) in updates {
+        settings
+            .set_user(
+                key,
+                crate::settings_registry::SettingValue::Text(value.clone()),
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    save_settings_store(&settings, &dir)
+}
+
+fn scene_collection_setting(key: &str) -> Option<String> {
+    runtime_settings()
+        .ok()
+        .and_then(|settings| settings.get_text(key).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+/// Make the chosen collection the live capture studio scene set.
+fn load_collection_into_studio(collection: &crate::scene_collections::Collection) -> R<()> {
+    if collection.scenes.is_empty() {
+        return Ok(());
+    }
+    let mut scenes = Vec::with_capacity(collection.scenes.len());
+    for scene in &collection.scenes {
+        let canvas = |key: &str, fallback: u32| -> u32 {
+            let raw = scene
+                .preserved_settings
+                .get(key)
+                .or_else(|| scene.preserved.get(key))
+                .and_then(Value::as_u64)
+                .map(|value| value as u32)
+                .unwrap_or(fallback);
+            raw.max(2) & !1
+        };
+        let width = canvas("width", 1920);
+        let height = canvas("height", 1080);
+        let mut layers = Vec::new();
+        for item in &scene.items {
+            let kind = match item.kind.as_str() {
+                "screen" => "screen",
+                "window" => "window",
+                "camera" => "camera",
+                "microphone" => "microphone",
+                "media" => "media",
+                "color" => "color",
+                _ => continue,
+            };
+            let source_id = item
+                .source_id
+                .clone()
+                .filter(|id| !id.trim().is_empty())
+                .or_else(|| {
+                    item.settings
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| match kind {
+                    "screen" => "screen".to_owned(),
+                    "camera" => "camera:0".to_owned(),
+                    "microphone" => "microphone:0".to_owned(),
+                    "color" => "color".to_owned(),
+                    other => format!("{other}:0"),
+                });
+            let layer_width = if item.size[0] > 0.5 {
+                item.size[0].round().max(1.0) as u32
+            } else {
+                (f64::from(width) * item.scale[0]).round().max(1.0) as u32
+            };
+            let layer_height = if item.size[1] > 0.5 {
+                item.size[1].round().max(1.0) as u32
+            } else {
+                (f64::from(height) * item.scale[1]).round().max(1.0) as u32
+            };
+            layers.push(serde_json::json!({
+                "name": item.name,
+                "source": {"kind": kind, "id": source_id},
+                "x": item.position[0].round() as i32,
+                "y": item.position[1].round() as i32,
+                "width": layer_width,
+                "height": layer_height,
+                "visible": item.visible,
+                "fit": "fit",
+                "chroma_key": null,
+                "color": null,
+            }));
+        }
+        scenes.push(serde_json::json!({
+            "name": scene.name,
+            "width": width,
+            "height": height,
+            "layers": layers,
+        }));
+    }
+    let active = collection
+        .active_scene
+        .as_deref()
+        .and_then(|name| collection.scenes.iter().position(|scene| scene.name == name))
+        .unwrap_or(0);
+    let document = serde_json::json!({
+        "version": 1,
+        "active": active.min(scenes.len() - 1),
+        "scenes": scenes,
+    });
+    let set = crate::screen_capture::studio::scene::SceneSet::from_json(&document)?;
+    set.validate()?;
+    set.save()
+}
+
+/// Execute a scene collection request with default folder resolution and
+/// persist the active collection/profile that switch and apply change.
+fn scene_collections_operation(x: &Value) -> R<Value> {
+    let previous_active = scene_collection_setting("scene_collections.active_collection");
+    let mut request = x.clone();
+    let object = request
+        .as_object_mut()
+        .ok_or("The scene_collections input must be a JSON object")?;
+    let directory = object
+        .get("directory")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            crate::queue::home()
+                .join(crate::scene_collections::COLLECTIONS_FOLDER)
+                .display()
+                .to_string()
+        });
+    object.insert("directory".to_owned(), Value::String(directory.clone()));
+    let result = crate::scene_collections::operation(&request)?;
+    let action = result["action"].as_str().unwrap_or_default();
+    match action {
+        "switch" => {
+            if let Some(name) = result["collection"]
+                .as_str()
+                .or_else(|| result["name"].as_str())
+            {
+                persist_scene_collection_settings(&[(
+                    "scene_collections.active_collection",
+                    name.to_owned(),
+                )])?;
+                let collection = crate::scene_collections::load(Path::new(&directory), name)?;
+                load_collection_into_studio(&collection)?;
+            }
+        }
+        "profiles_apply" => {
+            if let Some(name) = result["profile"]
+                .as_str()
+                .or_else(|| result["name"].as_str())
+            {
+                persist_scene_collection_settings(&[(
+                    "scene_collections.active_profile",
+                    name.to_owned(),
+                )])?;
+            }
+        }
+        "rename" => {
+            let from = result["from"].as_str().unwrap_or_default();
+            let to = result["name"].as_str().unwrap_or_default();
+            if previous_active.as_deref() == Some(from) && !to.is_empty() {
+                persist_scene_collection_settings(&[(
+                    "scene_collections.active_collection",
+                    to.to_owned(),
+                )])?;
+            }
+        }
+        "delete" => {
+            let name = result["name"].as_str().unwrap_or_default();
+            if previous_active.as_deref() == Some(name) {
+                persist_scene_collection_settings(&[(
+                    "scene_collections.active_collection",
+                    String::new(),
+                )])?;
+            }
+        }
+        _ => {}
+    }
+    Ok(result)
 }
 
 /// Write the state a widget operation left behind into the settings store,
