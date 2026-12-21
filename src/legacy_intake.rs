@@ -26,13 +26,15 @@
 //! Everything here is owned Rust over the standard library. There is no
 //! unsafe code and no runtime outside the program itself.
 
-use crate::disc::R;
+use crate::settings_registry::SettingsRegistry;
 use serde_json::{json, Value};
 use std::{
     fs::{File, metadata},
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
+
+type R<T> = Result<T, String>;
 
 /// The size of one DIF block of a tape stream.
 const DIF_BLOCK_SIZE: usize = 80;
@@ -270,7 +272,12 @@ fn is_dv(head: &[u8]) -> bool {
 }
 
 /// The number of consecutive DIF blocks at the head of a stream.
+///
+/// A head that is one repeated byte is a fill pattern, not a tape stream.
 fn dif_block_run(head: &[u8]) -> usize {
+    if head.len() < DIF_BLOCK_SIZE || head.iter().all(|&byte| byte == head[0]) {
+        return 0;
+    }
     let mut at = 0;
     let mut run = 0;
     while at + DIF_BLOCK_SIZE <= head.len() {
@@ -551,6 +558,7 @@ struct FlvWalker {
     position: u64,
     size: u64,
     done: bool,
+    truncated: bool,
 }
 
 impl FlvWalker {
@@ -567,6 +575,7 @@ impl FlvWalker {
             position,
             size,
             done: false,
+            truncated: false,
         })
     }
 
@@ -577,9 +586,14 @@ impl FlvWalker {
         if self.done {
             return Ok(None);
         }
+        if self.position >= self.size {
+            self.done = true;
+            return Ok(None);
+        }
         let mut header = [0u8; 11];
         let filled = read_partial(&mut self.file, &mut header)?;
         if filled < header.len() {
+            self.truncated = true;
             self.done = true;
             return Ok(None);
         }
@@ -589,11 +603,33 @@ impl FlvWalker {
             u64::from(be24(&header, 4).unwrap_or(0)) | (u64::from(header[7]) << 24);
         // The body of a tag sits behind its eleven byte header.
         let offset = self.position + 11;
-        if offset + tag_size > self.size {
+        let Some(body_end) = offset.checked_add(tag_size) else {
+            self.truncated = true;
+            self.done = true;
+            return Ok(None);
+        };
+        if body_end > self.size {
+            self.truncated = true;
             self.done = true;
             return Ok(None);
         }
-        self.position = offset + tag_size;
+        let mut next_position = body_end;
+        // A standard Flash tag stores its own length in a four byte trailer
+        // after the body. Older synthetic streams omit that trailer, so the
+        // pass advances over it only when the stored number agrees.
+        if next_position + 4 <= self.size {
+            let mut trailer = [0u8; 4];
+            self.file
+                .seek(SeekFrom::Start(next_position))
+                .map_err(|e| format!("Cannot read the file: {e}"))?;
+            let got = read_partial(&mut self.file, &mut trailer)?;
+            if got == trailer.len()
+                && be32(&trailer, 0).map(u64::from) == Some(11u64.saturating_add(tag_size))
+            {
+                next_position += 4;
+            }
+        }
+        self.position = next_position;
         self.file
             .seek(SeekFrom::Start(self.position))
             .map_err(|e| format!("Cannot read the file: {e}"))?;
@@ -663,7 +699,7 @@ fn read_flv_metadata(body: &[u8]) -> Option<FlvMetadata> {
                 }
                 _ => {}
             },
-            AmfScalar::Text(_) | AmfScalar::Other => {}
+            AmfScalar::Text | AmfScalar::Other => {}
         }
     }
     Some(meta)
@@ -818,7 +854,7 @@ impl<'a> BitReader<'a> {
 /// One value of an action message, as far as this survey reads it.
 enum AmfScalar {
     Number(f64),
-    Text(String),
+    Text,
     Other,
 }
 
@@ -879,7 +915,10 @@ impl<'a> AmfReader<'a> {
                 self.u8()?;
                 Some(AmfScalar::Other)
             }
-            0x02 => Some(AmfScalar::Text(self.string()?)),
+            0x02 => {
+                self.string()?;
+                Some(AmfScalar::Text)
+            }
             0x03 => {
                 // An object: properties until the empty key and the end marker.
                 loop {
@@ -1146,6 +1185,7 @@ struct AviScan {
     height: u32,
     streams: Vec<AviStream>,
     index: Vec<AviIndexEntry>,
+    movi_data_start: Option<u64>,
 }
 
 /// The coding an interleaved file's codec label names.
@@ -1213,9 +1253,12 @@ fn walk_avi(file: &mut File, start: u64, end: u64, scan: &mut AviScan) -> R<()> 
                 match &list_type {
                     b"hdrl" | b"strl" => walk_avi(file, body + 4, chunk_end, scan)?,
                     b"idx1" => read_avi_index(file, body + 4, chunk_end, scan)?,
+                    b"movi" => scan.movi_data_start = Some(body + 4),
                     _ => {}
                 }
             }
+        } else if kind == b"idx1" {
+            read_avi_index(file, body, chunk_end, scan)?;
         } else if kind == b"avih" && chunk_end >= body + 40 {
             let mut buffer = [0u8; 40];
             file.seek(SeekFrom::Start(body))
@@ -1663,6 +1706,7 @@ pub fn report(survey: &LegacySurvey) -> Value {
             "seconds": t.seconds,
             "frames": t.frames,
             "drop_frame": t.drop_frame,
+            "text": timecode_text(&t),
         })),
         "frames": survey.frames,
         "duration_ms": survey.duration_ms,
@@ -1715,15 +1759,2032 @@ pub fn cli(a: &[String]) -> Option<String> {
     Some(json!({ "files": files }).to_string())
 }
 
+// ---------------------------------------------------------------------------
+// Legacy intake operation: survey, demux, and native container remuxing
+// ---------------------------------------------------------------------------
+
+/// The native output containers this intake writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LegacyOutputContainer {
+    Mp4,
+    HybridMp4,
+    Mkv,
+    Mov,
+    Webm,
+    Wav,
+    Flac,
+}
+
+impl LegacyOutputContainer {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mp4" | "mp4v" => Some(Self::Mp4),
+            "hybrid" | "hybrid_mp4" | "hybrid-mp4" | "hybridmp4" => Some(Self::HybridMp4),
+            "mkv" | "matroska" => Some(Self::Mkv),
+            "mov" | "quicktime" => Some(Self::Mov),
+            "webm" => Some(Self::Webm),
+            "wav" | "wave" => Some(Self::Wav),
+            "flac" => Some(Self::Flac),
+            _ => None,
+        }
+    }
+
+    fn from_extension(extension: &str) -> Option<Self> {
+        match extension.to_ascii_lowercase().as_str() {
+            "mp4" | "m4v" | "m4a" => Some(Self::Mp4),
+            "mkv" | "mka" => Some(Self::Mkv),
+            "mov" => Some(Self::Mov),
+            "webm" => Some(Self::Webm),
+            "wav" | "wave" => Some(Self::Wav),
+            "flac" => Some(Self::Flac),
+            _ => None,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::HybridMp4 => "hybrid_mp4",
+            Self::Mkv => "mkv",
+            Self::Mov => "mov",
+            Self::Webm => "webm",
+            Self::Wav => "wav",
+            Self::Flac => "flac",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 | Self::HybridMp4 => "mp4",
+            Self::Mkv => "mkv",
+            Self::Mov => "mov",
+            Self::Webm => "webm",
+            Self::Wav => "wav",
+            Self::Flac => "flac",
+        }
+    }
+
+    fn accepts_extension(self, extension: &str) -> bool {
+        let Some(inferred) = Self::from_extension(extension) else {
+            return false;
+        };
+        match (self, inferred) {
+            (Self::Mp4, Self::Mp4)
+            | (Self::HybridMp4, Self::Mp4)
+            | (Self::HybridMp4, Self::HybridMp4)
+            | (Self::Mp4, Self::HybridMp4) => true,
+            (a, b) => a == b,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LegacyIntakeSettings {
+    default_output_container: LegacyOutputContainer,
+    preserve_timecode: bool,
+    strict_header_validation: bool,
+    demux_extract_audio: bool,
+    default_tv_system: String,
+}
+
+fn legacy_data_home() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("DISC_LIBRARY_DATA").filter(|value| !value.is_empty()) {
+        return std::path::PathBuf::from(dir);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+            return std::path::PathBuf::from(base).join("DiscLibrary");
+        }
+    }
+    if let Some(base) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        return std::path::PathBuf::from(base).join("DiscLibrary");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return std::path::PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("DiscLibrary");
+    }
+    std::env::temp_dir().join("DiscLibrary")
+}
+
+fn runtime_intake_settings() -> R<SettingsRegistry> {
+    let path = legacy_data_home().join("studio.json");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let document: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            SettingsRegistry::from_json_value(&document)
+                .map_err(|e| format!("{}: {e}", path.display()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(SettingsRegistry::new())
+        }
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn validate_intake_input(input: &Value) -> R<()> {
+    const STRING_FIELDS: &[&str] = &[
+        "action",
+        "source",
+        "source_path",
+        "path",
+        "input",
+        "file",
+        "output",
+        "output_path",
+        "destination",
+        "out",
+        "output_dir",
+        "directory",
+        "dir",
+        "out_dir",
+        "container",
+        "output_container",
+        "format",
+        "codec_container",
+        "tv_system",
+        "default_output_container",
+        "default_tv_system",
+    ];
+    const BOOL_FIELDS: &[&str] = &[
+        "preserve_timecode",
+        "strict_header_validation",
+        "demux_extract_audio",
+    ];
+    const ALLOWED: &[&str] = &[
+        "action",
+        "source",
+        "source_path",
+        "path",
+        "input",
+        "file",
+        "output",
+        "output_path",
+        "destination",
+        "out",
+        "output_dir",
+        "directory",
+        "dir",
+        "out_dir",
+        "container",
+        "output_container",
+        "format",
+        "codec_container",
+        "tv_system",
+        "preserve_timecode",
+        "strict_header_validation",
+        "demux_extract_audio",
+        "default_output_container",
+        "default_tv_system",
+    ];
+    let Some(object) = input.as_object() else {
+        return Err("legacy_intake requires a JSON object input".into());
+    };
+    for key in object.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(format!("Unknown legacy_intake field {key:?}"));
+        }
+    }
+    for field in STRING_FIELDS {
+        if let Some(value) = object.get(*field) {
+            if !value.is_string() {
+                return Err(format!("legacy_intake field {field:?} must be a string"));
+            }
+        }
+    }
+    for field in BOOL_FIELDS {
+        if let Some(value) = object.get(*field) {
+            if !value.is_boolean() {
+                return Err(format!("legacy_intake field {field:?} must be a boolean"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_intake_settings(input: &Value) -> R<LegacyIntakeSettings> {
+    validate_intake_input(input)?;
+    let settings = runtime_intake_settings()?;
+    let default_raw = settings
+        .get_text("legacy_intake.default_output_container")
+        .map_err(|e| e.to_string())?;
+    let default_output_container =
+        LegacyOutputContainer::parse(&default_raw).ok_or("Invalid legacy_intake.default_output_container")?;
+    let preserve_timecode = settings
+        .get_bool("legacy_intake.preserve_timecode")
+        .map_err(|e| e.to_string())?;
+    let strict_header_validation = settings
+        .get_bool("legacy_intake.strict_header_validation")
+        .map_err(|e| e.to_string())?;
+    let demux_extract_audio = settings
+        .get_bool("legacy_intake.demux_extract_audio")
+        .map_err(|e| e.to_string())?;
+    let default_tv_system = settings
+        .get_text("legacy_intake.default_tv_system")
+        .map_err(|e| e.to_string())?;
+    let default_tv_system = match default_tv_system.to_ascii_lowercase().as_str() {
+        "auto" | "ntsc" | "pal" => default_tv_system.to_ascii_lowercase(),
+        _ => return Err("Invalid legacy_intake.default_tv_system".into()),
+    };
+    let default_output_container = match input
+        .get("default_output_container")
+        .and_then(Value::as_str)
+    {
+        Some(raw) => LegacyOutputContainer::parse(raw)
+            .ok_or_else(|| format!("Unknown legacy output container {raw:?}"))?,
+        None => default_output_container,
+    };
+    let preserve_timecode = match input.get("preserve_timecode") {
+        Some(value) => value.as_bool().unwrap_or(preserve_timecode),
+        None => preserve_timecode,
+    };
+    let strict_header_validation = match input.get("strict_header_validation") {
+        Some(value) => value.as_bool().unwrap_or(strict_header_validation),
+        None => strict_header_validation,
+    };
+    let demux_extract_audio = match input.get("demux_extract_audio") {
+        Some(value) => value.as_bool().unwrap_or(demux_extract_audio),
+        None => demux_extract_audio,
+    };
+    let requested_tv = input
+        .get("tv_system")
+        .and_then(Value::as_str)
+        .or_else(|| input.get("default_tv_system").and_then(Value::as_str));
+    let default_tv_system = match requested_tv {
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "auto" | "ntsc" | "pal" => raw.to_ascii_lowercase(),
+            _ => return Err(format!("Invalid legacy_intake tv system {raw:?}")),
+        },
+        None => default_tv_system,
+    };
+    Ok(LegacyIntakeSettings {
+        default_output_container,
+        preserve_timecode,
+        strict_header_validation,
+        demux_extract_audio,
+        default_tv_system,
+    })
+}
+
+fn first_input_string<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| input.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn source_input(input: &Value) -> R<&str> {
+    first_input_string(input, &["source", "source_path", "path", "input", "file"])
+        .ok_or_else(|| "legacy_intake requires a source path".into())
+}
+
+/// Survey, demux, or remux a legacy tape or container file.
+pub fn operation(input: &Value) -> R<Value> {
+    let settings = load_intake_settings(input)?;
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("probe")
+        .to_ascii_lowercase();
+    let action = match action.as_str() {
+        "probe" => "probe",
+        "inspect" | "survey" => "inspect",
+        "demux" | "extract" => "demux",
+        "convert" | "remux" | "transcode" => "convert",
+        other => {
+            return Err(format!(
+                "Unknown legacy_intake action {other:?}; expected probe, inspect, demux, convert, or remux"
+            ))
+        }
+    };
+    let source = source_input(input)?;
+    let path = Path::new(source);
+    let survey = probe(path)?;
+    let head = read_head(path, 16384)?;
+    validate_source_identity(path, survey.family)?;
+    validate_strict_structure(path, survey.family, &head, survey.size_bytes, settings.strict_header_validation)?;
+    let located = demux(path)?;
+    if located.packets.is_empty() {
+        return Err("The legacy file carries no video or audio packets".into());
+    }
+    validate_packet_ranges(path, located.family, &located.packets, survey.size_bytes)?;
+    let tv_system = resolve_tv_system(&head, &survey, &settings);
+    match action {
+        "probe" | "inspect" => {
+            let mut value = report(&survey);
+            if let Some(object) = value.as_object_mut() {
+                object.insert("action".into(), json!(action));
+                object.insert("source".into(), json!(source));
+                object.insert("tv_system".into(), json!(tv_system));
+                object.insert(
+                    "strict_header_validation".into(),
+                    json!(settings.strict_header_validation),
+                );
+                object.insert("packets".into(), json!(located.packets.len()));
+                object.insert(
+                    "video_packets".into(),
+                    json!(located
+                        .packets
+                        .iter()
+                        .filter(|packet| packet.kind == PacketKind::Video)
+                        .count()),
+                );
+                object.insert(
+                    "audio_packets".into(),
+                    json!(located
+                        .packets
+                        .iter()
+                        .filter(|packet| packet.kind == PacketKind::Audio)
+                        .count()),
+                );
+                object.insert(
+                    "video_keyframes".into(),
+                    json!(located
+                        .packets
+                        .iter()
+                        .filter(|packet| packet.kind == PacketKind::Video && packet.keyframe)
+                        .count()),
+                );
+                if !settings.preserve_timecode {
+                    object.insert("timecode".into(), Value::Null);
+                }
+                if action == "inspect" {
+                    object.insert(
+                        "packet_list".into(),
+                        Value::Array(
+                            located
+                                .packets
+                                .iter()
+                                .map(|packet| {
+                                    json!({
+                                        "frame": packet.frame,
+                                        "kind": match packet.kind {
+                                            PacketKind::Video => "video",
+                                            PacketKind::Audio => "audio",
+                                        },
+                                        "track": packet.track,
+                                        "offset": packet.offset,
+                                        "size": packet.size,
+                                        "keyframe": packet.keyframe,
+                                        "timestamp_ms": packet.timestamp_ms,
+                                    })
+                                })
+                                .collect(),
+                        ),
+                    );
+                }
+            }
+            Ok(value)
+        }
+        "demux" => demux_operation(
+            input,
+            source,
+            path,
+            &survey,
+            &located,
+            &settings,
+            &tv_system,
+        ),
+        "convert" => convert_operation(
+            input,
+            source,
+            path,
+            &survey,
+            &located,
+            &settings,
+            &tv_system,
+        ),
+        _ => unreachable!(),
+    }
+}
+
+fn validate_source_identity(path: &Path, family: LegacyFamily) -> R<()> {
+    let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+        return Ok(());
+    };
+    let expected = match extension.to_ascii_lowercase().as_str() {
+        "dv" | "dif" => Some("dv"),
+        "flv" => Some("flv"),
+        "avi" => Some("avi"),
+        "bik" | "bk2" | "bink" => Some("bink"),
+        _ => None,
+    };
+    if let Some(expected) = expected {
+        if expected != family.name() {
+            return Err(format!(
+                "Format-spoofed legacy input: the .{extension} extension names {expected} and does not match the {} bytes",
+                family.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_dv_blocks(path: &Path) -> R<()> {
+    let mut file = File::open(path).map_err(|e| format!("Cannot open the file: {e}"))?;
+    let mut block = [0u8; DIF_BLOCK_SIZE];
+    loop {
+        let filled = read_partial(&mut file, &mut block)?;
+        if filled == 0 {
+            return Ok(());
+        }
+        if filled < DIF_BLOCK_SIZE {
+            return Err("The tape stream ends inside a DIF block".into());
+        }
+        if block[0] >> 5 > 4 {
+            return Err("The tape stream loses its DIF block structure".into());
+        }
+    }
+}
+
+fn validate_strict_structure(
+    path: &Path,
+    family: LegacyFamily,
+    head: &[u8],
+    size: u64,
+    strict: bool,
+) -> R<()> {
+    match family {
+        LegacyFamily::Dv => {
+            if head.is_empty() {
+                return Err("The tape file has no frame header".into());
+            }
+            let pal = dv_is_pal(head);
+            let frame_bytes = dv_blocks_per_frame(pal) * DIF_BLOCK_SIZE as u64;
+            if size < frame_bytes {
+                return Err(format!(
+                    "Truncated tape stream: {size} bytes is smaller than one {frame_bytes} byte frame"
+                ));
+            }
+            if strict {
+                if size % frame_bytes != 0 {
+                    return Err(format!(
+                        "Truncated tape stream: {size} bytes is not a whole number of {frame_bytes} byte frames"
+                    ));
+                }
+                validate_dv_blocks(path)?;
+            }
+        }
+        LegacyFamily::Flv => {
+            if head.len() < 9 || &head[..3] != b"FLV" {
+                return Err("The Flash file has no header".into());
+            }
+            let data_offset = be32(head, 5).unwrap_or(9) as u64;
+            if data_offset < 9 {
+                return Err("The Flash file states a header that is too short".into());
+            }
+            if data_offset + 4 > size {
+                return Err("Truncated Flash file: the header ends past the file".into());
+            }
+            if strict {
+                let mut walker = FlvWalker::new(path, data_offset as usize, size)?;
+                let mut tags = 0usize;
+                while let Some(tag) = walker.next()? {
+                    if !matches!(tag.kind, 8 | 9 | 18) {
+                        return Err("The Flash file carries a tag of unknown type".into());
+                    }
+                    if tag.size > 0 {
+                        let mut body = Vec::new();
+                        walker.read_body(&tag, &mut body)?;
+                    }
+                    tags += 1;
+                }
+                if walker.truncated {
+                    return Err("Truncated Flash file: a tag ends past the end of the file".into());
+                }
+                if tags == 0 {
+                    return Err("The Flash file carries no tags".into());
+                }
+            }
+        }
+        LegacyFamily::Avi => {
+            if size < 12 {
+                return Err("Truncated interleaved file: shorter than a RIFF header".into());
+            }
+            if strict {
+                let scan = scan_avi(path)?;
+                if scan.index.is_empty() {
+                    return Err("The interleaved file carries no frame index".into());
+                }
+                if scan.streams.is_empty() {
+                    return Err("The interleaved file names no stream its index can belong to".into());
+                }
+            }
+        }
+        LegacyFamily::BinkFirst | LegacyFamily::BinkSecond => {
+            if head.len() < 44 {
+                return Err("Truncated Bink file: shorter than its header".into());
+            }
+            let _ = parse_bink_header(head, size)?;
+            if strict {
+                let declared = u64::from(le32(head, 4).unwrap_or(0)) + 8;
+                if declared != size {
+                    return Err("Truncated Bink file: its declared length does not match the file".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_tv_system(head: &[u8], survey: &LegacySurvey, settings: &LegacyIntakeSettings) -> String {
+    if settings.default_tv_system != "auto" {
+        return settings.default_tv_system.clone();
+    }
+    match survey.family {
+        LegacyFamily::Dv => {
+            if dv_is_pal(head) {
+                "pal".to_owned()
+            } else {
+                "ntsc".to_owned()
+            }
+        }
+        _ => "auto".to_owned(),
+    }
+}
+
+fn resolved_packet_offsets(
+    path: &Path,
+    family: LegacyFamily,
+    packets: &[FramePacket],
+    file_size: u64,
+) -> R<Vec<u64>> {
+    let movi = if family == LegacyFamily::Avi {
+        scan_avi(path).ok().and_then(|scan| scan.movi_data_start)
+    } else {
+        None
+    };
+    let mut offsets = Vec::with_capacity(packets.len());
+    for packet in packets {
+        let absolute_ok = packet
+            .offset
+            .checked_add(packet.size)
+            .is_some_and(|end| end <= file_size);
+        let relative = movi.and_then(|start| start.checked_add(packet.offset));
+        let relative_ok = relative
+            .and_then(|start| start.checked_add(packet.size))
+            .is_some_and(|end| end <= file_size);
+        let offset = match (movi, relative) {
+            (Some(start), Some(candidate))
+                if relative_ok && (packet.offset < start || !absolute_ok) =>
+            {
+                candidate
+            }
+            _ => packet.offset,
+        };
+        if offset
+            .checked_add(packet.size)
+            .map_or(true, |end| end > file_size)
+        {
+            return Err(format!(
+                "Legacy packet at byte {} with {} bytes lies outside the {file_size} byte file (truncated or corrupt container)",
+                packet.offset, packet.size
+            ));
+        }
+        offsets.push(offset);
+    }
+    Ok(offsets)
+}
+
+fn validate_packet_ranges(
+    path: &Path,
+    family: LegacyFamily,
+    packets: &[FramePacket],
+    file_size: u64,
+) -> R<()> {
+    let _ = resolved_packet_offsets(path, family, packets, file_size)?;
+    Ok(())
+}
+
+fn read_packet_bytes(
+    file: &mut File,
+    packet: &FramePacket,
+    offset: u64,
+) -> R<Vec<u8>> {
+    let length = usize::try_from(packet.size)
+        .map_err(|_| "Legacy packet is too large for this machine")?;
+    let mut data = vec![0u8; length];
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("Cannot read the file: {e}"))?;
+    let filled = read_partial(file, &mut data)?;
+    if filled < length {
+        return Err("The legacy file ends inside a packet".into());
+    }
+    Ok(data)
+}
+
+fn demux_operation(
+    input: &Value,
+    source: &str,
+    path: &Path,
+    survey: &LegacySurvey,
+    located: &LegacyDemux,
+    settings: &LegacyIntakeSettings,
+    tv_system: &str,
+) -> R<Value> {
+    if !settings.demux_extract_audio {
+        return Err(
+            "legacy_intake.demux_extract_audio is false; refusing to drop the source audio streams during demux".into(),
+        );
+    }
+    let (output_dir, manifest_name) = resolve_demux_target(input)?;
+    std::fs::create_dir_all(&output_dir).map_err(|e| format!("{}: {e}", output_dir.display()))?;
+    let offsets = resolved_packet_offsets(path, located.family, &located.packets, survey.size_bytes)?;
+    let mut file = File::open(path).map_err(|e| format!("Cannot open the file: {e}"))?;
+    let mut entries = Vec::new();
+    let mut files = Vec::new();
+    let mut video_count = 0u64;
+    let mut audio_files: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+    let mut extracted_video = 0usize;
+    let mut extracted_audio = 0usize;
+    for (packet, offset) in located.packets.iter().zip(offsets.iter().copied()) {
+        if packet.size == 0 {
+            continue;
+        }
+        let data = read_packet_bytes(&mut file, packet, offset)?;
+        let name = match packet.kind {
+            PacketKind::Video => {
+                let name = format!("video_{:06}.bin", video_count);
+                video_count += 1;
+                extracted_video += 1;
+                name
+            }
+            PacketKind::Audio => {
+                let track = packet.track.unwrap_or(0);
+                let index = audio_files.entry(track).or_insert(0);
+                let name = format!("audio_t{track}_{:06}.bin", *index);
+                *index += 1;
+                extracted_audio += 1;
+                name
+            }
+        };
+        let destination = output_dir.join(&name);
+        std::fs::write(&destination, &data)
+            .map_err(|e| format!("{}: {e}", destination.display()))?;
+        entries.push(json!({
+            "file": name,
+            "kind": match packet.kind { PacketKind::Video => "video", PacketKind::Audio => "audio" },
+            "track": packet.track,
+            "frame": packet.frame,
+            "offset": packet.offset,
+            "size": packet.size,
+            "keyframe": packet.keyframe,
+            "timestamp_ms": packet.timestamp_ms,
+        }));
+        files.push(destination.to_string_lossy().into_owned());
+    }
+    let manifest_path = output_dir.join(&manifest_name);
+    let report = report(survey);
+    let mut manifest = json!({
+        "source": source,
+        "family": survey.family.name(),
+        "size": survey.size_bytes,
+        "video": report.get("video").cloned().unwrap_or(Value::Null),
+        "audio": report.get("audio").cloned().unwrap_or(Value::Null),
+        "timecode": if settings.preserve_timecode { report.get("timecode").cloned().unwrap_or(Value::Null) } else { Value::Null },
+        "frames": survey.frames,
+        "duration_ms": survey.duration_ms,
+        "tv_system": tv_system,
+        "strict_header_validation": settings.strict_header_validation,
+        "demux_extract_audio": settings.demux_extract_audio,
+        "located_packets": located.packets.len(),
+        "packets": entries,
+    });
+    if let Some(object) = manifest.as_object_mut() {
+        object.insert("extracted_video_packets".into(), json!(extracted_video));
+        object.insert("extracted_audio_packets".into(), json!(extracted_audio));
+    }
+    let manifest_text = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("Cannot encode the demux manifest: {e}"))?;
+    std::fs::write(&manifest_path, format!("{manifest_text}\n"))
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    Ok(json!({
+        "action": "demux",
+        "source": source,
+        "family": survey.family.name(),
+        "output_dir": output_dir.to_string_lossy(),
+        "manifest": manifest_path.to_string_lossy(),
+        "manifest_path": manifest_path.to_string_lossy(),
+        "located_packets": located.packets.len(),
+        "packets": extracted_video + extracted_audio,
+        "video_packets": extracted_video,
+        "audio_packets": extracted_audio,
+        "timecode": if settings.preserve_timecode { report.get("timecode").cloned().unwrap_or(Value::Null) } else { Value::Null },
+        "tv_system": tv_system,
+        "demux_extract_audio": settings.demux_extract_audio,
+        "files": files,
+    }))
+}
+
+fn resolve_demux_target(input: &Value) -> R<(std::path::PathBuf, String)> {
+    if let Some(dir) = first_input_string(input, &["output_dir", "directory", "dir", "out_dir"]) {
+        return Ok((std::path::PathBuf::from(dir), "manifest.json".to_owned()));
+    }
+    if let Some(output) = first_input_string(input, &["output", "output_path", "destination"]) {
+        let path = std::path::PathBuf::from(output);
+        if path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+        {
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("manifest.json")
+                .to_owned();
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            return Ok((parent, name));
+        }
+        return Ok((path, "manifest.json".to_owned()));
+    }
+    Err("demux requires output_dir".into())
+}
+
+fn resolve_convert_target(
+    input: &Value,
+    source_path: &Path,
+    explicit: Option<LegacyOutputContainer>,
+    settings: &LegacyIntakeSettings,
+) -> R<(std::path::PathBuf, LegacyOutputContainer)> {
+    let output_raw = first_input_string(input, &["output", "output_path", "destination", "out"]);
+    let output_dir_raw = first_input_string(input, &["output_dir", "directory", "dir", "out_dir"]);
+    let source_stem = source_path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("output");
+    let mut output_is_directory = false;
+    let mut output_path = if let Some(raw) = output_raw {
+        let mut candidate = std::path::PathBuf::from(raw);
+        if let Some(dir) = output_dir_raw {
+            if candidate.is_relative() {
+                candidate = std::path::PathBuf::from(dir).join(candidate);
+            }
+        }
+        if raw.ends_with('/') || raw.ends_with('\\') || (candidate.exists() && candidate.is_dir()) {
+            output_is_directory = true;
+        }
+        candidate
+    } else if let Some(dir) = output_dir_raw {
+        output_is_directory = true;
+        std::path::PathBuf::from(dir)
+    } else {
+        return Err("convert requires output or output_dir".into());
+    };
+    let explicit_extension = if output_is_directory {
+        None
+    } else {
+        output_path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_owned)
+    };
+    let inferred = explicit_extension
+        .as_deref()
+        .and_then(LegacyOutputContainer::from_extension);
+    let container = if let Some(chosen) = explicit {
+        if let Some(extension) = explicit_extension.as_deref() {
+            if !chosen.accepts_extension(extension) {
+                return Err(format!(
+                    "Output extension .{extension} does not match requested container {} (anti-spoofing)",
+                    chosen.key()
+                ));
+            }
+        }
+        chosen
+    } else if let Some(inferred) = inferred {
+        inferred
+    } else if let Some(extension) = explicit_extension.as_deref() {
+        return Err(format!(
+            "Unsupported output extension .{extension}; choose an explicit container supported by legacy intake"
+        ));
+    } else {
+        settings.default_output_container
+    };
+    if output_is_directory {
+        let name = if output_path.extension().is_some()
+            && output_path.is_file()
+        {
+            output_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or(source_stem)
+                .to_owned()
+        } else {
+            format!("{source_stem}.{}", container.extension())
+        };
+        output_path = output_path.join(name);
+    } else if output_path == source_path {
+        let name = format!("{source_stem}_converted.{}", container.extension());
+        output_path.set_file_name(name);
+    }
+    if let Some(parent) = output_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    Ok((output_path, container))
+}
+
+#[derive(Clone, Debug)]
+struct OutputSample {
+    timestamp_ms: u64,
+    duration_ms: u32,
+    keyframe: bool,
+    data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct VideoTrackInput {
+    fourcc: [u8; 4],
+    codec: LegacyCodec,
+    width: u16,
+    height: u16,
+    config: Vec<u8>,
+    samples: Vec<OutputSample>,
+}
+
+#[derive(Clone, Debug)]
+struct AudioTrackInput {
+    fourcc: [u8; 4],
+    codec: LegacyCodec,
+    sample_rate: u32,
+    channels: u16,
+    bits: u16,
+    config: Vec<u8>,
+    samples: Vec<OutputSample>,
+}
+
+fn video_fourcc(codec: LegacyCodec) -> [u8; 4] {
+    match codec {
+        LegacyCodec::H264 => *b"avc1",
+        LegacyCodec::Hevc => *b"hvc1",
+        LegacyCodec::H263 => *b"s263",
+        LegacyCodec::Vp6 => *b"VP6F",
+        LegacyCodec::Mjpeg => *b"jpeg",
+        LegacyCodec::Dv => *b"dvc ",
+        LegacyCodec::Bink => *b"BINK",
+        _ => *b"mp4v",
+    }
+}
+
+fn audio_fourcc(codec: LegacyCodec) -> [u8; 4] {
+    match codec {
+        LegacyCodec::Pcm => *b"sowt",
+        LegacyCodec::Mp3 => *b"mp4a",
+        LegacyCodec::Aac => *b"mp4a",
+        LegacyCodec::Ac3 => *b"ac-3",
+        LegacyCodec::Other | LegacyCodec::Unknown => *b"mp4a",
+        LegacyCodec::Dv | LegacyCodec::H263 | LegacyCodec::Vp6 | LegacyCodec::H264 | LegacyCodec::Hevc | LegacyCodec::Mjpeg | LegacyCodec::Bink => *b"mp4a",
+    }
+}
+
+fn mkv_video_codec(codec: LegacyCodec) -> &'static [u8] {
+    match codec {
+        LegacyCodec::H264 => b"V_MPEG4/ISO/AVC",
+        LegacyCodec::Hevc => b"V_MPEGH/ISO/HEVC",
+        LegacyCodec::H263 => b"V_MPEG4/ISO/ASP",
+        LegacyCodec::Vp6 => b"V_VP6",
+        LegacyCodec::Mjpeg => b"V_MJPEG",
+        LegacyCodec::Dv | LegacyCodec::Bink | LegacyCodec::Other | LegacyCodec::Unknown => {
+            b"V_MS/VFW/FOURCC"
+        }
+        _ => b"V_MS/VFW/FOURCC",
+    }
+}
+
+fn mkv_audio_codec(codec: LegacyCodec) -> &'static [u8] {
+    match codec {
+        LegacyCodec::Pcm => b"A_PCM/INT/LIT",
+        LegacyCodec::Mp3 => b"A_MPEG/L3",
+        LegacyCodec::Aac => b"A_AAC",
+        LegacyCodec::Ac3 => b"A_AC3",
+        _ => b"A_PCM/INT/LIT",
+    }
+}
+
+fn default_video_duration_ms(fps_num: u32, fps_den: u32) -> u32 {
+    if fps_num == 0 || fps_den == 0 {
+        40
+    } else {
+        ((1000u64 * u64::from(fps_den)) / u64::from(fps_num)).max(1) as u32
+    }
+}
+
+fn build_tracks(
+    path: &Path,
+    survey: &LegacySurvey,
+    located: &LegacyDemux,
+    strict_settings: &LegacyIntakeSettings,
+) -> R<(Option<VideoTrackInput>, Vec<AudioTrackInput>)> {
+    let offsets = resolved_packet_offsets(path, located.family, &located.packets, survey.size_bytes)?;
+    let mut file = File::open(path).map_err(|e| format!("Cannot open the file: {e}"))?;
+    let video_survey = survey.video.clone().unwrap_or_default();
+    let default_fps = video_survey.fps.unwrap_or((25, 1));
+    let default_video_ms = default_video_duration_ms(default_fps.0, default_fps.1);
+    let mut video_samples: Vec<OutputSample> = Vec::new();
+    let mut video_config: Vec<u8> = Vec::new();
+    let mut audio_buckets: std::collections::BTreeMap<u32, Vec<OutputSample>> =
+        std::collections::BTreeMap::new();
+    let mut audio_configs: std::collections::BTreeMap<u32, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    let mut video_clock_ms = 0u64;
+    let mut audio_clocks: std::collections::BTreeMap<u32, u64> =
+        std::collections::BTreeMap::new();
+    for (packet, offset) in located.packets.iter().zip(offsets.iter().copied()) {
+        if packet.size == 0 {
+            continue;
+        }
+        let raw = read_packet_bytes(&mut file, packet, offset)?;
+        match packet.kind {
+            PacketKind::Video => {
+                let payload = if located.family == LegacyFamily::Flv {
+                    if raw.len() >= 5 && matches!(raw[0] & 0x0F, 7 | 12) {
+                        if raw[1] == 0 {
+                            if video_config.is_empty() && raw.len() > 5 {
+                                video_config = raw[5..].to_vec();
+                            }
+                            continue;
+                        }
+                        let payload = raw[5..].to_vec();
+                        if payload.is_empty() {
+                            continue;
+                        }
+                        payload
+                    } else if raw.len() > 1 {
+                        raw[1..].to_vec()
+                    } else {
+                        raw
+                    }
+                } else {
+                    raw
+                };
+                if payload.is_empty() {
+                    continue;
+                }
+                let timestamp = packet.timestamp_ms.unwrap_or(video_clock_ms);
+                video_clock_ms = timestamp.saturating_add(u64::from(default_video_ms));
+                video_samples.push(OutputSample {
+                    timestamp_ms: timestamp,
+                    duration_ms: default_video_ms,
+                    keyframe: packet.keyframe,
+                    data: payload,
+                });
+            }
+            PacketKind::Audio => {
+                let track = packet.track.unwrap_or(0);
+                let payload = if located.family == LegacyFamily::Flv {
+                    if raw.len() >= 2 && raw[0] >> 4 == 10 {
+                        if raw[1] == 0 {
+                            let config = audio_configs.entry(track).or_default();
+                            if config.is_empty() && raw.len() > 2 {
+                                *config = raw[2..].to_vec();
+                            }
+                            continue;
+                        }
+                        let payload = raw[2..].to_vec();
+                        if payload.is_empty() {
+                            continue;
+                        }
+                        payload
+                    } else if raw.len() > 1 {
+                        raw[1..].to_vec()
+                    } else {
+                        raw
+                    }
+                } else {
+                    raw
+                };
+                if payload.is_empty() {
+                    continue;
+                }
+                let audio_survey = survey
+                    .audio
+                    .get(track as usize)
+                    .or_else(|| survey.audio.first())
+                    .cloned()
+                    .unwrap_or_default();
+                let sample_rate = audio_survey.sample_rate.unwrap_or(48_000).max(1);
+                let channels = audio_survey.channels.unwrap_or(1).max(1);
+                let bits = audio_survey.bits.unwrap_or(16).max(8);
+                let bytes_per_second =
+                    u64::from(sample_rate) * u64::from(channels) * u64::from(bits / 8);
+                let default_ms = if audio_survey.codec == LegacyCodec::Pcm && bytes_per_second > 0 {
+                    ((payload.len() as u64 * 1000) / bytes_per_second).max(1) as u32
+                } else {
+                    1024 * 1000 / sample_rate.max(1)
+                };
+                let clock = audio_clocks.entry(track).or_insert(0);
+                let timestamp = packet.timestamp_ms.unwrap_or(*clock);
+                *clock = timestamp.saturating_add(u64::from(default_ms));
+                let entry = audio_buckets.entry(track).or_default();
+                entry.push(OutputSample {
+                    timestamp_ms: timestamp,
+                    duration_ms: default_ms.max(1),
+                    keyframe: true,
+                    data: payload,
+                });
+            }
+        }
+    }
+    let _ = strict_settings;
+    let audio_tracks = audio_buckets
+        .into_iter()
+        .map(|(track, samples)| {
+            let audio_survey = survey
+                .audio
+                .get(track as usize)
+                .or_else(|| survey.audio.first())
+                .cloned()
+                .unwrap_or_default();
+            let codec = if audio_survey.codec == LegacyCodec::Unknown {
+                LegacyCodec::Pcm
+            } else {
+                audio_survey.codec
+            };
+            AudioTrackInput {
+                fourcc: audio_fourcc(codec),
+                codec,
+                sample_rate: audio_survey.sample_rate.unwrap_or(48_000).max(1),
+                channels: audio_survey.channels.unwrap_or(1).max(1) as u16,
+                bits: audio_survey.bits.unwrap_or(16).max(8) as u16,
+                config: audio_configs.remove(&track).unwrap_or_default(),
+                samples,
+            }
+        })
+        .collect::<Vec<_>>();
+    let video_track = if video_samples.is_empty() {
+        None
+    } else {
+        Some(VideoTrackInput {
+            fourcc: video_fourcc(video_survey.codec),
+            codec: video_survey.codec,
+            width: u16::try_from(video_survey.width)
+                .ok()
+                .filter(|value| *value > 0)
+                .unwrap_or(720),
+            height: u16::try_from(video_survey.height)
+                .ok()
+                .filter(|value| *value > 0)
+                .unwrap_or(480),
+            config: video_config,
+            samples: video_samples,
+        })
+    };
+    Ok((video_track, audio_tracks))
+}
+
+fn timecode_text(timecode: &LegacyTimecode) -> String {
+    format!(
+        "{:02}:{:02}:{:02}{}{:02}",
+        timecode.hours,
+        timecode.minutes,
+        timecode.seconds,
+        if timecode.drop_frame { ';' } else { ':' },
+        timecode.frames
+    )
+}
+
+fn convert_operation(
+    input: &Value,
+    source: &str,
+    path: &Path,
+    survey: &LegacySurvey,
+    located: &LegacyDemux,
+    settings: &LegacyIntakeSettings,
+    tv_system: &str,
+) -> R<Value> {
+    let explicit = first_input_string(input, &["container", "output_container", "format", "codec_container"])
+        .map(|raw| {
+            LegacyOutputContainer::parse(raw)
+                .ok_or_else(|| format!("Unknown legacy output container {raw:?}"))
+        })
+        .transpose()?;
+    let (output_path, container) =
+        resolve_convert_target(input, path, explicit, settings)?;
+    let (video_track, audio_tracks) = build_tracks(path, survey, located, settings)?;
+    if video_track.is_none() && audio_tracks.is_empty() {
+        return Err("The legacy file carries no packets that can be written".into());
+    }
+    let timecode = if settings.preserve_timecode {
+        survey.timecode
+    } else {
+        None
+    };
+    let bytes = match container {
+        LegacyOutputContainer::Mp4 => {
+            write_iso_bmff(
+                CompatibilityBrand::Mp4,
+                video_track.as_ref(),
+                &audio_tracks,
+                timecode.as_ref(),
+            )?
+        }
+        LegacyOutputContainer::HybridMp4 => write_iso_bmff(
+            CompatibilityBrand::HybridMp4,
+            video_track.as_ref(),
+            &audio_tracks,
+            timecode.as_ref(),
+        )?,
+        LegacyOutputContainer::Mov => write_iso_bmff(
+            CompatibilityBrand::Mov,
+            video_track.as_ref(),
+            &audio_tracks,
+            timecode.as_ref(),
+        )?,
+        LegacyOutputContainer::Mkv => write_matroska(
+            false,
+            video_track.as_ref(),
+            &audio_tracks,
+            timecode.as_ref(),
+        )?,
+        LegacyOutputContainer::Webm => write_matroska(
+            true,
+            video_track.as_ref(),
+            &audio_tracks,
+            timecode.as_ref(),
+        )?,
+        LegacyOutputContainer::Wav => {
+            let pcm = audio_pcm(survey, &audio_tracks)?;
+            write_wav(&pcm)
+        }
+        LegacyOutputContainer::Flac => {
+            let pcm = audio_pcm(survey, &audio_tracks)?;
+            write_flac(&pcm)?
+        }
+    };
+    std::fs::write(&output_path, &bytes)
+        .map_err(|e| format!("{}: {e}", output_path.display()))?;
+    let video_packets = video_track.as_ref().map(|track| track.samples.len()).unwrap_or(0);
+    let audio_packets: usize = audio_tracks.iter().map(|track| track.samples.len()).sum();
+    Ok(json!({
+        "action": "convert",
+        "source": source,
+        "family": survey.family.name(),
+        "container": container.key(),
+        "output": output_path.to_string_lossy(),
+        "output_bytes": bytes.len(),
+        "packets": video_packets + audio_packets,
+        "video_packets": video_packets,
+        "audio_packets": audio_packets,
+        "timecode": timecode.map(|tc| json!({
+            "hours": tc.hours,
+            "minutes": tc.minutes,
+            "seconds": tc.seconds,
+            "frames": tc.frames,
+            "drop_frame": tc.drop_frame,
+            "text": timecode_text(&tc),
+        })),
+        "tv_system": tv_system,
+        "strict_header_validation": settings.strict_header_validation,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// ISO BMFF / QuickTime writer (MP4, Hybrid MP4, MOV)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompatibilityBrand {
+    Mp4,
+    HybridMp4,
+    Mov,
+}
+
+fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn mp4_full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(4 + body.len());
+    payload.push(version);
+    payload.extend_from_slice(&flags.to_be_bytes()[1..]);
+    payload.extend_from_slice(body);
+    mp4_box(kind, &payload)
+}
+
+fn identity_matrix() -> [u8; 36] {
+    let mut matrix = [0u8; 36];
+    let values = [
+        0x0001_0000u32,
+        0,
+        0,
+        0,
+        0x0001_0000,
+        0,
+        0,
+        0,
+        0x4000_0000,
+    ];
+    for (index, value) in values.iter().enumerate() {
+        matrix[index * 4..index * 4 + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    matrix
+}
+
+fn iso_timescale() -> u32 {
+    1000
+}
+
+fn iso_ftyp(brand: CompatibilityBrand) -> Vec<u8> {
+    let (major, minor, compatibility): ([u8; 4], u32, Vec<[u8; 4]>) = match brand {
+        CompatibilityBrand::Mp4 => (*b"isom", 0x0000_0200, vec![*b"isom", *b"iso2", *b"mp41"]),
+        CompatibilityBrand::HybridMp4 => (
+            *b"isom",
+            0x0000_0200,
+            vec![*b"isom", *b"iso2", *b"mp41", *b"iso6"],
+        ),
+        CompatibilityBrand::Mov => (*b"qt  ", 0x0000_0200, vec![*b"qt  "]),
+    };
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&major);
+    payload.extend_from_slice(&minor.to_be_bytes());
+    for item in compatibility {
+        payload.extend_from_slice(&item);
+    }
+    mp4_box(b"ftyp", &payload)
+}
+
+fn iso_video_entry(fourcc: [u8; 4], width: u16, height: u16, config: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&[0u8; 6]);
+    payload.extend_from_slice(&1u16.to_be_bytes());
+    payload.extend_from_slice(&[0u8; 16]);
+    payload.extend_from_slice(&width.to_be_bytes());
+    payload.extend_from_slice(&height.to_be_bytes());
+    payload.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    payload.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    payload.extend_from_slice(&[0u8; 4]);
+    payload.extend_from_slice(&1u16.to_be_bytes());
+    payload.extend_from_slice(&[0u8; 32]);
+    payload.extend_from_slice(&0x0018u16.to_be_bytes());
+    payload.extend_from_slice(&(-1i16).to_be_bytes());
+    if !config.is_empty() {
+        let config_kind = match fourcc {
+            [b'h', b'v', b'c', b'1'] => Some(*b"hvcC"),
+            [b'a', b'v', b'c', b'1'] => Some(*b"avcC"),
+            _ => None,
+        };
+        if let Some(config_kind) = config_kind {
+            payload.extend_from_slice(&mp4_box(&config_kind, config));
+        }
+    }
+    let mut entry = Vec::new();
+    entry.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    entry.extend_from_slice(&fourcc);
+    entry.extend_from_slice(&payload);
+    entry
+}
+
+fn iso_audio_entry(fourcc: [u8; 4], channels: u16, sample_rate: u32, bits: u16) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&[0u8; 6]);
+    payload.extend_from_slice(&1u16.to_be_bytes());
+    payload.extend_from_slice(&[0u8; 8]);
+    payload.extend_from_slice(&channels.max(1).to_be_bytes());
+    payload.extend_from_slice(&bits.max(8).to_be_bytes());
+    payload.extend_from_slice(&0u16.to_be_bytes());
+    payload.extend_from_slice(&0u16.to_be_bytes());
+    payload.extend_from_slice(&(sample_rate.max(1) << 16).to_be_bytes());
+    let mut entry = Vec::new();
+    entry.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    entry.extend_from_slice(&fourcc);
+    entry.extend_from_slice(&payload);
+    entry
+}
+
+struct IsoTrackSpec<'a> {
+    is_video: bool,
+    fourcc: [u8; 4],
+    width: u16,
+    height: u16,
+    channels: u16,
+    sample_rate: u32,
+    bits: u16,
+    config: &'a [u8],
+    samples: &'a [OutputSample],
+}
+
+fn iso_trak(spec: &IsoTrackSpec<'_>, chunk_offsets: &[u64], use_quicktime_handler: bool) -> Vec<u8> {
+    let timescale = iso_timescale();
+    let total_duration: u64 = spec.samples.iter().map(|s| u64::from(s.duration_ms)).sum();
+    let mut stts_entries = Vec::new();
+    let mut at = 0usize;
+    while at < spec.samples.len() {
+        let mut end = at + 1;
+        while end < spec.samples.len() && spec.samples[end].duration_ms == spec.samples[at].duration_ms {
+            end += 1;
+        }
+        stts_entries.extend_from_slice(&((end - at) as u32).to_be_bytes());
+        stts_entries.extend_from_slice(&spec.samples[at].duration_ms.to_be_bytes());
+        at = end;
+    }
+    let mut stts_body = Vec::new();
+    stts_body.extend_from_slice(&((stts_entries.len() / 8) as u32).to_be_bytes());
+    stts_body.extend_from_slice(&stts_entries);
+
+    let mut stsc_body = Vec::new();
+    stsc_body.extend_from_slice(&1u32.to_be_bytes());
+    stsc_body.extend_from_slice(&1u32.to_be_bytes());
+    stsc_body.extend_from_slice(&1u32.to_be_bytes());
+    stsc_body.extend_from_slice(&1u32.to_be_bytes());
+
+    let mut stsz_body = Vec::new();
+    stsz_body.extend_from_slice(&0u32.to_be_bytes());
+    stsz_body.extend_from_slice(&(spec.samples.len() as u32).to_be_bytes());
+    for sample in spec.samples {
+        stsz_body.extend_from_slice(&(sample.data.len() as u32).to_be_bytes());
+    }
+
+    let mut co64_body = Vec::new();
+    co64_body.extend_from_slice(&(chunk_offsets.len() as u32).to_be_bytes());
+    for offset in chunk_offsets {
+        co64_body.extend_from_slice(&offset.to_be_bytes());
+    }
+
+    let entry = if spec.is_video {
+        iso_video_entry(spec.fourcc, spec.width, spec.height, spec.config)
+    } else {
+        iso_audio_entry(spec.fourcc, spec.channels, spec.sample_rate, spec.bits)
+    };
+    let mut stsd_body = Vec::new();
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend_from_slice(&entry);
+
+    let mut stbl = Vec::new();
+    stbl.extend_from_slice(&mp4_full_box(b"stsd", 0, 0, &stsd_body));
+    stbl.extend_from_slice(&mp4_full_box(b"stts", 0, 0, &stts_body));
+    if spec.is_video && spec.samples.iter().any(|sample| !sample.keyframe) {
+        let keys: Vec<u32> = spec
+            .samples
+            .iter()
+            .enumerate()
+            .filter_map(|(index, sample)| sample.keyframe.then_some((index + 1) as u32))
+            .collect();
+        let mut stss_body = Vec::new();
+        stss_body.extend_from_slice(&(keys.len() as u32).to_be_bytes());
+        for key in keys {
+            stss_body.extend_from_slice(&key.to_be_bytes());
+        }
+        stbl.extend_from_slice(&mp4_full_box(b"stss", 0, 0, &stss_body));
+    }
+    stbl.extend_from_slice(&mp4_full_box(b"stsc", 0, 0, &stsc_body));
+    stbl.extend_from_slice(&mp4_full_box(b"stsz", 0, 0, &stsz_body));
+    stbl.extend_from_slice(&mp4_full_box(b"co64", 0, 0, &co64_body));
+
+    let mut minf = Vec::new();
+    if spec.is_video {
+        let mut vmhd = Vec::new();
+        vmhd.extend_from_slice(&0u16.to_be_bytes());
+        vmhd.extend_from_slice(&[0u8; 6]);
+        minf.extend_from_slice(&mp4_full_box(b"vmhd", 0, 1, &vmhd));
+    } else {
+        let mut smhd = Vec::new();
+        smhd.extend_from_slice(&[0u8; 4]);
+        minf.extend_from_slice(&mp4_full_box(b"smhd", 0, 0, &smhd));
+    }
+    let mut url = Vec::new();
+    url.extend_from_slice(&[0u8; 4]);
+    let url_box = mp4_full_box(b"url ", 0, 1, &url);
+    let mut dref_body = Vec::new();
+    dref_body.extend_from_slice(&1u32.to_be_bytes());
+    dref_body.extend_from_slice(&url_box);
+    minf.extend_from_slice(&mp4_box(b"dinf", &mp4_full_box(b"dref", 0, 0, &dref_body)));
+    minf.extend_from_slice(&mp4_box(b"stbl", &stbl));
+
+    let mut mdhd_body = Vec::new();
+    mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+    mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+    mdhd_body.extend_from_slice(&timescale.to_be_bytes());
+    mdhd_body.extend_from_slice(&(total_duration.min(u64::from(u32::MAX)) as u32).to_be_bytes());
+    mdhd_body.extend_from_slice(&0u16.to_be_bytes());
+    mdhd_body.extend_from_slice(&0u16.to_be_bytes());
+
+    let mut hdlr_body = Vec::new();
+    if use_quicktime_handler {
+        hdlr_body.extend_from_slice(b"mhlr");
+        hdlr_body.extend_from_slice(if spec.is_video { b"vide" } else { b"soun" });
+        hdlr_body.extend_from_slice(&[0u8; 12]);
+    } else {
+        hdlr_body.extend_from_slice(&0u32.to_be_bytes());
+        hdlr_body.extend_from_slice(if spec.is_video { b"vide" } else { b"soun" });
+        hdlr_body.extend_from_slice(&[0u8; 12]);
+    }
+    hdlr_body.extend_from_slice(if spec.is_video { b"VideoHandler\0" } else { b"SoundHandler\0" });
+
+    let mut mdia = Vec::new();
+    mdia.extend_from_slice(&mp4_full_box(b"mdhd", 0, 0, &mdhd_body));
+    mdia.extend_from_slice(&mp4_full_box(b"hdlr", 0, 0, &hdlr_body));
+    mdia.extend_from_slice(&mp4_box(b"minf", &minf));
+
+    let mut tkhd_body = Vec::new();
+    tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+    tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+    tkhd_body.extend_from_slice(&1u32.to_be_bytes()); // track id fixed per caller patch
+    tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+    tkhd_body.extend_from_slice(&(total_duration.min(u64::from(u32::MAX)) as u32).to_be_bytes());
+    tkhd_body.extend_from_slice(&[0u8; 8]);
+    tkhd_body.extend_from_slice(&0u16.to_be_bytes());
+    tkhd_body.extend_from_slice(&0u16.to_be_bytes());
+    tkhd_body.extend_from_slice(&if spec.is_video { 0u16 } else { 0x0100u16 }.to_be_bytes());
+    tkhd_body.extend_from_slice(&0u16.to_be_bytes());
+    tkhd_body.extend_from_slice(&identity_matrix());
+    let width = if spec.is_video { u32::from(spec.width) << 16 } else { 0 };
+    let height = if spec.is_video { u32::from(spec.height) << 16 } else { 0 };
+    tkhd_body.extend_from_slice(&width.to_be_bytes());
+    tkhd_body.extend_from_slice(&height.to_be_bytes());
+
+    let mut trak = Vec::new();
+    trak.extend_from_slice(&mp4_full_box(b"tkhd", 0, 3, &tkhd_body));
+    trak.extend_from_slice(&mp4_box(b"mdia", &mdia));
+    mp4_box(b"trak", &trak)
+}
+
+fn iso_trak_numbered(
+    spec: &IsoTrackSpec<'_>,
+    track_id: u32,
+    chunk_offsets: &[u64],
+    use_quicktime_handler: bool,
+) -> Vec<u8> {
+    let mut trak = iso_trak(spec, chunk_offsets, use_quicktime_handler);
+    // The track id sits at trak body offset 20 (box header 8 + fullbox 4 +
+    // creation 4 + modification 4). Patch it into the encoded header.
+    let id_offset = 8 + 8 + 4 + 4 + 4;
+    if trak.len() >= id_offset + 4 {
+        trak[id_offset..id_offset + 4].copy_from_slice(&track_id.to_be_bytes());
+    }
+    trak
+}
+
+fn write_iso_bmff(
+    brand: CompatibilityBrand,
+    video: Option<&VideoTrackInput>,
+    audios: &[AudioTrackInput],
+    timecode: Option<&LegacyTimecode>,
+) -> R<Vec<u8>> {
+    let mut specs: Vec<IsoTrackSpec<'_>> = Vec::new();
+    if let Some(video) = video {
+        specs.push(IsoTrackSpec {
+            is_video: true,
+            fourcc: video.fourcc,
+            width: video.width,
+            height: video.height,
+            channels: 0,
+            sample_rate: 0,
+            bits: 0,
+            config: &video.config,
+            samples: &video.samples,
+        });
+    }
+    for audio in audios {
+        specs.push(IsoTrackSpec {
+            is_video: false,
+            fourcc: audio.fourcc,
+            width: 0,
+            height: 0,
+            channels: audio.channels,
+            sample_rate: audio.sample_rate,
+            bits: audio.bits,
+            config: &audio.config,
+            samples: &audio.samples,
+        });
+    }
+    if specs.is_empty() {
+        return Err("No media samples are available for the container".into());
+    }
+    let use_quicktime = brand == CompatibilityBrand::Mov;
+    let ftyp = iso_ftyp(brand);
+    let build_moov = |offsets: &[Vec<u64>]| -> Vec<u8> {
+        let total_duration: u64 = specs
+            .iter()
+            .flat_map(|spec| spec.samples.iter())
+            .map(|sample| u64::from(sample.duration_ms))
+            .max()
+            .unwrap_or(0);
+        let mut mvhd_body = Vec::new();
+        mvhd_body.extend_from_slice(&0u32.to_be_bytes());
+        mvhd_body.extend_from_slice(&0u32.to_be_bytes());
+        mvhd_body.extend_from_slice(&iso_timescale().to_be_bytes());
+        mvhd_body.extend_from_slice(&(total_duration.min(u64::from(u32::MAX)) as u32).to_be_bytes());
+        mvhd_body.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        mvhd_body.extend_from_slice(&0x0100u16.to_be_bytes());
+        mvhd_body.extend_from_slice(&[0u8; 2]);
+        mvhd_body.extend_from_slice(&[0u8; 8]);
+        mvhd_body.extend_from_slice(&identity_matrix());
+        mvhd_body.extend_from_slice(&[0u8; 24]);
+        mvhd_body.extend_from_slice(&((specs.len() + 1) as u32).to_be_bytes());
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&mp4_full_box(b"mvhd", 0, 0, &mvhd_body));
+        for (index, spec) in specs.iter().enumerate() {
+            moov_body.extend_from_slice(&iso_trak_numbered(
+                spec,
+                (index + 1) as u32,
+                &offsets[index],
+                use_quicktime,
+            ));
+        }
+        let mut moov_payload = Vec::new();
+        moov_payload.extend_from_slice(&moov_body);
+        if let Some(tc) = timecode {
+            let metadata = format!("TIMECODE={}", timecode_text(tc));
+            moov_payload.extend_from_slice(&mp4_box(b"free", metadata.as_bytes()));
+        }
+        mp4_box(b"moov", &moov_payload)
+    };
+    let zero_offsets: Vec<Vec<u64>> = specs
+        .iter()
+        .map(|spec| vec![0u64; spec.samples.len()])
+        .collect();
+    let probe_moov = build_moov(&zero_offsets);
+    let mut data_start = ftyp.len() + probe_moov.len() + 8;
+    let mut actual_offsets: Vec<Vec<u64>> = Vec::new();
+    let mut mdat_payload = Vec::new();
+    for spec in &specs {
+        let mut track_offsets = Vec::new();
+        for sample in spec.samples {
+            track_offsets.push(data_start as u64);
+            mdat_payload.extend_from_slice(&sample.data);
+            data_start += sample.data.len();
+        }
+        actual_offsets.push(track_offsets);
+    }
+    let moov = build_moov(&actual_offsets);
+    let mut out = Vec::new();
+    out.extend_from_slice(&ftyp);
+    out.extend_from_slice(&moov);
+    let mut mdat_header = Vec::new();
+    mdat_header.extend_from_slice(&((8 + mdat_payload.len()) as u32).to_be_bytes());
+    mdat_header.extend_from_slice(b"mdat");
+    out.extend_from_slice(&mdat_header);
+    out.extend_from_slice(&mdat_payload);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Matroska / WebM EBML writer
+// ---------------------------------------------------------------------------
+
+fn ebml_write_id(out: &mut Vec<u8>, id: u32) {
+    if id > 0xFF_FFFF {
+        out.extend_from_slice(&id.to_be_bytes());
+    } else if id > 0xFFFF {
+        let bytes = id.to_be_bytes();
+        out.extend_from_slice(&[bytes[1], bytes[2], bytes[3]]);
+    } else if id > 0xFF {
+        out.extend_from_slice(&(id as u16).to_be_bytes());
+    } else {
+        out.push(id as u8);
+    }
+}
+
+fn ebml_write_size(out: &mut Vec<u8>, len: usize) {
+    if len < 0x7F {
+        out.push(0x80 | (len as u8));
+    } else if len < 0x3FFF {
+        out.extend_from_slice(&(0x4000u16 | (len as u16)).to_be_bytes());
+    } else if len < 0x1F_FFFF {
+        let value = 0x20_0000u32 | (len as u32);
+        let bytes = value.to_be_bytes();
+        out.extend_from_slice(&[bytes[1], bytes[2], bytes[3]]);
+    } else if len < 0x0FFF_FFFF {
+        out.extend_from_slice(&(0x1000_0000u32 | (len as u32)).to_be_bytes());
+    } else {
+        let value = 0x0100_0000_0000_0000u64 | (len as u64);
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+}
+
+fn ebml_elem(id: u32, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + body.len());
+    ebml_write_id(&mut out, id);
+    ebml_write_size(&mut out, body.len());
+    out.extend_from_slice(body);
+    out
+}
+
+fn ebml_push_bytes(out: &mut Vec<u8>, id: u32, bytes: &[u8]) {
+    ebml_write_id(out, id);
+    ebml_write_size(out, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
+fn ebml_push_uint(out: &mut Vec<u8>, id: u32, value: u64) {
+    let bytes = value.to_be_bytes();
+    let first = bytes.iter().position(|&byte| byte != 0).unwrap_or(7);
+    ebml_push_bytes(out, id, &bytes[first..]);
+}
+
+fn ebml_push_float(out: &mut Vec<u8>, id: u32, value: f64) {
+    ebml_push_bytes(out, id, &value.to_be_bytes());
+}
+
+fn ebml_track_vint(number: u64) -> Vec<u8> {
+    if number < 0x7F {
+        return vec![0x80 | number as u8];
+    }
+    let mut length = 1usize;
+    while length < 8 && number >= (1u64 << (7 * length)) - 1 {
+        length += 1;
+    }
+    let mut bytes = vec![0u8; length];
+    let mut value = number;
+    for index in (0..length).rev() {
+        bytes[index] = (value & 0xFF) as u8;
+        value >>= 8;
+    }
+    bytes[0] |= 0x80 >> (length - 1);
+    bytes
+}
+
+fn write_matroska(
+    webm: bool,
+    video: Option<&VideoTrackInput>,
+    audios: &[AudioTrackInput],
+    timecode: Option<&LegacyTimecode>,
+) -> R<Vec<u8>> {
+    if video.is_none() && audios.is_empty() {
+        return Err("No media samples are available for the Matroska container".into());
+    }
+    let mut header_body = Vec::new();
+    ebml_push_uint(&mut header_body, 0x4286, 1);
+    ebml_push_uint(&mut header_body, 0x42F7, 1);
+    ebml_push_uint(&mut header_body, 0x42F2, 4);
+    ebml_push_uint(&mut header_body, 0x42F3, 8);
+    ebml_push_bytes(&mut header_body, 0x4282, if webm { b"webm" } else { b"matroska" });
+    ebml_push_uint(&mut header_body, 0x4287, 4);
+    ebml_push_uint(&mut header_body, 0x4285, 2);
+    let header = ebml_elem(0x1A45_DFA3, &header_body);
+
+    let mut tracks_body = Vec::new();
+    let mut next_track = 1u64;
+    let video_track_number = if let Some(video) = video {
+        let number = next_track;
+        next_track += 1;
+        let mut track = Vec::new();
+        ebml_push_uint(&mut track, 0xD7, number);
+        ebml_push_uint(&mut track, 0x73C5, number);
+        ebml_push_uint(&mut track, 0x83, 1);
+        ebml_push_bytes(&mut track, 0x86, mkv_video_codec(video.codec));
+        if !video.config.is_empty() {
+            ebml_push_bytes(&mut track, 0x63A2, &video.config);
+        }
+        let mut settings = Vec::new();
+        ebml_push_uint(&mut settings, 0xB0, u64::from(video.width));
+        ebml_push_uint(&mut settings, 0xBA, u64::from(video.height));
+        track.extend_from_slice(&ebml_elem(0xE0, &settings));
+        tracks_body.extend_from_slice(&ebml_elem(0xAE, &track));
+        Some(number)
+    } else {
+        None
+    };
+    let mut audio_numbers = Vec::new();
+    for audio in audios {
+        let number = next_track;
+        next_track += 1;
+        let mut track = Vec::new();
+        ebml_push_uint(&mut track, 0xD7, number);
+        ebml_push_uint(&mut track, 0x73C5, number);
+        ebml_push_uint(&mut track, 0x83, 2);
+        ebml_push_bytes(&mut track, 0x86, mkv_audio_codec(audio.codec));
+        if !audio.config.is_empty() {
+            ebml_push_bytes(&mut track, 0x63A2, &audio.config);
+        }
+        let mut settings = Vec::new();
+        ebml_push_float(&mut settings, 0xB5, f64::from(audio.sample_rate.max(1)));
+        ebml_push_uint(&mut settings, 0x9F, u64::from(audio.channels.max(1)));
+        ebml_push_uint(&mut settings, 0x6264, u64::from(audio.bits.max(8)));
+        track.extend_from_slice(&ebml_elem(0xE1, &settings));
+        tracks_body.extend_from_slice(&ebml_elem(0xAE, &track));
+        audio_numbers.push(number);
+    }
+    let tracks = ebml_elem(0x1654_AE6B, &tracks_body);
+
+    let mut blocks: Vec<(u64, usize, u64, bool, &[u8])> = Vec::new();
+    let mut order = 0usize;
+    let mut duration_ms = 0u64;
+    if let (Some(video), Some(number)) = (video, video_track_number) {
+        for sample in &video.samples {
+            duration_ms = duration_ms.max(sample.timestamp_ms + u64::from(sample.duration_ms));
+            blocks.push((sample.timestamp_ms, order, number, sample.keyframe, &sample.data));
+            order += 1;
+        }
+    }
+    for (index, audio) in audios.iter().enumerate() {
+        let Some(number) = audio_numbers.get(index).copied() else {
+            continue;
+        };
+        for sample in &audio.samples {
+            duration_ms = duration_ms.max(sample.timestamp_ms + u64::from(sample.duration_ms));
+            blocks.push((sample.timestamp_ms, order, number, true, &sample.data));
+            order += 1;
+        }
+    }
+    blocks.sort_by_key(|(timestamp, order, _, _, _)| (*timestamp, *order));
+    let mut cluster_buf = Vec::new();
+    let mut cluster_start = 0u64;
+    let mut cluster_open = false;
+    let mut clusters = Vec::new();
+    for (timestamp, _, track_number, keyframe, payload) in blocks {
+        if cluster_open && timestamp.saturating_sub(cluster_start) > 30_000 {
+            clusters.extend_from_slice(&ebml_elem(0x1F43_B675, &cluster_buf));
+            cluster_buf.clear();
+            cluster_open = false;
+        }
+        if !cluster_open {
+            cluster_start = timestamp;
+            ebml_push_uint(&mut cluster_buf, 0xE7, timestamp);
+            cluster_open = true;
+        }
+        let relative = timestamp
+            .saturating_sub(cluster_start)
+            .min(i16::MAX as u64) as i16;
+        let mut block = Vec::with_capacity(3 + payload.len());
+        block.extend_from_slice(&ebml_track_vint(track_number));
+        block.extend_from_slice(&relative.to_be_bytes());
+        block.push(if keyframe { 0x80 } else { 0x00 });
+        block.extend_from_slice(payload);
+        cluster_buf.extend_from_slice(&ebml_elem(0xA3, &block));
+    }
+    if cluster_open && !cluster_buf.is_empty() {
+        clusters.extend_from_slice(&ebml_elem(0x1F43_B675, &cluster_buf));
+    }
+    let mut segment_body = Vec::new();
+    let mut info_body = Vec::new();
+    ebml_push_uint(&mut info_body, 0x2AD7_B1, 1_000_000);
+    ebml_push_bytes(&mut info_body, 0x4D80, b"");
+    ebml_push_bytes(&mut info_body, 0x5741, b"");
+    ebml_push_float(&mut info_body, 0x4489, duration_ms.max(1) as f64);
+    if let Some(tc) = timecode {
+        ebml_push_bytes(&mut info_body, 0x7BA9, format!("TIMECODE={}", timecode_text(tc)).as_bytes());
+    }
+    segment_body.extend_from_slice(&ebml_elem(0x1549_A966, &info_body));
+    segment_body.extend_from_slice(&tracks);
+    segment_body.extend_from_slice(&clusters);
+    let mut out = Vec::new();
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&ebml_elem(0x1853_8067, &segment_body));
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// PCM, WAV and FLAC output writers
+// ---------------------------------------------------------------------------
+
+struct PcmSource {
+    sample_rate: u32,
+    channels: u16,
+    bits: u16,
+    data: Vec<u8>,
+}
+
+fn audio_pcm(survey: &LegacySurvey, audios: &[AudioTrackInput]) -> R<PcmSource> {
+    let survey_audio = survey.audio.first().cloned().unwrap_or_default();
+    if survey_audio.codec != LegacyCodec::Pcm {
+        return Err(format!(
+            "WAV/FLAC output requires PCM audio; the source audio codec is {}",
+            survey_audio.codec.name()
+        ));
+    }
+    let sample_rate = survey_audio.sample_rate.unwrap_or(48_000).max(1);
+    let channels = survey_audio.channels.unwrap_or(1).clamp(1, 8) as u16;
+    let bits = survey_audio.bits.unwrap_or(16).clamp(8, 32) as u16;
+    let mut data = Vec::new();
+    for audio in audios {
+        for sample in &audio.samples {
+            data.extend_from_slice(&sample.data);
+        }
+    }
+    let block_align = usize::from(channels) * (usize::from(bits) / 8).max(1);
+    if block_align > 0 && !data.is_empty() {
+        let usable = data.len() - (data.len() % block_align);
+        data.truncate(usable);
+    }
+    if data.is_empty() {
+        return Err("The legacy file carries no PCM audio samples for WAV/FLAC output".into());
+    }
+    Ok(PcmSource {
+        sample_rate,
+        channels,
+        bits,
+        data,
+    })
+}
+
+fn write_wav(pcm: &PcmSource) -> Vec<u8> {
+    let channels = pcm.channels.max(1);
+    let bits = pcm.bits.max(8);
+    let block_align = u32::from(channels) * (u32::from(bits) / 8).max(1);
+    let mut data = pcm.data.clone();
+    let align = block_align as usize;
+    if align > 0 && data.len() % align != 0 {
+        data.truncate(data.len() - data.len() % align);
+    }
+    if data.is_empty() {
+        data.extend_from_slice(&[0u8; 2]);
+    }
+    if data.len() % 2 == 1 {
+        data.push(0);
+    }
+    let byte_rate = pcm.sample_rate.saturating_mul(block_align);
+    let data_len = data.len() as u32;
+    let mut out = Vec::with_capacity(44 + data.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&pcm.sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&(block_align as u16).to_le_bytes());
+    out.extend_from_slice(&bits.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(&data);
+    out
+}
+
+fn flac_crc8(data: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &byte in data {
+        crc ^= byte;
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 {
+                (crc << 1) ^ 0x07
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn flac_crc16(data: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for &byte in data {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x8005
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn flac_utf8_number(value: u64) -> Vec<u8> {
+    if value < 0x80 {
+        return vec![value as u8];
+    }
+    for len in 2..=7usize {
+        let bits = 5 * len + 1;
+        if value < (1u64 << bits) {
+            let mut out = vec![0u8; len];
+            let mut remaining = value;
+            for index in (1..len).rev() {
+                out[index] = 0x80 | ((remaining & 0x3F) as u8);
+                remaining >>= 6;
+            }
+            let prefix = 0xFFu8 << (8 - len);
+            out[0] = prefix | (remaining as u8);
+            return out;
+        }
+    }
+    vec![value as u8]
+}
+
+fn pcm_to_flac_samples(pcm: &PcmSource) -> R<(Vec<i16>, u16)> {
+    let channels = pcm.channels.clamp(1, 2) as usize;
+    let source_channels = pcm.channels.max(1) as usize;
+    let bits = pcm.bits;
+    if !matches!(bits, 8 | 16) {
+        return Err(format!(
+            "FLAC output supports 8-bit or 16-bit PCM; the source records {bits}-bit samples"
+        ));
+    }
+    let bytes_per_sample = (usize::from(bits) / 8).max(1);
+    let frame_bytes = source_channels * bytes_per_sample;
+    let frames = if frame_bytes > 0 { pcm.data.len() / frame_bytes } else { 0 };
+    if frames == 0 {
+        return Err("The legacy file carries no PCM audio samples for FLAC output".into());
+    }
+    let mut samples = Vec::with_capacity(frames * channels);
+    for frame in 0..frames {
+        for channel in 0..channels {
+            let at = frame * frame_bytes + channel * bytes_per_sample;
+            let value = match bits {
+                8 => (i16::from(pcm.data[at]) - 128) << 8,
+                16 => i16::from_le_bytes([pcm.data[at], pcm.data[at + 1]]),
+                _ => unreachable!(),
+            };
+            samples.push(value);
+        }
+    }
+    Ok((samples, channels as u16))
+}
+
+fn write_flac(pcm: &PcmSource) -> R<Vec<u8>> {
+    let (samples, channels) = pcm_to_flac_samples(pcm)?;
+    let sample_rate = pcm.sample_rate.max(1);
+    let total_frames = samples.len() / usize::from(channels);
+    let block_size = 1024usize;
+    let mut frames = Vec::new();
+    let mut min_block = u16::MAX;
+    let mut max_block = 0u16;
+    let mut frame_index = 0u64;
+    let mut encoded_frames = 0u64;
+    let mut start = 0usize;
+    while start < total_frames {
+        let count = (total_frames - start).min(block_size);
+        let count = count.max(1);
+        let padded = count.max(16);
+        let frame_channels = channels as usize;
+        let mut frame = Vec::new();
+        frame.push(0xFF);
+        frame.push(0xF8);
+        frame.push(0x70);
+        let channel_assignment = if frame_channels == 1 { 0u8 } else { 1u8 };
+        frame.push((channel_assignment << 4) | (4 << 1));
+        frame.extend_from_slice(&flac_utf8_number(frame_index));
+        let blocksize_field = if padded >= 16 {
+            (padded - 1) as u16
+        } else {
+            15u16
+        };
+        frame.extend_from_slice(&blocksize_field.to_be_bytes());
+        let crc8 = flac_crc8(&frame);
+        frame.push(crc8);
+        for channel in 0..frame_channels {
+            frame.push(0x02);
+            for index in 0..padded {
+                let source_index = (start + index).min(total_frames - 1);
+                let sample = samples[source_index * frame_channels + channel];
+                frame.extend_from_slice(&sample.to_be_bytes());
+            }
+        }
+        while frame.len() % 8 != 0 {
+            frame.push(0);
+        }
+        let crc16 = flac_crc16(&frame);
+        frame.extend_from_slice(&crc16.to_be_bytes());
+        min_block = min_block.min(padded as u16);
+        max_block = max_block.max(padded as u16);
+        frames.extend_from_slice(&frame);
+        frame_index += 1;
+        encoded_frames += padded as u64;
+        start += count;
+    }
+    let mut streaminfo = Vec::with_capacity(34);
+    streaminfo.extend_from_slice(&min_block.to_be_bytes());
+    streaminfo.extend_from_slice(&max_block.to_be_bytes());
+    streaminfo.extend_from_slice(&[0u8; 6]);
+    let bits_minus_one = 15u64;
+    let channels_minus_one = u64::from(channels - 1) & 0x07;
+    let packed = (u64::from(sample_rate) & 0x000F_FFFF) << 44
+        | channels_minus_one << 41
+        | bits_minus_one << 36
+        | (encoded_frames & 0x0F_FFFF_FFFF);
+    streaminfo.extend_from_slice(&packed.to_be_bytes());
+    streaminfo.extend_from_slice(&[0u8; 16]);
+    let mut out = Vec::new();
+    out.extend_from_slice(b"fLaC");
+    out.push(0x80);
+    out.extend_from_slice(&(streaminfo.len() as u32).to_be_bytes()[1..]);
+    out.extend_from_slice(&streaminfo);
+    out.extend_from_slice(&frames);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
 
     /// A scratch directory for one test.
     fn scratch(tag: &str) -> PathBuf {
-        crate::media_pipeline::scratch_dir("disc-legacy-intake", tag)
+        let seq = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "disc-legacy-intake-{}-{seq}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("scratch");
+        path
     }
 
     /// Write bytes to a file and return its path.
@@ -2060,12 +4121,18 @@ mod tests {
         assert_eq!(detect(b"FLV\x01\x05\x00\x00\x00\x09"), Some(LegacyFamily::Flv));
         assert_eq!(detect(b"RIFF....AVI rest"), Some(LegacyFamily::Avi));
         assert_eq!(detect(&[0x1F, 0x07, 0x00, 0x00]), Some(LegacyFamily::Dv));
-        // A run of picture blocks names a tape stream without a signature.
+        // A run of picture and sound blocks names a tape stream without a
+        // signature.
         let mut run = Vec::new();
-        for _ in 0..20 {
+        for _ in 0..10 {
             run.extend_from_slice(&[0x96; DIF_BLOCK_SIZE]);
         }
+        for _ in 0..10 {
+            run.extend_from_slice(&[0x76; DIF_BLOCK_SIZE]);
+        }
         assert_eq!(detect(&run), Some(LegacyFamily::Dv));
+        // One repeated fill byte is not a tape stream.
+        assert_eq!(detect(&[0x41; DIF_BLOCK_SIZE * 20]), None);
         assert_eq!(detect(b"not a legacy container at all"), None);
         assert_eq!(detect(b""), None);
         assert_eq!(detect(b"BI"), None);

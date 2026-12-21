@@ -317,7 +317,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             }
             continue;
         }
-        if matches!(k, "network_delivery" | "memory_budget" | "library_catalog")
+        if matches!(k, "network_delivery" | "memory_budget" | "library_catalog" | "legacy_intake")
             && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
