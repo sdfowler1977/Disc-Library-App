@@ -4807,7 +4807,7 @@ impl Desktop {
             }
             if entry["name"] == "settings_set" {
                 entry["inputSchema"]["properties"]["value"] =
-                    json!({"type":["string","number","boolean"]});
+                    json!({"type":["string","boolean","number","object"],"minLength":0});
             }
             if entry["name"] == "hotkey_profile_load" {
                 entry["inputSchema"]["properties"]["profile"] = json!({"type":["object","string"]});
@@ -4843,7 +4843,7 @@ impl Desktop {
             }
             if entry["name"] == "settings_set" {
                 entry["inputSchema"]["properties"]["value"] =
-                    json!({"type":["string","boolean","number"],"minLength":0});
+                    json!({"type":["string","boolean","number","object"],"minLength":0});
             }
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
                 if !home().join("worker.peer").is_file() {
@@ -4919,6 +4919,12 @@ impl Desktop {
                     "tile_width": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
+            } else if matches!(
+                name,
+                "vhs_calibration" | "vhs_restore" | "legacy_intake" | "restore_presets"
+            ) {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5055,7 +5061,15 @@ impl App for Desktop {
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
             if matches!(
                 k,
-                "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+                "network_delivery"
+                    | "memory_budget"
+                    | "library_catalog"
+                    | "workload_scheduler"
+                    | "accel_kernels"
+                    | "vhs_calibration"
+                    | "vhs_restore"
+                    | "legacy_intake"
+                    | "restore_presets"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
@@ -5066,7 +5080,7 @@ impl App for Desktop {
             let input = match x.get("input") {
                 Some(V::String(text)) => text.clone(),
                 Some(V::Object(_)) => x["input"].to_string(),
-                Some(V::Null) | None => x.to_string(),
+                None => x.to_string(),
                 _ => return Err("Operation input must be a JSON object or JSON text".into()),
             };
             if k == "capture_studio_widgets" {
@@ -5186,6 +5200,7 @@ impl App for Desktop {
                         }
                     }
                 }
+                self.studio.refresh_settings()?;
                 Ok(result)
             }
             "denoise_grain.process" => denoise_frame(x),
@@ -5334,7 +5349,11 @@ impl App for Desktop {
                 let desc = reg
                     .descriptor(key)
                     .ok_or_else(|| format!("Unknown setting key '{key}'"))?;
-                let parsed = if k == "settings.set" {
+                let operation_object = raw_json.is_object()
+                    && crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key);
+                let parsed = if operation_object {
+                    crate::settings_registry::SettingValue::Text(raw_json.to_string())
+                } else if k == "settings.set" {
                     crate::settings_registry::SettingValue::from_json(raw_json, desc.kind)
                         .map_err(|e| e.to_string())?
                 } else {

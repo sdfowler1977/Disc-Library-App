@@ -95,6 +95,8 @@ mod snapshot_png;
 mod quality;
 mod recipe_history;
 mod restoration;
+mod tape_media;
+mod vhs_calibration;
 mod vhs_restore;
 #[allow(dead_code)] mod vhs_tbc;
 mod grain_dither;
@@ -279,8 +281,27 @@ fn main() {
         }
         return;
     }
-    if a.get(1).is_some_and(|s| s == "--legacy-intake") {
-        println!("{}", legacy_intake::cli(&a).unwrap_or_default());
+    // The tape tools answer both shapes: the positional command line the tool
+    // documents, and the JSON object the operations pipeline speaks. The JSON
+    // shape falls through to command::cli, which routes it to the operation of
+    // the same name, exactly as --dvd-nav does.
+    if a.get(1).is_some_and(|s| s == "--legacy-intake")
+        && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
+    {
+        let text = legacy_intake::cli(&a).unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+            if let Some(files) = v.get("files").and_then(|f| f.as_array()) {
+                if !files.is_empty() && files.iter().all(|f| f.get("error").is_some()) {
+                    println!("{text}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        println!("{text}");
         return;
     }
     if a.get(1).is_some_and(|s| s == "--autopilot") {
@@ -339,8 +360,30 @@ fn main() {
             eprintln!("{e}");
             std::process::exit(1);
         }
-    } else if a.len() > 1 && a[1] == "--vhs-restore" {
-        match vhs_restore::run(&a) {
+    } else if a.len() > 1
+        && a[1] == "--vhs-restore"
+        && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
+    {
+        match vhs_restore::run(&a[1..]) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+    } else if a.len() > 1 && a[1] == "--vhs-calibrate" {
+        let answer = match a.get(2) {
+            Some(value) if value.trim_start().starts_with('{') => {
+                crate::engine_cli::operation_arguments("vhs_calibration", &a[2..]).and_then(
+                    |input| {
+                        crate::engine_cli::operation("vhs_calibration", &input)
+                            .map(|report| report.to_string())
+                    },
+                )
+            }
+            _ => vhs_calibration::run(&a[1..]),
+        };
+        match answer {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("{e}");

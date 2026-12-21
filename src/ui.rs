@@ -24,6 +24,7 @@ enum Page {
     Capture,
     Settings,
     Operations,
+    Restore,
 }
 #[derive(Default)]
 struct Hit {
@@ -117,6 +118,9 @@ struct App {
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     operation: OperationPanel,
+    /// The tape restoration panel carries: the legacy intake source, the
+    /// restoration preset plan and the VHS restoration settings.
+    restore: RestorePanel,
     /// The capture studio widget's live state: the source selector, the
     /// uncapped frame rate, bitrate, codec and constant-frame-rate controls,
     /// the multi-track audio toggle, the scene transition selector and the
@@ -306,6 +310,7 @@ impl App {
             accel_probe_started: HashSet::new(),
             serve: None,
             operation: OperationPanel::default(),
+            restore: RestorePanel::default(),
             capture_studio,
             stream_deck,
             cs_frame_rate_buf,
@@ -403,6 +408,7 @@ impl App {
             || (self.page == Page::Settings
                 && (self.accelerator_editing.is_some() || self.settings_editing.is_some()))
             || (self.page == Page::Capture && !self.cap_editing.is_empty())
+            || (self.page == Page::Restore && !self.restore.editing.is_empty())
             || (self.page == Page::Details && self.index().is_some_and(|i| !self.jobs[i].active() && self.jobs[i].phase != "Saved"))
             || (self.pb_open && !self.pb_editing.is_empty())
             || (self.hk_open && !self.hk_editing.is_empty())
@@ -1124,7 +1130,10 @@ impl App {
         let professional = self.is_professional();
         // The Settings / Live Config panel moved off the main page into its own Settings tab, so
         // the main body (drive + import queue) now uses the full width instead of leaving a gap.
-        let is_full_page = matches!(self.page, Page::Settings | Page::Capture | Page::Operations);
+        let is_full_page = matches!(
+            self.page,
+            Page::Settings | Page::Capture | Page::Operations | Page::Restore
+        );
         let page_id = match self.page {
             Page::Main | Page::Quality => design::PAGE_IMPORT,
             Page::Connections => design::PAGE_CONNECTIONS,
@@ -1134,6 +1143,7 @@ impl App {
             Page::Capture => design::PAGE_PREVIEW,
             Page::Settings => design::PAGE_SETTINGS,
             Page::Operations => design::PAGE_OPERATIONS,
+            Page::Restore => design::PAGE_RESTORE,
         };
         debug_assert!(page_id.starts_with("page.disc-library."));
         self.hits.clear();
@@ -1456,6 +1466,16 @@ impl App {
             "Stream URL",
             0,
         );
+        self.btn(
+            c,
+            ax + 690,
+            top + 158,
+            124,
+            38,
+            "restore_page",
+            "Tape restore",
+            0,
+        );
         let yy = top + 236;
         c.panel(left, yy, wide, bottom - yy, 6, PANEL, LINE);
         c.fill_rect(left + 1, yy + 1, wide - 2, 46, PANEL_HEAD);
@@ -1647,6 +1667,8 @@ impl App {
             self.draw_settings_tab(c, w, h);
         } else if self.page == Page::Operations {
             self.draw_operations_tab(c, w, h);
+        } else if self.page == Page::Restore {
+            self.draw_restore_tab(c, w, h);
         } else if self.page == Page::Capture {
             if professional {
                 self.draw_pro_studio_workspace(c, w, h);
@@ -1694,6 +1716,7 @@ include!("dialogs.rs");
 include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
+include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
 include!("ui_pro_workspace.rs");
 include!("events.rs");
@@ -2034,6 +2057,165 @@ mod ui_tests {
         }
         let mut c = Canvas::new(1200, 750);
         a.draw(&mut c);
+    }
+
+    #[test]
+    fn the_restore_page_is_reached_and_loads_restores_captures() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("restore-entry");
+        let mut a = App::new(start(true));
+        let mut c = Canvas::new(1200, 750);
+        a.page = Page::Main;
+        a.draw(&mut c);
+        let keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
+        assert!(
+            keys.contains(&"restore_page"),
+            "The import page carries no tape restore control"
+        );
+        a.action("restore_page").unwrap();
+        assert!(matches!(a.page, Page::Restore));
+        a.draw(&mut c);
+        let keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
+        for k in [
+            "restore:mode:intake",
+            "restore:mode:presets",
+            "restore:mode:restore",
+            "restore:intake:source",
+            "restore:intake:survey",
+        ] {
+            assert!(
+                keys.contains(&k),
+                "The restore page is missing the control {k}"
+            );
+        }
+        // Create a real DISCTAPE1 capture, load it on the Restore tab, and run restoration.
+        let tape_path = data.path.join("sample.disctape");
+        let mut tape = crate::vhs_restore::Container::new(
+            64,
+            48,
+            crate::vhs_restore::FieldOrder::TopFieldFirst,
+        );
+        tape.frames.clear();
+        for f in 0..2 {
+            let mut clip = crate::vhs_restore::Clip::new(
+                64,
+                48,
+                crate::vhs_restore::FieldOrder::TopFieldFirst,
+            );
+            for y in 0..48 {
+                for x in 0..64 {
+                    clip.luma[y * 64 + x] =
+                        if (x / 8 + y + f) % 2 == 0 { 160 } else { 80 };
+                }
+            }
+            tape.frames.push(clip);
+        }
+        tape.channels = 2;
+        tape.sample_rate = 48_000;
+        tape.samples = (0..2400)
+            .map(|i| ((i as f32 * 0.05).sin()) * 0.4)
+            .collect();
+        crate::vhs_restore::write_container(&tape_path, &tape).unwrap();
+        a.action("restore:mode:presets").unwrap();
+        a.action("restore:presets:select:0").unwrap();
+        a.action("restore:presets:field:width").unwrap();
+        assert!(
+            a.is_text_input_focused(),
+            "Restore tab text input must report focused to suppress global hotkeys"
+        );
+        a.input("bad");
+        a.action("restore:presets:plan").unwrap();
+        assert!(
+            matches!(a.page, Page::Restore) && a.restore.plan_result.contains("not a number"),
+            "Invalid preset width must stay on Restore page and display error, got: {}",
+            a.restore.plan_result
+        );
+        a.restore.width.clear();
+        a.input("720");
+        a.action("restore:presets:field:height").unwrap();
+        a.input("480");
+        a.action("restore:presets:plan").unwrap();
+        a.action("restore:presets:export").unwrap();
+        assert!(
+            a.restore.plan_result.contains("Preset:") && a.restore.plan_result.contains("720x480 ->"),
+            "restore_export_plan must show preset id and geometry, got: {}",
+            a.restore.plan_result
+        );
+
+        a.action("restore:mode:restore").unwrap();
+        a.draw(&mut c);
+        let vhs_keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
+        assert!(
+            vhs_keys.contains(&"restore:vhs:output") && vhs_keys.contains(&"restore:vhs:save"),
+            "Page::Restore VHS view must expose output field and Save Restored Media action: {vhs_keys:?}"
+        );
+        // Selecting field_order before loading must carry forward into loaded frames.
+        a.action("restore:vhs:option:field_order:bottom").unwrap();
+        a.action("restore:vhs:source").unwrap();
+        assert!(a.is_text_input_focused());
+        a.input(tape_path.to_str().unwrap());
+        a.action("restore:vhs:load").unwrap();
+        assert_eq!(
+            a.restore.vhs.frames().len(),
+            2,
+            "restore_load must actually populate frames in VhsRestoreSurface"
+        );
+        assert_eq!(
+            a.restore.vhs.frames()[0].field_order,
+            crate::vhs_restore::FieldOrder::BottomFieldFirst,
+            "pre-selected field_order must apply when capture is loaded"
+        );
+        a.action("restore:vhs:restore").unwrap();
+        assert!(
+            a.restore.vhs_result.contains("2 pictures"),
+            "restore_run must produce a real report, got: {}",
+            a.restore.vhs_result
+        );
+
+        // Unsupported output extension must be refused without creating a bogus file.
+        let bad_mkv = data.path.join("bogus.mkv");
+        a.action("restore:vhs:output").unwrap();
+        assert!(a.is_text_input_focused());
+        a.input(bad_mkv.to_str().unwrap());
+        a.action("restore:vhs:save").unwrap();
+        assert!(
+            a.restore.vhs_result.contains("Unsupported output"),
+            "GUI must refuse unsupported extension, got: {}",
+            a.restore.vhs_result
+        );
+        assert!(
+            !bad_mkv.exists(),
+            "Unsupported extension must not write a bogus file"
+        );
+
+        // Save Restored Media writes real .disctape preserving cleaned audio.
+        let saved_tape = data.path.join("gui_restored.disctape");
+        a.restore.capture_output.clear();
+        a.action("restore:vhs:output").unwrap();
+        a.input(saved_tape.to_str().unwrap());
+        a.action("restore:vhs:save").unwrap();
+        assert!(
+            a.restore.vhs_result.contains("Saved restored media"),
+            "GUI Save Restored Media must confirm saved file, got: {}",
+            a.restore.vhs_result
+        );
+        let read_back = crate::vhs_restore::read_container(&saved_tape).unwrap();
+        assert_eq!(read_back.frames.len(), 2);
+        assert_eq!(read_back.channels, 2);
+        assert_eq!(read_back.sample_rate, 48_000);
+        assert_eq!(read_back.sound_frames(), 1200);
+
+        // Save Restored Media also writes real QuickTime .mov (`ftypqt  `) and .mp4 (`ftypisom`).
+        let saved_mov = data.path.join("gui_restored.mov");
+        a.restore.capture_output.clear();
+        a.action("restore:vhs:output").unwrap();
+        a.input(saved_mov.to_str().unwrap());
+        a.action("restore:vhs:save").unwrap();
+        let mov_bytes = std::fs::read(&saved_mov).unwrap();
+        assert_eq!(&mov_bytes[4..12], b"ftypqt  ");
+
+        a.action("close").unwrap();
+        assert!(matches!(a.page, Page::Main));
     }
 
     #[test]

@@ -177,11 +177,12 @@ pub struct Mp4Writer {
     subtitles: Vec<SubtitleState>,
     tags: MediaTags,
     chapters: Vec<MarkerSpan>,
+    quicktime_brand: bool,
 }
 
 impl Mp4Writer {
-    /// Start a new MP4 file. The scratch files beside the target collect the
-    /// sample payload until the header is known.
+    /// Start a new MP4 or QuickTime `.mov` file. The scratch files beside the
+    /// target collect the sample payload until the header is known.
     pub fn create(
         target: &Path,
         width: u32,
@@ -197,6 +198,10 @@ impl Mp4Writer {
             .truncate(true)
             .open(&video_scratch)
             .map_err(|e| format!("Cannot open the scratch file: {e}"))?;
+        let quicktime_brand = target
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mov"));
         Ok(Self {
             target: target.to_path_buf(),
             scratches: vec![video_scratch.clone()],
@@ -222,6 +227,7 @@ impl Mp4Writer {
             subtitles: Vec::new(),
             tags: tags.clone(),
             chapters: chapters.to_vec(),
+            quicktime_brand,
         })
     }
 
@@ -533,7 +539,7 @@ impl Mp4Writer {
             }
         }
 
-        let ftyp = build_ftyp();
+        let ftyp = build_ftyp(self.quicktime_brand);
         let order = self.ordered_audio();
 
         // Relative layout inside the mdat payload: video first, then each audio
@@ -1267,15 +1273,23 @@ fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     box_wrap(fourcc, &fb)
 }
 
-fn build_ftyp() -> Vec<u8> {
-    let mut body = Vec::with_capacity(24);
-    body.extend_from_slice(b"isom");
-    body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
-    body.extend_from_slice(b"isom");
-    body.extend_from_slice(b"iso2");
-    body.extend_from_slice(b"avc1");
-    body.extend_from_slice(b"mp41");
-    box_wrap(b"ftyp", &body)
+fn build_ftyp(quicktime_brand: bool) -> Vec<u8> {
+    if quicktime_brand {
+        let mut body = Vec::with_capacity(12);
+        body.extend_from_slice(b"qt  ");
+        body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+        body.extend_from_slice(b"qt  ");
+        box_wrap(b"ftyp", &body)
+    } else {
+        let mut body = Vec::with_capacity(24);
+        body.extend_from_slice(b"isom");
+        body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+        body.extend_from_slice(b"isom");
+        body.extend_from_slice(b"iso2");
+        body.extend_from_slice(b"avc1");
+        body.extend_from_slice(b"mp41");
+        box_wrap(b"ftyp", &body)
+    }
 }
 
 /// Pack a 3-letter lowercase ASCII ISO 639-2 code into the 15-bit MP4 language field.
@@ -1504,6 +1518,7 @@ pub struct Mp4Track {
     pub sample_rate: u32,
     pub channels: u16,
     pub avcc_record: Vec<u8>,
+    pub field_order: Option<(u8, u8)>,
     pub audio_specific_config: [u8; 2],
     pub audio_specific_config_raw: Vec<u8>,
     pub is_ac3: bool,
@@ -2245,6 +2260,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         width,
         height,
         avcc_record,
+        field_order,
         audio_specific_config,
         audio_specific_config_raw,
         is_ac3,
@@ -2412,6 +2428,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         sample_rate,
         channels,
         avcc_record,
+        field_order,
         audio_specific_config,
         audio_specific_config_raw,
         is_ac3,
@@ -2467,6 +2484,7 @@ type StsdInfo = (
     u32,
     u32,
     Vec<u8>,
+    Option<(u8, u8)>,
     [u8; 2],
     Vec<u8>,
     bool,
@@ -2484,18 +2502,26 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut width = 0u32;
     let mut height = 0u32;
     let mut avcc_record = Vec::new();
+    let mut field_order = None;
     let mut audio_specific_config = [0u8; 2];
     let mut audio_specific_config_raw = Vec::new();
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
-    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1") {
+    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" | b"m2v1" | b"mp2v") {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
-        let config_box = if matches!(&code, b"hvc1" | b"hev1") { b"hvcC" } else { b"avcC" };
-        if let Some(config) = find_child_box(body, 78, config_box) {
-            avcc_record = config.to_vec();
+        if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1") {
+            let config_box = if matches!(&code, b"hvc1" | b"hev1") { b"hvcC" } else { b"avcC" };
+            if let Some(config) = find_child_box(body, 78, config_box) {
+                avcc_record = config.to_vec();
+            }
+        }
+        if let Some(fiel) = find_child_box(body, 78, b"fiel") {
+            if fiel.len() >= 2 {
+                field_order = Some((fiel[0], fiel[1]));
+            }
         }
     } else if matches!(&code, b"mp4a" | b"ac-3" | b".mp2" | b".mp3") {
         body.get(..28)?;
@@ -2556,6 +2582,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         width,
         height,
         avcc_record,
+        field_order,
         audio_specific_config,
         audio_specific_config_raw,
         is_ac3,
@@ -3172,6 +3199,33 @@ mod tests {
         assert_eq!(read_mp4_title(&trailing).unwrap().as_deref(), Some("Iron Man 2"));
         assert_eq!(crate::media_pipeline::analysis::count_decoded_frames(&trailing).unwrap(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mov_extension_writes_quicktime_qt_major_brand() {
+        let dir = scratch_dir("mov-qt-brand");
+        let mov_target = dir.join("clip.mov");
+        let mp4_target = dir.join("clip.mp4");
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (64usize, 48usize);
+        for (target, expected_brand) in [(&mov_target, b"ftypqt  "), (&mp4_target, b"ftypisom")] {
+            let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
+            let mut writer =
+                Mp4Writer::create(target, w as u32, h as u32, 25, &MediaTags::default(), &[])
+                    .expect("writer");
+            writer.set_video_config(encoder.avcc_record());
+            let y = vec![100u8; w * h];
+            let u = vec![128u8; (w / 2) * (h / 2)];
+            let v = vec![128u8; (w / 2) * (h / 2)];
+            let (sample, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, 0, true);
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .expect("video");
+            writer.finish().expect("finish");
+            let bytes = std::fs::read(target).expect("read");
+            assert_eq!(&bytes[4..12], expected_brand);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
