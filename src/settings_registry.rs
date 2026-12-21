@@ -73,8 +73,8 @@ impl Mode {
     /// The name the program shows for the mode.
     pub fn label(self) -> &'static str {
         match self {
-            Mode::Basic => "Basic",
-            Mode::Professional => "Professional",
+            Mode::Basic => "Basic Mode",
+            Mode::Professional => "Professional Mode",
         }
     }
 
@@ -725,7 +725,19 @@ fn bound_for(rule: &Rule) -> UpperBound {
 /// profile or an override may hold a different value, and the built-in
 /// default stays the value every layer above it falls back to.
 pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
-    vec![
+    let mut entries = vec![
+        descriptor("accelerator", "Picture accelerator", ValueType::Text,
+            Unit::Choice, SettingValue::Text("auto".into()),
+            Rule::Choice(&["auto", "npu", "gpu", "cpu", "dsp"]), BOTH_MODES, 2),
+        descriptor("accelerator_tile", "Picture tile size", ValueType::Int,
+            Unit::None, SettingValue::Int(256), Rule::Positive, BOTH_MODES, 2),
+        descriptor("accelerator_halo", "Picture tile halo", ValueType::Int,
+            Unit::None, SettingValue::Int(16), Rule::NonNegative, BOTH_MODES, 2),
+        descriptor("accelerator_budget_ms", "Picture frame budget", ValueType::Float,
+            Unit::None, SettingValue::Float(16.667), Rule::Positive, BOTH_MODES, 2),
+        descriptor("denoise_grain.mode", "Grain handling", ValueType::Text,
+            Unit::Choice, SettingValue::Text("off".into()),
+            Rule::Choice(&["off", "remove", "preserve", "synthesize"]), BOTH_MODES, 2),
         // The registry itself.
         descriptor(
             MODE_KEY,
@@ -1467,7 +1479,9 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             2,
         ),
-    ]
+    ];
+    studio_entries(&mut entries);
+    entries
 }
 
 /// The values each mode starts from. A preset sits above a saved profile and
@@ -2292,7 +2306,7 @@ pub fn cli_dispatch(args: &[String], registry: &mut SettingsRegistry) -> CliOutc
 }
 
 /// The JSON one setting is described by.
-fn view_to_json(view: &SettingView) -> Value {
+pub fn view_to_json(view: &SettingView) -> Value {
     json!({
         "key": view.key,
         "label": view.label,
@@ -2382,4 +2396,216 @@ pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
 /// The answer to a request that was refused.
 fn rpc_error(reason: &str) -> String {
     json!({"ok": false, "error": reason}).to_string()
+}
+
+// Each command accepts the same JSON object locally and over the bridge.
+// A saved partial object supplies defaults. Explicit request fields win.
+pub const OPERATIONS: &[(&str, &str, &str)] = &[
+    ("dvd_nav", "Disc navigation and Play (source, output, title, chapter, angle, audio, optional subtitle). Menu picture (action menu_picture, source, PNG output, menu_title, menu_number, millis, zero-based button, state selected, activated or plain)", "{}"),
+    (
+        "timeline_edl",
+        "Timeline cuts (text, fps, denominator, reel sources)",
+        r#"{"fps":25,"denominator":1}"#,
+    ),
+    (
+        "video_filters",
+        "Picture sharpening (amount, radius, threshold)",
+        r#"{"amount":1,"radius":1,"threshold":0}"#,
+    ),
+    ("capture_playbooks", "Recording playbook actions (text)", "{}"),
+    ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
+    (
+        "multicam_sync",
+        "Angle synchronization (second, max_lag, window, min_overlap)",
+        "{}",
+    ),
+    (
+        "studio_audio_mixer",
+        "Track mixing (gain_db, eq_bands)",
+        r#"{}"#,
+    ),
+    ("hotkey_macros", "Studio shortcuts (stroke, bindings or profile, macros, live connection)", "{}"),
+    (
+        "proxy_smartrender",
+        "Proxy video and smart render (frame, source_rate, proxy_rate, source_den, proxy_den)",
+        r#"{"source_rate":30,"proxy_rate":25,"source_den":1,"proxy_den":1}"#,
+    ),
+    (
+        "time_remap",
+        "Time mapping (speed, curve, refinements)",
+        r#"{"speed":1}"#,
+    ),
+    (
+        "keyframe_motion",
+        "Keyframe position, scale, rotation, opacity and crop",
+        r#"{"degrees":0}"#,
+    ),
+    (
+        "interchange_atoms",
+        "MP4 aperture, pixel aspect, field order, colour, timecode, chapters and track name",
+        "{}",
+    ),
+    ("media_organizer", "Recording title and track metadata, or source folder batch", "{}"),
+    (
+        "scene_transitions",
+        "Scene transition (second, shape, duration_seconds)",
+        r#"{"shape":"equal_power"}"#,
+    ),
+    (
+        "mixer_widgets",
+        "WAV gain, EQ and loudness measurement",
+        r#"{}"#,
+    ),
+    (
+        "motion_graphics",
+        "Timeline composition (timed layers, animation or template)",
+        "{}",
+    ),
+    (
+        "audio_restoration",
+        "Per-track audio restoration for video and WAV",
+        r#"{}"#,
+    ),
+    (
+        "render_queue",
+        "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
+        r#"{}"#,
+    ),
+];
+
+fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
+    entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
+    for (key, label, value, rule) in [
+        ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
+        ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),
+        (
+            "render.workers",
+            "Render workers",
+            std::thread::available_parallelism().map_or(1, |n| n.get() as i64),
+            Rule::Positive,
+        ),
+        (
+            "render.height",
+            "Output height (zero for source)",
+            0,
+            Rule::NonNegative,
+        ),
+        (
+            "render.bitrate_kbps",
+            "Video bitrate in kbps",
+            6000,
+            Rule::Positive,
+        ),
+        (
+            "srt.latency_ms",
+            "Transfer latency in milliseconds",
+            200,
+            Rule::Positive,
+        ),
+        ("srt.mtu", "Datagram bytes", 1400, Rule::Positive),
+        (
+            "srt.window_packets",
+            "Send window in packets",
+            256,
+            Rule::Positive,
+        ),
+        (
+            "srt.timeout_ms",
+            "Transfer timeout in milliseconds",
+            30000,
+            Rule::Positive,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, rule) in [
+        ("srt.passphrase_file", "Stream passphrase file", Rule::Text),
+        ("srt.bind", "Local socket address", Rule::Text),
+        ("srt.peer", "Remote socket address", Rule::Text),
+        (
+            "srt.role",
+            "Connection role",
+            Rule::Choice(&["", "caller", "listener", "rendezvous"]),
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    entries.push(descriptor(
+        "studio.track_page",
+        "Tracks per status page",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(256),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    for &(key, label, defaults) in OPERATIONS {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(defaults.into()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value) in [
+        (
+            "studio.audio_tracks",
+            "Mixer tracks (zero for automatic)",
+            0,
+        ),
+        (
+            "studio.playbook_listing",
+            "Playbooks per listing (zero for all)",
+            0,
+        ),
+        (
+            "studio.event_history",
+            "Retained events (zero for all)",
+            256,
+        ),
+        (
+            "studio.replay_min_seconds",
+            "Minimum replay seconds (zero for none)",
+            0,
+        ),
+        (
+            "studio.replay_max_seconds",
+            "Maximum replay seconds (zero for none)",
+            0,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(value),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ));
+    }
 }

@@ -572,8 +572,14 @@ impl Track {
             return slope;
         }
         for index_of_component in 0..count {
-            let from = self.keys[before].value.component(index_of_component).unwrap_or(0.0);
-            let to = self.keys[after].value.component(index_of_component).unwrap_or(from);
+            let from = self.keys[before]
+                .value
+                .component(index_of_component)
+                .unwrap_or(0.0);
+            let to = self.keys[after]
+                .value
+                .component(index_of_component)
+                .unwrap_or(from);
             slope[index_of_component] = (to - from) / span;
         }
         slope
@@ -819,13 +825,21 @@ impl PropertyTracks {
         if let Some(value) = self.anchor.as_ref().and_then(|track| track.value_at(time)) {
             transform.anchor = components(&value, 3);
         }
-        if let Some(value) = self.position.as_ref().and_then(|track| track.value_at(time)) {
+        if let Some(value) = self
+            .position
+            .as_ref()
+            .and_then(|track| track.value_at(time))
+        {
             transform.position = components(&value, 3);
         }
         if let Some(value) = self.scale.as_ref().and_then(|track| track.value_at(time)) {
             transform.scale = components(&value, 3);
         }
-        if let Some(value) = self.rotation.as_ref().and_then(|track| track.value_at(time)) {
+        if let Some(value) = self
+            .rotation
+            .as_ref()
+            .and_then(|track| track.value_at(time))
+        {
             transform.rotation = components(&value, 3);
         }
         if let Some(value) = self.opacity.as_ref().and_then(|track| track.value_at(time)) {
@@ -964,7 +978,12 @@ impl Matrix4 {
     /// The matrix that changes nothing.
     pub fn identity() -> Matrix4 {
         Matrix4 {
-            rows: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            rows: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
         }
     }
 
@@ -1158,7 +1177,10 @@ pub fn compose_affine(transform: &Transform) -> Matrix3 {
     let size = Matrix3::scaling(transform.scale[0], transform.scale[1]);
     let from_anchor = Matrix3::translation(-transform.anchor[0], -transform.anchor[1]);
     let to_place = Matrix3::translation(transform.position[0], transform.position[1]);
-    to_place.multiply(&turn).multiply(&size).multiply(&from_anchor)
+    to_place
+        .multiply(&turn)
+        .multiply(&size)
+        .multiply(&from_anchor)
 }
 
 /// The matrix that carries a transform in the space.
@@ -1176,7 +1198,10 @@ pub fn compose_matrix4(transform: &Transform) -> Matrix4 {
         -transform.anchor[2],
     ]);
     let to_place = Matrix4::translation(transform.position);
-    to_place.multiply(&turn).multiply(&size).multiply(&from_anchor)
+    to_place
+        .multiply(&turn)
+        .multiply(&size)
+        .multiply(&from_anchor)
 }
 
 /// The camera a composition is seen through.
@@ -1267,11 +1292,8 @@ pub fn source_to_canvas(
     let placed = compose_matrix4(transform).multiply(&to_middle);
     match perspective {
         None => {
-            let to_pixels = Matrix4::translation([
-                canvas_width as f64 / 2.0,
-                canvas_height as f64 / 2.0,
-                0.0,
-            ]);
+            let to_pixels =
+                Matrix4::translation([canvas_width as f64 / 2.0, canvas_height as f64 / 2.0, 0.0]);
             Ok(to_pixels.multiply(&placed))
         }
         Some(camera) => {
@@ -1487,7 +1509,11 @@ fn sample_bilinear(source: &Image16, x: f64, y: f64) -> [u16; 3] {
             value[channel] += f64::from(sample[channel]) * weight;
         }
     }
-    [to_sample(value[0]), to_sample(value[1]), to_sample(value[2])]
+    [
+        to_sample(value[0]),
+        to_sample(value[1]),
+        to_sample(value[2]),
+    ]
 }
 
 /// The colour of the source at the given place, taken from the sixteen samples
@@ -1511,7 +1537,11 @@ fn sample_bicubic(source: &Image16, x: f64, y: f64) -> [u16; 3] {
             }
         }
     }
-    [to_sample(value[0]), to_sample(value[1]), to_sample(value[2])]
+    [
+        to_sample(value[0]),
+        to_sample(value[1]),
+        to_sample(value[2]),
+    ]
 }
 
 /// The weights of the four samples around a place, for the smooth kernel.

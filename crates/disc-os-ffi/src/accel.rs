@@ -587,11 +587,6 @@ mod dxcore {
     /// The largest driver description the report reads.
     const MAX_DESCRIPTION_BYTES: usize = 4096;
 
-    #[link(name = "dxcore")]
-    extern "system" {
-        fn DXCoreCreateAdapterFactory(riid: *const Guid, ppv_factory: *mut *mut c_void) -> i32;
-    }
-
     /// The system's adapter factory.
     struct Factory {
         /// The factory interface pointer.
@@ -616,17 +611,22 @@ mod dxcore {
     unsafe fn release(object: *mut c_void) {
         // SAFETY: every interface here starts with the three IUnknown slots,
         // so Release sits at slot 2 of the vtable the object carries.
-        let vtable = *(object as *const *const c_void);
+        let vtable = *(object as *const *const *const c_void);
         let release: unsafe extern "system" fn(*mut c_void) -> u32 =
-            std::mem::transmute(*(vtable.add(2) as *const *const c_void));
+            std::mem::transmute(*vtable.add(2));
         release(object);
     }
 
     /// The system's adapter factory, when the system exposes one.
     fn adapter_factory() -> Option<Factory> {
+        // Keep discovery optional even when the host has no DXCore import library.
+        let export = crate::compute::adapters::factory_export().ok()?;
+        // SAFETY: the system module stays loaded and the export uses this factory ABI.
+        let create: unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32 =
+            unsafe { std::mem::transmute(export) };
         let mut factory: *mut c_void = ptr::null_mut();
         // SAFETY: the call writes the interface pointer the system returns.
-        let hr = unsafe { DXCoreCreateAdapterFactory(&FACTORY1, &mut factory) };
+        let hr = unsafe { create(&FACTORY1, &mut factory) };
         if hr >= 0 && !factory.is_null() {
             return Some(Factory {
                 pointer: factory,
@@ -635,7 +635,7 @@ mod dxcore {
         }
         let mut factory: *mut c_void = ptr::null_mut();
         // SAFETY: as above, for the factory without the workload list.
-        let hr = unsafe { DXCoreCreateAdapterFactory(&FACTORY, &mut factory) };
+        let hr = unsafe { create(&FACTORY, &mut factory) };
         if hr >= 0 && !factory.is_null() {
             return Some(Factory {
                 pointer: factory,

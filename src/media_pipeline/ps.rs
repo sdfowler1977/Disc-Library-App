@@ -69,6 +69,7 @@ pub struct PsDemuxer {
     sample_rate: u32,
     channels: u16,
     audio_filter: Option<u8>,
+    all_audio: bool,
     ac3_sync: AudioSync,
     probe_audio: Vec<u8>,
     sequence_tail: Vec<u8>,
@@ -115,6 +116,7 @@ impl PsDemuxer {
             sample_rate: 48_000,
             channels: 0,
             audio_filter: None,
+            all_audio: false,
             ac3_sync: AudioSync::Searching,
             probe_audio: Vec::new(),
             sequence_tail: Vec::new(),
@@ -131,6 +133,12 @@ impl PsDemuxer {
         self.audio_filter = Some(stream_id);
         self.ac3_sync = AudioSync::Searching;
         self.probe_audio.clear();
+        self
+    }
+
+    /// Return every audio stream with its stream identifier intact.
+    pub fn all_audio(mut self) -> Self {
+        self.all_audio = true;
         self
     }
 
@@ -336,10 +344,10 @@ impl PsDemuxer {
             if data.is_empty() {
                 continue;
             }
-            if kind == EsKind::Audio {
+            if kind == EsKind::Audio && !self.all_audio {
                 self.audio_filter.get_or_insert(audio_id);
             }
-            if matches!(substream, Some(0x80..=0x87))
+            if !self.all_audio && matches!(substream, Some(0x80..=0x87))
                 && !matches!(self.ac3_sync, AudioSync::Aligned)
             {
                 // Only the initial PES needs alignment. Once started, preserve
@@ -906,6 +914,15 @@ mod tests {
         next.extend_from_slice(&first[frame_len - 3..]);
         ps.extend(pes(0xBD, &next));
         std::fs::write(&path, ps).unwrap();
+
+        let mut all = PsDemuxer::open(&path).unwrap().all_audio();
+        let mut ids = Vec::new();
+        while let Some(chunk) = all.next_chunk().unwrap() {
+            if chunk.kind == EsKind::Audio && !ids.contains(&chunk.substream_id) {
+                ids.push(chunk.substream_id);
+            }
+        }
+        assert_eq!(ids, vec![Some(0x80), Some(0x81)]);
 
         let collect = |selected: Option<u8>| {
             let mut demux = PsDemuxer::open(&path).unwrap();

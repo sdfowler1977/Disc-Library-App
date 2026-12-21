@@ -4,7 +4,7 @@
 //! private, and the frame path that carries pictures between machines on a
 //! local network.
 //!
-//! Seven parts, each usable on its own:
+//! Eight parts, each usable on its own:
 //!
 //! 1. *Framing* — the data packet and the control packet, the sixteen-byte
 //!    header they share, and the bytes each control message carries.
@@ -23,6 +23,9 @@
 //!    cipher that wraps it and the counter mode that carries the payload.
 //! 7. *The frame path* — the frame packet a studio sends over a local
 //!    network, and the beacon that tells the other machines what it carries.
+//! 8. *The socket path* — the UDP socket that carries the handshake, the
+//!    packets, the acknowledgements and the loss reports between two
+//!    machines, and the end of a link that binds, connects and reads.
 //!
 //! # The header
 //!
@@ -54,6 +57,9 @@
 //! no ceiling of its own, holds no unsafe code and starts no program.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::ErrorKind;
+use std::net::{SocketAddr, UdpSocket};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -996,7 +1002,7 @@ impl TransportConfig {
 
     /// The time the peer may stay silent, in microseconds.
     pub fn peer_idle_timeout_us(&self) -> u64 {
-        self.peer_idle_timeout_ms * 1_000
+        self.peer_idle_timeout_ms.saturating_mul(1_000)
     }
 }
 
@@ -2156,6 +2162,7 @@ pub struct KeyMaterial {
     pub wrapped_secret: Vec<u8>,
     secret_key: [u8; 16],
     data_iv: [u8; 16],
+    mac_key: [u8; 16],
 }
 
 impl KeyMaterial {
@@ -2165,6 +2172,7 @@ impl KeyMaterial {
         let wrap_key = derive_key(config, 1)?;
         let wrap_iv = derive_key(config, 2)?;
         let data_iv = derive_key(config, 3)?;
+        let mac_key = derive_key(config, 4)?;
         let wrapped_secret = ctr_apply(&wrap_key, &wrap_iv, &secret_key)?;
         Ok(Self {
             salt: config.salt,
@@ -2172,6 +2180,7 @@ impl KeyMaterial {
             wrapped_secret,
             secret_key,
             data_iv,
+            mac_key,
         })
     }
 
@@ -2180,6 +2189,7 @@ impl KeyMaterial {
         let wrap_key = derive_key(config, 1)?;
         let wrap_iv = derive_key(config, 2)?;
         let data_iv = derive_key(config, 3)?;
+        let mac_key = derive_key(config, 4)?;
         let secret = ctr_apply(&wrap_key, &wrap_iv, wrapped_secret)?;
         if secret.len() != 16 {
             return Err("the wrapped key does not hold a session key".into());
@@ -2192,6 +2202,7 @@ impl KeyMaterial {
             wrapped_secret: wrapped_secret.to_vec(),
             secret_key,
             data_iv,
+            mac_key,
         })
     }
 
@@ -2212,6 +2223,26 @@ impl KeyMaterial {
     /// Take a payload back out from under the key.
     pub fn decrypt(&self, sequence: u32, payload: &[u8]) -> R<Vec<u8>> {
         ctr_apply(&self.secret_key, &self.counter(sequence), payload)
+    }
+
+    fn seal(&self, sequence: u32, plaintext: &[u8]) -> R<Vec<u8>> {
+        let mut ciphertext = self.encrypt(sequence, plaintext)?;
+        let mut input = sequence.to_be_bytes().to_vec();
+        input.extend_from_slice(&ciphertext);
+        ciphertext.extend_from_slice(&hmac_sha256(&self.mac_key, &input)[..16]);
+        Ok(ciphertext)
+    }
+
+    fn open(&self, sequence: u32, payload: &[u8]) -> R<Vec<u8>> {
+        if payload.len() < 16 { return Err("encrypted packet has no authentication tag".into()); }
+        let (ciphertext, tag) = payload.split_at(payload.len() - 16);
+        let mut input = sequence.to_be_bytes().to_vec();
+        input.extend_from_slice(ciphertext);
+        let expected = hmac_sha256(&self.mac_key, &input);
+        let mut difference = 0u8;
+        for (a, b) in tag.iter().zip(expected.iter()) { difference |= a ^ b; }
+        if difference != 0 { return Err("encrypted packet authentication failed".into()); }
+        self.decrypt(sequence, ciphertext)
     }
 }
 
@@ -3020,7 +3051,10 @@ impl Link {
     /// Split a message into packets and hand back the datagrams that carry
     /// them.
     pub fn send_message(&mut self, payload: &[u8], now_us: u64) -> R<Vec<Vec<u8>>> {
-        let max = self.config.max_payload_size().max(1);
+        let max = if self.key.is_some() {
+            self.config.max_payload_size().checked_sub(16).filter(|n| *n > 0)
+                .ok_or("datagram too small for authentication tag")?
+        } else { self.config.max_payload_size().max(1) };
         let message_number = self.next_message_number;
         self.next_message_number = self.next_message_number.wrapping_add(1);
         let chunks: Vec<&[u8]> = if payload.is_empty() {
@@ -3049,7 +3083,7 @@ impl Link {
             );
             if let Some(key) = &self.key {
                 packet.encrypted = true;
-                packet.payload = key.encrypt(sequence, chunk)?;
+                packet.payload = key.seal(sequence, chunk)?;
             }
             out.push(packet.encode());
         }
@@ -3082,11 +3116,14 @@ impl Link {
                 Ok(LinkEvent::Control(control.control_type))
             }
             Packet::Data(mut data) => {
+                if self.key.is_some() && !data.encrypted {
+                    return Err("unencrypted packet on protected link".into());
+                }
                 if data.encrypted {
                     let Some(key) = &self.key else {
                         return Err("the packet is encrypted and the link holds no key".into());
                     };
-                    data.payload = key.decrypt(data.sequence, &data.payload)?;
+                    data.payload = key.open(data.sequence, &data.payload)?;
                 }
                 let received = ReceivedPacket {
                     sequence: data.sequence,
@@ -3177,7 +3214,7 @@ impl Link {
         packet.retransmission = sent.sends.saturating_sub(1).min(7) as u8;
         if let Some(key) = &self.key {
             packet.encrypted = true;
-            packet.payload = key.encrypt(sent.sequence, &sent.payload)?;
+            packet.payload = key.seal(sent.sequence, &sent.payload)?;
         }
         Ok(packet)
     }
@@ -3198,5 +3235,443 @@ impl Link {
         packet.payload = info.encode();
         packet
     }
+}
+
+// ---------------------------------------------------------------------------
+// The socket path
+// ---------------------------------------------------------------------------
+
+/// What one end of a socket link needs before it opens the link.
+///
+/// The options carry what the socket cannot work out for itself: the side
+/// this end takes in the handshake, the address the socket binds to, the
+/// address of the peer when the peer is known before the link opens, the
+/// number that names the socket, the cookie this end holds, and the key the
+/// feed is protected with.
+pub struct SocketOptions {
+    /// The side this end takes in the handshake.
+    pub role: PeerRole,
+    /// The address the socket binds to.
+    pub local: SocketAddr,
+    /// The address of the peer, when the peer is known before the link opens.
+    pub peer: Option<SocketAddr>,
+    /// The number that names this socket.
+    pub socket_id: u32,
+    /// The cookie this end holds for its peer.
+    pub cookie: u32,
+    /// The key the feed is protected with.
+    pub key: Option<KeyMaterial>,
+}
+
+impl SocketOptions {
+    /// The options of one end of a link.
+    pub fn new(role: PeerRole, local: SocketAddr, socket_id: u32, cookie: u32) -> Self {
+        Self {
+            role,
+            local,
+            peer: None,
+            socket_id,
+            cookie,
+            key: None,
+        }
+    }
+
+    /// The options of one end of a link that opens to a peer whose address is
+    /// already known.
+    pub fn with_peer(mut self, peer: SocketAddr) -> Self {
+        self.peer = Some(peer);
+        self
+    }
+
+    /// The options of one end of a link whose feed is protected.
+    pub fn with_key(mut self, key: KeyMaterial) -> Self {
+        self.key = Some(key);
+        self
+    }
+}
+
+/// One end of a link that runs over a real UDP socket.
+///
+/// The socket carries what the link hands it: the handshake that opens the
+/// link, the packets that carry the feed, the acknowledgements that close
+/// the send window and the loss reports that ask for a missing packet
+/// again. The link itself is unchanged: it still decides what every
+/// datagram means, and the socket only moves the bytes.
+///
+/// The socket applies no ceiling of its own. The datagram size, the latency,
+/// the idle timeout, the send window and the handshake timeout all come from
+/// the caller, and the socket carries as many datagrams as the caller asks
+/// for.
+pub struct SocketLink {
+    socket: UdpSocket,
+    peer: Option<SocketAddr>,
+    socket_connected: bool,
+    link: Link,
+    handshake: HandshakeMachine,
+    established: bool,
+    datagrams_sent: u64,
+    datagrams_received: u64,
+    bytes_sent: u64,
+    bytes_received: u64,
+    discarded: u64,
+}
+
+impl SocketLink {
+    /// Prove both peers hold the same passphrase, then activate authenticated
+    /// encryption. Both peers call this immediately after the socket handshake.
+    pub fn negotiate_passphrase(&mut self, passphrase: &str, timeout: Duration) -> R<()> {
+        if !self.established { return Err("handshake has not completed".into()); }
+        if passphrase.is_empty() { return Err("passphrase is empty".into()); }
+        let mut local = [0u8; 16];
+        getrandom::fill(&mut local).map_err(|e| format!("random nonce: {e}"))?;
+        let deadline = Instant::now().checked_add(timeout).ok_or("timeout is too large")?;
+        self.send_message(&[b'N'].into_iter().chain(local).collect::<Vec<_>>())?;
+        let peer = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return Err("passphrase negotiation timed out".into()); }
+            if let Some(message) = self.receive(left.min(Duration::from_millis(20)))?
+                .into_iter().find(|m| m.payload.len() == 17 && m.payload[0] == b'N') {
+                let mut nonce = [0u8; 16]; nonce.copy_from_slice(&message.payload[1..]);
+                break nonce;
+            }
+        };
+        if local == peer { return Err("peer nonce repeats local nonce".into()); }
+        let mut salt_input = Vec::from(if local < peer { local } else { peer });
+        salt_input.extend_from_slice(if local < peer { &peer } else { &local });
+        let digest = Sha256::digest(&salt_input);
+        let mut salt = [0u8; 16]; salt.copy_from_slice(&digest[..16]);
+        let config = EncryptionConfig::new(passphrase, salt, 100_000)?;
+        let proof_key = derive_key(&config, 5)?;
+        let mut own_input = Vec::from(local); own_input.extend_from_slice(&peer);
+        let own_proof = hmac_sha256(&proof_key, &own_input);
+        self.send_message(&[b'P'].into_iter().chain(own_proof).collect::<Vec<_>>())?;
+        let mut peer_input = Vec::from(peer); peer_input.extend_from_slice(&local);
+        let expected = hmac_sha256(&proof_key, &peer_input);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return Err("passphrase proof timed out".into()); }
+            for message in self.receive(left.min(Duration::from_millis(20)))? {
+                if message.payload.first() == Some(&b'P') {
+                    if message.payload.len() != 33 { return Err("invalid passphrase proof".into()); }
+                    let mut diff = 0u8;
+                    for (a,b) in message.payload[1..].iter().zip(expected) { diff |= a ^ b; }
+                    if diff != 0 { return Err("passphrase proof failed".into()); }
+                    self.link.key = Some(KeyMaterial::establish(&config)?);
+                    return Ok(());
+                }
+            }
+        }
+    }
+    /// Open a socket that waits for the peer to open the link.
+    ///
+    /// The socket binds to the address the options name and learns the
+    /// address of the peer from the first datagram the peer sends.
+    pub fn bind(options: SocketOptions, config: TransportConfig) -> R<Self> {
+        Self::open(options, config, false)
+    }
+
+    /// Open a socket that opens the link to a peer whose address is known.
+    ///
+    /// The socket binds to the address the options name and connects to the
+    /// address of the peer, so that only that peer reaches it.
+    pub fn connect(options: SocketOptions, config: TransportConfig) -> R<Self> {
+        Self::open(options, config, true)
+    }
+
+    fn open(options: SocketOptions, config: TransportConfig, connect: bool) -> R<Self> {
+        let socket = UdpSocket::bind(options.local)
+            .map_err(|error| format!("bind the socket {}: {error}", options.local))?;
+        let mut peer = options.peer;
+        let socket_connected = if connect {
+            let address = peer.ok_or_else(|| {
+                "the socket link to open carries no address for the peer".to_string()
+            })?;
+            socket
+                .connect(address)
+                .map_err(|error| format!("connect the socket to {address}: {error}"))?;
+            peer = Some(address);
+            true
+        } else {
+            false
+        };
+        let mtu = u16::try_from(config.mtu).map_err(|_| "MTU exceeds handshake field")?;
+        let window = u32::try_from(config.send_window_packets).map_err(|_| "window exceeds handshake field")?;
+        let handshake = HandshakeMachine::new(
+            options.role,
+            options.socket_id,
+            options.cookie,
+            mtu,
+            window,
+            0,
+            config.handshake_timeout_ms.saturating_mul(1_000),
+        );
+        let link = Link::new(config, options.key, now_us())?;
+        Ok(Self {
+            socket,
+            peer,
+            socket_connected,
+            link,
+            handshake,
+            established: false,
+            datagrams_sent: 0,
+            datagrams_received: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            discarded: 0,
+        })
+    }
+
+    /// The address the socket is bound to.
+    pub fn local_addr(&self) -> R<SocketAddr> {
+        self.socket
+            .local_addr()
+            .map_err(|error| format!("read the address of the socket: {error}"))
+    }
+
+    /// The address of the peer, when the peer is known.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.peer
+    }
+
+    /// Tell the socket the address of the peer.
+    ///
+    /// The rendezvous role is the case this serves: both ends bind their own
+    /// socket and learn the address of the other from somewhere else, the
+    /// beacon of the frame path for instance, and each then answers the
+    /// other at that address.
+    pub fn set_peer(&mut self, peer: SocketAddr) {
+        self.peer = Some(peer);
+    }
+
+    /// Whether the handshake has finished and the link carries the feed.
+    pub fn established(&self) -> bool {
+        self.established
+    }
+
+    /// The link the socket carries.
+    pub fn link(&self) -> &Link {
+        &self.link
+    }
+
+    /// The number of datagrams the socket has sent.
+    pub fn datagrams_sent(&self) -> u64 {
+        self.datagrams_sent
+    }
+
+    /// The number of datagrams the socket has taken in.
+    pub fn datagrams_received(&self) -> u64 {
+        self.datagrams_received
+    }
+
+    /// The number of bytes the socket has sent.
+    pub fn bytes_sent(&self) -> u64 {
+        self.bytes_sent
+    }
+
+    /// The number of bytes the socket has taken in.
+    pub fn bytes_received(&self) -> u64 {
+        self.bytes_received
+    }
+
+    /// The number of datagrams that carried nothing this end could read.
+    pub fn discarded_datagrams(&self) -> u64 {
+        self.discarded
+    }
+
+    /// Run the handshake over the socket until the peer is known.
+    ///
+    /// The handshake sends the opening question, answers the question of the
+    /// peer, and waits for the answer that carries this end's own cookie
+    /// back. The wait is bounded by the timeout the caller states; a peer
+    /// that stays silent past it leaves the link closed and the reason is
+    /// returned.
+    pub fn handshake(&mut self, timeout: Duration) -> R<HandshakePeer> {
+        let deadline = Instant::now() + timeout;
+        let mut action = self.handshake.start(now_us());
+        let mut pending = None;
+        loop {
+            match &action {
+                HandshakeAction::Send(packet) => {
+                    let encoded = packet.encode();
+                    self.transmit(&encoded)?;
+                    pending = Some(encoded);
+                }
+                HandshakeAction::Connected { peer, reply } => {
+                    if let Some(reply) = reply {
+                        self.transmit(&reply.encode())?;
+                    }
+                    self.established = true;
+                    return Ok(peer.clone());
+                }
+                HandshakeAction::Failed(reason) => return Err(reason.clone()),
+                HandshakeAction::Wait => {}
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("the peer did not open the link in time".into());
+            }
+            self.socket
+                .set_read_timeout(Some(remaining.min(Duration::from_millis(100))))
+                .map_err(|error| format!("set the read timeout of the socket: {error}"))?;
+            let mut buffer = [0u8; 65_536];
+            match self.socket.recv_from(&mut buffer) {
+                Ok((read, from)) => {
+                    self.datagrams_received += 1;
+                    self.bytes_received += read as u64;
+                    if self.peer.is_some_and(|peer| peer != from) {
+                        self.discarded += 1;
+                        continue;
+                    }
+                    if self.peer.is_none() {
+                        self.peer = Some(from);
+                    }
+                    match Packet::decode(&buffer[..read]) {
+                        Ok(Packet::Control(control)) => {
+                            action = self.handshake.on_packet(&control, now_us());
+                        }
+                        Ok(Packet::Data(_)) => {
+                            // The peer carried feed before the handshake
+                            // finished; the packet is not this module's
+                            // to place, so it goes no further.
+                            self.discarded += 1;
+                        }
+                        Err(_) => self.discarded += 1,
+                    }
+                }
+                Err(error) if wait_expired(&error) || error.kind() == ErrorKind::ConnectionRefused => {
+                    action = self.handshake.on_timer(now_us());
+                    if matches!(action, HandshakeAction::Wait) {
+                        if let Some(bytes) = &pending {
+                            self.transmit(&bytes.clone())?;
+                        }
+                    }
+                }
+                Err(error) => return Err(format!("read from the socket: {error}")),
+            }
+        }
+    }
+
+    /// Send a message over the socket.
+    ///
+    /// The message is split into packets and every datagram that carries one
+    /// of them goes out. The number of datagrams sent is returned.
+    pub fn send_message(&mut self, payload: &[u8]) -> R<usize> {
+        let datagrams = self.link.send_message(payload, now_us())?;
+        let count = datagrams.len();
+        for datagram in &datagrams {
+            self.transmit(datagram)?;
+        }
+        Ok(count)
+    }
+
+    /// Read from the socket until the time is up, and hand back the messages
+    /// that came whole.
+    ///
+    /// Every datagram that arrives is taken in by the link, and the
+    /// acknowledgements and the loss reports the link wants to send go out as
+    /// they are produced. The wait ends when the timeout the caller states
+    /// has passed; the messages that arrived before then are returned.
+    pub fn receive(&mut self, timeout: Duration) -> R<Vec<ReassembledMessage>> {
+        let deadline = Instant::now() + timeout;
+        let mut messages = Vec::new();
+        loop {
+            self.flush()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            self.socket
+                .set_read_timeout(Some(remaining.min(self.read_slice())))
+                .map_err(|error| format!("set the read timeout of the socket: {error}"))?;
+            let mut buffer = [0u8; 65_536];
+            match self.socket.recv_from(&mut buffer) {
+                Ok((read, from)) => {
+                    self.datagrams_received += 1;
+                    self.bytes_received += read as u64;
+                    if self.peer.is_some_and(|peer| peer != from) {
+                        self.discarded += 1;
+                        continue;
+                    }
+                    if self.peer.is_none() {
+                        self.peer = Some(from);
+                    }
+                    match self.link.on_datagram(&buffer[..read], now_us()) {
+                        Ok(LinkEvent::Data(whole)) => messages.extend(whole),
+                        Ok(LinkEvent::Control(_)) => {}
+                        // A datagram the link cannot read is counted and
+                        // dropped: a stray packet on the port must not stop
+                        // the feed.
+                        Err(_) => self.discarded += 1,
+                    }
+                }
+                Err(error) if wait_expired(&error) => {}
+                Err(error) => return Err(format!("read from the socket: {error}")),
+            }
+        }
+        self.flush()?;
+        Ok(messages)
+    }
+
+    /// Send the datagrams the link wants to send now: the packets that go
+    /// again, the acknowledgements and the loss reports. The number of
+    /// datagrams sent is returned.
+    pub fn flush(&mut self) -> R<usize> {
+        let datagrams = self.link.poll(now_us());
+        let count = datagrams.len();
+        for datagram in &datagrams {
+            self.transmit(datagram)?;
+        }
+        Ok(count)
+    }
+
+    /// Give up on the packets that have waited longer than the latency of the
+    /// link, and hand back the runs that were dropped.
+    ///
+    /// The socket path does not drop a late packet on its own: the consumer
+    /// decides when a missing packet has waited long enough to be given up
+    /// on.
+    pub fn expire(&mut self, now_us: u64) -> Vec<SequenceRange> {
+        self.link.expire(now_us)
+    }
+
+    /// Whether the peer has said nothing for longer than the idle timeout.
+    pub fn peer_is_idle(&self) -> bool {
+        self.link.peer_is_idle(now_us())
+    }
+
+    /// Send one datagram to the peer.
+    fn transmit(&mut self, bytes: &[u8]) -> R<()> {
+        let sent = match self.peer {
+            Some(address) if !self.socket_connected => self.socket.send_to(bytes, address),
+            _ => self.socket.send(bytes),
+        };
+        let sent = sent.map_err(|error| format!("send a datagram to the peer: {error}"))?;
+        self.datagrams_sent += 1;
+        self.bytes_sent += sent as u64;
+        Ok(())
+    }
+
+    /// The time one wait for a datagram may last.
+    ///
+    /// The wait is the shorter of the time the caller allows and the time a
+    /// packet waits before it is sent again, so that a packet that is due
+    /// goes out on time even while the peer stays silent.
+    fn read_slice(&self) -> Duration {
+        Duration::from_millis(self.link.config().retransmit_after_ms.max(1))
+    }
+}
+
+/// The clock of the machine, in microseconds.
+fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
+/// Whether the error says the wait ran out rather than that the socket
+/// failed.
+fn wait_expired(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 

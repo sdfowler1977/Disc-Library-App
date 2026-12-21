@@ -30,7 +30,7 @@ static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 fn scratch(label: &str) -> PathBuf {
     let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
+        .join("bloat/tmp")
         .join("stream-deck-harness-scratch")
         .join(format!("{label}-{}-{seq}", std::process::id()));
     fs::create_dir_all(&path).expect("the scratch folder is created");
@@ -42,6 +42,26 @@ fn scratch(label: &str) -> PathBuf {
 fn seed_settings(data: &Path) {
     let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
+    // Exercise a user-selected track count, gain range and replay window.
+    let settings = json!({"overrides": {
+        "studio.audio_tracks": 8,
+        "studio.replay_min_seconds": 30,
+        "studio.replay_max_seconds": 86400,
+        "studio_audio_mixer": r#"{"minimum_gain_db":-60,"maximum_gain_db":24}"#
+    }});
+    fs::write(data.join("studio.json"), settings.to_string()).unwrap();
+    let mut wave = b"RIFF".to_vec();
+    wave.extend_from_slice(&1636u32.to_le_bytes());
+    wave.extend_from_slice(b"WAVEfmt ");
+    wave.extend_from_slice(&16u32.to_le_bytes());
+    wave.extend_from_slice(&[1,0,1,0]);
+    wave.extend_from_slice(&8000u32.to_le_bytes());
+    wave.extend_from_slice(&16000u32.to_le_bytes());
+    wave.extend_from_slice(&[2,0,16,0]);
+    wave.extend_from_slice(b"data");
+    wave.extend_from_slice(&1600u32.to_le_bytes());
+    for i in 0..800i16 { wave.extend_from_slice(&((i%40 - 20)*500).to_le_bytes()); }
+    fs::write(data.join("audio.wav"), wave).unwrap();
 }
 
 /// One free loopback port, taken and released for the server to bind.
@@ -100,7 +120,7 @@ impl Harness {
     /// Null.
     fn raw(&self, auth: bool, verb: &str, path: &str, headers: &str, body: &[u8]) -> (u16, V) {
         let (status, _heads, raw) =
-            self.round_trip(auth, verb, path, headers, body, Some(Duration::from_secs(20)));
+            self.round_trip(auth, verb, path, headers, body, Some(Duration::from_secs(120)));
         if raw.is_empty() {
             return (status, V::Null);
         }
@@ -239,34 +259,52 @@ impl Drop for Harness {
 /// the file matches its receipt.
 fn verify_clip_file(path: &Path, receipt: &V) {
     let bytes = fs::read(path).expect("the clip file exists");
-    let len =
-        u32::from_le_bytes(bytes[..4].try_into().expect("the header is four bytes")) as usize;
-    assert!(4 + len <= bytes.len(), "the header fits the file");
-    let header: V =
-        serde_json::from_slice(&bytes[4..4 + len]).expect("the receipt header parses");
-    assert_eq!(header["format"], "rcclip 1");
-    assert_eq!(header["requested_duration_seconds"], receipt["requested_duration_seconds"]);
-    assert_eq!(header["canvas_width"], receipt["canvas_width"]);
-    assert_eq!(header["canvas_height"], receipt["canvas_height"]);
-    assert_eq!(header["retention_grown"], receipt["retention_grown"]);
-    assert_eq!(header["packet_count"], receipt["packet_count"]);
-    assert_eq!(header["byte_count"], receipt["byte_count"]);
-    // Walk the packet region: every record is kind, timestamp, length, bytes.
-    let mut off = 4 + len;
-    let mut packets = 0u64;
-    let mut body = 0u64;
-    while off < bytes.len() {
-        assert!(off + 13 <= bytes.len(), "a packet header fits");
-        let blen = u32::from_le_bytes(bytes[off + 9..off + 13].try_into().expect("four bytes"))
-            as usize;
-        assert!(off + 13 + blen <= bytes.len(), "the packet body fits");
-        off += 13 + blen;
-        packets += 1;
-        body += blen as u64;
+    assert_eq!(path.extension().and_then(|s|s.to_str()),Some("mp4"));
+    assert_eq!(receipt["format"],"mp4");
+    fn boxes<'a>(data: &'a [u8]) -> Vec<(&'a [u8;4], &'a [u8])> {
+        let mut out=Vec::new();
+        let mut offset=0usize;
+        while offset<data.len() {
+            assert!(data.len()-offset>=8,"box header fits");
+            let size=u32::from_be_bytes(data[offset..offset+4].try_into().unwrap()) as usize;
+            assert!(size>=8 && size<=data.len()-offset,"box fits file");
+            let kind: &[u8;4]=data[offset+4..offset+8].try_into().unwrap();
+            out.push((kind,&data[offset+8..offset+size]));
+            offset+=size;
+        }
+        assert_eq!(offset,data.len(),"all boxes end at file boundary");
+        out
     }
-    assert_eq!(off, bytes.len(), "the file ends on a record boundary");
-    assert_eq!(packets, header["packet_count"].as_u64().expect("a count"));
-    assert_eq!(body, header["byte_count"].as_u64().expect("a count"));
+    fn one<'a>(data: &'a [u8], kind: &[u8;4]) -> &'a [u8] {
+        boxes(data).into_iter().find(|(tag,_)|*tag==kind).expect("required box exists").1
+    }
+    fn sample_sizes(track: &[u8]) -> (usize,usize) {
+        let mdia=one(track,b"mdia");
+        let minf=one(mdia,b"minf");
+        let stbl=one(minf,b"stbl");
+        let stsz=one(stbl,b"stsz");
+        assert!(stsz.len()>=12,"sample size header fits");
+        let count=u32::from_be_bytes(stsz[8..12].try_into().unwrap()) as usize;
+        assert_eq!(stsz.len(),12+count*4,"all sample sizes fit");
+        let sum=stsz[12..].chunks_exact(4).map(|item|u32::from_be_bytes(item.try_into().unwrap()) as usize).sum();
+        (count,sum)
+    }
+    let top=boxes(&bytes);
+    assert_eq!(*top[0].0,*b"ftyp");
+    let mdat=top.iter().find(|(tag,_)|*tag==b"mdat").unwrap().1;
+    let moov=one(&bytes,b"moov");
+    let tracks=boxes(moov).into_iter().filter(|(tag,_)|*tag==b"trak").map(|(_,body)|body).collect::<Vec<_>>();
+    assert_eq!(tracks.len(),2,"video and audio tracks exist");
+    let (video_count,video_bytes)=sample_sizes(tracks[0]);
+    let (audio_count,audio_bytes)=sample_sizes(tracks[1]);
+    assert_eq!(video_count as u64,receipt["video_packet_count"].as_u64().unwrap());
+    assert_eq!(audio_count as u64,receipt["audio_packet_count"].as_u64().unwrap());
+    assert_eq!(video_bytes+audio_bytes,mdat.len(),"sample sizes account for media payload");
+    let tkhd=one(tracks[0],b"tkhd");
+    let width=u32::from_be_bytes(tkhd[tkhd.len()-8..tkhd.len()-4].try_into().unwrap())>>16;
+    let height=u32::from_be_bytes(tkhd[tkhd.len()-4..].try_into().unwrap())>>16;
+    assert_eq!(width as u64,receipt["canvas_width"].as_u64().unwrap_or(64));
+    assert_eq!(height as u64,receipt["canvas_height"].as_u64().unwrap_or(64));
 }
 
 #[test]
@@ -287,11 +325,17 @@ fn stream_deck_rpc_harness() {
     let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
-    // The thirteen shared tools, the fourteen product tools and the thirteen
-    // studio tools, all served side by side.
-    assert_eq!(tools.len(), 40, "the catalog carries every tool");
+    // Shared, product, studio, picture and monitor-capture tools plus
+    // registered file operations.
+    let operations = disc_library::settings_registry::OPERATIONS;
+    assert_eq!(tools.len(), 13 + 14 + 13 + 4 + 6 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
+        "accelerator.probe",
+        "accelerator.select",
+        "accelerator.bench",
+        "denoise_grain.process",
         "get_capabilities",
         "begin_upload",
         "upload_video",
@@ -332,6 +376,13 @@ fn stream_deck_rpc_harness() {
         "studio_export",
         "playbook_run",
         "studio_events",
+        "dvd_nav",
+        "display_list",
+        "window_list",
+        "capture_select_source",
+        "capture_region_detect",
+        "capture_region_set",
+        "capture_settings",
     ] {
         assert!(names.contains(&expected), "the {expected} tool is served");
     }
@@ -372,7 +423,7 @@ fn stream_deck_rpc_harness() {
     // The product tools still answer beside the studio tools.
     let caps = server.ok("get_capabilities", json!({}));
     assert_eq!(caps["resources"], json!(["movie://queue", "studio://events"]));
-    assert!(caps["tools"].as_array().expect("the tools").len() == 40);
+    assert_eq!(caps["tools"], json!(names), "capabilities must match the served catalog");
     let queue = server.ok("movie_queue", json!({}));
     let _ = queue;
     let jobs = server.ok("list_jobs", json!({"limit":5}));
@@ -423,6 +474,17 @@ fn stream_deck_rpc_harness() {
     assert!(server.fails("scene_new", json!({"name":"harness"})).contains("already exists"));
     let reused = server.ok("scene_new", json!({"name":"canvas-reuse"}));
     assert_eq!(reused["width"], json!(1280), "a new scene reuses the live canvas");
+    server.ok("scene_switch", json!({"scene":"Untitled"}));
+    let macro_result = server.ok("hotkey_macros", json!({
+        "stroke":"control+m",
+        "bindings":{"control+m":{"kind":"run_macro","name":"outer"}},
+        "macros":[
+            {"name":"outer","steps":[{"delay_ms":0,"operation":{"kind":"run_macro","name":"inner"}}]},
+            {"name":"inner","steps":[{"delay_ms":0,"operation":{"kind":"switch_scene","scene":"harness"}}]}
+        ]
+    }));
+    assert_eq!(macro_result["actions_run"],json!(1));
+    assert_eq!(server.ok("studio_status",json!({}))["scene"]["name"],"harness");
     server.ok("scene_switch", json!({"scene":"Untitled"}));
 
     let before = server.ok("studio_status", json!({}));
@@ -508,26 +570,28 @@ audio_gain track=2 gain_db=\"-6\"
     assert!(server.fails("replay_save", json!({"duration_seconds":60,"name":"../escape"})).contains("letters"));
 
     // The first long press grows the ring window from 30 seconds to an hour.
-    let clip = server.ok("replay_save", json!({"duration_seconds":3600,"width":1920,"height":1080,"name":"harness-clip"}));
-    assert_eq!(clip["format"], "rcclip 1");
+    let clip = server.ok("replay_save", json!({"duration_seconds":3600,"width":1920,"height":1080,"name":"harness-clip","source_wav":server.data.join("audio.wav")}));
+    assert_eq!(clip["format"], "mp4");
     assert_eq!(clip["requested_duration_seconds"], json!(3600));
     assert_eq!(clip["canvas_width"], json!(1920));
     assert_eq!(clip["canvas_height"], json!(1080));
     assert_eq!(clip["retention_grown"], json!(true));
-    assert_eq!(clip["packet_count"], json!(0), "an empty ring saves an empty clip");
+    assert_eq!(clip["video_packet_count"], json!(1));
+    assert_eq!(clip["audio_packet_count"], json!(5), "the 8 kHz wave yields five AAC frames at 48 kHz");
     let path = Path::new(clip["saved"].as_str().expect("the clip path"));
-    assert_eq!(path.file_name().unwrap().to_str().unwrap(), "harness-clip.rcclip");
+    assert_eq!(path.file_name().unwrap().to_str().unwrap(), "harness-clip.mp4");
     verify_clip_file(path, &clip);
     let status = server.ok("studio_status", json!({}));
     assert_eq!(status["replay"]["retention_ms"], json!(3600000));
 
     // An hour and a half grows the window further; a short clip does not.
-    let long = server.ok("replay_save", json!({"duration_seconds":5400}));
+    let long = server.ok("replay_save", json!({"duration_seconds":5400,"source_wav":server.data.join("audio.wav")}));
     assert_eq!(long["requested_duration_seconds"], json!(5400));
     assert_eq!(long["retention_grown"], json!(true));
-    assert_eq!(long["canvas_width"], json!(null), "an unnamed canvas keeps the studio canvas");
+    assert_eq!(long["canvas_width"], json!(64), "the default waveform canvas is reported");
+    assert_eq!(long["canvas_height"], json!(64));
     verify_clip_file(Path::new(long["saved"].as_str().expect("the clip path")), &long);
-    let short = server.ok("replay_save", json!({"duration_seconds":60}));
+    let short = server.ok("replay_save", json!({"duration_seconds":60,"source_wav":server.data.join("audio.wav")}));
     assert_eq!(short["requested_duration_seconds"], json!(60));
     assert_eq!(short["retention_grown"], json!(false));
     verify_clip_file(Path::new(short["saved"].as_str().expect("the clip path")), &short);

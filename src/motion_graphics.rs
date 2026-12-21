@@ -398,7 +398,9 @@ pub struct Path {
 impl Path {
     /// The empty shape.
     pub fn empty() -> Path {
-        Path { contours: Vec::new() }
+        Path {
+            contours: Vec::new(),
+        }
     }
 
     /// The shape of the given lines.
@@ -489,8 +491,7 @@ impl Path {
         let segments = arc_segments(std::f64::consts::PI * 2.0, radius, tolerance);
         let mut points = Vec::with_capacity(segments);
         for index in 0..segments {
-            let angle =
-                std::f64::consts::PI * 2.0 * (index as f64) / (segments as f64);
+            let angle = std::f64::consts::PI * 2.0 * (index as f64) / (segments as f64);
             points.push(Point::new(
                 center.x + radii.x * angle.cos(),
                 center.y + radii.y * angle.sin(),
@@ -722,9 +723,7 @@ fn rasterize_path(path: &Path, width: u32, height: u32, rule: FillRule) -> Raste
             .filter(|level| *level > band_top && *level < band_bottom)
             .collect();
         cuts.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
-        cuts.dedup_by(|left, right| {
-            (*left - *right).abs() <= level_slack(left.max(*right))
-        });
+        cuts.dedup_by(|left, right| (*left - *right).abs() <= level_slack(left.max(*right)));
 
         let mut piece_top = band_top;
         for piece_bottom in cuts.iter().copied().chain(std::iter::once(band_bottom)) {
@@ -732,11 +731,7 @@ fn rasterize_path(path: &Path, width: u32, height: u32, rule: FillRule) -> Raste
             let slack = level_slack(piece_top.max(piece_bottom));
             for edge in &edges {
                 if edge.y_top <= piece_top + slack && edge.y_bottom >= piece_bottom - slack {
-                    crossings.push((
-                        edge.x_at(piece_top),
-                        edge.x_at(piece_bottom),
-                        edge.winding,
-                    ));
+                    crossings.push((edge.x_at(piece_top), edge.x_at(piece_bottom), edge.winding));
                 }
             }
             if crossings.len() >= 2 {
@@ -744,7 +739,11 @@ fn rasterize_path(path: &Path, width: u32, height: u32, rule: FillRule) -> Raste
                     left.0
                         .partial_cmp(&right.0)
                         .unwrap_or(std::cmp::Ordering::Equal)
-                        .then(left.1.partial_cmp(&right.1).unwrap_or(std::cmp::Ordering::Equal))
+                        .then(
+                            left.1
+                                .partial_cmp(&right.1)
+                                .unwrap_or(std::cmp::Ordering::Equal),
+                        )
                 });
                 let height = piece_bottom - piece_top;
                 let mut winding = 0i32;
@@ -758,13 +757,9 @@ fn rasterize_path(path: &Path, width: u32, height: u32, rule: FillRule) -> Raste
                         continue;
                     }
                     let (left_top, left_bottom) = (crossings[index].0, crossings[index].1);
-                    let (right_top, right_bottom) = (crossings[index + 1].0, crossings[index + 1].1);
-                    let reach = [
-                        left_top,
-                        left_bottom,
-                        right_top,
-                        right_bottom,
-                    ];
+                    let (right_top, right_bottom) =
+                        (crossings[index + 1].0, crossings[index + 1].1);
+                    let reach = [left_top, left_bottom, right_top, right_bottom];
                     let lowest = reach.iter().copied().fold(f64::MAX, f64::min);
                     let highest = reach.iter().copied().fold(f64::MIN, f64::max);
                     let first = (lowest.floor() as i64).max(i64::from(x0));
@@ -779,8 +774,8 @@ fn rasterize_path(path: &Path, width: u32, height: u32, rule: FillRule) -> Raste
                             column as f64,
                         );
                         let row_index = row - y0;
-                        let index =
-                            row_index as usize * raster_width as usize + (column as u32 - x0) as usize;
+                        let index = row_index as usize * raster_width as usize
+                            + (column as u32 - x0) as usize;
                         raster.values[index] += area;
                     }
                 }
@@ -1046,12 +1041,18 @@ fn cubic_is_flat(
     if length <= f64::EPSILON {
         // The ends are together: the curve is flat when its control points
         // are close to them.
-        let first = (control_a.x - start.x).abs().max((control_a.y - start.y).abs());
-        let second = (control_b.x - start.x).abs().max((control_b.y - start.y).abs());
+        let first = (control_a.x - start.x)
+            .abs()
+            .max((control_a.y - start.y).abs());
+        let second = (control_b.x - start.x)
+            .abs()
+            .max((control_b.y - start.y).abs());
         return first.max(second) <= flatness;
     }
-    let first = ((control_a.x - start.x) * chord_y - (control_a.y - start.y) * chord_x).abs() / length;
-    let second = ((control_b.x - start.x) * chord_y - (control_b.y - start.y) * chord_x).abs() / length;
+    let first =
+        ((control_a.x - start.x) * chord_y - (control_a.y - start.y) * chord_x).abs() / length;
+    let second =
+        ((control_b.x - start.x) * chord_y - (control_b.y - start.y) * chord_x).abs() / length;
     first.max(second) <= flatness
 }
 
@@ -1309,15 +1310,20 @@ impl RenderOptions {
     pub fn new(flatness: f64, tolerance: f64) -> R<RenderOptions> {
         if !(flatness > 0.0) {
             return Err(
-                "motion_graphics: the flatness a curve is cut to must be greater than zero".to_string(),
+                "motion_graphics: the flatness a curve is cut to must be greater than zero"
+                    .to_string(),
             );
         }
         if !(tolerance > 0.0) {
             return Err(
-                "motion_graphics: the tolerance an arc is drawn to must be greater than zero".to_string(),
+                "motion_graphics: the tolerance an arc is drawn to must be greater than zero"
+                    .to_string(),
             );
         }
-        Ok(RenderOptions { flatness, tolerance })
+        Ok(RenderOptions {
+            flatness,
+            tolerance,
+        })
     }
 }
 
@@ -1433,14 +1439,24 @@ impl<'a> Painter<'a> {
                     continue;
                 }
                 let source = Pixel::from_color_scaled(shadow.color, coverage);
-                self.surface
-                    .blend((x0 + column as i64) as u32, (y0 + row as i64) as u32, source);
+                self.surface.blend(
+                    (x0 + column as i64) as u32,
+                    (y0 + row as i64) as u32,
+                    source,
+                );
             }
         }
     }
 
     /// The text drawn into the given box.
-    pub fn draw_text(&mut self, font: &Font, text: &str, area: Rect, layout: &TextLayout, color: Color) {
+    pub fn draw_text(
+        &mut self,
+        font: &Font,
+        text: &str,
+        area: Rect,
+        layout: &TextLayout,
+        color: Color,
+    ) {
         for placed in layout_text(font, text, area, layout) {
             if let Some(glyph) = font.glyphs.get(&placed.character) {
                 draw_glyph(self.surface, glyph, placed.x, placed.y, placed.scale, color);
@@ -1607,8 +1623,7 @@ fn meet(
         corner.x + next_normal.x * distance,
         corner.y + next_normal.y * distance,
     );
-    let turn =
-        previous_direction.x * next_direction.y - previous_direction.y * next_direction.x;
+    let turn = previous_direction.x * next_direction.y - previous_direction.y * next_direction.x;
     if turn.abs() <= 1e-12 {
         return None;
     }
@@ -1803,9 +1818,11 @@ pub struct FontBook {
 impl FontBook {
     /// The book with no fonts in it.
     pub fn new() -> FontBook {
-        FontBook {
+        let mut book = FontBook {
             fonts: BTreeMap::new(),
-        }
+        };
+        book.insert("default", workstation_font());
+        book
     }
 
     /// The font of the given name.
@@ -1816,6 +1833,133 @@ impl FontBook {
     /// The font of the given name, if the book holds it.
     pub fn font(&self, name: &str) -> Option<&Font> {
         self.fonts.get(name)
+    }
+}
+
+/// Compact product-owned bitmap lettering for titles and labels.
+fn workstation_font() -> Font {
+    fn rows(c: char) -> Option<[u8; 7]> {
+        Some(match c.to_ascii_uppercase() {
+            'A' => [14, 17, 17, 31, 17, 17, 17],
+            'B' => [30, 17, 17, 30, 17, 17, 30],
+            'C' => [14, 17, 16, 16, 16, 17, 14],
+            'D' => [28, 18, 17, 17, 17, 18, 28],
+            'E' => [31, 16, 16, 30, 16, 16, 31],
+            'F' => [31, 16, 16, 30, 16, 16, 16],
+            'G' => [14, 17, 16, 23, 17, 17, 14],
+            'H' => [17, 17, 17, 31, 17, 17, 17],
+            'I' => [31, 4, 4, 4, 4, 4, 31],
+            'J' => [7, 2, 2, 2, 18, 18, 12],
+            'K' => [17, 18, 20, 24, 20, 18, 17],
+            'L' => [16, 16, 16, 16, 16, 16, 31],
+            'M' => [17, 27, 21, 21, 17, 17, 17],
+            'N' => [17, 25, 21, 19, 17, 17, 17],
+            'O' => [14, 17, 17, 17, 17, 17, 14],
+            'P' => [30, 17, 17, 30, 16, 16, 16],
+            'Q' => [14, 17, 17, 17, 21, 18, 13],
+            'R' => [30, 17, 17, 30, 20, 18, 17],
+            'S' => [15, 16, 16, 14, 1, 1, 30],
+            'T' => [31, 4, 4, 4, 4, 4, 4],
+            'U' => [17, 17, 17, 17, 17, 17, 14],
+            'V' => [17, 17, 17, 17, 17, 10, 4],
+            'W' => [17, 17, 17, 21, 21, 21, 10],
+            'X' => [17, 17, 10, 4, 10, 17, 17],
+            'Y' => [17, 17, 10, 4, 4, 4, 4],
+            'Z' => [31, 1, 2, 4, 8, 16, 31],
+            '0' => [14, 17, 19, 21, 25, 17, 14],
+            '1' => [4, 12, 4, 4, 4, 4, 14],
+            '2' => [14, 17, 1, 2, 4, 8, 31],
+            '3' => [30, 1, 1, 14, 1, 1, 30],
+            '4' => [2, 6, 10, 18, 31, 2, 2],
+            '5' => [31, 16, 30, 1, 1, 17, 14],
+            '6' => [6, 8, 16, 30, 17, 17, 14],
+            '7' => [31, 1, 2, 4, 8, 8, 8],
+            '8' => [14, 17, 17, 14, 17, 17, 14],
+            '9' => [14, 17, 17, 15, 1, 2, 12],
+            '.' => [0, 0, 0, 0, 0, 12, 12],
+            ',' => [0, 0, 0, 0, 12, 12, 8],
+            ':' => [0, 12, 12, 0, 12, 12, 0],
+            ';' => [0, 12, 12, 0, 12, 12, 8],
+            '!' => [4, 4, 4, 4, 4, 0, 4],
+            '?' => [14, 17, 1, 2, 4, 0, 4],
+            '-' => [0, 0, 0, 31, 0, 0, 0],
+            '_' => [0, 0, 0, 0, 0, 0, 31],
+            '/' => [1, 1, 2, 4, 8, 16, 16],
+            '\\' => [16, 16, 8, 4, 2, 1, 1],
+            '(' => [2, 4, 8, 8, 8, 4, 2],
+            ')' => [8, 4, 2, 2, 2, 4, 8],
+            '\'' => [4, 4, 8, 0, 0, 0, 0],
+            '"' => [10, 10, 0, 0, 0, 0, 0],
+            '+' => [0, 4, 4, 31, 4, 4, 0],
+            '&' => [12, 18, 20, 8, 21, 18, 13],
+            '@' => [14, 17, 23, 21, 23, 16, 14],
+            '#' => [10, 31, 10, 10, 31, 10, 0],
+            ' ' => [0; 7],
+            _ => return None,
+        })
+    }
+    let mut font = Font::new();
+    for code in 32u8..=126 {
+        let character = char::from(code);
+        if let Some(bitmap) = rows(character) {
+            let data = bitmap
+                .into_iter()
+                .flat_map(|row| {
+                    (0..5).map(move |col| {
+                        if row & (1 << (4 - col)) != 0 {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    })
+                })
+                .collect();
+            font.insert(
+                character,
+                Glyph::new(
+                    6.0,
+                    7.0,
+                    0.0,
+                    GlyphCoverage::Bitmap {
+                        width: 5,
+                        height: 7,
+                        data,
+                    },
+                ),
+            );
+        }
+    }
+    font
+}
+
+#[cfg(test)]
+mod title_font_checks {
+    use super::*;
+
+    #[test]
+    fn default_font_draws_title_pixels() {
+        let template = Template {
+            name: "title".into(),
+            width: 80,
+            height: 24,
+            parameters: BTreeMap::new(),
+            layers: vec![Layer::Text(TextLayer {
+                text: "A7!".into(),
+                font: "default".into(),
+                area: Rect::new(1.0, 1.0, 78.0, 22.0),
+                layout: TextLayout::new(TextAlignment::Left, TextBaseline::Top, 2.0, 1.0, 16.0),
+                color: Color::bytes(255, 0, 0, 255),
+                opacity: 1.0,
+            })],
+        };
+        let surface = render_template(
+            &template,
+            &FontBook::new(),
+            &RenderOptions::new(0.25, 0.25).unwrap(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(surface.pixels().iter().any(|p| p.a > 0 && p.r > 0));
     }
 }
 
@@ -1946,16 +2090,13 @@ fn measure_line(font: &Font, line: &str, layout: &TextLayout) -> f64 {
 }
 
 /// A letter drawn onto a picture.
-fn draw_glyph(
-    surface: &mut Surface,
-    glyph: &Glyph,
-    x: f64,
-    y: f64,
-    scale: f64,
-    color: Color,
-) {
+fn draw_glyph(surface: &mut Surface, glyph: &Glyph, x: f64, y: f64, scale: f64, color: Color) {
     let (width, height, data, spread) = match &glyph.coverage {
-        GlyphCoverage::Bitmap { width, height, data } => (*width, *height, data, None),
+        GlyphCoverage::Bitmap {
+            width,
+            height,
+            data,
+        } => (*width, *height, data, None),
         GlyphCoverage::Distance {
             width,
             height,
@@ -2168,15 +2309,16 @@ impl Template {
 
     /// The template as a document, written out in the readable form.
     pub fn to_json_string(&self) -> R<String> {
-        serde_json::to_string_pretty(&self.to_json())
-            .map_err(|error| format!("motion_graphics: the template cannot be written out: {error}"))
+        serde_json::to_string_pretty(&self.to_json()).map_err(|error| {
+            format!("motion_graphics: the template cannot be written out: {error}")
+        })
     }
 
     /// The template of a document.
     pub fn from_json(value: &serde_json::Value) -> R<Template> {
-        let object = value
-            .as_object()
-            .ok_or_else(|| "motion_graphics: a template is a document of named parts".to_string())?;
+        let object = value.as_object().ok_or_else(|| {
+            "motion_graphics: a template is a document of named parts".to_string()
+        })?;
         let format = object
             .get("format")
             .and_then(serde_json::Value::as_str)
@@ -2260,7 +2402,10 @@ fn layer_to_json(layer: &Layer) -> serde_json::Value {
     match layer {
         Layer::Shape(shape) => {
             let mut object = serde_json::Map::new();
-            object.insert("kind".to_string(), serde_json::Value::String("shape".to_string()));
+            object.insert(
+                "kind".to_string(),
+                serde_json::Value::String("shape".to_string()),
+            );
             object.insert("shape".to_string(), shape_spec_to_json(&shape.shape));
             if let Some(fill) = &shape.fill {
                 object.insert("fill".to_string(), paint_to_json(fill));
@@ -2276,9 +2421,18 @@ fn layer_to_json(layer: &Layer) -> serde_json::Value {
         }
         Layer::Text(text) => {
             let mut object = serde_json::Map::new();
-            object.insert("kind".to_string(), serde_json::Value::String("text".to_string()));
-            object.insert("text".to_string(), serde_json::Value::String(text.text.clone()));
-            object.insert("font".to_string(), serde_json::Value::String(text.font.clone()));
+            object.insert(
+                "kind".to_string(),
+                serde_json::Value::String("text".to_string()),
+            );
+            object.insert(
+                "text".to_string(),
+                serde_json::Value::String(text.text.clone()),
+            );
+            object.insert(
+                "font".to_string(),
+                serde_json::Value::String(text.font.clone()),
+            );
             object.insert("area".to_string(), rect_to_json(text.area));
             object.insert(
                 "horizontal".to_string(),
@@ -2290,14 +2444,20 @@ fn layer_to_json(layer: &Layer) -> serde_json::Value {
             );
             object.insert("scale".to_string(), json_number(text.layout.scale));
             object.insert("tracking".to_string(), json_number(text.layout.tracking));
-            object.insert("line_height".to_string(), json_number(text.layout.line_height));
+            object.insert(
+                "line_height".to_string(),
+                json_number(text.layout.line_height),
+            );
             object.insert("color".to_string(), color_to_json(text.color));
             object.insert("opacity".to_string(), json_number(text.opacity));
             serde_json::Value::Object(object)
         }
         Layer::Group(group) => {
             let mut object = serde_json::Map::new();
-            object.insert("kind".to_string(), serde_json::Value::String("group".to_string()));
+            object.insert(
+                "kind".to_string(),
+                serde_json::Value::String("group".to_string()),
+            );
             object.insert("opacity".to_string(), json_number(group.opacity));
             object.insert(
                 "layers".to_string(),
@@ -2555,31 +2715,31 @@ fn shape_spec_from_json(value: &serde_json::Value, path: &str) -> R<ShapeSpec> {
         .ok_or_else(|| format!("motion_graphics: the shape at {path} names no kind"))?;
     match kind {
         "rectangle" => Ok(ShapeSpec::Rectangle(rect_from_json(
-            object
-                .get("rect")
-                .ok_or_else(|| format!("motion_graphics: the shape at {path} names no rectangle"))?,
+            object.get("rect").ok_or_else(|| {
+                format!("motion_graphics: the shape at {path} names no rectangle")
+            })?,
             &format!("{path}.rect"),
         )?)),
         "rounded_rectangle" => Ok(ShapeSpec::RoundedRectangle {
             rect: rect_from_json(
-                object
-                    .get("rect")
-                    .ok_or_else(|| format!("motion_graphics: the shape at {path} names no rectangle"))?,
+                object.get("rect").ok_or_else(|| {
+                    format!("motion_graphics: the shape at {path} names no rectangle")
+                })?,
                 &format!("{path}.rect"),
             )?,
             radius: number_field(object.get("radius"), &format!("{path}.radius"))?,
         }),
         "ellipse" => Ok(ShapeSpec::Ellipse {
             center: point_from_json(
-                object
-                    .get("center")
-                    .ok_or_else(|| format!("motion_graphics: the shape at {path} names no centre"))?,
+                object.get("center").ok_or_else(|| {
+                    format!("motion_graphics: the shape at {path} names no centre")
+                })?,
                 &format!("{path}.center"),
             )?,
             radii: point_from_json(
-                object
-                    .get("radii")
-                    .ok_or_else(|| format!("motion_graphics: the shape at {path} names no radii"))?,
+                object.get("radii").ok_or_else(|| {
+                    format!("motion_graphics: the shape at {path} names no radii")
+                })?,
                 &format!("{path}.radii"),
             )?,
         }),
@@ -2602,7 +2762,9 @@ fn shape_spec_from_json(value: &serde_json::Value, path: &str) -> R<ShapeSpec> {
             let mut read = Vec::new();
             for (index, segment) in segments.iter().enumerate() {
                 let controls = segment.as_array().ok_or_else(|| {
-                    format!("motion_graphics: the segment at {path}.segments[{index}] is not a list")
+                    format!(
+                        "motion_graphics: the segment at {path}.segments[{index}] is not a list"
+                    )
                 })?;
                 if controls.len() != 4 {
                     return Err(format!(
@@ -2617,7 +2779,9 @@ fn shape_spec_from_json(value: &serde_json::Value, path: &str) -> R<ShapeSpec> {
                         &format!("{path}.segments[{index}][{place}]"),
                     )?);
                 }
-                read.push(BezierSegment::new(points[0], points[1], points[2], points[3]));
+                read.push(BezierSegment::new(
+                    points[0], points[1], points[2], points[3],
+                ));
             }
             Ok(ShapeSpec::Bezier(read))
         }
@@ -2645,9 +2809,9 @@ fn paint_from_json(value: &serde_json::Value, path: &str) -> R<Paint> {
         )?)),
         "linear" => Ok(Paint::Linear(LinearGradient {
             start: point_from_json(
-                object
-                    .get("start")
-                    .ok_or_else(|| format!("motion_graphics: the paint at {path} names no start"))?,
+                object.get("start").ok_or_else(|| {
+                    format!("motion_graphics: the paint at {path} names no start")
+                })?,
                 &format!("{path}.start"),
             )?,
             end: point_from_json(
@@ -2660,9 +2824,9 @@ fn paint_from_json(value: &serde_json::Value, path: &str) -> R<Paint> {
         })),
         "radial" => Ok(Paint::Radial(RadialGradient {
             center: point_from_json(
-                object
-                    .get("center")
-                    .ok_or_else(|| format!("motion_graphics: the paint at {path} names no centre"))?,
+                object.get("center").ok_or_else(|| {
+                    format!("motion_graphics: the paint at {path} names no centre")
+                })?,
                 &format!("{path}.center"),
             )?,
             radius: number_field(object.get("radius"), &format!("{path}.radius"))?,
@@ -2677,9 +2841,9 @@ fn paint_from_json(value: &serde_json::Value, path: &str) -> R<Paint> {
 /// The stops of a gradient.
 fn stops_from_json(value: Option<&serde_json::Value>, path: &str) -> R<Vec<GradientStop>> {
     let list = match value {
-        Some(value) => value.as_array().ok_or_else(|| {
-            format!("motion_graphics: the stops at {path} are not a list")
-        })?,
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| format!("motion_graphics: the stops at {path} are not a list"))?,
         None => return Ok(Vec::new()),
     };
     let mut stops = Vec::new();
@@ -2690,9 +2854,9 @@ fn stops_from_json(value: Option<&serde_json::Value>, path: &str) -> R<Vec<Gradi
         stops.push(GradientStop {
             offset: number_field(object.get("offset"), &format!("{path}[{index}].offset"))?,
             color: color_from_json(
-                object
-                    .get("color")
-                    .ok_or_else(|| format!("motion_graphics: the stop at {path}[{index}] names no colour"))?,
+                object.get("color").ok_or_else(|| {
+                    format!("motion_graphics: the stop at {path}[{index}] names no colour")
+                })?,
                 &format!("{path}[{index}].color"),
             )?,
         });
@@ -2766,7 +2930,9 @@ fn color_from_json(value: &serde_json::Value, path: &str) -> R<Color> {
     let mut shares = [0u16; 4];
     for (index, share) in list.iter().enumerate() {
         let value = share.as_u64().ok_or_else(|| {
-            format!("motion_graphics: the colour at {path} holds a share that is not a whole number")
+            format!(
+                "motion_graphics: the colour at {path} holds a share that is not a whole number"
+            )
         })?;
         if value > 65535 {
             return Err(format!(
@@ -2911,7 +3077,12 @@ fn draw_layer(
             } else if let Some(shadow) = &shape.shadow {
                 let mut shadow = shadow.clone();
                 shadow.color = shadow.color.with_opacity(opacity * shape.opacity);
-                painter.fill_with_shadow(&path, &Paint::Solid(Color::new(0, 0, 0, 0)), FillRule::NonZero, Some(&shadow));
+                painter.fill_with_shadow(
+                    &path,
+                    &Paint::Solid(Color::new(0, 0, 0, 0)),
+                    FillRule::NonZero,
+                    Some(&shadow),
+                );
             }
             if let Some(stroke) = &shape.stroke {
                 let mut stroke = stroke.clone();

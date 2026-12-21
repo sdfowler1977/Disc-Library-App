@@ -13,6 +13,7 @@
 #![allow(dead_code)]
 
 use std::fs;
+use disc_library::denoise_grain;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -116,6 +117,8 @@ mod media_pipeline {
     pub mod quality;
     #[path = "../../src/media_pipeline/scale.rs"]
     pub mod scale;
+    #[path = "../../src/media_pipeline/transport.rs"]
+    pub mod transport;
     #[path = "../../src/media_pipeline/source.rs"]
     pub mod source;
     #[path = "../../src/media_pipeline/types.rs"]
@@ -649,7 +652,7 @@ pub fn encode(request: &mut EncodeRequest) -> R<String> {
         SourceKind::ProgramStream => encode_program_stream(request),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
         SourceKind::Mp4 => remux_mp4(request),
-        SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
+        SourceKind::TransportStream | SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
             Err("This container holds video that cannot be decoded in process".into())
         }
         SourceKind::Ac3Elementary => Err("The source has no video".into()),
@@ -690,7 +693,7 @@ pub fn transcode(request: &mut EncodeRequest) -> R<String> {
         SourceKind::Mp4 => encode_movie(request),
         SourceKind::ProgramStream => encode_program_stream(request),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
-        SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
+        SourceKind::TransportStream | SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
             Err("This container holds video that cannot be decoded in process".into())
         }
         SourceKind::Ac3Elementary => Err("The source has no video".into()),
@@ -1397,6 +1400,8 @@ mod hw_encoder_tuning;
 mod accel_kernels;
 #[path = "../src/sr_engine.rs"]
 mod sr_engine;
+#[path = "../src/accelerator.rs"]
+mod accelerator;
 #[path = "../src/net.rs"]
 mod net;
 #[path = "../src/upscale_rust.rs"]
@@ -1422,12 +1427,33 @@ mod quality;
 mod overrides;
 #[path = "../src/snapshot_png.rs"]
 mod snapshot_png;
+#[cfg(windows)]
+#[path = "../src/media.rs"]
+mod media;
 #[cfg(target_os = "linux")]
 #[path = "../src/linux_media.rs"]
 mod media;
+#[cfg(windows)]
+#[path = "../src/win_platform.rs"]
+mod native;
 #[cfg(target_os = "linux")]
 #[path = "../src/linux_platform.rs"]
 mod native;
+#[cfg(windows)]
+#[path = "../src/capture.rs"]
+mod capture;
+#[cfg(windows)]
+#[path = "../src/mp4_mux.rs"]
+mod mp4_mux;
+#[cfg(windows)]
+#[path = "../src/replay_buffer.rs"]
+mod replay_buffer;
+#[cfg(windows)]
+mod planner {
+    pub fn classify(_prompt: &str) -> Result<serde_json::Value, String> {
+        Err("planner unavailable in standalone e2e test".into())
+    }
+}
 
 /// The one crate reference the capture tree consumes.
 mod queue {
@@ -1440,16 +1466,31 @@ mod queue {
 mod screen_capture {
     #[path = "../../src/capture/frame.rs"]
     pub mod frame;
+    #[cfg(windows)]
+    #[path = "../../src/settings.rs"]
+    pub mod settings;
     #[path = "../../src/capture/analysis.rs"]
     pub mod analysis;
     #[path = "../../src/capture/config.rs"]
     pub mod config;
     #[path = "../../src/capture/automation.rs"]
     pub mod automation;
+    #[cfg(windows)]
+    #[path = "../../src/capture/ai.rs"]
+    pub mod ai;
     #[path = "../../src/capture/upscale.rs"]
     pub mod upscale;
+    #[cfg(windows)]
+    #[path = "../../src/capture/replay.rs"]
+    pub mod replay;
     #[path = "../../src/capture/basic.rs"]
     pub mod basic;
+    #[cfg(windows)]
+    #[path = "../../src/capture/studio.rs"]
+    pub mod studio;
+    #[cfg(windows)]
+    #[path = "../../src/capture/engine.rs"]
+    pub mod engine;
 }
 
 // ---------------------------------------------------------------------------
@@ -2536,7 +2577,13 @@ fn simd_vsr_engine_routes_and_describes_truthfully() {
     let out = baseline.upscale_frame(&frame).expect("the baseline upscales");
     assert_eq!(out.len(), plan.out_bytes());
     let text = baseline.describe();
-    assert!(text.contains("software baseline"), "{text}");
+    if let Some(backend) = baseline.enlargement_backend() {
+        assert!(matches!(backend, "gpu" | "npu" | "dsp"));
+        assert!(text.contains(&format!("2x enlargement ran on {backend}")), "{text}");
+    } else {
+        assert!(text.contains("software baseline"), "{text}");
+        assert_eq!(out, upscale_rust::resample(&frame, &plan).unwrap());
+    }
     assert!(text.contains("16x12 -> 32x24"), "{text}");
 
     // A frame of the wrong size is refused before any work is done.

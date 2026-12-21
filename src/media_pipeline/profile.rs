@@ -77,6 +77,12 @@ pub fn profile(path: &Path) -> R<Profile> {
         SourceKind::ProgramStream | SourceKind::Mpeg2Elementary => {
             profile_elementary(path)
         }
+        SourceKind::TransportStream => {
+            let (info, count) = source::probe_transport(path)?;
+            let mut profile = profile_container(path, info)?;
+            profile.audio_tracks = count;
+            Ok(profile)
+        }
         SourceKind::Ac3Elementary => Ok(Profile {
             width: 0,
             height: 0,

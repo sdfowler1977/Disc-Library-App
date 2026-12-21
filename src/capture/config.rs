@@ -216,7 +216,7 @@ pub struct BasicSettings {
     /// The recording timeline: "cfr" holds a constant frame rate, "vfr"
     /// timestamps each picture as it arrives.
     pub timing: String,
-    /// The container the recording is written into: "mp4" or "wmv".
+    /// The MP4 container used for new recordings.
     pub container: String,
     /// The audio tracks the recording carries. An empty list means the
     /// engine's own default track.
@@ -280,7 +280,7 @@ pub struct StudioSettings {
     /// The recording timeline: "cfr" holds a constant frame rate, "vfr"
     /// timestamps each picture as it arrives.
     pub timing: String,
-    /// The container the recording is written into: "mp4" or "wmv".
+    /// The MP4 container used for new recordings.
     pub container: String,
     /// Compositor output height in pixels; the engine keeps it even. Any
     /// positive even height works; the machine and the encoder bound it.
@@ -359,6 +359,7 @@ impl EngineSettings {
     }
 
     pub fn save(&self) -> R<()> {
+        self.validate()?;
         let path = Self::settings_path();
         fs::write(&path, self.serialize_lines())
             .map_err(|e| format!("Could not save capture settings: {e}"))
@@ -481,7 +482,7 @@ impl EngineSettings {
                         v.parse().unwrap_or(self.basic.keyframe_interval_frames)
                 }
                 "cap.basic.timing" => self.basic.timing = v.to_owned(),
-                "cap.basic.container" => self.basic.container = v.to_owned(),
+                "cap.basic.container" => self.basic.container = if v.eq_ignore_ascii_case("wmv") { "mp4".into() } else { v.to_owned() },
                 "cap.basic.audio_tracks" => {
                     self.basic.audio_tracks = parse_audio_tracks(v)
                 }
@@ -512,7 +513,7 @@ impl EngineSettings {
                         v.parse().unwrap_or(self.studio.keyframe_interval_frames)
                 }
                 "cap.adv.timing" => self.studio.timing = v.to_owned(),
-                "cap.adv.container" => self.studio.container = v.to_owned(),
+                "cap.adv.container" => self.studio.container = if v.eq_ignore_ascii_case("wmv") { "mp4".into() } else { v.to_owned() },
                 "cap.adv.camera_effects" => self.studio.camera_effects = parse_truthy(v),
                 "cap.adv.mic_effects" => self.studio.mic_effects = parse_truthy(v),
                 "cap.adv.sdi_device" => self.studio.sdi_device = v.to_owned(),
@@ -616,9 +617,9 @@ fn validate_encode_choices(
             "The {mode} timing must be cfr or vfr, not {timing:?}"
         ));
     }
-    if container != "mp4" && container != "wmv" {
+    if container != "mp4" {
         return Err(format!(
-            "The {mode} container must be mp4 or wmv, not {container:?}"
+            "The {mode} container must be mp4, not {container:?}"
         ));
     }
     Ok(())
@@ -763,6 +764,8 @@ mod tests {
         s.studio.container = "mkv".into();
         assert!(s.validate().is_err());
         s.studio.container = "wmv".into();
+        assert!(s.validate().is_err());
+        s.studio.container = "mp4".into();
         assert!(s.validate().is_ok());
         s.studio.audio_tracks = vec![AudioTrackChoice {
             codec: "dts".into(),
@@ -814,7 +817,7 @@ mod tests {
         s.basic.bframes = 5;
         s.basic.keyframe_interval_frames = 120;
         s.basic.timing = "vfr".into();
-        s.basic.container = "wmv".into();
+        s.basic.container = "mp4".into();
         s.basic.audio_tracks = vec![
             AudioTrackChoice {
                 codec: "aac".into(),
@@ -843,7 +846,7 @@ mod tests {
         s.studio.bframes = 1;
         s.studio.keyframe_interval_frames = 30;
         s.studio.timing = "vfr".into();
-        s.studio.container = "wmv".into();
+        s.studio.container = "mp4".into();
         s.studio.output_height = 2_160;
         s.studio.upscale_target = Some(4_320);
         s.studio.camera_effects = false;
@@ -864,6 +867,23 @@ mod tests {
         let mut restored = EngineSettings::default();
         restored.load_from_lines(lines.lines());
         assert_eq!(restored, s);
+    }
+
+    #[test]
+    fn saved_wmv_selection_migrates_without_changing_other_capture_choices() {
+        let mut settings=EngineSettings::default();
+        settings.load_from_lines([
+            "cap.basic.container=WMV",
+            "cap.adv.container=wmv",
+            "cap.basic.fps=47",
+            "cap.adv.video_kbps=12345",
+        ].into_iter());
+        assert_eq!(settings.basic.container,"mp4");
+        assert_eq!(settings.studio.container,"mp4");
+        assert_eq!(settings.basic.fps,47);
+        assert_eq!(settings.studio.video_bitrate_kbps,12345);
+        assert!(settings.validate().is_ok());
+        assert!(!settings.serialize_lines().contains("container=wmv"));
     }
 
     #[test]

@@ -98,6 +98,7 @@ pub fn tool(name: &str, desc: &str, spec: &str) -> V {
         let k = k.trim_end_matches('?');
         props[k] = match kind {
             "n" => json!({"type":"integer","minimum":0}),
+            "f" => json!({"type":"number","exclusiveMinimum":0}),
             "b" => json!({"type":"boolean"}),
             _ if kind.contains('|') => {
                 json!({"type":"string","enum":kind.split('|').collect::<Vec<_>>()})
@@ -137,6 +138,50 @@ fn catalog(a: &dyn App) -> Vec<V> {
  tool("get_movie_info","Probe a finalized uploaded video for duration, codecs, size and geometry.","upload_id"),
  ];
     t.extend(a.tools());
+    // Direct RPC fields and the local form share one declaration. File pickers
+    // resolve documents locally, so their wire fields carry the contents.
+    static FORM: std::sync::OnceLock<V> = std::sync::OnceLock::new();
+    let form = FORM.get_or_init(|| serde_json::from_str(
+        include_str!("../design/widgets/widget.disc-library.operations.dzv3")
+    ).expect("Operations form"));
+    for entry in &mut t {
+        let name = entry["name"].as_str().unwrap_or_default().to_owned();
+        let fields = &form["controls"][&name];
+        let props = &mut entry["inputSchema"]["properties"];
+        if name == "capture_stop" || name == "render_queue" {
+            props["steps"] = json!({"type":"array","items":{"type":"object","required":["operation"]}});
+            props["output"] = json!({"type":"string"});
+        }
+        if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
+        if props.get("input").is_none() { continue; }
+        for (key, options) in [("action","actions"), ("role","roles")] {
+            if let Some(choices) = fields[options].as_array() {
+                props[key] = json!({"type":"string","enum":choices});
+            }
+        }
+        for field in fields["fields"].as_array().into_iter().flatten().filter_map(V::as_str) {
+            let mut parts = field.split(':');
+            let key = parts.next().unwrap_or_default();
+            let kind = parts.next().unwrap_or_default();
+            match key {
+                "text_file" => props["text"] = json!({"type":"string"}),
+                "template_file" => props["template"] = json!({"type":"object"}),
+                "bindings_file" => props["bindings"] = json!({"type":"object"}),
+                "ignore_suffixes" => props[key] = json!({"type":"array","items":{"type":"string"}}),
+                "shortcut" | "scene" | "preset" => continue,
+                _ => props[key] = match kind {
+                    "uint" => json!({"type":"integer","minimum":0}),
+                    "int" => json!({"type":"integer"}),
+                    "float" => json!({"type":"number"}),
+                    "bool" => json!({"type":"boolean"}),
+                    "secret" => json!({"type":"string","writeOnly":true}),
+                    "list" => json!({"type":"array","items":{"type":"object"}}),
+                    "choice" => json!({"type":"string","enum":parts.next().unwrap_or_default().split('|').collect::<Vec<_>>()}),
+                    _ => json!({"type":"string"}),
+                },
+            }
+        }
+    }
     t
 }
 pub fn input(root: &Path, id: &str) -> R<PathBuf> {
@@ -249,12 +294,27 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
     }
     for (key, v) in args {
         let d = &schema["properties"][key];
+        // File operations accept either their native argument object or a
+        // single wrapped input. Their engines validate the operation fields.
+        if schema["additionalProperties"] == true {
+            if key == "input" && (args.len() != 1 || !(v.is_string() || v.is_object())) {
+                return Err("Use either input or direct operation arguments".into());
+            }
+            continue;
+        }
         let ok = match d["type"].as_str() {
             Some("string") => v
                 .as_str()
                 .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
             Some("integer") => v.is_u64(),
+            Some("number") => v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0),
             Some("boolean") => v.is_boolean(),
+            Some("array") => v.is_array(),
+            None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| types.iter().any(|kind| match kind.as_str() {
+                Some("string") => v.as_str().is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
+                Some("number") => v.is_number(),
+                _ => false,
+            })),
             _ => false,
         };
         if !ok
@@ -327,7 +387,8 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
     if b.get("id").is_none() {
         return None;
     }
-    let p = &b["params"];
+    let empty = json!({});
+    let p = b.get("params").filter(|value| !value.is_null()).unwrap_or(&empty);
     let value = match b["method"].as_str()? {
         "initialize" => {
             let ver = match p["protocolVersion"].as_str() {
@@ -337,6 +398,12 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
             json!({"protocolVersion":ver,"capabilities":{"tools":{},"resources":{"subscribe":true}},"serverInfo":{"name":a.name(),"version":VERSION},"instructions":"Call get_capabilities and list_upscalers. Use begin_upload, upload_video and finish_upload before conversion. Poll get_job_status or subscribe to movie://queue. Use validate_output then download_video. Hash-check the download. Subscribe to studio://events for the capture studio event stream."})
         }
         "ping" => json!({}),
+        "accelerator.probe" | "accelerator.select" | "accelerator.bench" | "denoise_grain.process" => {
+            match command(a, b["method"].as_str().unwrap(), p) {
+                Ok(value) => value,
+                Err(message) => return Some(err(-32602, &message)),
+            }
+        }
         "tools/list" => json!({"tools":catalog(a)}),
         "resources/list" => {
             json!({"resources":[
@@ -363,6 +430,12 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                 Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
             }
         }
+        method if a.tools().iter().any(|tool| {
+            tool["name"] == method && tool["inputSchema"]["additionalProperties"] == true
+        }) => match command(a, method, p) {
+            Ok(result) => result,
+            Err(reason) => return Some(err(-32602, &reason)),
+        },
         _ => return Some(err(-32601, "Unknown method or resource")),
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":value}))
@@ -873,6 +946,28 @@ impl Client {
     }
 }
 
+// Adapter IDs are host-local. Prefer an exact match, then a verified device
+// of the same class. Earlier peers expose only a list of optional GPU slots.
+fn peer_device<'a>(capabilities: &'a V, requested: &str) -> &'a str {
+    if requested == "cpu" { return "cpu"; }
+    let class = requested.split(':').next().unwrap_or(requested);
+    let class = if class == "cuda" { "gpu" } else { class };
+    if let Some(entries) = capabilities["devices"].as_array() {
+        let eligible = entries.iter().filter(|d| d["available"] == true && d["backend"] == class)
+            .filter_map(|d| d["id"].as_str());
+        return eligible.clone().find(|id| *id == requested)
+            .or_else(|| eligible.into_iter().next()).unwrap_or("cpu");
+    }
+    if class == "gpu" {
+        if let Some(slots) = capabilities["optional_devices"].as_array() {
+            let ids = slots.iter().filter_map(V::as_str).filter(|id| id.starts_with("cuda:"));
+            return ids.clone().find(|id| *id == requested)
+                .or_else(|| ids.into_iter().next()).unwrap_or("cpu");
+        }
+    }
+    "cpu"
+}
+
 impl Client {
     pub fn render(
         &self,
@@ -887,6 +982,11 @@ impl Client {
         stop: &AtomicBool,
     ) -> R<()> {
         let engines = self.negotiate()?;
+        let requested = device;
+        let device = peer_device(&engines, requested);
+        if requested != device {
+            tick("Negotiating", 0., &format!("Worker mapped {requested} to {device}"))?;
+        }
         if !engines["engines"]
             .as_array()
             .is_some_and(|a| a.iter().any(|v| v == engine))
@@ -1079,6 +1179,18 @@ impl Client {
 #[cfg(test)]
 mod checks {
     use super::*;
+    #[test]
+    fn paired_devices_resolve_against_peer_inventory() {
+        let peer = json!({"devices":[
+            {"id":"gpu:offline","backend":"gpu","available":false},
+            {"id":"gpu:local","backend":"gpu","available":true},
+            {"id":"gpu:second","backend":"gpu","available":true}]});
+        assert_eq!(peer_device(&peer, "gpu:other"), "gpu:local");
+        assert_eq!(peer_device(&peer, "gpu:second"), "gpu:second");
+        assert_eq!(peer_device(&peer, "npu:absent"), "cpu");
+        assert_eq!(peer_device(&peer, "cpu"), "cpu");
+        assert_eq!(peer_device(&json!({"optional_devices":["cuda:0"]}), "gpu:local"), "cuda:0");
+    }
     struct Test(PathBuf);
     impl App for Test {
         fn name(&self) -> &str {

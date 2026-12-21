@@ -23,6 +23,7 @@ enum Page {
     Preview,
     Capture,
     Settings,
+    Operations,
 }
 #[derive(Default)]
 struct Hit {
@@ -96,9 +97,12 @@ struct App {
     cap_region_text: String,
     /// The region the assistant proposed for the chosen source, as x,y,w,h text.
     cap_ai_text: String,
+    accelerator_editing: Option<(&'static str, String)>,
     adv_open: bool,
+    accel_probe_started: HashSet<String>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
+    operation: OperationPanel,
 }
 impl App {
     fn new(win: H) -> Self {
@@ -166,8 +170,11 @@ impl App {
             cap_win_idx: None,
             cap_region_text: String::new(),
             cap_ai_text: String::new(),
+            accelerator_editing: None,
             adv_open: false,
+            accel_probe_started: HashSet::new(),
             serve: None,
+            operation: OperationPanel::default(),
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -443,8 +450,13 @@ impl App {
         self.page = Page::Main
     }
     fn preview(&mut self) {
-        let Some(i) = self.index() else { return };
-        let path = self.jobs[i].playable();
+        let path = if self.operation.previewing {
+            let Some(path) = self.operation.preview.clone() else {return};
+            path
+        } else {
+            let Some(i) = self.index() else {return};
+            self.jobs[i].playable()
+        };
         self.prev_error.clear();
         self.viewport.clear();
         self.paused = false;
@@ -452,16 +464,7 @@ impl App {
         // The picture carries the colour of the source it was made with and
         // the surface shows the range it can reach, so the preview measures
         // the tone map it needs before the first picture arrives.
-        self.viewport
-            .set_display_settings(crate::dazzle_viewport::surface_settings());
-        if let Ok(profile) = crate::media_pipeline::profile::profile(&path) {
-            if let Some(source) = crate::unified_pipeline::source_picture_settings(&profile) {
-                self.viewport.set_source_settings(source);
-            }
-        }
-        // The desktop is made of several displays and each of them carries
-        // its own density, so the picture is placed on every one of them.
-        self.viewport.set_displays(Self::display_targets());
+        self.viewport.configure_preview(&path, Self::display_targets());
         let (tx, rx) = mpsc::sync_channel(1);
         self.stream = Some(rx);
         // The framing is measured on the picture itself, so the guide is
@@ -547,7 +550,7 @@ impl App {
             | "quality" | "quality_reset" | "quality_done" | "watch" | "unwatch" | "ai" | "unai"
             | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey" | "cpu" | "cuda:0" | "cuda:1"
             | "capautorec" | "aifx" | "cap_camfx" | "cap_micfx")
-            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit"]
+            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "accel:", "grain:", "tile:", "halo:", "budget:"]
                 .iter()
                 .any(|s| key.starts_with(s));
         setting && self.jobs.iter().any(Job::active)
@@ -649,7 +652,7 @@ impl App {
         let bottom = h - 56;
         // Settings and Capture are full-page tabs; every other non-Main page stays a dialog
         // layered over the dimmed main body.
-        let is_full_page = matches!(self.page, Page::Settings | Page::Capture);
+        let is_full_page = matches!(self.page, Page::Settings | Page::Capture | Page::Operations);
         let page_id = match self.page {
             Page::Main | Page::Quality => design::PAGE_IMPORT,
             Page::Connections => design::PAGE_CONNECTIONS,
@@ -657,6 +660,7 @@ impl App {
             Page::Preview => design::PAGE_PREVIEW,
             Page::Capture => design::PAGE_PREVIEW,
             Page::Settings => design::PAGE_SETTINGS,
+            Page::Operations => design::PAGE_OPERATIONS,
         };
         debug_assert!(page_id.starts_with("page.disc-library."));
         self.hits.clear();
@@ -665,9 +669,10 @@ impl App {
         c.txt(78, 24, 240, "Disc Library", 25, true, WHITE);
         c.line(246, 29, 246, 57, 1., LINE);
         self.btn(c,261,24,92,38,"disc_log","Disc log",0);
-        self.btn(c,361,24,92,38,"lib:open","Library",2);
+        self.btn(c,361,24,92,38,"lib:open","Library",if self.page==Page::Library{2}else{0});
         self.btn(c,461,24,100,38,"capture_page",if self.capture.is_some(){"Capture ●"}else{"Capture"},if self.capture.is_some(){1}else{if self.page==Page::Capture{2}else{0}});
         self.btn(c,569,24,92,38,"settings_page","Settings",if self.page==Page::Settings{2}else{0});
+        if right >= 790 { self.btn(c, right - 120, 24, 110, 38, "operations_page", "Operations", if self.page==Page::Operations{2}else{0}); }
         let saved = self.jobs.iter().filter(|j| j.phase == "Saved").count();
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let changes = {
@@ -675,7 +680,7 @@ impl App {
             let b = self.edit.data();
             a.lines().zip(b.lines()).filter(|(x, y)| x != y).count()
         };
-        if right>=610{c.dot(right - 112, 43, 4, if active > 0 { CYAN } else { GREEN });
+        if right>=610 && right<790 {c.dot(right - 112, 43, 4, if active > 0 { CYAN } else { GREEN });
         c.txt(
             right - 101,
             32,
@@ -1021,6 +1026,8 @@ impl App {
         }
         if self.page == Page::Settings {
             self.draw_settings_tab(c, w, h);
+        } else if self.page == Page::Operations {
+            self.draw_operations_tab(c, w, h);
         } else if self.page == Page::Capture {
             self.draw_capture_workspace(c, w, h);
         }
@@ -1048,6 +1055,7 @@ impl App {
 include!("dialogs.rs");
 include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
+include!("ui_operation_tab.rs");
 include!("ui_capture_tab.rs");
 include!("events.rs");
 
@@ -1313,6 +1321,21 @@ mod ui_tests {
             "size1080",
             "size2160",
             "quality",
+            "accel:auto",
+            "accel:npu",
+            "accel:gpu",
+            "accel:cpu",
+            "accel:dsp",
+            "grain:off",
+            "grain:remove",
+            "grain:preserve",
+            "grain:synthesize",
+            "tile:less",
+            "tile:more",
+            "halo:less",
+            "halo:more",
+            "budget:less",
+            "budget:more",
             "auto",
             "eject",
             "hw",
@@ -1339,6 +1362,90 @@ mod ui_tests {
     }
 
     #[test]
+    fn accelerator_choice_saves_and_reloads() {
+        if std::env::var_os("DISC_ACCELERATOR_UI_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("ui::ui_tests::accelerator_choice_saves_and_reloads")
+                .arg("--nocapture")
+                .env("DISC_ACCELERATOR_UI_CHILD", "1")
+                .output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("accelerator-choice");
+        let mut app = App::new(start(true));
+        app.page = Page::Settings;
+        app.edit.dest.clear();
+        app.edit.auto = !app.cfg.auto;
+        assert!(app.action("apply").is_err());
+        app.edit.auto = app.cfg.auto;
+        app.action("accel:cpu").unwrap();
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        for key in ["tile:more", "halo:more", "budget:more", "grain:preserve"] {
+            let hit = app.hits.iter().find(|hit| hit.action == key).expect("missing visible control");
+            app.hover = (hit.x + hit.w / 2, hit.y + hit.h / 2);
+            let selected = app.at().map(|index| app.hits[index].action.clone()).expect("control has no pointer target");
+            assert_eq!(selected, key);
+            app.action(&selected).unwrap();
+        }
+        assert_eq!(app.edit.extra.accelerator, "cpu");
+        assert_eq!(app.edit.extra.accelerator_tile, 512);
+        assert_eq!(app.edit.extra.accelerator_halo, 17);
+        assert!((app.edit.extra.accelerator_budget_ms - 17.667).abs() < 0.0001);
+        assert_eq!(app.edit.extra.denoise_grain_mode, "preserve");
+        for (less, more) in [("tile:less", "tile:more"), ("halo:less", "halo:more"), ("budget:less", "budget:more")] {
+            app.action(less).unwrap();
+            app.action(more).unwrap();
+        }
+        assert_eq!(app.edit.extra.accelerator_tile, 512);
+        assert_eq!(app.edit.extra.accelerator_halo, 17);
+        assert!((app.edit.extra.accelerator_budget_ms - 17.667).abs() < 0.0001);
+        app.action("apply").unwrap();
+        let saved = crate::queue::Config::load().extra;
+        assert_eq!(saved.accelerator, "cpu");
+        assert_eq!(saved.accelerator_tile, 512);
+        assert_eq!(saved.accelerator_halo, 17);
+        assert!((saved.accelerator_budget_ms - 17.667).abs() < 0.0001);
+        assert_eq!(saved.denoise_grain_mode, "preserve");
+        assert_eq!(crate::accelerator::options().accelerator, "cpu");
+        assert_eq!(crate::overrides::accelerator_options().unwrap(), ("cpu".into(), 512, 17, 17.667));
+        assert_eq!(crate::overrides::denoise_grain_mode().unwrap(), "preserve");
+        app.page = Page::Settings;
+        app.draw(&mut canvas);
+        let budget = 8.25_f64.to_string();
+        for (field, replacement) in [("tile", "192"), ("halo", "12"), ("budget", budget.as_str())] {
+            let key = format!("{field}:edit");
+            let hit = app.hits.iter().find(|hit| hit.action == key).expect("missing numeric entry");
+            assert!(hit.w >= 24 && hit.h >= 24);
+            app.hover = (hit.x + hit.w / 2, hit.y + hit.h / 2);
+            let selected = app.at().map(|index| app.hits[index].action.clone()).expect("entry has no pointer target");
+            assert_eq!(selected, key);
+            app.action(&selected).unwrap();
+            let original_len = app.accelerator_editing.as_ref().unwrap().1.len();
+            for _ in 0..original_len { app.input("\u{8}"); }
+            app.input(replacement);
+            app.action(&key).unwrap();
+        }
+        assert_eq!(app.edit.extra.accelerator_tile, 192);
+        assert_eq!(app.edit.extra.accelerator_halo, 12);
+        assert_eq!(app.edit.extra.accelerator_budget_ms, 8.25);
+        app.action("apply").unwrap();
+        let saved = crate::queue::Config::load().extra;
+        assert_eq!(saved.accelerator, "cpu");
+        assert_eq!(saved.accelerator_tile, 192);
+        assert_eq!(saved.accelerator_halo, 12);
+        assert_eq!(saved.accelerator_budget_ms, 8.25);
+        assert_eq!(saved.denoise_grain_mode, "preserve");
+        assert_eq!(crate::accelerator::options().accelerator, "cpu");
+        assert_eq!(crate::overrides::accelerator_options().unwrap(), ("cpu".into(), 192, 12, 8.25));
+        assert_eq!(crate::overrides::denoise_grain_mode().unwrap(), "preserve");
+    }
+
+    #[test]
     fn basic_and_advanced_capture_modes_share_controls() {
         let _env_lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("capture-modes");
@@ -1350,7 +1457,7 @@ mod ui_tests {
         let keys: Vec<String> = a.hits.iter().map(|h| h.action.clone()).collect();
         // The mode switch is present in both modes.
         assert!(keys.iter().any(|k| k == "capmode:basic"));
-        assert!(keys.iter().any(|k| k == "capmode:advanced"));
+        assert!(keys.iter().any(|k| k == "capmode:professional"));
         // Shared controls: automation, AI assistance and the upscaling pipeline.
         for k in [
             "capautorec",
@@ -1392,8 +1499,8 @@ mod ui_tests {
             );
         }
         // Switch to Advanced mode and back.
-        a.action("capmode:advanced").unwrap();
-        assert_eq!(a.edit.extra.capture_mode, "advanced");
+        a.action("capmode:professional").unwrap();
+        assert_eq!(a.edit.extra.capture_mode, "professional");
         a.draw(&mut c);
         let keys: Vec<String> = a.hits.iter().map(|h| h.action.clone()).collect();
         for k in [

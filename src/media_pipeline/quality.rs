@@ -1005,8 +1005,8 @@ pub fn busy_scene(width: usize, height: usize, frame: usize) -> SceneFrame {
 /// spends its bits on it turns the shadows into blocking.
 pub fn dark_scene(width: usize, height: usize, frame: usize) -> SceneFrame {
     let mut y = vec![0u8; width * height];
-    let mut u = vec![128u8; (width / 2) * (height / 2)];
-    let mut v = vec![128u8; (width / 2) * (height / 2)];
+    let u = vec![128u8; (width / 2) * (height / 2)];
+    let v = vec![128u8; (width / 2) * (height / 2)];
     let shift = frame * 2;
     for py in 0..height {
         for px in 0..width {

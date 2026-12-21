@@ -76,6 +76,7 @@ fn promote_str(field: &mut String, default: &str, gui: &str) {
 pub fn promote_extra(engine: &mut EngineSettings, extra: &ExtraSettings) {
     let b = &mut engine.basic;
     let s = &mut engine.studio;
+    promote_str(&mut s.stream_endpoint, "", &extra.capture_stream);
     promote_u32(&mut b.video_bitrate_kbps, 8_000, &extra.capture_video_bitrate_kbps);
     promote_u32(&mut s.video_bitrate_kbps, 8_000, &extra.capture_video_bitrate_kbps);
     promote_u32(&mut b.fps, 30, &extra.capture_fps);
@@ -113,8 +114,8 @@ pub fn promote_extra(engine: &mut EngineSettings, extra: &ExtraSettings) {
     promote_u32(&mut s.lookahead_frames, 4, gui_lookahead);
     promote_str(&mut b.timing, "cfr", &extra.capture_timing);
     promote_str(&mut s.timing, "cfr", &extra.capture_timing);
-    promote_str(&mut b.container, "mp4", &extra.capture_container);
-    promote_str(&mut s.container, "mp4", &extra.capture_container);
+    b.container = "mp4".to_owned();
+    s.container = "mp4".to_owned();
     promote_audio(engine, extra);
 }
 
@@ -163,6 +164,43 @@ fn promote_audio(engine: &mut EngineSettings, extra: &ExtraSettings) {
     }
 }
 
+/// Apply only persisted choices. Unset registry defaults must not override
+/// existing capture preferences or adjustments made in the interface.
+pub fn apply_studio(
+    engine: &mut EngineSettings,
+    registry: &crate::settings_registry::SettingsRegistry,
+) -> Result<(), String> {
+    use crate::settings_registry::{Origin, SettingValue};
+    use super::config::EncoderPreference;
+    let studio = &mut engine.studio;
+    for descriptor in registry.descriptors() {
+        let key = descriptor.key;
+        if !key.starts_with("cap.") { continue }
+        let (value, origin) = registry.get_with_origin(key).map_err(|e| e.to_string())?;
+        if !matches!(origin, Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession) {continue}
+        let pixels_or_rate = |n:i64| u32::try_from(n).map_err(|_|format!("studio.json: {key} exceeds the encoder field range"));
+        match (key, value) {
+            ("cap.basic.fps", SettingValue::Int(v)) => engine.basic.fps = pixels_or_rate(v)?,
+            ("cap.pro.fps", SettingValue::Int(v)) => studio.fps = pixels_or_rate(v)?,
+            ("cap.pro.video_kbps", SettingValue::Int(v)) => studio.video_bitrate_kbps = pixels_or_rate(v)?,
+            ("cap.pro.audio_kbps", SettingValue::Int(v)) => studio.audio_bitrate_kbps = pixels_or_rate(v)?,
+            ("cap.pro.output_height", SettingValue::Int(v)) => studio.output_height = pixels_or_rate(v)?,
+            ("cap.pro.upscale_height", SettingValue::Int(v)) => studio.upscale_target = (v != 0).then_some(pixels_or_rate(v)?),
+            ("cap.pro.encoder", SettingValue::Text(v)) => studio.encoder = match v.as_str() {
+                "software" => EncoderPreference::Software,
+                "hardware" => EncoderPreference::Hardware,
+                _ => EncoderPreference::Auto,
+            },
+            ("cap.pro.record", SettingValue::Bool(v)) => studio.record = v,
+            ("cap.pro.endpoint", SettingValue::Text(v)) => studio.stream_endpoint = v,
+            ("cap.pro.camera_effects", SettingValue::Bool(v)) => studio.camera_effects = v,
+            ("cap.pro.mic_effects", SettingValue::Bool(v)) => studio.mic_effects = v,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Apply the command line and the environment over the stored values.
 ///
 /// These are the two top layers: when one is present it replaces whatever the
@@ -172,6 +210,9 @@ fn promote_audio(engine: &mut EngineSettings, extra: &ExtraSettings) {
 pub fn apply_overrides(engine: &mut EngineSettings) {
     let b = &mut engine.basic;
     let s = &mut engine.studio;
+    if let Some(endpoint) = top_layer("capture_stream", "DISC_CAPTURE_STREAM") {
+        s.stream_endpoint = endpoint;
+    }
     if let Some(v) = top_layer("capture_video_bitrate_kbps", "DISC_CAPTURE_BITRATE") {
         if let Ok(n) = v.parse::<u32>() {
             b.video_bitrate_kbps = n;
@@ -214,10 +255,10 @@ pub fn apply_overrides(engine: &mut EngineSettings) {
         b.timing = v.clone();
         s.timing = v;
     }
-    if let Some(v) = top_layer("capture_container", "DISC_CAPTURE_CONTAINER") {
-        b.container = v.clone();
-        s.container = v;
-    }
+    // Capture writes only the product-owned MP4 container. Ignore old or
+    // unsupported command-line and environment selections at this boundary.
+    b.container = "mp4".to_owned();
+    s.container = "mp4".to_owned();
     if let Some(v) = top_layer("capture_audio_tracks", "DISC_CAPTURE_AUDIO_TRACKS") {
         let tracks = parse_audio_tracks(&v);
         if !tracks.is_empty() {
@@ -487,6 +528,24 @@ mod tests {
         assert_eq!(engine2.basic.fps, 144);
         overrides::clear_cli_overrides();
         std::env::remove_var("DISC_CAPTURE_FPS");
+    }
+
+    #[test]
+    fn capture_container_stays_mp4_across_legacy_and_runtime_overrides() {
+        let _lock = env_lock();
+        let mut engine = EngineSettings::default();
+        engine.basic.container = "wmv".to_owned();
+        engine.studio.container = "wmv".to_owned();
+        let mut extra = ExtraSettings::default();
+        extra.capture_container = "wmv".to_owned();
+
+        promote_extra(&mut engine, &extra);
+        assert_eq!(engine.basic.container, "mp4");
+        assert_eq!(engine.studio.container, "mp4");
+
+        apply_overrides(&mut engine);
+        assert_eq!(engine.basic.container, "mp4");
+        assert_eq!(engine.studio.container, "mp4");
     }
 
     #[test]

@@ -72,8 +72,17 @@ pub fn upscale_frame(frame: &Frame, target_height: Option<u32>, model: Option<&S
     };
     let rgb = bgra_to_rgb24(frame);
     let out_rgb = match model {
-        Some(m) => m.upscale_rgb24(&rgb, frame.width as usize, frame.height as usize, ow as usize, oh as usize)?,
+        Some(m) => m.upscale_rgb24_report(&rgb, frame.width as usize, frame.height as usize, ow as usize, oh as usize)?.0,
         None => {
+            if ow as usize == (frame.width as usize).saturating_mul(2)
+                && oh as usize == (frame.height as usize).saturating_mul(2)
+            {
+                if let Ok(Some((filtered, _backend))) = crate::sr_engine::hardware_upscale_rgb24_report(
+                    &rgb, frame.width as usize, frame.height as usize,
+                ) {
+                    return Frame::from_bgra(ow, oh, frame.pts_ms, rgb24_to_bgra(&filtered));
+                }
+            }
             let src = rgb24_to_chw(&rgb, frame.width as usize, frame.height as usize);
             let dst = bicubic_resize_chw(
                 &src,

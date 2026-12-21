@@ -7,7 +7,8 @@
 mod render_queue;
 
 use render_queue::{
-    CHECKPOINT_FILE, FORMAT_MARKER, JobState, RenderPreset, RenderPolicy, RenderQueue,
+    CHECKPOINT_FILE, FORMAT_MARKER, HandlerRegistry, JobState, RenderExecutor,
+    RenderPreset, RenderPolicy, RenderQueue,
     SettleDetector, WatchPolicy,
 };
 use serde_json::{json, Value};
@@ -678,4 +679,277 @@ fn telemetry_reports_eta_and_throughput() {
         .complete(c, resumed, Duration::from_millis(1000))
         .unwrap();
     assert!(queue.eta(resumed).is_none());
+}
+// ---------------------------------------------------------------------------
+// The pool
+// ---------------------------------------------------------------------------
+
+/// The manifest that belongs to an output file.
+fn manifest_of(output: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.manifest.json", output.display()))
+}
+
+fn wave(scratch: &Scratch, name: &str) -> PathBuf {
+    let path = scratch.file(name);
+    let mut bytes = Vec::new();
+    let samples = 48_000u32;
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&48_000u32.to_le_bytes());
+    bytes.extend_from_slice(&96_000u32.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(samples * 2).to_le_bytes());
+    for n in 0..samples {
+        let sample = ((n % 100) as i16 - 50) * 200;
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// The public render operation runs real media work and writes its manifest.
+#[test]
+fn the_pool_runs_the_jobs_at_once_and_writes_their_output() {
+    let scratch = Scratch::new("pool");
+    let mut outputs = Vec::new();
+    for index in 0..4 {
+        let movie = wave(&scratch, &format!("movie-{index}.wav"));
+        let output = scratch.file(&format!("movie-{index}.master.wav"));
+        let request = json!({"action":"submit","source":movie,"output":output,"workers":4});
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .arg("--render-queue")
+            .arg(request.to_string())
+            .env("DISC_LIBRARY_DATA", &scratch.0)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        outputs.push(output);
+    }
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .arg("--render-queue")
+        .arg(r#"{"action":"run","workers":4}"#)
+        .env("DISC_LIBRARY_DATA", &scratch.0)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(response["jobs"].as_array().unwrap().len(), 4);
+    for job in response["jobs"].as_array().unwrap() {
+        assert_eq!(job["state"], "completed");
+        assert_eq!(job["workers"], 4);
+        assert!(job["frames"].as_u64().unwrap() > 0);
+    }
+    for output in outputs {
+        assert!(
+            fs::metadata(&output).unwrap().len() > 44,
+            "the output holds audio frames"
+        );
+        assert!(manifest_of(&output).exists());
+    }
+}
+
+/// The handler that ships with the module writes the output and the manifest
+/// that records what it did, and the manifest names no machine and no
+/// person.
+#[test]
+fn the_pool_writes_the_output_and_the_manifest() {
+    let scratch = Scratch::new("manifest");
+    let movie = wave(&scratch, "movie.wav");
+    let output = scratch.file("movie.preview.wav");
+    let request = json!({"source":movie,"output":output,"workers":2});
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .arg("--render-queue")
+        .arg(request.to_string())
+        .env("DISC_LIBRARY_DATA", &scratch.0)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        fs::metadata(&output).unwrap().len() > 44,
+        "the audio render contains frames"
+    );
+
+    let manifest = manifest_of(&output);
+    assert!(manifest.exists(), "the job wrote {}", manifest.display());
+    let document: Value = serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    assert!(document["job"].as_u64().unwrap() > 0);
+    assert_eq!(document["preset"], json!("audio"));
+    assert!(document["audio_frames"].as_u64().unwrap() > 0);
+    assert_eq!(
+        document["output_bytes"],
+        json!(fs::metadata(&output).unwrap().len())
+    );
+    assert_eq!(
+        document["output_sha256"].as_str().unwrap().len(),
+        64,
+        "the manifest carries the digest of the output"
+    );
+    let mut keys: Vec<&String> = document.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "audio_frames",
+            "job",
+            "output",
+            "output_bytes",
+            "output_sha256",
+            "preset",
+            "source",
+        ],
+        "the manifest carries the work and nothing that names the machine"
+    );
+}
+
+/// A job that is called off stops and settles as a cancelled job.
+#[test]
+fn the_pool_calls_a_job_off() {
+    let scratch = Scratch::new("cancel");
+    let movie = wave(&scratch, "movie.wav");
+    let pool = RenderExecutor::open(
+        scratch.file(CHECKPOINT_FILE),
+        policy(),
+        HandlerRegistry::new(),
+    )
+    .unwrap();
+    let running = pool
+        .enqueue(&movie, preset("audio", ".master.wav"), 0)
+        .unwrap();
+    let waiting = pool
+        .enqueue(&movie, preset("audio", ".master.wav"), 0)
+        .unwrap();
+    assert_eq!(pool.cancel_all(), 2);
+
+    for id in [running, waiting] {
+        let job = pool.get(id).expect("the job");
+        assert_eq!(
+            job.state,
+            JobState::Cancelled,
+            "job {id} settled as cancelled"
+        );
+    }
+    assert_eq!(
+        pool.counts().cancelled,
+        2,
+        "the queue counted the cancelled jobs"
+    );
+    assert_eq!(
+        pool.counts().waiting,
+        0,
+        "the cancelled jobs were not rescheduled"
+    );
+}
+
+/// The pool stops the workers and puts the work it did not run back on the
+/// queue.
+#[test]
+fn the_pool_stops_and_leaves_the_work_it_did_not_run() {
+    let scratch = Scratch::new("shutdown");
+    let movie = wave(&scratch, "movie.wav");
+    let mut pool = RenderExecutor::open(
+        scratch.file(CHECKPOINT_FILE),
+        policy(),
+        HandlerRegistry::new(),
+    )
+    .unwrap();
+    let id = pool
+        .enqueue(&movie, preset("audio", ".master.wav"), 0)
+        .unwrap();
+    pool.shutdown();
+    assert_eq!(pool.workers(), 0, "the workers stopped");
+    let job = pool.get(id).expect("the job");
+    assert_ne!(
+        job.state,
+        JobState::Completed,
+        "the job that was called off did not finish"
+    );
+}
+/// The real handler retries an unavailable source and observes cross-process cancellation.
+#[test]
+fn the_pool_runs_a_failed_job_again() {
+    for cancel in [false, true] {
+        let scratch = Scratch::new("retry");
+        let source = wave(&scratch, "recording.wav");
+        let output = scratch.file("master.wav");
+        let hidden = scratch.file("offline.wav");
+        let command = |action: &str, args: Value| {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_disc-library"));
+            cmd.env("DISC_LIBRARY_DATA", &scratch.0).args([
+                "--render-queue",
+                action,
+                &args.to_string(),
+            ]);
+            cmd
+        };
+        let call = |action: &str, args: Value| {
+            let response = command(action, args).output().unwrap();
+            assert!(
+                response.status.success(),
+                "{}",
+                String::from_utf8_lossy(&response.stderr)
+            );
+            serde_json::from_slice::<Value>(&response.stdout).unwrap()
+        };
+        let job = call("submit", json!({"source":source,"output":output}));
+        let query = json!({"id":job["id"]});
+        fs::rename(&source, &hidden).unwrap();
+        let run = command("run", json!({"workers":1,"base_ms":1000,"max_attempts":2}))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = call("status", query.clone());
+            if status["state"] == "waiting" {
+                assert_eq!(status["attempts"], 1);
+                assert!(status["error"].as_str().unwrap().contains("recording.wav"));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{status}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if cancel {
+            let result = call("cancel", query.clone());
+            assert_eq!(result["state"], "cancelling");
+        }
+        fs::rename(&hidden, &source).unwrap();
+        let result = run.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let status = call("status", query);
+        assert_eq!(status["attempts"], 1);
+        if cancel {
+            assert_eq!(status["state"], "cancelled");
+            assert!(!output.exists());
+        } else {
+            assert_eq!(status["state"], "completed");
+            assert_eq!(status["frames"], 48000);
+            let bytes = fs::read(&output).unwrap();
+            assert_eq!(&bytes[..4], b"RIFF");
+            assert_eq!(u16::from_le_bytes(bytes[34..36].try_into().unwrap()), 24);
+            assert!(bytes.len() >= 48_000 * 3);
+        }
+    }
 }

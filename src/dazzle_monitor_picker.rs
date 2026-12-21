@@ -139,13 +139,6 @@ impl Value {
             _ => None,
         }
     }
-
-    fn as_array_mut(&mut self) -> Option<&mut Vec<Value>> {
-        match self {
-            Value::Array(items) => Some(items),
-            _ => None,
-        }
-    }
 }
 
 /// The cursor of the document reader.
@@ -2445,6 +2438,19 @@ mod tests {
             .insert("content_digest".to_owned(), Value::Text(digest));
     }
 
+    /// The mutable list a document holds under one key.
+    fn array_mut<'a>(document: &'a mut Value, key: &str) -> &'a mut Vec<Value> {
+        match document
+            .as_object_mut()
+            .expect("the declaration is an object")
+            .get_mut(key)
+            .expect("the key is held")
+        {
+            Value::Array(items) => items,
+            _ => panic!("{} is not a list", key),
+        }
+    }
+
     /// Find one node of the object tree by its identifier.
     fn find_node_mut<'a>(document: &'a mut Value, id: &str) -> Option<&'a mut Value> {
         let tree = document.as_object_mut()?.get_mut("object_tree")?;
@@ -2460,7 +2466,10 @@ mod tests {
         if found {
             return Some(node);
         }
-        let children = node.as_object_mut()?.get_mut("children")?.as_array_mut()?;
+        let children = match node.as_object_mut()?.get_mut("children")? {
+            Value::Array(items) => items,
+            _ => return None,
+        };
         for child in children {
             if let Some(found) = find_in_node(child, id) {
                 return Some(found);
@@ -2572,13 +2581,7 @@ mod tests {
     #[test]
     fn a_slot_outside_the_catalog_is_refused() {
         let mut document = parse_declaration();
-        let slots = document
-            .as_object_mut()
-            .unwrap()
-            .get_mut("slots")
-            .unwrap()
-            .as_array_mut()
-            .unwrap();
+        let slots = array_mut(&mut document, "slots");
         slots[0]
             .as_object_mut()
             .unwrap()
@@ -2621,13 +2624,7 @@ mod tests {
     #[test]
     fn a_forbidden_word_in_a_scenario_is_refused() {
         let mut document = parse_declaration();
-        let scenarios = document
-            .as_object_mut()
-            .unwrap()
-            .get_mut("acceptance_scenarios")
-            .unwrap()
-            .as_array_mut()
-            .unwrap();
+        let scenarios = array_mut(&mut document, "acceptance_scenarios");
         scenarios[2]
             .as_object_mut()
             .unwrap()
@@ -2655,13 +2652,7 @@ mod tests {
     #[test]
     fn a_version_in_a_scenario_is_refused() {
         let mut document = parse_declaration();
-        let scenarios = document
-            .as_object_mut()
-            .unwrap()
-            .get_mut("acceptance_scenarios")
-            .unwrap()
-            .as_array_mut()
-            .unwrap();
+        let scenarios = array_mut(&mut document, "acceptance_scenarios");
         scenarios[0]
             .as_object_mut()
             .unwrap()

@@ -460,7 +460,7 @@ fn a_recording_is_split_by_size_and_by_time() {
         scene: "Main".to_string(),
         profile: "Home".to_string(),
         title: "Concert".to_string(),
-        extension: "mkv".to_string(),
+        extension: "mp4".to_string(),
     };
 
     let mut splitter = RecordingSplitter::new(
@@ -473,14 +473,14 @@ fn a_recording_is_split_by_size_and_by_time() {
     .unwrap();
 
     let first = splitter.start(&context, 0).unwrap();
-    assert_eq!(first.name, "2026-12-19_20-45-00_Main_Concert.mkv");
+    assert_eq!(first.name, "2026-12-19_20-45-00_Main_Concert.mp4");
 
     // The file grows until it reaches the size the caller asked for.
     assert!(splitter.record(600, 100, &context).unwrap().is_none());
     let split = splitter.record(600, 200, &context).unwrap().unwrap();
     assert_eq!(split.trigger, SplitTrigger::Size { bytes: 1000 });
     assert_eq!(split.completed.bytes, 1200);
-    assert_eq!(split.completed.name, "2026-12-19_20-45-00_Main_Concert.mkv");
+    assert_eq!(split.completed.name, "2026-12-19_20-45-00_Main_Concert.mp4");
     assert_eq!(split.started.bytes, 0);
     assert_eq!(split.started.started_at_ms, 200);
 
@@ -508,11 +508,11 @@ fn the_name_of_a_file_carries_the_day_the_time_and_the_scene() {
         scene: "Main stage".to_string(),
         profile: "Home".to_string(),
         title: "Concert".to_string(),
-        extension: "mkv".to_string(),
+        extension: "mp4".to_string(),
     };
 
     let name = template.render(&context).unwrap();
-    assert_eq!(name, "2026-12-19_20-45-00_Main-stage_Home_Concert.mkv");
+    assert_eq!(name, "2026-12-19_20-45-00_Main-stage_Home_Concert.mp4");
 
     // The name holds no path and no name of the person or of the machine.
     assert!(!name.contains('/'));
@@ -529,6 +529,20 @@ fn the_name_of_a_file_carries_the_day_the_time_and_the_scene() {
     assert!(FileNameTemplate::parse("../{title}").is_err());
     assert!(FileNameTemplate::parse("{title}").is_ok());
 
+    let mut audio = context.clone();
+    audio.extension = "WAV".to_string();
+    assert!(template.render(&audio).unwrap().ends_with(".wav"));
+    let mut unsupported = context.clone();
+    unsupported.extension = "mkv".to_string();
+    assert!(template.render(&unsupported).is_err());
+    let mut missing_extension = context.clone();
+    missing_extension.extension.clear();
+    assert!(template.render(&missing_extension).is_err());
+    let mut splitter = RecordingSplitter::new(template.clone(), vec![SplitTrigger::Manual]).unwrap();
+    let original = splitter.start(&context, 0).unwrap();
+    assert!(splitter.split(&unsupported, 1).is_err());
+    assert_eq!(splitter.current(), Some(&original));
+
     // A value that carries a path is refused, so a title cannot smuggle the
     // name of a person or of a machine into the file name.
     let mut leaked = context.clone();
@@ -540,9 +554,9 @@ fn the_name_of_a_file_carries_the_day_the_time_and_the_scene() {
     // A value that is empty falls back to a neutral name.
     let mut empty = context.clone();
     empty.title = String::new();
-    empty.extension = String::new();
+    empty.extension = "mp4".to_string();
     let name = template.render(&empty).unwrap();
-    assert!(name.ends_with("_untitled.media"), "the name was {name}");
+    assert!(name.ends_with("_untitled.mp4"), "the name was {name}");
 }
 
 #[test]
@@ -840,7 +854,7 @@ fn the_recording_rolls_to_a_new_file_before_the_disk_is_full() {
 
     // A recording that can be moved to a new file is moved to one.
     coupled.set_recording(Some(RecordingState {
-        name: "2026-12-19_20-45-00_Main.mkv".to_string(),
+        name: "2026-12-19_20-45-00_Main.mp4".to_string(),
         bytes: 4096,
         can_roll: true,
     }));
@@ -848,7 +862,7 @@ fn the_recording_rolls_to_a_new_file_before_the_disk_is_full() {
 
     // A recording that cannot be moved to a new file stops instead.
     coupled.set_recording(Some(RecordingState {
-        name: "2026-12-19_20-45-00_Main.mkv".to_string(),
+        name: "2026-12-19_20-45-00_Main.mp4".to_string(),
         bytes: 4096,
         can_roll: false,
     }));
@@ -1059,14 +1073,14 @@ fn the_surface_answers_what_it_holds() {
     assert_eq!(template.as_str(), "{title}.{ext}");
     let context = TemplateContext {
         title: "Concert".to_string(),
-        extension: "mkv".to_string(),
+        extension: "mp4".to_string(),
         ..TemplateContext::default()
     };
     let mut splitter = RecordingSplitter::new(template, vec![SplitTrigger::Manual]).unwrap();
     assert_eq!(splitter.template().as_str(), "{title}.{ext}");
     assert!(splitter.current().is_none());
     let segment = splitter.start(&context, 0).unwrap();
-    assert_eq!(segment.name, "Concert.mkv");
+    assert_eq!(segment.name, "Concert.mp4");
     assert_eq!(splitter.current().unwrap().bytes, 0);
 
     // The coupling answers what it holds.
@@ -1074,7 +1088,7 @@ fn the_surface_answers_what_it_holds() {
     assert_eq!(coupled.reserve_bytes(), 4096);
     assert!(coupled.recording().is_none());
     coupled.set_recording(Some(RecordingState {
-        name: "Concert.mkv".to_string(),
+        name: "Concert.mp4".to_string(),
         bytes: 10,
         can_roll: false,
     }));

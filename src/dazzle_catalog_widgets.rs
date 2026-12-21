@@ -249,6 +249,35 @@ pub fn settings_panel() -> &'static Declaration {
     })
 }
 
+/// Choices projected by the settings declaration into the shipped UI.
+pub fn accelerator_choices() -> Vec<String> {
+    static CHOICES: OnceLock<Vec<String>> = OnceLock::new();
+    CHOICES.get_or_init(read_accelerator_choices).clone()
+}
+
+fn read_accelerator_choices() -> Vec<String> {
+    let fallback = || vec!["auto".into(), "npu".into(), "gpu".into(), "cpu".into(), "dsp".into()];
+    let document: Value = match serde_json::from_str(SETTINGS_SOURCE) {
+        Ok(document) => document,
+        Err(_) => return fallback(),
+    };
+    let Some(children) = document.pointer("/object_tree/children").and_then(Value::as_array) else {
+        return fallback();
+    };
+    let choices = children.iter().flat_map(|group| group.get("children").and_then(Value::as_array).into_iter().flatten())
+        .find(|node| node.get("id").and_then(Value::as_str) == Some("setting.disc-library.settings.accelerator"))
+        .and_then(|node| node.get("properties"))
+        .and_then(|properties| properties.get("options"))
+        .and_then(Value::as_array)
+        .map(|options| options.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>());
+    match choices {
+        Some(choices) if !choices.is_empty()
+            && choices.iter().all(|choice| ["auto", "npu", "gpu", "cpu", "dsp"].contains(&choice.as_str()))
+            && choices.iter().collect::<std::collections::BTreeSet<_>>().len() == choices.len() => choices,
+        _ => fallback(),
+    }
+}
+
 /// The library catalog declaration.
 pub fn library_catalog() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();

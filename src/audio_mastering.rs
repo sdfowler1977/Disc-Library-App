@@ -214,6 +214,8 @@ pub struct Soundtrack {
     pub sample_rate: u32,
     pub channels: usize,
     pub samples: Vec<f32>,
+    pub language: [u8; 3],
+    pub name: String,
 }
 
 impl Soundtrack {
@@ -222,6 +224,8 @@ impl Soundtrack {
             sample_rate: sample_rate.max(1),
             channels: channels.max(1),
             samples,
+            language: *b"und",
+            name: "Sound".into(),
         }
     }
 
@@ -1631,6 +1635,9 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
 
 /// Write a wave file.
 pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> {
+    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")) {
+        return Err("Wave output requires a .wav destination".into());
+    }
     let frames = track.frames();
     let stride = format.stride();
     let body_len = frames * track.channels * stride;
@@ -2350,6 +2357,9 @@ mod tests {
         let left = tone(0.05, 1000.0, 0.5);
         let right = tone(0.05, 440.0, 0.25);
         let source = track(vec![left, right]);
+        let rejected = dir.join("sound.mkv");
+        assert!(write_wave(&rejected, &source, WaveFormat::Float32).is_err());
+        assert!(!rejected.exists());
 
         let path = dir.join("stereo.wav");
         write_wave(&path, &source, WaveFormat::Float32).expect("write");

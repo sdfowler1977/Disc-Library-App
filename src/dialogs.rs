@@ -3,7 +3,7 @@ impl App {
     fn mode_hint(&self) -> &'static str {
         match self.cap_mode {
             crate::capture::CaptureMode::Window => {
-                "Ready. Uses DXGI Desktop Duplication + WASAPI + Media Foundation H.264/AAC."
+                "Record the selected window or display with system audio."
             }
             crate::capture::CaptureMode::Automatic => {
                 "Ready. The engine follows the picture on the focused monitor and stops itself when it ends."
@@ -91,7 +91,7 @@ impl App {
             return
         }
         if matches!(self.page, Page::Connections | Page::Details) {
-            self.btn(c, x + s - 196, t + 18, 108, 32, "adv:open", "Advanced", if self.adv_open { 2 } else { 0 });
+            self.btn(c, x + s - 226, t + 18, 138, 32, "adv:open", "Professional Mode", if self.adv_open { 2 } else { 0 });
         }
         if self.page == Page::Connections {
             let paired = home().join("worker.peer").is_file();
@@ -245,8 +245,6 @@ impl App {
             self.btn(c, x + s - 120, t + 586, 120, 42, "apply", "Apply", 1);
             return;
         }
-        let Some(i) = self.index() else { return };
-        let j = self.jobs[i].clone();
         if self.page == Page::Preview {
             c.panel(x, t + 84, 640, 360, 0, 0x03070c, 0x03070c);
             let presented = self.viewport.present(
@@ -337,6 +335,8 @@ impl App {
             self.btn(c, x + 510, t + 464, 130, 41, "close", "Back", 1);
             return;
         }
+        let Some(i) = self.index() else { return };
+        let j = self.jobs[i].clone();
         let can = !j.active() && j.phase != "Saved" && j.phase != "Archived";
         c.txt(
             x,
@@ -510,6 +510,7 @@ impl App {
         self.focus = usize::MAX;
         self.cap_editing.clear();
         self.page = match self.page {
+            Page::Preview if self.operation.previewing => { self.operation.previewing = false; Page::Operations },
             Page::Preview => Page::Details,
             _ => Page::Main,
         }
@@ -696,7 +697,25 @@ impl App {
         }
     }
     fn input(&mut self, s: &str) {
+        if self.page == Page::Operations {self.operation.input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
+        if self.page == Page::Settings {
+            if let Some((_, draft)) = self.accelerator_editing.as_mut() {
+                for ch in s.chars() {
+                    if self.all && (ch == '\u{8}' || !ch.is_control()) {
+                        draft.clear();
+                        self.all = false;
+                    }
+                    if ch == '\u{8}' { draft.pop(); }
+                    else if ch == '\r' || ch == '\n' {
+                        if let Err(error) = self.commit_accelerator_edit() { self.status = error; }
+                        return;
+                    }
+                    else if !ch.is_control() { draft.push(ch); }
+                }
+            }
+            return;
+        }
         if self.page == Page::Capture && self.capture.is_none() {
             // Keyboard input routes to the capture title, or to the Advanced capture
             // setting whose field was clicked last (cap_editing).
@@ -740,14 +759,43 @@ impl App {
         }
     }
     fn apply(&mut self) -> R<()> {
+        self.commit_accelerator_edit()?;
         if self.locked("apply") || self.mcp.busy() {
             return Err("Settings unlock when all jobs finish or stop.".into());
         }
-        if !self.edit.dest.is_empty() || self.page != Page::Connections {
+        let accelerator_only_without_folder = if self.page == Page::Settings && self.edit.dest.is_empty() {
+            let mut permitted = self.cfg.clone();
+            permitted.extra.accelerator = self.edit.extra.accelerator.clone();
+            permitted.extra.accelerator_tile = self.edit.extra.accelerator_tile;
+            permitted.extra.accelerator_halo = self.edit.extra.accelerator_halo;
+            permitted.extra.accelerator_budget_ms = self.edit.extra.accelerator_budget_ms;
+            permitted.extra.denoise_grain_mode = self.edit.extra.denoise_grain_mode.clone();
+            permitted.extra.invalid_policy_rows = self.edit.extra.invalid_policy_rows.clone();
+            self.edit == permitted
+        } else {
+            false
+        };
+        if !accelerator_only_without_folder && (!self.edit.dest.is_empty() || self.page != Page::Connections) {
             self.edit.validate()?;
+        }
+        let accelerator = &self.edit.extra;
+        if let Some((key, value)) = accelerator.invalid_policy_rows.first() {
+            return Err(format!("Invalid saved {key} value {value:?}. Enter a replacement in Settings."));
+        }
+        if !matches!(accelerator.accelerator.as_str(), "auto" | "npu" | "gpu" | "cpu" | "dsp")
+            || accelerator.accelerator_tile == 0
+            || !accelerator.accelerator_budget_ms.is_finite()
+            || accelerator.accelerator_budget_ms <= 0.0 {
+            return Err("Choose a valid accelerator and frame budget.".into());
         }
         fs::create_dir_all(home()).msg()?;
         save(&home().join("settings"), &self.edit.data())?;
+        crate::accelerator::configure(
+            &accelerator.accelerator,
+            accelerator.accelerator_tile,
+            accelerator.accelerator_halo,
+            accelerator.accelerator_budget_ms,
+        )?;
         self.cfg = self.edit.clone();
         self.connect();
         self.page = Page::Main;
@@ -778,6 +826,8 @@ impl App {
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
     fn action(&mut self, key: &str) -> R<()> {
+        if key == "reset" { self.accelerator_editing = None; }
+        if key == "operations_page" || key.starts_with("op:") {return self.operation_action(key)}
         if let Some(res) = self.handle_advanced_action(key) {
             return res;
         }
@@ -872,8 +922,8 @@ impl App {
                 self.edit.extra.capture_mode = "basic".into();
                 self.cap_editing.clear();
             }
-            "capmode:advanced" => {
-                self.edit.extra.capture_mode = "advanced".into();
+            "capmode:professional" => {
+                self.edit.extra.capture_mode = "professional".into();
                 self.cap_editing.clear();
             }
             "capautorec" => {
@@ -896,7 +946,6 @@ impl App {
             "captiming:cfr" => self.edit.extra.capture_timing = "cfr".into(),
             "captiming:vfr" => self.edit.extra.capture_timing = "vfr".into(),
             "capcontainer:mp4" => self.edit.extra.capture_container = "mp4".into(),
-            "capcontainer:wmv" => self.edit.extra.capture_container = "wmv".into(),
             k if k.starts_with("capedit:") => {
                 self.cap_editing = k["capedit:".len()..].into();
             }
@@ -1044,13 +1093,10 @@ impl App {
                             // the environment over those - all uncapped.
                             let mut settings = crate::screen_capture::config::EngineSettings::load();
                             crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
+                            crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
                             crate::screen_capture::settings::apply_overrides(&mut settings);
                             settings.validate()?;
-                            let ext = if settings.basic.container.eq_ignore_ascii_case("wmv") {
-                                "wmv"
-                            } else {
-                                "mp4"
-                            };
+                            let ext = "mp4";
                             let candidate = out_dir.join(format!("{base_name}.{ext}"));
                             let out_file = if candidate.exists() {
                                 out_dir.join(format!("{base_name}-{}.{ext}", id()))
@@ -1067,11 +1113,12 @@ impl App {
                                 .cloned()
                                 .unwrap_or(crate::capture::CaptureSource {
                                     id: "monitor:0".into(),
-                                    label: "Primary Display — DXGI".into(),
+                                    label: "Primary Display".into(),
                                     hwnd: 0,
                                 });
                             let mut settings = capture_engine_settings();
                             crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
+                            crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
                             crate::screen_capture::settings::apply_overrides(&mut settings);
                             let video = crate::screen_capture::settings::video_settings(
                                 &settings,
@@ -1101,12 +1148,16 @@ impl App {
                             let mut settings = capture_engine_settings_from(&rows);
                             let _ = crate::overrides::save_capture_rows(&rows);
                             crate::screen_capture::settings::promote_extra(&mut settings, &self.edit.extra);
+                            crate::screen_capture::settings::apply_studio(&mut settings, &crate::engine_cli::runtime_settings()?)?;
                             crate::screen_capture::settings::apply_overrides(&mut settings);
-                            let handle = crate::screen_capture::engine::start_capture(
+                            let (replay, control) = self.mcp.capture_bindings()?;
+                            let handle = crate::screen_capture::engine::start_capture_with_replay(
                                 engine_mode,
                                 &settings,
                                 &out_dir,
                                 &base_name,
+                                Some(replay),
+                                Some(control),
                             )?;
                             self.capture = Some(crate::capture::ActiveCapture::Engine(handle));
                             self.status = format!(

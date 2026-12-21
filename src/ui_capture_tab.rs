@@ -1,10 +1,10 @@
-// The Capture tab: a Basic (Automatic) vs Advanced Capture workspace.
-// Basic records played video hands-free; Advanced adds the studio controls (scenes, layers,
+// The Capture tab: a Basic Mode and Professional Mode workspace.
+// Basic records played video hands-free; Professional Mode adds the studio controls (scenes, layers,
 // streaming outputs, AI camera/microphone effects, capture cards and encoder tuning).
 // The automation, AI-assistance and upscaling controls are shared by both modes.
 // Included inside ui.rs; matches the existing dark-slate PANEL/FIELD/CYAN/AMBER UI style.
 impl App {
-    /// A text field for the Advanced capture settings. Clicking it routes keyboard input
+    /// A text field for the Professional Mode capture settings. Clicking it routes keyboard input
     /// (see App::input) into the matching setting through cap_editing.
     fn cap_field(
         &mut self,
@@ -32,11 +32,7 @@ impl App {
             x + 10,
             y + (h - 14) / 2,
             w - 20,
-            if value.is_empty() {
-                placeholder
-            } else {
-                value
-            },
+            if value.is_empty() { placeholder } else { value },
             13,
             false,
             if value.is_empty() { MUTED } else { WHITE },
@@ -226,7 +222,7 @@ impl App {
 
     fn draw_capture_workspace(&mut self, c: &mut Canvas, w: i32, h: i32) {
         let active = self.jobs.iter().filter(|j| j.active()).count();
-        let advanced = self.edit.extra.capture_mode == "advanced";
+        let professional = crate::overrides::capture_mode_is_advanced(&self.edit.extra);
         let cam_fx = self.edit.extra.capture_camera_fx;
         let mic_fx = self.edit.extra.capture_mic_fx;
         let tune_sel = match self.edit.extra.capture_encoder_tune.as_str() {
@@ -242,7 +238,7 @@ impl App {
         } else {
             self.edit.detail as usize
         };
-        // Header: title, the Basic/Advanced mode switch and the pending-changes actions.
+        // Header: title, the mode switch and the pending-changes actions.
         c.txt(24, 79, 130, "Capture", 21, true, WHITE);
         self.btn(
             c,
@@ -251,22 +247,22 @@ impl App {
             110,
             34,
             "capmode:basic",
-            "Basic",
-            if !advanced { 2 } else { 0 },
+            "Basic Mode",
+            if !professional { 2 } else { 0 },
         );
         self.btn(
             c,
             288,
             76,
-            130,
+            164,
             34,
-            "capmode:advanced",
-            "Advanced",
-            if advanced { 2 } else { 0 },
+            "capmode:professional",
+            "Professional Mode",
+            if professional { 2 } else { 0 },
         );
         // The header describes the selected capture-engine mode, so the mode buttons and the
         // line that explains them stay together.
-        c.txt(434, 86, w - 664, self.mode_hint(), 12, false, SOFT);
+        c.txt(465, 86, w - 695, self.mode_hint(), 12, false, SOFT);
         self.btn(c, w - 108, 74, 84, 32, "reset", "Reset", 0);
         self.btn(
             c,
@@ -275,7 +271,11 @@ impl App {
             100,
             32,
             "apply",
-            if active > 0 { "Job running" } else { design::APPLY },
+            if active > 0 {
+                "Job running"
+            } else {
+                design::APPLY
+            },
             1,
         );
         let top = 118;
@@ -305,7 +305,16 @@ impl App {
         }
         c.txt(48, top + 210, 90, "Title", 14, true, WHITE);
         let title = self.cap_title.clone();
-        self.cap_field(c, 150, top + 206, lw - 150, 28, "capedit:", &title, "Stream Capture");
+        self.cap_field(
+            c,
+            150,
+            top + 206,
+            lw - 150,
+            28,
+            "capedit:",
+            &title,
+            "Stream Capture",
+        );
         c.txt(48, top + 242, 90, "Library", 14, true, WHITE);
         self.btn(
             c,
@@ -330,17 +339,25 @@ impl App {
         let status_line = if let Some(ref cap) = self.capture {
             let secs = cap.elapsed().as_secs();
             let frames = cap.frames();
-            format!("Recording {:02}:{:02}   ({frames} frames)", secs / 60, secs % 60)
+            format!(
+                "Recording {:02}:{:02}   ({frames} frames)",
+                secs / 60,
+                secs % 60
+            )
         } else {
             let target_dir = if !self.cfg.dest.is_empty() {
                 let lib = crate::library::Settings::load(std::path::Path::new(&self.cfg.dest));
-                if self.cap_is_tv { lib.tv } else { lib.movies }
+                if self.cap_is_tv {
+                    lib.tv
+                } else {
+                    lib.movies
+                }
             } else {
                 home()
             };
             format!("Destination: {}", target_dir.display())
         };
-        c.txt(48, top + 274, lw - 48, &status_line, 12, false, SOFT);
+        c.txt(48, top + 270, lw - 48, &status_line, 12, false, SOFT);
         self.btn(
             c,
             48,
@@ -355,9 +372,9 @@ impl App {
             },
             1,
         );
-        // Right column: mode information (Basic) or the studio controls (Advanced).
+        // Right column: mode information (Basic) or the studio controls (Professional Mode).
         c.panel(rx, top, rw, ph, 14, PANEL, LINE);
-        if advanced {
+        if professional {
             let fw = rw - 48;
             c.txt(rx + 24, top + 14, fw, "Studio", 15, true, WHITE);
             c.txt(rx + 24, top + 34, 200, "Scene", 13, true, WHITE);
@@ -398,7 +415,16 @@ impl App {
             );
             c.txt(rx + 24, top + 184, 200, "Capture card", 13, true, WHITE);
             let card = self.edit.extra.capture_card.clone();
-            self.cap_field(c, rx + 24, top + 200, fw, 28, "capedit:card", &card, "Any input device");
+            self.cap_field(
+                c,
+                rx + 24,
+                top + 200,
+                fw,
+                28,
+                "capedit:card",
+                &card,
+                "Any input device",
+            );
             let hw2 = (fw - 8) / 2;
             self.toggle(
                 c,
@@ -436,8 +462,16 @@ impl App {
                 );
             }
         } else {
-            c.txt(rx + 24, top + 14, rw - 48, "Basic Capture", 15, true, WHITE);
-            c.txt(rx + 24, top + 52, rw - 48, "Records played video hands-free.", 13, false, SOFT);
+            c.txt(rx + 24, top + 14, rw - 48, "Basic Mode", 15, true, WHITE);
+            c.txt(
+                rx + 24,
+                top + 52,
+                rw - 48,
+                "Records played video hands-free.",
+                13,
+                false,
+                SOFT,
+            );
             c.txt(
                 rx + 24,
                 top + 76,
@@ -482,18 +516,45 @@ impl App {
         let rc_sel = cap_settings.basic.rate_control.trim().to_lowercase();
         let codec_sel = cap_settings.basic.video_codec.trim().to_lowercase();
         let timing_sel = cap_settings.basic.timing.trim().to_lowercase();
-        let container_sel = cap_settings.basic.container.trim().to_lowercase();
+        let container_sel = "mp4";
         let row_y = band_y + 34;
         c.txt(40, band_y + 20, 130, "Bitrate (kbps)", 12, true, WHITE);
         let bitrate = self.edit.extra.capture_video_bitrate_kbps.clone();
         self.cap_field(c, 40, row_y, 120, 28, "capedit:bitrate", &bitrate, "8000");
-        c.txt(172, band_y + 20, 130, "Frame rate (fps)", 12, true, WHITE);
+        c.txt(172, band_y + 20, 130, "FPS", 12, true, WHITE);
         let fps = self.edit.extra.capture_fps.clone();
         self.cap_field(c, 172, row_y, 64, 28, "capedit:fps", &fps, "30");
         c.txt(248, band_y + 20, 140, "Rate control", 12, true, WHITE);
-        self.btn(c, 248, row_y, 46, 26, "caprc:cbr", "CBR", if rc_sel == "cbr" { 2 } else { 0 });
-        self.btn(c, 298, row_y, 46, 26, "caprc:vbr", "VBR", if rc_sel == "vbr" { 2 } else { 0 });
-        self.btn(c, 348, row_y, 46, 26, "caprc:cqp", "CQP", if rc_sel == "cqp" { 2 } else { 0 });
+        self.btn(
+            c,
+            248,
+            row_y,
+            46,
+            26,
+            "caprc:cbr",
+            "CBR",
+            if rc_sel == "cbr" { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            298,
+            row_y,
+            46,
+            26,
+            "caprc:vbr",
+            "VBR",
+            if rc_sel == "vbr" { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            348,
+            row_y,
+            46,
+            26,
+            "caprc:cqp",
+            "CQP",
+            if rc_sel == "cqp" { 2 } else { 0 },
+        );
         self.btn(
             c,
             398,
@@ -567,16 +628,6 @@ impl App {
             "MP4",
             if container_sel == "mp4" { 2 } else { 0 },
         );
-        self.btn(
-            c,
-            860,
-            row_y,
-            46,
-            26,
-            "capcontainer:wmv",
-            "WMV",
-            if container_sel == "wmv" { 2 } else { 0 },
-        );
         c.txt(918, band_y + 20, 260, "Audio tracks", 12, true, WHITE);
         let tracks = self.edit.extra.capture_audio_tracks.clone();
         self.cap_field(
@@ -642,7 +693,15 @@ impl App {
             "Enable AI assistance",
             self.edit.extra.ai_assist,
         );
-        c.txt(ix, strip_y + 80, iw, "Everything runs locally when AI is off.", 12, false, MUTED);
+        c.txt(
+            ix,
+            strip_y + 80,
+            iw,
+            "Everything runs locally when AI is off.",
+            12,
+            false,
+            MUTED,
+        );
         let bw = (iw - 18) / 4;
         for (i, s) in ["Standard", "Adaptive", "AI worker", "AI DVD"]
             .iter()

@@ -25,6 +25,7 @@ pub enum SourceKind {
     Asf,
     /// An MPEG-2 program stream, the shape a DVD video is stored in.
     ProgramStream,
+    TransportStream,
     /// A bare MPEG-2 video elementary stream.
     Mpeg2Elementary,
     /// A bare AC-3 audio elementary stream.
@@ -131,7 +132,10 @@ fn head(path: &Path, count: usize) -> R<Vec<u8>> {
 
 /// Work out what kind of source this is by looking at its bytes.
 pub fn detect(path: &Path) -> R<SourceKind> {
-    let bytes = head(path, 64)?;
+    let bytes = head(path, 576)?;
+    if super::transport::packet_layout(&bytes).is_some() {
+        return Ok(SourceKind::TransportStream);
+    }
     if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
         return Ok(SourceKind::Mp4);
     }
@@ -169,6 +173,30 @@ pub fn detect(path: &Path) -> R<SourceKind> {
     Err("Unsupported source format".into())
 }
 
+pub(super) fn probe_transport(path: &Path) -> R<(Info, u64)> {
+    use super::transport::{demux, Codec};
+    let tracks = demux(&std::fs::read(path).map_err(|e| e.to_string())?)?;
+    let video = tracks.iter().find(|track| track.codec == Codec::Video)
+        .ok_or("Transport stream has no MPEG-2 picture track")?;
+    let sequence = super::mpeg2::find_sequence_header(&video.bytes)
+        .ok_or("Transport stream has no MPEG-2 sequence header")?;
+    let count = tracks.iter().filter(|track| track.codec != Codec::Video).count();
+    let audio = tracks.iter().filter(|track| track.codec != Codec::Video)
+        .min_by_key(|track| !track.language.eq_ignore_ascii_case(b"eng"));
+    let info = Info {
+        size: (sequence.width as u32, sequence.height as u32),
+        fps: (sequence.frame_rate_num, sequence.frame_rate_den),
+        video: VIDEO_MPEG2,
+        audio: match audio.map(|track| track.codec) {
+            Some(Codec::Ac3) => AUDIO_AC3,
+            Some(Codec::Aac) => AUDIO_AAC,
+            _ => 0,
+        },
+        ..Info::default()
+    };
+    Ok((info, count as u64))
+}
+
 /// Read what the pipeline needs to know about a source.
 pub fn probe(path: &Path) -> R<Info> {
     match detect(path)? {
@@ -177,6 +205,7 @@ pub fn probe(path: &Path) -> R<Info> {
         SourceKind::Avi => super::containers::probe_avi(path),
         SourceKind::Asf => super::containers::probe_asf(path),
         SourceKind::ProgramStream => probe_program_stream(path),
+        SourceKind::TransportStream => probe_transport(path).map(|(info, _)| info),
         SourceKind::Mpeg2Elementary => probe_mpeg2_elementary(path),
         SourceKind::Ac3Elementary => probe_ac3_elementary(path),
         SourceKind::Legacy(kind) => match kind {

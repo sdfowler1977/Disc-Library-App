@@ -49,11 +49,20 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
             a.page = Page::Connections
         } else if screen == "settings" {
             a.page = Page::Settings
-        } else if screen == "capture" || screen == "capture-advanced" {
+        } else if screen == "operations" || screen.starts_with("operations-") {
+            a.page = Page::Operations;
+            if let Some(operation) = screen.strip_prefix("operations-") {
+                let kind = if operation == "render" { "render_queue" } else { operation };
+                if let Some(index) = operation_names().iter().position(|name| *name == kind) {
+                    let _ = a.operation_action(&format!("op:kind:{kind}"));
+                    a.operation.choices_page = index / 4;
+                }
+            }
+        } else if screen == "capture" || matches!(screen, "capture-professional" | "capture-advanced") {
             a.page = Page::Capture;
             a.cap_sources = crate::capture::list_sources();
-            if screen == "capture-advanced" {
-                a.edit.extra.capture_mode = "advanced".into();
+            if matches!(screen, "capture-professional" | "capture-advanced") {
+                a.edit.extra.capture_mode = "professional".into();
             }
         } else if let Some(j) = a.jobs.first() {
             a.selected = j.id.clone();
@@ -147,7 +156,14 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
                 0x100 => {
                     dirty = true;
                     match msg.wp {
+                        27 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
+                            a.accelerator_editing = None;
+                            a.all = false;
+                        }
                         27 => a.close(),
+                        13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
+                            if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
+                        }
                         9 => {
                             let len = a.hits.len().max(1);
                             a.focus = if get_key_state(16) < 0 {
@@ -188,7 +204,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
                         a.status = e;
                         if matches!(a.page,Page::Library|Page::Batch) {
                             a.lib.note=a.status.clone()
-                        } else if a.page != Page::Main {
+                        } else if !matches!(a.page, Page::Main | Page::Settings) {
                             a.page = Page::Main
                         }
                     }
@@ -254,6 +270,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) {
             initial_scan=false;
         }
         dirty |= a.poll();
+        if a.page == Page::Operations && a.operation.running { dirty = true; }
         if dirty || last.elapsed().as_secs() >= 3 {
             let r = get_client_rect(win);
             if r.r > 16 && r.b > 16 {
