@@ -4596,6 +4596,10 @@ fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, r
 pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+    if name == "streaming_outputs" {
+        let _ = crate::streaming_outputs::OperationState::from_text(text)?;
+        return Ok(values);
+    }
     for field in ["source", "source_path", "output", "second", "action", "id", "passphrase", "passphrase_file", "packet", "palette"] {
         if values.contains_key(field) {
             return Err(format!(
@@ -4967,7 +4971,9 @@ pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
 fn streaming_outputs_operation(input: &Value) -> R<Value> {
     let state = load_streaming_outputs_state()?;
     let output = crate::streaming_outputs::operation(input, &state)?;
-    persist_streaming_outputs_state(&output.state)?;
+    if output.state != state {
+        persist_streaming_outputs_state(&output.state)?;
+    }
     Ok(output.response)
 }
 
@@ -4976,6 +4982,12 @@ fn streaming_outputs_operation(input: &Value) -> R<Value> {
 /// saved document cannot be read.
 fn load_streaming_outputs_state() -> R<crate::streaming_outputs::OperationState> {
     use crate::settings_registry::Origin;
+    let studio_path = crate::queue::home().join("studio.json");
+    if std::fs::symlink_metadata(&studio_path)
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err("studio.json must not be a symbolic link".into());
+    }
     let settings = runtime_settings()?;
     let (value, origin) = settings
         .get_with_origin("streaming_outputs")
@@ -4996,16 +5008,28 @@ fn persist_streaming_outputs_state(state: &crate::streaming_outputs::OperationSt
     let text = state.to_text();
     // The state must read back cleanly before it is stored.
     crate::streaming_outputs::OperationState::from_text(&text)?;
-    let mut settings = runtime_settings()?;
     let dir = crate::queue::home();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock_path = dir.join("studio.lock");
+    let studio_path = dir.join("studio.json");
+    for guarded in [&lock_path, &studio_path] {
+        if std::fs::symlink_metadata(guarded)
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(format!(
+                "{} must not be a symbolic link",
+                guarded.display()
+            ));
+        }
+    }
     let lock = File::options()
         .create(true)
         .read(true)
         .write(true)
-        .open(dir.join("studio.lock"))
+        .open(lock_path)
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
+    let mut settings = runtime_settings()?;
     settings
         .set_user(
             "streaming_outputs",
