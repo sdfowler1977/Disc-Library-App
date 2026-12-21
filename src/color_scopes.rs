@@ -1,8 +1,9 @@
 //! Colour grading, cube look up tables and the scopes that measure a picture.
 //!
-//! Everything here is plain safe Rust over the standard library. There is no
-//! external program, no third party crate and no unsafe code, and the same
-//! picture always produces the same result whichever cores happen to be free.
+//! Everything here is plain safe Rust. There is no external program and no
+//! unsafe code, and the same picture always produces the same result whichever
+//! cores happen to be free. The engine works on the types above; the operation
+//! at the foot of the module carries its requests and its reports as JSON.
 //!
 //! The module holds four things:
 //!
@@ -39,7 +40,9 @@
 //! setting the caller supplies, and the module states where each one comes
 //! from.
 
-use std::path::Path;
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// The result of an operation that can fail.
 pub type R<T> = Result<T, String>;
@@ -192,15 +195,6 @@ impl Frame {
             green: vec![0; width * height],
             blue: vec![0; width * height],
         })
-    }
-
-    /// A picture of the given geometry, every sample one value.
-    pub fn solid(width: usize, height: usize, value: u16) -> R<Frame> {
-        let mut frame = Frame::new(width, height)?;
-        for plane in [&mut frame.red, &mut frame.green, &mut frame.blue] {
-            plane.iter_mut().for_each(|sample| *sample = value);
-        }
-        Ok(frame)
     }
 
     /// A picture lifted from three eight bit planes.
@@ -2150,4 +2144,751 @@ impl GradingPipeline {
             None => Ok(keyed),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The operation the product exposes
+// ---------------------------------------------------------------------------
+
+/// The actions the operation answers.
+pub const ACTIONS: [&str; 3] = ["measure", "grade", "export_lut"];
+
+/// The scopes a request may name, together with the name that names all of
+/// them.
+const SCOPES: [&str; 5] = ["all", "parade", "waveform", "vectorscope", "histogram"];
+
+/// The channels a tone curve point may name.
+const CURVE_CHANNELS: [&str; 4] = ["luma", "red", "green", "blue"];
+
+/// The cells along one edge of the vectorscope grid a request measures at
+/// when it names none. The grid belongs to the surface the plot is drawn on
+/// rather than to the picture, so the request supplies it; this is the count
+/// the operation works at when the request does not.
+const VECTORSCOPE_CELLS: usize = 32;
+
+/// The bins along one axis of the histogram a request counts at when it names
+/// none.
+const HISTOGRAM_BINS: usize = 256;
+
+/// The samples along one edge of the table an exported look up table carries
+/// when the request names none.
+const EXPORTED_TABLE_EDGE: usize = 33;
+
+/// Every field a request may carry. A request that carries anything else is
+/// refused by name rather than passed over, so a mistyped field is a refusal
+/// and not a setting that silently did nothing.
+const FIELDS: [&str; 23] = [
+    "action",
+    "source",
+    "output",
+    "report",
+    "lut",
+    "lut_edge",
+    "lut_intensity",
+    "workers",
+    "scopes",
+    "vectorscope_cells",
+    "histogram_bins",
+    "shadow_red",
+    "shadow_green",
+    "shadow_blue",
+    "midtone_red",
+    "midtone_green",
+    "midtone_blue",
+    "highlight_red",
+    "highlight_green",
+    "highlight_blue",
+    "pivot",
+    "curve_points",
+    "keys",
+];
+
+/// Runs one colour grading, look up table or scope request.
+///
+/// A request names the action it wants and the fields that action reads, and
+/// every field it carries must be a field the operation reads. The answer
+/// carries what the operation actually did: the picture it measured or wrote,
+/// the worker count it worked at, and the measurements themselves.
+pub fn operation(input: &Value) -> R<Value> {
+    refuse_unknown(input)?;
+    let action = match input.get("action") {
+        None | Some(Value::Null) => {
+            return Err(format!(
+                "The request carries no action, and the operation answers {}",
+                ACTIONS.join(", ")
+            ))
+        }
+        Some(Value::String(name)) if ACTIONS.contains(&name.as_str()) => name.clone(),
+        Some(value) => {
+            return Err(format!(
+                "The request carries the action {value}, which is not one of {}",
+                ACTIONS.join(", ")
+            ))
+        }
+    };
+    let workers = worker_count(count_of(input, "workers")?.unwrap_or(0));
+    match action.as_str() {
+        "grade" => grade(input, workers),
+        "export_lut" => export_lut(input, workers),
+        _ => measure(input, workers),
+    }
+}
+
+/// Refuses a request that carries a field the operation does not read.
+fn refuse_unknown(input: &Value) -> R<()> {
+    let carried = input
+        .as_object()
+        .ok_or("The request is not a JSON object")?
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !FIELDS.contains(key))
+        .collect::<Vec<_>>();
+    if carried.is_empty() {
+        return Ok(());
+    }
+    let mut names = carried;
+    names.sort_unstable();
+    Err(format!(
+        "The request carries {}, which the colour grading operation does not read. It reads {}.",
+        names.join(", "),
+        FIELDS.join(", ")
+    ))
+}
+
+/// The text a request carries for a field, when it carries one.
+fn text_of(input: &Value, key: &str) -> R<Option<String>> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(value) => Err(format!("{key} carries {value}, which is not text")),
+    }
+}
+
+/// The path a request carries for a field, when it carries one.
+fn path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
+    Ok(text_of(input, key)?.map(PathBuf::from))
+}
+
+/// The path a request must carry for a field.
+fn required_path(input: &Value, key: &str) -> R<PathBuf> {
+    path_of(input, key)?.ok_or_else(|| format!("The request carries no {key}"))
+}
+
+/// The number a request carries for a field, when it carries one.
+fn number_of(input: &Value, key: &str) -> R<Option<f64>> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let number = value
+                .as_f64()
+                .ok_or_else(|| format!("{key} carries {value}, which is not a number"))?;
+            if !number.is_finite() {
+                return Err(format!("{key} carries {number}, which is not a finite number"));
+            }
+            Ok(Some(number))
+        }
+    }
+}
+
+/// The count a request carries for a field, when it carries one.
+fn count_of(input: &Value, key: &str) -> R<Option<usize>> {
+    match number_of(input, key)? {
+        None => Ok(None),
+        Some(number) if number >= 0.0 && number.fract() == 0.0 => Ok(Some(number as usize)),
+        Some(number) => Err(format!("{key} carries {number}, which is not a whole count")),
+    }
+}
+
+/// The scopes a request asks to be measured, as one flag per scope.
+fn scopes_of(input: &Value) -> R<[bool; 4]> {
+    let asked = text_of(input, "scopes")?.unwrap_or_else(|| "all".to_owned());
+    if !SCOPES.contains(&asked.as_str()) {
+        return Err(format!(
+            "The request asks for the scope {asked}, which is not one of {}",
+            SCOPES.join(", ")
+        ));
+    }
+    Ok(match asked.as_str() {
+        "parade" => [true, false, false, false],
+        "waveform" => [false, true, false, false],
+        "vectorscope" => [false, false, true, false],
+        "histogram" => [false, false, false, true],
+        _ => [true, true, true, true],
+    })
+}
+
+/// One wheel of a request.
+///
+/// A wheel that names any of its three channels is read, and a channel the
+/// request does not name keeps the value the wheel itself holds when it
+/// carries nothing, which is the neutral that leaves that channel alone. A
+/// wheel no channel of names is absent, and the grading leaves it alone.
+fn wheel_of(input: &Value, red: &str, green: &str, blue: &str) -> R<Option<Wheel>> {
+    let carried = |key: &str| input.get(key).is_some_and(|value| !value.is_null());
+    let channels = [red, green, blue];
+    if !channels.iter().any(|key| carried(key)) {
+        return Ok(None);
+    }
+    Ok(Some(Wheel::new(
+        number_of(input, red)?.unwrap_or(0.0),
+        number_of(input, green)?.unwrap_or(0.0),
+        number_of(input, blue)?.unwrap_or(0.0),
+    )))
+}
+
+/// The three-way grading a request asks for.
+fn grade_of(input: &Value) -> R<Grade> {
+    let mut grade = Grade::neutral();
+    if let Some(wheel) = wheel_of(input, "shadow_red", "shadow_green", "shadow_blue")? {
+        grade.lift = wheel;
+    }
+    if let Some(wheel) = wheel_of(input, "midtone_red", "midtone_green", "midtone_blue")? {
+        grade.gamma = wheel;
+    }
+    if let Some(wheel) = wheel_of(input, "highlight_red", "highlight_green", "highlight_blue")? {
+        grade.gain = wheel;
+    }
+    if let Some(pivot) = number_of(input, "pivot")? {
+        grade.pivot = pivot;
+    }
+    Ok(grade)
+}
+
+/// The tone curves a request asks for.
+///
+/// The points of every curve travel in one list, and each point names the
+/// channel it belongs to. A channel the list carries nothing for keeps the
+/// curve that leaves it alone.
+fn tone_of(input: &Value) -> R<ToneMaps> {
+    let Some(Value::Array(rows)) = input.get("curve_points") else {
+        return Ok(ToneMaps::neutral());
+    };
+    let mut grouped: [Vec<CurvePoint>; 4] = Default::default();
+    for (position, row) in rows.iter().enumerate() {
+        let object = row
+            .as_object()
+            .ok_or_else(|| format!("The curve point at position {position} is not an object"))?;
+        let channel = object
+            .get("channel")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!("The curve point at position {position} carries no channel")
+            })?;
+        let slot = CURVE_CHANNELS
+            .iter()
+            .position(|name| *name == channel)
+            .ok_or_else(|| {
+                format!(
+                    "The curve point at position {position} names the channel {channel}, which \
+                     is not one of {}",
+                    CURVE_CHANNELS.join(", ")
+                )
+            })?;
+        let at = |key: &str| -> R<f64> {
+            let value = object
+                .get(key)
+                .filter(|value| !value.is_null())
+                .ok_or_else(|| {
+                    format!("The curve point at position {position} carries no {key}")
+                })?;
+            value.as_f64().ok_or_else(|| {
+                format!(
+                    "The curve point at position {position} carries {key}, which is not a number"
+                )
+            })
+        };
+        grouped[slot].push(CurvePoint {
+            position: at("position")?,
+            value: at("value")?,
+        });
+    }
+    let mut tone = ToneMaps::neutral();
+    let curves = [&mut tone.luma, &mut tone.red, &mut tone.green, &mut tone.blue];
+    for (slot, curve) in curves.into_iter().enumerate() {
+        if !grouped[slot].is_empty() {
+            *curve = ToneCurve::through(std::mem::take(&mut grouped[slot]))?;
+        }
+    }
+    Ok(tone)
+}
+
+/// The keys a request asks for.
+///
+/// Every field of a key is optional and takes the value the engine itself
+/// treats as neutral, so a key that names nothing holds every colour and
+/// leaves it alone.
+fn keys_of(input: &Value) -> R<Keyer> {
+    let Some(Value::Array(rows)) = input.get("keys") else {
+        return Ok(Keyer::new(Vec::new()));
+    };
+    let mut keys = Vec::with_capacity(rows.len());
+    for (position, row) in rows.iter().enumerate() {
+        let object = row
+            .as_object()
+            .ok_or_else(|| format!("The key at position {position} is not an object"))?;
+        let number = |key: &str| -> R<Option<f64>> {
+            match object.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Number(value)) => Ok(value.as_f64()),
+                Some(value) => Err(format!(
+                    "The key at position {position} carries {key} as {value}, which is not a \
+                     number"
+                )),
+            }
+        };
+        let mut range = HslRange::everything();
+        for (field, slot) in [
+            ("hue_low", &mut range.hue_low),
+            ("hue_high", &mut range.hue_high),
+            ("hue_softness", &mut range.hue_softness),
+            ("saturation_low", &mut range.saturation_low),
+            ("saturation_high", &mut range.saturation_high),
+            ("saturation_softness", &mut range.saturation_softness),
+            ("luminance_low", &mut range.luminance_low),
+            ("luminance_high", &mut range.luminance_high),
+            ("luminance_softness", &mut range.luminance_softness),
+        ] {
+            if let Some(value) = number(field)? {
+                *slot = value;
+            }
+        }
+        let mut correction = KeyCorrection::neutral();
+        for (field, slot) in [
+            ("hue_turn", &mut correction.hue_turn),
+            ("saturation", &mut correction.saturation),
+            ("luminance", &mut correction.luminance),
+        ] {
+            if let Some(value) = number(field)? {
+                *slot = value;
+            }
+        }
+        keys.push(Key { range, correction });
+    }
+    Ok(Keyer::new(keys))
+}
+
+/// The grading a request asks the engine to run, with no table in it.
+///
+/// The table travels beside the grading rather than inside it, because the
+/// strength a request asks a table to carry is not a part of the grading
+/// itself.
+fn pipeline_of(input: &Value) -> R<GradingPipeline> {
+    let mut pipeline = GradingPipeline::neutral();
+    pipeline.grade = grade_of(input)?;
+    pipeline.tone = tone_of(input)?;
+    pipeline.keys = keys_of(input)?;
+    Ok(pipeline)
+}
+
+/// The cube table a request asks to be mapped through, when it names one.
+fn table_of(input: &Value) -> R<Option<CubeLut>> {
+    Ok(match path_of(input, "lut")? {
+        None => None,
+        Some(path) => Some(CubeLut::read(&path)?),
+    })
+}
+
+/// Carries a picture part of the way toward the picture a table produced.
+fn blend(source: &Frame, mapped: &Frame, intensity: f64) -> Frame {
+    let mix = |from: u16, to: u16| sample_of(unit(from) + (unit(to) - unit(from)) * intensity);
+    Frame {
+        width: source.width,
+        height: source.height,
+        red: source
+            .red
+            .iter()
+            .zip(&mapped.red)
+            .map(|(from, to)| mix(*from, *to))
+            .collect(),
+        green: source
+            .green
+            .iter()
+            .zip(&mapped.green)
+            .map(|(from, to)| mix(*from, *to))
+            .collect(),
+        blue: source
+            .blue
+            .iter()
+            .zip(&mapped.blue)
+            .map(|(from, to)| mix(*from, *to))
+            .collect(),
+    }
+}
+
+/// Reads a picture from a file in the plain sample format.
+///
+/// The reader takes the format the product's own pictures travel in: the
+/// magic number, the width, the height, the eight bit peak, one whitespace
+/// character and then the samples themselves, red first at every pixel. A
+/// comment line in the header is passed over.
+fn read_picture(path: &Path) -> R<Frame> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        format!("The picture at {} could not be read: {error}", path.display())
+    })?;
+    let mut at = 0usize;
+    let token = |at: &mut usize| -> R<String> {
+        while *at < bytes.len() {
+            let byte = bytes[*at];
+            if byte == b'#' {
+                while *at < bytes.len() && bytes[*at] != b'\n' {
+                    *at += 1;
+                }
+            } else if byte.is_ascii_whitespace() {
+                *at += 1;
+            } else {
+                break;
+            }
+        }
+        let start = *at;
+        while *at < bytes.len() && !bytes[*at].is_ascii_whitespace() {
+            *at += 1;
+        }
+        if start == *at {
+            return Err("The picture header ends before it names the picture".into());
+        }
+        String::from_utf8(bytes[start..*at].to_vec())
+            .map_err(|error| format!("The picture header carries text that is not text: {error}"))
+    };
+    let magic = token(&mut at)?;
+    if magic != "P6" {
+        return Err(format!(
+            "The picture at {} carries the magic number {magic}, and this operation reads the \
+             plain sample format P6",
+            path.display()
+        ));
+    }
+    let count = |what: &str, token: &str| -> R<usize> {
+        token
+            .parse::<usize>()
+            .map_err(|_| format!("The picture header carries {token} where {what} belongs"))
+    };
+    let width = count("the width", &token(&mut at)?)?;
+    let height = count("the height", &token(&mut at)?)?;
+    let peak = count("the peak", &token(&mut at)?)?;
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "The picture at {} carries a picture with no samples",
+            path.display()
+        ));
+    }
+    if peak != EIGHT_BIT_LEVELS - 1 {
+        return Err(format!(
+            "The picture at {} carries a peak of {peak}, and this operation reads a picture at \
+             the eight bit peak of {}",
+            path.display(),
+            EIGHT_BIT_LEVELS - 1
+        ));
+    }
+    if bytes.get(at).is_none_or(|byte| !byte.is_ascii_whitespace()) {
+        return Err(format!(
+            "The picture at {} carries no separator between its header and its samples",
+            path.display()
+        ));
+    }
+    at += 1;
+    let need = width * height;
+    if bytes.len() - at != need * 3 {
+        return Err(format!(
+            "The picture at {} carries {} samples and holds room for {}",
+            path.display(),
+            (bytes.len() - at) / 3,
+            need
+        ));
+    }
+    let (mut red, mut green, mut blue) = (
+        vec![0u8; need],
+        vec![0u8; need],
+        vec![0u8; need],
+    );
+    for index in 0..need {
+        red[index] = bytes[at + index * 3];
+        green[index] = bytes[at + index * 3 + 1];
+        blue[index] = bytes[at + index * 3 + 2];
+    }
+    Frame::from_eight_bit(width, height, &red, &green, &blue)
+}
+
+/// Writes a picture to a file in the plain sample format.
+fn write_picture(path: &Path, frame: &Frame) -> R<()> {
+    let (red, green, blue) = frame.to_eight_bit();
+    let mut bytes = Vec::with_capacity(frame.width * frame.height * 3 + 32);
+    bytes.extend_from_slice(
+        format!("P6\n{} {}\n255\n", frame.width, frame.height).as_bytes(),
+    );
+    for index in 0..frame.width * frame.height {
+        bytes.push(red[index]);
+        bytes.push(green[index]);
+        bytes.push(blue[index]);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            format!("The picture at {} could not be created: {error}", path.display())
+        })?
+        .write_all(&bytes)
+        .map_err(|error| {
+            format!("The picture at {} could not be written: {error}", path.display())
+        })
+}
+
+/// Writes a cube table to a file in the standard table format.
+fn write_cube(path: &Path, table: &CubeLut) -> R<()> {
+    let mut text = String::new();
+    if let Some(title) = &table.title {
+        text.push_str(&format!("TITLE \"{}\"\n", title.replace('"', "'")));
+    }
+    if let Some(curve) = &table.one_dimensional {
+        text.push_str(&format!("LUT_1D_SIZE {}\n", curve.size));
+        for sample in &curve.samples {
+            text.push_str(&format!("{} {} {}\n", sample[0], sample[1], sample[2]));
+        }
+    }
+    text.push_str(&format!("LUT_3D_SIZE {}\n", table.size));
+    for sample in &table.samples {
+        text.push_str(&format!("{} {} {}\n", sample[0], sample[1], sample[2]));
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            format!("The table at {} could not be created: {error}", path.display())
+        })?
+        .write_all(text.as_bytes())
+        .map_err(|error| {
+            format!("The table at {} could not be written: {error}", path.display())
+        })
+}
+
+/// A picture that carries every sample of a table grid of the given edge.
+///
+/// The samples sit at the places the grid holds them at, so a picture that
+/// passes through the grading and is read back gives the table the grading
+/// produces at every one of them.
+fn probe_frame(edge: usize) -> R<Frame> {
+    let mut frame = Frame::new(edge * edge, edge)?;
+    let span = edge - 1;
+    let place = |index: usize| -> u16 { (PEAK as usize * index / span) as u16 };
+    for blue in 0..edge {
+        for green in 0..edge {
+            for red in 0..edge {
+                frame.set(
+                    green * edge + red,
+                    blue,
+                    [place(red), place(green), place(blue)],
+                );
+            }
+        }
+    }
+    Ok(frame)
+}
+
+/// Writes the result of a request to the report file it names.
+fn write_report(input: &Value, result: &Value) -> R<()> {
+    let Some(path) = path_of(input, "report")? else {
+        return Ok(());
+    };
+    let text = serde_json::to_string_pretty(result)
+        .map_err(|error| format!("The result could not be serialized: {error}"))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| {
+            format!("The report at {} could not be created: {error}", path.display())
+        })?
+        .write_all(text.as_bytes())
+        .map_err(|error| {
+            format!("The report at {} could not be written: {error}", path.display())
+        })
+}
+
+/// The measurements of one set of samples, as JSON.
+fn statistics_json(statistics: &ScopeStatistics) -> Value {
+    json!({
+        "count": statistics.count,
+        "low": statistics.low,
+        "high": statistics.high,
+        "mean": statistics.mean,
+        "median": statistics.median,
+        "below": statistics.below,
+        "above": statistics.above,
+    })
+}
+
+/// The trace of one column, as JSON.
+fn trace_json(trace: &ColumnTrace) -> Value {
+    json!({
+        "column": trace.column,
+        "low": trace.low,
+        "high": trace.high,
+        "mean": trace.mean,
+    })
+}
+
+/// Measures the scopes of a picture and changes nothing.
+fn measure(input: &Value, workers: usize) -> R<Value> {
+    let source = required_path(input, "source")?;
+    let frame = read_picture(&source)?;
+    let wanted = scopes_of(input)?;
+    let mut scopes = serde_json::Map::new();
+    if wanted[0] {
+        let parade = measure_parade(&frame, workers);
+        scopes.insert(
+            "parade".into(),
+            json!({
+                "red": {
+                    "statistics": statistics_json(&parade.red.statistics),
+                    "traces": parade.red.traces.iter().map(trace_json).collect::<Vec<_>>(),
+                },
+                "green": {
+                    "statistics": statistics_json(&parade.green.statistics),
+                    "traces": parade.green.traces.iter().map(trace_json).collect::<Vec<_>>(),
+                },
+                "blue": {
+                    "statistics": statistics_json(&parade.blue.statistics),
+                    "traces": parade.blue.traces.iter().map(trace_json).collect::<Vec<_>>(),
+                },
+            }),
+        );
+    }
+    if wanted[1] {
+        let waveform = measure_waveform(&frame, workers);
+        scopes.insert(
+            "waveform".into(),
+            json!({
+                "statistics": statistics_json(&waveform.statistics),
+                "traces": waveform.traces.iter().map(trace_json).collect::<Vec<_>>(),
+            }),
+        );
+    }
+    if wanted[2] {
+        let cells = count_of(input, "vectorscope_cells")?.unwrap_or(VECTORSCOPE_CELLS);
+        let vectorscope = measure_vectorscope(&frame, cells, workers)?;
+        scopes.insert(
+            "vectorscope".into(),
+            json!({
+                "cells": vectorscope.cells,
+                "counts": vectorscope.counts,
+                "statistics": {
+                    "count": vectorscope.statistics.count,
+                    "hue": vectorscope.statistics.hue,
+                    "chroma": vectorscope.statistics.chroma,
+                    "peak": vectorscope.statistics.peak,
+                    "outside": vectorscope.statistics.outside,
+                },
+            }),
+        );
+    }
+    if wanted[3] {
+        let bins = count_of(input, "histogram_bins")?.unwrap_or(HISTOGRAM_BINS);
+        let histogram = measure_histogram(&frame, bins, workers)?;
+        scopes.insert(
+            "histogram".into(),
+            json!({
+                "bins": histogram.bins,
+                "red": histogram.red,
+                "green": histogram.green,
+                "blue": histogram.blue,
+                "luma": histogram.luma,
+            }),
+        );
+    }
+    let result = json!({
+        "action": "measure",
+        "source": source,
+        "width": frame.width,
+        "height": frame.height,
+        "frames": 1,
+        "workers": workers,
+        "scopes": Value::Object(scopes),
+    });
+    write_report(input, &result)?;
+    Ok(result)
+}
+
+/// Grades a picture, maps it through a table when the request names one, and
+/// writes the result.
+fn grade(input: &Value, workers: usize) -> R<Value> {
+    let source = required_path(input, "source")?;
+    let output = required_path(input, "output")?;
+    if source == output {
+        return Err("The source and the output are the same file".into());
+    }
+    let frame = read_picture(&source)?;
+    let graded = pipeline_of(input)?.apply(&frame, workers)?;
+    let intensity = number_of(input, "lut_intensity")?.unwrap_or(1.0);
+    if !(intensity >= 0.0 && intensity <= 1.0) {
+        return Err(format!(
+            "The table strength carries {intensity}, which is not a part of the picture"
+        ));
+    }
+    let graded = match table_of(input)? {
+        Some(table) => {
+            let mapped = table.apply(&graded, workers)?;
+            if intensity >= 1.0 {
+                mapped
+            } else {
+                blend(&graded, &mapped, intensity)
+            }
+        }
+        None => graded,
+    };
+    write_picture(&output, &graded)?;
+    let result = json!({
+        "action": "grade",
+        "source": source,
+        "output": output,
+        "width": graded.width,
+        "height": graded.height,
+        "frames": 1,
+        "lut": path_of(input, "lut")?,
+        "lut_intensity": intensity,
+        "workers": workers,
+    });
+    write_report(input, &result)?;
+    Ok(result)
+}
+
+/// Bakes a grading into a cube table by carrying every sample of a table grid
+/// through it, and writes the table.
+fn export_lut(input: &Value, workers: usize) -> R<Value> {
+    let output = required_path(input, "output")?;
+    let edge = count_of(input, "lut_edge")?.unwrap_or(EXPORTED_TABLE_EDGE);
+    if edge < 2 {
+        return Err(format!(
+            "An exported table carries {edge} samples along one edge and needs at least two to \
+             describe a range"
+        ));
+    }
+    let baked = pipeline_of(input)?.apply(&probe_frame(edge)?, workers)?;
+    let samples = (0..edge * edge * edge)
+        .map(|index| {
+            let red = index % edge;
+            let green = (index / edge) % edge;
+            let blue = index / (edge * edge);
+            let mapped = baked.sample(green * edge + red, blue);
+            [unit(mapped[0]), unit(mapped[1]), unit(mapped[2])]
+        })
+        .collect::<Vec<_>>();
+    let table = CubeLut {
+        title: None,
+        size: edge,
+        samples,
+        one_dimensional: None,
+        domain_low: [0.0; 3],
+        domain_high: [1.0; 3],
+    };
+    write_cube(&output, &table)?;
+    let result = json!({
+        "action": "export_lut",
+        "output": output,
+        "lut_edge": table.size,
+        "samples": table.samples.len(),
+        "workers": workers,
+    });
+    write_report(input, &result)?;
+    Ok(result)
 }

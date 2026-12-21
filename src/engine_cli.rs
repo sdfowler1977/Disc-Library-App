@@ -4070,7 +4070,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "color_scopes"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4391,6 +4391,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "network_delivery" => network_delivery_operation(&x),
         "memory_budget" => memory_budget_operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
+        "color_scopes" => color_scopes::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

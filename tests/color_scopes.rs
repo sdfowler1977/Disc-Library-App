@@ -16,9 +16,10 @@ mod color_scopes;
 
 use color_scopes::{
     CubeLut, CurvePoint, Frame, Grade, GradingPipeline, Hsl, HslRange, Key, KeyCorrection, Keyer,
-    ToneCurve, ToneMaps, Wheel, BLUE_DIFFERENCE_SCALE, CHROMA_EDGE, LEVELS, LUMA_WEIGHTS, PEAK,
-    RED_DIFFERENCE_SCALE, VIDEO_HIGH, VIDEO_LOW,
+    ToneCurve, ToneMaps, Wheel, BLUE_DIFFERENCE_SCALE, CHROMA_EDGE, EIGHT_BIT_LEVELS, LEVELS,
+    LUMA_WEIGHTS, PEAK, RED_DIFFERENCE_SCALE, VIDEO_HIGH, VIDEO_LOW,
 };
+use serde_json::json;
 
 /// The width of one bar of the test picture, in columns.
 const BAR_WIDTH: usize = 4;
@@ -259,7 +260,10 @@ fn empty_pipeline_leaves_the_picture_alone() {
 
     // A solid picture is a picture too, and the empty pipeline leaves a
     // picture that carries one value in every sample alone as well.
-    let solid = Frame::solid(16, 8, 0x8000).expect("a picture");
+    let mut solid = Frame::new(16, 8).expect("a picture");
+    for plane in [&mut solid.red, &mut solid.green, &mut solid.blue] {
+        plane.iter_mut().for_each(|sample| *sample = 0x8000);
+    }
     let graded = GradingPipeline::neutral()
         .apply(&solid, 4)
         .expect("the pipeline runs");
@@ -1415,4 +1419,255 @@ fn a_pipeline_reports_the_stage_that_is_not_sound() {
         .apply(&frame, 1)
         .expect_err("an inverting midtone wheel is refused");
     assert!(error.contains("invert"), "the refusal says why: {error}");
+}
+
+// ---------------------------------------------------------------------------
+// The operation the product exposes
+// ---------------------------------------------------------------------------
+
+/// The directory one operation check writes its pictures and its table into.
+///
+/// Every check holds its own directory, because the checks run at the same
+/// time and a shared directory would let one check read another's picture.
+fn operation_scratch(name: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("color-scopes-scratch")
+        .join(name);
+    std::fs::create_dir_all(&path).expect("the scratch directory is made");
+    path
+}
+
+/// The text of a path, which every request carries as text.
+fn text(path: &std::path::Path) -> &str {
+    path.to_str().expect("a path that is text")
+}
+
+/// Writes a picture to a file in the plain sample format the operation reads.
+fn write_plain_picture(path: &std::path::Path, frame: &Frame) {
+    let (red, green, blue) = frame.to_eight_bit();
+    let mut bytes =
+        format!("P6\n{} {}\n{}\n", frame.width, frame.height, EIGHT_BIT_LEVELS - 1).into_bytes();
+    for index in 0..red.len() {
+        bytes.push(red[index]);
+        bytes.push(green[index]);
+        bytes.push(blue[index]);
+    }
+    std::fs::write(path, bytes).expect("the picture is written");
+}
+
+/// Reads a picture written in the plain sample format back, holding its
+/// geometry and its samples.
+///
+/// The reading is done here rather than through the module, so a check that
+/// agrees with the picture agrees with the file on the disk and not with the
+/// code that wrote it.
+fn read_plain_picture(path: &std::path::Path) -> (usize, usize, Vec<[u8; 3]>) {
+    let bytes = std::fs::read(path).expect("the picture is read");
+    assert!(
+        bytes.starts_with(b"P6\n"),
+        "the picture at {} carries the plain sample magic",
+        path.display()
+    );
+    let mut at = 3;
+    let mut numbers = Vec::with_capacity(3);
+    while numbers.len() < 3 {
+        while bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let start = at;
+        while !bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        numbers.push(
+            std::str::from_utf8(&bytes[start..at])
+                .expect("the header is text")
+                .parse::<usize>()
+                .expect("the header carries numbers"),
+        );
+    }
+    at += 1;
+    let (width, height) = (numbers[0], numbers[1]);
+    let mut samples = Vec::with_capacity(width * height);
+    for index in 0..width * height {
+        samples.push([
+            bytes[at + index * 3],
+            bytes[at + index * 3 + 1],
+            bytes[at + index * 3 + 2],
+        ]);
+    }
+    assert_eq!(
+        bytes.len() - at,
+        width * height * 3,
+        "the picture holds room for every sample it names"
+    );
+    (width, height, samples)
+}
+
+/// The operation measures the scopes a request names and no others, and its
+/// answer carries the numbers the standard's bars produce.
+#[test]
+fn the_operation_measures_the_scopes_a_request_names() {
+    let directory = operation_scratch("operation-measure");
+    let source = directory.join("bars.ppm");
+    let frame = test_picture();
+    write_plain_picture(&source, &frame);
+
+    let answer = color_scopes::operation(&json!({
+        "action": "measure",
+        "source": text(&source),
+        "scopes": "parade",
+        "workers": 2,
+    }))
+    .expect("the measurement runs");
+
+    assert_eq!(answer["action"], "measure", "the answer names what ran");
+    assert_eq!(answer["source"], text(&source));
+    assert_eq!(answer["width"], frame.width as u64);
+    assert_eq!(answer["height"], frame.height as u64);
+    assert_eq!(answer["frames"], 1);
+    assert_eq!(answer["workers"], 2, "the receipt names the workers it used");
+
+    let scopes = answer["scopes"].as_object().expect("the scopes are an object");
+    assert_eq!(
+        scopes.len(),
+        1,
+        "a scope the request does not name is not measured"
+    );
+    assert!(scopes.contains_key("parade"), "the named scope is measured");
+
+    let statistics = &answer["scopes"]["parade"]["red"]["statistics"];
+    let count = frame.width * frame.height;
+    assert_eq!(statistics["count"], count as u64, "the count of the red");
+    assert_eq!(statistics["low"], 0, "the low of the red");
+    assert_eq!(statistics["high"], PEAK as u64, "the high of the red");
+
+    // The mean is the total of every red sample over the number of samples,
+    // read here off the bars themselves.
+    let total: u64 = bars().iter().map(|bar| bar[0] as u64).sum();
+    let expected = total as f64 * BAR_SAMPLES as f64 / count as f64;
+    let mean = statistics["mean"].as_f64().expect("the mean is a number");
+    assert!(
+        (mean - expected).abs() < 1e-9,
+        "the mean of the red reads as {mean} rather than {expected}"
+    );
+}
+
+/// The operation grades a picture and writes the result, and a grading the
+/// request does not name carries the picture across unchanged.
+#[test]
+fn the_operation_writes_the_picture_the_grading_makes() {
+    let directory = operation_scratch("operation-grade");
+    let source = directory.join("bars.ppm");
+    let plain = directory.join("plain.ppm");
+    let lifted = directory.join("lifted.ppm");
+    let frame = test_picture();
+    write_plain_picture(&source, &frame);
+
+    let answer = color_scopes::operation(&json!({
+        "action": "grade",
+        "source": text(&source),
+        "output": text(&plain),
+    }))
+    .expect("the grading runs");
+    assert_eq!(answer["action"], "grade", "the answer names what ran");
+    assert_eq!(answer["output"], text(&plain));
+    assert_eq!(answer["frames"], 1);
+
+    let (width, height, carried) = read_plain_picture(&plain);
+    assert_eq!(
+        (width, height),
+        (frame.width, frame.height),
+        "the geometry is held"
+    );
+    let (_, _, untouched) = read_plain_picture(&source);
+    assert_eq!(
+        carried, untouched,
+        "a grading the request does not name leaves the picture alone"
+    );
+
+    // The shadow wheel lifts the black bar by the amount the wheel publishes
+    // and leaves the white bar where it is, because its control is worth
+    // nothing at white.
+    color_scopes::operation(&json!({
+        "action": "grade",
+        "source": text(&source),
+        "output": text(&lifted),
+        "shadow_red": 0.25,
+    }))
+    .expect("the grading runs");
+    let (_, _, graded) = read_plain_picture(&lifted);
+
+    let lifted_sample = (0.25 * PEAK as f64).round();
+    let expected = (lifted_sample / PEAK as f64 * (EIGHT_BIT_LEVELS - 1) as f64).round() as u8;
+    assert_eq!(
+        graded[0],
+        [expected, 0, 0],
+        "the black bar carries the lift in the channel it was asked for"
+    );
+    let white = (BAR_COUNT - 1) * BAR_WIDTH;
+    assert_eq!(
+        graded[white],
+        [(EIGHT_BIT_LEVELS - 1) as u8; 3],
+        "the white bar did not move"
+    );
+}
+
+/// The operation bakes a grading into a cube table, and the table it writes
+/// carries the grading at every node of the grid.
+#[test]
+fn the_operation_bakes_a_table_that_carries_the_grading() {
+    let directory = operation_scratch("operation-lut");
+    let table_path = directory.join("neutral.cube");
+
+    let answer = color_scopes::operation(&json!({
+        "action": "export_lut",
+        "output": text(&table_path),
+        "lut_edge": 2,
+    }))
+    .expect("the table is baked");
+    assert_eq!(answer["action"], "export_lut", "the answer names what ran");
+    assert_eq!(answer["output"], text(&table_path));
+    assert_eq!(answer["lut_edge"], 2);
+    assert_eq!(answer["samples"], 8);
+
+    let table = CubeLut::read(&table_path).expect("the table is read back");
+    assert_eq!(table.size, 2, "the table carries the edge it was asked for");
+    assert_eq!(table.samples.len(), 8);
+
+    // A grading the request does not name bakes to the identity, so the node
+    // at a place of the grid holds that place. The grid is held red index
+    // fastest, which is the order read here off the index itself.
+    for (index, sample) in table.samples.iter().enumerate() {
+        let expected = [
+            (index % 2) as f64,
+            ((index / 2) % 2) as f64,
+            (index / 4) as f64,
+        ];
+        for (place, held) in sample.iter().zip(expected) {
+            assert!(
+                (place - held).abs() < 1e-9,
+                "the node at {index} holds {place} rather than {held}"
+            );
+        }
+    }
+}
+
+/// The operation refuses a field it does not read by naming it, so a mistyped
+/// field is a refusal and not a setting that silently did nothing.
+#[test]
+fn the_operation_refuses_a_field_it_does_not_read() {
+    let error = color_scopes::operation(&json!({"action": "measure", "colur": "red"}))
+        .expect_err("a mistyped field is refused");
+    assert!(
+        error.contains("colur"),
+        "the refusal names the field it read: {error}"
+    );
+
+    let error = color_scopes::operation(&json!({"action": "shade"}))
+        .expect_err("an action the operation does not answer is refused");
+    assert!(
+        error.contains("shade"),
+        "the refusal names the action it read: {error}"
+    );
 }
