@@ -4161,8 +4161,15 @@ fn change(c: &mut Config, x: &V) -> R<()> {
         }
     }
     if let Some(device) = x["device"].as_str() {
-        if !device_ids().iter().any(|id| id == device) {
-            return Err("Choose an available device from accelerator.probe".into());
+        if !matches!(device, "cpu" | "auto") {
+            let peer_path = home().join("worker.peer");
+            if peer_path.is_file() {
+                let peer = net::Client::load(&peer_path)?;
+                let capabilities = peer.negotiate()?;
+                net::peer_device(&capabilities, device)?;
+            } else if !device_ids().iter().any(|id| id == device) {
+                return Err("Choose an available device from accelerator.probe".into());
+            }
         }
         c.device = device.into()
     }
@@ -4210,27 +4217,10 @@ impl Desktop {
         job.spawn(tx, c, approved);
         Ok(result)
     }
-}
-impl App for Desktop {
-    fn name(&self) -> &str {
-        "disc-library"
-    }
-    fn root(&self) -> PathBuf {
-        home().join("mcp")
-    }
-    fn queue(&self) -> V {
-        let jobs = self.jobs.lock().unwrap();
-        V::Array(jobs.iter().map(|j| {
-            let mut value = record(j);
-            value["needs_review"] = json!(j.needs_review(&jobs));
-            if let Some(done) = j.resolved_menu(&jobs) { value["resolved_by"] = json!(done.id); }
-            value
-        }).collect())
-    }
-    fn events(&self) -> V {
-        self.studio.events()
-    }
-    fn tools(&self) -> Vec<V> {
+
+    fn build_tools(&self, include_discovered_devices: bool) -> Vec<V> {
+        let discovered = include_discovered_devices.then(device_ids);
+        let fallback_cpu = || vec![json!("cpu")];
         let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
  tool("list_drives","List optical drives and recognized movie labels.",""),
  tool("scan_disc","Read DVD program chains or Blu-ray playlists. Features are numbered from one.","drive_id"),
@@ -4274,11 +4264,10 @@ impl App for Desktop {
  tool("organizer_ingest","Evaluate watch-folder file stability recursively using IngestScheduler.","directory extensions? poll_seconds?:n stability_seconds?:n elapsed_seconds?:n probe_content?:b"),
  tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
- tool("accelerator.select","Select an accelerator and processing budget.","accelerator:auto|npu|gpu|cpu|dsp tile?:n halo?:n budget_ms?:f"),
- tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n"),
+ tool("accelerator.select","Select an accelerator and processing budget.","accelerator tile?:n halo?:n budget_ms?:f"),
+ tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n backend?:s accelerator?:s tile?:n halo?:n budget_ms?:f"),
  tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize")
  ];
-        let choices = V::Array(device_ids());
         for entry in &mut tools {
             if entry["name"] == "scene_observe" {
                 let props = &mut entry["inputSchema"]["properties"];
@@ -4297,8 +4286,31 @@ impl App for Desktop {
                 props["vars"] = json!({"type":["object","array"]});
                 props["variables"] = json!({"type":["object","array"]});
             }
+            if entry["name"] == "accelerator.select" {
+                let mut routes = vec![
+                    json!("auto"),
+                    json!("cpu"),
+                    json!("gpu"),
+                    json!("npu"),
+                    json!("dsp"),
+                ];
+                if let Some(ids) = &discovered {
+                    for id in ids {
+                        if !routes.contains(id) {
+                            routes.push(id.clone());
+                        }
+                    }
+                }
+                entry["inputSchema"]["properties"]["accelerator"]["enum"] = V::Array(routes);
+            }
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
-                device["enum"] = choices.clone();
+                if !home().join("worker.peer").is_file() {
+                    device["enum"] = V::Array(
+                        discovered
+                            .clone()
+                            .unwrap_or_else(fallback_cpu),
+                    );
+                }
                 entry["inputSchema"]["properties"]["engine"]["enum"] = if entry["name"] == "request_upscale" {
                     json!(["adaptive", "realesrgan", "exchange"])
                 } else {
@@ -4313,6 +4325,43 @@ impl App for Desktop {
             tools.push(entry);
         }
         tools
+    }
+}
+impl App for Desktop {
+    fn name(&self) -> &str {
+        "disc-library"
+    }
+    fn root(&self) -> PathBuf {
+        home().join("mcp")
+    }
+    fn queue(&self) -> V {
+        let jobs = self.jobs.lock().unwrap();
+        V::Array(jobs.iter().map(|j| {
+            let mut value = record(j);
+            value["needs_review"] = json!(j.needs_review(&jobs));
+            if let Some(done) = j.resolved_menu(&jobs) { value["resolved_by"] = json!(done.id); }
+            value
+        }).collect())
+    }
+    fn events(&self) -> V {
+        self.studio.events()
+    }
+    fn tools(&self) -> Vec<V> {
+        self.build_tools(true)
+    }
+    fn tools_for_command(&self, method: &str, args: &V) -> Vec<V> {
+        let needs_devices = match method {
+            "accelerator.select" => args
+                .get("accelerator")
+                .and_then(V::as_str)
+                .is_some_and(|s| s.contains(':')),
+            "set_configuration" | "start_conversion" | "request_upscale" => args
+                .get("device")
+                .and_then(V::as_str)
+                .is_some_and(|s| s != "cpu"),
+            _ => false,
+        };
+        self.build_tools(needs_devices)
     }
     fn output(&self, id: &str) -> R<PathBuf> {
         let (id,index)=if let Some((parent,k))=id.rsplit_once("-p"){
@@ -4490,6 +4539,24 @@ impl App for Desktop {
             .unwrap_or_else(Config::load);
         match k {
             "accelerator.probe" | "accelerator.select" | "accelerator.bench" => crate::frame_bench::rpc(k, x),
+            "settings.describe" | "settings.get" => crate::engine_cli::settings_rpc(k, x),
+            "settings.set" => {
+                let changing_encode_device = x.get("key").and_then(V::as_str) == Some("enc.device");
+                if changing_encode_device && self.jobs.lock().unwrap().iter().any(Job::active) {
+                    return Err("Settings unlock when all jobs finish or stop.".into());
+                }
+                let result = crate::engine_cli::settings_rpc(k, x)?;
+                if changing_encode_device {
+                    if let Some(device) = result.get("value").and_then(V::as_str) {
+                        let mut guard = self.cfg.lock().unwrap();
+                        if let Some(cfg) = guard.as_mut() {
+                            cfg.device = device.to_owned();
+                            *self.changed.lock().unwrap() = Some(cfg.clone());
+                        }
+                    }
+                }
+                Ok(result)
+            }
             "denoise_grain.process" => denoise_frame(x),
             "disc_programs"=>{
                 let job=self.jobs.lock().unwrap().iter().find(|j|j.id==x["job_id"]).cloned().ok_or("Unknown job")?;
@@ -4519,6 +4586,9 @@ impl App for Desktop {
                 )
             }
             "get_configuration" => {
+                if home().join("settings").is_file() {
+                    c.device = Config::load().device;
+                }
                 let mut v = settings(&c);
                 v["devices"] = V::Array(crate::accelerator::devices());
                 v["settings_locked"] = json!(self.jobs.lock().unwrap().iter().any(Job::active));

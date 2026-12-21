@@ -2061,4 +2061,28 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn settings_view_preserves_uncapped_compute_device_ids() {
+        let root = scratch_dir("uncapped-device-view");
+        for device_id in [
+            "cpu",
+            "auto",
+            "npu:0000000000012c88",
+            "gpu:0000000000012c87",
+            "directml:0",
+            "vulkan:0",
+            "cuda:2",
+        ] {
+            let mut cfg = test_config();
+            cfg.device = device_id.to_owned();
+            let rows = settings_view(&cfg, &root);
+            let row = rows
+                .iter()
+                .find(|entry| entry.row == 20 && entry.field == "device")
+                .expect("row 20 device entry");
+            assert_eq!(row.value, device_id);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
 }

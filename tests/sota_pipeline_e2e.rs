@@ -129,6 +129,10 @@ mod media_pipeline {
     #[path = "../../src/media_pipeline/tests.rs"]
     mod tests;
 
+// The capture tree's footage decoder takes this one through the pipeline
+// root; on this platform pair only the Windows capture tree reaches it.
+#[cfg(windows)]
+pub(crate) use aac_lc::decode_audio;
 pub use source::{probe, SourceKind};
 pub use types::{MarkerSpan, MediaTags};
 
@@ -1482,6 +1486,29 @@ mod crash_safe_mp4;
 #[path = "../src/container_recording.rs"]
 mod container_recording;
 
+#[cfg(windows)]
+mod playback {
+    use crate::disc::R;
+    use serde_json::json;
+    use std::{fs, path::Path};
+    include!("../src/audio_route.rs");
+}
+#[cfg(windows)]
+#[path = "../src/dvd_reader.rs"]
+mod dvd_reader;
+#[cfg(windows)]
+#[path = "../src/css.rs"]
+mod css;
+// The legacy footage decoder, loaded through a shim copy of the source
+// file: a bare child declaration inside a path-loaded module resolves one
+// directory up, so the copy names each child with an explicit path instead.
+#[cfg(windows)]
+#[path = "support/legacy_footage_shim.rs"]
+mod legacy_footage;
+#[cfg(windows)]
+#[path = "../src/footage.rs"]
+mod footage;
+
 mod engine_cli {
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {
         let path = crate::queue::home().join("studio.json");
@@ -1517,6 +1544,13 @@ mod engine_cli {
             .map_err(|_| "Unable to inspect the stream passphrase file")?;
         if !meta.is_file() {
             return Err("Expected a regular stream passphrase file".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err("Stream passphrase file must be private to its owner".into());
+            }
         }
         let mut text = String::new();
         input

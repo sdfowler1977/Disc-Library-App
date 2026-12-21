@@ -575,7 +575,21 @@ impl App {
             if self.locked(key) {
                 return Some(Err("Settings unlock when all jobs finish or stop.".into()));
             }
-            if !["auto", "npu", "gpu", "cpu", "dsp"].contains(&selection) {
+            let mut choices: Vec<String> = crate::dazzle_catalog_widgets::accelerator_choices().iter().map(|v| (*v).to_owned()).collect();
+            for device in crate::accelerator::devices() {
+                if device["available"] == true {
+                    if let Some(id) = device["id"].as_str() {
+                        if !choices.iter().any(|value| value == id) { choices.push(id.to_owned()); }
+                    }
+                }
+            }
+            if !choices.contains(&self.edit.extra.accelerator) { choices.push(self.edit.extra.accelerator.clone()); }
+            let selection = if matches!(selection, "previous" | "next") {
+                let index = choices.iter().position(|value| value == &self.edit.extra.accelerator).unwrap_or(0);
+                let next = if selection == "previous" { (index + choices.len() - 1) % choices.len() } else { (index + 1) % choices.len() };
+                choices[next].as_str()
+            } else { selection };
+            if !choices.iter().any(|value| value == selection) {
                 return Some(Err("Unknown accelerator selection".into()));
             }
             self.edit.extra.accelerator = selection.into();
