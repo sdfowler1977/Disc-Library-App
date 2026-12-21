@@ -1182,6 +1182,8 @@ struct OperationPanel {
     menu_open: bool,
     previewing: bool,
     receiver: Option<Receiver<Result<OperationValue, String>>>,
+    progress_rx: Option<Receiver<crate::disc_mastering::MasteringProgress>>,
+    progress: Option<crate::disc_mastering::MasteringProgress>,
 }
 impl Default for OperationPanel {
     fn default() -> Self {
@@ -1224,6 +1226,8 @@ impl Default for OperationPanel {
             menu_open: false,
             previewing: false,
             receiver: None,
+            progress_rx: None,
+            progress: None,
         }
     }
 }
@@ -1233,6 +1237,59 @@ impl OperationPanel {
         if self.kind == "dvd_nav" {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
+        } else if self.kind == "disc_mastering" {
+            fields.retain(|spec| {
+                let key = spec.split(':').next().unwrap_or_default();
+                match self.action {
+                    "list_burners" => false,
+                    "master_iso" => matches!(
+                        key,
+                        "source" | "output" | "volume_label" | "filesystem"
+                            | "verify_after_burn" | "finalize_disc" | "output_dir" | "sources"
+                    ),
+                    "append_session" => matches!(
+                        key,
+                        "image" | "source" | "volume_label" | "verify_after_burn"
+                            | "finalize_disc" | "sources"
+                    ),
+                    "author_dvd" => matches!(
+                        key,
+                        "source" | "source_audio" | "output" | "iso_output" | "volume_label"
+                            | "menu_title" | "aspect" | "audio_language" | "include_menu"
+                            | "filesystem" | "verify_after_burn" | "finalize_disc"
+                            | "output_dir" | "chapters"
+                    ),
+                    "author_bdmv" => matches!(
+                        key,
+                        "source" | "source_audio" | "output" | "iso_output" | "volume_label"
+                            | "disc_title" | "audio_language" | "filesystem"
+                            | "verify_after_burn" | "finalize_disc" | "output_dir" | "chapters"
+                    ),
+                    "author_cdda" => matches!(
+                        key,
+                        "source" | "output" | "album_title" | "album_performer"
+                            | "write_cdtext_binary" | "verify_after_burn" | "output_dir" | "tracks"
+                    ),
+                    "author_mp3_cd" => matches!(
+                        key,
+                        "source" | "output" | "iso_output" | "volume_label"
+                            | "album_title" | "album_performer" | "mp3_bitrate_kbps"
+                            | "write_playlist" | "filesystem" | "verify_after_burn"
+                            | "finalize_disc" | "output_dir" | "tracks"
+                    ),
+                    "verify" => matches!(key, "path" | "source"),
+                    "burn_disc" => matches!(
+                        key,
+                        "image" | "device" | "write_speed" | "verify_after_burn" | "finalize_disc"
+                    ),
+                    "burn_audio_cd" => matches!(
+                        key,
+                        "image" | "source" | "device" | "write_speed"
+                            | "verify_after_burn" | "finalize_disc"
+                    ),
+                    _ => true,
+                }
+            });
         }
         fields
     }
@@ -1288,7 +1345,12 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "network_delivery"
+                | "memory_budget"
+                | "disc_mastering"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -1692,12 +1754,24 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" {
                 "status"
+            } else if value == "disc_mastering" {
+                "master_iso"
             } else {
                 "render"
             };
             self.operation.fields.clear();
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "disc_mastering" {
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                let verify = settings.get_bool("burn.verify_after_burn").unwrap_or(true);
+                let finalize = settings.get_bool("burn.finalize_disc").unwrap_or(true);
+                self.operation.bool_defaults.insert("verify_after_burn".into(), verify);
+                self.operation.bool_defaults.insert("finalize_disc".into(), finalize);
+                self.operation.bool_defaults.insert("include_menu".into(), true);
+                self.operation.bool_defaults.insert("write_cdtext_binary".into(), true);
+                self.operation.bool_defaults.insert("write_playlist".into(), true);
+            }
             if value == "audio_restoration" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
@@ -1734,6 +1808,8 @@ impl App {
             self.operation.editing = "";
             self.operation.last_response = None;
             self.operation.preview = None;
+            self.operation.progress = None;
+            self.operation.progress_rx = None;
             self.operation.result.clear();
             self.operation.field_page = 0;
             self.operation.dynamic_editing.clear();
@@ -1797,6 +1873,7 @@ impl App {
             self.operation.dynamic_editing.clear();
             self.operation.menu_frame = None;
             self.operation.preview = None;
+            self.operation.progress = None;
             self.operation.field_page = 0;
             self.operation.job_page = 0;
             match value {
@@ -1833,6 +1910,15 @@ impl App {
                 "load" => "load",
                 "unload" => "unload",
                 "touch" => "touch",
+                "master_iso" if self.operation.kind == "disc_mastering" => "master_iso",
+                "append_session" if self.operation.kind == "disc_mastering" => "append_session",
+                "author_dvd" if self.operation.kind == "disc_mastering" => "author_dvd",
+                "author_bdmv" if self.operation.kind == "disc_mastering" => "author_bdmv",
+                "author_cdda" if self.operation.kind == "disc_mastering" => "author_cdda",
+                "author_mp3_cd" if self.operation.kind == "disc_mastering" => "author_mp3_cd",
+                "list_burners" if self.operation.kind == "disc_mastering" => "list_burners",
+                "burn_disc" if self.operation.kind == "disc_mastering" => "burn_disc",
+                "burn_audio_cd" if self.operation.kind == "disc_mastering" => "burn_audio_cd",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -1881,7 +1967,7 @@ impl App {
             if !is_path {
                 return Err("Unknown path field".into());
             }
-            let folder = matches!(field, "directory" | "source_folder")
+            let folder = matches!(field, "directory" | "source_folder" | "output_dir")
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
@@ -1912,9 +1998,20 @@ impl App {
             self.operation.receiver = Some(rx);
             self.operation.running = true;
             self.operation.refreshing = false;
+            self.operation.progress = None;
+            self.operation.progress_rx = None;
             self.operation.result = "Running…".into();
             self.operation.menu_frame = None;
-            if name == "dvd_nav" && self.operation.action == "menu_picture" {
+            if name == "disc_mastering" {
+                let (prog_tx, prog_rx) = mpsc::channel();
+                self.operation.progress_rx = Some(prog_rx);
+                thread::spawn(move || {
+                    let result = crate::engine_cli::gui_disc_mastering(&payload, &mut |p| {
+                        let _ = prog_tx.send(p);
+                    });
+                    let _ = tx.send(result);
+                });
+            } else if name == "dvd_nav" && self.operation.action == "menu_picture" {
                 let (frame_tx, frame_rx) = mpsc::channel();
                 self.operation.menu_result = Some(frame_rx);
                 thread::spawn(move || {
@@ -1986,6 +2083,11 @@ impl App {
         }
     }
     fn draw_operations_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        if let Some(prx) = &self.operation.progress_rx {
+            while let Ok(update) = prx.try_recv() {
+                self.operation.progress = Some(update);
+            }
+        }
         if let Some(rx) = &self.operation.receiver {
             let result = match rx.try_recv() {
                 Ok(value) => Some(value),
@@ -2040,6 +2142,7 @@ impl App {
                     }
                 };
                 self.operation.receiver = None;
+                self.operation.progress_rx = None;
                 if let Some(frames) = self.operation.menu_result.take() {
                     self.operation.menu_frame = frames.try_recv().ok();
                     self.operation.menu_open = self.operation.menu_frame.is_some();
@@ -2351,7 +2454,24 @@ impl App {
                 105,
                 36,
                 &format!("op:action:{a}"),
-                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", _ => a },
+                match *a {
+                    "watch_start" => "Start watch",
+                    "watch_status" => "Watch status",
+                    "watch_stop" => "Stop watch",
+                    "play" => "Play DVD",
+                    "menu_picture" => "DVD menu",
+                    "master_iso" => "ISO / UDF",
+                    "append_session" => "Add session",
+                    "author_dvd" => "DVD-Video",
+                    "author_bdmv" => "Blu-ray",
+                    "author_cdda" => "Audio CD",
+                    "author_mp3_cd" => "MP3 CD",
+                    "verify" => "Verify",
+                    "list_burners" => "Burners",
+                    "burn_disc" => "Burn disc",
+                    "burn_audio_cd" => "Burn Audio CD",
+                    _ => a,
+                },
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }
@@ -2707,7 +2827,36 @@ impl App {
                         SOFT,
                     );
                 }
-                let lines_y = result_y + 24 + status_offset + queue_offset;
+                let progress_offset = if self.operation.kind == "disc_mastering"
+                    && self.operation.progress.is_some()
+                {
+                    if let Some(ref prog) = self.operation.progress {
+                        let frac = if prog.total > 0 {
+                            (prog.done.min(prog.total) as f64) / (prog.total as f64)
+                        } else {
+                            0.0
+                        };
+                        c.txt(
+                            x + 24,
+                            result_y + 20,
+                            width - 48,
+                            &format!("{}  ·  {:.0}%", prog.detail, frac * 100.0),
+                            13,
+                            true,
+                            CYAN,
+                        );
+                        let bar_w = (width - 48).max(120);
+                        c.panel(x + 24, result_y + 40, bar_w, 10, 4, FIELD, LINE);
+                        let fill_w = ((bar_w as f64) * frac).round() as i32;
+                        if fill_w > 0 {
+                            c.panel(x + 24, result_y + 40, fill_w.min(bar_w), 10, 4, CYAN, CYAN);
+                        }
+                    }
+                    36
+                } else {
+                    0
+                };
+                let lines_y = result_y + 24 + status_offset + queue_offset + progress_offset;
                 let rendered = operation_result_lines(
                     self.operation.kind,
                     self.operation.last_response.as_ref(),
@@ -3580,7 +3729,10 @@ mod operation_tests {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("drive-gui-results");
         let names = operation_names();
-        assert!(!names.contains(&"disc_mastering"), "orphan disc_mastering must be removed");
+        assert!(
+            names.contains(&"disc_mastering"),
+            "disc_mastering must be wired in the Operations catalog"
+        );
         const STUDIO_ACTIONS: &[&str] = &[
             "replay_save",
             "capture_start",
@@ -4017,5 +4169,81 @@ mod operation_tests {
             "{widget_lines:?}"
         );
         assert!(widget_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{widget_lines:?}");
+    }
+
+    #[test]
+    fn disc_mastering_gui_executes_real_mastering_and_reports_honest_burn_errors() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("disc-mastering-gui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.draw(&mut canvas);
+        let disc_idx = operation_names()
+            .iter()
+            .position(|&name| name == "disc_mastering")
+            .expect("disc_mastering in operations");
+        app.action(&format!("op:page:{}", disc_idx / 4)).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:disc_mastering"));
+        app.action("op:kind:disc_mastering").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:action:master_iso",
+            "op:action:append_session",
+            "op:action:author_dvd",
+            "op:action:author_bdmv",
+            "op:action:author_cdda",
+            "op:action:author_mp3_cd",
+            "op:action:verify",
+            "op:action:list_burners",
+            "op:action:burn_disc",
+            "op:action:burn_audio_cd",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == action), "missing {action}");
+        }
+        let sample = data.path.join("archive.txt");
+        let iso_out = data.path.join("gui_master.iso");
+        fs::write(&sample, b"GUI Disc Mastering E2E Payload\n").unwrap();
+        for (key, val) in [
+            ("source", sample.to_str().unwrap()),
+            ("output", iso_out.to_str().unwrap()),
+            ("volume_label", "GUI_MASTER"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(val);
+        }
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.progress.is_some(),
+            "live progress must be reported during disc mastering"
+        );
+        let receipt: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(receipt["verified"], true);
+        assert_eq!(receipt["filesystem"], "iso9660_udf");
+        assert!(iso_out.is_file());
+        let verified = crate::disc_mastering::iso_udf::verify_iso_image(&iso_out).unwrap();
+        assert!(verified.verified);
+        assert!(verified.has_iso9660_pvd && verified.has_udf_avdp);
+
+        app.action("op:action:list_burners").unwrap();
+        execute(&mut app, &mut canvas);
+        let burners: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert!(burners["burners"].is_array());
+
+        app.action("op:action:burn_disc").unwrap();
+        app.action("op:field:image").unwrap();
+        app.input(iso_out.to_str().unwrap());
+        app.action("op:field:device").unwrap();
+        app.input("/dev/nonexistent-optical-gui");
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("does not exist"),
+            "unexpected GUI burn status: {}",
+            app.operation.result
+        );
     }
 }
