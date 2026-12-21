@@ -2854,6 +2854,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Codec telemetry and HDR colour widgets (state, commands)",
         "{}",
     ),
+    (
+        "multiview_grid",
+        "OBS multiview grid (status, layouts, render, safe_areas; layout, labels, tally borders, safe areas, scenes, output)",
+        "{}",
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -2980,6 +2985,68 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             unit,
             SettingValue::Int(value),
             rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    // The OBS multiview grid: the layout the multiview composites, the
+    // canvas it composites on, and the broadcast tally borders, scene labels
+    // and safe-area guides every tile carries.
+    entries.push(descriptor(
+        "multiview.layout",
+        "Multiview layout",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("8_horizontal_top".into()),
+        Rule::Choice(&[
+            "2x2",
+            "8_horizontal_top",
+            "8_horizontal_bottom",
+            "8_vertical_left",
+            "3x3",
+            "4x4",
+            "24_scenes",
+        ]),
+        BOTH_MODES,
+        1,
+    ));
+    for (key, label) in [
+        ("multiview.show_labels", "Scene labels on every tile"),
+        (
+            "multiview.show_safe_areas",
+            "Safe-area guides on the Program and Preview tiles",
+        ),
+        (
+            "multiview.tally_borders",
+            "Broadcast tally borders on every tile",
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value) in [
+        ("multiview.width", "Multiview canvas width in pixels", 1920),
+        (
+            "multiview.height",
+            "Multiview canvas height in pixels",
+            1080,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(value),
+            Rule::PositiveU32,
             BOTH_MODES,
             1,
         ));

@@ -1288,7 +1288,12 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "network_delivery"
+                | "memory_budget"
+                | "multiview_grid"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -1338,6 +1343,26 @@ impl OperationPanel {
                     continue;
                 }
             }
+            if self.kind == "multiview_grid" {
+                let settings = matches!(
+                    key,
+                    "layout" | "show_labels" | "show_safe_areas" | "tally_borders" | "width" | "height"
+                );
+                let keep = match self.action {
+                    "status" | "layouts" => settings,
+                    "render" => settings
+                        || matches!(
+                            key,
+                            "scenes" | "output" | "border_width" | "guide_color" | "guide_opacity"
+                        ),
+                    "safe_areas" => settings
+                        || matches!(key, "source" | "output" | "guide_color" | "guide_opacity"),
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
             let raw = self.field(key);
             if raw.is_empty() {
                 continue;
@@ -1368,6 +1393,7 @@ impl OperationPanel {
         }
         for (key, rows) in &self.rows {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
+            if self.kind == "multiview_grid" && self.action != "render" { continue; }
             if !rows.is_empty() {
                 if self.kind == "timeline_edl" && key == "sources" {
                     let mut map = serde_json::Map::new();
@@ -1725,6 +1751,24 @@ impl App {
                     configured["hardware"].as_bool().unwrap_or(true),
                 );
             }
+            if value == "multiview_grid" {
+                // The multiview toggles live in multiview.* settings
+                // descriptors, not in the operation's own saved settings.
+                let settings = crate::engine_cli::runtime_settings()?;
+                for key in ["show_labels", "show_safe_areas", "tally_borders"] {
+                    let Ok((saved, origin)) =
+                        settings.get_with_origin(&format!("multiview.{key}"))
+                    else {
+                        continue;
+                    };
+                    if origin != crate::settings_registry::Origin::BuiltInDefault {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), saved.as_bool().unwrap_or(true));
+                }
+            }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             self.operation.rows.clear();
             self.operation.job_page = 0;
@@ -1833,6 +1877,8 @@ impl App {
                 "load" => "load",
                 "unload" => "unload",
                 "touch" => "touch",
+                "layouts" => "layouts",
+                "safe_areas" => "safe_areas",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -2411,6 +2457,28 @@ impl App {
                             | "ignore_suffixes"
                             | "id"
                     ),
+                }
+            });
+        }
+        if self.operation.kind == "multiview_grid" {
+            fields.retain(|spec| {
+                let key = spec.split(':').next().unwrap_or_default();
+                let settings = matches!(
+                    key,
+                    "layout" | "show_labels" | "show_safe_areas" | "tally_borders" | "width" | "height"
+                );
+                if settings {
+                    return true;
+                }
+                match self.operation.action {
+                    "render" => matches!(
+                        key,
+                        "scenes" | "output" | "border_width" | "guide_color" | "guide_opacity"
+                    ),
+                    "safe_areas" => {
+                        matches!(key, "source" | "output" | "guide_color" | "guide_opacity")
+                    }
+                    _ => false,
                 }
             });
         }
