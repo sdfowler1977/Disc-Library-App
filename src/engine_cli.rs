@@ -1625,99 +1625,119 @@ pub fn hevc_av1_inspect(a: &[String]) -> R<String> {
         "path": path.display().to_string(),
         "bytes": data.len(),
     });
-    if leads_with_start_code(&data) {
-        let stream = crate::hevc_av1::parse_hevc_stream(&data)?;
-        answer["codec"] = json!("hevc");
-        answer["units"] = json!(stream.units.len());
-        answer["unit_types"] = json!(stream
-            .units
-            .iter()
-            .map(|unit| unit.unit_type)
-            .collect::<Vec<_>>());
-        answer["video_parameter_set"] = stream.video_parameter_set.as_ref().map(|set| {
-            json!({
-                "id": set.id,
-                "max_layers": set.max_layers,
-                "max_sub_layers": set.max_sub_layers,
-                "temporal_id_nesting": set.temporal_id_nesting,
-                "profile_space": set.profile_tier_level.profile_space,
-                "tier": set.profile_tier_level.tier_flag,
-                "profile_idc": set.profile_tier_level.profile_idc,
-                "profile": set.profile_tier_level.profile_name(),
-                "level_idc": set.profile_tier_level.level_idc,
-                "level": set.profile_tier_level.level_name(),
-                "max_layer_id": set.max_layer_id,
-                "layer_sets": set.layer_sets,
-            })
-        })
-        .unwrap_or(Value::Null);
-        answer["sequence_parameter_set"] = stream.sequence_parameter_set.as_ref().map(|set| {
-            let (width, height) = set.display_size();
-            json!({
-                "id": set.id,
-                "chroma_format_idc": set.chroma_format_idc,
-                "separate_colour_plane": set.separate_colour_plane,
-                "coded_width": set.width,
-                "coded_height": set.height,
-                "width": width,
-                "height": height,
-                "bit_depth_luma": set.bit_depth_luma,
-                "bit_depth_chroma": set.bit_depth_chroma,
-                "colour": set.colour.as_ref().map(colour_json),
-                "high_dynamic_range": set.is_high_dynamic_range(),
-                "conformance_window": set.conformance_window.as_ref().map(|window| json!({
-                    "left": window.left,
-                    "right": window.right,
-                    "top": window.top,
-                    "bottom": window.bottom,
-                })),
-            })
-        })
-        .unwrap_or(Value::Null);
-        answer["picture_parameter_set"] = stream.picture_parameter_set.as_ref().map(|set| {
-            json!({
-                "id": set.id,
-                "sequence_parameter_set_id": set.sequence_parameter_set_id,
-                "init_qp_minus26": set.init_qp_minus26,
-            })
-        })
-        .unwrap_or(Value::Null);
-        answer["high_dynamic_range"] =
-            stream.hdr.as_ref().map(|levels| hdr_json(levels)).unwrap_or(Value::Null);
-    } else {
-        let stream = crate::hevc_av1::parse_av1_stream(&data)?;
-        answer["codec"] = json!("av1");
-        answer["units"] = json!(stream.units.len());
-        answer["unit_types"] = json!(stream
-            .units
-            .iter()
-            .map(|unit| unit.unit_type)
-            .collect::<Vec<_>>());
-        answer["sequence_header"] = stream.sequence_header.as_ref().map(|header| {
-            json!({
-                "profile": header.profile,
-                "profile_name": header.profile_name(),
-                "level_index": header.level_index,
-                "level": header.level_name(),
-                "tier": header.tier,
-                "bit_depth": header.bit_depth,
-                "monochrome": header.monochrome,
-                "chroma_subsampling_x": header.chroma_subsampling_x,
-                "chroma_subsampling_y": header.chroma_subsampling_y,
-                "chroma_sample_position": header.chroma_sample_position,
-                "width": header.width,
-                "height": header.height,
-                "frame_rate": header.frame_rate.map(|(numerator, denominator)| json!({
-                    "numerator": numerator,
-                    "denominator": denominator,
-                })),
-                "film_grain_params_present": header.film_grain_params_present,
-                "colour": header.colour.as_ref().map(colour_json),
-                "high_dynamic_range": header.is_high_dynamic_range(),
-            })
-        })
-        .unwrap_or(Value::Null);
-        answer["high_dynamic_range"] = stream.hdr.as_ref().map(|levels| hdr_json(levels)).unwrap_or(Value::Null);
+    match crate::hevc_av1::parse_bitstream(&data)? {
+        crate::hevc_av1::ParsedBitstream::Hevc(stream) => {
+            answer["codec"] = json!("hevc");
+            answer["units"] = json!(stream.units.len());
+            answer["unit_types"] = json!(stream
+                .units
+                .iter()
+                .map(|unit| unit.unit_type)
+                .collect::<Vec<_>>());
+            answer["video_parameter_set"] = stream
+                .video_parameter_set
+                .as_ref()
+                .map(|set| {
+                    json!({
+                        "id": set.id,
+                        "max_layers": set.max_layers,
+                        "max_sub_layers": set.max_sub_layers,
+                        "temporal_id_nesting": set.temporal_id_nesting,
+                        "profile_space": set.profile_tier_level.profile_space,
+                        "tier": set.profile_tier_level.tier_flag,
+                        "profile_idc": set.profile_tier_level.profile_idc,
+                        "profile": set.profile_tier_level.profile_name(),
+                        "level_idc": set.profile_tier_level.level_idc,
+                        "level": set.profile_tier_level.level_name(),
+                        "max_layer_id": set.max_layer_id,
+                        "layer_sets": set.layer_sets,
+                    })
+                })
+                .unwrap_or(Value::Null);
+            answer["sequence_parameter_set"] = stream
+                .sequence_parameter_set
+                .as_ref()
+                .map(|set| {
+                    let (width, height) = set.display_size();
+                    json!({
+                        "id": set.id,
+                        "chroma_format_idc": set.chroma_format_idc,
+                        "separate_colour_plane": set.separate_colour_plane,
+                        "coded_width": set.width,
+                        "coded_height": set.height,
+                        "width": width,
+                        "height": height,
+                        "bit_depth_luma": set.bit_depth_luma,
+                        "bit_depth_chroma": set.bit_depth_chroma,
+                        "colour": set.colour.as_ref().map(colour_json),
+                        "high_dynamic_range": set.is_high_dynamic_range(),
+                        "conformance_window": set.conformance_window.as_ref().map(|window| json!({
+                            "left": window.left,
+                            "right": window.right,
+                            "top": window.top,
+                            "bottom": window.bottom,
+                        })),
+                    })
+                })
+                .unwrap_or(Value::Null);
+            answer["picture_parameter_set"] = stream
+                .picture_parameter_set
+                .as_ref()
+                .map(|set| {
+                    json!({
+                        "id": set.id,
+                        "sequence_parameter_set_id": set.sequence_parameter_set_id,
+                        "init_qp_minus26": set.init_qp_minus26,
+                    })
+                })
+                .unwrap_or(Value::Null);
+            answer["high_dynamic_range"] = stream
+                .hdr
+                .as_ref()
+                .map(|levels| hdr_json(levels))
+                .unwrap_or(Value::Null);
+        }
+        crate::hevc_av1::ParsedBitstream::Av1(stream) => {
+            answer["codec"] = json!("av1");
+            answer["units"] = json!(stream.units.len());
+            answer["unit_types"] = json!(stream
+                .units
+                .iter()
+                .map(|unit| unit.unit_type)
+                .collect::<Vec<_>>());
+            answer["sequence_header"] = stream
+                .sequence_header
+                .as_ref()
+                .map(|header| {
+                    json!({
+                        "profile": header.profile,
+                        "profile_name": header.profile_name(),
+                        "level_index": header.level_index,
+                        "level": header.level_name(),
+                        "tier": header.tier,
+                        "bit_depth": header.bit_depth,
+                        "monochrome": header.monochrome,
+                        "chroma_subsampling_x": header.chroma_subsampling_x,
+                        "chroma_subsampling_y": header.chroma_subsampling_y,
+                        "chroma_sample_position": header.chroma_sample_position,
+                        "width": header.width,
+                        "height": header.height,
+                        "frame_rate": header.frame_rate.map(|(numerator, denominator)| json!({
+                            "numerator": numerator,
+                            "denominator": denominator,
+                        })),
+                        "film_grain_params_present": header.film_grain_params_present,
+                        "colour": header.colour.as_ref().map(colour_json),
+                        "high_dynamic_range": header.is_high_dynamic_range(),
+                    })
+                })
+                .unwrap_or(Value::Null);
+            answer["high_dynamic_range"] = stream
+                .hdr
+                .as_ref()
+                .map(|levels| hdr_json(levels))
+                .unwrap_or(Value::Null);
+        }
     }
     Ok(answer.to_string())
 }
@@ -1740,18 +1760,6 @@ fn hdr_json(levels: &crate::hevc_av1::HdrMetadata) -> Value {
         "max_content_light_level": levels.max_content_light_level,
         "max_frame_average_light_level": levels.max_frame_average_light_level,
     })
-}
-
-/// Whether the bytes open with a start code, the way an HEVC elementary
-/// stream carries its units. Leading zero bytes before the start code are
-/// part of the stream.
-fn leads_with_start_code(data: &[u8]) -> bool {
-    for index in 0..data.len().saturating_sub(2) {
-        if data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1 {
-            return data[..index].iter().all(|byte| *byte == 0);
-        }
-    }
-    false
 }
 
 // ---------------------------------------------------------------------------

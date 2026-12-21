@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:5abce298773f636d2a057a4804ab6d627698caeccdf1bfa6f5a6bf46aa8d0bd9",
+  "content_digest": "sha256:9b157eb74e9c42e24cab6acbe0ec5b7cfab3f2730a5fdae7834aa44befae05c7",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -21,7 +21,7 @@
     "mixer_widgets": {"label":"Mixer widgets","fields":["source:path","output:path","gain_db:float","pan:float","mute:bool","solo:bool","eq_bands:list:kind.text|frequency_hz.float|gain_db.float|q.float"]},
     "capture_studio_widgets": {"label":"Capture studio widgets","fields":["commands:list:widget.text|command.text|parameter.text|rows.uint|columns.uint|index.uint|label.text|runs.text"]},
     "hw_encoder_tuning": {"label":"Hardware encoder tuning","fields":["action:choice:plan|renegotiate","codec:choice:auto|h264|hevc|av1","hardware:bool","quality:choice:normal|high|maximum","width:uint","height:uint","frame_rate:uint","bitrate_kbps:uint"]},
-    "workload_scheduler": {"label":"Workload scheduler","fields":["action:choice:schedule|status","width:uint","height:uint","channels:uint","preferred:choice:auto|npu|gpu|cpu|dsp"]},
+    "workload_scheduler": {"label":"Workload scheduler","fields":["action:choice:schedule|status","width:uint","height:uint","channels:uint","preferred:choice:auto|npu|gpu|cpu"]},
     "accel_kernels": {"label":"Accelerator kernels","fields":["action:choice:scan|bind|dispatch","width:uint","height:uint","kernel:choice:nearest|bilinear|bicubic|lanczos3","tile_width:uint","tile_height:uint"]},
     "codec_widgets": {"label":"Codec widgets","fields":["stream:path","commands:list:widget.text|command.text"]},
     "motion_graphics": {"label":"Motion graphics","fields":["source:path","output:path","title:text","font_size:uint","title_x:int","title_y:int","title_color:text","start_frame:uint","end_frame:uint","template_file:path","layers:list:title.text|start_frame.uint|end_frame.uint|font_size.uint|title_x.int|title_y.int|title_color.text|start_x.float|start_y.float|end_x.float|end_y.float|start_opacity.float|end_opacity.float"]},
