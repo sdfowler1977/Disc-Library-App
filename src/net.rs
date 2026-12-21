@@ -202,6 +202,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
         }
         if name == "vhs_calibration" {
             props["delay_limit"] = json!({"type":"integer","minimum":1});
+            props["setup"] = json!({"type":"number","minimum":0.0,"maximum":100.0});
         }
         if name == "restore_presets" {
             for dim_key in ["width", "height", "target"] {
@@ -211,6 +212,14 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
         if name == "vhs_restore" {
             props["head_switch"] = json!({"type":["number","string"]});
             props["hum"] = json!({"type":["number","string"]});
+            props["motion"] = json!({"type":"number","minimum":1.0,"maximum":40.0});
+            for unit_key in ["luma", "chroma", "temporal", "tracking", "hiss"] {
+                props[unit_key] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+            }
+            props["jitter_limit"] = json!({"type":"integer","minimum":1,"maximum":32});
+            props["hum_harmonics"] = json!({"type":"integer","minimum":0,"maximum":4});
+            props["click_threshold"] = json!({"type":"number","minimum":1.5,"maximum":12.0});
+            props["workers"] = json!({"type":"integer","minimum":0,"maximum":256});
         }
     }
     t
@@ -360,26 +369,34 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 .as_str()
                 .is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
             Some("integer") => {
-                if let Some(min) = d.get("minimum").and_then(V::as_i64) {
-                    v.as_i64().is_some_and(|n| n >= min)
-                        || (min >= 0 && v.as_u64().is_some_and(|n| n >= min as u64))
+                let min = d.get("minimum").and_then(V::as_i64);
+                let max = d.get("maximum").and_then(V::as_i64);
+                if let Some(n) = v.as_i64() {
+                    min.is_none_or(|lo| n >= lo) && max.is_none_or(|hi| n <= hi)
+                } else if let Some(n) = v.as_u64() {
+                    min.is_none_or(|lo| lo <= 0 || n >= lo as u64)
+                        && max.is_none_or(|hi| hi >= 0 && n <= hi as u64)
                 } else {
-                    v.is_i64() || v.is_u64()
+                    false
                 }
             }
             Some("number") => {
-                if d.get("exclusiveMinimum").and_then(V::as_f64) == Some(0.0) {
-                    v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
-                } else {
-                    v.as_f64().is_some_and(f64::is_finite)
-                }
+                let min = d.get("minimum").and_then(V::as_f64);
+                let max = d.get("maximum").and_then(V::as_f64);
+                let ex_min = d.get("exclusiveMinimum").and_then(V::as_f64);
+                v.as_f64().is_some_and(|n| {
+                    n.is_finite()
+                        && min.is_none_or(|lo| n >= lo)
+                        && max.is_none_or(|hi| n <= hi)
+                        && ex_min.is_none_or(|lo| n > lo)
+                })
             }
             Some("boolean") => v.is_boolean(),
             Some("array") => v.is_array(),
             Some("object") => v.is_object(),
             None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| types.iter().any(|kind| match kind.as_str() {
                 Some("string") => v.as_str().is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
-                Some("number") => v.is_number(),
+                Some("number") => v.as_f64().is_some_and(f64::is_finite),
                 Some("integer") => v.is_i64() || v.is_u64(),
                 Some("boolean") => v.is_boolean(),
                 Some("array") => v.is_array(),

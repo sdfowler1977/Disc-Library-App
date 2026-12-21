@@ -1883,6 +1883,32 @@ impl OperationPanel {
             let mut parts = spec.split(':');
             let key = parts.next().unwrap_or("");
             let kind = parts.next().unwrap_or("text");
+            let raw = self.field(key);
+            if raw.is_empty() {
+                continue;
+            }
+            let value = match kind {
+                "int" => OperationValue::from(
+                    raw.parse::<i64>()
+                        .map_err(|_| format!("{key} must be an integer"))?,
+                ),
+                "uint" => OperationValue::from(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("{key} must be a non-negative integer"))?,
+                ),
+                "float" => {
+                    let number = raw
+                        .parse::<f64>()
+                        .map_err(|_| format!("{key} must be a number"))?;
+                    if !number.is_finite() {
+                        return Err(format!("{key} must be finite"));
+                    }
+                    OperationValue::from(number)
+                }
+                "bool" => OperationValue::Bool(raw == "true"),
+                "list" => continue,
+                _ => OperationValue::String(raw.to_owned()),
+            };
             if self.kind == "render_queue" {
                 match self.action {
                     "watch_status" | "watch_stop" | "list" if key != "action" => continue,
@@ -1933,32 +1959,6 @@ impl OperationPanel {
                     continue;
                 }
             }
-            let raw = self.field(key);
-            if raw.is_empty() {
-                continue;
-            }
-            let value = match kind {
-                "int" => OperationValue::from(
-                    raw.parse::<i64>()
-                        .map_err(|_| format!("{key} must be an integer"))?,
-                ),
-                "uint" => OperationValue::from(
-                    raw.parse::<u64>()
-                        .map_err(|_| format!("{key} must be a non-negative integer"))?,
-                ),
-                "float" => {
-                    let number = raw
-                        .parse::<f64>()
-                        .map_err(|_| format!("{key} must be a number"))?;
-                    if !number.is_finite() {
-                        return Err(format!("{key} must be finite"));
-                    }
-                    OperationValue::from(number)
-                }
-                "bool" => OperationValue::Bool(raw == "true"),
-                "list" => continue,
-                _ => OperationValue::String(raw.to_owned()),
-            };
             values.insert(key.to_owned(), value);
         }
         for (key, rows) in &self.rows {
@@ -2104,6 +2104,17 @@ impl OperationPanel {
 }
 impl App {
     fn operation_action(&mut self, key: &str) -> R<()> {
+        let res = self.operation_action_inner(key);
+        if let Err(ref e) = res {
+            self.operation.preview = None;
+            self.operation.last_response = None;
+            self.operation.menu_frame = None;
+            self.operation.job_page = 0;
+            self.operation.result = format!("Error: {e}");
+        }
+        res
+    }
+    fn operation_action_inner(&mut self, key: &str) -> R<()> {
         if key == "operations_page" {
             self.page = Page::Operations;
             return Ok(());
@@ -2713,6 +2724,7 @@ impl App {
                         serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                     }
                     Err(e) => {
+                        self.operation.last_response = None;
                         if matches!(self.operation.kind, "network_delivery" | "memory_budget") {
                             if let Ok(parsed) = serde_json::from_str::<OperationValue>(&e) {
                                 if parsed.is_object() {
@@ -5057,5 +5069,69 @@ mod operation_tests {
             success_pixels.as_slice(),
             "rendered canvas must update from stale success output to the validation error"
         );
+
+        // Default action on memory_budget (`status`) must also reject `abc` in visible
+        // numeric fields and clear `last_response = None`.
+        app.action("op:kind:memory_budget").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "memory_budget status populates last_response"
+        );
+        app.action("op:field:ceiling_bytes").unwrap();
+        app.input("abc");
+        app.action("op:execute").unwrap();
+        assert!(
+            app.operation.last_response.is_none(),
+            "default action with invalid numeric input must clear last_response"
+        );
+        assert_eq!(
+            app.operation.result,
+            "Error: ceiling_bytes must be a non-negative integer"
+        );
+
+        // Non-default sub-action on memory_budget (`configure` / `reserve`) clears `last_response`.
+        app.operation.fields.remove("ceiling_bytes");
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some());
+        app.action("op:action:reserve").unwrap();
+        app.action("op:field:reserve_bytes").unwrap();
+        app.input("abc");
+        app.action("op:execute").unwrap();
+        assert!(
+            app.operation.last_response.is_none(),
+            "non-default sub-action with invalid numeric input must clear last_response"
+        );
+        assert_eq!(
+            app.operation.result,
+            "Error: reserve_bytes must be a non-negative integer"
+        );
+
+        // Non-default action buttons `op:step` and `op:row` must also clear `last_response` on `abc`.
+        app.action("op:kind:time_remap").unwrap();
+        app.operation.last_response = Some(serde_json::json!({"ok": true}));
+        app.action("op:field:refinements").unwrap();
+        app.input("abc");
+        assert!(app.action("op:step").is_err());
+        assert!(
+            app.operation.last_response.is_none(),
+            "op:step invalid numeric input must clear last_response"
+        );
+        assert_eq!(
+            app.operation.result,
+            "Error: refinements must be a non-negative integer"
+        );
+
+        app.operation.fields.remove("refinements");
+        app.operation.last_response = Some(serde_json::json!({"ok": true}));
+        app.action("op:list:speed_points").unwrap();
+        app.action("op:cell:at_seconds").unwrap();
+        app.input("abc");
+        assert!(app.action("op:row").is_err());
+        assert!(
+            app.operation.last_response.is_none(),
+            "op:row invalid numeric input must clear last_response"
+        );
+        assert_eq!(app.operation.result, "Error: Invalid at_seconds");
     }
 }

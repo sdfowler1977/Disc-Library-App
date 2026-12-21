@@ -1032,7 +1032,8 @@ fn parse_delay_limit_str(raw: &str, name: &str) -> R<usize> {
         }
         return Ok(v);
     }
-    if trimmed.parse::<u128>().is_ok() {
+    let digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("{name} exceeds the supported range"));
     }
     Err(format!("{name} needs a positive whole number"))

@@ -1409,7 +1409,7 @@ fn audit_regression_field_order_choices_presets_errors_raw_audio_count_and_mp4_n
     );
     assert_eq!(cal_r["audio_track_count"], 0, "{cal_r}");
 
-    // 2. vhs_restore accepts ALL 4 operations.dzv3 field_order choices + uncapped head_switch/jitter/harmonics.
+    // 2. vhs_restore accepts ALL 4 operations.dzv3 field_order choices + uncapped head_switch + boundary jitter/harmonics.
     for (choice, expected_label) in [
         ("auto", "progressive"),
         ("frames", "progressive"),
@@ -1426,8 +1426,8 @@ fn audit_regression_field_order_choices_presets_errors_raw_audio_count_and_mp4_n
                     "output": out_mp4.to_str().unwrap(),
                     "field_order": choice,
                     "head_switch": 72,
-                    "jitter_limit": 48,
-                    "hum_harmonics": 6,
+                    "jitter_limit": 32,
+                    "hum_harmonics": 4,
                     "workers": 2,
                 })
                 .to_string(),
@@ -1948,6 +1948,19 @@ fn settings_set_and_dotted_settings_set_enforce_operation_defaults_parity() {
         ("vhs_calibration", json!({"source": "/tmp/in.disctape"})),
         ("vhs_restore", json!({"bogus": 1})),
         ("vhs_restore", json!({"luma": 2.0})),
+        ("vhs_restore", json!({"jitter_limit": 0})),
+        ("vhs_restore", json!({"jitter_limit": 33})),
+        ("vhs_restore", json!({"jitter_limit": 99_999_999})),
+        ("vhs_restore", json!({"hum_harmonics": 5})),
+        ("vhs_restore", json!({"hum_harmonics": 99})),
+        ("vhs_restore", json!({"click_threshold": 0.0})),
+        ("vhs_restore", json!({"click_threshold": 1.49})),
+        ("vhs_restore", json!({"click_threshold": 12.01})),
+        ("vhs_restore", json!({"click_threshold": 1e6})),
+        ("vhs_restore", json!({"click_threshold": "NaN"})),
+        ("vhs_restore", json!({"click_threshold": "inf"})),
+        ("vhs_restore", json!({"workers": 257})),
+        ("vhs_restore", json!({"workers": 100_000})),
         ("vhs_restore", json!({"hum": "   "})),
         ("vhs_restore", json!({"deinterlace": null})),
         ("legacy_intake", json!({"bogus": 1})),
@@ -2053,6 +2066,7 @@ fn mcp_tools_list_schemas_dzv3_sources_parity_and_delay_limit_minimum() {
     let cal_props = &find_tool("vhs_calibration")["inputSchema"]["properties"];
     assert_eq!(cal_props["delay_limit"]["type"], "integer");
     assert_eq!(cal_props["delay_limit"]["minimum"], 1);
+    assert!(cal_props["delay_limit"].get("maximum").is_none());
     for k in [
         "input",
         "source",
@@ -2068,6 +2082,24 @@ fn mcp_tools_list_schemas_dzv3_sources_parity_and_delay_limit_minimum() {
     ] {
         assert!(cal_props.get(k).is_some(), "vhs_calibration missing {k}");
     }
+
+    let res_props = &find_tool("vhs_restore")["inputSchema"]["properties"];
+    assert_eq!(
+        res_props["jitter_limit"],
+        json!({"type": "integer", "minimum": 1, "maximum": 32})
+    );
+    assert_eq!(
+        res_props["hum_harmonics"],
+        json!({"type": "integer", "minimum": 0, "maximum": 4})
+    );
+    assert_eq!(
+        res_props["click_threshold"],
+        json!({"type": "number", "minimum": 1.5, "maximum": 12.0})
+    );
+    assert_eq!(
+        res_props["workers"],
+        json!({"type": "integer", "minimum": 0, "maximum": 256})
+    );
 
     let intake_props = &find_tool("legacy_intake")["inputSchema"]["properties"];
     assert_eq!(intake_props["source"]["type"], "string");
@@ -2252,4 +2284,155 @@ fn present_null_empty_and_blank_optionals_and_duplicate_cli_flags_are_refused() 
             "expected duplicate option refusal for {dup_args:?}, stderr={stderr}"
         );
     }
+}
+
+#[test]
+fn out_of_range_restore_numeric_bounds_rejected_across_cli_rpc_and_settings() {
+    let scratch = Scratch::new("out-of-range-restore-bounds");
+    let dir = scratch.path();
+    // Use 320x240 specifically so workers=100000 cannot silently cap to row count 240.
+    let source = tape_capture(dir, "in_240p.disctape", 320, 240, 2, 2, 1600, 48_000);
+    let src_s = source.to_str().unwrap();
+
+    // 1. Positional CLI refuses all out-of-range values with non-zero exit and writes no output.
+    let bad_cli_flags: &[(&str, &str)] = &[
+        ("--jitter-limit", "0"),
+        ("--jitter-limit", "33"),
+        ("--jitter-limit", "99999999"),
+        ("--jitter-limit", "-1"),
+        ("--hum-harmonics", "5"),
+        ("--hum-harmonics", "99"),
+        ("--hum-harmonics", "-1"),
+        ("--click-threshold", "0"),
+        ("--click-threshold", "1.49"),
+        ("--click-threshold", "12.01"),
+        ("--click-threshold", "1e6"),
+        ("--click-threshold", "NaN"),
+        ("--click-threshold", "inf"),
+        ("--click-threshold", "-inf"),
+        ("--workers", "257"),
+        ("--workers", "100000"),
+        ("--workers", "-1"),
+    ];
+    for (idx, (flag, bad)) in bad_cli_flags.iter().enumerate() {
+        let never_out = dir.join(format!("never_cli_{idx}.disctape"));
+        let (ok, stdout, stderr) = run(
+            dir,
+            &["--vhs-restore", src_s, never_out.to_str().unwrap(), flag, bad],
+        );
+        assert!(
+            !ok && !stderr.trim().is_empty(),
+            "Positional CLI accepted {flag} {bad}: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            !never_out.exists(),
+            "Failed positional CLI {flag} {bad} must not create output"
+        );
+    }
+
+    // 2. JSON CLI and --serve RPC (all 3 MCP forms + direct JSON-RPC) refuse out-of-range values.
+    let (_server, addr, key) = start_mcp_server(dir);
+    let bad_json_fields: &[(&str, Value)] = &[
+        ("jitter_limit", json!(0)),
+        ("jitter_limit", json!(33)),
+        ("jitter_limit", json!(99_999_999)),
+        ("jitter_limit", json!("0")),
+        ("jitter_limit", json!("99999999")),
+        ("hum_harmonics", json!(5)),
+        ("hum_harmonics", json!(99)),
+        ("hum_harmonics", json!("99")),
+        ("click_threshold", json!(0.0)),
+        ("click_threshold", json!(1.0)),
+        ("click_threshold", json!(1.49)),
+        ("click_threshold", json!(12.01)),
+        ("click_threshold", json!(1e6)),
+        ("click_threshold", json!("1e6")),
+        ("click_threshold", json!("NaN")),
+        ("click_threshold", json!("inf")),
+        ("click_threshold", json!("-inf")),
+        ("workers", json!(257)),
+        ("workers", json!(100_000)),
+        ("workers", json!("100000")),
+    ];
+    for (idx, (field, bad_val)) in bad_json_fields.iter().enumerate() {
+        let never_out = dir.join(format!("never_json_{idx}.disctape"));
+        let mut payload = json!({
+            "source": src_s,
+            "output": never_out.to_str().unwrap(),
+        });
+        payload[*field] = bad_val.clone();
+
+        let (ok_cli, stdout, stderr) = run(dir, &["--vhs-restore", &payload.to_string()]);
+        assert!(
+            !ok_cli && !stderr.trim().is_empty(),
+            "JSON CLI accepted {field}={bad_val}: stdout={stdout} stderr={stderr}"
+        );
+
+        for wrapped in [
+            payload.clone(),
+            json!({"input": payload}),
+            json!({"input": payload.to_string()}),
+        ] {
+            let reply = mcp_rpc(
+                &addr,
+                &key,
+                "tools/call",
+                json!({"name": "vhs_restore", "arguments": wrapped}),
+            );
+            assert_eq!(
+                reply["isError"], true,
+                "MCP tools/call vhs_restore accepted {field}={bad_val} in {wrapped}: {reply}"
+            );
+        }
+
+        let direct_env = mcp_rpc_envelope(&addr, &key, "vhs_restore", payload);
+        assert!(
+            direct_env.get("error").is_some(),
+            "Direct JSON-RPC vhs_restore accepted {field}={bad_val}: {direct_env}"
+        );
+        assert!(
+            !never_out.exists(),
+            "Failed RPC {field}={bad_val} must not write output"
+        );
+    }
+
+    // 3. Valid boundary values (including workers=0 auto and workers=256) succeed cleanly.
+    let out_lo = dir.join("valid_lo.disctape");
+    let rep_lo = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "vhs_restore",
+            "arguments": {
+                "source": src_s,
+                "output": out_lo.to_str().unwrap(),
+                "jitter_limit": 1,
+                "hum_harmonics": 0,
+                "click_threshold": 1.5,
+                "workers": 0,
+            }
+        }),
+    );
+    assert_eq!(rep_lo["isError"], false, "{rep_lo}");
+    assert!(rep_lo["structuredContent"]["workers"].as_u64().unwrap() >= 1);
+
+    let out_hi = dir.join("valid_hi.disctape");
+    let rep_hi = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "vhs_restore",
+            "arguments": {
+                "source": src_s,
+                "output": out_hi.to_str().unwrap(),
+                "jitter_limit": 32,
+                "hum_harmonics": 4,
+                "click_threshold": 12.0,
+                "workers": 256,
+            }
+        }),
+    );
+    assert_eq!(rep_hi["isError"], false, "{rep_hi}");
 }

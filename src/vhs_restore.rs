@@ -302,20 +302,93 @@ impl Default for Settings {
 }
 
 /// Bounds every proposed value is clamped to before the engine uses it.
+pub const MIN_MOTION_THRESHOLD: f64 = 1.0;
+pub const MAX_MOTION_THRESHOLD: f64 = 40.0;
+pub const MIN_JITTER_LIMIT: usize = 1;
+pub const MAX_JITTER_LIMIT: usize = 32;
+pub const MAX_HUM_FREQUENCY: f64 = 400.0;
+pub const MAX_HUM_HARMONICS: usize = 4;
+pub const MIN_CLICK_THRESHOLD: f64 = 1.5;
+pub const MAX_CLICK_THRESHOLD: f64 = 12.0;
+pub const MAX_WORKERS: usize = 256;
+
 pub const PICTURE_BOUNDS: [(&str, f64, f64); 6] = [
-    ("motion_threshold", 1.0, 40.0),
+    ("motion_threshold", MIN_MOTION_THRESHOLD, MAX_MOTION_THRESHOLD),
     ("luma_denoise", 0.0, 1.0),
     ("chroma_denoise", 0.0, 1.0),
     ("temporal_denoise", 0.0, 1.0),
     ("tracking", 0.0, 1.0),
-    ("jitter_limit", 1.0, 32.0),
+    ("jitter_limit", MIN_JITTER_LIMIT as f64, MAX_JITTER_LIMIT as f64),
 ];
 pub const SOUND_BOUNDS: [(&str, f64, f64); 4] = [
-    ("hum_frequency", 0.0, 400.0),
-    ("hum_harmonics", 0.0, 4.0),
+    ("hum_frequency", 0.0, MAX_HUM_FREQUENCY),
+    ("hum_harmonics", 0.0, MAX_HUM_HARMONICS as f64),
     ("hiss", 0.0, 1.0),
-    ("click_threshold", 1.5, 12.0),
+    ("click_threshold", MIN_CLICK_THRESHOLD, MAX_CLICK_THRESHOLD),
 ];
+
+impl SoundSettings {
+    pub fn validate(&self) -> R<()> {
+        if !self.hiss.is_finite() || !(0.0..=1.0).contains(&self.hiss) {
+            return Err("hiss must sit between 0 and 1".into());
+        }
+        if !self.hum_frequency.is_finite()
+            || !(0.0..=MAX_HUM_FREQUENCY).contains(&self.hum_frequency)
+        {
+            return Err(format!(
+                "hum frequency must sit between 0 and {MAX_HUM_FREQUENCY} Hz"
+            ));
+        }
+        if self.hum_harmonics > MAX_HUM_HARMONICS {
+            return Err(format!(
+                "hum_harmonics must sit between 0 and {MAX_HUM_HARMONICS}"
+            ));
+        }
+        if !self.click_threshold.is_finite()
+            || !(MIN_CLICK_THRESHOLD..=MAX_CLICK_THRESHOLD).contains(&self.click_threshold)
+        {
+            return Err(format!(
+                "click_threshold must sit between {MIN_CLICK_THRESHOLD} and {MAX_CLICK_THRESHOLD}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Settings {
+    pub fn validate(&self) -> R<()> {
+        if !self.picture.motion_threshold.is_finite()
+            || !(MIN_MOTION_THRESHOLD..=MAX_MOTION_THRESHOLD)
+                .contains(&self.picture.motion_threshold)
+        {
+            return Err(format!(
+                "motion must sit between {MIN_MOTION_THRESHOLD} and {MAX_MOTION_THRESHOLD}"
+            ));
+        }
+        for (name, val) in [
+            ("luma", self.picture.luma_denoise),
+            ("chroma", self.picture.chroma_denoise),
+            ("temporal", self.picture.temporal_denoise),
+            ("tracking", self.picture.tracking),
+        ] {
+            if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+                return Err(format!("{name} must sit between 0 and 1"));
+            }
+        }
+        if !(MIN_JITTER_LIMIT..=MAX_JITTER_LIMIT).contains(&self.picture.jitter_limit) {
+            return Err(format!(
+                "jitter_limit must sit between {MIN_JITTER_LIMIT} and {MAX_JITTER_LIMIT}"
+            ));
+        }
+        self.sound.validate()?;
+        if self.workers > MAX_WORKERS {
+            return Err(format!(
+                "workers must be 0 (auto) or sit between 1 and {MAX_WORKERS}"
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Measured condition of one picture or one sound block.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1952,6 +2025,12 @@ pub fn clean_sound(
     settings: &SoundSettings,
     workers: usize,
 ) -> R<(Metrics, Metrics)> {
+    settings.validate()?;
+    if workers > MAX_WORKERS {
+        return Err(format!(
+            "workers must be 0 (auto) or sit between 1 and {MAX_WORKERS}"
+        ));
+    }
     if channels == 0 {
         return Ok((Metrics::default(), Metrics::default()));
     }
@@ -2107,6 +2186,7 @@ pub fn restore(
     settings: &Settings,
     advisor: Option<&dyn TuningAdvisor>,
 ) -> R<Report> {
+    settings.validate()?;
     let Some(first) = frames.first() else {
         return Err("The capture holds no pictures".into());
     };
@@ -2260,6 +2340,14 @@ fn parse_finite_f64(raw: &str, name: &str) -> R<f64> {
     Ok(v)
 }
 
+fn parse_bounded_f64_str(raw: &str, name: &str, lo: f64, hi: f64) -> R<f64> {
+    let v = parse_finite_f64(raw, name)?;
+    if !(lo..=hi).contains(&v) {
+        return Err(format!("{name} must sit between {lo} and {hi}, got {v}"));
+    }
+    Ok(v)
+}
+
 fn parse_unit_f64(raw: &str, name: &str) -> R<f64> {
     let v = parse_finite_f64(raw, name)?;
     if v > 1.0 {
@@ -2279,10 +2367,19 @@ fn parse_nonneg_usize_str(raw: &str, name: &str) -> R<usize> {
     if let Ok(v) = trimmed.parse::<usize>() {
         return Ok(v);
     }
-    if trimmed.parse::<u128>().is_ok() {
+    let digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("{name} exceeds the supported range"));
     }
     Err(format!("{name} needs a whole number"))
+}
+
+fn parse_bounded_usize_str(raw: &str, name: &str, lo: usize, hi: usize) -> R<usize> {
+    let v = parse_nonneg_usize_str(raw, name)?;
+    if !(lo..=hi).contains(&v) {
+        return Err(format!("{name} must sit between {lo} and {hi}, got {v}"));
+    }
+    Ok(v)
 }
 
 fn unit_number(args: &[String], index: &mut usize, name: &str) -> R<f64> {
@@ -2290,9 +2387,9 @@ fn unit_number(args: &[String], index: &mut usize, name: &str) -> R<f64> {
     parse_unit_f64(&raw, name)
 }
 
-fn number(args: &[String], index: &mut usize, name: &str) -> R<f64> {
+fn bounded_number(args: &[String], index: &mut usize, name: &str, lo: f64, hi: f64) -> R<f64> {
     let raw = option(args, index, name)?;
-    parse_finite_f64(&raw, name)
+    parse_bounded_f64_str(&raw, name, lo, hi)
 }
 
 fn map_media_order(order: crate::tape_media::MediaFieldOrder) -> FieldOrder {
@@ -2587,8 +2684,15 @@ pub fn run(args: &[String]) -> R<String> {
         match arg.as_str() {
             "--deinterlace" => settings.picture.deinterlace =
                 DeinterlaceMode::parse(&option(args, &mut index, "--deinterlace")?)?,
-            "--motion" => settings.picture.motion_threshold =
-                number(args, &mut index, "--motion")?,
+            "--motion" => {
+                settings.picture.motion_threshold = bounded_number(
+                    args,
+                    &mut index,
+                    "--motion",
+                    MIN_MOTION_THRESHOLD,
+                    MAX_MOTION_THRESHOLD,
+                )?
+            }
             "--luma" => settings.picture.luma_denoise = unit_number(args, &mut index, "--luma")?,
             "--chroma" => {
                 settings.picture.chroma_denoise = unit_number(args, &mut index, "--chroma")?
@@ -2599,7 +2703,12 @@ pub fn run(args: &[String]) -> R<String> {
             "--tracking" => settings.picture.tracking = unit_number(args, &mut index, "--tracking")?,
             "--jitter-limit" => {
                 let raw = option(args, &mut index, "--jitter-limit")?;
-                settings.picture.jitter_limit = parse_nonneg_usize_str(&raw, "--jitter-limit")?;
+                settings.picture.jitter_limit = parse_bounded_usize_str(
+                    &raw,
+                    "--jitter-limit",
+                    MIN_JITTER_LIMIT,
+                    MAX_JITTER_LIMIT,
+                )?;
             }
             "--head-switch" => {
                 settings.picture.head_switch =
@@ -2610,15 +2719,18 @@ pub fn run(args: &[String]) -> R<String> {
                 let value = option(args, &mut index, "--hum")?;
                 match value.to_ascii_lowercase().as_str() {
                     "off" | "none" => settings.sound.hum = false,
-                    "auto" => settings.sound.hum = true,
+                    "auto" => {
+                        settings.sound.hum = true;
+                        settings.sound.hum_frequency = 0.0;
+                    }
                     other => {
                         settings.sound.hum = true;
                         let freq: f64 = other.parse().map_err(|_| {
                             format!("--hum needs auto, off or a frequency, got {other}")
                         })?;
-                        if !freq.is_finite() || freq < 0.0 {
+                        if !freq.is_finite() || !(0.0..=MAX_HUM_FREQUENCY).contains(&freq) {
                             return Err(format!(
-                                "--hum needs auto, off or a non-negative frequency, got {other}"
+                                "--hum needs auto, off or a frequency in 0..={MAX_HUM_FREQUENCY}, got {other}"
                             ));
                         }
                         settings.sound.hum_frequency = freq;
@@ -2627,7 +2739,8 @@ pub fn run(args: &[String]) -> R<String> {
             }
             "--hum-harmonics" => {
                 let raw = option(args, &mut index, "--hum-harmonics")?;
-                settings.sound.hum_harmonics = parse_nonneg_usize_str(&raw, "--hum-harmonics")?;
+                settings.sound.hum_harmonics =
+                    parse_bounded_usize_str(&raw, "--hum-harmonics", 0, MAX_HUM_HARMONICS)?;
             }
             "--hiss" => settings.sound.hiss = unit_number(args, &mut index, "--hiss")?,
             "--clicks" => {
@@ -2639,8 +2752,13 @@ pub fn run(args: &[String]) -> R<String> {
                 };
             }
             "--click-threshold" => {
-                settings.sound.click_threshold =
-                    number(args, &mut index, "--click-threshold")?
+                settings.sound.click_threshold = bounded_number(
+                    args,
+                    &mut index,
+                    "--click-threshold",
+                    MIN_CLICK_THRESHOLD,
+                    MAX_CLICK_THRESHOLD,
+                )?
             }
             "--dc" => {
                 let value = option(args, &mut index, "--dc")?;
@@ -2652,7 +2770,7 @@ pub fn run(args: &[String]) -> R<String> {
             }
             "--workers" => {
                 let raw = option(args, &mut index, "--workers")?;
-                settings.workers = parse_nonneg_usize_str(&raw, "--workers")?;
+                settings.workers = parse_bounded_usize_str(&raw, "--workers", 0, MAX_WORKERS)?;
             }
             "--size" => {
                 let value = option(args, &mut index, "--size")?;
@@ -2698,6 +2816,7 @@ pub fn run(args: &[String]) -> R<String> {
     if input.trim().is_empty() || output.trim().is_empty() {
         return Err("The restoration source and output paths must not be empty".into());
     }
+    settings.validate()?;
     let container_kind = validate_restore_output_path(output)?;
     let (mut tape, mut media) = load_media_for_restore(input, size, order)?;
     let advisor = match tuned {
@@ -2762,6 +2881,14 @@ fn parse_json_unit_f64(value: &Value, name: &str) -> R<f64> {
     Ok(v)
 }
 
+fn parse_json_bounded_f64(value: &Value, name: &str, lo: f64, hi: f64) -> R<f64> {
+    let v = parse_json_f64(value, name)?;
+    if !(lo..=hi).contains(&v) {
+        return Err(format!("{name} must sit between {lo} and {hi}, got {v}"));
+    }
+    Ok(v)
+}
+
 fn parse_json_usize(value: &Value, name: &str) -> R<usize> {
     match value {
         Value::Number(n) => {
@@ -2786,6 +2913,14 @@ fn parse_json_usize(value: &Value, name: &str) -> R<usize> {
         Value::String(s) => parse_nonneg_usize_str(s, name),
         _ => Err(format!("{name} must be a whole number")),
     }
+}
+
+fn parse_json_bounded_usize(value: &Value, name: &str, lo: usize, hi: usize) -> R<usize> {
+    let v = parse_json_usize(value, name)?;
+    if !(lo..=hi).contains(&v) {
+        return Err(format!("{name} must sit between {lo} and {hi}, got {v}"));
+    }
+    Ok(v)
 }
 
 struct ParsedRestoreOptions {
@@ -2908,7 +3043,12 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
         if value.is_null() {
             return Err("motion must not be null".into());
         }
-        settings.picture.motion_threshold = parse_json_f64(value, "motion")?;
+        settings.picture.motion_threshold = parse_json_bounded_f64(
+            value,
+            "motion",
+            MIN_MOTION_THRESHOLD,
+            MAX_MOTION_THRESHOLD,
+        )?;
     }
     if let Some(value) = obj.get("luma") {
         if value.is_null() {
@@ -2938,7 +3078,12 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
         if value.is_null() {
             return Err("jitter_limit must not be null".into());
         }
-        settings.picture.jitter_limit = parse_json_usize(value, "jitter_limit")?;
+        settings.picture.jitter_limit = parse_json_bounded_usize(
+            value,
+            "jitter_limit",
+            MIN_JITTER_LIMIT,
+            MAX_JITTER_LIMIT,
+        )?;
     }
     if let Some(value) = obj.get("head_switch") {
         if value.is_null() {
@@ -2979,15 +3124,18 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
         }
         match text.trim().to_ascii_lowercase().as_str() {
             "off" | "none" => settings.sound.hum = false,
-            "auto" => settings.sound.hum = true,
+            "auto" => {
+                settings.sound.hum = true;
+                settings.sound.hum_frequency = 0.0;
+            }
             other => {
                 settings.sound.hum = true;
                 let freq: f64 = other.parse().map_err(|_| {
                     format!("hum needs auto, off or a frequency, got {other}")
                 })?;
-                if !freq.is_finite() || freq < 0.0 {
+                if !freq.is_finite() || !(0.0..=MAX_HUM_FREQUENCY).contains(&freq) {
                     return Err(format!(
-                        "hum needs auto, off or a non-negative frequency, got {other}"
+                        "hum needs auto, off or a frequency in 0..={MAX_HUM_FREQUENCY}, got {other}"
                     ));
                 }
                 settings.sound.hum_frequency = freq;
@@ -2998,7 +3146,8 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
         if value.is_null() {
             return Err("hum_harmonics must not be null".into());
         }
-        settings.sound.hum_harmonics = parse_json_usize(value, "hum_harmonics")?;
+        settings.sound.hum_harmonics =
+            parse_json_bounded_usize(value, "hum_harmonics", 0, MAX_HUM_HARMONICS)?;
     }
     if let Some(value) = obj.get("hiss") {
         if value.is_null() {
@@ -3018,7 +3167,12 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
         if value.is_null() {
             return Err("click_threshold must not be null".into());
         }
-        settings.sound.click_threshold = parse_json_f64(value, "click_threshold")?;
+        settings.sound.click_threshold = parse_json_bounded_f64(
+            value,
+            "click_threshold",
+            MIN_CLICK_THRESHOLD,
+            MAX_CLICK_THRESHOLD,
+        )?;
     }
     if let Some(value) = obj.get("dc") {
         if value.is_null() {
@@ -3032,7 +3186,7 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
         if value.is_null() {
             return Err("workers must not be null".into());
         }
-        settings.workers = parse_json_usize(value, "workers")?;
+        settings.workers = parse_json_bounded_usize(value, "workers", 0, MAX_WORKERS)?;
     }
     if let Some(value) = obj.get("tune") {
         if value.is_null() {
@@ -3044,6 +3198,7 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
         }
         tuned = Some(text.to_owned());
     }
+    settings.validate()?;
     Ok(ParsedRestoreOptions {
         source,
         output,
@@ -4293,9 +4448,31 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("head switch"));
         assert!(validate_defaults(&serde_json::json!({"jitter_limit": -1})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"jitter_limit": 0})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"jitter_limit": 33})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"jitter_limit": 99_999_999})).is_err());
         assert!(validate_defaults(&serde_json::json!({"jitter_limit": "18446744073709551616"})).is_err());
         assert!(validate_defaults(&serde_json::json!({"jitter_limit": 12.0})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"jitter_limit": 1})).is_ok());
+        assert!(validate_defaults(&serde_json::json!({"jitter_limit": 32})).is_ok());
+        assert!(validate_defaults(&serde_json::json!({"hum_harmonics": -1})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"hum_harmonics": 5})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"hum_harmonics": 99})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"hum_harmonics": 0})).is_ok());
+        assert!(validate_defaults(&serde_json::json!({"hum_harmonics": 4})).is_ok());
+        assert!(validate_defaults(&serde_json::json!({"click_threshold": 0.0})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"click_threshold": 1.49})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"click_threshold": 12.01})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"click_threshold": 1e6})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"click_threshold": "NaN"})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"click_threshold": "inf"})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"click_threshold": 1.5})).is_ok());
+        assert!(validate_defaults(&serde_json::json!({"click_threshold": 12.0})).is_ok());
         assert!(validate_defaults(&serde_json::json!({"workers": "abc"})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"workers": 257})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"workers": 100_000})).is_err());
+        assert!(validate_defaults(&serde_json::json!({"workers": 0})).is_ok());
+        assert!(validate_defaults(&serde_json::json!({"workers": 256})).is_ok());
         assert!(validate_defaults(&serde_json::json!({"luma": 1.5})).is_err());
         assert!(validate_defaults(&serde_json::json!({"hiss": 2.0})).is_err());
         // All four operations.dzv3 field_order choices must parse cleanly.
