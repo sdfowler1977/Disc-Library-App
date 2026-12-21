@@ -40,7 +40,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use disc_os_ffi::capture_devices::{CaptureRect, MonitorInfo};
+use disc_os_ffi::capture_devices::{CaptureRect, MonitorInfo, WindowInfo};
 
 use super::analysis::{analyze_frame, find_playing_content, AudioChunk, FrameAnalysis, VisualKind};
 use super::automation::{
@@ -70,20 +70,21 @@ pub const MIN_OVERLAY_PIXELS: u64 = 16;
 /// "overlay" is a frozen scene and reconstruction would erase real content.
 pub const MAX_OVERLAY_FRACTION: f32 = 0.5;
 
-/// Resolve the monitor focus choice to a monitor index. AutoDetect returns
-/// None: the engine then captures the union of all monitors and the motion
-/// detector decides which display carries the playback.
+/// Resolve the monitor focus choice to a monitor index. AutoDetect and All
+/// return None: the engine then captures the union of the monitors in scope
+/// and the motion detector decides which display carries the playback. A
+/// multi-monitor set returns None as well; `resolve_capture_region` takes the
+/// union of the chosen monitors itself. A window resolves to the display that
+/// owns it.
 pub fn resolve_focus(focus: &MonitorFocus, monitors: &[MonitorInfo]) -> R<Option<usize>> {
     if monitors.is_empty() {
         return Err("No monitors were enumerated".into());
     }
     match focus {
-        MonitorFocus::AutoDetect => Ok(None),
-        MonitorFocus::Primary => monitors
-            .iter()
-            .position(|m| m.primary)
-            .map(Some)
-            .ok_or_else(|| "The desktop reports no primary monitor".to_string()),
+        MonitorFocus::AutoDetect | MonitorFocus::All => Ok(None),
+        MonitorFocus::Primary => Ok(Some(
+            monitors.iter().position(|m| m.primary).unwrap_or(0),
+        )),
         MonitorFocus::Index(index) => {
             let i = *index as usize;
             if i < monitors.len() {
@@ -95,41 +96,432 @@ pub fn resolve_focus(focus: &MonitorFocus, monitors: &[MonitorInfo]) -> R<Option
                 ))
             }
         }
+        MonitorFocus::Set(indices) => {
+            if indices.is_empty() {
+                return Err("The monitor set carries no monitor".into());
+            }
+            if indices.len() == 1 {
+                let i = indices[0] as usize;
+                if i < monitors.len() {
+                    return Ok(Some(i));
+                }
+                return Err(format!(
+                    "Monitor {} is not among the {} enumerated",
+                    indices[0],
+                    monitors.len()
+                ));
+            }
+            Ok(None)
+        }
+        MonitorFocus::DisplayId(id) => monitors
+            .iter()
+            .position(|m| monitor_matches_id(m, id))
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "Display '{id}' is not among the {} enumerated",
+                    monitors.len()
+                )
+            }),
+        MonitorFocus::DisplayIds(ids) => {
+            if ids.is_empty() {
+                return Err("The monitor set carries no monitor".into());
+            }
+            if ids.len() == 1 {
+                return monitors
+                    .iter()
+                    .position(|m| monitor_matches_id(m, &ids[0]))
+                    .map(Some)
+                    .ok_or_else(|| {
+                        format!(
+                            "Display '{}' is not among the {} enumerated",
+                            ids[0],
+                            monitors.len()
+                        )
+                    });
+            }
+            for id in ids {
+                if !monitors.iter().any(|m| monitor_matches_id(m, id)) {
+                    return Err(format!(
+                        "Display '{id}' is not among the {} enumerated",
+                        monitors.len()
+                    ));
+                }
+            }
+            Ok(None)
+        }
+        MonitorFocus::Window(id) => {
+            let windows = disc_os_ffi::capture_devices::enumerate_windows();
+            let index = windows
+                .iter()
+                .find(|window| window.id == *id)
+                .and_then(|window| window.monitor_index)
+                .ok_or_else(|| format!("Window {id} is not among the enumerated windows"))?;
+            Ok(Some(index))
+        }
     }
 }
 
+/// Strip an optional `monitor:` or `display:` prefix to compare stable tokens.
+fn strip_monitor_prefix(s: &str) -> &str {
+    let trimmed = s.trim();
+    trimmed
+        .strip_prefix("monitor:")
+        .or_else(|| trimmed.strip_prefix("display:"))
+        .unwrap_or(trimmed)
+}
+
+/// Whether `monitor` matches a stable display identifier (exact or stripped of `monitor:`/`display:`).
+fn monitor_matches_id(monitor: &MonitorInfo, target: &str) -> bool {
+    monitor.id == target || strip_monitor_prefix(&monitor.id) == strip_monitor_prefix(target)
+}
+
 /// The virtual-screen rectangle the Basic mode grabs for one focus choice.
-/// A pinned focus resolves to that monitor's bounds; AutoDetect takes the
-/// union of every monitor so the detector can follow playback anywhere.
+/// A pinned focus resolves to that monitor's bounds; a set resolves to the
+/// union of the chosen monitors; a window resolves to the window's own
+/// bounds; AutoDetect and All take the union of every monitor so the detector
+/// can follow playback anywhere.
 pub fn resolve_capture_region(
     focus: &MonitorFocus,
     monitors: &[MonitorInfo],
 ) -> R<CaptureRect> {
-    match resolve_focus(focus, monitors)? {
-        Some(index) => {
-            let b = &monitors[index].bounds;
-            Ok(CaptureRect::new(b.x, b.y, b.width, b.height))
-        }
-        None => {
-            let mut min_x = i32::MAX;
-            let mut min_y = i32::MAX;
-            let mut max_x = i32::MIN;
-            let mut max_y = i32::MIN;
-            for monitor in monitors {
-                let b = &monitor.bounds;
-                min_x = min_x.min(b.x);
-                min_y = min_y.min(b.y);
-                max_x = max_x.max(b.x + b.width as i32);
-                max_y = max_y.max(b.y + b.height as i32);
+    match focus {
+        MonitorFocus::Set(indices) if indices.len() > 1 => {
+            let chosen: Vec<&MonitorInfo> = monitors
+                .iter()
+                .filter(|monitor| indices.contains(&(monitor.index as u16)))
+                .collect();
+            if chosen.is_empty() {
+                return Err(
+                    "None of the chosen monitors is among the enumerated".to_string()
+                );
             }
-            Ok(CaptureRect::new(
-                min_x,
-                min_y,
-                (max_x - min_x) as u32,
-                (max_y - min_y) as u32,
-            ))
+            Ok(union_bounds(chosen.iter().map(|monitor| &monitor.bounds)))
+        }
+        MonitorFocus::DisplayIds(ids) if ids.len() > 1 => {
+            let mut chosen: Vec<&MonitorInfo> = Vec::with_capacity(ids.len());
+            for id in ids {
+                let monitor = monitors
+                    .iter()
+                    .find(|monitor| monitor_matches_id(monitor, id))
+                    .ok_or_else(|| {
+                        format!(
+                            "Display '{id}' is not among the {} enumerated",
+                            monitors.len()
+                        )
+                    })?;
+                chosen.push(monitor);
+            }
+            Ok(union_bounds(chosen.iter().map(|monitor| &monitor.bounds)))
+        }
+        MonitorFocus::Window(id) => {
+            let windows = disc_os_ffi::capture_devices::enumerate_windows();
+            let window = windows
+                .iter()
+                .find(|window| window.id == *id)
+                .ok_or_else(|| {
+                    format!("Window {id} is not among the enumerated windows")
+                })?;
+            Ok(window.bounds)
+        }
+        _ => match resolve_focus(focus, monitors)? {
+            Some(index) => {
+                let b = &monitors[index].bounds;
+                Ok(CaptureRect::new(b.x, b.y, b.width, b.height))
+            }
+            None => Ok(union_bounds(
+                monitors.iter().map(|monitor| &monitor.bounds),
+            )),
+        },
+    }
+}
+
+/// Resolve the full Basic capture rectangle using the saved `capture.source`
+/// (via `settings.focus`), `capture.region` (via `settings.capture_region`),
+/// and `capture.dpi_framing` (via `settings.dpi_framing`).
+pub fn resolve_basic_capture_rect(
+    settings: &BasicSettings,
+    monitors: &[MonitorInfo],
+    windows: &[WindowInfo],
+    dpi_aware: bool,
+) -> R<CaptureRect> {
+    use disc_library::dazzle_monitor_picker as picker;
+
+    if monitors.is_empty() {
+        return Err("No monitors were enumerated".into());
+    }
+    let picker_displays: Vec<picker::Display> = monitors
+        .iter()
+        .map(|monitor| {
+            let scale = if settings.dpi_framing && !dpi_aware {
+                monitor.scale_percent.max(1)
+            } else {
+                100
+            };
+            picker::Display {
+                x: monitor.bounds.x,
+                y: monitor.bounds.y,
+                width: monitor.bounds.width,
+                height: monitor.bounds.height,
+                scale_percent: scale,
+            }
+        })
+        .collect();
+    let layout = picker::MonitorLayout::measure(&picker_displays);
+    let scope = match &settings.focus {
+        MonitorFocus::Window(id) => {
+            let window = windows
+                .iter()
+                .find(|w| w.id == *id)
+                .ok_or_else(|| format!("Window {id} is not among the enumerated windows"))?;
+            let owner = window
+                .monitor_index
+                .and_then(|idx| monitors.get(idx))
+                .or_else(|| {
+                    disc_os_ffi::capture_devices::owning_monitor(monitors, &window.bounds)
+                        .and_then(|idx| monitors.get(idx))
+                });
+            if settings.dpi_framing && !dpi_aware {
+                if let Some(mon) = owner {
+                    let s = i64::from(mon.scale_percent.max(1));
+                    if s != 100 {
+                        let rel_x = i64::from(window.bounds.x) - i64::from(mon.bounds.x);
+                        let rel_y = i64::from(window.bounds.y) - i64::from(mon.bounds.y);
+                        let wx = i64::from(mon.bounds.x) + (rel_x * s) / 100;
+                        let wy = i64::from(mon.bounds.y) + (rel_y * s) / 100;
+                        let ww = ((i64::from(window.bounds.width) * s) / 100).max(2) as u32;
+                        let wh = ((i64::from(window.bounds.height) * s) / 100).max(2) as u32;
+                        picker::Bounds {
+                            x: wx as i32,
+                            y: wy as i32,
+                            width: ww,
+                            height: wh,
+                        }
+                    } else {
+                        picker::Bounds {
+                            x: window.bounds.x,
+                            y: window.bounds.y,
+                            width: window.bounds.width,
+                            height: window.bounds.height,
+                        }
+                    }
+                } else {
+                    picker::Bounds {
+                        x: window.bounds.x,
+                        y: window.bounds.y,
+                        width: window.bounds.width,
+                        height: window.bounds.height,
+                    }
+                }
+            } else {
+                picker::Bounds {
+                    x: window.bounds.x,
+                    y: window.bounds.y,
+                    width: window.bounds.width,
+                    height: window.bounds.height,
+                }
+            }
+        }
+        MonitorFocus::AutoDetect | MonitorFocus::All => layout.focus_scope(picker::Focus::Both)?,
+        MonitorFocus::Primary => {
+            let idx = monitors.iter().position(|m| m.primary).unwrap_or(0);
+            layout.focus_scope(picker::Focus::Single(idx))?
+        }
+        MonitorFocus::Index(index) => layout.focus_scope(picker::Focus::Single(*index as usize))?,
+        MonitorFocus::Set(indices) => {
+            if indices.is_empty() {
+                return Err("The monitor set carries no monitor".into());
+            }
+            let mut rects = Vec::with_capacity(indices.len());
+            for &idx in indices {
+                rects.push(layout.focus_scope(picker::Focus::Single(idx as usize))?);
+            }
+            union_picker_bounds(&rects)?
+        }
+        MonitorFocus::DisplayId(id) => {
+            let idx = monitors
+                .iter()
+                .position(|m| monitor_matches_id(m, id))
+                .ok_or_else(|| {
+                    format!(
+                        "Display '{id}' is not among the {} enumerated",
+                        monitors.len()
+                    )
+                })?;
+            layout.focus_scope(picker::Focus::Single(idx))?
+        }
+        MonitorFocus::DisplayIds(ids) => {
+            if ids.is_empty() {
+                return Err("The monitor set carries no monitor".into());
+            }
+            let mut rects = Vec::with_capacity(ids.len());
+            for id in ids {
+                let idx = monitors
+                    .iter()
+                    .position(|m| monitor_matches_id(m, id))
+                    .ok_or_else(|| {
+                        format!(
+                            "Display '{id}' is not among the {} enumerated",
+                            monitors.len()
+                        )
+                    })?;
+                rects.push(layout.focus_scope(picker::Focus::Single(idx))?);
+            }
+            union_picker_bounds(&rects)?
+        }
+    };
+    let grab = match settings.capture_region {
+        Some((rx, ry, rw, rh)) => {
+            let max_w = i64::from(scope.width);
+            let max_h = i64::from(scope.height);
+            let left = (i64::from(rx).clamp(0, max_w) + 1) & !1;
+            let top = (i64::from(ry).clamp(0, max_h) + 1) & !1;
+            let right = (i64::from(rx) + i64::from(rw)).clamp(0, max_w) & !1;
+            let bottom = (i64::from(ry) + i64::from(rh)).clamp(0, max_h) & !1;
+            if right <= left || bottom <= top {
+                return Err("The region carries no picture".into());
+            }
+            CaptureRect::new(
+                scope.x + left as i32,
+                scope.y + top as i32,
+                (right - left) as u32,
+                (bottom - top) as u32,
+            )
+        }
+        None => CaptureRect::new(scope.x, scope.y, scope.width, scope.height),
+    };
+    Ok(grab)
+}
+
+/// Resolved capture and output dimensions for a Basic mode recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BasicRecordingPlan {
+    pub grab: CaptureRect,
+    pub output_width: u32,
+    pub output_height: u32,
+}
+
+/// Refine a base capture rectangle with AI/measured content bounds on a probe
+/// BGRA frame, snapping the resulting rectangle onto the even pixel grid.
+pub fn refine_ai_capture_rect(base: CaptureRect, fw: u32, fh: u32, bgra: &[u8]) -> CaptureRect {
+    use disc_library::dazzle_monitor_picker as picker;
+    if fw < 2 || fh < 2 || bgra.len() != (fw as usize) * (fh as usize) * 4 {
+        return base.even();
+    }
+    let luma: Vec<u8> = bgra
+        .chunks_exact(4)
+        .map(|px| {
+            (((77 * i32::from(px[2]) + 150 * i32::from(px[1]) + 29 * i32::from(px[0])) >> 8)
+                .clamp(0, 255)) as u8
+        })
+        .collect();
+    let advisor = picker::ContentAdvisor::new(&luma, fw as usize);
+    let detect_state = picker::PickerState {
+        crop: None,
+        assist: true,
+        ..picker::PickerState::default()
+    };
+    if let Ok(verified) = picker::apply_crop(&detect_state, &luma, fw, fh, Some(&advisor)) {
+        let candidate = CaptureRect::new(
+            base.x + verified.bounds.left,
+            base.y + verified.bounds.top,
+            verified.bounds.width(),
+            verified.bounds.height(),
+        )
+        .even();
+        if candidate.width >= 2 && candidate.height >= 2 {
+            return candidate;
         }
     }
+    base.even()
+}
+
+/// Resolve the Basic mode grab rectangle (including manual crop, AI region
+/// measurement via `probe`, and DPI framing) and final encoder output size.
+pub fn plan_basic_recording_with_probe<F>(
+    settings: &BasicSettings,
+    monitors: &[MonitorInfo],
+    windows: &[WindowInfo],
+    dpi_aware: bool,
+    mut probe: F,
+) -> R<BasicRecordingPlan>
+where
+    F: FnMut(CaptureRect) -> R<(usize, usize, Vec<u8>)>,
+{
+    let mut grab = resolve_basic_capture_rect(settings, monitors, windows, dpi_aware)?.even();
+    if settings.capture_region.is_none() && settings.region_mode.eq_ignore_ascii_case("ai") {
+        if let Ok((fw, fh, bgra)) = probe(grab) {
+            grab = refine_ai_capture_rect(grab, fw as u32, fh as u32, &bgra);
+        }
+    }
+    if grab.width < 2 || grab.height < 2 {
+        return Err("The display region is too small to record".into());
+    }
+    let (output_width, output_height) =
+        match upscale::plan_dimensions(grab.width, grab.height, settings.upscale_target)? {
+            Some((uw, uh)) => (uw, uh),
+            None => (grab.width, grab.height),
+        };
+    Ok(BasicRecordingPlan {
+        grab,
+        output_width,
+        output_height,
+    })
+}
+
+fn union_picker_bounds(
+    bounds: &[disc_library::dazzle_monitor_picker::Bounds],
+) -> R<disc_library::dazzle_monitor_picker::Bounds> {
+    if bounds.is_empty() {
+        return Err("The selection carries no picture".into());
+    }
+    let left = bounds.iter().map(|b| i64::from(b.x)).min().unwrap_or(0);
+    let top = bounds.iter().map(|b| i64::from(b.y)).min().unwrap_or(0);
+    let right = bounds
+        .iter()
+        .map(|b| i64::from(b.x) + i64::from(b.width))
+        .max()
+        .unwrap_or(0);
+    let bottom = bounds
+        .iter()
+        .map(|b| i64::from(b.y) + i64::from(b.height))
+        .max()
+        .unwrap_or(0);
+    if right <= left || bottom <= top {
+        return Err("The selection carries no picture".into());
+    }
+    Ok(disc_library::dazzle_monitor_picker::Bounds {
+        x: left as i32,
+        y: top as i32,
+        width: (right - left) as u32,
+        height: (bottom - top) as u32,
+    })
+}
+
+/// The smallest virtual-screen rectangle that covers every rectangle it is
+/// given. An empty iterator is refused; a caller never unions nothing.
+fn union_bounds<'a>(bounds: impl Iterator<Item = &'a CaptureRect>) -> CaptureRect {
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    let mut count = 0usize;
+    for b in bounds {
+        min_x = min_x.min(b.x);
+        min_y = min_y.min(b.y);
+        max_x = max_x.max(b.x + b.width as i32);
+        max_y = max_y.max(b.y + b.height as i32);
+        count += 1;
+    }
+    if count == 0 {
+        return CaptureRect::new(0, 0, 0, 0);
+    }
+    CaptureRect::new(
+        min_x,
+        min_y,
+        (max_x - min_x) as u32,
+        (max_y - min_y) as u32,
+    )
 }
 
 /// Whether the bounds the desktop reports are the pixels of the display
@@ -695,6 +1087,9 @@ impl BasicSession {
         );
         let mut output = None;
         if recording {
+            let allow_auto_crop = self.settings.auto_crop
+                && self.settings.capture_region.is_none()
+                && !self.settings.region_mode.eq_ignore_ascii_case("ai");
             // The sticky crop only follows real picture: a black or frozen
             // frame must not drag the recording area around.
             if matches!(
@@ -702,7 +1097,7 @@ impl BasicSession {
                 VisualKind::ActiveVideo | VisualKind::ScrollingCredits
             ) {
                 if let Some((_, refined)) = &content {
-                    if self.settings.auto_crop {
+                    if allow_auto_crop {
                         if let Some(clamped) = refined.clamp_to(&frame_rect) {
                             self.crop = Some(clamped);
                         }
@@ -714,7 +1109,7 @@ impl BasicSession {
             // history and only the crop region is copied.
             let crop = self.crop.and_then(|c| c.clamp_to(&frame_rect));
             let mut out = match crop {
-                Some(crop) if self.settings.auto_crop => frame.crop(crop)?,
+                Some(crop) if allow_auto_crop => frame.crop(crop)?,
                 _ => frame.clone(),
             };
             if self.settings.inpaint_overlays {
@@ -1046,40 +1441,61 @@ impl Drop for StopOnDrop {
 }
 
 /// The capture device the Basic mode grabs from: the part of the desktop
-/// the recording follows, and the way back to it when the device is lost.
+/// the recording follows, framed by `capture.source`, `capture.region`,
+/// `capture.region_mode`, and `capture.dpi_framing`.
 #[cfg(windows)]
 struct CaptureDevice {
-    focus: MonitorFocus,
+    settings: BasicSettings,
+    dpi_aware: bool,
     region: CaptureRect,
 }
 
 #[cfg(windows)]
 impl CaptureDevice {
-    /// Open the device: enumerate the desktop and resolve the focus into the
-    /// region to grab.
-    fn open(focus: &MonitorFocus) -> R<Self> {
+    /// Open the device: enumerate the desktop and resolve the saved source,
+    /// region, region mode, and DPI framing into the physical rectangle to grab.
+    fn open(settings: &BasicSettings, dpi_aware: bool) -> R<Self> {
         use disc_os_ffi::capture_devices as cd;
         let monitors = cd::enumerate_monitors();
-        let region = resolve_capture_region(focus, &monitors)?;
+        let windows = if matches!(settings.focus, MonitorFocus::Window(_)) {
+            cd::enumerate_windows()
+        } else {
+            Vec::new()
+        };
+        let planned = plan_basic_recording_with_probe(
+            settings,
+            &monitors,
+            &windows,
+            dpi_aware,
+            cd::capture_region_bgra,
+        )?;
         Ok(Self {
-            focus: *focus,
-            region,
+            settings: settings.clone(),
+            dpi_aware,
+            region: planned.grab,
         })
     }
 
     /// Open the device again after it was lost.
-    ///
-    /// A desktop that lost a monitor reports a different layout, so the
-    /// region is resolved again from the fresh enumeration. False means the
-    /// desktop reports no monitor at all: the device is gone.
     fn reopen(&mut self) -> R<bool> {
         use disc_os_ffi::capture_devices as cd;
         let monitors = cd::enumerate_monitors();
         if monitors.is_empty() {
             return Ok(false);
         }
-        let region = resolve_capture_region(&self.focus, &monitors)?;
-        self.region = region;
+        let windows = if matches!(self.settings.focus, MonitorFocus::Window(_)) {
+            cd::enumerate_windows()
+        } else {
+            Vec::new()
+        };
+        let planned = plan_basic_recording_with_probe(
+            &self.settings,
+            &monitors,
+            &windows,
+            self.dpi_aware,
+            cd::capture_region_bgra,
+        )?;
+        self.region = planned.grab;
         Ok(true)
     }
 
@@ -1091,8 +1507,9 @@ impl CaptureDevice {
 }
 
 /// Start a Basic mode recording session. The settings are validated first,
-/// the focused capture area resolved and its physical size computed once;
-/// from then on the worker thread owns the whole loop.
+/// the focused capture area resolved with saved source/region/region_mode/DPI
+/// framing, and its physical size computed once; from then on the worker thread
+/// owns the whole loop.
 #[cfg(windows)]
 pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<BasicHandle> {
     settings.validate()?;
@@ -1100,12 +1517,23 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
     // Per-monitor DPI awareness turns the enumerated monitor bounds into
     // physical pixels, which is what removes the black box a scaled desktop
     // would letterbox the capture with. On systems without either awareness
-    // API the scale conversion in physical_region_dimensions compensates.
+    // API the scale conversion in resolve_basic_capture_rect compensates.
     let dpi_aware = cd::set_dpi_awareness();
     let monitors = cd::enumerate_monitors();
-    let region = resolve_capture_region(&settings.basic.focus, &monitors)?;
-    let (w, h) = physical_region_dimensions(&region, &monitors, dpi_aware);
-    if w < 64 || h < 64 {
+    let windows = if matches!(settings.basic.focus, MonitorFocus::Window(_)) {
+        cd::enumerate_windows()
+    } else {
+        Vec::new()
+    };
+    let planned = plan_basic_recording_with_probe(
+        &settings.basic,
+        &monitors,
+        &windows,
+        dpi_aware,
+        cd::capture_region_bgra,
+    )?;
+    let (w, h) = (planned.output_width, planned.output_height);
+    if w < 16 || h < 16 {
         return Err(format!(
             "The focused capture area is {w}x{h}, too small to record"
         ));
@@ -1149,12 +1577,12 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
         let (fault_tx, fault_rx) = std::sync::mpsc::channel::<String>();
         let grab_stop = stop_c.clone();
         let grab_clock = session_started.clone();
-        let grab_focus = settings.basic.focus.clone();
+        let grab_settings = settings.basic.clone();
         let grab_ring = ring.clone();
         let grabber = std::thread::spawn(move || {
             // Every fault the grab meets travels to the worker as the
             // reason the recording ends, so nothing fails silently.
-            let mut device = match CaptureDevice::open(&grab_focus) {
+            let mut device = match CaptureDevice::open(&grab_settings, dpi_aware) {
                 Ok(device) => device,
                 Err(fault) => {
                     let _ = fault_tx.send(fault);
@@ -1531,28 +1959,53 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
     use disc_os_ffi::capture_devices as cd;
     #[cfg(target_os = "linux")]
     let mut x11_session = cd::X11CaptureSession::open()?;
+    let mut monitors = cd::enumerate_monitors();
     #[cfg(target_os = "linux")]
-    let monitors = vec![cd::MonitorInfo {
-        id: "monitor:0".to_string(),
-        index: 0,
-        name: format!(
-            "X11 display ({}x{})",
-            x11_session.bounds().width,
-            x11_session.bounds().height
-        ),
-        bounds: x11_session.bounds(),
-        primary: true,
-        scale_percent: 100,
-    }];
-    #[cfg(not(target_os = "linux"))]
-    let monitors = cd::enumerate_monitors();
+    if monitors.is_empty() {
+        monitors.push(cd::MonitorInfo {
+            id: "monitor:x11-screen-0".to_string(),
+            index: 0,
+            name: format!(
+                "X11 display ({}x{})",
+                x11_session.bounds().width,
+                x11_session.bounds().height
+            ),
+            bounds: x11_session.bounds(),
+            primary: true,
+            scale_percent: 100,
+            dpi_x1000: 96_000,
+        });
+    }
     if monitors.is_empty() {
         return Err(
             "No X11 display is available for Basic screen capture on Linux (set DISPLAY or run under Xvfb)"
                 .into(),
         );
     }
-    let region = resolve_capture_region(&settings.basic.focus, &monitors)?.even();
+    let windows = if matches!(settings.basic.focus, MonitorFocus::Window(_)) {
+        cd::enumerate_windows()
+    } else {
+        Vec::new()
+    };
+    #[cfg(target_os = "linux")]
+    let planned = plan_basic_recording_with_probe(
+        &settings.basic,
+        &monitors,
+        &windows,
+        true,
+        |r| x11_session.capture_region_bgra(r),
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    let planned = plan_basic_recording_with_probe(
+        &settings.basic,
+        &monitors,
+        &windows,
+        cd::set_dpi_awareness(),
+        cd::capture_region_bgra,
+    )?;
+    let region = planned.grab;
+    #[cfg(target_os = "linux")]
+    let _ = x11_session.capture_region_bgra(region)?;
     if region.width < 16 || region.height < 16 {
         return Err(format!(
             "The focused capture area is {}x{}, too small to record",
@@ -1889,6 +2342,7 @@ mod tests {
             bounds: CaptureRect::new(x, y, w, h),
             primary,
             scale_percent: scale,
+            dpi_x1000: scale * 960,
         }
     }
 
@@ -2316,6 +2770,127 @@ mod tests {
         // A solid frame stays solid through the resize.
         assert_eq!(fitted.pixel(16, 16), [10, 20, 30, 255]);
         assert!(fit_to_encoder(&frame, 0, 32).is_err());
+    }
+
+    #[test]
+    fn resolve_basic_capture_rect_honors_stable_id_region_and_dpi_framing() {
+        let monitors = vec![
+            MonitorInfo {
+                id: "monitor:DP-1".to_string(),
+                index: 0,
+                name: "DP-1".to_string(),
+                bounds: CaptureRect::new(0, 0, 1920, 1080),
+                primary: true,
+                scale_percent: 100,
+                dpi_x1000: 96_000,
+            },
+            MonitorInfo {
+                id: "monitor:HDMI-2".to_string(),
+                index: 1,
+                name: "HDMI-2".to_string(),
+                bounds: CaptureRect::new(1920, 0, 1280, 720),
+                primary: false,
+                scale_percent: 150,
+                dpi_x1000: 144_000,
+            },
+        ];
+        // Saved selection by stable ID + region + dpi_framing=true (logical bounds)
+        let mut settings = BasicSettings::default();
+        settings.focus = MonitorFocus::DisplayId("monitor:HDMI-2".to_string());
+        settings.capture_region = Some((20, 10, 640, 360));
+        settings.dpi_framing = true;
+        let rect = resolve_basic_capture_rect(&settings, &monitors, &[], false).unwrap();
+        assert_eq!(rect, CaptureRect::new(1940, 10, 640, 360));
+
+        // Same stable ID with full monitor (no region): dpi_framing scales 1280x720@150% -> 1920x1080 at x=1920
+        settings.capture_region = None;
+        let physical = resolve_basic_capture_rect(&settings, &monitors, &[], false).unwrap();
+        assert_eq!(physical, CaptureRect::new(1920, 0, 1920, 1080));
+
+        // With dpi_framing=false, bounds remain unscaled 1280x720 at x=1920
+        settings.dpi_framing = false;
+        let logical = resolve_basic_capture_rect(&settings, &monitors, &[], false).unwrap();
+        assert_eq!(logical, CaptureRect::new(1920, 0, 1280, 720));
+
+        // Re-order monitors: stable display ID still selects HDMI-2 even at index 0!
+        let swapped = vec![
+            MonitorInfo { index: 0, ..monitors[1].clone() },
+            MonitorInfo { index: 1, ..monitors[0].clone() },
+        ];
+        settings.dpi_framing = true;
+        let after_swap = resolve_basic_capture_rect(&settings, &swapped, &[], false).unwrap();
+        assert_eq!(after_swap, CaptureRect::new(1920, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn basic_recording_plan_and_session_preserve_exact_crop_and_ai_dimensions_without_black_bars() {
+        let monitors = vec![MonitorInfo {
+            id: "monitor:HDMI-0".to_string(),
+            index: 0,
+            name: "HDMI-0".to_string(),
+            bounds: CaptureRect::new(0, 0, 1920, 1080),
+            primary: true,
+            scale_percent: 100,
+            dpi_x1000: 96_000,
+        }];
+
+        // Manual crops (640x360, 400x400, 960x1080): BasicRecordingPlan and BasicSession
+        // output exact crop dimensions without stretching to 1920x1080 or adding black bars.
+        for (rx, ry, rw, rh) in [(10, 10, 640u32, 360u32), (100, 100, 400, 400), (0, 0, 960, 1080)] {
+            let mut settings = BasicSettings::default();
+            settings.auto_start = false;
+            settings.auto_stop = false;
+            settings.auto_crop = true;
+            settings.inpaint_overlays = false;
+            settings.upscale_target = None;
+            settings.focus = MonitorFocus::DisplayId("monitor:HDMI-0".to_string());
+            settings.capture_region = Some((rx, ry, rw, rh));
+            settings.region_mode = "manual".to_string();
+            let plan = plan_basic_recording_with_probe(&settings, &monitors, &[], true, |_| {
+                Err("manual crop needs no AI probe".to_string())
+            })
+            .unwrap();
+            assert_eq!((plan.output_width, plan.output_height), (rw, rh));
+            assert_eq!(plan.grab, CaptureRect::new(rx, ry, rw, rh));
+
+            let mut session = BasicSession::new(&settings);
+            session.start_manual();
+            let raw = Frame::solid([40, 120, 210, 255], rw, rh, 33);
+            let step = session.step_owned(raw, None, None).expect("session steps cropped frame");
+            let out = step.output.expect("session outputs recorded frame");
+            assert_eq!((out.width, out.height), (rw, rh));
+            for px in out.bgra.chunks_exact(4) {
+                assert_ne!(&px[..3], &[0, 0, 0], "zero black-bar pixels on {rw}x{rh} crop");
+                assert_eq!(px[3], 255);
+            }
+        }
+
+        // AI region mode: letterboxed 1920x1080 frame with 140px side bars & 100px top/bottom bars -> 1640x880!
+        let mut ai_settings = BasicSettings::default();
+        ai_settings.auto_start = false;
+        ai_settings.auto_stop = false;
+        ai_settings.auto_crop = true;
+        ai_settings.inpaint_overlays = false;
+        ai_settings.upscale_target = None;
+        ai_settings.focus = MonitorFocus::DisplayId("monitor:HDMI-0".to_string());
+        ai_settings.capture_region = None;
+        ai_settings.region_mode = "ai".to_string();
+        let ai_plan = plan_basic_recording_with_probe(&ai_settings, &monitors, &[], true, |rect| {
+            let mut bgra = vec![0u8; (rect.width * rect.height * 4) as usize];
+            for y in 100..(rect.height - 100) {
+                for x in 140..(rect.width - 140) {
+                    let p = ((y * rect.width + x) * 4) as usize;
+                    bgra[p] = 90;
+                    bgra[p + 1] = 150;
+                    bgra[p + 2] = 220;
+                    bgra[p + 3] = 255;
+                }
+            }
+            Ok((rect.width as usize, rect.height as usize, bgra))
+        })
+        .unwrap();
+        assert_eq!((ai_plan.output_width, ai_plan.output_height), (1640, 880));
+        assert_eq!(ai_plan.grab, CaptureRect::new(140, 100, 1640, 880));
     }
 
     #[test]

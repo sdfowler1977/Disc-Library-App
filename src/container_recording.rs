@@ -2165,6 +2165,23 @@ impl ContainerMediaSink {
         if self.frame_index == 0 {
             return Err("The movie contains no pictures".into());
         }
+        if self.audio_coder.is_some()
+            && self.audio_samples_emitted == 0
+            && self.input_channels > 0
+        {
+            let rate = u128::from(self.input_rate.max(48_000));
+            let silent_frames = if !self.options.cfr && self.vfr_total_us > 0 {
+                ((u128::from(self.vfr_total_us) * rate) / 1_000_000).max(1024) as usize
+            } else {
+                ((u128::from(self.segment_frames.max(1))
+                    * rate
+                    * u128::from(self.options.fps.1.max(1)))
+                    / u128::from(self.options.fps.0.max(1)))
+                .max(1024) as usize
+            };
+            let silence = vec![0.0f32; silent_frames * self.input_channels];
+            self.push_audio(&silence)?;
+        }
         let tail_audio = self.encode_audio_packets(&[], true);
         self.write_encoded_audio_packets(tail_audio)?;
 

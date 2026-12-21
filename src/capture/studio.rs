@@ -220,11 +220,9 @@ impl StudioSession {
         })
     }
 
-    /// The production entry: load the persisted scene collection - falling
-    /// back to a fresh set when the file is missing or broken - and build the
-    /// session from the persisted settings and active `studio.json` processing.
-    pub fn load(settings: &EngineSettings) -> R<Self> {
-        let scenes = SceneSet::load().unwrap_or_else(|_| SceneSet::default_set());
+    /// Build a session from a pre-adjusted scene collection while applying
+    /// active `studio.json` video processing and explicit output scaling.
+    pub fn load_with_scenes(settings: &EngineSettings, scenes: SceneSet) -> R<Self> {
         let mut session = Self::new(settings, scenes)?;
         if let Ok(reg) = crate::engine_cli::runtime_settings() {
             let proc = StudioVideoProcessing::from_registry(&reg);
@@ -239,6 +237,14 @@ impl StudioSession {
             session.video_processing = proc;
         }
         Ok(session)
+    }
+
+    /// The production entry: load the persisted scene collection - falling
+    /// back to a fresh set when the file is missing or broken - and build the
+    /// session from the persisted settings and active `studio.json` processing.
+    pub fn load(settings: &EngineSettings) -> R<Self> {
+        let scenes = SceneSet::load().unwrap_or_else(|_| SceneSet::default_set());
+        Self::load_with_scenes(settings, scenes)
     }
 
     /// Trigger a live program transition from `from_scene` into the newly active scene.

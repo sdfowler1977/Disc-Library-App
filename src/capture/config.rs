@@ -12,7 +12,7 @@ use std::fs;
 use crate::queue;
 
 /// Which monitor the Basic mode watches.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MonitorFocus {
     /// Follow whichever monitor currently shows playing video.
     #[default]
@@ -21,6 +21,16 @@ pub enum MonitorFocus {
     Primary,
     /// Stay on the monitor at this index in the enumerated order.
     Index(u16),
+    /// Capture every monitor at once.
+    All,
+    /// Capture the chosen monitors at once.
+    Set(Vec<u16>),
+    /// Stay on the monitor carrying this stable display identifier.
+    DisplayId(String),
+    /// Capture the monitors carrying these stable display identifiers.
+    DisplayIds(Vec<String>),
+    /// Follow the window at this identifier on the display that owns it.
+    Window(u64),
 }
 
 /// Which encoder family the Studio mode prefers.
@@ -40,17 +50,112 @@ fn parse_truthy(v: &str) -> bool {
 }
 
 impl MonitorFocus {
-    fn parse(v: &str) -> Self {
-        match v.trim() {
+    pub fn parse(v: &str) -> Self {
+        let v = v.trim();
+        match v {
             "primary" => MonitorFocus::Primary,
-            other => other.parse::<u16>().map(MonitorFocus::Index).unwrap_or_default(),
+            "all" => MonitorFocus::All,
+            other => {
+                if let Some(set) = other.strip_prefix("set:") {
+                    let indices: Vec<u16> = set
+                        .split(',')
+                        .filter_map(|item| item.trim().parse::<u16>().ok())
+                        .collect();
+                    if !indices.is_empty() {
+                        return MonitorFocus::Set(indices);
+                    }
+                }
+                if let Some(set) = other.strip_prefix("monitors:") {
+                    let parts: Vec<&str> = set
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !parts.is_empty() {
+                        if parts.iter().all(|p| p.parse::<u16>().is_ok()) {
+                            let indices: Vec<u16> =
+                                parts.iter().filter_map(|p| p.parse().ok()).collect();
+                            return if indices.len() == 1 {
+                                MonitorFocus::Index(indices[0])
+                            } else {
+                                MonitorFocus::Set(indices)
+                            };
+                        }
+                        let ids: Vec<String> = parts
+                            .into_iter()
+                            .map(|id| {
+                                if id.starts_with("monitor:") {
+                                    id.to_owned()
+                                } else {
+                                    format!("monitor:{id}")
+                                }
+                            })
+                            .collect();
+                        return if ids.len() == 1 {
+                            MonitorFocus::DisplayId(ids[0].clone())
+                        } else {
+                            MonitorFocus::DisplayIds(ids)
+                        };
+                    }
+                }
+                if let Some(one) = other.strip_prefix("monitor:") {
+                    let one = one.trim();
+                    if let Ok(index) = one.parse::<u16>() {
+                        return MonitorFocus::Index(index);
+                    }
+                    if !one.is_empty() {
+                        return MonitorFocus::DisplayId(format!("monitor:{one}"));
+                    }
+                }
+                if let Some(one) = other.strip_prefix("display:") {
+                    let one = one.trim();
+                    if !one.is_empty() {
+                        return MonitorFocus::DisplayId(format!("monitor:{one}"));
+                    }
+                }
+                if let Some(window) = other.strip_prefix("window:") {
+                    if let Ok(id) = window.trim().parse::<u64>() {
+                        return MonitorFocus::Window(id);
+                    }
+                }
+                other.parse::<u16>().map(MonitorFocus::Index).unwrap_or_default()
+            }
         }
     }
-    fn serialize(&self) -> String {
+    pub fn serialize(&self) -> String {
         match self {
             MonitorFocus::AutoDetect => "auto".to_owned(),
             MonitorFocus::Primary => "primary".to_owned(),
             MonitorFocus::Index(i) => i.to_string(),
+            MonitorFocus::All => "all".to_owned(),
+            MonitorFocus::Set(indices) => {
+                let mut text = String::from("set:");
+                for (position, index) in indices.iter().enumerate() {
+                    if position > 0 {
+                        text.push(',');
+                    }
+                    text.push_str(&index.to_string());
+                }
+                text
+            }
+            MonitorFocus::DisplayId(id) => {
+                if id.starts_with("monitor:") {
+                    id.clone()
+                } else {
+                    format!("monitor:{id}")
+                }
+            }
+            MonitorFocus::DisplayIds(ids) => {
+                let mut text = String::from("monitors:");
+                for (position, id) in ids.iter().enumerate() {
+                    if position > 0 {
+                        text.push(',');
+                    }
+                    text.push_str(id.strip_prefix("monitor:").unwrap_or(id));
+                }
+                text
+            }
+            MonitorFocus::Window(id) => format!("window:{id}"),
         }
     }
 }
@@ -182,6 +287,15 @@ pub struct BasicSettings {
     pub timing: String,
     /// The MP4 container used for new recordings.
     pub container: String,
+    /// Optional manual capture region `(x, y, width, height)` relative to the
+    /// focused display/window scope, carried from `capture.region`.
+    pub capture_region: Option<(i32, i32, u32, u32)>,
+    /// Capture region framing mode (`"manual"` or `"ai"`), carried from
+    /// `capture.region_mode`.
+    pub region_mode: String,
+    /// Whether DPI-aware physical-pixel framing is enabled, carried from
+    /// `capture.dpi_framing`.
+    pub dpi_framing: bool,
     /// The audio tracks the recording carries. An empty list means the
     /// engine's own default track.
     pub audio_tracks: Vec<AudioTrackChoice>,
@@ -212,6 +326,9 @@ impl Default for BasicSettings {
             keyframe_interval_frames: 0,
             timing: "cfr".to_owned(),
             container: "mp4".to_owned(),
+            capture_region: None,
+            region_mode: "manual".to_owned(),
+            dpi_framing: true,
             audio_tracks: Vec::new(),
         }
     }
@@ -357,6 +474,15 @@ impl EngineSettings {
         out.push_str(&format!("cap.basic.keyframes={}\n", b.keyframe_interval_frames));
         out.push_str(&format!("cap.basic.timing={}\n", b.timing));
         out.push_str(&format!("cap.basic.container={}\n", b.container));
+        if let Some((rx, ry, rw, rh)) = b.capture_region {
+            out.push_str(&format!("cap.basic.region={rx},{ry},{rw},{rh}\n"));
+        }
+        if b.region_mode != "manual" {
+            out.push_str(&format!("cap.basic.region_mode={}\n", b.region_mode));
+        }
+        if !b.dpi_framing {
+            out.push_str("cap.basic.dpi_framing=false\n");
+        }
         if !b.audio_tracks.is_empty() {
             let tracks: Vec<String> = b.audio_tracks.iter().map(|t| t.serialize()).collect();
             out.push_str(&format!("cap.basic.audio_tracks={}\n", tracks.join(";")));
@@ -447,6 +573,15 @@ impl EngineSettings {
                 }
                 "cap.basic.timing" => self.basic.timing = v.to_owned(),
                 "cap.basic.container" => self.basic.container = if v.eq_ignore_ascii_case("wmv") { "mp4".into() } else { v.to_owned() },
+                "cap.basic.region" => {
+                    self.basic.capture_region = parse_region_tuple(v);
+                }
+                "cap.basic.region_mode" => {
+                    if !v.is_empty() {
+                        self.basic.region_mode = v.to_owned();
+                    }
+                }
+                "cap.basic.dpi_framing" => self.basic.dpi_framing = parse_truthy(v),
                 "cap.basic.audio_tracks" => {
                     self.basic.audio_tracks = parse_audio_tracks(v)
                 }
@@ -530,6 +665,17 @@ impl EngineSettings {
         if self.studio.audio_bitrate_kbps == 0 {
             return Err("The audio bitrate must be positive".into());
         }
+        if let Some((_, _, w, h)) = self.basic.capture_region {
+            if w == 0 || h == 0 {
+                return Err("The capture region must have positive width and height".into());
+            }
+        }
+        if !matches!(self.basic.region_mode.trim(), "manual" | "ai") {
+            return Err(format!(
+                "The capture region mode must be manual or ai, not {:?}",
+                self.basic.region_mode
+            ));
+        }
         validate_encode_choices("basic", &self.basic.video_codec, &self.basic.rate_control, &self.basic.timing, &self.basic.container)?;
         validate_encode_choices("studio", &self.studio.video_codec, &self.studio.rate_control, &self.studio.timing, &self.studio.container)?;
         validate_audio_tracks(&self.basic.audio_tracks)?;
@@ -544,6 +690,22 @@ impl EngineSettings {
         }
         Ok(())
     }
+}
+
+/// Parse a persisted capture region `x,y,w,h`; returns `None` when empty or malformed.
+pub(crate) fn parse_region_tuple(v: &str) -> Option<(i32, i32, u32, u32)> {
+    let parts: Vec<&str> = v.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let x = parts[0].parse::<i32>().ok()?;
+    let y = parts[1].parse::<i32>().ok()?;
+    let w = parts[2].parse::<u32>().ok()?;
+    let h = parts[3].parse::<u32>().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((x, y, w, h))
 }
 
 /// Parse a persisted audio track list; a malformed track keeps the list empty
