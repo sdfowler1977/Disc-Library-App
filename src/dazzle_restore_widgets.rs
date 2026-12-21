@@ -19,6 +19,7 @@ use crate::restore_presets::{self, CATALOG, Plan, Preset, Recipe, RestorationAdv
 use crate::vhs_restore::{
     self, Clip, DeinterlaceMode, FieldOrder, HeadSwitch, Metrics, Report, Settings,
 };
+use crate::vhs_telecine::TelecineMode;
 
 const RESTORE_PRESETS_SOURCE: &str =
     include_str!("../design/widgets/widget.disc-library.restore-presets.dzv3");
@@ -39,9 +40,10 @@ const CATALOG_NODE_ID: &str = "content.disc-library.restore_presets.catalog";
 pub const RESTORE_PRESETS_COMMANDS: [&str; 3] = ["apply_preset", "refine_preset", "export_plan"];
 
 /// The commands the VHS restore widget dispatches.
-pub const VHS_RESTORE_COMMANDS: [&str; 6] = [
+pub const VHS_RESTORE_COMMANDS: [&str; 7] = [
     "select_field_order",
     "select_deinterlace",
+    "select_telecine_mode",
     "set_head_switch",
     "set_chroma_alignment",
     "restore_capture",
@@ -332,6 +334,7 @@ fn report_value(report: &Report) -> Value {
         "frames": report.frames,
         "workers": report.workers,
         "field_order": report.field_order.label(),
+        "telecine": report.telecine,
         "before": metrics_value(&report.before),
         "after": metrics_value(&report.after),
         "advised": report.advised,
@@ -419,6 +422,14 @@ impl VhsRestoreSurface {
         Ok(())
     }
 
+    /// Select the telecine mode the pass rebuilds the capture under.
+    pub fn set_telecine_mode(&mut self, field: &str) -> R<()> {
+        self.settings.telecine.mode = TelecineMode::parse(field)?;
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
     /// Run the restoration pass over the captured pictures.
     pub fn restore(&mut self) -> R<Report> {
         let report = vhs_restore::restore(&mut self.frames, &self.settings, None)?;
@@ -452,6 +463,7 @@ impl VhsRestoreSurface {
         match command {
             "select_field_order" => self.set_field_order(field),
             "select_deinterlace" => self.set_deinterlace(field),
+            "select_telecine_mode" => self.set_telecine_mode(field),
             "set_head_switch" => self.set_head_switch(field),
             "set_chroma_alignment" => self.set_chroma_alignment(field),
             "restore_capture" => self.restore().map(|_| ()),
@@ -502,7 +514,7 @@ mod tests {
         assert_eq!(declaration.surface_class, "widget");
         assert_eq!(declaration.slots.len(), design_widgets::WIDGET.len());
         assert_eq!(declaration.slot_children("decoration").len(), 1);
-        assert_eq!(declaration.slot_children("content").len(), 3);
+        assert_eq!(declaration.slot_children("content").len(), 4);
         assert_eq!(declaration.slot_children("status").len(), 1);
         assert_eq!(declaration.slot_children("actions").len(), 2);
         assert!(declaration.slot_children("future_extensions").is_empty());
@@ -630,6 +642,39 @@ mod tests {
         for field in &fields {
             assert!(DeinterlaceMode::parse(field).is_ok(), "{field} does not parse");
         }
+        let index = node_index(declaration, "content.disc-library.vhs_restore.telecine")
+            .expect("the telecine group");
+        let fields: Vec<String> = declaration
+            .children(index)
+            .iter()
+            .filter_map(|node| node.text("field").map(str::to_owned))
+            .collect();
+        assert_eq!(fields, vec!["auto", "ivtc", "deinterlace", "passthrough"]);
+        for field in &fields {
+            assert!(TelecineMode::parse(field).is_ok(), "{field} does not parse");
+        }
+    }
+
+    #[test]
+    fn the_telecine_stage_rebuilds_the_capture_when_a_mode_is_chosen() {
+        let mut surface = VhsRestoreSurface::new(vec![
+            noisy_clip(64, 64, FieldOrder::TopFieldFirst),
+            noisy_clip(64, 64, FieldOrder::TopFieldFirst),
+            noisy_clip(64, 64, FieldOrder::TopFieldFirst),
+        ]);
+        surface.set_telecine_mode("deinterlace").expect("the mode selects");
+        assert_eq!(surface.settings().telecine.mode, TelecineMode::ForceDeinterlace);
+        let report = surface.restore().expect("the pass runs");
+        let telecine = report
+            .telecine
+            .as_deref()
+            .expect("the telecine stage ran and named its action");
+        assert!(telecine.starts_with("deinterlace"), "{telecine}");
+        for frame in surface.frames() {
+            assert_eq!(frame.field_order, FieldOrder::Progressive);
+        }
+        let export = surface.export().expect("the report exports");
+        assert_eq!(export.get("telecine").and_then(Value::as_str), Some(telecine));
     }
 
     #[test]
@@ -705,6 +750,12 @@ mod tests {
                 (node.text("command"), node.text("field"))
             {
                 vhs.run("select_deinterlace", field)
+                    .unwrap_or_else(|error| panic!("{field}: {error}"));
+            }
+            if let (Some("select_telecine_mode"), Some(field)) =
+                (node.text("command"), node.text("field"))
+            {
+                vhs.run("select_telecine_mode", field)
                     .unwrap_or_else(|error| panic!("{field}: {error}"));
             }
         }

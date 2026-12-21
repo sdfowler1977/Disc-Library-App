@@ -2590,6 +2590,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Codec telemetry and HDR colour widgets (state, commands)",
         "{}",
     ),
+    (
+        "vhs_telecine",
+        "VHS telecine detection, inverse telecine and motion-adaptive deinterlace (mode, field_order, bob, bitrate_kbps)",
+        r#"{"mode":"auto","field_order":"auto","bob":false}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {

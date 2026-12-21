@@ -13,6 +13,7 @@
 
 use crate::disc::{Io, R};
 use crate::media_pipeline::cleanup::{compensate, measure_motion, MOTION_BLOCK, MOTION_RANGE};
+use crate::vhs_telecine::{self, FieldOrderPreference, TelecineMode, TelecineSettings};
 use serde_json::Value;
 use std::{path::Path, thread};
 
@@ -279,6 +280,10 @@ pub struct Settings {
     pub sound: SoundSettings,
     /// Worker bands for the picture stages. Zero picks the usable core count.
     pub workers: usize,
+    /// Optional telecine/IVTC stage executed before picture restoration.
+    /// Defaults to passthrough so passes without telecine selected leave
+    /// picture cadence untouched.
+    pub telecine: TelecineSettings,
 }
 
 impl Default for Settings {
@@ -287,6 +292,10 @@ impl Default for Settings {
             picture: PictureSettings::default(),
             sound: SoundSettings::default(),
             workers: 0,
+            telecine: TelecineSettings {
+                mode: TelecineMode::Passthrough,
+                ..TelecineSettings::default()
+            },
         }
     }
 }
@@ -472,6 +481,8 @@ pub struct Report {
     pub advised: bool,
     /// Names and clamped values of the applied proposal.
     pub applied: Vec<(String, f64)>,
+    /// Action and measured cadence when the telecine stage ran before restoration.
+    pub telecine: Option<String>,
 }
 
 // ---------------------------------------------------------------- parallelism
@@ -2015,16 +2026,65 @@ fn align_chroma(plane: &[u8], width: usize, height: usize, out: &mut [u8]) {
     }
 }
 
+/// Run the telecine detection and inverse telecine / motion-adaptive
+/// deinterlace stage over a capture's pictures before restoration.
+pub fn telecine_pass(frames: &mut Vec<Clip>, settings: &TelecineSettings) -> R<String> {
+    if frames.is_empty() {
+        return Err("The capture holds no pictures".into());
+    }
+    let source: Vec<vhs_telecine::SourceFrame> = frames
+        .iter()
+        .map(|clip| vhs_telecine::SourceFrame {
+            width: clip.width,
+            height: clip.height,
+            luma: clip.luma.clone(),
+            cb: clip.cb.clone(),
+            cr: clip.cr.clone(),
+            top_field_first: match clip.field_order {
+                FieldOrder::TopFieldFirst => Some(true),
+                FieldOrder::BottomFieldFirst => Some(false),
+                _ => None,
+            },
+            repeat_first_field: false,
+        })
+        .collect();
+    let report = vhs_telecine::analyze(&source, settings.field_order)?;
+    let reconstruction = vhs_telecine::reconstruct(source, &report, settings, (30_000, 1_001))?;
+    frames.clear();
+    for frame in &reconstruction.frames {
+        frames.push(Clip {
+            width: frame.width,
+            height: frame.height,
+            luma: frame.luma.clone(),
+            cb: frame.cb.clone(),
+            cr: frame.cr.clone(),
+            field_order: FieldOrder::Progressive,
+        });
+    }
+    Ok(format!(
+        "{} ({})",
+        reconstruction.action,
+        reconstruction.cadence.label()
+    ))
+}
+
 /// Restore a sequence of pictures in place. An optional advisor is consulted
 /// once, before the first picture, and every value it proposes is clamped to a
 /// documented range before the engine uses it.
 pub fn restore(
-    frames: &mut [Clip],
+    frames: &mut Vec<Clip>,
     settings: &Settings,
     advisor: Option<&dyn TuningAdvisor>,
 ) -> R<Report> {
-    let Some(first) = frames.first() else {
+    if frames.is_empty() {
         return Err("The capture holds no pictures".into());
+    }
+    let mut telecine = None;
+    if settings.telecine.mode != TelecineMode::Passthrough {
+        telecine = Some(telecine_pass(frames, &settings.telecine)?);
+    }
+    let Some(first) = frames.first() else {
+        return Err("The telecine stage left the capture empty".into());
     };
     let (w, h, cw, ch, order) = (
         first.width,
@@ -2044,6 +2104,7 @@ pub fn restore(
     let mut report = Report {
         frames: frames.len(),
         workers: worker_bands(settings.workers, h),
+        telecine,
         ..Default::default()
     };
     let mut settings = settings.clone();
@@ -2132,6 +2193,10 @@ pub fn restore_tape(
     advisor: Option<&dyn TuningAdvisor>,
 ) -> R<Report> {
     let mut report = restore(&mut tape.frames, settings, advisor)?;
+    if let Some(first) = tape.frames.first() {
+        tape.width = first.width;
+        tape.height = first.height;
+    }
     if tape.channels > 0 && !tape.samples.is_empty() {
         let (before, after) =
             clean_sound(&mut tape.samples, tape.sample_rate, tape.channels, &settings.sound, settings.workers)?;
@@ -2216,12 +2281,28 @@ pub fn run(args: &[String]) -> R<String> {
     let mut order = FieldOrder::Unknown;
     let mut tuned: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
-    let mut index = 1usize;
+    let mut index = if args.get(1).is_some_and(|a| a == "--vhs-restore") {
+        2usize
+    } else {
+        1usize
+    };
     while index < args.len() {
         let arg = args[index].clone();
         match arg.as_str() {
             "--deinterlace" => settings.picture.deinterlace =
                 DeinterlaceMode::parse(&option(args, &mut index, "--deinterlace")?)?,
+            "--telecine" => {
+                settings.telecine.mode =
+                    TelecineMode::parse(&option(args, &mut index, "--telecine")?)?;
+            }
+            "--telecine-bob" => {
+                let value = option(args, &mut index, "--telecine-bob")?;
+                settings.telecine.bob = match value.to_ascii_lowercase().as_str() {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    other => return Err(format!("--telecine-bob needs on or off, got {other}")),
+                };
+            }
             "--motion" => settings.picture.motion_threshold =
                 number(args, &mut index, "--motion")?,
             "--luma" => settings.picture.luma_denoise = number(args, &mut index, "--luma")?,
@@ -2290,7 +2371,12 @@ pub fn run(args: &[String]) -> R<String> {
                 ));
             }
             "--field-order" => {
-                order = FieldOrder::parse(&option(args, &mut index, "--field-order")?)?
+                order = FieldOrder::parse(&option(args, &mut index, "--field-order")?)?;
+                settings.telecine.field_order = match order {
+                    FieldOrder::TopFieldFirst => FieldOrderPreference::TopFieldFirst,
+                    FieldOrder::BottomFieldFirst => FieldOrderPreference::BottomFieldFirst,
+                    _ => FieldOrderPreference::Auto,
+                };
             }
             "--tune" => tuned = Some(option(args, &mut index, "--tune")?),
             other => {
@@ -2320,12 +2406,17 @@ pub fn run(args: &[String]) -> R<String> {
     let report = restore_tape(&mut tape, &settings, advisor.as_ref().map(|a| a as &dyn TuningAdvisor))?;
     write_container(Path::new(output), &tape)?;
     Ok(format!(
-        "{} × {}   ·   {} pictures   ·   {}   ·   deinterlace {}   ·   {} worker bands{}",
+        "{} × {}   ·   {} pictures   ·   {}   ·   deinterlace {}{}   ·   {} worker bands{}",
         tape.width,
         tape.height,
         report.frames,
         report.field_order.label(),
         settings.picture.deinterlace.label(),
+        if let Some(ref tc) = report.telecine {
+            format!("   ·   telecine {tc}")
+        } else {
+            String::new()
+        },
         report.workers,
         if report.advised {
             format!("   ·   advisor applied to {}", report.applied.len())
@@ -3083,10 +3174,10 @@ mod tests {
     fn restore_improves_the_measured_picture_quality() {
         let (w, h) = (96, 64);
         let truth = picture(w, h, 0);
-        let mut clip = capture(w, h, 0, FieldOrder::TopFieldFirst, 6, 17, 10.0);
-        let before = psnr(&truth, &clip.luma);
-        let report = restore(std::slice::from_mut(&mut clip), &single_worker(), None).unwrap();
-        let after = psnr(&truth, &clip.luma);
+        let mut frames = vec![capture(w, h, 0, FieldOrder::TopFieldFirst, 6, 17, 10.0)];
+        let before = psnr(&truth, &frames[0].luma);
+        let report = restore(&mut frames, &single_worker(), None).unwrap();
+        let after = psnr(&truth, &frames[0].luma);
         assert!(
             after > before,
             "Restoration must raise the picture quality, {before} to {after}"
@@ -3102,6 +3193,30 @@ mod tests {
             report.after.luma_noise < report.before.luma_noise,
             "The pass must reduce the measured grain"
         );
+    }
+
+    #[test]
+    fn the_telecine_stage_decimates_a_two_to_two_capture() {
+        let (w, h) = (96, 64);
+        let mut frames = Vec::new();
+        for index in 0..4 {
+            let clip = capture(w, h, index * 2, FieldOrder::BottomFieldFirst, 5, 23, 10.0);
+            frames.push(clip.clone());
+            frames.push(clip);
+        }
+        let settings = TelecineSettings {
+            mode: TelecineMode::Auto,
+            ..TelecineSettings::default()
+        };
+        let note = telecine_pass(&mut frames, &settings).expect("the stage runs");
+        assert!(
+            note.contains("Two-to-two pulldown"),
+            "the stage must name the cadence it measured, got {note:?}"
+        );
+        assert_eq!(frames.len(), 4, "every repeated picture collapses to one");
+        for frame in &frames {
+            assert_eq!(frame.field_order, FieldOrder::Progressive);
+        }
     }
 
     #[test]
@@ -3165,8 +3280,8 @@ mod tests {
                 None
             }
         }
-        let mut clip = capture(64, 48, 0, FieldOrder::TopFieldFirst, 4, 3, 10.0);
-        let report = restore(std::slice::from_mut(&mut clip), &single_worker(), Some(&Silent))
+        let mut frames = vec![capture(64, 48, 0, FieldOrder::TopFieldFirst, 4, 3, 10.0)];
+        let report = restore(&mut frames, &single_worker(), Some(&Silent))
             .expect("A pass must run with an advisor that proposes nothing");
         assert!(!report.advised);
         assert!(report.applied.is_empty());

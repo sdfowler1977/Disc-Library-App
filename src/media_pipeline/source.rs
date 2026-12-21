@@ -340,7 +340,13 @@ fn probe_mp4(path: &Path) -> R<Info> {
         par: (1, 1),
         fps,
         ticks,
-        video: video.map(|_| VIDEO_H264).unwrap_or(0),
+        video: video
+            .map(|t| match t.codec.as_str() {
+                "mp2v" => VIDEO_MPEG2,
+                "mp1v" => VIDEO_MPEG1,
+                _ => VIDEO_H264,
+            })
+            .unwrap_or(0),
         audio: audio
             .map(|t| {
                 if t.is_ac3 {

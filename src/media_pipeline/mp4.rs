@@ -1739,6 +1739,27 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         if let Some(config) = find_child_box(body, 78, config_box) {
             avcc_record = config.to_vec();
         }
+    } else if matches!(
+        &code,
+        b"mp4v" | b"m2v1" | b"mp2v" | b"mpg2" | b"xd5b" | b"xd5c"
+    ) {
+        body.get(..28)?;
+        width = u32::from(u16::from_be_bytes([body[24], body[25]]));
+        height = u32::from(u16::from_be_bytes([body[26], body[27]]));
+        if let Some(esds) = find_child_box(body, 78, b"esds") {
+            if let Some(oti) = find_esds_object_type(esds) {
+                if matches!(oti, 0x60..=0x65) {
+                    codec = "mp2v".into();
+                } else if oti == 0x6A {
+                    codec = "mp1v".into();
+                }
+            }
+            if let Some(dsi) = find_esds_decoder_specific_info(esds) {
+                avcc_record = dsi.to_vec();
+            }
+        } else if matches!(&code, b"m2v1" | b"mp2v" | b"mpg2" | b"xd5b" | b"xd5c") {
+            codec = "mp2v".into();
+        }
     } else if matches!(&code, b"mp4a" | b"ac-3" | b".mp2" | b".mp3") {
         body.get(..28)?;
         is_ac3 = &code == b"ac-3";
@@ -1837,6 +1858,11 @@ fn find_esds_decoder_config(esds: &[u8]) -> Option<&[u8]> {
     } else {
         Some(decoder)
     }
+}
+
+fn find_esds_decoder_specific_info(esds: &[u8]) -> Option<&[u8]> {
+    let dc = find_esds_decoder_config(esds)?;
+    descriptor(dc.get(13..)?, 5)
 }
 
 fn find_esds_object_type(esds: &[u8]) -> Option<u8> {

@@ -1006,6 +1006,106 @@ fn format_codec_widgets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_fps_pair(pair: &OperationValue) -> String {
+    if let Some(arr) = pair.as_array() {
+        if arr.len() >= 2 {
+            let num = arr[0].as_u64().unwrap_or(0);
+            let den = arr[1].as_u64().unwrap_or(1).max(1);
+            if den == 1 {
+                return format!("{num}");
+            }
+            return format!("{:.3} ({num}/{den})", num as f64 / den as f64);
+        }
+    }
+    "—".to_owned()
+}
+
+fn format_vhs_telecine_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("completed");
+    let mode = response["mode_label"]
+        .as_str()
+        .or_else(|| response["mode"].as_str())
+        .unwrap_or("Auto");
+    let cadence = response["cadence_label"]
+        .as_str()
+        .or_else(|| response["cadence"].as_str())
+        .unwrap_or("Unknown");
+    let conf_pct = (response["confidence"].as_f64().unwrap_or(0.0) * 100.0).round() as u64;
+    push_wrapped(
+        &mut lines,
+        format!("Action: {action}  ·  Mode: {mode}  ·  Cadence: {cadence} ({conf_pct}%)"),
+    );
+
+    let field_order = response["field_order_label"]
+        .as_str()
+        .or_else(|| response["field_order"].as_str())
+        .unwrap_or("Auto");
+    let order_source = response["field_order_source"]
+        .as_str()
+        .unwrap_or("measured");
+    let interlaced_pct =
+        (response["interlaced_fraction"].as_f64().unwrap_or(0.0) * 100.0).round() as u64;
+    let phase = response["cadence_phase"]
+        .as_u64()
+        .map(|p| format!("phase {p}"))
+        .unwrap_or_else(|| "none".to_owned());
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Field order: {field_order} ({order_source})  ·  Interlaced: {interlaced_pct}%  ·  Cadence offset: {phase}"
+        ),
+    );
+
+    let in_frames = response["input_frames"].as_u64().unwrap_or(0);
+    let out_frames = response["output_frames"].as_u64().unwrap_or(0);
+    let in_fps = format_fps_pair(&response["input_fps"]);
+    let out_fps = format_fps_pair(&response["output_fps"]);
+    push_wrapped(
+        &mut lines,
+        format!("Pictures: {in_frames} -> {out_frames}  ·  Rate: {in_fps} -> {out_fps} fps"),
+    );
+
+    let comb_before = response["combing_before"].as_f64().unwrap_or(0.0);
+    let comb_after = response["combing_after"].as_f64().unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!("Combing: {comb_before:.2} -> {comb_after:.2}"),
+    );
+
+    if let Some(tracks) = response["audio_tracks"].as_array().filter(|a| !a.is_empty()) {
+        let summary = tracks
+            .iter()
+            .map(|t| {
+                let lang = t["language"].as_str().unwrap_or("und");
+                let codec = t["codec"].as_str().unwrap_or("audio");
+                let samples = t["samples"].as_u64().unwrap_or(0);
+                format!("{lang} {codec} ({samples} frames)")
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        push_wrapped(
+            &mut lines,
+            format!("Audio: {} track(s)  ·  {summary}", tracks.len()),
+        );
+    } else {
+        lines.push("Audio: none".to_owned());
+    }
+
+    if let Some(out) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {out}"));
+    }
+
+    if let Some(notes) = response["notes"].as_array() {
+        for note in notes.iter().filter_map(OperationValue::as_str) {
+            if !note.is_empty() {
+                push_wrapped(&mut lines, format!("Note: {note}"));
+            }
+        }
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1069,6 +1169,12 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "vhs_telecine" {
+            let lines = format_vhs_telecine_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1111,6 +1217,7 @@ fn operation_result_lines(
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "codec_widgets"
+                | "vhs_telecine"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1723,6 +1830,21 @@ impl App {
                 self.operation.bool_defaults.insert(
                     "hardware".into(),
                     configured["hardware"].as_bool().unwrap_or(true),
+                );
+            }
+            if value == "vhs_telecine" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                if origin != crate::settings_registry::Origin::BuiltInDefault
+                    && configured.get("bob").is_some()
+                {
+                    self.operation.configured_bools.insert("bob".into());
+                }
+                self.operation.bool_defaults.insert(
+                    "bob".into(),
+                    configured["bob"].as_bool().unwrap_or(false),
                 );
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
@@ -2766,6 +2888,7 @@ impl App {
                                     | "workload_scheduler"
                                     | "accel_kernels"
                                     | "codec_widgets"
+                                    | "vhs_telecine"
                             )
                         {
                             CYAN
@@ -4017,5 +4140,55 @@ mod operation_tests {
             "{widget_lines:?}"
         );
         assert!(widget_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{widget_lines:?}");
+    }
+
+    #[test]
+    fn vhs_telecine_runs_from_operations_panel_with_human_readable_output() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("vhs-telecine-panel");
+        let source = data.path.join("clip.m2v");
+        let output = data.path.join("out.mp4");
+        fs::write(
+            &source,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 32,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 12,
+                telecined: true,
+                letterboxed: false,
+                luma_level: 100,
+            }),
+        )
+        .unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:vhs_telecine").unwrap();
+        app.action("op:choice:mode:auto").unwrap();
+        app.action("op:choice:field_order:auto").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(report["cadence"], "telecine_32", "{report}");
+        assert_eq!(report["action"], "inverse telecine", "{report}");
+        assert!(output.exists(), "output movie must be written");
+        let (lines, _) = operation_result_lines(
+            "vhs_telecine",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("vhs_telecine formats human-readable lines");
+        assert!(lines[0].starts_with("Action: inverse telecine"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Pictures:")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Combing:")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "must never dump raw JSON: {lines:?}"
+        );
     }
 }
