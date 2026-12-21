@@ -265,6 +265,7 @@ fn scc_events(cues: &[Cue]) -> R<Vec<(u64, (u8, u8))>> {
         events.extend(placed);
         events.push((*start, *words.last().ok_or("empty SCC word stream")?));
         events.push((*end, (*channel, 0x2c)));
+        prior[channel_index] = Some(*start);
     }
     events.sort_by_key(|event| event.0);
     Ok(events)
