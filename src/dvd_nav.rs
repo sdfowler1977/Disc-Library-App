@@ -2275,6 +2275,8 @@ mod disc_playback_tests {
 
     #[test]
     fn play_disc_with_subtitles_off_and_selected() {
+        let _lock = crate::overrides::test_env_lock();
+        let _store = crate::overrides::TestDataDir::new("dvd-playback-subtitles");
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::current_dir().unwrap().join(format!("bloat/tmp/dvd-playback-{stamp}"));
         let video_ts = root.join("VIDEO_TS");

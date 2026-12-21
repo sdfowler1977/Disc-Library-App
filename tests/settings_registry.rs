@@ -4,6 +4,9 @@
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
 
+#[path = "../src/recipe_history.rs"]
+mod recipe_history;
+
 use serde_json::{json, Value};
 use settings_registry::{
     built_in_descriptors, cli_dispatch, rpc_dispatch, AuditFinding, CliOutcome, Mode, Origin,
@@ -755,4 +758,17 @@ fn the_request_surface_describes_gets_and_sets() {
     let parsed: Value = serde_json::from_str(&answered).unwrap();
     assert_eq!(parsed["ok"], json!(true));
     assert!(parsed["result"].as_array().unwrap().is_empty());
+}
+
+/// The ledger depth the settings store starts from is the number of steps the
+/// recipe history itself keeps: the two defaults are one number, not two.
+#[test]
+fn the_ledger_depth_default_is_the_one_the_history_keeps() {
+    let registry = SettingsRegistry::new();
+    assert_eq!(
+        registry
+            .get_int("recipe.ledger_depth")
+            .expect("the key is registered"),
+        recipe_history::LEDGER_DEPTH as i64
+    );
 }

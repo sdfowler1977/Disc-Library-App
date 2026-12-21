@@ -9,6 +9,9 @@
 //! faster, and rejects lower quality; the receipts are single-line and
 //! reproducible; and the inputs are validated.
 
+#[path = "../src/settings_registry.rs"]
+mod settings_registry;
+
 #[path = "../src/quality_guard.rs"]
 mod quality_guard;
 
@@ -397,4 +400,88 @@ fn the_inputs_are_validated() {
     );
     assert!(!verdict.meets);
     assert_eq!(verdict.shortfalls.len(), 4);
+}
+
+/// The target the guard judges against is the one the settings store holds:
+/// the built-in floors ship with the product, and a store that holds
+/// different floors answers with them.
+#[test]
+fn the_target_reads_the_floors_the_settings_store_holds() {
+    let registry = settings_registry::SettingsRegistry::new();
+    let target = quality_guard::target_from(&registry).expect("the default target is valid");
+    assert_eq!(target.psnr_db, 38.0);
+    assert_eq!(target.ssim, 0.9);
+    assert_eq!(target.banding, 0.25);
+    assert_eq!(target.distortion, 0.35);
+
+    let mut registry = settings_registry::SettingsRegistry::new();
+    registry
+        .set_user(
+            "quality.psnr_floor",
+            settings_registry::SettingValue::Float(42.0),
+        )
+        .expect("the floor is accepted");
+    registry
+        .set_user(
+            "quality.ssim_floor",
+            settings_registry::SettingValue::Float(0.95),
+        )
+        .expect("the floor is accepted");
+    registry
+        .set_user(
+            "quality.banding_ceiling",
+            settings_registry::SettingValue::Float(0.10),
+        )
+        .expect("the ceiling is accepted");
+    registry
+        .set_user(
+            "quality.distortion_ceiling",
+            settings_registry::SettingValue::Float(0.20),
+        )
+        .expect("the ceiling is accepted");
+    let target = quality_guard::target_from(&registry).expect("the saved target is valid");
+    assert_eq!(target.psnr_db, 42.0);
+    assert_eq!(target.ssim, 0.95);
+    assert_eq!(target.banding, 0.10);
+    assert_eq!(target.distortion, 0.20);
+}
+
+/// A value the registry refuses never enters the store, so it never reaches
+/// the target either.
+#[test]
+fn a_floor_the_registry_refuses_never_reaches_the_target() {
+    let mut registry = settings_registry::SettingsRegistry::new();
+    assert!(
+        registry
+            .set_user(
+                "quality.psnr_floor",
+                settings_registry::SettingValue::Float(-1.0),
+            )
+            .is_err(),
+        "a negative psnr floor is refused"
+    );
+    assert!(
+        registry
+            .set_user(
+                "quality.ssim_floor",
+                settings_registry::SettingValue::Float(1.5),
+            )
+            .is_err(),
+        "a fraction outside zero and one is refused"
+    );
+    let target = quality_guard::target_from(&registry).expect("the default target");
+    assert_eq!(target.psnr_db, 38.0);
+    assert_eq!(target.ssim, 0.9);
+}
+
+/// The measurement and the target print as one clean line each, so a receipt
+/// carries the four numbers without a second source of truth.
+#[test]
+fn the_measurement_and_target_print_as_one_clean_line() {
+    let measurement = measurement(36.4, 0.881, 0.30, 0.35);
+    let target = Target::new(38.0, 0.9, 0.25, 0.35).unwrap();
+    let line = format!("the quality guard: {measurement} against {target}");
+    assert!(line.contains("36.4 dB, structural similarity 0.88, banding 0.30, distortion 0.35"));
+    assert!(line.contains("38.0 dB, structural similarity 0.90, banding 0.25, distortion 0.35"));
+    assert!(!line.contains('\n'));
 }

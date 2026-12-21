@@ -12,7 +12,7 @@
 use std::fs;
 use std::path::Path;
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use sha2::{Digest, Sha256};
 
@@ -562,7 +562,13 @@ fn hdlr_name(body: &[u8]) -> Option<String> {
 // The command line
 // ---------------------------------------------------------------------------
 
-pub fn cli(a: &[String]) -> Option<String> {
+/// The command line entry for the output audit.
+///
+/// `--output-audit FILE` reads the finished file back and answers with what
+/// the bytes on disk carry. `require_clean` is the `audit.require_clean`
+/// switch the caller read from the settings store: with it holding, an
+/// output that carries findings refuses the command instead of reporting.
+pub fn cli(a: &[String], require_clean: bool) -> Option<String> {
     if a.get(1).map(|s| s.as_str()) != Some("--output-audit") {
         return None;
     }
@@ -571,9 +577,88 @@ pub fn cli(a: &[String]) -> Option<String> {
         None => return Some(json!({"error": "Name a file to audit"}).to_string()),
     };
     match audit_file(path) {
-        Ok(receipt) => Some(receipt.to_json()),
+        Ok(receipt) => {
+            if require_clean && !receipt.clean {
+                return Some(
+                    json!({
+                        "error": format!(
+                            "{}: the output carries {} finding(s)",
+                            receipt.path,
+                            receipt.findings.len()
+                        ),
+                        "receipt": receipt.to_json(),
+                    })
+                    .to_string(),
+                );
+            }
+            Some(receipt.to_json())
+        }
         Err(fault) => Some(json!({"error": fault}).to_string()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// The service and panel entry
+// ---------------------------------------------------------------------------
+
+/// The Operations panel and the service entry for the output audit.
+///
+/// `source` names the finished file. `digest` optionally carries the digest
+/// of an earlier receipt. When it does, the file is audited again from the
+/// bytes on disk and the two digests are compared, so a receipt copied from
+/// another file, or one that outlived a change to its file, is caught
+/// rather than trusted: the receipt never stands in for the bytes it
+/// claims to describe.
+///
+/// `require_clean` is the `audit.require_clean` switch the caller read from
+/// the settings store. With it holding, an output that carries findings, or
+/// whose presented digest does not match, refuses the operation instead of
+/// reporting.
+pub fn operation(input: &Value, require_clean: bool) -> R<Value> {
+    let source = match input.get("source").and_then(Value::as_str) {
+        Some(text) if !text.is_empty() => text.to_owned(),
+        _ => return Err("output_audit needs the file to audit".to_owned()),
+    };
+    let presented = input
+        .get("digest")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .filter(|digest| !digest.is_empty());
+    let receipt = audit_file(Path::new(&source))?;
+    let digest_matches = presented.as_deref().map(|digest| digest == receipt.digest);
+    let verification = match digest_matches {
+        None => Vec::new(),
+        Some(true) => vec!["the presented digest matches the bytes on disk".to_string()],
+        Some(false) => vec!["the presented digest does not match the bytes on disk".to_string()],
+    };
+    let clean = receipt.clean && digest_matches.unwrap_or(true);
+    let findings = {
+        let mut findings = receipt.findings.clone();
+        findings.extend(verification);
+        findings.sort();
+        findings.dedup();
+        findings
+    };
+    let verdict = if clean {
+        "the output is clean".to_string()
+    } else {
+        format!("the output carries {} finding(s)", findings.len())
+    };
+    if require_clean && !clean {
+        return Err(format!("{}: {verdict}", receipt.path));
+    }
+    Ok(json!({
+        "path": receipt.path,
+        "bytes": receipt.bytes,
+        "container": receipt.container,
+        "findings": findings,
+        "clean": clean,
+        "digest": receipt.digest,
+        "receipt_digest": receipt_digest(&receipt),
+        "presented_digest": presented,
+        "digest_matches": digest_matches,
+        "verdict": verdict,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1053,18 +1138,18 @@ mod tests {
             "--output-audit".to_string(),
             path.display().to_string(),
         ];
-        let answer = cli(&args).expect("the CLI answers");
+        let answer = cli(&args, false).expect("the CLI answers");
         let parsed: serde_json::Value = serde_json::from_str(&answer).expect("the answer is JSON");
         assert_eq!(parsed["clean"], serde_json::json!(true));
 
         let bare = vec!["disc-library".to_string(), "--output-audit".to_string()];
-        let refusal = cli(&bare).expect("the refusal is JSON");
+        let refusal = cli(&bare, false).expect("the refusal is JSON");
         let parsed: serde_json::Value =
             serde_json::from_str(&refusal).expect("the refusal is JSON");
         assert!(parsed.get("error").is_some());
 
         let other = vec!["disc-library".to_string(), "--scene-qc".to_string()];
-        assert!(cli(&other).is_none());
+        assert!(cli(&other, false).is_none());
     }
 
     #[test]
@@ -1076,9 +1161,27 @@ mod tests {
             "--output-audit".to_string(),
             missing.display().to_string(),
         ];
-        let answer = cli(&args).expect("the CLI answers");
+        let answer = cli(&args, false).expect("the CLI answers");
         let parsed: serde_json::Value = serde_json::from_str(&answer).expect("the answer is JSON");
         assert!(parsed.get("error").is_some());
+    }
+
+    /// A clean output answers the same way whether or not the strictness
+    /// switch holds, because there is nothing for the switch to refuse.
+    #[test]
+    fn the_cli_strictness_switch_leaves_a_clean_output_alone() {
+        let dir = scratch_dir("output-audit", "cli-strict");
+        let path = dir.join("clean.mp4");
+        write_clean_mp4(&path);
+        let args = vec![
+            "disc-library".to_string(),
+            "--output-audit".to_string(),
+            path.display().to_string(),
+        ];
+        let answer = cli(&args, true).expect("the CLI answers");
+        let parsed: serde_json::Value = serde_json::from_str(&answer).expect("the answer is JSON");
+        assert_eq!(parsed["clean"], serde_json::json!(true));
+        assert!(parsed.get("error").is_none());
     }
 
     /// The body span of the last box on a path of nested box names.

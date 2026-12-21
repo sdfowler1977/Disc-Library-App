@@ -163,6 +163,13 @@ impl OperationPanel {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
         }
+        if self.kind == "recipe_history" {
+            // Every action but record works off the saved history file alone;
+            // the recipe fields belong to the one action that writes a record.
+            fields.retain(|field| {
+                field.split(':').next() == Some("history") || self.action == "record"
+            });
+        }
         fields
     }
     fn effective_bool(&self, key: &str) -> bool {
@@ -215,7 +222,10 @@ impl OperationPanel {
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
-        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav") {
+        if matches!(
+            self.kind,
+            "transport_srt" | "render_queue" | "dvd_nav" | "recipe_history"
+        ) {
             values.insert("action".into(), self.action.into());
         }
         if self.kind == "transport_srt" {
@@ -582,6 +592,8 @@ impl App {
                 "send"
             } else if value == "dvd_nav" {
                 "play"
+            } else if value == "recipe_history" {
+                "inspect"
             } else {
                 "render"
             };
@@ -698,6 +710,12 @@ impl App {
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
                 "summary" => "summary",
+                "record" if self.operation.kind == "recipe_history" => "record",
+                "undo" if self.operation.kind == "recipe_history" => "undo",
+                "redo" if self.operation.kind == "recipe_history" => "redo",
+                "reset" if self.operation.kind == "recipe_history" => "reset",
+                "inspect" if self.operation.kind == "recipe_history" => "inspect",
+                "ledger" if self.operation.kind == "recipe_history" => "ledger",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -1217,7 +1235,10 @@ impl App {
                 );
             }
         }
-        let top = if self.operation.kind == "transport_srt" || self.operation.kind == "render_queue" {
+        // An operation with more than five actions wraps onto a second row of
+        // buttons, which pushes the fields down to clear it.
+        let top = if matches!(self.operation.kind, "transport_srt" | "render_queue" | "recipe_history")
+        {
             316
         } else {
             274

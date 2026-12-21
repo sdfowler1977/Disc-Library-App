@@ -13,8 +13,10 @@
 //! Override learning: similar sources form a class and each class carries a
 //! default recipe. The default shifts only after at least two consistent user
 //! overrides - a single outlier never moves it. Inspect and reset are supported.
-//! The persisted file carries a readable format marker and numeric values only
-//! (R21).
+//! Every recording and every reset leaves a step in a bounded undo and redo
+//! ledger, so a change the library made by accident can be put back and put
+//! away again. The persisted file carries a readable format marker and numeric
+//! values only (R21).
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -24,6 +26,13 @@ use std::path::Path;
 
 /// The readable format marker every persisted history file carries.
 pub const FORMAT_MARKER: &str = "disc-recipe-history";
+
+/// The number of ledger steps kept when nothing says otherwise.
+///
+/// The ledger is bounded because every step carries a whole history: an
+/// unbounded ledger would grow with the number of jobs ever recorded rather
+/// than with the number of changes a person can still walk back.
+pub const LEDGER_DEPTH: usize = 32;
 
 /// The parameter dimensions of a recipe, in fixed order.
 pub const PARAMETER_NAMES: [&str; 6] = [
@@ -251,6 +260,126 @@ pub struct HistoryReport {
     pub baseline: Recipe,
 }
 
+// ---------------------------------------------------------------------------
+// The undo and redo ledger
+// ---------------------------------------------------------------------------
+
+/// One step of the ledger: the whole history as it stood before a change.
+///
+/// A step stores the state rather than a description of the change, so
+/// putting a step back restores exactly what was there and taking it away
+/// again restores exactly what followed. Nothing is recomputed and nothing
+/// is inferred, which is what makes a put-back deterministic.
+#[derive(Clone, Debug)]
+struct LedgerStep {
+    records: Vec<JobRecord>,
+    classes: BTreeMap<u64, ClassState>,
+}
+
+impl LedgerStep {
+    fn of(records: &[JobRecord], classes: &BTreeMap<u64, ClassState>) -> LedgerStep {
+        LedgerStep {
+            records: records.to_vec(),
+            classes: classes.clone(),
+        }
+    }
+}
+
+/// The bounded undo and redo ledger over one recipe history.
+///
+/// Every recording and every reset leaves a step behind, so the changes the
+/// library made can be walked back. The ledger is saved with the history, so
+/// a restart does not lose the steps a person has not taken yet.
+#[derive(Clone, Debug)]
+pub struct Ledger {
+    depth: usize,
+    undo: Vec<LedgerStep>,
+    redo: Vec<LedgerStep>,
+}
+
+impl Default for Ledger {
+    fn default() -> Ledger {
+        Ledger {
+            depth: LEDGER_DEPTH,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+}
+
+impl Ledger {
+    /// The number of steps the ledger keeps.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// The number of changes that can still be put back.
+    pub fn undoable(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// The number of put-back changes that can still be taken away again.
+    pub fn redoable(&self) -> usize {
+        self.redo.len()
+    }
+
+    /// Leaves a step behind before a change is made, and drops the steps a
+    /// new change makes unreachable: once the history moves on its own, the
+    /// changes that were taken away can no longer be taken away again.
+    fn observe(&mut self, step: LedgerStep) {
+        self.redo.clear();
+        self.undo.push(step);
+        while self.undo.len() > self.depth {
+            self.undo.remove(0);
+        }
+    }
+
+    /// Takes the newest step off the undo side.
+    fn take_undo(&mut self) -> Option<LedgerStep> {
+        self.undo.pop()
+    }
+
+    /// Takes the newest step off the redo side.
+    fn take_redo(&mut self) -> Option<LedgerStep> {
+        self.redo.pop()
+    }
+
+    /// A readable summary of the ledger.
+    pub fn report(&self) -> LedgerReport {
+        LedgerReport {
+            depth: self.depth(),
+            undoable: self.undo.len(),
+            redoable: self.redo.len(),
+        }
+    }
+}
+
+/// A readable summary of the ledger.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LedgerReport {
+    /// The number of steps the ledger keeps.
+    pub depth: usize,
+    /// The number of changes that can still be put back.
+    pub undoable: usize,
+    /// The number of put-back changes that can still be taken away again.
+    pub redoable: usize,
+}
+
+/// What one step of the ledger did to the history.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LedgerMove {
+    /// True when a change was put back, false when it was taken away again.
+    pub undone: bool,
+    /// The number of records the history holds afterwards.
+    pub records: usize,
+    /// The number of classes the history holds afterwards.
+    pub classes: usize,
+    /// The number of changes that can still be put back.
+    pub undoable: usize,
+    /// The number of put-back changes that can still be taken away again.
+    pub redoable: usize,
+}
+
 /// True when two recipes agree within every dimension's tolerance.
 fn within_tolerance(left: &Recipe, right: &Recipe) -> bool {
     let a = left.normalized();
@@ -342,12 +471,121 @@ fn f64_field(value: &Value, key: &str) -> Result<f64, String> {
         .ok_or_else(|| format!("the recipe history file is missing the numeric field {key:?}"))
 }
 
+/// The recorded jobs as JSON, in a fixed order of keys.
+fn records_json(records: &[JobRecord]) -> Vec<Value> {
+    records
+        .iter()
+        .map(|record| {
+            json!({
+                "fingerprint": record.fingerprint,
+                "parameters": recipe_json(record.parameters),
+                "quality_delta": record.quality_delta,
+            })
+        })
+        .collect()
+}
+
+/// The learned classes as JSON, in a fixed order of keys.
+fn classes_json(classes: &BTreeMap<u64, ClassState>) -> Vec<Value> {
+    classes
+        .values()
+        .map(|class| {
+            json!({
+                "anchor": class.anchor,
+                "default": recipe_json(class.default),
+                "observations": class
+                    .observations
+                    .iter()
+                    .map(|recipe| recipe_json(*recipe))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+/// One ledger step as JSON: the whole history it holds.
+fn ledger_step_json(step: &LedgerStep) -> Value {
+    json!({
+        "records": records_json(&step.records),
+        "classes": classes_json(&step.classes),
+    })
+}
+
+/// The recorded jobs read back from JSON.
+fn records_field(value: &Value) -> Result<Vec<JobRecord>, String> {
+    let records = value
+        .as_array()
+        .ok_or("the recipe history file carries no records array")?;
+    let mut parsed = Vec::with_capacity(records.len());
+    for record in records {
+        parsed.push(JobRecord {
+            fingerprint: u64_field(record, "fingerprint")?,
+            parameters: recipe_field(
+                record
+                    .get("parameters")
+                    .ok_or("a record in the recipe history file carries no parameters object")?,
+            )?,
+            quality_delta: f64_field(record, "quality_delta")?,
+        });
+    }
+    Ok(parsed)
+}
+
+/// The learned classes read back from JSON.
+fn classes_field(value: &Value) -> Result<BTreeMap<u64, ClassState>, String> {
+    let classes = value
+        .as_array()
+        .ok_or("the recipe history file carries no classes array")?;
+    let mut parsed = BTreeMap::new();
+    for class in classes {
+        let anchor = u64_field(class, "anchor")?;
+        let default = recipe_field(
+            class
+                .get("default")
+                .ok_or("a class in the recipe history file carries no default recipe")?,
+        )?;
+        let observations = class
+            .get("observations")
+            .ok_or("a class in the recipe history file carries no observations array")?;
+        let observations = observations.as_array().ok_or_else(|| {
+            "a class in the recipe history file carries no observations array".to_owned()
+        })?;
+        let mut observations_parsed = Vec::with_capacity(observations.len());
+        for observation in observations {
+            observations_parsed.push(recipe_field(observation)?);
+        }
+        parsed.insert(anchor, ClassState {
+            anchor,
+            default,
+            observations: observations_parsed,
+        });
+    }
+    Ok(parsed)
+}
+
+/// One ledger step read back from JSON.
+fn ledger_step_field(value: &Value) -> Result<LedgerStep, String> {
+    Ok(LedgerStep {
+        records: records_field(
+            value
+                .get("records")
+                .ok_or("a ledger step carries no records array")?,
+        )?,
+        classes: classes_field(
+            value
+                .get("classes")
+                .ok_or("a ledger step carries no classes array")?,
+        )?,
+    })
+}
+
 /// The local recipe history: every completed job, the classes its fingerprint
 /// belongs to, and the defaults those classes have learned.
 #[derive(Clone, Debug, Default)]
 pub struct RecipeHistory {
     records: Vec<JobRecord>,
     classes: BTreeMap<u64, ClassState>,
+    ledger: Ledger,
 }
 
 impl RecipeHistory {
@@ -490,6 +728,8 @@ impl RecipeHistory {
         if !quality_delta.is_finite() {
             return Err("the measured quality delta must be a finite number".to_owned());
         }
+        self.ledger
+            .observe(LedgerStep::of(&self.records, &self.classes));
         let mut class_created = false;
         let class_anchor = match self.nearest_class(fingerprint) {
             Some((anchor, distance)) if distance <= CLASS_RADIUS => anchor,
@@ -586,9 +826,93 @@ impl RecipeHistory {
 
     /// Clear every record and class. The next job starts from the product
     /// baseline again.
+    ///
+    /// The history as it stood is left in the ledger, so the clear can be put
+    /// back with `undo`.
     pub fn reset(&mut self) {
+        self.ledger
+            .observe(LedgerStep::of(&self.records, &self.classes));
         self.records.clear();
         self.classes.clear();
+    }
+
+    /// True when a recorded change can be put back.
+    pub fn can_undo(&self) -> bool {
+        self.ledger.undoable() > 0
+    }
+
+    /// True when a put-back change can be taken away again.
+    pub fn can_redo(&self) -> bool {
+        self.ledger.redoable() > 0
+    }
+
+    /// The ledger summary: how many changes can be walked back, and how many
+    /// of those walked back can be taken away again.
+    pub fn ledger_report(&self) -> LedgerReport {
+        self.ledger.report()
+    }
+
+    /// Sets how many changes the ledger keeps.
+    ///
+    /// A caller that reads the depth from the settings store says so here,
+    /// because a ledger that outlives the process is only as deep as the
+    /// setting that produced it. Steps beyond the new depth leave the ledger
+    /// from the oldest end.
+    pub fn set_ledger_depth(&mut self, depth: usize) {
+        self.ledger.depth = depth;
+        while self.ledger.undo.len() > depth {
+            self.ledger.undo.remove(0);
+        }
+        while self.ledger.redo.len() > depth {
+            self.ledger.redo.remove(0);
+        }
+    }
+
+    /// Puts the last recorded change back.
+    ///
+    /// The history returns to the state it was in before that change, and the
+    /// change moves to the redo side so it can be taken away again with
+    /// `redo`. A history with nothing to put back is refused rather than
+    /// answered with a change that changes nothing.
+    pub fn undo(&mut self) -> Result<LedgerMove, String> {
+        let step = self
+            .ledger
+            .take_undo()
+            .ok_or("the recipe ledger has nothing to put back")?;
+        let left = LedgerStep::of(&self.records, &self.classes);
+        self.records = step.records;
+        self.classes = step.classes;
+        self.ledger.redo.push(left);
+        Ok(LedgerMove {
+            undone: true,
+            records: self.records.len(),
+            classes: self.classes.len(),
+            undoable: self.ledger.undoable(),
+            redoable: self.ledger.redoable(),
+        })
+    }
+
+    /// Takes the last put-back change away again.
+    ///
+    /// The history returns to the state it was in after that change. A ledger
+    /// with nothing taken away is refused rather than answered with a change
+    /// that changes nothing.
+    pub fn redo(&mut self) -> Result<LedgerMove, String> {
+        let step = self
+            .ledger
+            .take_redo()
+            .ok_or("the recipe ledger has nothing to take away again")?;
+        let left = LedgerStep::of(&self.records, &self.classes);
+        self.records = step.records;
+        self.classes = step.classes;
+        self.ledger.undo.push(left);
+        Ok(LedgerMove {
+            undone: false,
+            records: self.records.len(),
+            classes: self.classes.len(),
+            undoable: self.ledger.undoable(),
+            redoable: self.ledger.redoable(),
+        })
     }
 
     /// The grounded history summary an optional AI peer receives: measured
@@ -640,36 +964,25 @@ impl RecipeHistory {
     /// only, no identity fields. The write goes through a sibling part file and
     /// an atomic rename, so a failed write never truncates the stored history.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let records: Vec<Value> = self
-            .records
-            .iter()
-            .map(|record| {
-                json!({
-                    "fingerprint": record.fingerprint,
-                    "parameters": recipe_json(record.parameters),
-                    "quality_delta": record.quality_delta,
-                })
-            })
-            .collect();
-        let classes: Vec<Value> = self
-            .classes
-            .values()
-            .map(|class| {
-                json!({
-                    "anchor": class.anchor,
-                    "default": recipe_json(class.default),
-                    "observations": class
-                        .observations
-                        .iter()
-                        .map(|recipe| recipe_json(*recipe))
-                        .collect::<Vec<_>>(),
-                })
-            })
-            .collect();
         let document = json!({
             "format": FORMAT_MARKER,
-            "records": records,
-            "classes": classes,
+            "records": records_json(&self.records),
+            "classes": classes_json(&self.classes),
+            "ledger": {
+                "depth": self.ledger.depth,
+                "undo": self
+                    .ledger
+                    .undo
+                    .iter()
+                    .map(ledger_step_json)
+                    .collect::<Vec<_>>(),
+                "redo": self
+                    .ledger
+                    .redo
+                    .iter()
+                    .map(ledger_step_json)
+                    .collect::<Vec<_>>(),
+            },
         });
         let text = serde_json::to_string_pretty(&document)
             .map_err(|e| format!("encode the recipe history: {e}"))?;
@@ -699,43 +1012,210 @@ impl RecipeHistory {
                 "the recipe history file carries the unrecognized format marker {format:?}"
             ));
         }
-        let records = document
-            .get("records")
-            .and_then(Value::as_array)
-            .ok_or("the recipe history file carries no records array")?;
         let mut history = RecipeHistory::new();
-        for value in records {
-            history.records.push(JobRecord {
-                fingerprint: u64_field(value, "fingerprint")?,
-                parameters: recipe_field(value.get("parameters").ok_or(
-                    "a record in the recipe history file carries no parameters object",
-                )?)?,
-                quality_delta: f64_field(value, "quality_delta")?,
-            });
-        }
-        let classes = document
-            .get("classes")
-            .and_then(Value::as_array)
-            .ok_or("the recipe history file carries no classes array")?;
-        for value in classes {
-            let anchor = u64_field(value, "anchor")?;
-            let default = recipe_field(
-                value
-                    .get("default")
-                    .ok_or("a class in the recipe history file carries no default recipe")?,
-            )?;
-            let observations = value
-                .get("observations")
-                .and_then(Value::as_array)
-                .ok_or("a class in the recipe history file carries no observations array")?;
-            let mut parsed = Vec::new();
-            for observation in observations {
-                parsed.push(recipe_field(observation)?);
+        history.records = records_field(
+            document
+                .get("records")
+                .ok_or("the recipe history file carries no records array")?,
+        )?;
+        history.classes = classes_field(
+            document
+                .get("classes")
+                .ok_or("the recipe history file carries no classes array")?,
+        )?;
+        // A file written before the ledger existed carries no ledger. That is
+        // an empty ledger, not a refused file: the history itself is intact.
+        if let Some(ledger) = document.get("ledger") {
+            history.ledger.depth = ledger
+                .get("depth")
+                .and_then(Value::as_u64)
+                .filter(|depth| *depth > 0)
+                .map(|depth| depth as usize)
+                .unwrap_or(LEDGER_DEPTH);
+            for side in ["undo", "redo"] {
+                let steps = ledger
+                    .get(side)
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| format!("the recipe ledger carries no {side} array"))?;
+                let target = if side == "undo" {
+                    &mut history.ledger.undo
+                } else {
+                    &mut history.ledger.redo
+                };
+                for step in steps {
+                    target.push(ledger_step_field(step)?);
+                }
             }
-            history
-                .classes
-                .insert(anchor, ClassState { anchor, default, observations: parsed });
         }
         Ok(history)
     }
+}
+// ---------------------------------------------------------------------------
+// The service and panel entry
+// ---------------------------------------------------------------------------
+
+/// One recipe parameter read from an operation input.
+///
+/// The product baseline stands in for a parameter the caller did not name, so
+/// a caller that names one dimension does not silently reset the others.
+fn recipe_dimension(input: &Value, name: &str, baseline: f64) -> Result<f64, String> {
+    match input.get(name) {
+        None => Ok(baseline),
+        Some(value) => value
+            .as_f64()
+            .or_else(|| value.as_u64().map(|number| number as f64))
+            .ok_or_else(|| format!("the recipe parameter {name:?} is not a number")),
+    }
+}
+
+/// The recipe an operation input names, over the product baseline.
+fn recipe_from(input: &Value) -> Result<Recipe, String> {
+    let baseline = Recipe::baseline();
+    let recipe = Recipe {
+        height: recipe_dimension(input, "height", f64::from(baseline.height))? as u32,
+        bitrate_kbps: recipe_dimension(input, "bitrate_kbps", f64::from(baseline.bitrate_kbps))?
+            as u32,
+        denoise: recipe_dimension(input, "denoise", baseline.denoise)?,
+        sharpen: recipe_dimension(input, "sharpen", baseline.sharpen)?,
+        deband: recipe_dimension(input, "deband", baseline.deband)?,
+        stabilize: recipe_dimension(input, "stabilize", baseline.stabilize)?,
+    };
+    recipe.validate()?;
+    Ok(recipe)
+}
+
+/// The ledger summary as JSON.
+fn ledger_json(report: &LedgerReport) -> Value {
+    json!({
+        "depth": report.depth,
+        "undoable": report.undoable,
+        "redoable": report.redoable,
+    })
+}
+
+/// The history summary as JSON.
+fn history_json(history: &RecipeHistory) -> Value {
+    let report = history.inspect();
+    json!({
+        "records": report.record_count,
+        "classes": report.class_count,
+        "can_undo": history.can_undo(),
+        "can_redo": history.can_redo(),
+        "baseline": recipe_json(report.baseline),
+        "ledger": ledger_json(&history.ledger_report()),
+        "class_list": report
+            .classes
+            .iter()
+            .map(|class| json!({
+                "anchor": class.anchor,
+                "default": recipe_json(class.default),
+                "observations": class.observation_count,
+                "agreeing": class.agreeing_observations,
+                "shifted": class.shifted,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// The Operations panel and the service entry for the recipe history.
+///
+/// `action` names what the entry does: `record` writes one completed job into
+/// the history, `undo` puts the last recorded change back, `redo` takes a
+/// put-back change away again, `reset` clears the history, and `inspect` and
+/// `ledger` report what the history and the ledger hold. Every change is
+/// saved to the history file, so the ledger survives the process that wrote
+/// it.
+///
+/// `ledger_depth` is the number of changes the ledger keeps. The caller reads
+/// it from the settings store, so a person who wants more of them kept gets
+/// them on every surface at once.
+pub fn operation(input: &Value, ledger_depth: usize) -> Result<Value, String> {
+    // A missing action reports the history; the saved default of this
+    // operation carries no action of its own, so the entry chooses.
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("inspect");
+    let file = match input.get("history").and_then(Value::as_str) {
+        Some(text) if !text.is_empty() => Path::new(text).to_path_buf(),
+        _ => return Err("recipe_history needs the history file".to_owned()),
+    };
+    // A history file that is not there yet starts empty; one that is there
+    // but cannot be read is refused rather than silently replaced.
+    let mut history = if file.exists() {
+        RecipeHistory::load(&file)?
+    } else {
+        RecipeHistory::new()
+    };
+    history.set_ledger_depth(if ledger_depth > 0 {
+        ledger_depth
+    } else {
+        LEDGER_DEPTH
+    });
+    let mut moved: Option<LedgerMove> = None;
+    let mut recorded: Option<Value> = None;
+    match action {
+        "record" => {
+            let fingerprint = match input.get("fingerprint").and_then(Value::as_u64) {
+                Some(number) => number,
+                None => {
+                    let source = input
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .ok_or("recipe_history record needs a source or a fingerprint")?;
+                    let bytes = fs::read(source)
+                        .map_err(|e| format!("read {source}: {e}"))?;
+                    source_fingerprint(&bytes)
+                }
+            };
+            let warm = history.warm_start(fingerprint);
+            let confirmed = recipe_from(input)?;
+            let quality_delta = input
+                .get("quality_delta")
+                .and_then(Value::as_f64)
+                .filter(|delta| delta.is_finite())
+                .ok_or("recipe_history record needs a measured quality delta")?;
+            let outcome = history.record_job(fingerprint, warm.recipe, confirmed, quality_delta)?;
+            recorded = Some(json!({
+                "fingerprint": fingerprint,
+                "class_anchor": outcome.class_anchor,
+                "class_created": outcome.class_created,
+                "overridden": outcome.overridden,
+                "overridden_dimensions": outcome.overridden_dimensions,
+                "consistent_observations": outcome.consistent_observations,
+                "default_shifted": outcome.default_shifted,
+            }));
+        }
+        "undo" => moved = Some(history.undo()?),
+        "redo" => moved = Some(history.redo()?),
+        "reset" => {
+            history.reset();
+            moved = Some(LedgerMove {
+                undone: true,
+                records: history.records.len(),
+                classes: history.classes.len(),
+                undoable: history.ledger.undoable(),
+                redoable: history.ledger.redoable(),
+            });
+        }
+        "inspect" | "ledger" => {}
+        other => return Err(format!("the recipe history does not know the action {other:?}")),
+    }
+    history.save(&file)?;
+    let mut receipt = history_json(&history);
+    if let Some(moved) = moved {
+        receipt["moved"] = json!({
+            "undone": moved.undone,
+            "records": moved.records,
+            "classes": moved.classes,
+            "undoable": moved.undoable,
+            "redoable": moved.redoable,
+        });
+    }
+    if let Some(recorded) = recorded {
+        receipt["recorded"] = recorded;
+    }
+    Ok(receipt)
 }

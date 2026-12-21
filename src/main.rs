@@ -162,6 +162,22 @@ fn main() {
         println!("{}", scene_qc::cli(&a).unwrap_or_default());
         return;
     }
+    // The audit also answers the JSON operation path; that path keeps the
+    // flag when the caller passed a JSON object rather than a file name.
+    if a.get(1).is_some_and(|s| s == "--output-audit")
+        && !a.get(2).is_some_and(|arg| arg.trim_start().starts_with('{'))
+    {
+        match engine_cli::audit_require_clean() {
+            Ok(require_clean) => {
+                println!("{}", output_audit::cli(&a, require_clean).unwrap_or_default());
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if a.get(1).is_some_and(|s| s == "--scene-chapters") {
         println!("{}", scene_chapters::cli(&a).unwrap_or_default());
         return;

@@ -909,7 +909,19 @@ fn picture_engine_frames(path: &Path, limit: usize) -> R<Vec<crate::scene_qc::Pi
 fn picture_engine_planes(
     path: &Path,
 ) -> R<(usize, usize, Vec<crate::media_pipeline::quality::SceneFrame>)> {
-    let pictures = picture_engine_frames(path, PICTURE_ENGINE_LIMIT)?;
+    picture_engine_planes_bounded(path, PICTURE_ENGINE_LIMIT)
+}
+
+/// The pictures of a source as the delivery measurement carries them, with
+/// the geometry every one of them shares, bounded by `limit`.
+///
+/// A caller that wants a quicker judgement measures fewer pictures; the
+/// geometry and the measurement do not change with the bound.
+fn picture_engine_planes_bounded(
+    path: &Path,
+    limit: usize,
+) -> R<(usize, usize, Vec<crate::media_pipeline::quality::SceneFrame>)> {
+    let pictures = picture_engine_frames(path, limit)?;
     if pictures.is_empty() {
         return Err(format!("{}: the source carries no pictures", file_name(path)));
     }
@@ -1515,7 +1527,7 @@ pub fn quality_guard(a: &[String]) -> R<String> {
         report.mean_banding,
         (100.0 - report.mean_perceptual) / 100.0,
     )?;
-    let target = crate::quality_guard::Target::new(38.0, 0.9, 0.25, 0.35)?;
+    let target = crate::quality_guard::target_from(&runtime_settings()?)?;
     let verdict = crate::quality_guard::evaluate(&measurement, &target);
     Ok(json!({
         "source": file_name(&source),
@@ -1544,6 +1556,98 @@ pub fn quality_guard(a: &[String]) -> R<String> {
     .to_string())
 }
 
+/// The Operations panel and the service entry for the quality guard.
+///
+/// `source` names the pictures that went in and `output` the pictures that
+/// came out; `pictures` bounds how many of them are measured. The four
+/// floors come from the settings registry, so the judgement this answers
+/// with is the judgement the command line answers with for the same two
+/// files. Two sources of different geometry are refused rather than
+/// compared plane against plane.
+fn quality_guard_operation(input: &Value) -> R<Value> {
+    let source = match input.get("source").and_then(Value::as_str) {
+        Some(text) if !text.is_empty() => text.to_owned(),
+        _ => return Err("the quality guard needs the source that went in".to_owned()),
+    };
+    let delivered = match input.get("output").and_then(Value::as_str) {
+        Some(text) if !text.is_empty() => text.to_owned(),
+        _ => return Err("the quality guard needs the picture that came out".to_owned()),
+    };
+    let limit = input
+        .get("pictures")
+        .and_then(Value::as_u64)
+        .filter(|count| *count > 0)
+        .map(|count| count as usize)
+        .unwrap_or(PICTURE_ENGINE_LIMIT);
+    let (width, height, reference) = picture_engine_planes_bounded(Path::new(&source), limit)?;
+    let (out_width, out_height, result) = picture_engine_planes_bounded(Path::new(&delivered), limit)?;
+    if (out_width, out_height) != (width, height) {
+        return Err(format!(
+            "the delivered picture is {out_width}x{out_height} and the source is {width}x{height}"
+        ));
+    }
+    let report =
+        crate::media_pipeline::quality::measure_sequence(&reference, &result, width, height)?;
+    let target = crate::quality_guard::target_from(&runtime_settings()?)?;
+    let measurement = crate::quality_guard::Measurement::new(
+        report.mean_psnr_db,
+        report.mean_ssim,
+        report.mean_banding,
+        (100.0 - report.mean_perceptual) / 100.0,
+    )?;
+    let verdict = crate::quality_guard::evaluate(&measurement, &target);
+    let receipt = if verdict.meets {
+        format!(
+            "the delivered picture meets the target: {} measured against {}",
+            measurement, target
+        )
+    } else {
+        format!(
+            "the delivered picture falls short: {} measured against {}",
+            measurement, target
+        )
+    };
+    Ok(json!({
+        "source": file_name(&Path::new(&source)),
+        "output": file_name(&Path::new(&delivered)),
+        "width": width,
+        "height": height,
+        "pictures": report.frames.len(),
+        "target": {
+            "psnr_db": target.psnr_db,
+            "ssim": target.ssim,
+            "banding": target.banding,
+            "distortion": target.distortion,
+        },
+        "verdict": if verdict.meets { "meets" } else { "shortfall" },
+        "shortfalls": verdict
+            .shortfalls
+            .iter()
+            .map(|shortfall| shortfall.name())
+            .collect::<Vec<&'static str>>(),
+        "quality": crate::quality_guard::quality(&measurement),
+        "measurement": {
+            "psnr_db": measurement.psnr_db,
+            "ssim": measurement.ssim,
+            "banding": measurement.banding,
+            "distortion": measurement.distortion,
+        },
+        "receipt": receipt,
+        "report": {
+            "worst_psnr_db": report.worst_psnr_db,
+            "psnr_p01_db": report.psnr_p01_db,
+            "worst_ssim": report.worst_ssim,
+            "ssim_p01": report.ssim_p01,
+            "blocking_growth": report.blocking_growth,
+            "grain_retention": report.grain_retention,
+            "worst_banding": report.worst_banding,
+            "banding_p99": report.banding_p99,
+            "worst_perceptual": report.worst_perceptual,
+            "perceptual_p01": report.perceptual_p01,
+        },
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // the learned recipe history
 // ---------------------------------------------------------------------------
@@ -1555,61 +1659,173 @@ pub fn quality_guard(a: &[String]) -> R<String> {
 /// class settled on. `--recipe-history --warm-start SOURCE FILE` answers with
 /// the recipe a new job on that source should start from, what grounded it
 /// and how far the source sits from the nearest recorded job.
+///
+/// `--recipe-history --undo FILE` puts the last recorded change back,
+/// `--recipe-history --redo FILE` takes a put-back change away again,
+/// `--recipe-history --reset FILE` clears the history and leaves it in the
+/// ledger, and `--recipe-history --ledger FILE` answers with how many changes
+/// can be walked back and forwards. Every shape that changes the history
+/// saves it, so the ledger survives the process that wrote it.
 pub fn recipe_history(a: &[String]) -> R<String> {
-    // The command reads a history file, and warms a job on a source when it
-    // is asked to. The two shapes are told apart by their arguments, so a
-    // shape that is not one of them is named rather than guessed at.
-    let (source, path) = match a.len() {
-        1 => (None, PathBuf::from(&a[0])),
-        3 if a[0] == "--warm-start" => (
-            Some(PathBuf::from(&a[1])),
-            PathBuf::from(&a[2]),
-        ),
+    // The command reads a history file, warms a job on a source when it is
+    // asked to, and walks the ledger when it is asked to. The shapes are told
+    // apart by their arguments, so a shape that is not one of them is named
+    // rather than guessed at.
+    let shape = match a.len() {
+        1 => HistoryShape::Inspect(PathBuf::from(&a[0])),
+        3 if a[0] == "--warm-start" => {
+            HistoryShape::WarmStart(PathBuf::from(&a[1]), PathBuf::from(&a[2]))
+        }
+        2 if a[0] == "--undo" => HistoryShape::Undo(PathBuf::from(&a[1])),
+        2 if a[0] == "--redo" => HistoryShape::Redo(PathBuf::from(&a[1])),
+        2 if a[0] == "--reset" => HistoryShape::Reset(PathBuf::from(&a[1])),
+        2 if a[0] == "--ledger" => HistoryShape::Ledger(PathBuf::from(&a[1])),
         _ => {
             return Err(
-                "--recipe-history FILE | --recipe-history --warm-start SOURCE FILE".into(),
+                "--recipe-history FILE | --recipe-history --warm-start SOURCE FILE | \
+                 --recipe-history --undo FILE | --recipe-history --redo FILE | \
+                 --recipe-history --reset FILE | --recipe-history --ledger FILE"
+                    .into(),
             )
         }
     };
-    let warm_start = source.is_some();
-    let history = crate::recipe_history::RecipeHistory::load(&path)?;
-    if !warm_start {
-        let report = history.inspect();
-        return Ok(json!({
-            "file": file_name(&path),
-            "records": report.record_count,
-            "classes": report.class_count,
-            "baseline": recipe_json(&report.baseline),
-            "class_list": report
-                .classes
-                .iter()
-                .map(|class| json!({
-                    "anchor": class.anchor,
-                    "default": recipe_json(&class.default),
-                    "observations": class.observation_count,
-                    "agreeing": class.agreeing_observations,
-                    "shifted": class.shifted,
-                }))
-                .collect::<Vec<Value>>(),
-        })
-        .to_string());
+    let path = match &shape {
+        HistoryShape::Inspect(path)
+        | HistoryShape::Undo(path)
+        | HistoryShape::Redo(path)
+        | HistoryShape::Reset(path)
+        | HistoryShape::Ledger(path) => path.clone(),
+        HistoryShape::WarmStart(_, path) => path.clone(),
+    };
+    let mut history = crate::recipe_history::RecipeHistory::load(&path)?;
+    let depth = runtime_settings()?
+        .get_int("recipe.ledger_depth")
+        .map_err(|e| format!("recipe.ledger_depth: {e}"))?;
+    history.set_ledger_depth(if depth > 0 { depth as usize } else { 32 });
+    match shape {
+        HistoryShape::Inspect(_) => {
+            let report = history.inspect();
+            return Ok(json!({
+                "file": file_name(&path),
+                "records": report.record_count,
+                "classes": report.class_count,
+                "can_undo": history.can_undo(),
+                "can_redo": history.can_redo(),
+                "ledger": ledger_json(&history.ledger_report()),
+                "baseline": recipe_json(&report.baseline),
+                "record_list": history
+                    .records()
+                    .iter()
+                    .map(|record| json!({
+                        "fingerprint": record.fingerprint,
+                        "parameters": recipe_json(&record.parameters),
+                        "quality_delta": record.quality_delta,
+                    }))
+                    .collect::<Vec<Value>>(),
+                "class_list": report
+                    .classes
+                    .iter()
+                    .map(|class| json!({
+                        "anchor": class.anchor,
+                        "default": recipe_json(&class.default),
+                        "observations": class.observation_count,
+                        "agreeing": class.agreeing_observations,
+                        "shifted": class.shifted,
+                    }))
+                    .collect::<Vec<Value>>(),
+            })
+            .to_string());
+        }
+        HistoryShape::Ledger(_) => {
+            return Ok(json!({
+                "file": file_name(&path),
+                "ledger": ledger_json(&history.ledger_report()),
+            })
+            .to_string());
+        }
+        HistoryShape::Undo(_) => {
+            let moved = history.undo()?;
+            history.save(&path)?;
+            return Ok(moved_json(&path, &moved, &history.ledger_report()).to_string());
+        }
+        HistoryShape::Redo(_) => {
+            let moved = history.redo()?;
+            history.save(&path)?;
+            return Ok(moved_json(&path, &moved, &history.ledger_report()).to_string());
+        }
+        HistoryShape::Reset(_) => {
+            history.reset();
+            history.save(&path)?;
+            let report = history.inspect();
+            let moved = crate::recipe_history::LedgerMove {
+                undone: true,
+                records: report.record_count,
+                classes: report.class_count,
+                undoable: history.ledger_report().undoable,
+                redoable: history.ledger_report().redoable,
+            };
+            return Ok(moved_json(&path, &moved, &history.ledger_report()).to_string());
+        }
+        HistoryShape::WarmStart(source, _) => {
+            let bytes = read_whole_file(&source)?;
+            let fingerprint = crate::recipe_history::source_fingerprint(&bytes);
+            let warm = history.warm_start(fingerprint);
+            return Ok(json!({
+                "file": file_name(&path),
+                "source": file_name(&source),
+                "fingerprint": fingerprint,
+                "recipe": recipe_json(&warm.recipe),
+                "basis": warm_basis_name(warm.basis),
+                "nearest_distance": warm.nearest_distance,
+                "class_anchor": warm.class_anchor,
+                "supporting_records": warm.supporting_records,
+                "grounding": history.grounded_context(fingerprint),
+            })
+            .to_string());
+        }
     }
-    let source = source.ok_or("--recipe-history --warm-start SOURCE FILE".to_string())?;
-    let bytes = read_whole_file(&source)?;
-    let fingerprint = crate::recipe_history::source_fingerprint(&bytes);
-    let warm = history.warm_start(fingerprint);
-    Ok(json!({
-        "file": file_name(&path),
-        "source": file_name(&source),
-        "fingerprint": fingerprint,
-        "recipe": recipe_json(&warm.recipe),
-        "basis": warm_basis_name(warm.basis),
-        "nearest_distance": warm.nearest_distance,
-        "class_anchor": warm.class_anchor,
-        "supporting_records": warm.supporting_records,
-        "grounding": history.grounded_context(fingerprint),
+}
+
+/// The shape one `--recipe-history` invocation asks for.
+enum HistoryShape {
+    /// Report what the history holds.
+    Inspect(PathBuf),
+    /// Report the recipe a new job on a source should start from.
+    WarmStart(PathBuf, PathBuf),
+    /// Put the last recorded change back.
+    Undo(PathBuf),
+    /// Take a put-back change away again.
+    Redo(PathBuf),
+    /// Clear the history and leave it in the ledger.
+    Reset(PathBuf),
+    /// Report how many changes can be walked back and forwards.
+    Ledger(PathBuf),
+}
+
+/// The ledger as JSON.
+fn ledger_json(report: &crate::recipe_history::LedgerReport) -> Value {
+    json!({
+        "depth": report.depth,
+        "undoable": report.undoable,
+        "redoable": report.redoable,
     })
-    .to_string())
+}
+
+/// What one step of the ledger did, and what the history holds afterwards.
+fn moved_json(
+    path: &Path,
+    moved: &crate::recipe_history::LedgerMove,
+    ledger: &crate::recipe_history::LedgerReport,
+) -> Value {
+    json!({
+        "file": file_name(path),
+        "moved": {
+            "undone": moved.undone,
+            "records": moved.records,
+            "classes": moved.classes,
+        },
+        "ledger": ledger_json(ledger),
+    })
 }
 
 /// A recipe as the answer of a command line entry.
@@ -1651,11 +1867,28 @@ mod tests {
         PgcSpec, VtsSpec,
     };
     use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+    use crate::settings_registry::SettingValue;
     use sha2::{Digest, Sha256};
 
     /// A private directory for one test's files.
     fn scratch(tag: &str) -> PathBuf {
         crate::media_pipeline::scratch_dir("engine-cli", tag)
+    }
+
+    /// A private data folder for one test that reads settings.
+    ///
+    /// The quality guard and the recipe history read their standard from the
+    /// settings store, so a test of either holds the process environment lock
+    /// and points the store at an empty folder: the product defaults are then
+    /// the only standard, and a folder left over from another build of the
+    /// product cannot change the answer.
+    fn isolated(tag: &str) -> (
+        std::sync::MutexGuard<'static, ()>,
+        crate::overrides::TestDataDir,
+    ) {
+        let lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new(tag);
+        (lock, dir)
     }
 
     /// The answer of a command as parsed JSON.
@@ -2619,6 +2852,7 @@ mod tests {
 
     #[test]
     fn the_quality_guard_measures_a_delivery_against_its_source() {
+        let (_env, _store) = isolated("quality-guard-settings");
         let dir = scratch("quality-guard");
         let clip = scene_clip(&dir);
         let delivered = dir.join("delivered.mp4");
@@ -2660,6 +2894,7 @@ mod tests {
 
     #[test]
     fn the_recipe_history_warms_a_job_from_what_the_product_has_learned() {
+        let (_env, _store) = isolated("recipe-history-settings");
         let dir = scratch("recipe-history");
         let clip = scene_clip(&dir);
         let history = dir.join("history.json");
@@ -2694,6 +2929,226 @@ mod tests {
             recipe_history(&[text(&clip), text(&history), text(&history)]),
             "--recipe-history",
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_recipe_history_entry_walks_the_ledger_across_calls() {
+        let (_env, _store) = isolated("recipe-history-ledger");
+        let dir = scratch("recipe-history-ledger");
+        let history = dir.join("history.json");
+        let clip = scene_clip(&dir);
+        let bytes = std::fs::read(&clip).expect("the clip is read");
+        let fingerprint = crate::recipe_history::source_fingerprint(&bytes);
+
+        // The store holds the ledger depth, and every surface reads it from
+        // there: the record below is made on a two-step ledger.
+        let mut settings = runtime_settings().expect("the default store loads");
+        settings
+            .set_user("recipe.ledger_depth", SettingValue::Int(2))
+            .expect("the depth is accepted");
+        save_settings_store(&settings, &crate::queue::home()).expect("the store is saved");
+
+        // The record is made through the operation entry, the same one the
+        // panel and the service speak.
+        let record = operation(
+            "recipe_history",
+            &json!({
+                "action": "record",
+                "history": text(&history),
+                "fingerprint": fingerprint,
+                "quality_delta": 0.02,
+                "denoise": 0.70,
+            })
+            .to_string(),
+        )
+        .expect("the record is made");
+        assert_eq!(record["records"], json!(1));
+        assert_eq!(record["can_undo"], json!(true));
+        assert_eq!(record["can_redo"], json!(false));
+
+        // The command line puts the change back and takes it away again, and
+        // every shape that walks the ledger saves the file it walked.
+        let undone = ok(recipe_history(&["--undo".to_string(), text(&history)]));
+        assert_eq!(undone["moved"]["undone"], json!(true));
+        assert_eq!(undone["moved"]["records"], json!(0));
+        assert_eq!(undone["ledger"]["undoable"], json!(0));
+        assert_eq!(undone["ledger"]["redoable"], json!(1));
+
+        let redone = ok(recipe_history(&["--redo".to_string(), text(&history)]));
+        assert_eq!(redone["moved"]["records"], json!(1));
+        assert_eq!(redone["ledger"]["undoable"], json!(1));
+        assert_eq!(redone["ledger"]["redoable"], json!(0));
+
+        // The ledger answers with the configured depth and the walk state.
+        let ledger = ok(recipe_history(&["--ledger".to_string(), text(&history)]));
+        assert_eq!(ledger["ledger"]["depth"], json!(2));
+        assert_eq!(ledger["ledger"]["undoable"], json!(1));
+        assert_eq!(ledger["ledger"]["redoable"], json!(0));
+
+        // The inspection answers with the record itself and the walk state.
+        let inspected = ok(recipe_history(&[text(&history)]));
+        assert_eq!(inspected["records"], json!(1));
+        assert_eq!(inspected["can_undo"], json!(true));
+        assert_eq!(inspected["can_redo"], json!(false));
+        assert_eq!(
+            inspected["record_list"][0]["fingerprint"],
+            json!(fingerprint)
+        );
+
+        // The reset clears the history and leaves it in the ledger.
+        let reset = ok(recipe_history(&["--reset".to_string(), text(&history)]));
+        assert_eq!(reset["moved"]["undone"], json!(true));
+        assert_eq!(reset["moved"]["records"], json!(0));
+        assert_eq!(reset["ledger"]["undoable"], json!(2));
+
+        // A fresh load of the saved file sees the same cleared history with
+        // the clear still walkable: the ledger outlives the process.
+        let reloaded =
+            crate::recipe_history::RecipeHistory::load(&history).expect("the saved file loads");
+        assert!(reloaded.records().is_empty());
+        assert!(reloaded.can_undo());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_quality_guard_entry_reads_the_floors_from_the_store() {
+        let (_env, _store) = isolated("quality-guard-entry");
+        let dir = scratch("quality-guard-entry");
+        let clip = scene_clip(&dir);
+        let delivered = dir.join("delivered.mp4");
+        let mut progress = |_fraction: f32| Ok(());
+        let mut request = crate::media_pipeline::EncodeRequest {
+            source: &clip,
+            output: &delivered,
+            height: 0,
+            bitrate_kbps: 600,
+            tags: crate::media_pipeline::MediaTags::default(),
+            chapters: Vec::new(),
+            cleanup: crate::media_pipeline::cleanup::Cleanup::default(),
+            target: None,
+            neural: None,
+            deinterlace: None,
+            resampler: crate::media_pipeline::scale::Resampler::Bicubic,
+            frame_rate: None,
+            detail: false,
+            grain: None,
+            audio_stream: None,
+            audio_out: None,
+            pad: None,
+            progress: &mut progress,
+        };
+        crate::media_pipeline::encode(&mut request).expect("the delivery is encoded");
+
+        // The store holds a psnr floor the delivery cannot reach, and the
+        // operation entry answers with the judgement the store holds.
+        let mut settings = runtime_settings().expect("the default store loads");
+        settings
+            .set_user("quality.psnr_floor", SettingValue::Float(99.0))
+            .expect("the floor is accepted");
+        save_settings_store(&settings, &crate::queue::home()).expect("the store is saved");
+
+        let answer = operation(
+            "quality_guard",
+            &json!({"source": text(&clip), "output": text(&delivered)}).to_string(),
+        )
+        .expect("the operation runs");
+        assert_eq!(answer["target"]["psnr_db"], json!(99.0));
+        assert_eq!(answer["verdict"], json!("shortfall"));
+        assert!(answer["shortfalls"]
+            .as_array()
+            .expect("the shortfalls are a list")
+            .iter()
+            .any(|shortfall| shortfall == "psnr"));
+        assert!(answer["receipt"]
+            .as_str()
+            .expect("the receipt is a line")
+            .contains("falls short"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_output_audit_entry_verifies_the_presented_digest() {
+        let (_env, _store) = isolated("output-audit-entry");
+        let dir = scratch("output-audit-entry");
+        let clip = scene_clip(&dir);
+        let delivered = dir.join("delivered.mp4");
+        let mut progress = |_fraction: f32| Ok(());
+        let mut request = crate::media_pipeline::EncodeRequest {
+            source: &clip,
+            output: &delivered,
+            height: 0,
+            bitrate_kbps: 600,
+            tags: crate::media_pipeline::MediaTags::default(),
+            chapters: Vec::new(),
+            cleanup: crate::media_pipeline::cleanup::Cleanup::default(),
+            target: None,
+            neural: None,
+            deinterlace: None,
+            resampler: crate::media_pipeline::scale::Resampler::Bicubic,
+            frame_rate: None,
+            detail: false,
+            grain: None,
+            audio_stream: None,
+            audio_out: None,
+            pad: None,
+            progress: &mut progress,
+        };
+        crate::media_pipeline::encode(&mut request).expect("the delivery is encoded");
+
+        // The audit answers with the receipt of the file as it stands, and
+        // with no digest presented it answers no comparison.
+        let answer = operation("output_audit", &json!({"source": text(&delivered)}).to_string())
+            .expect("the audit runs");
+        assert_eq!(answer["container"], json!("mp4"));
+        assert!(answer["digest"].as_str().is_some());
+        assert!(answer["digest_matches"].is_null());
+        assert!(answer["clean"].is_boolean());
+
+        // The presented digest that matches the bytes on disk is confirmed.
+        let digest = answer["digest"].as_str().expect("the digest").to_string();
+        let answer = operation(
+            "output_audit",
+            &json!({"source": text(&delivered), "digest": digest}).to_string(),
+        )
+        .expect("the audit runs");
+        assert_eq!(answer["digest_matches"], json!(true));
+
+        // A presented digest that does not match is a finding: the receipt
+        // never stands in for the bytes it claims to describe.
+        let mismatch = format!("SHA256={}", "0".repeat(64));
+        let answer = operation(
+            "output_audit",
+            &json!({"source": text(&delivered), "digest": mismatch}).to_string(),
+        )
+        .expect("the audit runs");
+        assert_eq!(answer["digest_matches"], json!(false));
+        assert_eq!(answer["clean"], json!(false));
+        assert!(answer["findings"]
+            .as_array()
+            .expect("the findings are a list")
+            .iter()
+            .any(|finding| finding.as_str().is_some_and(|text| {
+                text.contains("does not match the bytes on disk")
+            })));
+
+        // With the strictness switch held, the mismatching output refuses and
+        // the file as it stands passes.
+        let mut settings = runtime_settings().expect("the default store loads");
+        settings
+            .set_user("audit.require_clean", SettingValue::Bool(true))
+            .expect("the switch is accepted");
+        save_settings_store(&settings, &crate::queue::home()).expect("the store is saved");
+        assert!(operation(
+            "output_audit",
+            &json!({"source": text(&delivered), "digest": mismatch}).to_string()
+        )
+        .is_err());
+        operation("output_audit", &json!({"source": text(&delivered)}).to_string())
+            .expect("the file as it stands passes");
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }
@@ -2779,6 +3234,31 @@ fn remove_unified_overrides(document: &mut Value) {
     if let Some(saved) = document.get_mut("overrides").and_then(Value::as_object_mut) {
         for key in UNIFIED_KEYS { saved.remove(key); }
     }
+}
+
+/// Whether an output that carries findings refuses the output audit.
+///
+/// The switch is read here so the command line, the service and the panel
+/// answer the same way about the same file.
+pub fn audit_require_clean() -> R<bool> {
+    runtime_settings()?
+        .get_bool("audit.require_clean")
+        .map_err(|e| format!("audit.require_clean: {e}"))
+}
+
+/// How many recipe changes the ledger keeps.
+///
+/// The number is read here so the command line, the service and the panel
+/// keep the same number of changes for the same library.
+pub fn recipe_ledger_depth() -> R<usize> {
+    let depth = runtime_settings()?
+        .get_int("recipe.ledger_depth")
+        .map_err(|e| format!("recipe.ledger_depth: {e}"))?;
+    Ok(if depth > 0 {
+        depth as usize
+    } else {
+        crate::recipe_history::LEDGER_DEPTH
+    })
 }
 
 pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
@@ -3024,6 +3504,11 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
         "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
+        "quality_guard" => quality_guard_operation(&x),
+        "output_audit" => crate::output_audit::operation(&x, audit_require_clean()?),
+        "recipe_history" => {
+            crate::recipe_history::operation(&x, recipe_ledger_depth()?)
+        }
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

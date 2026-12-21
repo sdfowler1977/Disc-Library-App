@@ -657,3 +657,92 @@ fn grounded_context_is_deterministic_numeric_and_grounded() {
     run_job(&mut history, ANCHOR_A + 2, truth_a1(), 0.16);
     assert_ne!(context, history.grounded_context(ANCHOR_A + 1));
 }
+
+/// The operation entry — the one the panel and the service speak — records a
+/// confirmed change, puts it back, takes it away again, and every shape saves
+/// the file it walked: a fresh load of that file sees the same state.
+#[test]
+fn the_operation_entry_records_walks_back_and_persists() {
+    let temp = TempDir::new("operation");
+    let file = temp.file("history.json");
+    let text = file.to_str().expect("the path is text");
+
+    let record = serde_json::json!({
+        "action": "record",
+        "history": text,
+        "fingerprint": ANCHOR_A,
+        "quality_delta": 0.02,
+        "denoise": 0.70,
+    });
+    let receipt = recipe_history::operation(&record, recipe_history::LEDGER_DEPTH)
+        .expect("the record is made");
+    assert_eq!(receipt["records"], serde_json::json!(1));
+    assert_eq!(receipt["can_undo"], serde_json::json!(true));
+    assert_eq!(receipt["can_redo"], serde_json::json!(false));
+    assert!(receipt["recorded"]["class_created"]
+        .as_bool()
+        .expect("the class answer is a boolean"));
+
+    let undo = serde_json::json!({"action": "undo", "history": text});
+    let receipt = recipe_history::operation(&undo, recipe_history::LEDGER_DEPTH)
+        .expect("the change is put back");
+    assert_eq!(receipt["moved"]["undone"], serde_json::json!(true));
+    assert_eq!(receipt["records"], serde_json::json!(0));
+    assert_eq!(receipt["can_undo"], serde_json::json!(false));
+    assert_eq!(receipt["can_redo"], serde_json::json!(true));
+
+    let redo = serde_json::json!({"action": "redo", "history": text});
+    let receipt = recipe_history::operation(&redo, recipe_history::LEDGER_DEPTH)
+        .expect("the change is taken away again");
+    assert_eq!(receipt["moved"]["undone"], serde_json::json!(false));
+    assert_eq!(receipt["records"], serde_json::json!(1));
+    assert_eq!(receipt["can_undo"], serde_json::json!(true));
+    assert_eq!(receipt["can_redo"], serde_json::json!(false));
+
+    // A history loaded from the file carries the same state: every shape
+    // saved the file it walked.
+    let reloaded = RecipeHistory::load(&file).expect("the saved file loads");
+    assert_eq!(reloaded.records().len(), 1);
+    assert!(reloaded.can_undo());
+    assert!(!reloaded.can_redo());
+
+    // An action that is not one of the product's is named, not guessed at.
+    let unknown = serde_json::json!({"action": "shred", "history": text});
+    let refused = recipe_history::operation(&unknown, recipe_history::LEDGER_DEPTH)
+        .expect_err("the unknown action is refused");
+    assert!(refused.contains("shred"), "the refusal names the action");
+}
+
+/// The ledger keeps the configured number of steps: three records on a
+/// two-step ledger leave the oldest step behind, and only the two newest
+/// changes can be walked back.
+#[test]
+fn the_ledger_keeps_only_the_configured_number_of_steps() {
+    let temp = TempDir::new("ledger-depth");
+    let file = temp.file("history.json");
+    let text = file.to_str().expect("the path is text");
+
+    for fingerprint in [ANCHOR_A, ANCHOR_B, FAR_C] {
+        let record = serde_json::json!({
+            "action": "record",
+            "history": text,
+            "fingerprint": fingerprint,
+            "quality_delta": 0.01,
+        });
+        recipe_history::operation(&record, 2).expect("the record is made");
+    }
+
+    let ledger = serde_json::json!({"action": "ledger", "history": text});
+    let receipt = recipe_history::operation(&ledger, 2).expect("the ledger answers");
+    assert_eq!(receipt["ledger"]["depth"], serde_json::json!(2));
+    assert_eq!(receipt["ledger"]["undoable"], serde_json::json!(2));
+    assert_eq!(receipt["ledger"]["redoable"], serde_json::json!(0));
+
+    let undo = serde_json::json!({"action": "undo", "history": text});
+    recipe_history::operation(&undo, 2).expect("the first put-back");
+    recipe_history::operation(&undo, 2).expect("the second put-back");
+    assert!(
+        recipe_history::operation(&undo, 2).is_err(),
+        "the oldest change left the ledger and cannot be put back"
+    );
+}

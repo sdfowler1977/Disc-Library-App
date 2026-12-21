@@ -44,6 +44,7 @@
 //! program anywhere in the loop.
 
 use std::cmp::Ordering;
+use std::fmt;
 
 /// The rate multiplier the guard never takes below, even when the measured
 /// shortfall is tiny and the rate-distortion law would propose a smaller
@@ -186,6 +187,36 @@ impl Target {
             banding,
             distortion,
         })
+    }
+}
+
+/// The four numbers as one readable line, so a receipt names what it
+/// measured and what it wanted without repeating the shape of the pair.
+fn four_numbers(psnr_db: f64, ssim: f64, banding: f64, distortion: f64) -> String {
+    format!(
+        "{psnr_db:.1} dB, structural similarity {ssim:.2}, banding {banding:.2}, distortion {distortion:.2}"
+    )
+}
+
+impl fmt::Display for Measurement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&four_numbers(
+            self.psnr_db,
+            self.ssim,
+            self.banding,
+            self.distortion,
+        ))
+    }
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&four_numbers(
+            self.psnr_db,
+            self.ssim,
+            self.banding,
+            self.distortion,
+        ))
     }
 }
 
@@ -954,4 +985,32 @@ pub fn adopt(candidate: &Candidate, incumbent: &Candidate) -> Adoption {
             reason: "equal quality and not faster",
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// the floors a delivery is judged against
+// ---------------------------------------------------------------------------
+
+/// The four floors a delivered picture is measured against, read from the
+/// settings registry.
+///
+/// The command line, the service and the panel all read these same four
+/// floors, so one delivery receives one judgement wherever it is asked
+/// for. A floor the registry refuses is refused here rather than replaced
+/// with a built-in number.
+pub fn target_from(
+    settings: &crate::settings_registry::SettingsRegistry,
+) -> Result<Target, String> {
+    let floor = |key: &str| {
+        settings
+            .get_float(key)
+            .map_err(|e| format!("{key}: {e}"))
+    };
+    Ok(Target::new(
+        floor("quality.psnr_floor")?,
+        floor("quality.ssim_floor")?,
+        floor("quality.banding_ceiling")?,
+        floor("quality.distortion_ceiling")?,
+    )?)
 }

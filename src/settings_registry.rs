@@ -2415,6 +2415,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
     ),
+    (
+        "quality_guard",
+        "Quality guard (delivered picture measured against its source)",
+        r#"{}"#,
+    ),
+    (
+        "output_audit",
+        "Output audit (container and stream integrity of a finished file)",
+        r#"{}"#,
+    ),
+    (
+        "recipe_history",
+        "Recipe history (record, undo, redo, reset, inspect, ledger)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -2498,6 +2513,76 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(256),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    // The four floors the quality guard measures a delivered picture
+    // against. They are settings rather than constants so that a library
+    // with a different delivery standard sets its own standard once and
+    // every surface - the command line, the service and the panel - judges
+    // by it.
+    for (key, label, value, unit) in [
+        (
+            "quality.psnr_floor",
+            "Quality guard peak signal to noise floor",
+            38.0,
+            Unit::Decibels,
+        ),
+        (
+            "quality.ssim_floor",
+            "Quality guard structural similarity floor",
+            0.9,
+            Unit::Fraction,
+        ),
+        (
+            "quality.banding_ceiling",
+            "Quality guard banding ceiling",
+            0.25,
+            Unit::Fraction,
+        ),
+        (
+            "quality.distortion_ceiling",
+            "Quality guard perceptual distortion ceiling",
+            0.35,
+            Unit::Fraction,
+        ),
+    ] {
+        let rule = match unit {
+            Unit::Decibels => Rule::NonNegative,
+            _ => Rule::Fraction,
+        };
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Float,
+            unit,
+            SettingValue::Float(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    // Whether an output that carries findings refuses the audit or reports
+    // them, and how many recipe changes the ledger keeps.
+    entries.push(descriptor(
+        "audit.require_clean",
+        "Output audit refuses an output that carries findings",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    // The default is the number of ledger steps recipe_history keeps when
+    // nothing says otherwise; a test holds the two together.
+    entries.push(descriptor(
+        "recipe.ledger_depth",
+        "Recipe history ledger depth",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(32),
         Rule::Positive,
         BOTH_MODES,
         1,
