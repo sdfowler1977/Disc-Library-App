@@ -34,8 +34,6 @@ use std::{
 use crate::accel_kernels::{
     self, ComputeGraph, EngineCapability, GraphBinding, GraphStage, KernelKind,
 };
-use crate::media_pipeline::compute::ComputeTopology;
-use crate::media_pipeline::types::MemoryPolicy;
 use crate::memory_budget;
 use crate::npu_scheduler::{
     self, ComputeRequest, Engine, QuantizationDescriptor, Scheduler, Skipped, TensorShape,
@@ -275,22 +273,18 @@ pub struct SrTopology {
 }
 
 impl SrTopology {
-    /// Discover the topology. The core count comes from the scheduler, and
-    /// the memory ceiling from the same policy the rest of the product
-    /// runs under, so the engine never plans more work than the machine
-    /// may hold.
-    ///
-    /// The machine does not change under a running engine, so the answer
-    /// is kept: a frame may ask for the topology several times.
+    /// Discover the topology. The core count comes from the host, and the
+    /// memory ceiling follows the active shared R16 budget policy, so
+    /// switching between Standard, Performance, and YOLO updates worker
+    /// admission dynamically.
     pub fn discover() -> Self {
-        static TOPOLOGY: std::sync::OnceLock<SrTopology> = std::sync::OnceLock::new();
-        *TOPOLOGY.get_or_init(|| {
-            let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-            Self {
-                cores: topology.cpu_cores.max(1),
-                memory_ceiling_bytes: topology.memory.resident_ceiling_bytes,
-            }
-        })
+        static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let cores = *CORES.get_or_init(memory_budget::host_cpu_cores);
+        let policy = memory_budget::shared_policy();
+        Self {
+            cores,
+            memory_ceiling_bytes: policy.system_ceiling(),
+        }
     }
 
     /// The number of workers for `items` independent jobs that each hold
@@ -2775,6 +2769,48 @@ mod tests {
         assert_eq!(tiny.workers(64, 4096), 1);
         // The machine itself reports at least one core.
         assert!(SrTopology::discover().cores >= 1);
+    }
+
+    #[test]
+    fn sr_topology_discover_tracks_shared_budget_and_yolo_lifts_worker_cap() {
+        let _lock = crate::overrides::test_env_lock();
+        let saved = memory_budget::shared_config();
+        struct Restore(memory_budget::BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(saved);
+
+        // Tight 4 MiB ceiling in Standard throttles 2 MiB-per-worker jobs to at most 2 workers.
+        memory_budget::apply_shared_config(memory_budget::BudgetConfig {
+            mode: memory_budget::ResourceMode::Standard,
+            ceiling: memory_budget::Ceiling::Bytes(4 * 1024 * 1024),
+            reserve: None,
+        });
+        let std_topo = SrTopology::discover();
+        assert_eq!(std_topo.memory_ceiling_bytes, 4 * 1024 * 1024);
+        assert_eq!(std_topo.workers(64, 2 * 1024 * 1024), std_topo.cores.min(2));
+
+        // YOLO lifts the memory ceiling so all available CPU cores are used.
+        memory_budget::apply_shared_config(memory_budget::BudgetConfig {
+            mode: memory_budget::ResourceMode::Yolo,
+            ceiling: memory_budget::Ceiling::Bytes(4 * 1024 * 1024),
+            reserve: None,
+        });
+        let yolo_topo = SrTopology::discover();
+        assert_eq!(yolo_topo.memory_ceiling_bytes, memory_budget::UNBOUNDED_CEILING);
+        assert_eq!(yolo_topo.workers(64, 2 * 1024 * 1024), yolo_topo.cores.min(64));
+
+        // Switching back to Standard restores throttling.
+        memory_budget::apply_shared_config(memory_budget::BudgetConfig {
+            mode: memory_budget::ResourceMode::Standard,
+            ceiling: memory_budget::Ceiling::Bytes(4 * 1024 * 1024),
+            reserve: None,
+        });
+        let restored = SrTopology::discover();
+        assert_eq!(restored.workers(64, 2 * 1024 * 1024), restored.cores.min(2));
     }
 
     #[test]

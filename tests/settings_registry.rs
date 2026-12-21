@@ -1007,3 +1007,107 @@ fn encode_device_is_uncapped_and_validated_against_dynamic_discovery() {
         .is_err());
     assert_eq!(live_reg.get_text("enc.device").unwrap(), "auto");
 }
+
+#[test]
+fn memory_budget_yolo_persists_reloads_and_strictly_rejects_invalid_inputs() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(registry.get_text("memory_budget.mode").unwrap(), "standard");
+
+    // Persist and reload "yolo" through JSON document and disk file.
+    registry
+        .set_user("memory_budget.mode", SettingValue::Text("yolo".to_owned()))
+        .unwrap();
+    assert_eq!(registry.get_text("memory_budget.mode").unwrap(), "yolo");
+    let doc = registry.to_json_string();
+    let reloaded = SettingsRegistry::from_json(&doc).unwrap();
+    assert_eq!(reloaded.get_text("memory_budget.mode").unwrap(), "yolo");
+    assert_eq!(
+        reloaded.get_with_origin("memory_budget.mode").unwrap().1,
+        Origin::UserOverride
+    );
+
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("settings-registry-yolo-test");
+    let path = folder.join("studio.json");
+    registry.save_file(&path).unwrap();
+    let disk_reloaded = SettingsRegistry::load_file(&path).unwrap();
+    assert_eq!(disk_reloaded.get_text("memory_budget.mode").unwrap(), "yolo");
+    let _ = std::fs::remove_dir_all(&folder);
+
+    // Reject unknown modes via set_user, from_json, and rpc_dispatch.
+    for bad_mode in ["turbo", "warp", "max", "", "YOLO"] {
+        assert!(
+            registry
+                .set_user("memory_budget.mode", SettingValue::Text(bad_mode.to_owned()))
+                .is_err(),
+            "unknown mode {bad_mode:?} must be refused"
+        );
+        let bad_doc = json!({"overrides": {"memory_budget.mode": bad_mode}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&bad_doc).is_err(),
+            "from_json must refuse unknown mode {bad_mode:?}"
+        );
+    }
+
+    // Reject wrong JSON types for memory_budget.mode and memory_budget.ceiling_bytes.
+    for bad_json in [
+        r#"{"overrides": {"memory_budget.mode": 123}}"#,
+        r#"{"overrides": {"memory_budget.mode": true}}"#,
+        r#"{"overrides": {"memory_budget.mode": null}}"#,
+        r#"{"overrides": {"memory_budget.mode": ["yolo"]}}"#,
+        r#"{"overrides": {"memory_budget.mode": {"mode": "yolo"}}}"#,
+        r#"{"overrides": {"memory_budget.ceiling_bytes": "1024"}}"#,
+        r#"{"overrides": {"memory_budget.ceiling_bytes": true}}"#,
+        r#"{"overrides": {"memory_budget.ceiling_bytes": 1.5}}"#,
+    ] {
+        assert!(
+            SettingsRegistry::from_json(bad_json).is_err(),
+            "wrong JSON type must be refused: {bad_json}"
+        );
+    }
+
+    // Reject unknown top-level fields and unknown override keys in from_json.
+    for unknown_field_doc in [
+        r#"{"bogus_top_level": true, "overrides": {"memory_budget.mode": "yolo"}}"#,
+        r#"{"extra": 1}"#,
+        r#"{"overrides": {"memory_budget.unknown_key": "yolo"}}"#,
+    ] {
+        assert!(
+            SettingsRegistry::from_json(unknown_field_doc).is_err(),
+            "unknown field must be refused: {unknown_field_doc}"
+        );
+    }
+
+    // Dotted settings.set / settings.get over rpc_dispatch: accept yolo, reject invalid types & unknown fields.
+    let mut rpc_reg = SettingsRegistry::new();
+    let set_yolo: Value = serde_json::from_str(&rpc_dispatch(
+        &mut rpc_reg,
+        r#"{"method": "settings.set", "key": "memory_budget.mode", "value": "yolo"}"#,
+    ))
+    .unwrap();
+    assert_eq!(set_yolo["ok"], json!(true));
+    assert_eq!(set_yolo["result"]["value"], json!("yolo"));
+
+    let get_yolo: Value = serde_json::from_str(&rpc_dispatch(
+        &mut rpc_reg,
+        r#"{"method": "settings.get", "key": "memory_budget.mode"}"#,
+    ))
+    .unwrap();
+    assert_eq!(get_yolo["ok"], json!(true));
+    assert_eq!(get_yolo["result"]["value"], json!("yolo"));
+
+    for bad_rpc in [
+        r#"{"method": "settings.set", "key": "memory_budget.mode", "value": "turbo"}"#,
+        r#"{"method": "settings.set", "key": "memory_budget.mode", "value": 42}"#,
+        r#"{"method": "settings.set", "key": "memory_budget.mode", "value": true}"#,
+        r#"{"method": "settings.set", "key": "memory_budget.mode", "value": "yolo", "extra": 1}"#,
+        r#"{"method": "settings.get", "key": "memory_budget.mode", "extra": 1}"#,
+        r#"{"method": "settings.describe", "extra": 1}"#,
+    ] {
+        let resp: Value = serde_json::from_str(&rpc_dispatch(&mut rpc_reg, bad_rpc)).unwrap();
+        assert_eq!(resp["ok"], json!(false), "must refuse invalid RPC: {bad_rpc}");
+    }
+    // State remained intact ("yolo") after all rejected attempts.
+    assert_eq!(rpc_reg.get_text("memory_budget.mode").unwrap(), "yolo");
+}

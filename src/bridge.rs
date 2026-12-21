@@ -1342,7 +1342,9 @@ fn write_wave_movie(
         return Err("Available system memory cannot be measured for replay encoding".into());
     }
     let ceiling = policy.system_ceiling();
-    if (needed as u128)>u128::from(ceiling.min(capacity.system_available)) {
+    if !policy.mode.is_yolo()
+        && (needed as u128) > u128::from(ceiling.min(capacity.system_available))
+    {
         return Err(format!(
             "Replay canvas exceeds measured available memory or the {} memory budget ({needed} bytes needed, {} allowed)",
             policy.mode.label(),
@@ -1373,6 +1375,7 @@ fn write_wave_movie(
         match policy.mode {
             crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
             crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
+            crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
         },
         false,
     );
@@ -1564,6 +1567,14 @@ impl Studio {
             st.replay_config = config;
         }
         Ok(())
+    }
+
+    fn clear_replay_mode_override(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(st) = guard.as_mut() {
+            st.replay_resource_mode = None;
+            st.sync_replay_budget();
+        }
     }
 
     fn lock(&self) -> StudioGuard<'_> {
@@ -4709,7 +4720,7 @@ impl Desktop {
  tool("set_configuration","Change encoding preferences and product mode while the queue is idle. Output, sharing, pairing and disc automation stay under user control.","height?:n engine? bitrate?:normal|high|maximum cleanup?:off|balanced|grain hardware?:b device? capture_mode?:basic|professional"),
  tool("studio_set_mode","Set the global product mode (capture.mode = basic or professional), updating studio.json, workspace container defaults, and live studio configuration.","mode:basic|professional"),
  tool("settings_get","Read one registered studio.json setting with its value, origin, default, category and active product mode.","key"),
- tool("settings_set","Validate and persist one registered studio.json setting (including capture.mode, output.container, video.*, audio.*, nle.*, vhs.*, disc.*).","key value"),
+ tool("settings_set","Validate and persist one registered studio.json setting (including capture.mode, memory_budget.*, output.container, video.*, audio.*, nle.*, vhs.*, disc.*).","key value"),
  tool("discover_services","Browse DNS-SD peers for 3 seconds. Results are untrusted until paired.",""),
  tool("plan_dvd_restoration","Ask the local configured AI for a numeric DVD filter plan. measurements is a JSON object string with ordered p10,p50,p90 triples for YLOW,YAVG,YHIGH,UAVG,VAVG,SATAVG,YDIF. No video upload.","height:n wide:b cleanup:off|balanced|grain measurements"),
  tool("probe_worker","Negotiate capabilities with the paired worker now.",""),
@@ -4726,7 +4737,7 @@ impl Desktop {
  tool("audio_gain","Set one audio track's gain in finite decibels.","track:n gain_db"),
  tool("recover_recording","Inspect or recover an interrupted crash-safe Hybrid MP4 recording in place.","path recover?:b"),
  tool("encode_profile","Select the encode profile: the codec and the encoder preference the next capture records with.","codec:h264|hevc|av1 preference?:auto|software|hardware"),
- tool("replay_save","Save retained media as a clip. source_wav reads and packs a wave file when supplied; an empty replay cannot be saved. Width and height describe the clip canvas.","duration_seconds:n width?:n height?:n name? source_wav? resource_mode?:standard|performance"),
+ tool("replay_save","Save retained media as a clip. source_wav reads and packs a wave file when supplied; an empty replay cannot be saved. Width and height describe the clip canvas.","duration_seconds:n width?:n height?:n name? source_wav? resource_mode?:standard|performance|yolo"),
  tool("studio_export","Write the studio configuration - scenes, mixer, profile, ring and playbook list - to a file.",""),
  tool("playbook_run","Run a capture playbook by file name from the playbooks folder with optional variable overrides.","name vars? variables?"),
  tool("playbook_list","List capture playbooks from the playbooks folder with parsed titles and trigger counts.",""),
@@ -4744,6 +4755,10 @@ impl Desktop {
  tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize")
  ];
         for entry in &mut tools {
+            if entry["name"] == "settings_set" {
+                entry["inputSchema"]["properties"]["value"] =
+                    json!({"type": ["string", "integer", "number", "boolean"]});
+            }
             if entry["name"] == "scene_observe" {
                 let props = &mut entry["inputSchema"]["properties"];
                 props["audio_rms_dbfs_tenths"] = json!({"type":"integer"});
@@ -5015,7 +5030,18 @@ impl App for Desktop {
                 *self.changed.lock().unwrap() = Some(refreshed_cfg);
                 return Ok(result);
             }
-            return crate::engine_cli::operation(k, &input);
+            let out = crate::engine_cli::operation(k, &input)?;
+            if k == "memory_budget" {
+                if let Ok(req) = serde_json::from_str::<V>(&input) {
+                    if req.get("action").and_then(V::as_str) == Some("configure")
+                        && req.get("mode").is_some()
+                    {
+                        self.studio.clear_replay_mode_override();
+                    }
+                }
+                self.studio.refresh_settings()?;
+            }
+            return Ok(out);
         }
         if k.starts_with("studio_")
             || matches!(
@@ -5039,6 +5065,8 @@ impl App for Desktop {
                     | "set_mode"
                     | "settings_get"
                     | "settings_set"
+                    | "settings.get"
+                    | "settings.set"
                     | "recover_recording"
             )
         {
@@ -5062,6 +5090,9 @@ impl App for Desktop {
                     return Err("Settings unlock when all jobs finish or stop.".into());
                 }
                 let result = crate::engine_cli::settings_rpc(k, x)?;
+                if x.get("key").and_then(V::as_str) == Some("memory_budget.mode") {
+                    self.studio.clear_replay_mode_override();
+                }
                 if changing_encode_device {
                     if let Some(device) = result.get("value").and_then(V::as_str) {
                         let mut guard = self.cfg.lock().unwrap();
@@ -5162,19 +5193,20 @@ impl App for Desktop {
                     "category": crate::settings_registry::setting_category(desc.key),
                     "mode": reg.mode().key(),
                     "origin": format!("{origin:?}"),
+                    "default": desc.default.to_json(),
                     "value": val.to_json(),
                 }))
             }
             "settings_set" => {
                 let key = field(x, "key")?;
-                let raw_val = match x.get("value") {
-                    Some(V::String(s)) => s.clone(),
-                    Some(V::Bool(b)) => b.to_string(),
-                    Some(V::Number(n)) => n.to_string(),
-                    _ => return Err("Provide a string, boolean or numeric value".into()),
-                };
+                let raw_json = x
+                    .get("value")
+                    .ok_or_else(|| "Provide a value".to_owned())?;
                 if key == crate::settings_registry::MODE_KEY {
-                    let res = self.studio.set_mode(&raw_val)?;
+                    let mode_str = raw_json
+                        .as_str()
+                        .ok_or_else(|| format!("Setting '{key}' expects text"))?;
+                    let res = self.studio.set_mode(mode_str)?;
                     let refreshed = Config::load();
                     *self.cfg.lock().unwrap() = Some(refreshed.clone());
                     *self.changed.lock().unwrap() = Some(refreshed);
@@ -5193,41 +5225,77 @@ impl App for Desktop {
                 let desc = reg
                     .descriptor(key)
                     .ok_or_else(|| format!("Unknown setting key '{key}'"))?;
-                let parsed = match desc.kind {
-                    crate::settings_registry::ValueType::Bool => match raw_val.trim() {
-                        "true" | "1" | "on" | "yes" => crate::settings_registry::SettingValue::Bool(true),
-                        "false" | "0" | "off" | "no" => crate::settings_registry::SettingValue::Bool(false),
-                        _ => return Err(format!("Setting '{key}' expects true or false")),
-                    },
-                    crate::settings_registry::ValueType::Int => {
-                        let n = raw_val
-                            .trim()
-                            .parse::<i64>()
-                            .map_err(|_| format!("Setting '{key}' expects an integer"))?;
-                        crate::settings_registry::SettingValue::Int(n)
-                    }
-                    crate::settings_registry::ValueType::Float => {
-                        let f = raw_val
-                            .trim()
-                            .parse::<f64>()
-                            .map_err(|_| format!("Setting '{key}' expects a number"))?;
-                        if !f.is_finite() {
-                            return Err(format!("Setting '{key}' expects a finite number"));
-                        }
-                        crate::settings_registry::SettingValue::Float(f)
-                    }
-                    crate::settings_registry::ValueType::Text => {
-                        crate::settings_registry::SettingValue::Text(raw_val.clone())
+                let parsed = if k == "settings.set" {
+                    crate::settings_registry::SettingValue::from_json(raw_json, desc.kind)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    match desc.kind {
+                        crate::settings_registry::ValueType::Text => match raw_json {
+                            V::String(s) => {
+                                crate::settings_registry::SettingValue::Text(s.clone())
+                            }
+                            _ => return Err(format!("Setting '{key}' expects text")),
+                        },
+                        crate::settings_registry::ValueType::Bool => match raw_json {
+                            V::Bool(b) => crate::settings_registry::SettingValue::Bool(*b),
+                            V::String(s) => match s.trim() {
+                                "true" | "1" | "on" | "yes" => {
+                                    crate::settings_registry::SettingValue::Bool(true)
+                                }
+                                "false" | "0" | "off" | "no" => {
+                                    crate::settings_registry::SettingValue::Bool(false)
+                                }
+                                _ => {
+                                    return Err(format!("Setting '{key}' expects true or false"));
+                                }
+                            },
+                            _ => return Err(format!("Setting '{key}' expects true or false")),
+                        },
+                        crate::settings_registry::ValueType::Int => match raw_json {
+                            V::Number(n) => {
+                                let v = n.as_i64().ok_or_else(|| {
+                                    format!("Setting '{key}' expects an integer")
+                                })?;
+                                crate::settings_registry::SettingValue::Int(v)
+                            }
+                            V::String(s) => {
+                                let v = s.trim().parse::<i64>().map_err(|_| {
+                                    format!("Setting '{key}' expects an integer")
+                                })?;
+                                crate::settings_registry::SettingValue::Int(v)
+                            }
+                            _ => return Err(format!("Setting '{key}' expects an integer")),
+                        },
+                        crate::settings_registry::ValueType::Float => match raw_json {
+                            V::Number(n) => {
+                                let f = n
+                                    .as_f64()
+                                    .filter(|v| v.is_finite())
+                                    .ok_or_else(|| format!("Setting '{key}' expects a number"))?;
+                                crate::settings_registry::SettingValue::Float(f)
+                            }
+                            V::String(s) => {
+                                let f = s
+                                    .trim()
+                                    .parse::<f64>()
+                                    .ok()
+                                    .filter(|v| v.is_finite())
+                                    .ok_or_else(|| format!("Setting '{key}' expects a number"))?;
+                                crate::settings_registry::SettingValue::Float(f)
+                            }
+                            _ => return Err(format!("Setting '{key}' expects a number")),
+                        },
                     }
                 };
+                let raw_device = raw_json.as_str().unwrap_or("");
                 if changing_encode_device
-                    && !matches!(raw_val.as_str(), "cpu" | "auto")
-                    && crate::settings_registry::is_valid_compute_device_id(&raw_val)
+                    && !matches!(raw_device, "cpu" | "auto")
+                    && crate::settings_registry::is_valid_compute_device_id(raw_device)
                 {
-                    reg.set_compute_devices(crate::engine_cli::compute_device_inventory_for(&raw_val));
+                    reg.set_compute_devices(crate::engine_cli::compute_device_inventory_for(raw_device));
                 }
                 reg.set_user(key, parsed).map_err(|e| e.to_string())?;
-                let (applied, origin) = reg.get_with_origin(key).map_err(|e| e.to_string())?;
+                let (applied, _) = reg.get_with_origin(key).map_err(|e| e.to_string())?;
                 let encode_device = changing_encode_device
                     .then(|| applied.as_text())
                     .flatten();
@@ -5239,6 +5307,15 @@ impl App for Desktop {
                         *self.changed.lock().unwrap() = Some(cfg.clone());
                     }
                 }
+                if key == "memory_budget.mode" {
+                    crate::overrides::remove_cli_override("memory_budget_mode");
+                }
+                if key.starts_with("memory_budget.") {
+                    crate::engine_cli::sync_memory_budget_settings()?;
+                    if key == "memory_budget.mode" {
+                        self.studio.clear_replay_mode_override();
+                    }
+                }
                 self.studio.refresh_settings()?;
                 if matches!(key, "replay.retention_ms" | "replay.retention_seconds") {
                     let (retention_ms, _) = configured_replay_retention_ms(&reg)?;
@@ -5247,11 +5324,13 @@ impl App for Desktop {
                     let (budget_bytes, _) = configured_replay_budget_bytes(&reg)?;
                     self.studio.set_replay_budget_bytes(budget_bytes)?;
                 }
+                let refreshed = crate::engine_cli::runtime_settings()?;
+                let (applied, origin) = refreshed.get_with_origin(key).map_err(|e| e.to_string())?;
                 Ok(json!({
                     "key": key,
                     "value": applied.to_json(),
                     "origin": format!("{origin:?}"),
-                    "mode": reg.mode().key(),
+                    "mode": refreshed.mode().key(),
                 }))
             }
             "discover_services" => net::discover(),

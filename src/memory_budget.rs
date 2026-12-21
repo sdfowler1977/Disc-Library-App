@@ -1,4 +1,4 @@
-//! R16 memory budgets: Standard and Performance resource modes with
+//! R16 memory budgets: Standard, Performance, and YOLO resource modes with
 //! on-demand module loading.
 //!
 //! Standard mode is the default. It keeps the program's resident system
@@ -7,7 +7,12 @@
 //! resident system-memory ceiling, and larger systems scale to the same half.
 //! Performance mode is selected explicitly and raises the budgets toward the
 //! measured usable maximum while the reservation that keeps operating-system,
-//! driver, device and safety needs intact stays in place in both modes.
+//! driver, device and safety needs intact stays in place. YOLO mode is
+//! selected explicitly to lift all software memory, thread, queue,
+//! replay-ring, and I/O budget caps so conversion and processing max out all
+//! available CPU cores, GPU/NPU/media accelerators, RAM, and I/O bandwidth
+//! without artificial throttling or budget-ceiling refusals while preserving
+//! clean cancellation and truthful allocation-failure recovery.
 //!
 //! The resident system-memory ceiling is the user's to set. A configured
 //! ceiling is the budget, exactly: no other bound is layered on top of it.
@@ -34,11 +39,22 @@ use std::sync::{Mutex, OnceLock};
 /// was configured.
 pub const UNBOUNDED_CEILING: u64 = u64::MAX;
 /// The default reservation kept for operating-system, driver, device and
-/// safety needs. The reservation is intact in both modes.
+/// safety needs in Standard and Performance modes.
 pub const DEFAULT_RESERVE_BYTES: u64 = 2 << 30;
+/// The default delivery I/O chunk size in YOLO mode (16 MiB), lifting the
+/// 1 MiB Standard chunk cap for high-bandwidth transfers.
+pub const YOLO_DELIVERY_CHUNK_BYTES: usize = 16 << 20;
 
-/// The two R16 resource modes. These are memory-budget modes, independent of
-/// the Native and AI-assisted capability modes.
+/// Measured logical CPU core count available to this process.
+pub fn host_cpu_cores() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// The three R16 resource modes. These are resource-budget modes, independent
+/// of the Native and AI-assisted capability modes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ResourceMode {
     /// The default: residency stays within half of each measured capacity.
@@ -46,6 +62,10 @@ pub enum ResourceMode {
     Standard,
     /// Selected explicitly: budgets rise toward the measured usable maximum.
     Performance,
+    /// Selected explicitly: lifts all software memory, thread, queue,
+    /// replay-ring, and I/O budget caps while preserving clean cancellation
+    /// and truthful allocation-failure recovery.
+    Yolo,
 }
 
 impl ResourceMode {
@@ -56,6 +76,7 @@ impl ResourceMode {
         match name.trim().to_ascii_lowercase().as_str() {
             "standard" => Some(ResourceMode::Standard),
             "performance" => Some(ResourceMode::Performance),
+            "yolo" => Some(ResourceMode::Yolo),
             _ => None,
         }
     }
@@ -65,8 +86,60 @@ impl ResourceMode {
         match self {
             ResourceMode::Standard => "Standard",
             ResourceMode::Performance => "Performance",
+            ResourceMode::Yolo => "YOLO",
         }
     }
+
+    /// The canonical persisted setting key value.
+    pub fn key(self) -> &'static str {
+        match self {
+            ResourceMode::Standard => "standard",
+            ResourceMode::Performance => "performance",
+            ResourceMode::Yolo => "yolo",
+        }
+    }
+
+    /// True when YOLO mode is active and software budget caps are lifted.
+    pub fn is_yolo(self) -> bool {
+        matches!(self, ResourceMode::Yolo)
+    }
+
+    /// Relative permissiveness rank: Standard < Performance < YOLO.
+    pub fn rank(self) -> u8 {
+        match self {
+            ResourceMode::Standard => 0,
+            ResourceMode::Performance => 1,
+            ResourceMode::Yolo => 2,
+        }
+    }
+}
+
+/// Effective runtime sizing derived from the active [`BudgetPolicy`].
+///
+/// In Standard and Performance modes software budgets govern concurrency,
+/// queue admission, replay ring size, and I/O chunking. In YOLO mode all
+/// software caps are lifted so conversion and processing max out available
+/// CPU cores, accelerators, RAM, and I/O bandwidth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeLimits {
+    /// Active resource mode.
+    pub mode: ResourceMode,
+    /// Measured usable CPU cores on this host.
+    pub cpu_cores: usize,
+    /// Default parallel encode slot count when no explicit override is set.
+    pub parallel_encodes: usize,
+    /// Whether batch/dispatch queues apply a finite software memory ceiling.
+    pub queue_memory_capped: bool,
+    /// Effective rolling capture replay ring budget in bytes.
+    pub replay_ring_bytes: u64,
+    /// Default network/storage delivery chunk size in bytes.
+    pub io_chunk_bytes: usize,
+    /// Whether network delivery syncs after each chunk instead of once at the end.
+    pub io_sync_each_chunk: bool,
+    /// Whether accelerator dispatch budgets are uncapped.
+    pub accelerators_uncapped: bool,
+    /// Whether all software budget caps are lifted (YOLO mode).
+    pub software_caps_lifted: bool,
 }
 
 /// Where the resident system-memory ceiling in force comes from.
@@ -290,13 +363,18 @@ impl BudgetPolicy {
         self.ceiling.source()
     }
 
-    /// The resident system-memory ceiling for the active mode. A configured
-    /// ceiling is the budget, exactly. An automatic ceiling keeps residency
-    /// within half of the measured usable capacity, or raises it toward the
-    /// measured usable maximum in Performance mode while the reservation stays
-    /// intact. A host that cannot report its memory carries no ceiling rather
-    /// than an invented one.
+    /// The resident system-memory ceiling for the active mode. In YOLO mode
+    /// all software memory ceilings are lifted (`UNBOUNDED_CEILING`). In
+    /// Standard and Performance modes, a configured ceiling is the budget,
+    /// exactly; an automatic ceiling keeps residency within half of the
+    /// measured usable capacity in Standard or raises it toward the measured
+    /// usable maximum in Performance while the reservation stays intact. A
+    /// host that cannot report its memory carries no ceiling rather than an
+    /// invented one.
     pub fn system_ceiling(&self) -> u64 {
+        if self.mode.is_yolo() {
+            return UNBOUNDED_CEILING;
+        }
         match self.ceiling {
             Ceiling::Bytes(bytes) => bytes,
             Ceiling::Uncapped => UNBOUNDED_CEILING,
@@ -316,10 +394,25 @@ impl BudgetPolicy {
         self.system_ceiling() != UNBOUNDED_CEILING
     }
 
-    /// The capacity the policy governs. A configured ceiling becomes the
-    /// effective system total, so the reported total describes what the
-    /// program may hold; the available figure stays the host's raw reading.
+    /// Effective software memory reservation held back from budgets. YOLO mode
+    /// lifts the software reservation to zero while preserving the configured
+    /// reserve value if the user switches back to Standard or Performance.
+    pub fn effective_reserve(&self) -> u64 {
+        if self.mode.is_yolo() {
+            0
+        } else {
+            self.reserve
+        }
+    }
+
+    /// The capacity the policy governs. In YOLO mode no software cap overrides
+    /// the host capacity; in Standard/Performance a configured ceiling becomes
+    /// the effective system total while the available figure stays the host's
+    /// raw reading.
     pub fn effective_capacity(&self) -> MemoryCapacity {
+        if self.mode.is_yolo() {
+            return self.capacity;
+        }
         match self.ceiling {
             Ceiling::Bytes(bytes) => MemoryCapacity::new(
                 bytes,
@@ -332,22 +425,51 @@ impl BudgetPolicy {
         }
     }
 
-    /// The resident accelerator-memory ceiling for the active mode. An
-    /// accelerator budget covers only what was measured; an unmeasured
-    /// accelerator carries no budget in either mode.
+    /// The resident accelerator-memory ceiling for the active mode. In YOLO
+    /// mode software accelerator caps are lifted (`UNBOUNDED_CEILING`); in
+    /// Standard and Performance an unmeasured accelerator carries no budget.
     pub fn accelerator_ceiling(&self) -> u64 {
+        if self.mode.is_yolo() {
+            return UNBOUNDED_CEILING;
+        }
         share(self.mode, self.reserve, self.capacity.accelerator_total)
     }
 
-    /// The ceiling covering both resources. On a coherent pool this is the
-    /// single system-pool ceiling, counted once; on separate resources it is
-    /// the sum of the two independent ceilings.
+    /// The ceiling covering both resources. In YOLO mode all software caps
+    /// are lifted; on a coherent pool this is the single system-pool ceiling,
+    /// counted once; on separate resources it is the sum of the two
+    /// independent ceilings.
     pub fn combined_ceiling(&self) -> u64 {
+        if self.mode.is_yolo() {
+            return UNBOUNDED_CEILING;
+        }
         if self.capacity.unified {
             self.system_ceiling()
         } else {
             self.system_ceiling()
                 .saturating_add(self.accelerator_ceiling())
+        }
+    }
+
+    /// Effective runtime worker, queue, replay-ring, and I/O limits derived
+    /// from this policy.
+    pub fn runtime_limits(&self) -> RuntimeLimits {
+        let cpu_cores = host_cpu_cores();
+        let yolo = self.mode.is_yolo();
+        let parallel_encodes = match self.mode {
+            ResourceMode::Standard | ResourceMode::Performance => 2,
+            ResourceMode::Yolo => cpu_cores,
+        };
+        RuntimeLimits {
+            mode: self.mode,
+            cpu_cores,
+            parallel_encodes,
+            queue_memory_capped: self.bounded(),
+            replay_ring_bytes: capture_ring_budget(self, 256 << 20),
+            io_chunk_bytes: delivery_chunk_bytes(self, 1 << 20),
+            io_sync_each_chunk: !yolo,
+            accelerators_uncapped: yolo,
+            software_caps_lifted: yolo,
         }
     }
 }
@@ -356,6 +478,7 @@ fn share(mode: ResourceMode, reserve: u64, total: u64) -> u64 {
     match mode {
         ResourceMode::Standard => total / 2,
         ResourceMode::Performance => total.saturating_sub(reserve).max(total / 2),
+        ResourceMode::Yolo => UNBOUNDED_CEILING,
     }
 }
 
@@ -441,18 +564,23 @@ pub fn policy_for(mode: ResourceMode) -> BudgetPolicy {
 }
 
 /// The byte budget for a rolling capture ring under `policy`, using
-/// `default_budget` as the Standard-mode baseline. A configured ceiling is
-/// honoured directly; an automatic Standard ceiling keeps the ring within
-/// both `default_budget` and the 50% Standard ceiling; an automatic
-/// Performance ceiling raises the ring budget toward the Performance usable
-/// ceiling while preserving the OS/driver reservation.
+/// `default_budget` as the Standard-mode baseline. YOLO mode lifts all
+/// software replay-ring caps (`UNBOUNDED_CEILING`). In Standard/Performance,
+/// a configured ceiling is honoured directly; an automatic Standard ceiling
+/// keeps the ring within both `default_budget` and the 50% Standard ceiling;
+/// an automatic Performance ceiling raises the ring budget toward the
+/// Performance usable ceiling while preserving the OS/driver reservation.
 pub fn capture_ring_budget(policy: &BudgetPolicy, default_budget: u64) -> u64 {
+    if policy.mode.is_yolo() {
+        return UNBOUNDED_CEILING;
+    }
     let default_budget = default_budget.max(1);
     match policy.ceiling {
         Ceiling::Bytes(bytes) => bytes.max(1),
         Ceiling::Uncapped => match policy.mode {
             ResourceMode::Standard => default_budget,
             ResourceMode::Performance => default_budget.saturating_mul(2),
+            ResourceMode::Yolo => UNBOUNDED_CEILING,
         },
         Ceiling::Auto => {
             let ceiling = policy.system_ceiling();
@@ -460,14 +588,28 @@ pub fn capture_ring_budget(policy: &BudgetPolicy, default_budget: u64) -> u64 {
                 match policy.mode {
                     ResourceMode::Standard => default_budget,
                     ResourceMode::Performance => default_budget.saturating_mul(2),
+                    ResourceMode::Yolo => UNBOUNDED_CEILING,
                 }
             } else {
                 match policy.mode {
                     ResourceMode::Standard => default_budget.min(ceiling).max(1),
                     ResourceMode::Performance => ceiling.max(1),
+                    ResourceMode::Yolo => UNBOUNDED_CEILING,
                 }
             }
         }
+    }
+}
+
+/// The default I/O chunk size for network/storage delivery under `policy`.
+/// Standard and Performance keep `default_chunk`; YOLO raises the default to
+/// `YOLO_DELIVERY_CHUNK_BYTES` (16 MiB) to maximize throughput.
+pub fn delivery_chunk_bytes(policy: &BudgetPolicy, default_chunk: usize) -> usize {
+    let base = default_chunk.max(1);
+    if policy.mode.is_yolo() {
+        base.max(YOLO_DELIVERY_CHUNK_BYTES)
+    } else {
+        base
     }
 }
 
@@ -661,12 +803,16 @@ pub struct BudgetStatus {
     /// The reservation kept for operating-system, driver, device and safety
     /// needs.
     pub reserve: u64,
+    /// Effective software reservation currently held back (0 in YOLO mode).
+    pub effective_reserve: u64,
     /// The resident system-memory ceiling.
     pub system_ceiling: u64,
     /// The resident accelerator-memory ceiling.
     pub accelerator_ceiling: u64,
     /// The ceiling covering both resources.
     pub combined_ceiling: u64,
+    /// Effective runtime worker, queue, replay-ring, and I/O limits.
+    pub runtime_limits: RuntimeLimits,
     /// The measured system memory the budget was derived from.
     pub measured_system_total: u64,
     /// The system memory available right now.
@@ -926,9 +1072,11 @@ impl ResidencyLedger {
             ceiling: policy.ceiling,
             ceiling_source: policy.ceiling_source(),
             reserve: policy.reserve,
+            effective_reserve: policy.effective_reserve(),
             system_ceiling: policy.system_ceiling(),
             accelerator_ceiling: policy.accelerator_ceiling(),
             combined_ceiling: policy.combined_ceiling(),
+            runtime_limits: policy.runtime_limits(),
             measured_system_total: measured.system_total,
             measured_system_available: measured.system_available,
             measured_accelerator_total: measured.accelerator_total,
@@ -1505,5 +1653,74 @@ mod tests {
         let tiny_host = capacity(128 << 20);
         let tiny_standard = BudgetPolicy::new(ResourceMode::Standard, tiny_host);
         assert_eq!(capture_ring_budget(&tiny_standard, default_ring), 64 << 20);
+        let yolo = BudgetPolicy::new(ResourceMode::Yolo, tiny_host);
+        assert_eq!(capture_ring_budget(&yolo, default_ring), UNBOUNDED_CEILING);
+    }
+
+    #[test]
+    fn yolo_mode_lifts_all_ceilings_and_runtime_caps_and_standard_restores_half() {
+        assert_eq!(ResourceMode::parse("yolo"), Some(ResourceMode::Yolo));
+        assert_eq!(ResourceMode::parse("  YOLO "), Some(ResourceMode::Yolo));
+        assert_eq!(ResourceMode::Yolo.label(), "YOLO");
+        assert_eq!(ResourceMode::Yolo.key(), "yolo");
+        assert!(ResourceMode::Yolo.is_yolo());
+        assert!(!ResourceMode::Standard.is_yolo());
+        assert!(!ResourceMode::Performance.is_yolo());
+        assert!(ResourceMode::Standard.rank() < ResourceMode::Performance.rank());
+        assert!(ResourceMode::Performance.rank() < ResourceMode::Yolo.rank());
+
+        let host = MemoryCapacity::new(32 * GIB, 20 * GIB, 8 * GIB, 6 * GIB, false);
+        // Even with an explicit 1-byte ceiling and 4 GiB reserve configured,
+        // YOLO lifts all software memory ceilings and software reserve.
+        let yolo_policy = BudgetPolicy::with_ceiling(
+            ResourceMode::Yolo,
+            host,
+            4 * GIB,
+            Ceiling::Bytes(1),
+        );
+        assert_eq!(yolo_policy.system_ceiling(), UNBOUNDED_CEILING);
+        assert_eq!(yolo_policy.accelerator_ceiling(), UNBOUNDED_CEILING);
+        assert_eq!(yolo_policy.combined_ceiling(), UNBOUNDED_CEILING);
+        assert!(!yolo_policy.bounded());
+        assert_eq!(yolo_policy.effective_reserve(), 0);
+        assert_eq!(yolo_policy.effective_capacity(), host);
+
+        let std_limits = BudgetPolicy::new(ResourceMode::Standard, host).runtime_limits();
+        let yolo_limits = yolo_policy.runtime_limits();
+        assert_eq!(std_limits.mode, ResourceMode::Standard);
+        assert!(std_limits.queue_memory_capped);
+        assert!(!std_limits.software_caps_lifted);
+        assert!(!std_limits.accelerators_uncapped);
+        assert!(std_limits.io_sync_each_chunk);
+        assert_eq!(std_limits.io_chunk_bytes, 1 << 20);
+        assert_eq!(std_limits.parallel_encodes, 2);
+
+        assert_eq!(yolo_limits.mode, ResourceMode::Yolo);
+        assert!(!yolo_limits.queue_memory_capped);
+        assert!(yolo_limits.software_caps_lifted);
+        assert!(yolo_limits.accelerators_uncapped);
+        assert!(!yolo_limits.io_sync_each_chunk);
+        assert_eq!(yolo_limits.io_chunk_bytes, YOLO_DELIVERY_CHUNK_BYTES);
+        assert_eq!(yolo_limits.replay_ring_bytes, UNBOUNDED_CEILING);
+        assert_eq!(yolo_limits.parallel_encodes, host_cpu_cores());
+        assert_eq!(delivery_chunk_bytes(&yolo_policy, 1 << 20), YOLO_DELIVERY_CHUNK_BYTES);
+
+        // Ledger in YOLO admits workloads exceeding physical RAM & VRAM without eviction,
+        // and switching back to Standard immediately restores the 50% cap and evicts LRU.
+        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Yolo, host));
+        let r1 = ledger.load("decode-huge", 28 * GIB, 10 * GIB).unwrap();
+        assert!(r1.evicted.is_empty());
+        let r2 = ledger.load("upscale-huge", 20 * GIB, 6 * GIB).unwrap();
+        assert!(r2.evicted.is_empty());
+        assert_eq!(ledger.resident_system(), 48 * GIB);
+        assert_eq!(ledger.resident_accelerator(), 16 * GIB);
+        assert!(!ledger.status().over_budget);
+
+        let back = ledger.set_mode(ResourceMode::Standard);
+        assert_eq!(back.mode, ResourceMode::Standard);
+        assert_eq!(back.ceiling_system, 16 * GIB);
+        assert_eq!(back.ceiling_accelerator, 4 * GIB);
+        assert_eq!(back.evicted, vec!["decode-huge".to_owned(), "upscale-huge".to_owned()]);
+        assert_eq!(ledger.resident_total(), 0);
     }
 }
