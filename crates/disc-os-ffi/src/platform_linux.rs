@@ -68,7 +68,7 @@ api!(xlib,
  XSetWMNormalHints(d:P,w:H,hints:*const i32)->i32;
  XStoreName(d:P,w:H,name:*const i8)->i32;XSelectInput(d:P,w:H,bits:H)->i32;
  XInternAtom(d:P,name:*const i8,only:i32)->H;XSetWMProtocols(d:P,w:H,a:*mut H,n:i32)->i32;
- XMapWindow(d:P,w:H)->i32;XDestroyWindow(d:P,w:H)->i32;XFlush(d:P)->i32;
+ XMapWindow(d:P,w:H)->i32;XDestroyWindow(d:P,w:H)->i32;XResizeWindow(d:P,w:H,width:u32,height:u32)->i32;XFlush(d:P)->i32;
  XCreateFontCursor(d:P,shape:u32)->H;XDefineCursor(d:P,w:H,c:H)->i32;
  XPending(d:P)->i32;XNextEvent(d:P,e:*mut i64)->i32;
  XLookupString(e:*mut i64,s:*mut u8,n:i32,sym:*mut H,compose:P)->i32;
@@ -186,6 +186,11 @@ pub fn safe_XMapWindow(d:P, w:H) -> i32 {
 pub fn safe_XDestroyWindow(d:P, w:H) -> i32 {
     // SAFETY: arguments are forwarded unchanged from the original XDestroyWindow call sites; callers pass handles and buffers valid for the call.
     unsafe { XDestroyWindow(d,w) }
+}
+/// Safe wrapper for XResizeWindow (xlib).
+pub fn safe_XResizeWindow(d:P, w:H, width:u32, height:u32) -> i32 {
+    // SAFETY: d is an open X11 Display pointer and w is a live window owned by the caller.
+    unsafe { XResizeWindow(d, w, width, height) }
 }
 /// Safe wrapper for XFlush (xlib).
 pub fn safe_XFlush(d:P) -> i32 {

@@ -21,6 +21,10 @@ pub const DPI_BASELINE: f32 = 96.0;
 pub const MIN_DISPLAY_SCALE: f32 = 0.5;
 /// Largest display scale accepted from a platform report.
 pub const MAX_DISPLAY_SCALE: f32 = 4.0;
+/// Smallest reported DPI corresponding to the 50% display scale floor.
+pub const MIN_DISPLAY_DPI: f32 = DPI_BASELINE * MIN_DISPLAY_SCALE;
+/// Largest reported DPI corresponding to the 400% display scale ceiling.
+pub const MAX_DISPLAY_DPI: f32 = DPI_BASELINE * MAX_DISPLAY_SCALE;
 /// Smallest layout scale applied to any surface.
 pub const MIN_LAYOUT_SCALE: f32 = 0.5;
 /// Largest layout scale applied to any surface.
@@ -216,6 +220,129 @@ pub fn fit_window(width: u32, height: u32, screen_w: u32, screen_h: u32, margin:
     let h = height.max(1) as f32;
     let factor = (avail_w / w).min(avail_h / h).min(1.0).max(0.0);
     ((w * factor).round() as u32, (h * factor).round() as u32)
+}
+
+/// Resolved live GUI window and canvas scaling target derived from OS DPI
+/// (`Xft.dpi` / Win32 monitor DPI) and saved `layout.*` preferences.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GuiLayoutTarget {
+    /// Logical window width in design pixels (default 1200).
+    pub logical_width: u32,
+    /// Logical window height in design pixels (default 750).
+    pub logical_height: u32,
+    /// Effective display DPI used for automatic scaling.
+    pub dpi: f32,
+    /// Display scale factor derived from `dpi`.
+    pub display_scale: DisplayScale,
+    /// Effective layout scale factor applied to rendering, fonts, spacing, and hit targets.
+    pub scale: f32,
+    /// Whether `scale` came from an explicit `layout.scale_preference` pin.
+    pub pinned: bool,
+    /// Target physical surface width in device pixels.
+    pub physical_width: u32,
+    /// Target physical surface height in device pixels.
+    pub physical_height: u32,
+    /// Logical screen-fit margin.
+    pub logical_margin: u32,
+    /// Physical screen-fit margin at `scale`.
+    pub physical_margin: u32,
+}
+
+impl GuiLayoutTarget {
+    /// Resolve the GUI window and canvas geometry from logical dimensions,
+    /// display DPI, optional pinned scale preference, and logical margin.
+    pub fn resolve(
+        logical_width: u32,
+        logical_height: u32,
+        dpi: f32,
+        pinned_scale: Option<f32>,
+        logical_margin: u32,
+    ) -> Self {
+        let lw = logical_width.max(1);
+        let lh = logical_height.max(1);
+        let display_scale = DisplayScale::from_dpi(dpi);
+        let (scale, pinned) = match pinned_scale {
+            Some(pin) if pin.is_finite() && pin > 0.0 => {
+                (pin.clamp(MIN_LAYOUT_SCALE, MAX_LAYOUT_SCALE), true)
+            }
+            _ => (
+                display_scale
+                    .factor()
+                    .clamp(MIN_LAYOUT_SCALE, MAX_LAYOUT_SCALE),
+                false,
+            ),
+        };
+        let physical_width = (lw as f32 * scale).round().max(1.0) as u32;
+        let physical_height = (lh as f32 * scale).round().max(1.0) as u32;
+        let physical_margin = (logical_margin as f32 * scale).round().max(0.0) as u32;
+        Self {
+            logical_width: lw,
+            logical_height: lh,
+            dpi,
+            display_scale,
+            scale,
+            pinned,
+            physical_width,
+            physical_height,
+            logical_margin,
+            physical_margin,
+        }
+    }
+
+    /// Fit the target physical window into a monitor of size `screen_w x screen_h`,
+    /// preserving aspect ratio and never capping below 1.0x when space permits.
+    pub fn fitted_window_size(&self, screen_w: u32, screen_h: u32) -> (u32, u32) {
+        let safe_margin = self
+            .physical_margin
+            .min(screen_w / 8)
+            .min(screen_h / 8);
+        let (fw, fh) = fit_window(
+            self.physical_width,
+            self.physical_height,
+            screen_w.max(1),
+            screen_h.max(1),
+            safe_margin,
+        );
+        (fw.max(1), fh.max(1))
+    }
+
+    /// Effective canvas scale for an actual OS client area `(client_w, client_h)`.
+    /// Uses `self.scale` directly whenever the client area accommodates the
+    /// minimum non-overlapping logical viewport; otherwise scales proportionally
+    /// so controls never overlap on a constrained window.
+    pub fn effective_scale_for_client(&self, client_w: u32, client_h: u32) -> f32 {
+        let cw = client_w.max(1) as f32;
+        let ch = client_h.max(1) as f32;
+        let min_lw = 920.0_f32.min(self.logical_width as f32);
+        let min_lh = 610.0_f32.min(self.logical_height as f32);
+        let max_clean_scale = (cw / min_lw).min(ch / min_lh);
+        if self.pinned {
+            self.scale
+                .min(max_clean_scale.max(MIN_LAYOUT_SCALE))
+                .clamp(MIN_LAYOUT_SCALE, MAX_LAYOUT_SCALE)
+        } else if (cw / self.scale) >= min_lw - 1.0 && (ch / self.scale) >= min_lh - 1.0 {
+            let basis_scale = (cw / self.logical_width as f32).min(ch / self.logical_height as f32);
+            if (basis_scale - self.scale).abs() <= 0.02 {
+                self.scale
+            } else {
+                basis_scale.clamp(MIN_LAYOUT_SCALE, MAX_LAYOUT_SCALE)
+            }
+        } else {
+            (cw / DESIGN_WIDTH)
+                .min(ch / DESIGN_HEIGHT)
+                .clamp(MIN_LAYOUT_SCALE, MAX_LAYOUT_SCALE)
+        }
+    }
+
+    /// Layout metrics at the effective scale.
+    pub fn metrics(&self) -> LayoutMetrics {
+        LayoutMetrics::at(self.scale)
+    }
+
+    /// Typography ladder at the effective scale.
+    pub fn type_scale(&self) -> TypeScale {
+        TypeScale::at(self.scale)
+    }
 }
 
 /// Spacing, control and focus-indicator metrics in physical pixels. Every
@@ -938,5 +1065,52 @@ mod tests {
         assert_eq!(p.summary(), "1800x1125 1920x1080 at 150% -> layout scale 1.50");
         let q = LayoutScaling::from_client(3840, 2160);
         assert_eq!(q.summary(), "3840x2160 3840x2160 at 100% -> layout scale 2.88");
+    }
+
+    #[test]
+    fn gui_layout_target_scales_window_metrics_and_client_factor() {
+        let base = GuiLayoutTarget::resolve(1200, 750, 96.0, None, 24);
+        assert_eq!((base.physical_width, base.physical_height), (1200, 750));
+        assert!((base.scale - 1.0).abs() < 1e-6);
+        assert!(!base.pinned);
+        assert_eq!(base.metrics().control_height, 28);
+        assert_eq!(base.type_scale().body, 14);
+
+        let dpi144 = GuiLayoutTarget::resolve(1200, 750, 144.0, None, 24);
+        assert_eq!((dpi144.physical_width, dpi144.physical_height), (1800, 1125));
+        assert!((dpi144.scale - 1.5).abs() < 1e-6);
+        assert_eq!(dpi144.physical_margin, 36);
+        assert!(!dpi144.pinned);
+        assert_eq!(dpi144.metrics().control_height, 42);
+        assert_eq!(dpi144.type_scale().body, 21);
+
+        // Pinned 2.0 at 96 DPI scales the physical GUI size, margin, metrics, and type scale.
+        let pinned = GuiLayoutTarget::resolve(1200, 750, 96.0, Some(2.0), 24);
+        assert_eq!((pinned.physical_width, pinned.physical_height), (2400, 1500));
+        assert!((pinned.scale - 2.0).abs() < 1e-6);
+        assert!((pinned.display_scale.factor() - 1.0).abs() < 1e-6);
+        assert_eq!(pinned.physical_margin, 48);
+        assert!(pinned.pinned);
+        assert_eq!(pinned.metrics().control_height, 56);
+        assert_eq!(pinned.metrics().focus_ring, 4);
+        assert_eq!(pinned.type_scale().page_title, 48);
+
+        // Fitting on a 1920x1080 display shrinks proportionally inside the margin.
+        let (fw, fh) = pinned.fitted_window_size(1920, 1080);
+        assert!(fw <= 1920 - 2 * pinned.physical_margin);
+        assert!(fh <= 1080 - 2 * pinned.physical_margin);
+        assert!((fw as f32 / fh as f32 - 2400.0 / 1500.0).abs() < 0.02);
+
+        // Exact physical match keeps the target layout scale.
+        assert!((pinned.effective_scale_for_client(2400, 1500) - 2.0).abs() < 1e-6);
+        // Even on a fixed 1200x750 window, pinned 2x scales up cleanly to the non-overlapping ceiling (750/610).
+        let constrained_pin = pinned.effective_scale_for_client(1200, 750);
+        assert!(
+            (constrained_pin - (750.0 / 610.0)).abs() < 1e-4,
+            "expected ~1.2295, got {constrained_pin}"
+        );
+        // Unpinned 144 DPI matches 1.5x at 1800x1125 and shrinks proportionally at 1200x750.
+        assert!((dpi144.effective_scale_for_client(1800, 1125) - 1.5).abs() < 1e-6);
+        assert!((dpi144.effective_scale_for_client(1200, 750) - 1.0).abs() < 1e-6);
     }
 }

@@ -56,7 +56,12 @@ thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());}
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
-fn create(title: &str, hidden: bool, menu: bool) -> Result<(H, f32), String> {
+fn create(
+    title: &str,
+    hidden: bool,
+    menu: bool,
+    desired: Option<(u32, u32, u32)>,
+) -> Result<(H, f32), String> {
     init_threads();
     state(|s| {
         QUIT.store(false, Ordering::Relaxed);
@@ -74,15 +79,60 @@ fn create(title: &str, hidden: bool, menu: bool) -> Result<(H, f32), String> {
         let d = s.d;
         let sc = ffi::safe_XDefaultScreen(d);
         let (sw, sh) = (ffi::safe_XDisplayWidth(d, sc), ffi::safe_XDisplayHeight(d, sc));
-        let (mw, mh) = if menu { (760., 612.) } else { (1200., 750.) };
-        let scale = (((sw - 30) as f32 / mw).min((sh - 82) as f32 / mh))
-            .clamp(0.4, if menu { 1.25 } else { 1.0 });
-        let (w, h) = ((mw * scale).round() as i32, (mh * scale).round() as i32);
+        let (w, h, scale) = if menu {
+            let dpi = disc_os_ffi::capture_devices::desktop_dpi_x1000()
+                .filter(|&v| v > 0)
+                .map(|v| v as f32 / 1000.0)
+                .unwrap_or(crate::layout_scaling::DPI_BASELINE);
+            let display_scale = crate::layout_scaling::DisplayScale::from_dpi(dpi).factor();
+            let (mw, mh) = (760.0_f32, 612.0_f32);
+            let fit_scale = ((sw - 30).max(1) as f32 / mw).min((sh - 82).max(1) as f32 / mh);
+            let s = display_scale.min(fit_scale).max(0.4);
+            ((mw * s).round().max(1.0) as i32, (mh * s).round().max(1.0) as i32, s)
+        } else {
+            let (target_w, target_h, margin) = desired.unwrap_or_else(|| {
+                let dpi = disc_os_ffi::capture_devices::desktop_dpi_x1000()
+                    .filter(|&v| v > 0)
+                    .map(|v| v as f32 / 1000.0)
+                    .unwrap_or(crate::layout_scaling::DPI_BASELINE);
+                let target = crate::layout_scaling::GuiLayoutTarget::resolve(
+                    crate::layout_scaling::DESIGN_WIDTH as u32,
+                    crate::layout_scaling::DESIGN_HEIGHT as u32,
+                    dpi,
+                    None,
+                    24,
+                );
+                (
+                    target.physical_width,
+                    target.physical_height,
+                    target.physical_margin,
+                )
+            });
+            let safe_margin = margin
+                .min((sw.max(1) as u32) / 8)
+                .min((sh.max(1) as u32) / 8);
+            let (fw, fh) = crate::layout_scaling::fit_window(
+                target_w.max(1),
+                target_h.max(1),
+                sw.max(1) as u32,
+                sh.max(1) as u32,
+                safe_margin,
+            );
+            let fw = fw.max(1) as i32;
+            let fh = fh.max(1) as i32;
+            let s = (fw as f32 / crate::layout_scaling::DESIGN_WIDTH)
+                .min(fh as f32 / crate::layout_scaling::DESIGN_HEIGHT)
+                .clamp(
+                    crate::layout_scaling::MIN_LAYOUT_SCALE,
+                    crate::layout_scaling::MAX_LAYOUT_SCALE,
+                );
+            (fw, fh, s)
+        };
         let win = ffi::safe_XCreateSimpleWindow(
             d,
             ffi::safe_XDefaultRootWindow(d),
-            (sw - w) / 2,
-            (sh - h) / 2,
+            ((sw - w) / 2).max(0),
+            ((sh - h) / 2).max(0),
             w as _,
             h as _,
             0,
@@ -111,13 +161,43 @@ fn create(title: &str, hidden: bool, menu: bool) -> Result<(H, f32), String> {
         Ok((win, scale))
     })
 }
+#[cfg(test)]
 pub fn start(hidden: bool) -> H {
-    { create("Disc Library", hidden, false) }
+    { create("Disc Library", hidden, false, None) }
         .unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(1)
         })
         .0
+}
+pub fn start_scaled(hidden: bool, target_w: u32, target_h: u32, margin: u32) -> H {
+    { create("Disc Library", hidden, false, Some((target_w, target_h, margin))) }
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1)
+        })
+        .0
+}
+pub fn resize_window(win: H, target_w: u32, target_h: u32, margin: u32) {
+    state(|s| {
+        if s.d.is_null() || s.hidden || win <= 1 {
+            return;
+        }
+        let d = s.d;
+        let sc = ffi::safe_XDefaultScreen(d);
+        let sw = ffi::safe_XDisplayWidth(d, sc).max(1) as u32;
+        let sh = ffi::safe_XDisplayHeight(d, sc).max(1) as u32;
+        let safe_margin = margin.min(sw / 8).min(sh / 8);
+        let (fw, fh) = crate::layout_scaling::fit_window(
+            target_w.max(1),
+            target_h.max(1),
+            sw,
+            sh,
+            safe_margin,
+        );
+        ffi::safe_XResizeWindow(d, win, fw.max(1), fh.max(1));
+        ffi::safe_XFlush(d);
+    });
 }
 pub struct DvdWindow {
     pub hwnd: H,
@@ -127,7 +207,7 @@ pub struct DvdWindow {
 impl DvdWindow {
     pub fn create(title: &str, hidden: bool) -> Result<Self, String> {
         {
-            let (hwnd, scale) = create(title, hidden, true)?;
+            let (hwnd, scale) = create(title, hidden, true, None)?;
             let px = |n: f32| (scale * n).round() as i32;
             let screen = state(|s| {
                 if s.d.is_null() {
@@ -471,18 +551,35 @@ impl Drop for Canvas {
 }
 impl Canvas {
     pub fn new(w: i32, h: i32) -> Self {
-        {
-            let mut buf = vec![0u32; (w * h) as usize];
-            let surface =
-                ffi::safe_cairo_image_surface_create_for_data(buf.as_mut_ptr().cast(), 1, w, h, w * 4);
-            Self {
-                w,
-                h,
-                scale: (w as f32 / 1200.).min(h as f32 / 750.),
-                buf,
-                surface,
-                cr: ffi::safe_cairo_create(surface),
-            }
+        let scale = (w as f32 / crate::layout_scaling::DESIGN_WIDTH)
+            .min(h as f32 / crate::layout_scaling::DESIGN_HEIGHT)
+            .clamp(
+                crate::layout_scaling::MIN_LAYOUT_SCALE,
+                crate::layout_scaling::MAX_LAYOUT_SCALE,
+            );
+        Self::new_scaled(w, h, scale)
+    }
+    pub fn new_scaled(w: i32, h: i32, scale: f32) -> Self {
+        let w = w.max(1);
+        let h = h.max(1);
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(
+                crate::layout_scaling::MIN_LAYOUT_SCALE,
+                crate::layout_scaling::MAX_LAYOUT_SCALE,
+            )
+        } else {
+            1.0
+        };
+        let mut buf = vec![0u32; (w * h) as usize];
+        let surface =
+            ffi::safe_cairo_image_surface_create_for_data(buf.as_mut_ptr().cast(), 1, w, h, w * 4);
+        Self {
+            w,
+            h,
+            scale,
+            buf,
+            surface,
+            cr: ffi::safe_cairo_create(surface),
         }
     }
     pub fn px(&self, n: i32) -> i32 {
@@ -588,7 +685,7 @@ impl Canvas {
             } else {
                 c"Sans".as_ptr()
             });
-            ffi::safe_pango_font_description_set_absolute_size(font, self.px(size).max(1) as f64 * 960.);
+            ffi::safe_pango_font_description_set_absolute_size(font, self.px(size).max(9) as f64 * 960.);
             ffi::safe_pango_layout_set_font_description(layout, font);
             ffi::safe_pango_font_description_free(font);
             ffi::safe_pango_layout_set_width(layout, self.px(w) * 1024);

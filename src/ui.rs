@@ -632,6 +632,7 @@ impl App {
             self.edit = c;
             if let Ok(reg) = crate::engine_cli::runtime_settings() {
                 self.studio_settings = reg;
+                self.sync_window_scale();
             }
             self.status = "Encoding preferences updated by paired harness.".into();
             change = true
@@ -864,6 +865,26 @@ impl App {
                 .any(|s| key.starts_with(s));
         setting && self.jobs.iter().any(Job::active)
     }
+    fn layout_target(&self) -> crate::layout_scaling::GuiLayoutTarget {
+        crate::engine_cli::gui_layout_target_for(&self.studio_settings)
+    }
+    fn create_canvas(&self) -> Canvas {
+        let target = self.layout_target();
+        Canvas::new_scaled(
+            target.physical_width as i32,
+            target.physical_height as i32,
+            target.scale,
+        )
+    }
+    fn sync_window_scale(&self) {
+        let target = self.layout_target();
+        resize_window(
+            self.win,
+            target.physical_width,
+            target.physical_height,
+            target.physical_margin,
+        );
+    }
     fn hit(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, key: &str) -> bool {
         if key.is_empty() || self.locked(key) {
             return false;
@@ -877,7 +898,7 @@ impl App {
             action: key.into(),
         });
         if self.focus == n {
-            c.panel(x - 3, y - 3, w + 6, h + 6, 10, 0x142539, CYAN)
+            c.focus_ring(x, y, w, h, CYAN);
         }
         self.at() == Some(n) || self.focus == n
     }
@@ -1049,8 +1070,8 @@ impl App {
         )
     }
     fn draw(&mut self, c: &mut Canvas) {
-        let w = (c.w as f32 / c.scale) as i32;
-        let h = (c.h as f32 / c.scale) as i32;
+        let w = (c.w as f32 / c.scale + 1e-4) as i32;
+        let h = (c.h as f32 / c.scale + 1e-4) as i32;
         let left = 18;
         let wide = w - left * 2;
         let header_h = 48;
@@ -3497,6 +3518,71 @@ audio_mute track=3 mute=true
         a.action("lib:catalog-undo").unwrap();
         assert!(movies.join("SubA/Stalker 1979 1080p x264.mkv").exists());
         assert!(!movies.join("SubA/Stalker - (1979).mkv").exists());
+    }
+
+    #[test]
+    fn gui_canvas_scales_rendered_dimensions_controls_and_pixels() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("gui-actual-scaling");
+
+        let mut a = App::new(start(true));
+        a.studio_settings
+            .set_user("layout.display_dpi", crate::settings_registry::SettingValue::Float(96.0))
+            .unwrap();
+        a.studio_settings
+            .set_user(
+                "layout.scale_preference",
+                crate::settings_registry::SettingValue::Text("auto".into()),
+            )
+            .unwrap();
+        let mut c100 = a.create_canvas();
+        a.draw(&mut c100);
+        assert_eq!((c100.w, c100.h), (1200, 750));
+        assert!((c100.scale - 1.0).abs() < 1e-4);
+        let (hit_w, hit_h) = {
+            let hit_100 = a.hits.first().expect("at least one hit control");
+            (hit_100.w, hit_100.h)
+        };
+        let px_w_100 = c100.px(hit_w);
+        let px_h_100 = c100.px(hit_h);
+        let non_bg_100 = c100.data().iter().filter(|&&px| px != BG).count();
+        assert!(non_bg_100 > 1000);
+
+        // Pinning scale preference to 2 doubles physical canvas size, scale factor,
+        // hit-target pixel dimensions, and rendered non-background pixel coverage.
+        a.studio_settings
+            .set_user(
+                "layout.scale_preference",
+                crate::settings_registry::SettingValue::Text("2".into()),
+            )
+            .unwrap();
+        let mut c200 = a.create_canvas();
+        a.draw(&mut c200);
+        assert_eq!((c200.w, c200.h), (2400, 1500));
+        assert!((c200.scale - 2.0).abs() < 1e-4);
+        assert_eq!(c200.px(hit_w), px_w_100 * 2);
+        assert_eq!(c200.px(hit_h), px_h_100 * 2);
+        let non_bg_200 = c200.data().iter().filter(|&&px| px != BG).count();
+        assert!(
+            non_bg_200 > non_bg_100 * 3,
+            "2x scaled render must paint ~4x pixels (1x={non_bg_100}, 2x={non_bg_200})"
+        );
+
+        // Returning to auto with 144 DPI renders at 150% (1800x1125).
+        a.studio_settings
+            .set_user(
+                "layout.scale_preference",
+                crate::settings_registry::SettingValue::Text("auto".into()),
+            )
+            .unwrap();
+        a.studio_settings
+            .set_user("layout.display_dpi", crate::settings_registry::SettingValue::Float(144.0))
+            .unwrap();
+        let mut c150 = a.create_canvas();
+        a.draw(&mut c150);
+        assert_eq!((c150.w, c150.h), (1800, 1125));
+        assert!((c150.scale - 1.5).abs() < 1e-4);
+        assert!(c150.px(hit_h) > px_h_100);
     }
 }
 

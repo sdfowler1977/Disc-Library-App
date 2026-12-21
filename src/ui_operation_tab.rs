@@ -1006,6 +1006,232 @@ fn format_codec_widgets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_layout_scaling_display_lines(
+    lines: &mut Vec<String>,
+    label_prefix: &str,
+    entry: &OperationValue,
+) {
+    if let Some(summary) = entry["summary"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(lines, format!("{label_prefix}: {summary}"));
+    }
+    let lw = entry["logical_width"].as_u64().unwrap_or(0);
+    let lh = entry["logical_height"].as_u64().unwrap_or(0);
+    let pw = entry["physical_width"].as_u64().unwrap_or(0);
+    let ph = entry["physical_height"].as_u64().unwrap_or(0);
+    let res = entry["resolution"].as_str().unwrap_or("—");
+    let dpi = entry["dpi"].as_f64().unwrap_or(96.0);
+    let pct = entry["display_percent"].as_f64().unwrap_or(100.0);
+    let active_scale = entry["layout_scale"].as_f64().unwrap_or(1.0);
+    let derived_scale = entry["derived_scale"].as_f64().unwrap_or(active_scale);
+    let mut flags = Vec::new();
+    if entry["pinned"].as_bool().unwrap_or(false) {
+        flags.push("pinned");
+    }
+    if entry["clamped"].as_bool().unwrap_or(false) {
+        flags.push("clamped");
+    }
+    if entry["defaulted"].as_bool().unwrap_or(false) {
+        flags.push("defaulted");
+    }
+    let flag_suffix = if flags.is_empty() {
+        String::new()
+    } else {
+        format!("  ·  Flags: {}", flags.join(", "))
+    };
+    push_wrapped(
+        lines,
+        format!(
+            "Geometry: {lw}x{lh} logical -> {pw}x{ph} physical ({res})  ·  DPI: {dpi:.1} ({pct:.0}%)  ·  Scale: {active_scale:.2} (derived {derived_scale:.2}){flag_suffix}"
+        ),
+    );
+    if let Some(m) = entry.get("metrics").filter(|v| v.is_object()) {
+        push_wrapped(
+            lines,
+            format!(
+                "Metrics (px): margin {}  ·  gutter {}  ·  padding {}  ·  row {}  ·  control {}/{}  ·  min target {}  ·  focus ring {}",
+                m["margin"].as_i64().unwrap_or(0),
+                m["gutter"].as_i64().unwrap_or(0),
+                m["padding"].as_i64().unwrap_or(0),
+                m["row_height"].as_i64().unwrap_or(0),
+                m["control_height"].as_i64().unwrap_or(0),
+                m["control_height_large"].as_i64().unwrap_or(0),
+                m["min_target"].as_i64().unwrap_or(0),
+                m["focus_ring"].as_i64().unwrap_or(0),
+            ),
+        );
+    }
+    if let Some(ts) = entry.get("type_scale").filter(|v| v.is_object()) {
+        push_wrapped(
+            lines,
+            format!(
+                "Typography (px): title {}  ·  section {}  ·  body {}  ·  caption {}  ·  badge {}",
+                ts["page_title"].as_i64().unwrap_or(0),
+                ts["section"].as_i64().unwrap_or(0),
+                ts["body"].as_i64().unwrap_or(0),
+                ts["caption"].as_i64().unwrap_or(0),
+                ts["badge"].as_i64().unwrap_or(0),
+            ),
+        );
+    }
+}
+
+fn format_layout_scaling_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("profile");
+    let focus = &response["focus"];
+
+    match action {
+        "restore_default_scale" => {
+            let summary = response["summary"]
+                .as_str()
+                .or_else(|| response.pointer("/restored/summary").and_then(OperationValue::as_str))
+                .unwrap_or("1200x750 at 100%");
+            push_wrapped(&mut lines, format!("Default scale restored  ·  {summary}"));
+            if let Some(restored) = response.get("restored").filter(|v| v.is_object()) {
+                format_layout_scaling_display_lines(&mut lines, "Restored profile", restored);
+            }
+        }
+        "fit_window_to_screen" => {
+            if let Some(fitted) = response.get("fitted").filter(|v| v.is_object()) {
+                let w = fitted["width"].as_u64().unwrap_or(0);
+                let h = fitted["height"].as_u64().unwrap_or(0);
+                let sw = fitted["screen_width"].as_u64().unwrap_or(0);
+                let sh = fitted["screen_height"].as_u64().unwrap_or(0);
+                let margin = fitted["margin"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Fit window to screen  ·  Fitted: {w}x{h} in {sw}x{sh} (margin {margin} px)"),
+                );
+                let lw = fitted["logical_width"].as_u64().unwrap_or(0);
+                let lh = fitted["logical_height"].as_u64().unwrap_or(0);
+                let pw = fitted["physical_width"].as_u64().unwrap_or(0);
+                let ph = fitted["physical_height"].as_u64().unwrap_or(0);
+                let shrink = fitted["shrink"].as_f64().unwrap_or(1.0);
+                let scale = fitted["layout_scale"].as_f64().unwrap_or(1.0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Window: {lw}x{lh} logical -> {pw}x{ph} physical  ·  Scale: {scale:.2}  ·  Shrink factor: {shrink:.3}"
+                    ),
+                );
+                let state = fitted.pointer("/container/state").and_then(OperationValue::as_str).unwrap_or("fits");
+                if state == "overflow" {
+                    let ox = fitted.pointer("/container/overflow_x").and_then(OperationValue::as_f64).unwrap_or(0.0);
+                    let oy = fitted.pointer("/container/overflow_y").and_then(OperationValue::as_f64).unwrap_or(0.0);
+                    push_wrapped(
+                        &mut lines,
+                        format!("Fit state: Overflow ({ox:.0} px horizontal, {oy:.0} px vertical)"),
+                    );
+                } else {
+                    lines.push("Fit state: Fits within available screen region".to_owned());
+                }
+                if let Some(ring) = fitted.get("focus_ring").filter(|v| v.is_object()) {
+                    let inside = if fitted["focus_ring_inside_screen"].as_bool().unwrap_or(false) {
+                        "yes"
+                    } else {
+                        "no"
+                    };
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Focus ring: ({}, {}) {}x{} px  ·  Inside screen: {inside}",
+                            ring["x"].as_i64().unwrap_or(0),
+                            ring["y"].as_i64().unwrap_or(0),
+                            ring["width"].as_i64().unwrap_or(0),
+                            ring["height"].as_i64().unwrap_or(0),
+                        ),
+                    );
+                }
+            }
+        }
+        "focus_order" => {
+            let count = focus["count"].as_u64().unwrap_or(0);
+            let complete = if focus["traversal_complete"].as_bool().unwrap_or(false) {
+                "complete"
+            } else {
+                "incomplete"
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Keyboard focus order  ·  {count} control(s)  ·  Traversal: {complete}"),
+            );
+            if let Some(order) = focus["order"].as_array().filter(|o| !o.is_empty()) {
+                let labels = order
+                    .iter()
+                    .filter_map(OperationValue::as_str)
+                    .map(|id| id.rsplit('.').next().unwrap_or(id).replace('_', " "))
+                    .collect::<Vec<_>>()
+                    .join("  ->  ");
+                push_wrapped(&mut lines, format!("Controls: {labels}"));
+            }
+            let opened = focus["opened_with"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "none".to_owned());
+            let keys_len = focus["key_outcomes"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!("Opening focus: index {opened}  ·  Key outcomes checked: {keys_len}"),
+            );
+            let stays = if focus["disabled_stays_in_order"].as_bool().unwrap_or(false) { "yes" } else { "no" };
+            let skipped = if focus["disabled_skipped"].as_bool().unwrap_or(false) { "yes" } else { "no" };
+            let refused = if focus["disabled_focus_refused"].as_bool().unwrap_or(false) { "yes" } else { "no" };
+            push_wrapped(
+                &mut lines,
+                format!("Disabled control policy: stays in order ({stays})  ·  skipped ({skipped})  ·  focus refused ({refused})"),
+            );
+            return lines;
+        }
+        _ => {
+            let displays = response["displays"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let automatic = response
+                .pointer("/scale_preference/automatic")
+                .and_then(OperationValue::as_bool)
+                .unwrap_or(true);
+            let requested = response
+                .pointer("/scale_preference/requested")
+                .and_then(OperationValue::as_str)
+                .unwrap_or("auto");
+            let mode_label = if automatic {
+                format!("Automatic ({requested})")
+            } else {
+                format!("Pinned ({requested})")
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Display scale profile  ·  Scale mode: {mode_label}  ·  {} display(s)",
+                    displays.len()
+                ),
+            );
+            for (idx, entry) in displays.iter().enumerate() {
+                format_layout_scaling_display_lines(&mut lines, &format!("Display {}", idx + 1), entry);
+            }
+        }
+    }
+
+    if focus.is_object() {
+        let count = focus["count"].as_u64().unwrap_or(0);
+        let complete = if focus["traversal_complete"].as_bool().unwrap_or(false) {
+            "complete"
+        } else {
+            "incomplete"
+        };
+        let opened = focus["opened_with"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "none".to_owned());
+        push_wrapped(
+            &mut lines,
+            format!("Focus navigation: {count} control(s)  ·  Opens at index {opened}  ·  Traversal: {complete}"),
+        );
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1014,6 +1240,12 @@ fn operation_result_lines(
     if let Some(resp) = response {
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
+        }
+        if kind == "layout_scaling" {
+            let lines = format_layout_scaling_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
         }
         if kind == "disc_identify" {
             let lines = format_disc_identify_lines(resp);
@@ -1111,6 +1343,7 @@ fn operation_result_lines(
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "codec_widgets"
+                | "layout_scaling"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -2026,7 +2259,11 @@ impl App {
                         if let Some(id) = job["id"].as_u64() {
                             self.operation.id = id.to_string();
                         }
-                        serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+                        if self.operation.kind == "layout_scaling" {
+                            format_layout_scaling_lines(&v).join("\n")
+                        } else {
+                            serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+                        }
                     }
                     Err(e) => {
                         if matches!(self.operation.kind, "network_delivery" | "memory_budget") {
@@ -2766,6 +3003,7 @@ impl App {
                                     | "workload_scheduler"
                                     | "accel_kernels"
                                     | "codec_widgets"
+                                    | "layout_scaling"
                             )
                         {
                             CYAN
@@ -4017,5 +4255,101 @@ mod operation_tests {
             "{widget_lines:?}"
         );
         assert!(widget_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{widget_lines:?}");
+    }
+
+    #[test]
+    fn layout_scaling_operations_tab_formats_human_readable_lines_without_raw_json() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("layout-scaling-op-format");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:layout_scaling").unwrap();
+
+        // Operations declaration exposes screen_width and screen_height.
+        let declared_fields = widget_list("layout_scaling", "fields");
+        assert!(declared_fields.contains(&"screen_width:uint"), "{declared_fields:?}");
+        assert!(declared_fields.contains(&"screen_height:uint"), "{declared_fields:?}");
+
+        // 1. Profile action with pinned scale renders human-readable labels and zero raw JSON.
+        app.action("op:choice:action:profile").unwrap();
+        app.action("op:field:display_dpi").unwrap();
+        app.input("144");
+        app.action("op:field:scale_preference").unwrap();
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        assert!(
+            !app.operation.result.contains('{'),
+            "Operations tab result must never contain raw JSON: {}",
+            app.operation.result
+        );
+        assert!(
+            app.operation.result.contains("Display scale"),
+            "{}",
+            app.operation.result
+        );
+        let (lines, _) = operation_result_lines(
+            "layout_scaling",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("layout_scaling formats human-readable lines");
+        assert!(lines.iter().any(|l| l.starts_with("Display scale profile")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Metrics (px):")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Typography (px):")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains('{') && !l.contains('}')), "{lines:?}");
+
+        // 2. Fit-window action with screen_width/screen_height renders clean fit summary.
+        app.action("op:choice:action:fit_window_to_screen").unwrap();
+        app.action("op:field:screen_width").unwrap();
+        app.input("1920");
+        app.action("op:field:screen_height").unwrap();
+        app.input("1080");
+        execute(&mut app, &mut canvas);
+        assert!(!app.operation.result.contains('{'), "{}", app.operation.result);
+        let (fit_lines, _) = operation_result_lines(
+            "layout_scaling",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("fit_window_to_screen formats human-readable lines");
+        assert!(fit_lines.iter().any(|l| l.contains("Fit window to screen")), "{fit_lines:?}");
+        assert!(fit_lines.iter().any(|l| l.contains("Fitted:")), "{fit_lines:?}");
+        assert!(fit_lines.iter().any(|l| l.contains("1920x1080")), "{fit_lines:?}");
+        assert!(fit_lines.iter().all(|l| !l.contains('{')), "{fit_lines:?}");
+
+        // 3. Focus-order action renders clean focus navigation lines.
+        app.action("op:choice:action:focus_order").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(!app.operation.result.contains('{'), "{}", app.operation.result);
+        let (focus_lines, _) = operation_result_lines(
+            "layout_scaling",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("focus_order formats human-readable lines");
+        assert!(focus_lines.iter().any(|l| l.contains("Keyboard focus order")), "{focus_lines:?}");
+        assert!(focus_lines.iter().any(|l| l.contains("Controls:")), "{focus_lines:?}");
+        assert!(focus_lines.iter().all(|l| !l.contains('{')), "{focus_lines:?}");
+
+        // 4. Restore-default-scale action renders clean lines.
+        app.action("op:choice:action:restore_default_scale").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(!app.operation.result.contains('{'), "{}", app.operation.result);
+        let (restore_lines, _) = operation_result_lines(
+            "layout_scaling",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("restore_default_scale formats human-readable lines");
+        assert!(restore_lines.iter().any(|l| l.contains("Default scale restored")), "{restore_lines:?}");
+        assert!(restore_lines.iter().all(|l| !l.contains('{')), "{restore_lines:?}");
+
+        // 5. Out-of-range DPI fails cleanly in Operations GUI with an Error line (no raw JSON).
+        app.action("op:choice:action:profile").unwrap();
+        app.operation.fields.insert("display_dpi".into(), "600".into());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.starts_with("Error:"), "{}", app.operation.result);
+        assert!(!app.operation.result.contains('{'), "{}", app.operation.result);
     }
 }

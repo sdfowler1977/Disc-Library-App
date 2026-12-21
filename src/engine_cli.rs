@@ -4335,7 +4335,33 @@ fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value
         )?;
         let _ = operation_path(&Value::Object(values.clone()), "path")?;
     }
+    if name == "layout_scaling" {
+        crate::dazzle_scaling_widgets::validate_layout_scaling_input(
+            &Value::Object(values.clone()),
+            false,
+        )?;
+    }
+    if matches!(name, "network_delivery" | "memory_budget") {
+        let allowed_saved: &[&str] = if name == "network_delivery" {
+            &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
+        } else {
+            &["mode", "ceiling_bytes", "reserve_bytes"]
+        };
+        for key in values.keys() {
+            if !allowed_saved.contains(&key.as_str()) {
+                return Err(format!("Unknown {name} field {key:?}"));
+            }
+        }
+    }
     Ok(values)
+}
+
+/// Validate an operation's persisted JSON defaults string before writing it
+/// to `studio.json` (shared across CLI `--settings-set`, MCP `settings_set`,
+/// and the Settings tab editor).
+pub(crate) fn validate_operation_defaults(name: &str, text: &str) -> R<()> {
+    let _ = operation_defaults(name, text)?;
+    Ok(())
 }
 
 fn merge_widget_state_layer(
@@ -4414,6 +4440,12 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let mut explicit = object(input)?;
     if matches!(name, "network_delivery" | "memory_budget") {
         validate_strict_operation_fields(name, &explicit)?;
+    }
+    if name == "layout_scaling" {
+        crate::dazzle_scaling_widgets::validate_layout_scaling_input(
+            &Value::Object(explicit.clone()),
+            true,
+        )?;
     }
     let delivery_action = if name == "network_delivery" {
         explicit
@@ -4533,29 +4565,191 @@ fn saved_delivery() -> R<crate::hw_encoder_tuning::SavedDelivery> {
     })
 }
 
+/// Resolve the live GUI window and canvas scaling target from `settings`
+/// (`layout.*` keys and saved `layout_scaling` defaults), environment overrides,
+/// and the active OS display density (`Xft.dpi` on Linux, monitor/system DPI on Windows).
+pub(crate) fn gui_layout_target_for(
+    settings: &crate::settings_registry::SettingsRegistry,
+) -> crate::layout_scaling::GuiLayoutTarget {
+    use crate::layout_scaling::{GuiLayoutTarget, DESIGN_HEIGHT, DESIGN_WIDTH, DPI_BASELINE};
+    use crate::settings_registry::Origin;
+
+    let saved_op: serde_json::Map<String, Value> = settings
+        .get_with_origin("layout_scaling")
+        .ok()
+        .filter(|(_, origin)| *origin != Origin::BuiltInDefault)
+        .and_then(|(val, _)| val.as_text().map(str::to_owned))
+        .and_then(|raw| operation_defaults("layout_scaling", &raw).ok())
+        .unwrap_or_default();
+
+    let read_u32 = |key: &str, field: &str, fallback: u32| -> u32 {
+        if let Ok(Some((_, raw))) = crate::overrides::studio_environment(key) {
+            if let Ok(v) = raw.trim().parse::<u32>() {
+                if v > 0 {
+                    return v;
+                }
+            }
+        }
+        if let Ok((val, origin)) = settings.get_with_origin(key) {
+            if origin != Origin::BuiltInDefault {
+                if let Some(n) = val.as_int().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0) {
+                    return n;
+                }
+            }
+        }
+        if let Some(n) = saved_op
+            .get(field)
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+        {
+            return n;
+        }
+        fallback
+    };
+
+    let logical_w = read_u32("layout.window_width", "window_width", DESIGN_WIDTH as u32);
+    let logical_h = read_u32("layout.window_height", "window_height", DESIGN_HEIGHT as u32);
+    let margin = read_u32("layout.margin", "margin", 24);
+
+    let pref_text: Option<String> = crate::overrides::studio_environment("layout.scale_preference")
+        .ok()
+        .flatten()
+        .map(|(_, raw)| raw)
+        .or_else(|| {
+            settings
+                .get_with_origin("layout.scale_preference")
+                .ok()
+                .filter(|(_, origin)| *origin != Origin::BuiltInDefault)
+                .and_then(|(val, _)| val.as_text().map(str::to_owned))
+        })
+        .or_else(|| {
+            saved_op
+                .get("scale_preference")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let pinned_scale = pref_text.and_then(|text| {
+        let t = text.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            t.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+        }
+    });
+
+    let explicit_dpi: Option<f32> = crate::overrides::studio_environment("layout.display_dpi")
+        .ok()
+        .flatten()
+        .and_then(|(_, raw)| raw.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            settings
+                .get_with_origin("layout.display_dpi")
+                .ok()
+                .filter(|(_, origin)| *origin != Origin::BuiltInDefault)
+                .and_then(|(val, _)| val.as_float().map(|f| f as f32))
+                .filter(|v| v.is_finite() && *v > 0.0)
+        })
+        .or_else(|| {
+            saved_op
+                .get("display_dpi")
+                .and_then(Value::as_f64)
+                .map(|f| f as f32)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
+
+    let dpi = explicit_dpi
+        .or_else(|| {
+            disc_os_ffi::capture_devices::desktop_dpi_x1000()
+                .filter(|&d| d > 0)
+                .map(|d| d as f32 / 1000.0)
+        })
+        .unwrap_or(DPI_BASELINE);
+
+    GuiLayoutTarget::resolve(logical_w, logical_h, dpi, pinned_scale, margin)
+}
+
+/// Resolve the live GUI layout target from persisted `studio.json` settings
+/// and live OS DPI, failing explicitly if `studio.json` is corrupt.
+pub(crate) fn gui_layout_target() -> R<crate::layout_scaling::GuiLayoutTarget> {
+    let settings = runtime_settings()?;
+    Ok(gui_layout_target_for(&settings))
+}
+
 /// The layout scaling request over the desktop's real display reports.
 ///
-/// A request that names no displays describes the monitors the system
-/// enumerates, so a layout scaling run reports the desktop it runs on. A
-/// desktop that exposes no monitor keeps the request's own default, and a
-/// process handed physical bounds measures them itself, so the logical size it
-/// reports is the bounds divided by the density rather than the bounds again.
-fn live_layout_input(request: &Value) -> R<Value> {
+/// Honors explicit `displays`, explicit/saved `layout.display_dpi`,
+/// `layout.window_width`, and `layout.window_height` even when live monitors
+/// exist. When no custom display or window geometry is requested or saved,
+/// enumerates the live desktop monitors and uses each monitor's reported
+/// `dpi_x1000` (honoring Linux `Xft.dpi` and Windows per-monitor DPI) rather
+/// than the X11 pixel-capture scale factor (`X11_SCALE_PERCENT = 100`).
+fn live_layout_input(request: &Value, raw_input: &str) -> R<Value> {
+    use crate::layout_scaling::{DisplayScale, DPI_BASELINE, MAX_DISPLAY_DPI, MIN_DISPLAY_DPI};
+    use crate::settings_registry::Origin;
+
     if request.get("displays").is_some() {
         return Ok(request.clone());
     }
-    let physical = crate::native::display_bounds_are_physical();
+
+    let explicit_map = serde_json::from_str::<serde_json::Map<String, Value>>(raw_input)
+        .unwrap_or_default();
+    let settings = runtime_settings()?;
+    let saved_op = settings
+        .get_with_origin("layout_scaling")
+        .ok()
+        .filter(|(_, origin)| *origin != Origin::BuiltInDefault)
+        .and_then(|(val, _)| val.as_text().map(str::to_owned))
+        .and_then(|raw| operation_defaults("layout_scaling", &raw).ok())
+        .unwrap_or_default();
+
+    let field_is_overridden = |setting_key: &str, field: &str| -> R<bool> {
+        if explicit_map.contains_key(field) || saved_op.contains_key(field) {
+            return Ok(true);
+        }
+        if crate::overrides::studio_environment(setting_key)?.is_some() {
+            return Ok(true);
+        }
+        let (_, origin) = settings
+            .get_with_origin(setting_key)
+            .map_err(|e| e.to_string())?;
+        Ok(origin != Origin::BuiltInDefault)
+    };
+
+    let custom_dpi = field_is_overridden("layout.display_dpi", "display_dpi")?;
+    let custom_w = field_is_overridden("layout.window_width", "window_width")?;
+    let custom_h = field_is_overridden("layout.window_height", "window_height")?;
+
+    if custom_dpi || custom_w || custom_h {
+        let mut input = request.clone();
+        if !custom_dpi {
+            if let Some(dpi_x1000) = disc_os_ffi::capture_devices::desktop_dpi_x1000()
+                .filter(|&d| d > 0)
+            {
+                let os_dpi = (dpi_x1000 as f64 / 1000.0)
+                    .clamp(f64::from(MIN_DISPLAY_DPI), f64::from(MAX_DISPLAY_DPI));
+                input["display_dpi"] = json!(os_dpi);
+            }
+        }
+        return Ok(input);
+    }
+
+    let bounds_physical =
+        crate::native::display_bounds_are_physical() || cfg!(target_os = "linux");
     let displays: Vec<Value> = disc_os_ffi::capture_devices::enumerate_monitors()
         .into_iter()
         .map(|monitor| {
-            // The layout module owns the display scale, so the desktop's
-            // percentage goes through its own clamp rather than a second copy
-            // of the range here.
-            let density =
-                crate::layout_scaling::DisplayScale::from_percent(monitor.scale_percent as f32)
-                    .factor();
+            let reported_dpi = if monitor.dpi_x1000 > 0 {
+                monitor.dpi_x1000 as f64 / 1000.0
+            } else {
+                f64::from(DPI_BASELINE) * f64::from(monitor.scale_percent.max(1)) / 100.0
+            };
+            let os_dpi =
+                reported_dpi.clamp(f64::from(MIN_DISPLAY_DPI), f64::from(MAX_DISPLAY_DPI));
+            let density = DisplayScale::from_dpi(os_dpi as f32).factor();
             let logical = |edge: u32| {
-                if physical {
+                if bounds_physical {
                     (f64::from(edge) / f64::from(density)).round().max(1.0) as u32
                 } else {
                     edge.max(1)
@@ -4564,7 +4758,7 @@ fn live_layout_input(request: &Value) -> R<Value> {
             json!({
                 "width": logical(monitor.bounds.width),
                 "height": logical(monitor.bounds.height),
-                "dpi": crate::layout_scaling::DPI_BASELINE * density,
+                "dpi": os_dpi,
             })
         })
         .collect();
@@ -4599,7 +4793,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
         "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
-        "layout_scaling" => dazzle_scaling_widgets::operation(&live_layout_input(&x)?),
+        "layout_scaling" => dazzle_scaling_widgets::operation(&live_layout_input(&x, input)?),
         "drive_health" => drive_health_operation(&x),
         "drive_watch" => drive_watch_operation(&x),
         "disc_identify" => disc_identify_operation(&x),

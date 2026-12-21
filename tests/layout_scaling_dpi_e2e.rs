@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 /// A monotonic counter for scratch names and serve ports: process-wide and
 /// collision-free across the parallel tests of this binary.
@@ -261,64 +262,20 @@ fn layout_scale_spans_the_resolution_and_display_scale_range() {
         assert_eq!(entry["defaulted"], false);
     }
 
-    // Out-of-range reports clamp to the supported range and say so; unusable
-    // reports default to one hundred percent and say so.
-    let extreme = operation(
-        &home,
-        json!({"action": "profile", "displays": [
-            display(1920, 1080, 24.0),
-            display(1920, 1080, 600.0),
-            display(1920, 1080, 0.0),
-            display(1920, 1080, -96.0),
-            {"width": 1920, "height": 1080},
-        ]}),
-    )
-    .expect("profile across the clamped and defaulted range");
-    let displays = profiles(&extreme);
-    assert_eq!(displays.len(), 5);
-    // 25% clamps to 50%: the report says it was clamped.
-    assert_eq!(displays[0]["clamped"], true);
-    assert_eq!(displays[0]["defaulted"], false);
-    assert!(
-        (number(&displays[0]["display_percent"]) - 50.0).abs() < 1e-2,
-        "24 dpi clamps to 50 percent: {}",
-        displays[0]["display_percent"]
-    );
-    assert_eq!(displays[0]["physical_width"], 960);
-    assert_eq!(displays[0]["physical_height"], 540);
-    // 625% clamps to 400%.
-    assert_eq!(displays[1]["clamped"], true);
-    assert!(
-        (number(&displays[1]["display_percent"]) - 400.0).abs() < 1e-2,
-        "600 dpi clamps to 400 percent: {}",
-        displays[1]["display_percent"]
-    );
-    assert_eq!(displays[1]["physical_width"], 7680);
-    assert_eq!(displays[1]["physical_height"], 4320);
-    // Zero and negative DPI are unusable: one hundred percent, defaulted.
-    for index in [2, 3] {
-        assert_eq!(displays[index]["defaulted"], true, "report {index}");
-        assert_eq!(displays[index]["clamped"], false, "report {index}");
+    // Out-of-range, non-positive, and incomplete display reports are strictly
+    // refused on the user CLI/MCP surface (no silent clamp or silent fallback).
+    for rejected in [
+        json!({"action": "profile", "displays": [display(1920, 1080, 24.0)]}),
+        json!({"action": "profile", "displays": [display(1920, 1080, 600.0)]}),
+        json!({"action": "profile", "displays": [display(1920, 1080, 0.0)]}),
+        json!({"action": "profile", "displays": [display(1920, 1080, -96.0)]}),
+        json!({"action": "profile", "displays": [{"width": 1920, "height": 1080}]}),
+    ] {
         assert!(
-            (number(&displays[index]["display_percent"]) - 100.0).abs() < 1e-6,
-            "report {index}: {}",
-            displays[index]["display_percent"]
-        );
-        assert_eq!(displays[index]["physical_width"], 1920);
-        assert_eq!(displays[index]["physical_height"], 1080);
-        assert!(
-            (number(&displays[index]["layout_scale"]) - 1.44).abs() < 1e-4,
-            "report {index}: {}",
-            displays[index]["layout_scale"]
+            operation(&home, rejected.clone()).is_err(),
+            "expected strict rejection for {rejected}"
         );
     }
-    // A report without a DPI keeps the baseline: not defaulted.
-    assert_eq!(displays[4]["defaulted"], false);
-    assert!(
-        (number(&displays[4]["display_percent"]) - 100.0).abs() < 1e-6,
-        "a missing DPI keeps the baseline: {}",
-        displays[4]["display_percent"]
-    );
 
     // The live desktop leg: a request that names no displays profiles the
     // monitors the system enumerates, or the shipped window when the desktop
@@ -997,4 +954,511 @@ impl Drop for Serve {
         self.child.kill().ok();
         let _ = self.child.wait();
     }
+}
+
+/// Read the width and height from a PNG file's IHDR chunk.
+fn png_dimensions(path: &std::path::Path) -> (u32, u32) {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    assert!(bytes.len() >= 24, "PNG too small: {} bytes", bytes.len());
+    assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n", "invalid PNG signature");
+    assert_eq!(&bytes[12..16], b"IHDR", "missing IHDR chunk");
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (width, height)
+}
+
+/// Remove a temporary directory on drop so relocated-binary scratch stays clean.
+struct TempDirGuard(std::path::PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// P1: Rendered GUI genuinely scales from saved `layout.scale_preference` and
+/// `layout.display_dpi` instead of rendering pixel-identical at 1200x750.
+#[test]
+fn rendered_gui_snapshot_scales_with_scale_preference_and_dpi() {
+    let home = scratch_home("gui-snapshot-scale");
+    settings(&home, &["--settings-set", "layout.display_dpi=96"]).expect("set 96 dpi");
+    settings(&home, &["--settings-set", "layout.scale_preference=auto"]).expect("set auto");
+
+    let snap_100 = home.join("gui-100.png");
+    let out_100 = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &home)
+        .args(["--snapshot", snap_100.to_str().unwrap()])
+        .output()
+        .expect("run 100% snapshot");
+    assert!(
+        out_100.status.success(),
+        "100% snapshot failed: {}",
+        String::from_utf8_lossy(&out_100.stderr)
+    );
+    assert_eq!(png_dimensions(&snap_100), (1200, 750));
+
+    // Pinning scale preference to 2x renders a genuinely 2400x1500 scaled GUI.
+    settings(&home, &["--settings-set", "layout.scale_preference=2"]).expect("pin 2x");
+    let snap_200 = home.join("gui-200.png");
+    let out_200 = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &home)
+        .args(["--snapshot", snap_200.to_str().unwrap()])
+        .output()
+        .expect("run 200% snapshot");
+    assert!(
+        out_200.status.success(),
+        "200% snapshot failed: {}",
+        String::from_utf8_lossy(&out_200.stderr)
+    );
+    assert_eq!(png_dimensions(&snap_200), (2400, 1500));
+    assert_ne!(
+        std::fs::read(&snap_100).unwrap(),
+        std::fs::read(&snap_200).unwrap(),
+        "2x scaled snapshot must not be pixel-identical to 100%"
+    );
+
+    // Returning to auto with 144 DPI renders a 150% (1800x1125) GUI.
+    settings(&home, &["--settings-set", "layout.scale_preference=auto"]).expect("auto");
+    settings(&home, &["--settings-set", "layout.display_dpi=144"]).expect("144 dpi");
+    let snap_150 = home.join("gui-150.png");
+    let out_150 = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &home)
+        .args([
+            "--snapshot",
+            snap_150.to_str().unwrap(),
+            "--screen",
+            "operations-layout_scaling",
+        ])
+        .output()
+        .expect("run 150% operations snapshot");
+    assert!(
+        out_150.status.success(),
+        "150% snapshot failed: {}",
+        String::from_utf8_lossy(&out_150.stderr)
+    );
+    assert_eq!(png_dimensions(&snap_150), (1800, 1125));
+}
+
+/// P1: Relocated binary runs 100% cleanly outside the repository with zero
+/// `design/` directory on disk (all `.dzv3` scaling widgets embedded via
+/// `include_str!`).
+#[test]
+fn relocated_binary_works_without_design_directory_on_disk() {
+    let isolated = std::env::temp_dir().join(format!(
+        "disc-library-relocated-layout-scaling-{}-{}",
+        std::process::id(),
+        SCRATCH.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _cleanup = TempDirGuard(isolated.clone());
+    let bin_dir = isolated.join("bin");
+    let data_dir = isolated.join("data");
+    let empty_cwd = isolated.join("cwd");
+    std::fs::create_dir_all(&bin_dir).expect("bin dir");
+    std::fs::create_dir_all(&data_dir).expect("data dir");
+    std::fs::create_dir_all(&empty_cwd).expect("cwd dir");
+    assert!(!empty_cwd.join("design").exists());
+    assert!(!isolated.join("design").exists());
+
+    let relocated_bin = bin_dir.join(if cfg!(windows) {
+        "disc-library.exe"
+    } else {
+        "disc-library"
+    });
+    std::fs::copy(binary(), &relocated_bin).expect("copy compiled binary");
+
+    // 1. CLI --layout-scaling works from empty CWD with no design/ tree.
+    let cli = Command::new(&relocated_bin)
+        .current_dir(&empty_cwd)
+        .env("DISC_LIBRARY_DATA", &data_dir)
+        .args([
+            "--layout-scaling",
+            r#"{"action":"profile","display_dpi":144,"window_width":1200,"window_height":750}"#,
+        ])
+        .output()
+        .expect("run relocated CLI");
+    assert!(
+        cli.status.success(),
+        "relocated CLI failed: {}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let report: Value =
+        serde_json::from_slice(&cli.stdout).expect("relocated CLI stdout parses as JSON");
+    assert_eq!(report["widget"], "widget.disc-library.display-scale");
+    assert_eq!(report["displays"][0]["physical_width"], 1800);
+    assert_eq!(report["displays"][0]["physical_height"], 1125);
+
+    // 2. Relocated GUI snapshot validates shipped scaling declarations & renders.
+    let snap = empty_cwd.join("relocated-ops.png");
+    let gui = Command::new(&relocated_bin)
+        .current_dir(&empty_cwd)
+        .env("DISC_LIBRARY_DATA", &data_dir)
+        .args([
+            "--snapshot",
+            snap.to_str().unwrap(),
+            "--screen",
+            "operations-layout_scaling",
+        ])
+        .output()
+        .expect("run relocated snapshot");
+    assert!(
+        gui.status.success(),
+        "relocated snapshot failed: {}",
+        String::from_utf8_lossy(&gui.stderr)
+    );
+    let (sw, sh) = png_dimensions(&snap);
+    assert!(sw >= 600 && sh >= 375, "unexpected snapshot size {sw}x{sh}");
+}
+
+/// P1: Pinned `layout.scale_preference` updates the FULL effective scale
+/// (`metrics`, `type_scale`, `summary`, `declared_summary`, and
+/// `fit_window_to_screen`), not only `layout_scale`.
+#[test]
+fn pinned_scale_preference_updates_full_effective_metrics_and_fit() {
+    let home = scratch_home("pinned-full");
+    settings(&home, &["--settings-set", "layout.scale_preference=2"]).expect("pin 2x");
+    settings(&home, &["--settings-set", "layout.display_dpi=96"]).expect("96 dpi");
+
+    let profile = operation(
+        &home,
+        json!({"action": "profile", "window_width": 1200, "window_height": 750}),
+    )
+    .expect("pinned profile");
+    let d = &profiles(&profile)[0];
+    assert_eq!(d["pinned"], true);
+    assert!((number(&d["derived_scale"]) - 1.0).abs() < 1e-4);
+    assert!((number(&d["layout_scale"]) - 2.0).abs() < 1e-4);
+    assert_eq!(d["metrics"]["margin"], 48);
+    assert_eq!(d["metrics"]["control_height"], 56);
+    assert_eq!(d["metrics"]["focus_ring"], 4);
+    assert_eq!(d["type_scale"]["page_title"], 48);
+    assert_eq!(d["type_scale"]["body"], 28);
+    assert!(d["summary"].as_str().unwrap().contains("2.00"), "{d:?}");
+    assert_eq!(d["summary"], d["declared_summary"]);
+
+    let fit = operation(
+        &home,
+        json!({
+            "action": "fit_window_to_screen",
+            "window_width": 1200,
+            "window_height": 750,
+            "screen_width": 1920,
+            "screen_height": 1080,
+            "margin": 24
+        }),
+    )
+    .expect("pinned fit");
+    let fitted = &fit["fitted"];
+    assert_eq!(fitted["pinned"], true);
+    assert!((number(&fitted["layout_scale"]) - 2.0).abs() < 1e-4);
+    assert!((number(&fitted["derived_scale"]) - 1.0).abs() < 1e-4);
+    assert_eq!(fitted["physical_width"], 2400);
+    assert_eq!(fitted["physical_height"], 1500);
+    assert_eq!(fitted["margin"], 48);
+    assert!(fitted["width"].as_u64().unwrap() <= 1920 - 96);
+    assert!(fitted["height"].as_u64().unwrap() <= 1080 - 96);
+}
+
+/// P1 (Linux): Live X11 display detection honors `Xft.dpi=144` (reporting
+/// 150% instead of hardcoded 100%) and scales GUI snapshots automatically, AND
+/// saved `layout.*` settings still take precedence when a live monitor exists.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_linux_xft_dpi_and_saved_layout_settings_precedence() {
+    struct XvfbGuard(std::process::Child);
+    impl Drop for XvfbGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    // Pick a free X display number for a private 1920x1080 Xvfb session.
+    let mut started = None;
+    for offset in 0..20u32 {
+        let num = 71 + ((std::process::id() + offset) % 25);
+        let disp = format!(":{num}");
+        if std::path::Path::new(&format!("/tmp/.X{num}-lock")).exists() {
+            continue;
+        }
+        let child = match Command::new("Xvfb")
+            .args([
+                &disp,
+                "-screen",
+                "0",
+                "1920x1080x24",
+                "-nolisten",
+                "tcp",
+                "-noreset",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let guard = XvfbGuard(child);
+        let socket = format!("/tmp/.X11-unix/X{num}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if std::path::Path::new(&socket).exists() {
+                started = Some((disp.clone(), guard));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if started.is_some() {
+            break;
+        }
+    }
+    let (disp, _xvfb) = started.expect("start private Xvfb display");
+
+    // Set Xft.dpi: 144 (150%) on the Xvfb root RESOURCE_MANAGER property.
+    let mut xrdb = Command::new("xrdb")
+        .env("DISPLAY", &disp)
+        .arg("-merge")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn xrdb");
+    {
+        use std::io::Write;
+        xrdb.stdin
+            .take()
+            .expect("xrdb stdin")
+            .write_all(b"Xft.dpi: 144\n")
+            .expect("write Xft.dpi");
+    }
+    let xrdb_out = xrdb.wait_with_output().expect("wait xrdb");
+    assert!(
+        xrdb_out.status.success(),
+        "xrdb -merge failed: {}",
+        String::from_utf8_lossy(&xrdb_out.stderr)
+    );
+
+    let home = scratch_home("live-xft-dpi");
+
+    // 1. Live profile with no saved layout.* honors Xft.dpi=144 (150%, not 100%).
+    let live_out = Command::new(binary())
+        .env("DISPLAY", &disp)
+        .env("DISC_LIBRARY_DATA", &home)
+        .args(["--layout-scaling", r#"{"action":"profile"}"#])
+        .output()
+        .expect("run live Xft.dpi profile");
+    assert!(
+        live_out.status.success(),
+        "live Xft.dpi profile failed: {}",
+        String::from_utf8_lossy(&live_out.stderr)
+    );
+    let live: Value = serde_json::from_slice(&live_out.stdout).expect("parse live profile");
+    let first = &profiles(&live)[0];
+    assert!(
+        (number(&first["dpi"]) - 144.0).abs() < 1e-2,
+        "live Xft.dpi=144 was ignored: {first:?}"
+    );
+    assert!(
+        (number(&first["display_percent"]) - 150.0).abs() < 1e-2,
+        "expected 150% from Xft.dpi=144: {first:?}"
+    );
+    assert_eq!(first["physical_width"], 1920);
+    assert_eq!(first["physical_height"], 1080);
+    assert_eq!(first["logical_width"], 1280);
+    assert_eq!(first["logical_height"], 720);
+
+    // 2. Live GUI snapshot with Xft.dpi=144 and NO saved layout.* scales to 1800x1125.
+    let snap = home.join("xft144.png");
+    let snap_out = Command::new(binary())
+        .env("DISPLAY", &disp)
+        .env("DISC_LIBRARY_DATA", &home)
+        .args(["--snapshot", snap.to_str().unwrap()])
+        .output()
+        .expect("run Xft.dpi=144 snapshot");
+    assert!(
+        snap_out.status.success(),
+        "Xft.dpi=144 snapshot failed: {}",
+        String::from_utf8_lossy(&snap_out.stderr)
+    );
+    assert_eq!(png_dimensions(&snap), (1800, 1125));
+
+    // 3. Saved layout.* settings MUST be honored even when the live Xvfb monitor exists!
+    settings(&home, &["--settings-set", "layout.display_dpi=192"]).expect("save dpi 192");
+    settings(&home, &["--settings-set", "layout.window_width=1600"]).expect("save width 1600");
+    settings(&home, &["--settings-set", "layout.window_height=900"]).expect("save height 900");
+    let saved_out = Command::new(binary())
+        .env("DISPLAY", &disp)
+        .env("DISC_LIBRARY_DATA", &home)
+        .args(["--layout-scaling", r#"{"action":"profile"}"#])
+        .output()
+        .expect("run profile with saved layout.* under live Xvfb");
+    assert!(
+        saved_out.status.success(),
+        "saved layout.* profile failed: {}",
+        String::from_utf8_lossy(&saved_out.stderr)
+    );
+    let saved: Value = serde_json::from_slice(&saved_out.stdout).expect("parse saved profile");
+    let saved_first = &profiles(&saved)[0];
+    assert!(
+        (number(&saved_first["dpi"]) - 192.0).abs() < 1e-2,
+        "saved layout.display_dpi=192 was overridden by live monitor: {saved_first:?}"
+    );
+    assert_eq!(saved_first["logical_width"], 1600);
+    assert_eq!(saved_first["logical_height"], 900);
+    assert_eq!(saved_first["physical_width"], 3200);
+    assert_eq!(saved_first["physical_height"], 1800);
+}
+
+/// P2: Strict JSON, schema, settings, `operation_defaults`, and `.dzv3`
+/// canonical digest validation across CLI, MCP `tools/list`, MCP `tools/call`,
+/// and MCP `settings_set`.
+#[test]
+fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
+    // 1. operations.dzv3 declares screen_width/screen_height and its canonical digest matches.
+    let ops_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let ops: Value =
+        serde_json::from_str(&std::fs::read_to_string(&ops_path).expect("read operations.dzv3"))
+            .expect("parse operations.dzv3");
+    let op_fields: Vec<&str> = ops["controls"]["layout_scaling"]["fields"]
+        .as_array()
+        .expect("layout_scaling fields")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(op_fields.contains(&"screen_width:uint"), "{op_fields:?}");
+    assert!(op_fields.contains(&"screen_height:uint"), "{op_fields:?}");
+    let declared_digest = ops["content_digest"].as_str().expect("content_digest");
+    let mut body = ops.clone();
+    body.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&body).unwrap();
+    let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
+    assert_eq!(declared_digest, computed, "operations.dzv3 content_digest mismatch");
+
+    let home = scratch_home("strict-cli-mcp");
+    std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").expect("enable mcp");
+
+    // 2. CLI rejects invalid layout.* settings and invalid operation_defaults without poisoning studio.json.
+    for bad_setting in [
+        "layout.scale_preference=bogus",
+        "layout.scale_preference=",
+        "layout.scale_preference=0",
+        "layout.scale_preference=9",
+        "layout.display_dpi=24",
+        "layout.display_dpi=600",
+        "layout.display_dpi=0",
+        r#"operation_defaults.layout_scaling={"bogus":1}"#,
+        r#"operation_defaults.layout_scaling={"display_dpi":600}"#,
+        r#"operation_defaults.layout_scaling={"scale_preference":"bad"}"#,
+    ] {
+        assert!(
+            settings(&home, &["--settings-set", bad_setting]).is_err(),
+            "CLI --settings-set should reject {bad_setting}"
+        );
+    }
+    assert!(
+        !home.join("studio.json").exists(),
+        "rejected CLI settings must never create/poison studio.json"
+    );
+
+    // 3. CLI strictly rejects unknown fields, null, empty/blank, wrong types, and out-of-range values.
+    let bad_payloads = [
+        json!({"bogus": 1}),
+        json!({"action": null}),
+        json!({"action": ""}),
+        json!({"action": "   "}),
+        json!({"display_dpi": null}),
+        json!({"display_dpi": "144"}),
+        json!({"display_dpi": 24}),
+        json!({"display_dpi": 600}),
+        json!({"scale_preference": null}),
+        json!({"scale_preference": ""}),
+        json!({"scale_preference": "   "}),
+        json!({"scale_preference": "9"}),
+        json!({"displays": []}),
+        json!({"displays": null}),
+        json!({"displays": [{"width": 1920, "height": 1080}]}),
+        json!({"displays": [{"width": 1920, "height": 1080, "dpi": 96, "extra": true}]}),
+    ];
+    for payload in &bad_payloads {
+        assert!(
+            operation(&home, payload.clone()).is_err(),
+            "CLI --layout-scaling should reject {payload}"
+        );
+    }
+
+    // 4. MCP tools/list exposes strict schema (additionalProperties: false, screen_width, screen_height).
+    let server = Serve::start(&home);
+    let key = std::fs::read_to_string(home.join("harness-v2.key")).expect("key");
+    let _ = Serve::call(server.address(), key.trim(), json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                   "clientInfo": {"name": "strict-validation-e2e", "version": "1"}}
+    }));
+    let _ = Serve::call(server.address(), key.trim(), json!({
+        "jsonrpc": "2.0", "method": "notifications/initialized", "params": {}
+    }));
+    let listed = Serve::call(server.address(), key.trim(), json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
+    }));
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|t| t["name"] == "layout_scaling")
+        .expect("layout_scaling tool");
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["additionalProperties"], false, "{schema}");
+    assert!(schema["properties"].get("screen_width").is_some(), "{schema}");
+    assert!(schema["properties"].get("screen_height").is_some(), "{schema}");
+    assert_eq!(
+        schema["properties"]["displays"]["items"]["additionalProperties"],
+        false,
+        "{schema}"
+    );
+
+    // 5. MCP tools/call rejects unknown fields, null input, blank/out-of-range fields.
+    let mut rpc_id = 10;
+    for payload in bad_payloads
+        .iter()
+        .cloned()
+        .chain(std::iter::once(json!({"input": null})))
+    {
+        rpc_id += 1;
+        let resp = Serve::call(server.address(), key.trim(), json!({
+            "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
+            "params": {"name": "layout_scaling", "arguments": payload}
+        }));
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "MCP layout_scaling should reject {payload}: {resp}"
+        );
+    }
+
+    // 6. MCP settings_set rejects invalid layout.* and operation_defaults without poisoning studio.json.
+    for (setting_key, setting_val) in [
+        ("layout.scale_preference", "bogus"),
+        ("layout.scale_preference", ""),
+        ("layout.scale_preference", "9"),
+        ("layout.display_dpi", "24"),
+        ("layout.display_dpi", "600"),
+        ("operation_defaults.layout_scaling", r#"{"bogus":1}"#),
+        ("operation_defaults.layout_scaling", r#"{"display_dpi":600}"#),
+        ("operation_defaults.layout_scaling", r#"{"scale_preference":"bad"}"#),
+    ] {
+        rpc_id += 1;
+        let resp = Serve::call(server.address(), key.trim(), json!({
+            "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call",
+            "params": {
+                "name": "settings_set",
+                "arguments": {"key": setting_key, "value": setting_val}
+            }
+        }));
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "MCP settings_set should reject {setting_key}={setting_val}: {resp}"
+        );
+    }
+    assert!(
+        !home.join("studio.json").exists(),
+        "rejected MCP settings_set calls must never create/poison studio.json"
+    );
 }

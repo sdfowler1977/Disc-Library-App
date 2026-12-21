@@ -4853,6 +4853,41 @@ impl Desktop {
                     "system_bytes": {"type": "integer"},
                     "accelerator_bytes": {"type": "integer"}
                 });
+            } else if name == "layout_scaling" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "profile",
+                            "restore_default_scale",
+                            "fit_window_to_screen",
+                            "focus_order"
+                        ]
+                    },
+                    "scale_preference": {"type": "string", "minLength": 1},
+                    "display_dpi": {"type": "number", "minimum": 48.0, "maximum": 384.0},
+                    "window_width": {"type": "integer", "minimum": 1},
+                    "window_height": {"type": "integer", "minimum": 1},
+                    "screen_width": {"type": "integer", "minimum": 1},
+                    "screen_height": {"type": "integer", "minimum": 1},
+                    "margin": {"type": "integer", "minimum": 1},
+                    "displays": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "width": {"type": "integer", "minimum": 1},
+                                "height": {"type": "integer", "minimum": 1},
+                                "dpi": {"type": "number", "minimum": 48.0, "maximum": 384.0}
+                            },
+                            "required": ["width", "height", "dpi"],
+                            "additionalProperties": false
+                        }
+                    }
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -4987,7 +5022,7 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(k, "network_delivery" | "memory_budget") {
+            if matches!(k, "network_delivery" | "memory_budget" | "layout_scaling") {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());
@@ -4997,6 +5032,9 @@ impl App for Desktop {
             let input = match x.get("input") {
                 Some(V::String(text)) => text.clone(),
                 Some(V::Object(_)) => x["input"].to_string(),
+                Some(V::Null) if matches!(k, "network_delivery" | "memory_budget" | "layout_scaling") => {
+                    return Err("Operation input must be a JSON object or JSON text".into());
+                }
                 Some(V::Null) | None => x.to_string(),
                 _ => return Err("Operation input must be a JSON object or JSON text".into()),
             };
@@ -5263,6 +5301,15 @@ impl App for Desktop {
                     reg.set_compute_devices(crate::engine_cli::compute_device_inventory_for(&raw_val));
                 }
                 reg.set_user(key, parsed).map_err(|e| e.to_string())?;
+                if key == "pipeline.steps" {
+                    crate::planner::pipeline_steps(Some(&raw_val))?;
+                }
+                if crate::settings_registry::OPERATIONS
+                    .iter()
+                    .any(|op| op.0 == key)
+                {
+                    crate::engine_cli::validate_operation_defaults(key, &raw_val)?;
+                }
                 }
                 let (applied, origin) = reg.get_with_origin(key).map_err(|e| e.to_string())?;
                 let encode_device = changing_encode_device
