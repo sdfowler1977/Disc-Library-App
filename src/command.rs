@@ -115,6 +115,12 @@ pub fn cli(a: &[String]) -> R<String> {
             .map(String::as_str)
             .ok_or("Missing argument".to_string())
     };
+    // The intake surfaces answer a JSON object and keep the plain path
+    // arguments they were published with.
+    if let Some((name, request)) = crate::intake_delivery::command_line(a) {
+        let input = request?.unwrap_or_else(|| "{}".to_owned());
+        return Ok(crate::engine_cli::operation(name, &input)?.to_string());
+    }
     if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| name != "dvd_nav" || a.get(2).is_some_and(|arg| arg.trim_start().starts_with('{'))) {
         let input = crate::engine_cli::operation_arguments(name, &a[2..])?;
         let watch_start = name == "render_queue"

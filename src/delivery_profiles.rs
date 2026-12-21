@@ -21,9 +21,41 @@
 
 use std::path::Path;
 
-use crate::disc::R;
-use crate::media_pipeline::aac::AacEncoderConfig;
-use crate::media_pipeline::profile::Profile;
+/// The result a delivery plan reports with.
+pub type R<T> = Result<T, String>;
+
+/// What the probe read from a source file: the picture geometry, the frame
+/// rate and the program length a delivery plan is selected against.
+///
+/// The plan is chosen against these numbers alone, so the same plan is
+/// reached from the library, from the command line and from the served
+/// bridge whether the probe was the media pipeline's or the intake's.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SourceProfile {
+    /// The picture width in pictures.
+    pub width: u32,
+    /// The picture height in pictures.
+    pub height: u32,
+    /// The pixel aspect as a numerator and a denominator, when the probe
+    /// read one.
+    pub pixel_aspect: Option<(u32, u32)>,
+    /// The frame rate as a numerator and a denominator, when the probe read
+    /// one.
+    pub frame_rate: Option<(u32, u32)>,
+    /// The program length in seconds, when the probe read one.
+    pub duration: Option<f64>,
+}
+
+/// The soundtrack settings a layout selects for the AAC encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioEncoderConfig {
+    /// The sample rate in hertz.
+    pub sample_rate: u32,
+    /// The channel count.
+    pub channels: u16,
+    /// The soundtrack rate in kilobits per second.
+    pub bitrate_kbps: u32,
+}
 
 /// One playback target a finished file can be delivered for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +156,7 @@ impl PlaybackProfile {
     /// of at most 120 pictures per second. A source whose frame rate the
     /// probe could not read falls back to the film rate the product
     /// publishes; one whose frame rate is malformed is refused.
-    pub fn select(self, source: &Profile, source_channels: u32) -> R<DeliveryPlan> {
+    pub fn select(self, source: &SourceProfile, source_channels: u32) -> R<DeliveryPlan> {
         let (w, h) = (source.width, source.height);
         if w < 16 || h < 16 || w > 8_192 || h > 4_320 {
             return Err(format!(
@@ -284,8 +316,8 @@ impl AudioLayout {
 
     /// The encoder configuration this layout selects, for the pipeline's
     /// AAC encoder.
-    pub fn encoder_config(&self) -> AacEncoderConfig {
-        AacEncoderConfig {
+    pub fn encoder_config(&self) -> AudioEncoderConfig {
+        AudioEncoderConfig {
             sample_rate: self.sample_rate_hz,
             channels: self.channels as u16,
             bitrate_kbps: self.bitrate_kbps,
@@ -445,7 +477,7 @@ fn gop_factor(interval_seconds: f64) -> f64 {
 #[derive(Debug, Clone)]
 pub struct BatchSource {
     /// What the probe read from the source file.
-    pub profile: Profile,
+    pub profile: SourceProfile,
     /// The channels the soundtrack carries, zero when the probe could not
     /// count them.
     pub channels: u32,
@@ -551,25 +583,30 @@ pub fn check_volume(path: &Path, total_bytes: u64, reserve_bytes: u64) -> R<Spac
     space_check(total_bytes, free_space(path)?, reserve_bytes)
 }
 
+/// The command line the delivery plan is published with: the request its
+/// arguments carry, which the plan answers.
+///
+/// The plan is named as `--delivery-profiles <action> <paths>`. The action
+/// may be left out, and the paths alone plan the delivery the profile the
+/// settings hold selects.
+pub fn request(a: &[String]) -> R<Option<String>> {
+    if a.get(1).map(String::as_str) != Some("--delivery-profiles") {
+        return Ok(None);
+    }
+    crate::intake_cli::build("delivery_profiles", &a[2..]).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media_pipeline::profile::Colour;
 
-    fn source(width: u32, height: u32) -> Profile {
-        Profile {
+    fn source(width: u32, height: u32) -> SourceProfile {
+        SourceProfile {
             width,
             height,
-            video: "H.264".into(),
-            audio: "aac".into(),
-            audio_tracks: 1,
-            subtitles: 0,
-            duration: Some(3_600.0),
-            colour: Colour::default(),
-            format: "yuv420p".into(),
-            frame_rate: Some((24_000, 1_001)),
             pixel_aspect: None,
-            interlaced: false,
+            frame_rate: Some((24_000, 1_001)),
+            duration: Some(3_600.0),
         }
     }
 

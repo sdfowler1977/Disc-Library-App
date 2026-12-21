@@ -268,6 +268,27 @@ pub struct RecipeHistoryOutcome {
     pub recorded: bool,
 }
 
+/// The delivery plan's view of the source the probe read.
+fn delivery_source(source: &profile::Profile) -> crate::delivery_profiles::SourceProfile {
+    crate::delivery_profiles::SourceProfile {
+        width: source.width,
+        height: source.height,
+        pixel_aspect: source.pixel_aspect,
+        frame_rate: source.frame_rate,
+        duration: source.duration,
+    }
+}
+
+/// The AAC encoder settings a delivery plan's audio layout selects.
+fn aac_config_for(layout: &crate::delivery_profiles::AudioLayout) -> aac::AacEncoderConfig {
+    let config = layout.encoder_config();
+    aac::AacEncoderConfig {
+        sample_rate: config.sample_rate,
+        channels: config.channels,
+        bitrate_kbps: config.bitrate_kbps,
+    }
+}
+
 /// Run the pipeline.
 ///
 /// The run reports every stage to the follower as it works. A run that
@@ -374,7 +395,7 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
         .or_else(|| preserved_matroska.first().map(|t| u32::from(t.spec.channels))).unwrap_or(0);
 
     report(follower, Stage::Plan, 0, 0, "Choosing the delivery");
-    let plan = request.profile.select(&source, channels)?;
+    let plan = request.profile.select(&delivery_source(&source), channels)?;
     let encoder = plan_encoder(request, &plan);
     let measured_peak = measured_content_peak(&request.source, kind, &source);
     let colour = colour_settings(request.profile, &source, measured_peak);
@@ -551,7 +572,7 @@ impl Delivery {
                 .find(|track| track.is_video()).map_or(0, |track| track.start_delay_ms);
         }
         for soundtrack in soundtracks {
-            let config = plan.audio.encoder_config();
+            let config = aac_config_for(&plan.audio);
             let sound = aac::AacEncoder::with_config(config);
             let esds = aac_config(
                 &sound.audio_specific_config(),
@@ -767,7 +788,7 @@ impl Delivery {
         if index >= self.sound_count {
             return Err("The delivery carries no soundtrack".into());
         }
-        let config = self.plan.audio.encoder_config();
+        let config = aac_config_for(&self.plan.audio);
         let samples: Vec<i16> = track
             .samples
             .iter()

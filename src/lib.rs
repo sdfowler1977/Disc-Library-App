@@ -21,6 +21,10 @@ pub mod interchange_atoms;
 pub mod media_organizer;
 pub mod motion_graphics;
 pub mod audio_restoration;
+pub mod delivery_profiles;
+pub mod file_intake;
+pub mod legacy_intake;
+pub mod intake_cli;
 pub mod render_queue;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;

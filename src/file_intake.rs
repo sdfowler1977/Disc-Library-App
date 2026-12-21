@@ -16,7 +16,6 @@
 //! head noise, tape hiss - are never claimed at intake; they are confirmed
 //! during restoration.
 
-use crate::disc::R;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -25,6 +24,9 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
+
+/// The result the intake reports with.
+pub type R<T> = Result<T, String>;
 
 /// Bytes read from the head of a file for container survey.
 const HEAD: usize = 8 * 1024 * 1024;
@@ -37,6 +39,8 @@ pub enum Container {
     /// Base media container: the moving picture, the audio and the metadata
     /// boxes of the ISO base media family.
     IsoBaseMedia,
+    /// The QuickTime form of the base media container.
+    QuickTime,
     /// Matroska family, including the web media subset.
     Matroska,
     /// Audio video interleaved container.
@@ -51,6 +55,10 @@ pub enum Container {
     Flv,
     /// Ogg container.
     Ogg,
+    /// Resource interchange file format: the wave form audio file.
+    RiffWave,
+    /// The free lossless audio codec's own stream.
+    Flac,
     /// A raw elementary video or audio stream.
     Elementary,
     /// Not a container this survey recognizes.
@@ -62,6 +70,7 @@ impl Container {
     pub fn name(self) -> &'static str {
         match self {
             Self::IsoBaseMedia => "iso-base-media",
+            Self::QuickTime => "quicktime",
             Self::Matroska => "matroska",
             Self::Avi => "avi",
             Self::ProgramStream => "program-stream",
@@ -69,6 +78,8 @@ impl Container {
             Self::Asf => "asf",
             Self::Flv => "flv",
             Self::Ogg => "ogg",
+            Self::RiffWave => "riff-wave",
+            Self::Flac => "flac",
             Self::Elementary => "elementary",
             Self::Unknown => "unknown",
         }
@@ -124,15 +135,14 @@ impl VideoCodec {
             "V_VP8" | "vp08" => Self::Vp8,
             "V_VP9" | "vp09" => Self::Vp9,
             "V_AV1" | "av01" => Self::Av1,
-            "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" | "mp4v" | "MP4V" => {
-                Self::Mpeg4Asp
-            }
+            "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" | "mp4v" | "MP4V"
+            | "MP43" | "MP42" | "DIVX" | "XVID" => Self::Mpeg4Asp,
             "V_MPEG2" | "mpg2" | "MPG2" => Self::Mpeg2,
             "V_MPEG1" | "mpg1" | "MPG1" => Self::Mpeg1,
             "V_MJPEG" | "MJPG" | "mjpg" => Self::Mjpeg,
             "V_DV" | "dvhd" | "DVS " | "DVSD" => Self::Dv,
             "V_WMV1" | "V_WMV2" | "V_WMV3" | "WMV2" | "WMV3" => Self::Wmv,
-            "V_VC1" | "VC-1" => Self::Vc1,
+            "V_VC1" | "VC-1" | "WVC1" => Self::Vc1,
             "V_THEORA" => Self::Theora,
             "FLV1" | "Sorenson" => Self::H263,
             _ => Self::Unknown,
@@ -153,6 +163,7 @@ pub enum AudioCodec {
     Pcm,
     Dts,
     Flac,
+    Alac,
     Wma,
     #[default]
     Unknown,
@@ -171,6 +182,7 @@ impl AudioCodec {
             Self::Pcm => "pcm",
             Self::Dts => "dts",
             Self::Flac => "flac",
+            Self::Alac => "alac",
             Self::Wma => "wma",
             Self::Unknown => "unknown",
         }
@@ -188,6 +200,7 @@ impl AudioCodec {
             "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "sowt" | "twos" | "lpcm" => Self::Pcm,
             "A_DTS" => Self::Dts,
             "A_FLAC" | "fLaC" => Self::Flac,
+            "alac" | "ALAC" => Self::Alac,
             "A_WMA" | "WMA2" => Self::Wma,
             _ => Self::Unknown,
         }
@@ -245,10 +258,11 @@ impl MediaInfo {
 }
 
 /// File extensions the survey accepts, including the legacy ones.
-pub const EXTENSIONS: [&str; 34] = [
+pub const EXTENSIONS: [&str; 39] = [
     "mkv", "mp4", "m4v", "mov", "qt", "avi", "mpg", "mpeg", "mpe", "m2v", "mpv", "vob", "ts",
     "m2ts", "mts", "asf", "wmv", "flv", "f4v", "ogv", "ogg", "webm", "rm", "rmvb", "3gp", "3g2",
-    "divx", "xvid", "dv", "h264", "264", "h265", "265", "aac",
+    "divx", "xvid", "dv", "h264", "264", "h265", "265", "aac", "wav", "flac", "mp3", "alac",
+    "m4a",
 ];
 
 fn extension(path: &Path) -> String {
@@ -284,6 +298,36 @@ fn be32(b: &[u8], at: usize) -> Option<u32> {
     ]))
 }
 
+/// A little-endian sixteen bit value, as the resource interchange file
+/// format writes its numbers.
+fn le16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
+}
+
+/// A little-endian thirty-two bit value, as the resource interchange file
+/// format writes its numbers.
+fn le32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes([
+        *b.get(at)?,
+        *b.get(at + 1)?,
+        *b.get(at + 2)?,
+        *b.get(at + 3)?,
+    ]))
+}
+
+fn le64(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes([
+        *b.get(at)?,
+        *b.get(at + 1)?,
+        *b.get(at + 2)?,
+        *b.get(at + 3)?,
+        *b.get(at + 4)?,
+        *b.get(at + 5)?,
+        *b.get(at + 6)?,
+        *b.get(at + 7)?,
+    ]))
+}
+
 fn be64(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_be_bytes([
         *b.get(at)?,
@@ -307,17 +351,34 @@ pub fn detect_container(head: &[u8]) -> Container {
     {
         let first_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
         if first_size == 1 || first_size >= 8 || (&head[4..8] == b"mdat" && first_size == 0) {
-            return Container::IsoBaseMedia;
+            return match iso_brand(head).as_deref() {
+                Some("qt  ") | Some("qt") => Container::QuickTime,
+                _ => Container::IsoBaseMedia,
+            };
         }
     }
     if head.len() >= 4 && head[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         return Container::Matroska;
     }
-    if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"AVI " {
-        return Container::Avi;
+    if head.len() >= 12 && &head[..4] == b"RIFF" {
+        return match &head[8..12] {
+            b"AVI " => Container::Avi,
+            b"WAVE" => Container::RiffWave,
+            _ => Container::Unknown,
+        };
+    }
+    if head.len() >= 4 && &head[..4] == b"fLaC" {
+        return Container::Flac;
     }
     if head.len() >= 4 && head[..4] == [0x00, 0x00, 0x01, 0xBA] {
         return Container::ProgramStream;
+    }
+    if head.len() > 4 + 2 * 192
+        && head[4] == 0x47
+        && head[4 + 192] == 0x47
+        && head[4 + 384] == 0x47
+    {
+        return Container::TransportStream;
     }
     if head.len() >= 376 && head[0] == 0x47 && head[188] == 0x47 {
         return Container::TransportStream;
@@ -343,6 +404,30 @@ pub fn detect_container(head: &[u8]) -> Container {
     Container::Unknown
 }
 
+/// The brand a base media file's type box states.
+///
+/// The type box is the first box of the file that names the brand; a file
+/// whose first box is the movie box carries no brand at all.
+fn iso_brand(head: &[u8]) -> Option<String> {
+    let mut at = 0usize;
+    while at + 8 <= head.len() {
+        let kind = &head[at + 4..at + 8];
+        if kind == b"ftyp" {
+            let brand = head.get(at + 8..at + 12)?;
+            return Some(String::from_utf8_lossy(brand).trim_end().to_owned());
+        }
+        if kind == b"moov" || kind == b"mdat" {
+            return None;
+        }
+        let size = be32(head, at).unwrap_or(0) as usize;
+        if size < 8 {
+            return None;
+        }
+        at += size;
+    }
+    None
+}
+
 /// Read the head of a file.
 fn read_head(path: &Path, limit: usize) -> R<Vec<u8>> {
     let mut file = File::open(path).map_err(|e| format!("Cannot open the file: {e}"))?;
@@ -366,7 +451,11 @@ pub fn probe(path: &Path) -> R<MediaInfo> {
         .len();
     let head = read_head(path, HEAD)?;
     let mut info = match detect_container(&head) {
-        Container::IsoBaseMedia => probe_iso(path, size),
+        container @ (Container::IsoBaseMedia | Container::QuickTime) => {
+            let mut found = probe_iso(path, size);
+            found.container = container;
+            found
+        }
         Container::Matroska => probe_matroska(&head),
         Container::Avi => probe_avi(&head),
         Container::ProgramStream => probe_program_stream(&head),
@@ -374,6 +463,8 @@ pub fn probe(path: &Path) -> R<MediaInfo> {
         Container::Asf => probe_asf(&head),
         Container::Flv => probe_flv(&head),
         Container::Ogg => probe_ogg(&head),
+        Container::RiffWave => probe_riff_wave(&head),
+        Container::Flac => probe_flac(&head),
         Container::Elementary => probe_elementary(path, &head, size),
         Container::Unknown => {
             let mut found = probe_elementary(path, &head, size);
@@ -551,9 +642,9 @@ fn probe_iso(path: &Path, size: u64) -> MediaInfo {
                     // and matrix fields, which start at a different offset
                     // in each version of the box.
                     let tail = if version == 1 { 36 } else { 24 };
-                    if data.len() >= tail + 52 {
-                        video.width = be32(&data, tail + 44).unwrap_or(0) >> 16;
-                        video.height = be32(&data, tail + 48).unwrap_or(0) >> 16;
+                    if data.len() >= tail + 60 {
+                        video.width = be32(&data, tail + 52).unwrap_or(0) >> 16;
+                        video.height = be32(&data, tail + 56).unwrap_or(0) >> 16;
                     }
                 }
             }
@@ -571,9 +662,19 @@ fn probe_iso(path: &Path, size: u64) -> MediaInfo {
             };
             if let Some(entry) = find_box_path(&track.children, &["mdia", "minf", "stbl", "stsd"]) {
                 if let Ok(data) = payload(&mut file, entry) {
-                    if data.len() >= 40 {
-                        audio.channels = Some(u32::from(be16(&data, 24).unwrap_or(0)));
-                        audio.sample_rate = Some(u32::from(be16(&data, 32).unwrap_or(0)));
+                    // The sound sample entry follows the full box header
+                    // and the entry count: its type is at twelve, the
+                    // channel count at thirty-two and the fixed point
+                    // sample rate at forty.
+                    if data.len() >= 44 {
+                        let channels = be16(&data, 32).unwrap_or(0);
+                        if channels > 0 {
+                            audio.channels = Some(u32::from(channels));
+                        }
+                        let rate = be32(&data, 40).unwrap_or(0) >> 16;
+                        if rate > 0 {
+                            audio.sample_rate = Some(rate);
+                        }
                     }
                 }
             }
@@ -982,28 +1083,43 @@ fn probe_asf(head: &[u8]) -> MediaInfo {
     let mut audio = AudioTrack::default();
     while at + 24 <= limit {
         let guid = &head[at..at + 16];
-        let size = be64(head, at + 16).unwrap_or(0) as usize;
+        let size = le64(head, at + 16).unwrap_or(0) as usize;
         if size < 24 || at + size > limit {
             break;
         }
-        let body = at + 24;
-        if guid[0] == 0x8C && guid[1] == 0xAB && guid[2] == 0xDC && guid[3] == 0xA1 {
-            duration_ms = be64(head, body + 40).unwrap_or(0) / 10_000;
-            preroll = be64(head, body + 56).unwrap_or(0);
-        }
-        if guid[0] == 0x91 && guid[1] == 0x07 && guid[2] == 0xDC && guid[3] == 0xB7 {
-            let stream_type = &head[body..body + 16];
-            if stream_type[0] == 0xC0 && stream_type[1] == 0xEA {
-                video.codec = VideoCodec::from_label(&String::from_utf8_lossy(&head[body + 54..body + 58]));
-                video.width = be32(head, body + 80).unwrap_or(0);
-                video.height = be32(head, body + 84).unwrap_or(0);
-            } else if stream_type[0] == 0x40 && stream_type[1] == 0x9E {
-                audio.codec = AudioCodec::from_label(&String::from_utf8_lossy(&head[body + 54..body + 58]));
-                audio.channels = Some(u32::from(be16(head, body + 68).unwrap_or(0)));
-                audio.sample_rate = Some(be32(head, body + 72).unwrap_or(0));
+        let end = at + size;
+        if guid[0..4] == [0x30, 0x26, 0xB2, 0x75] {
+            // A header object holds its child objects after its thirty byte
+            // own header.
+            let mut child = at + 30;
+            while child + 24 <= end {
+                let child_size = le64(head, child + 16).unwrap_or(0) as usize;
+                if child_size < 24 || child + child_size > end {
+                    break;
+                }
+                asf_object(
+                    head,
+                    child,
+                    child + child_size,
+                    &mut video,
+                    &mut audio,
+                    &mut duration_ms,
+                    &mut preroll,
+                );
+                child += child_size;
             }
+        } else {
+            asf_object(
+                head,
+                at,
+                end,
+                &mut video,
+                &mut audio,
+                &mut duration_ms,
+                &mut preroll,
+            );
         }
-        at += size;
+        at = end;
     }
     if duration_ms > 0 {
         info.duration_ms = Some(duration_ms.saturating_sub(preroll));
@@ -1015,6 +1131,53 @@ fn probe_asf(head: &[u8]) -> MediaInfo {
         info.audio = Some(audio);
     }
     info
+}
+
+/// Note the length and streams an advanced systems format object states.
+fn asf_object(
+    head: &[u8],
+    at: usize,
+    end: usize,
+    video: &mut VideoTrack,
+    audio: &mut AudioTrack,
+    duration_ms: &mut u64,
+    preroll: &mut u64,
+) {
+    let guid = &head[at..at + 16];
+    let body = at + 24;
+    if body > end {
+        return;
+    }
+    if guid[0..4] == [0x8C, 0xAB, 0xDC, 0xA1] && body + 64 <= end {
+        *duration_ms = le64(head, body + 40).unwrap_or(0) / 10_000;
+        *preroll = le64(head, body + 56).unwrap_or(0);
+    } else if guid[0..4] == [0x91, 0x07, 0xDC, 0xB7] && body + 54 <= end {
+        let stream_type = &head[body..body + 16];
+        if stream_type[0..4] == [0xC0, 0xEF, 0x19, 0xBC] {
+            if body + 85 <= end {
+                video.width = le32(head, body + 54).unwrap_or(0);
+                video.height = le32(head, body + 58).unwrap_or(0);
+                let label = String::from_utf8_lossy(&head[body + 81..body + 85]);
+                video.codec = VideoCodec::from_label(label.trim_end());
+            }
+        } else if stream_type[0..4] == [0x40, 0x9E, 0x69, 0xF8] {
+            if body + 72 <= end {
+                let tag = le16(head, body + 54).unwrap_or(0);
+                audio.codec = match tag {
+                    0x0001 | 0x0003 => AudioCodec::Pcm,
+                    0x000A | 0x0160 | 0x0161 | 0x0162 | 0x0163 => AudioCodec::Wma,
+                    0x0055 => AudioCodec::Mp3,
+                    0x00FF | 0x1610 => AudioCodec::Aac,
+                    0x2000 => AudioCodec::Ac3,
+                    0x2001 => AudioCodec::Dts,
+                    0xF1AC => AudioCodec::Flac,
+                    _ => AudioCodec::Unknown,
+                };
+                audio.channels = Some(u32::from(le16(head, body + 56).unwrap_or(0)));
+                audio.sample_rate = Some(le32(head, body + 58).unwrap_or(0));
+            }
+        }
+    }
 }
 
 fn probe_flv(head: &[u8]) -> MediaInfo {
@@ -1105,39 +1268,118 @@ fn probe_ogg(head: &[u8]) -> MediaInfo {
     if body + 8 > limit {
         return info;
     }
-    let codec = String::from_utf8_lossy(&head[body..body + 8]).trim_end().to_owned();
-    match codec.as_str() {
-        "theora" => {
-            if body + 40 <= limit {
-                let width = u32::from(be16(head, body + 37).unwrap_or(0));
-                let height = u32::from(be16(head, body + 39).unwrap_or(0));
-                info.video = Some(VideoTrack {
-                    codec: VideoCodec::Theora,
-                    width,
-                    height,
-                    ..VideoTrack::default()
-                });
-            }
+    let payload = &head[body..limit];
+    // The Opus identification header begins with its own magic, while the
+    // Vorbis and Theora headers carry a one byte packet type ahead of it.
+    if payload.len() >= 8 && &payload[..8] == b"OpusHead" {
+        if payload.len() >= 16 {
+            let rate = le32(payload, 12).unwrap_or(0);
+            info.audio = Some(AudioTrack {
+                codec: AudioCodec::Opus,
+                channels: Some(u32::from(payload[9])),
+                sample_rate: Some(if rate == 0 { 48_000 } else { rate }),
+            });
         }
-        "OpusHead" => {
-            if body + 16 <= limit {
-                info.audio = Some(AudioTrack {
-                    codec: AudioCodec::Opus,
-                    channels: Some(u32::from(head[body + 9])),
-                    sample_rate: Some(be32(head, body + 12).unwrap_or(0)),
-                });
-            }
+    } else if payload.len() >= 7 && payload[0] == 0x80 && &payload[1..7] == b"theora" {
+        if payload.len() >= 20 {
+            let width = be24(payload, 14).unwrap_or(0);
+            let height = be24(payload, 17).unwrap_or(0);
+            let fps = match (be32(payload, 22), be32(payload, 26)) {
+                (Some(numerator), Some(denominator))
+                    if numerator > 0 && denominator > 0 =>
+                {
+                    Some((numerator, denominator))
+                }
+                _ => None,
+            };
+            info.video = Some(VideoTrack {
+                codec: VideoCodec::Theora,
+                width,
+                height,
+                fps,
+                ..VideoTrack::default()
+            });
         }
-        "vorbis" => {
-            if body + 16 <= limit {
-                info.audio = Some(AudioTrack {
-                    codec: AudioCodec::Vorbis,
-                    channels: Some(u32::from(head[body + 11])),
-                    sample_rate: Some(be32(head, body + 12).unwrap_or(0)),
-                });
-            }
+    } else if payload.len() >= 7
+        && payload[0] == 0x01
+        && &payload[1..7] == b"vorbis"
+    {
+        if payload.len() >= 16 {
+            info.audio = Some(AudioTrack {
+                codec: AudioCodec::Vorbis,
+                channels: Some(u32::from(payload[11])),
+                sample_rate: Some(le32(payload, 12).unwrap_or(0)),
+            });
         }
-        _ => {}
+    }
+    info
+}
+
+/// Survey a wave form audio file: what its format and data chunks state.
+fn probe_riff_wave(head: &[u8]) -> MediaInfo {
+    let mut info = MediaInfo {
+        container: Container::RiffWave,
+        ..MediaInfo::default()
+    };
+    let mut sample_rate = 0u32;
+    let mut block_align = 0u32;
+    let mut at = 12usize;
+    while at + 8 <= head.len() {
+        let kind = &head[at..at + 4];
+        let size = le32(head, at + 4).unwrap_or(0) as usize;
+        let body = at + 8;
+        if kind == b"fmt " && body + 16 <= head.len() {
+            let data = &head[body..body + 16];
+            let format = le16(data, 0).unwrap_or(0);
+            let channels = u32::from(le16(data, 2).unwrap_or(0));
+            sample_rate = u32::from(le32(data, 4).unwrap_or(0));
+            block_align = u32::from(le16(data, 12).unwrap_or(0));
+            info.audio = Some(AudioTrack {
+                codec: match format {
+                    1 | 3 => AudioCodec::Pcm,
+                    0x0055 => AudioCodec::Mp3,
+                    0x00FF => AudioCodec::Aac,
+                    _ => AudioCodec::Unknown,
+                },
+                sample_rate: Some(sample_rate),
+                channels: Some(channels),
+            });
+        } else if kind == b"data" {
+            if sample_rate > 0 && block_align > 0 {
+                let frames = size / block_align as usize;
+                info.duration_ms = Some(frames as u64 * 1000 / u64::from(sample_rate));
+            }
+            break;
+        }
+        at = body + size + (size & 1);
+    }
+    info
+}
+
+/// Survey a free lossless audio stream: what its stream information block
+/// states.
+fn probe_flac(head: &[u8]) -> MediaInfo {
+    let mut info = MediaInfo {
+        container: Container::Flac,
+        ..MediaInfo::default()
+    };
+    let Some(data) = head.get(8..8 + 34) else {
+        return info;
+    };
+    let sample_rate = (u32::from(data[10]) << 12) | (u32::from(data[11]) << 4) | (u32::from(data[12]) >> 4);
+    let channels = u32::from((data[12] >> 1) & 0x07) + 1;
+    let total = (u64::from(data[13] & 0x0F) << 32)
+        | (u64::from(data[14]) << 24)
+        | (u64::from(data[15]) << 16)
+        | (u64::from(data[16]) << 8)
+        | u64::from(data[17]);
+    info.audio = Some(AudioTrack {
+        codec: AudioCodec::Flac,
+        sample_rate: Some(sample_rate),
+        channels: Some(channels),
+    });
+    if sample_rate > 0 && total > 0 {
+        info.duration_ms = Some(total * 1000 / u64::from(sample_rate));
     }
     info
 }
@@ -1368,82 +1610,105 @@ fn mpeg_audio(payload: &[u8]) -> Option<AudioTrack> {
     })
 }
 
+/// The offset of the first packet and the stride between packets of a
+/// transport stream: four lead bytes and one hundred ninety-two between
+/// syncs for the broadcast transport container, none and one hundred
+/// eighty-eight for the plain stream.
+fn transport_packet_layout(head: &[u8]) -> (usize, usize) {
+    if head.len() > 4 + 2 * 192
+        && head[4] == 0x47
+        && head[4 + 192] == 0x47
+        && head[4 + 384] == 0x47
+    {
+        (4, 192)
+    } else {
+        (0, 188)
+    }
+}
+
 fn probe_transport_stream(head: &[u8]) -> MediaInfo {
     let mut info = MediaInfo {
         container: Container::TransportStream,
         ..MediaInfo::default()
     };
     let limit = head.len();
+    let (origin, stride) = transport_packet_layout(head);
     let mut program_map_pid = 0u16;
     let mut video_pid = 0u16;
     let mut audio_pid = 0u16;
     let mut video_type = 0u8;
     let mut audio_type = 0u8;
-    let mut at = 0usize;
+    let mut at = origin;
     while at + 188 <= limit {
         if head[at] != 0x47 {
             at += 1;
             continue;
         }
         let pid = (u16::from(head[at + 1] & 0x1F) << 8) | u16::from(head[at + 2]);
-        let payload_start = at + 4;
         let adaptation = (head[at + 3] >> 4) & 0x03;
         let payload_start = if adaptation == 2 {
             at + 188
+        } else if adaptation == 3 {
+            at + 5 + head[at + 4] as usize
         } else {
-            payload_start
+            at + 4
         };
-        if pid == 0 && payload_start + 8 <= limit {
-            let section = &head[payload_start..(payload_start + 188).min(limit)];
-            if section.len() > 8 && section[0] == 0x00 {
-                let length = be16(section, 1).unwrap_or(0) as usize;
-                let end = (3 + length).min(section.len());
-                let mut cursor = 8;
-                while cursor + 4 <= end {
-                    let program = be16(section, cursor).unwrap_or(0);
-                    let map = be16(section, cursor + 2).unwrap_or(0) & 0x1FFF;
-                    if program != 0 {
-                        program_map_pid = map;
+        if pid == 0 && payload_start < limit {
+            let pointer = head[payload_start] as usize;
+            let start = payload_start + 1 + pointer;
+            if start + 8 <= limit {
+                let section = &head[start..(payload_start + 188).min(limit)];
+                if section.len() > 8 && section[0] == 0x00 {
+                    let length = usize::from(be16(section, 1).unwrap_or(0) & 0x0FFF);
+                    let end = (3 + length).min(section.len());
+                    let mut cursor = 8;
+                    while cursor + 4 <= end.saturating_sub(4) {
+                        let program = be16(section, cursor).unwrap_or(0);
+                        let map = be16(section, cursor + 2).unwrap_or(0) & 0x1FFF;
+                        if program != 0 {
+                            program_map_pid = map;
+                        }
+                        cursor += 4;
                     }
-                    cursor += 4;
-                    if cursor + 4 > end {
-                        break;
-                    }
-                    let info_length = section[cursor + 3] as usize;
-                    cursor += 4 + info_length;
                 }
             }
-        } else if program_map_pid != 0 && pid == program_map_pid && payload_start + 12 <= limit {
-            let section = &head[payload_start..(payload_start + 188).min(limit)];
-            if section.len() > 12 && section[0] == 0x02 {
-                let length = be16(section, 1).unwrap_or(0) as usize;
-                let end = (3 + length).min(section.len());
-                let info_length = section[10] as usize;
-                let mut cursor = 12 + info_length;
-                while cursor + 5 <= end {
-                    let stream_type = section[cursor];
-                    let elementary = be16(section, cursor + 1).unwrap_or(0) & 0x1FFF;
-                    let descriptors = section[cursor + 3] as usize;
-                    match stream_type {
-                        0x01 | 0x02 | 0x10 | 0x1B | 0x24 | 0x51 | 0x06 => {
-                            if video_pid == 0 {
-                                video_pid = elementary;
-                                video_type = stream_type;
+        } else if program_map_pid != 0 && pid == program_map_pid && payload_start < limit {
+            let pointer = head[payload_start] as usize;
+            let start = payload_start + 1 + pointer;
+            if start + 12 <= limit {
+                let section = &head[start..(payload_start + 188).min(limit)];
+                if section.len() > 12 && section[0] == 0x02 {
+                    let length = usize::from(be16(section, 1).unwrap_or(0) & 0x0FFF);
+                    let end = (3 + length).min(section.len());
+                    let info_length =
+                        (usize::from(section[10] & 0x0F) << 8) | usize::from(section[11]);
+                    let mut cursor = 12 + info_length;
+                    while cursor + 5 <= end {
+                        let stream_type = section[cursor];
+                        let elementary = be16(section, cursor + 1).unwrap_or(0) & 0x1FFF;
+                        let descriptors =
+                            (usize::from(section[cursor + 3] & 0x0F) << 8) | usize::from(section[cursor + 4]);
+                        match stream_type {
+                            0x01 | 0x02 | 0x10 | 0x1B | 0x24 | 0x51 | 0x06 => {
+                                if video_pid == 0 {
+                                    video_pid = elementary;
+                                    video_type = stream_type;
+                                }
                             }
-                        }
-                        0x03 | 0x04 | 0x0F | 0x11 | 0x81 | 0x87 => {
-                            if audio_pid == 0 {
-                                audio_pid = elementary;
-                                audio_type = stream_type;
+                            0x03 | 0x04 | 0x0F | 0x11 | 0x81 | 0x87 => {
+                                if audio_pid == 0 {
+                                    audio_pid = elementary;
+                                    audio_type = stream_type;
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
+                        cursor += 5 + descriptors;
                     }
-                    cursor += 5 + descriptors;
                 }
             }
         }
-        at += 188;
+        at += stride;
     }
     if video_pid != 0 {
         let mut track = VideoTrack::default();
@@ -1485,8 +1750,9 @@ fn probe_transport_stream(head: &[u8]) -> MediaInfo {
 /// Collect the payload of one elementary stream out of a transport stream.
 fn transport_video(head: &[u8], pid: u16) -> Option<VideoTrack> {
     let limit = head.len();
+    let (origin, stride) = transport_packet_layout(head);
     let mut payload = Vec::new();
-    let mut at = 0usize;
+    let mut at = origin;
     while at + 188 <= limit {
         if head[at] != 0x47 {
             at += 1;
@@ -1495,20 +1761,22 @@ fn transport_video(head: &[u8], pid: u16) -> Option<VideoTrack> {
         let current = (u16::from(head[at + 1] & 0x1F) << 8) | u16::from(head[at + 2]);
         if current == pid {
             let adaptation = (head[at + 3] >> 4) & 0x03;
-            let mut start = at + 4;
-            if adaptation == 3 {
-                let skip = head[at + 4] as usize;
-                start = at + 5 + skip;
-            }
-            let end = (at + 188).min(limit);
-            if start < end {
-                payload.extend_from_slice(&head[start..end]);
-            }
-            if payload.len() > 512 * 1024 {
-                break;
+            if adaptation != 2 {
+                let mut start = at + 4;
+                if adaptation == 3 {
+                    let skip = head[at + 4] as usize;
+                    start = at + 5 + skip;
+                }
+                let end = (at + 188).min(limit);
+                if start < end {
+                    payload.extend_from_slice(&head[start..end]);
+                }
+                if payload.len() > 512 * 1024 {
+                    break;
+                }
             }
         }
-        at += 188;
+        at += stride;
     }
     let track = mpeg_sequence(&payload)?;
     let (fields, frames) = mpeg_field_pictures(&payload);
@@ -1554,12 +1822,52 @@ fn probe_elementary(path: &Path, head: &[u8], size: u64) -> MediaInfo {
         info.audio = Some(track);
         return info;
     }
+    if let Some(track) = mp3_audio(head) {
+        info.audio = Some(track);
+        return info;
+    }
     info
+}
+
+/// Read the header of an MPEG audio frame.
+fn mp3_audio(head: &[u8]) -> Option<AudioTrack> {
+    let mut at = 0usize;
+    if head.len() >= 10 && &head[..3] == b"ID3" {
+        let size = ((head[6] as usize & 0x7f) << 21)
+            | ((head[7] as usize & 0x7f) << 14)
+            | ((head[8] as usize & 0x7f) << 7)
+            | (head[9] as usize & 0x7f);
+        at = 10 + size;
+    }
+    let data = head.get(at..)?;
+    if data.len() < 4 || data[0] != 0xFF || data[1] & 0xE0 != 0xE0 {
+        return None;
+    }
+    let version = (data[1] >> 3) & 0x03;
+    let layer = (data[1] >> 1) & 0x03;
+    if layer != 1 {
+        return None;
+    }
+    let rate_index = (data[2] >> 2) & 0x03;
+    let sample_rate = *match version {
+        3 => [44_100u32, 48_000, 32_000].get(rate_index as usize)?,
+        2 => [22_050u32, 24_000, 16_000].get(rate_index as usize)?,
+        0 => [11_025u32, 12_000, 8_000].get(rate_index as usize)?,
+        _ => return None,
+    };
+    let channels = if (data[3] >> 6) & 0x03 == 3 { 1 } else { 2 };
+    Some(AudioTrack {
+        codec: AudioCodec::Mp3,
+        sample_rate: Some(sample_rate),
+        channels: Some(channels),
+    })
 }
 
 /// Read the header of an ADTS audio frame.
 fn adts_audio(data: &[u8]) -> Option<AudioTrack> {
-    if data.len() < 7 || data[0] != 0xFF || data[1] & 0xF0 != 0xF0 {
+    // The transport stream's own header also begins with a sync word; the
+    // layer field separates the two, and an ADTS frame leaves it empty.
+    if data.len() < 7 || data[0] != 0xFF || data[1] & 0xF0 != 0xF0 || data[1] & 0x06 != 0 {
         return None;
     }
     let index = (data[2] >> 2) & 0x0F;
@@ -2178,46 +2486,123 @@ pub fn report(intake: &Intake) -> Value {
     })
 }
 
-/// The command line entry for the intake survey.
-pub fn cli(a: &[String]) -> Option<String> {
-    if a.get(1).map(|s| s.as_str()) != Some("--intake") {
-        return None;
-    }
-    let root = match a.get(2) {
-        Some(root) => PathBuf::from(root),
-        None => return Some(json!({"error": "Give the folder to survey"}).to_string()),
-    };
-    let mut options = ScanOptions::default();
-    let mut recursive = true;
-    let mut include: Vec<String> = Vec::new();
-    let mut exclude: Vec<String> = Vec::new();
-    let mut index = 3;
-    while index < a.len() {
-        match a[index].as_str() {
-            "--no-recursive" => recursive = false,
-            "--include" => {
-                index += 1;
-                if let Some(value) = a.get(index) {
-                    include.push(value.clone());
-                }
-            }
-            "--exclude" => {
-                index += 1;
-                if let Some(value) = a.get(index) {
-                    exclude.push(value.clone());
-                }
-            }
-            _ => {}
+/// The file intake survey the request names: read one file's header, survey
+/// a folder, read a file's fingerprint, or write the survey to a file.
+pub fn operation(x: &Value) -> R<Value> {
+    let action = crate::intake_cli::action_of(x, crate::intake_cli::default_action("file_intake"))?;
+    match action.as_str() {
+        "probe" => {
+            let path = crate::intake_cli::one_source(x)?;
+            let info = probe(&path)?;
+            let restoration = classify(&info);
+            Ok(json!({
+                "action": "probe",
+                "path": path.display().to_string(),
+                "container": info.container.name(),
+                "video": info.video.map(|video| json!({
+                    "codec": video.codec.name(),
+                    "width": video.width,
+                    "height": video.height,
+                    "fps": video.fps.map(|(n, d)| format!("{n}/{d}")),
+                    "frame_rate": info.fps(),
+                    "interlaced": video.interlaced,
+                })),
+                "audio": info.audio.map(|audio| json!({
+                    "codec": audio.codec.name(),
+                    "sample_rate": audio.sample_rate,
+                    "channels": audio.channels,
+                })),
+                "duration_ms": info.duration_ms,
+                "size_bytes": info.size_bytes,
+                "restoration": json!({
+                    "era": restoration.era.map(|era| era.name()),
+                    "issues": restoration.issues.iter().map(|issue| issue.name()).collect::<Vec<_>>(),
+                    "steps": restoration.steps.iter().map(|step| step.name()).collect::<Vec<_>>(),
+                }),
+            }))
         }
-        index += 1;
+        "scan" => {
+            let root = crate::intake_cli::one_source(x)?;
+            let intake = scan(&root, &scan_options(x)?)?;
+            Ok(crate::intake_cli::with_action(report(&intake), "scan"))
+        }
+        "fingerprint" => {
+            let path = crate::intake_cli::one_source(x)?;
+            Ok(json!({
+                "action": "fingerprint",
+                "path": path.display().to_string(),
+                "fingerprint": fingerprint(&path)?,
+            }))
+        }
+        "report" => {
+            let root = crate::intake_cli::one_source(x)?;
+            let intake = scan(&root, &scan_options(x)?)?;
+            let report = report(&intake);
+            let output = crate::intake_cli::output_path(x)?;
+            write_json(&output, &report)?;
+            Ok(json!({
+                "action": "report",
+                "output": output.display().to_string(),
+                "root": root.display().to_string(),
+                "files": intake.entries.len(),
+                "scanned": intake.scanned,
+                "skipped": intake.skipped,
+            }))
+        }
+        other => Err(format!("The file intake survey runs no action named {other}.")),
     }
-    options.recursive = recursive;
-    options.include = include;
-    options.exclude = exclude;
-    match scan(&root, &options) {
-        Ok(intake) => Some(report(&intake).to_string()),
-        Err(error) => Some(json!({"error": error}).to_string()),
+}
+
+/// The folder survey options the request named.
+fn scan_options(x: &Value) -> R<ScanOptions> {
+    let mut options = ScanOptions::default();
+    if let Some(recursive) = x.get("recursive").and_then(Value::as_bool) {
+        options.recursive = recursive;
     }
+    if let Some(hidden) = x.get("hidden").and_then(Value::as_bool) {
+        options.hidden = hidden;
+    }
+    if let Some(include) = x.get("include").and_then(Value::as_array) {
+        options.include = include
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(exclude) = x.get("exclude").and_then(Value::as_array) {
+        options.exclude = exclude
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+    Ok(options)
+}
+
+/// Write a report to a file, as the document the product publishes.
+fn write_json(output: &Path, document: &Value) -> R<()> {
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("Cannot write the file: {e}"))?;
+        }
+    }
+    let text = serde_json::to_string_pretty(document)
+        .map_err(|e| format!("Cannot write the report: {e}"))?;
+    fs::write(output, text).map_err(|e| format!("Cannot write the file: {e}"))
+}
+
+/// The command line the intake survey is published with: the request its
+/// arguments carry, which the survey answers.
+///
+/// The survey was published as `--intake <folder>`; the operation is named
+/// as `--file-intake <action> <paths>`. Both build the same request, so both
+/// read the same files and report the same survey.
+pub fn request(a: &[String]) -> R<Option<String>> {
+    let flag = a.get(1).map(String::as_str);
+    if flag != Some("--intake") && flag != Some("--file-intake") {
+        return Ok(None);
+    }
+    crate::intake_cli::build("file_intake", &a[2..]).map(Some)
 }
 
 #[cfg(test)]
@@ -2534,10 +2919,13 @@ mod tests {
             "--intake".to_owned(),
             dir.display().to_string(),
         ];
-        let text = cli(&args).unwrap();
+        let text = request(&args).unwrap().unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["files"], 1);
-        assert!(cli(&["disc-library".to_owned()]).is_none());
+        assert_eq!(value["action"], "scan");
+        assert_eq!(value["source"][0], dir.display().to_string());
+        let survey = operation(&value).unwrap();
+        assert_eq!(survey["files"], 1);
+        assert!(request(&["disc-library".to_owned()]).unwrap().is_none());
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -2579,8 +2967,7 @@ mod tests {
         tkhd_body.extend_from_slice(&1u32.to_be_bytes());
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
         tkhd_body.extend_from_slice(&2000u32.to_be_bytes());
-        tkhd_body.extend_from_slice(&0u32.to_be_bytes());
-        tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+        tkhd_body.extend_from_slice(&[0u8; 16]);
         tkhd_body.extend_from_slice(&[0u8; 36]);
         tkhd_body.extend_from_slice(&(640u32 << 16).to_be_bytes());
         tkhd_body.extend_from_slice(&(480u32 << 16).to_be_bytes());
