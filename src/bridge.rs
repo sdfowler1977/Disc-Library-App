@@ -627,6 +627,16 @@ impl Studio {
                 "multi_track_audio": st.settings.studio.audio_tracks.len() > 1,
                 "transition": st.transition,
             },
+            "workspace": {
+                "mode": st.limits.mode().key(),
+                "layout": st.limits.get_text("pro.layout").unwrap_or_else(|_| "broadcast".into()),
+                "studio_mode": st.limits.get_bool("studio.studio_mode").unwrap_or(false),
+                "container": st.limits.get_text("output.container").unwrap_or_else(|_| "mp4".into()),
+                "nle_frame_timing": st.limits.get_text("nle.frame_timing").unwrap_or_else(|_| "cfr".into()),
+                "color_space": st.limits.get_text("video.color_space").unwrap_or_else(|_| "rec709".into()),
+                "registered_settings": st.limits.descriptors().len(),
+                "override_count": st.limits.override_count(),
+            },
             "replay": replay_json(&st),
             "playbooks": playbooks_json(st.limits.get_int("studio.playbook_listing").unwrap() as usize),
             "events": {"count": st.events.len(), "next_seq": st.next_seq},
@@ -1837,6 +1847,90 @@ impl State {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.select_widget_source(kind, name)
     }
+    pub(crate) fn studio_scenes_snapshot(
+        &self,
+    ) -> (Vec<(String, u32, u32, usize)>, usize, Vec<(String, String, bool)>) {
+        let _ = self.shared.studio.refresh_settings();
+        let st = self.shared.studio.lock();
+        let scenes = st
+            .scenes
+            .scenes
+            .iter()
+            .map(|s| (s.name.clone(), s.width, s.height, s.layers.len()))
+            .collect();
+        let layers = st
+            .scenes
+            .active_scene()
+            .map(|s| {
+                s.layers
+                    .iter()
+                    .map(|l| (l.name.clone(), l.source.id.clone(), l.visible))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (scenes, st.scenes.active, layers)
+    }
+    pub(crate) fn studio_scene_switch(&self, target: &str) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.scene_switch(target)
+    }
+    pub(crate) fn studio_scene_new(
+        &self,
+        name: &str,
+        width: Option<u64>,
+        height: Option<u64>,
+    ) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.scene_new(name, width, height)
+    }
+    pub(crate) fn studio_toggle_layer_visible(&self, layer_index: usize) -> R<bool> {
+        self.shared.studio.refresh_settings()?;
+        let mut st = self.shared.studio.lock();
+        let scene = st
+            .scenes
+            .active_scene_mut()
+            .ok_or("No active scene")?;
+        let layer = scene
+            .layers
+            .get_mut(layer_index)
+            .ok_or("Layer index out of range")?;
+        layer.visible = !layer.visible;
+        let now = layer.visible;
+        st.scenes.save()?;
+        Ok(now)
+    }
+    pub(crate) fn studio_audio_snapshot(&self) -> (u64, Vec<(u64, bool, f64)>) {
+        let _ = self.shared.studio.refresh_settings();
+        let st = self.shared.studio.lock();
+        let count = st.track_count.max(4);
+        let visible = count.min(64);
+        let mut tracks = Vec::with_capacity(visible as usize);
+        for t in 1..=visible {
+            let (muted, gain_db) = st
+                .audio
+                .get(&t)
+                .map(|s| (s.muted, s.gain_db))
+                .unwrap_or((false, 0.0));
+            tracks.push((t, muted, gain_db));
+        }
+        (count, tracks)
+    }
+    pub(crate) fn studio_audio_mute(&self, track: u64, mute: Option<bool>) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.audio_mute(track, mute)
+    }
+    pub(crate) fn studio_audio_gain(&self, track: u64, gain_db: f64) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.audio_gain(track, gain_db)
+    }
+    pub(crate) fn studio_set_mode(&self, mode: &str) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.set_mode(mode)
+    }
+    pub(crate) fn studio_export_bundle(&self) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.export()
+    }
     pub(crate) fn studio_action(&self, name: String, input: V, result: mpsc::Sender<R<V>>) {
         let shared = self.shared.clone();
         thread::spawn(move || {
@@ -1851,6 +1945,8 @@ impl State {
         // the server takes a single command.
         crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
+        crate::dazzle_studio_shell::validate_shipped_studio_shell()
+            .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
         let c = Config::load();
         if !c.mcp {
             return Err("Enable MCP in Connections first".into());
@@ -2296,6 +2392,10 @@ impl App for Desktop {
                 let mut v = settings(&c);
                 v["devices"] = V::Array(crate::accelerator::devices());
                 v["settings_locked"] = json!(self.jobs.lock().unwrap().iter().any(Job::active));
+                if let Ok(reg) = crate::engine_cli::runtime_settings() {
+                    v["capture_mode"] = json!(reg.mode().key());
+                    v["workspace_layout"] = json!(reg.get_text("pro.layout").unwrap_or_else(|_| "broadcast".into()));
+                }
                 Ok(v)
             }
             "set_configuration" => {

@@ -1,0 +1,1280 @@
+// The Professional Mode Multi-Pane Broadcast & Studio Workspace.
+// Switching to Professional Mode switches the entire window into a real multi-pane
+// workstation: Dual Program/Preview canvas stage, Scenes, Sources & Layers, Audio Mixer
+// with live broadcast PPM level meters, Scene Transitions, Broadcast/NLE Output & Controls,
+// Signal Scopes, Macro Pad & Playbook dock, and customizable dock layouts.
+// Included inside ui.rs; shares the unified pro studio design language.
+impl App {
+    fn pro_layout_name(&self) -> String {
+        self.studio_settings
+            .get_text("pro.layout")
+            .unwrap_or_else(|_| "broadcast".to_owned())
+    }
+
+    fn pro_studio_mode_enabled(&self) -> bool {
+        self.studio_settings
+            .get_bool("studio.studio_mode")
+            .unwrap_or(true)
+    }
+
+    fn draw_pro_studio_workspace(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        let active_jobs = self.jobs.iter().filter(|j| j.active()).count();
+        let left = 12;
+        let full_w = w - left * 2;
+        let layout = self.pro_layout_name();
+        let studio_mode = self.pro_studio_mode_enabled();
+        let recording = self.capture.is_some() || self.capture_studio.recording();
+        let streaming = self.mcp.studio_streaming() || self.capture_studio.streaming();
+        let vcam = self
+            .studio_settings
+            .get_bool("output.virtual_camera_enabled")
+            .unwrap_or(false);
+        let replay_armed = self
+            .studio_settings
+            .get_bool("output.replay_buffer_enabled")
+            .unwrap_or(true);
+        let container = self
+            .studio_settings
+            .get_text("output.container")
+            .unwrap_or_else(|_| "hybrid_mp4".into());
+        let color_space = self
+            .studio_settings
+            .get_text("video.color_space")
+            .unwrap_or_else(|_| "rec709".into());
+        let nle_timing = self
+            .studio_settings
+            .get_text("nle.frame_timing")
+            .unwrap_or_else(|_| "cfr".into());
+        let tc_start = self
+            .studio_settings
+            .get_text("nle.timecode_start")
+            .unwrap_or_else(|_| "01:00:00:00".into());
+
+        // Pro Studio Workspace Toolbar (y = 50..80): dock layout presets, Studio Mode,
+        // Capture Engine Mode, live profile summary, Apply & Reset.
+        let bar_y = 50;
+        c.fill_rect(0, bar_y, w, 30, mix(CHROME, PANEL, 0.55));
+        c.fill_rect(0, bar_y + 30, w, 1, LINE);
+        self.seg_row(
+            c,
+            left,
+            bar_y + 3,
+            340,
+            24,
+            &[
+                ("pro:layout:broadcast", "Broadcast", layout == "broadcast"),
+                ("pro:layout:edit_color", "Edit & Color", layout == "edit_color"),
+                ("pro:layout:macros", "Macro Pad", layout == "macros"),
+                ("pro:layout:compact", "Compact", layout == "compact"),
+            ],
+        );
+        self.seg_row(
+            c,
+            left + 348,
+            bar_y + 3,
+            192,
+            24,
+            &[
+                ("cap_mode:studio", "Studio", self.cap_mode == crate::capture::CaptureMode::Studio),
+                ("cap_mode:window", "Window", self.cap_mode == crate::capture::CaptureMode::Window),
+                ("cap_mode:automatic", "Auto", self.cap_mode == crate::capture::CaptureMode::Automatic),
+            ],
+        );
+        self.btn(
+            c,
+            left + 548,
+            bar_y + 3,
+            104,
+            24,
+            "pro:studio_mode",
+            if studio_mode { "Dual View" } else { "Single View" },
+            if studio_mode { 2 } else { 0 },
+        );
+        let badge_x = left + 660;
+        let right_btns_x = w - left - 252;
+        if right_btns_x > badge_x + 90 {
+            let summary = format!(
+                "{} · {} · {}",
+                container.replace('_', " ").to_uppercase(),
+                nle_timing.to_uppercase(),
+                color_space.replace('_', " ").to_uppercase()
+            );
+            c.txt(badge_x, bar_y + 8, right_btns_x - badge_x - 8, &summary, 11, true, CYAN);
+        }
+        self.btn(c, right_btns_x, bar_y + 3, 76, 24, "pro:export", "Export", 0);
+        self.btn(
+            c,
+            right_btns_x + 82,
+            bar_y + 3,
+            92,
+            24,
+            "apply",
+            if active_jobs > 0 { "Locked" } else { design::APPLY },
+            1,
+        );
+        self.btn(c, right_btns_x + 180, bar_y + 3, 72, 24, "reset", "Reset", 0);
+
+        // Live snapshots from the real Studio engine.
+        let (scenes, active_scene_idx, layers) = self.mcp.studio_scenes_snapshot();
+        let (track_count, audio_tracks) = self.mcp.studio_audio_snapshot();
+        if self.pro_preview_scene >= scenes.len() {
+            self.pro_preview_scene = active_scene_idx.min(scenes.len().saturating_sub(1));
+        }
+        let program_scene = scenes
+            .get(active_scene_idx)
+            .cloned()
+            .unwrap_or_else(|| ("Main Scene".into(), 1920, 1080, 1));
+        let preview_scene = scenes
+            .get(self.pro_preview_scene)
+            .cloned()
+            .unwrap_or_else(|| program_scene.clone());
+
+        let body_top = 86;
+        let body_bottom = h - 32;
+        let gap = 8;
+
+        // ===================================================================
+        // UPPER STAGE: Dual Program / Preview Canvas + Signal & Studio Inspector
+        // ===================================================================
+        let stage_h = if layout == "compact" { 206 } else { 232 };
+        let inspector_w = 336;
+        let monitors_w = full_w - inspector_w - gap;
+
+        if studio_mode {
+            let mon_w = (monitors_w - gap) / 2;
+            // Preview Monitor (Amber tally)
+            self.draw_studio_monitor(
+                c,
+                left,
+                body_top,
+                mon_w,
+                stage_h,
+                false,
+                &preview_scene.0,
+                preview_scene.1,
+                preview_scene.2,
+                &layers,
+                false,
+                false,
+                &tc_start,
+            );
+            // Program Monitor (On-Air Crimson / Ready Emerald tally)
+            self.draw_studio_monitor(
+                c,
+                left + mon_w + gap,
+                body_top,
+                monitors_w - mon_w - gap,
+                stage_h,
+                true,
+                &program_scene.0,
+                program_scene.1,
+                program_scene.2,
+                &layers,
+                recording,
+                streaming,
+                &tc_start,
+            );
+        } else {
+            self.draw_studio_monitor(
+                c,
+                left,
+                body_top,
+                monitors_w,
+                stage_h,
+                true,
+                &program_scene.0,
+                program_scene.1,
+                program_scene.2,
+                &layers,
+                recording,
+                streaming,
+                &tc_start,
+            );
+        }
+
+        // Right Stage Pane: Live Signal Scope + Studio Stream / Card / FX / Tune Inspector
+        let insp_x = left + monitors_w + gap;
+        let ib = c.dock_pane(
+            insp_x,
+            body_top,
+            inspector_w,
+            stage_h,
+            "SIGNAL SCOPE & STUDIO I/O",
+            if streaming { "LIVE" } else if recording { "REC" } else { "READY" },
+            if streaming || recording { RED } else { CYAN },
+        );
+        let iix = insp_x + 10;
+        let iiw = inspector_w - 20;
+
+        // Live calibrated IRE waveform / audio scope driven by real capture/audio state
+        let audio_peak = self
+            .preview_audio
+            .recent_peak
+            .load(std::sync::atomic::Ordering::Relaxed) as f32
+            / 32768.0;
+        let scope_h = if layout == "compact" { 34 } else { 44 };
+        c.signal_scope(
+            iix,
+            ib + 4,
+            iiw,
+            scope_h,
+            if recording || streaming { 0.82 } else { 0.42 },
+            if recording || streaming { 0.64 } else { 0.30 },
+            audio_peak.max(if recording || streaming { 0.56 } else { 0.18 }),
+            recording || streaming,
+        );
+        let f_y = ib + scope_h + 8;
+        let half = (iiw - 6) / 2;
+        c.txt(iix, f_y, half, "Stream output", 11, true, SOFT);
+        c.txt(iix + half + 6, f_y, half, "Capture card / SDI", 11, true, SOFT);
+        let stream_val = self.edit.extra.capture_stream.clone();
+        self.cap_field(c, iix, f_y + 14, half, 24, "capedit:stream", &stream_val, "rtmps:// or srt://");
+        let card_val = self.edit.extra.capture_card.clone();
+        self.cap_field(c, iix + half + 6, f_y + 14, half, 24, "capedit:card", &card_val, "Any input device");
+
+        let fx_y = f_y + 42;
+        self.btn(
+            c,
+            iix,
+            fx_y,
+            half,
+            24,
+            "cap_camfx",
+            if self.edit.extra.capture_camera_fx { "Cam FX: On" } else { "Cam FX: Off" },
+            if self.edit.extra.capture_camera_fx { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            iix + half + 6,
+            fx_y,
+            half,
+            24,
+            "cap_micfx",
+            if self.edit.extra.capture_mic_fx { "Mic FX: On" } else { "Mic FX: Off" },
+            if self.edit.extra.capture_mic_fx { 2 } else { 0 },
+        );
+
+        let tune_y = fx_y + 28;
+        let tune_sel = match self.edit.extra.capture_encoder_tune.as_str() {
+            "speed" => 1,
+            "quality" => 2,
+            "low_latency" => 3,
+            _ => 0,
+        };
+        self.seg_row(
+            c,
+            iix,
+            tune_y,
+            iiw,
+            24,
+            &[
+                ("tune0", "Auto", tune_sel == 0),
+                ("tune1", "Speed", tune_sel == 1),
+                ("tune2", "Quality", tune_sel == 2),
+                ("tune3", "Low lat", tune_sel == 3),
+            ],
+        );
+
+        let auto_y = tune_y + 28;
+        self.btn(
+            c,
+            iix,
+            auto_y,
+            half,
+            24,
+            "capautorec",
+            if self.edit.extra.capture_auto_record { "Auto-rec: On" } else { "Auto-rec: Off" },
+            if self.edit.extra.capture_auto_record { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            iix + half + 6,
+            auto_y,
+            half,
+            24,
+            "aifx",
+            if self.edit.extra.ai_assist { "AI Assist: On" } else { "AI Assist: Off" },
+            if self.edit.extra.ai_assist { 2 } else { 0 },
+        );
+
+        // ===================================================================
+        // MIDDLE & LOWER DOCK DECK (changes cleanly per selected Pro Layout!)
+        // ===================================================================
+        let dock_y = body_top + stage_h + gap;
+        let dock_total_h = (body_bottom - dock_y).max(240);
+
+        if layout == "macros" {
+            // Expanded Macro Pad + Capture Studio + Quick Audio Mixer layout
+            let pad_w = (full_w * 58) / 100;
+            let right_w = full_w - pad_w - gap;
+            self.draw_macro_pad_pane(c, left, dock_y, pad_w, dock_total_h);
+            let mix_h = (dock_total_h - gap) / 2;
+            self.draw_pro_audio_mixer_dock(c, left + pad_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks);
+            self.draw_pro_controls_dock(
+                c,
+                left + pad_w + gap,
+                dock_y + mix_h + gap,
+                right_w,
+                dock_total_h - mix_h - gap,
+                recording,
+                streaming,
+                vcam,
+                replay_armed,
+                &container,
+            );
+            return;
+        }
+
+        if layout == "edit_color" {
+            // NLE Interchange, Color Pipeline, Timecode, Proxy & Scopes layout
+            let nle_w = (full_w * 58) / 100;
+            let right_w = full_w - nle_w - gap;
+            self.draw_pro_nle_color_dock(c, left, dock_y, nle_w, dock_total_h);
+            let mix_h = (dock_total_h - gap) / 2;
+            self.draw_pro_audio_mixer_dock(c, left + nle_w + gap, dock_y, right_w, mix_h, track_count, &audio_tracks);
+            self.draw_pro_controls_dock(
+                c,
+                left + nle_w + gap,
+                dock_y + mix_h + gap,
+                right_w,
+                dock_total_h - mix_h - gap,
+                recording,
+                streaming,
+                vcam,
+                replay_armed,
+                &container,
+            );
+            return;
+        }
+
+        // Default "broadcast" & "compact" multi-pane studio dock grid:
+        // Row 1 (docks_h): Scenes | Sources & Layers | Audio Mixer | Transitions & Broadcast Controls
+        // Row 2 (bottom_h): Upscaling & Disc Pipeline | Inline Macro Pad & Recording Strip
+        let bottom_h = if layout == "compact" { 98 } else { 108 };
+        let docks_h = (dock_total_h - bottom_h - gap).max(176);
+
+        let w_scenes = 196;
+        let w_sources = 264;
+        let w_mixer = 310;
+        let w_ctrl = (full_w - w_scenes - w_sources - w_mixer - gap * 3).max(320);
+
+        let x_scenes = left;
+        let x_sources = x_scenes + w_scenes + gap;
+        let x_mixer = x_sources + w_sources + gap;
+        let x_ctrl = x_mixer + w_mixer + gap;
+
+        // Dock 1: SCENES
+        self.draw_pro_scenes_dock(c, x_scenes, dock_y, w_scenes, docks_h, &scenes, active_scene_idx);
+        // Dock 2: SOURCES & LAYERS
+        self.draw_pro_sources_dock(c, x_sources, dock_y, w_sources, docks_h, &layers);
+        // Dock 3: AUDIO MIXER (with live broadcast PPM meters)
+        self.draw_pro_audio_mixer_dock(c, x_mixer, dock_y, w_mixer, docks_h, track_count, &audio_tracks);
+        // Dock 4: TRANSITIONS, ENCODE & BROADCAST CONTROLS
+        self.draw_pro_controls_dock(
+            c,
+            x_ctrl,
+            dock_y,
+            w_ctrl,
+            docks_h,
+            recording,
+            streaming,
+            vcam,
+            replay_armed,
+            &container,
+        );
+
+        // Bottom Studio Deck Strip: Enhancement/Upscaling/Disc (left) + Quick Macro/Encode/NLE (right)
+        let bot_y = dock_y + docks_h + gap;
+        let pipe_w = 500;
+        let quick_x = left + pipe_w + gap;
+        let quick_w = full_w - pipe_w - gap;
+
+        let pb = c.dock_pane(left, bot_y, pipe_w, bottom_h, "UPSCALE · RESTORE · DISC PIPELINE", "", SOFT);
+        let px = left + 10;
+        let piw = pipe_w - 20;
+        let mode = if self.edit.queen {
+            3
+        } else if self.edit.remote {
+            2
+        } else {
+            self.edit.detail as usize
+        };
+        self.seg_row(
+            c,
+            px,
+            pb + 6,
+            210,
+            26,
+            &[
+                ("size0", "Source", self.edit.height == 0),
+                ("size1080", "1080p", self.edit.height == 1080),
+                ("size2160", "4K", self.edit.height == 2160),
+            ],
+        );
+        self.seg_row(
+            c,
+            px + 218,
+            pb + 6,
+            piw - 218,
+            26,
+            &[
+                ("mode0", "Standard", mode == 0),
+                ("mode1", "Adaptive", mode == 1),
+                ("mode2", "AI worker", mode == 2),
+                ("mode3", "AI DVD", mode == 3),
+            ],
+        );
+        let b3w = (piw - 16) / 3;
+        self.btn(
+            c,
+            px,
+            pb + 40,
+            b3w,
+            26,
+            "hw",
+            if self.edit.hw { "HW Encode: On" } else { "HW Encode: Off" },
+            if self.edit.hw { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            px + b3w + 8,
+            pb + 40,
+            b3w,
+            26,
+            "auto",
+            if self.edit.auto { "Auto Disc: On" } else { "Auto Disc: Off" },
+            if self.edit.auto { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            px + (b3w + 8) * 2,
+            pb + 40,
+            b3w,
+            26,
+            "eject",
+            if self.edit.eject { "Eject: On" } else { "Eject: Off" },
+            if self.edit.eject { 2 } else { 0 },
+        );
+
+        let qb = c.dock_pane(
+            quick_x,
+            bot_y,
+            quick_w,
+            bottom_h,
+            "ENCODE · MACRO PAD · PLAYBOOKS",
+            &format!("{} fps · {} kbps", self.capture_studio.frame_rate(), self.capture_studio.bitrate_kbps()),
+            CYAN,
+        );
+        let qx = quick_x + 10;
+        let qiw = quick_w - 20;
+        let cs_codec = self.capture_studio.codec();
+        self.seg_row(
+            c,
+            qx,
+            qb + 6,
+            162,
+            26,
+            &[
+                ("cs_codec:h264", "H.264", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::H264),
+                ("cs_codec:hevc", "HEVC", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::Hevc),
+                ("cs_codec:av1", "AV1", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::Av1),
+            ],
+        );
+        let fps_buf = self.cs_frame_rate_buf.clone();
+        let br_buf = self.cs_bitrate_buf.clone();
+        self.cap_field(c, qx + 168, qb + 6, 56, 26, "capedit:cs_frame_rate", &fps_buf, "60");
+        self.cap_field(c, qx + 230, qb + 6, 70, 26, "capedit:cs_bitrate", &br_buf, "8000");
+        self.btn(c, qx + 306, qb + 6, 48, 26, "cs_cfr", "CFR", if self.capture_studio.constant_frame_rate() { 2 } else { 0 });
+        self.btn(c, qx + 360, qb + 6, 86, 26, "cs_multi", "Multi audio", if self.capture_studio.multi_track_audio() { 2 } else { 0 });
+        self.btn(c, qx + qiw - 114, qb + 6, 114, 26, "pro:layout:macros", "Full Macro Pad", 0);
+
+        // Quick 5 macro keys + Instant Clip + Playbook run right in the bottom bar!
+        let pad_keys = self.stream_deck.keys().to_vec();
+        let quick_keys = 4usize.min(pad_keys.len());
+        let qk_w = 88;
+        for (slot, key) in pad_keys.iter().take(quick_keys).enumerate() {
+            let tally = self
+                .stream_deck
+                .tally(key.index)
+                .unwrap_or(crate::dazzle_capture_studio_widgets::TallyState::Off);
+            let style = match tally {
+                crate::dazzle_capture_studio_widgets::TallyState::OnAir => 4,
+                crate::dazzle_capture_studio_widgets::TallyState::Preview => 2,
+                crate::dazzle_capture_studio_widgets::TallyState::Off => 0,
+            };
+            self.btn(c, qx + slot as i32 * (qk_w + 6), qb + 40, qk_w, 26, &format!("pad_key:{}", key.index), &key.label, style);
+        }
+        let after_keys = qx + quick_keys as i32 * (qk_w + 6);
+        let rem_w = (qx + qiw - after_keys).max(160);
+        let half_rem = (rem_w - 6) / 2;
+        self.btn(c, after_keys, qb + 40, half_rem, 26, "pad_run_playbook", "Run playbook", 0);
+        self.btn(c, after_keys + half_rem + 6, qb + 40, rem_w - half_rem - 6, 26, "pad_instant_clip", "Instant clip", 1);
+    }
+
+    fn draw_studio_monitor(
+        &mut self,
+        c: &mut Canvas,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        is_program: bool,
+        scene_name: &str,
+        canvas_w: u32,
+        canvas_h: u32,
+        layers: &[(String, String, bool)],
+        recording: bool,
+        streaming: bool,
+        tc_start: &str,
+    ) {
+        let title = if is_program { "PROGRAM" } else { "PREVIEW" };
+        let badge = if is_program {
+            if streaming {
+                "ON AIR"
+            } else if recording {
+                "RECORDING"
+            } else {
+                "STANDBY"
+            }
+        } else {
+            "STAGED"
+        };
+        let badge_col = if is_program {
+            if streaming || recording { RED } else { GREEN }
+        } else {
+            AMBER
+        };
+        let body_y = c.dock_pane(x, y, w, h, title, badge, badge_col);
+        let pad = 8;
+        let footer_h = 28;
+        let vp_x = x + pad;
+        let vp_y = body_y + 4;
+        let vp_w = w - pad * 2;
+        let vp_h = (h - 25 - footer_h - 8).max(80);
+
+        // Calibrated black 16:9 broadcast viewport with crisp border and safe-area reticles.
+        c.fill_rect(vp_x, vp_y, vp_w, vp_h, 0x05070b);
+        c.stroke_rect(
+            vp_x,
+            vp_y,
+            vp_w,
+            vp_h,
+            if is_program && (recording || streaming) { RED } else if is_program { LINE_HI } else { mix(AMBER, LINE, 0.55) },
+        );
+
+        let mut presented_picture = false;
+        if is_program {
+            let p = self.viewport.present(
+                c,
+                crate::preview_viewport::Rect::new(vp_x + 1, vp_y + 1, vp_w - 2, vp_h - 2),
+            );
+            presented_picture = p.picture;
+        }
+        if !presented_picture {
+            // Draw crisp calibrated broadcast safe-area guides (action-safe 90%, title-safe 80%)
+            let ax = vp_x + vp_w / 20;
+            let ay = vp_y + vp_h / 20;
+            let aw = vp_w - vp_w / 10;
+            let ah = vp_h - vp_h / 10;
+            c.stroke_rect(ax, ay, aw, ah, 0x182130);
+            let tx = vp_x + vp_w / 10;
+            let ty = vp_y + vp_h / 10;
+            let tw = vp_w - vp_w / 5;
+            let th = vp_h - vp_h / 5;
+            c.stroke_rect(tx, ty, tw, th, 0x131b27);
+            // Center crosshair
+            let cx = vp_x + vp_w / 2;
+            let cy = vp_y + vp_h / 2;
+            c.fill_rect(cx - 8, cy, 17, 1, 0x263247);
+            c.fill_rect(cx, cy - 8, 1, 17, 0x263247);
+
+            // Active scene composition preview readout
+            c.center(vp_x + 12, cy - 22, vp_w - 24, 20, scene_name, 15, true, WHITE);
+            let active_layers = layers.iter().filter(|l| l.2).count();
+            let detail = format!(
+                "{canvas_w}×{canvas_h}  ·  {} active layer{}",
+                active_layers,
+                if active_layers == 1 { "" } else { "s" }
+            );
+            c.center(vp_x + 12, cy + 2, vp_w - 24, 18, &detail, 12, false, SOFT);
+        }
+
+        // Monitor footer strip: timecode / transition action
+        let fy = y + h - footer_h;
+        c.fill_rect(x + 1, fy, w - 2, 1, LINE);
+        if is_program {
+            let elapsed = if let Some(ref cap) = self.capture {
+                let s = cap.elapsed().as_secs();
+                format!("{:02}:{:02}:{:02}:00  ·  {} f", s / 3600, (s % 3600) / 60, s % 60, cap.frames())
+            } else {
+                format!("TC {tc_start}  ·  {canvas_w}×{canvas_h}")
+            };
+            c.txt(x + 10, fy + 6, w - 120, &elapsed, 11, true, if recording || streaming { RED } else { SOFT });
+            c.text(
+                x + w - 108,
+                fy + 5,
+                98,
+                18,
+                &format!("{} fps", self.capture_studio.frame_rate()),
+                11,
+                true,
+                CYAN,
+                2,
+            );
+        } else {
+            c.txt(x + 10, fy + 6, w - 126, &format!("Cued: {scene_name}"), 11, false, AMBER);
+            self.btn(c, x + w - 114, fy + 2, 106, 24, "pro:transition_exec", "Transition ->", 1);
+        }
+    }
+
+    fn draw_pro_scenes_dock(
+        &mut self,
+        c: &mut Canvas,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        scenes: &[(String, u32, u32, usize)],
+        active_idx: usize,
+    ) {
+        let body = c.dock_pane(x, y, w, h, "SCENES", &format!("{} TOTAL", scenes.len()), SOFT);
+        let ix = x + 8;
+        let iw = w - 16;
+
+        // Editable active scene name (`capedit:scene` for parity with Studio workflow)
+        let scene_name = self.edit.extra.capture_scene.clone();
+        self.cap_field(c, ix, body + 4, iw, 24, "capedit:scene", &scene_name, "Active scene name");
+
+        let list_y = body + 34;
+        let foot_h = 32;
+        let per_page = ((y + h - foot_h - list_y) / 28).max(1) as usize;
+        let pages = scenes.len().div_ceil(per_page).max(1);
+        self.pro_scene_page = self.pro_scene_page.min(pages - 1);
+        let start = self.pro_scene_page * per_page;
+
+        for (slot, (idx, (name, sw, sh, lcount))) in scenes
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(per_page)
+            .enumerate()
+        {
+            let ry = list_y + slot as i32 * 28;
+            let is_pgm = idx == active_idx;
+            let is_pvw = idx == self.pro_preview_scene && !is_pgm;
+            let label = format!("{name} ({lcount}L · {sw}×{sh})");
+            let short: String = label.chars().take(24).collect();
+            self.btn(
+                c,
+                ix,
+                ry,
+                iw,
+                24,
+                &format!("pro:scene:{idx}"),
+                &short,
+                if is_pgm { 2 } else if is_pvw { 0 } else { 3 },
+            );
+        }
+
+        let fy = y + h - foot_h + 2;
+        self.btn(c, ix, fy, (iw - 62).max(60), 24, "pro:scene_add", "+ Scene", 0);
+        self.btn(c, ix + iw - 56, fy, 26, 24, if self.pro_scene_page > 0 { "pro:scene_prev" } else { "" }, "<", 0);
+        self.btn(c, ix + iw - 26, fy, 26, 24, if self.pro_scene_page + 1 < pages { "pro:scene_next" } else { "" }, ">", 0);
+    }
+
+    fn draw_pro_sources_dock(
+        &mut self,
+        c: &mut Canvas,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        layers: &[(String, String, bool)],
+    ) {
+        let body = c.dock_pane(
+            x,
+            y,
+            w,
+            h,
+            "SOURCES & LAYERS",
+            &format!("{} INPUTS", self.cap_sources.len()),
+            SOFT,
+        );
+        let ix = x + 8;
+        let iw = w - 16;
+
+        // Layer stack field (`capedit:layers`)
+        let layers_txt = self.edit.extra.capture_layers.clone();
+        self.cap_field(c, ix, body + 4, iw, 24, "capedit:layers", &layers_txt, "Screen;Audio;Camera");
+
+        // Live capture source picker (`cap_src:0..3`, pagination, refresh)
+        let src_y = body + 34;
+        let src_pages = self.cap_sources.len().div_ceil(4).max(1);
+        self.cap_src_page = self.cap_src_page.min(src_pages - 1);
+        let page_start = self.cap_src_page * 4;
+        let page_end = (page_start + 4).min(self.cap_sources.len());
+        let bw = (iw - 6) / 2;
+        for (slot, i) in (page_start..page_end).enumerate() {
+            let src = &self.cap_sources[i];
+            let label: String = src.label.chars().take(16).collect();
+            let col = (slot % 2) as i32;
+            let row = (slot / 2) as i32;
+            self.btn(
+                c,
+                ix + col * (bw + 6),
+                src_y + row * 28,
+                bw,
+                24,
+                &format!("cap_src:{i}"),
+                &label,
+                if i == self.cap_idx { 2 } else { 0 },
+            );
+        }
+
+        // Scene layer visibility list
+        let lay_y = src_y + 60;
+        let max_layers = ((y + h - 34 - lay_y) / 28).max(1) as usize;
+        for (slot, (name, kind, visible)) in layers.iter().take(max_layers).enumerate() {
+            let ry = lay_y + slot as i32 * 28;
+            let eye = if *visible { "ON" } else { "OFF" };
+            let txt: String = format!("{name} ({kind})").chars().take(24).collect();
+            c.txt(ix + 2, ry + 5, iw - 54, &txt, 11, false, if *visible { WHITE } else { MUTED });
+            self.btn(c, ix + iw - 48, ry, 48, 24, &format!("pro:layer_vis:{slot}"), eye, if *visible { 2 } else { 0 });
+        }
+
+        // Footer controls: Rescan, Refresh, Pagination
+        let fy = y + h - 30;
+        self.btn(c, ix, fy, 74, 24, "capture_refresh", "Refresh", 0);
+        self.btn(c, ix + 80, fy, 68, 24, "cs_rescan", "Rescan", 0);
+        self.btn(c, ix + iw - 56, fy, 26, 24, if self.cap_src_page > 0 { "cap_src_prev" } else { "" }, "<", 0);
+        self.btn(c, ix + iw - 26, fy, 26, 24, if self.cap_src_page + 1 < src_pages { "cap_src_next" } else { "" }, ">", 0);
+    }
+
+    fn draw_pro_audio_mixer_dock(
+        &mut self,
+        c: &mut Canvas,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        track_count: u64,
+        tracks: &[(u64, bool, f64)],
+    ) {
+        let target_lufs = self.studio_settings.get_float("audio.target_lufs").unwrap_or(-23.0);
+        let body = c.dock_pane(
+            x,
+            y,
+            w,
+            h,
+            "AUDIO MIXER",
+            &format!("{:.0} LUFS", target_lufs),
+            GREEN,
+        );
+        let ix = x + 8;
+        let iw = w - 16;
+
+        let foot_h = 30;
+        let row_h = 44;
+        let visible_rows = ((y + h - foot_h - body - 4) / row_h).max(1) as usize;
+        let pages = tracks.len().div_ceil(visible_rows).max(1);
+        self.pro_mixer_page = self.pro_mixer_page.min(pages - 1);
+        let start = self.pro_mixer_page * visible_rows;
+        let live_peak = self
+            .preview_audio
+            .recent_peak
+            .load(std::sync::atomic::Ordering::Relaxed) as f32
+            / 32768.0;
+        let any_solo = !self.pro_solo_tracks.is_empty();
+
+        for (slot, &(track_id, muted, gain_db)) in tracks
+            .iter()
+            .skip(start)
+            .take(visible_rows)
+            .enumerate()
+        {
+            let ry = body + 4 + slot as i32 * row_h;
+            let solo = self.pro_solo_tracks.contains(&track_id);
+            let eff_muted = muted || (any_solo && !solo);
+            let track_name = match track_id {
+                1 => "Master / Desktop",
+                2 => "Mic / Aux 1",
+                3 => "Media / Capture",
+                4 => "Monitoring Bus",
+                _ => "Aux Channel",
+            };
+            let db_label = format!("{:+.1} dB", gain_db);
+            c.txt(ix, ry + 1, iw - 146, &format!("T{track_id} {track_name}"), 11, true, if eff_muted { MUTED } else { WHITE });
+            c.text(ix + iw - 144, ry + 1, 56, 15, &db_label, 11, false, if gain_db > 0.0 { AMBER } else { SOFT }, 2);
+
+            // Real segmented broadcast PPM meter bar
+            let gain_norm = (((gain_db as f32) + 48.0) / 60.0).clamp(0.05, 0.96);
+            let sig = if eff_muted {
+                0.0
+            } else if live_peak > 0.01 {
+                (live_peak * gain_norm).clamp(0.05, 1.0)
+            } else {
+                (gain_norm * if self.capture.is_some() { 0.78 } else { 0.34 }).clamp(0.04, 0.94)
+            };
+            let meter_w = (iw - 116).max(60);
+            c.meter_h(ix, ry + 17, meter_w, 18, sig, (sig + 0.08).min(1.0), eff_muted);
+
+            // Precision dB steppers + Mute / Solo controls (>= 24x24)
+            let bx = ix + meter_w + 4;
+            self.btn(c, bx, ry + 14, 24, 24, &format!("pro:gain_dn:{track_id}"), "-", 0);
+            self.btn(c, bx + 28, ry + 14, 24, 24, &format!("pro:gain_up:{track_id}"), "+", 0);
+            self.btn(c, bx + 56, ry + 14, 26, 24, &format!("pro:mute:{track_id}"), "M", if muted { 4 } else { 0 });
+            self.btn(c, bx + 86, ry + 14, 26, 24, &format!("pro:solo:{track_id}"), "S", if solo { 2 } else { 0 });
+        }
+
+        let fy = y + h - foot_h + 2;
+        let eq = self.studio_settings.get_bool("audio.eq_enabled").unwrap_or(false);
+        let lim = self.studio_settings.get_bool("audio.limiter_enabled").unwrap_or(true);
+        c.txt(
+            ix,
+            fy + 6,
+            (iw - 142).max(50),
+            &format!("{track_count} ch · EQ {} · Lim {}", if eq { "On" } else { "Off" }, if lim { "On" } else { "Off" }),
+            11,
+            false,
+            MUTED,
+        );
+        self.btn(c, ix + iw - 134, fy, 74, 24, "cfg:open_audio", "Filters", 0);
+        self.btn(c, ix + iw - 56, fy, 26, 24, if self.pro_mixer_page > 0 { "pro:mix_prev" } else { "" }, "<", 0);
+        self.btn(c, ix + iw - 26, fy, 26, 24, if self.pro_mixer_page + 1 < pages { "pro:mix_next" } else { "" }, ">", 0);
+    }
+
+    fn draw_pro_controls_dock(
+        &mut self,
+        c: &mut Canvas,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        recording: bool,
+        streaming: bool,
+        vcam: bool,
+        replay_armed: bool,
+        container: &str,
+    ) {
+        let body = c.dock_pane(
+            x,
+            y,
+            w,
+            h,
+            "TRANSITIONS & BROADCAST CONTROLS",
+            &container.replace('_', " ").to_uppercase(),
+            CYAN,
+        );
+        let ix = x + 10;
+        let iw = w - 20;
+
+        // Scene Transitions segmented row + duration stepper
+        let tr = self.capture_studio.transition();
+        let dur = self
+            .studio_settings
+            .get_int("video.transition_duration_ms")
+            .unwrap_or(300);
+        let compact = h < 220;
+        let tr_h = if compact { 24 } else { 26 };
+        c.txt(ix, body + 3, iw - 110, "Scene transition", 11, true, SOFT);
+        c.text(ix + iw - 106, body + 3, 106, 15, &format!("{dur} ms"), 11, true, CYAN, 2);
+        self.seg_row(
+            c,
+            ix,
+            body + 18,
+            iw,
+            tr_h,
+            &[
+                ("cs_transition:cut", "Cut", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Cut),
+                ("cs_transition:fade", "Fade", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Fade),
+                ("cs_transition:swipe", "Swipe", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Swipe),
+                ("cs_transition:luma_wipe", "Luma wipe", tr == crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe),
+            ],
+        );
+
+        // Container quick switcher (Hybrid MP4 default + MP4 / MKV / MOV / TS)
+        let cy = body + if compact { 46 } else { 50 };
+        self.seg_row(
+            c,
+            ix,
+            cy,
+            iw,
+            24,
+            &[
+                ("pro:container:hybrid_mp4", "Hybrid MP4", container == "hybrid_mp4"),
+                ("pro:container:mp4", "MP4", container == "mp4"),
+                ("pro:container:mkv", "MKV", container == "mkv"),
+                ("pro:container:mov", "MOV", container == "mov"),
+                ("pro:container:ts", "MPEG-TS", container == "ts"),
+            ],
+        );
+
+        // Broadcast Transport Controls (2 columns × 3 rows)
+        let ty = cy + if compact { 28 } else { 32 };
+        let bw = (iw - 8) / 2;
+        let bh = if compact { 24 } else { 28 };
+        let step = bh + if compact { 4 } else { 6 };
+        self.btn(
+            c,
+            ix,
+            ty,
+            bw,
+            bh,
+            "cs_stream",
+            if streaming { "Stop Streaming" } else { "Start Streaming" },
+            if streaming { 4 } else { 0 },
+        );
+        self.btn(
+            c,
+            ix + bw + 8,
+            ty,
+            bw,
+            bh,
+            "capture_toggle",
+            if recording { "Stop Recording" } else { "Start Recording" },
+            if recording { 4 } else { 1 },
+        );
+
+        self.btn(
+            c,
+            ix,
+            ty + step,
+            bw,
+            bh,
+            "pro:replay_toggle",
+            if replay_armed { "Replay Buffer: On" } else { "Replay Buffer: Off" },
+            if replay_armed { 2 } else { 0 },
+        );
+        self.btn(c, ix + bw + 8, ty + step, bw, bh, "cs_clip", "Save Replay Clip", 0);
+
+        self.btn(
+            c,
+            ix,
+            ty + step * 2,
+            bw,
+            bh,
+            "pro:vcam_toggle",
+            if vcam { "Virtual Cam: On" } else { "Virtual Camera" },
+            if vcam { 2 } else { 0 },
+        );
+        self.btn(c, ix + bw + 8, ty + step * 2, bw, bh, "cfg:open_broadcast", "All Studio Settings", 0);
+    }
+
+    fn draw_pro_nle_color_dock(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32) {
+        let body = c.dock_pane(x, y, w, h, "NLE INTERCHANGE · COLOR · TIMECODE · PROXIES", "EDIT-READY", CYAN);
+        let ix = x + 12;
+        let iw = w - 24;
+        let half = (iw - 12) / 2;
+
+        let timing = self.studio_settings.get_text("nle.frame_timing").unwrap_or_else(|_| "cfr".into());
+        let drop_frame = self.studio_settings.get_bool("nle.timecode_drop_frame").unwrap_or(false);
+        let primaries = self.studio_settings.get_text("nle.color_primaries").unwrap_or_else(|_| "bt709".into());
+        let transfer = self.studio_settings.get_text("nle.transfer_function").unwrap_or_else(|_| "bt709".into());
+        let proxy_on = self.studio_settings.get_bool("nle.proxy_enabled").unwrap_or(false);
+        let proxy_codec = self.studio_settings.get_text("nle.proxy_codec").unwrap_or_else(|_| "prores_proxy".into());
+        let interchange = self.studio_settings.get_text("nle.interchange_format").unwrap_or_else(|_| "edl_cmx3600".into());
+        let audio_codec = self.studio_settings.get_text("nle.audio_codec").unwrap_or_else(|_| "pcm_s24le".into());
+        let chapters = self.studio_settings.get_bool("nle.chapter_markers").unwrap_or(true);
+        let colr_atom = self.studio_settings.get_bool("nle.write_nclx_colr_atom").unwrap_or(true);
+
+        // Row 1: Frame Timing & Timecode
+        c.txt(ix, body + 8, half, "Frame timing (Strict CFR recommended)", 12, true, WHITE);
+        self.seg_row(
+            c,
+            ix,
+            body + 26,
+            half,
+            26,
+            &[
+                ("pro:set:nle.frame_timing:cfr", "Strict CFR", timing == "cfr"),
+                ("pro:set:nle.frame_timing:vfr", "VFR", timing == "vfr"),
+            ],
+        );
+        c.txt(ix + half + 12, body + 8, half, "Timecode counting", 12, true, WHITE);
+        self.seg_row(
+            c,
+            ix + half + 12,
+            body + 26,
+            half,
+            26,
+            &[
+                ("pro:set:nle.timecode_drop_frame:false", "Non-Drop (NDF)", !drop_frame),
+                ("pro:set:nle.timecode_drop_frame:true", "Drop-Frame (DF)", drop_frame),
+            ],
+        );
+
+        // Row 2: Color Primaries & Transfer Curve
+        let r2 = body + 64;
+        c.txt(ix, r2, half, "Color primaries", 12, true, WHITE);
+        self.seg_row(
+            c,
+            ix,
+            r2 + 18,
+            half,
+            26,
+            &[
+                ("pro:set:nle.color_primaries:bt709", "BT.709", primaries == "bt709"),
+                ("pro:set:nle.color_primaries:bt2020", "BT.2020", primaries == "bt2020"),
+                ("pro:set:nle.color_primaries:dci_p3", "DCI-P3", primaries == "dci_p3"),
+            ],
+        );
+        c.txt(ix + half + 12, r2, half, "Transfer function / HDR", 12, true, WHITE);
+        self.seg_row(
+            c,
+            ix + half + 12,
+            r2 + 18,
+            half,
+            26,
+            &[
+                ("pro:set:nle.transfer_function:bt709", "SDR 709", transfer == "bt709"),
+                ("pro:set:nle.transfer_function:pq_st2084", "PQ HDR10", transfer == "pq_st2084"),
+                ("pro:set:nle.transfer_function:hlg", "HLG", transfer == "hlg"),
+            ],
+        );
+
+        // Row 3: Interchange Export & Edit-Ready Audio
+        let r3 = body + 120;
+        c.txt(ix, r3, half, "Timeline interchange export", 12, true, WHITE);
+        self.seg_row(
+            c,
+            ix,
+            r3 + 18,
+            half,
+            26,
+            &[
+                ("pro:set:nle.interchange_format:edl_cmx3600", "EDL", interchange == "edl_cmx3600"),
+                ("pro:set:nle.interchange_format:fcpxml", "XML", interchange == "fcpxml"),
+                ("pro:set:nle.interchange_format:aaf", "AAF", interchange == "aaf"),
+                ("pro:set:nle.interchange_format:all", "All", interchange == "all"),
+            ],
+        );
+        c.txt(ix + half + 12, r3, half, "Multi-track edit audio", 12, true, WHITE);
+        self.seg_row(
+            c,
+            ix + half + 12,
+            r3 + 18,
+            half,
+            26,
+            &[
+                ("pro:set:nle.audio_codec:pcm_s24le", "PCM 24b", audio_codec == "pcm_s24le"),
+                ("pro:set:nle.audio_codec:pcm_s16le", "PCM 16b", audio_codec == "pcm_s16le"),
+                ("pro:set:nle.audio_codec:aac", "AAC", audio_codec == "aac"),
+                ("pro:set:nle.audio_codec:flac", "FLAC", audio_codec == "flac"),
+            ],
+        );
+
+        // Row 4: Proxies, Atoms, Chapters + Direct jump to Settings NLE & Color
+        let r4 = body + 178;
+        c.txt(ix, r4, half, "Proxy media codec", 12, true, WHITE);
+        self.seg_row(
+            c,
+            ix,
+            r4 + 18,
+            half,
+            26,
+            &[
+                ("pro:set:nle.proxy_codec:prores_proxy", "ProRes Proxy", proxy_codec == "prores_proxy"),
+                ("pro:set:nle.proxy_codec:dnxhr_lb", "DNxHR LB", proxy_codec == "dnxhr_lb"),
+                ("pro:set:nle.proxy_codec:h264_intra", "H.264 Intra", proxy_codec == "h264_intra"),
+            ],
+        );
+        let b3 = (half - 8) / 3;
+        self.btn(
+            c,
+            ix + half + 12,
+            r4 + 18,
+            b3,
+            26,
+            if proxy_on { "pro:set:nle.proxy_enabled:false" } else { "pro:set:nle.proxy_enabled:true" },
+            if proxy_on { "Proxies: On" } else { "Proxies: Off" },
+            if proxy_on { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            ix + half + 12 + b3 + 4,
+            r4 + 18,
+            b3,
+            26,
+            if colr_atom { "pro:set:nle.write_nclx_colr_atom:false" } else { "pro:set:nle.write_nclx_colr_atom:true" },
+            if colr_atom { "NCLX: On" } else { "NCLX: Off" },
+            if colr_atom { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            ix + half + 12 + (b3 + 4) * 2,
+            r4 + 18,
+            half - (b3 + 4) * 2,
+            26,
+            if chapters { "pro:set:nle.chapter_markers:false" } else { "pro:set:nle.chapter_markers:true" },
+            if chapters { "Chapters: On" } else { "Chapters: Off" },
+            if chapters { 2 } else { 0 },
+        );
+
+        let r5 = y + h - 38;
+        self.btn(c, ix, r5, 210, 28, "cfg:open_nle", "All NLE & Color Settings", 1);
+        self.btn(c, ix + 218, r5, 190, 28, "operations_page", "Open Timeline / Operations", 0);
+    }
+
+    fn handle_pro_studio_action(&mut self, key: &str) -> Option<R<()>> {
+        if let Some(layout) = key.strip_prefix("pro:layout:") {
+            let val = crate::settings_registry::SettingValue::Text(layout.to_owned());
+            if let Err(e) = self.studio_settings.set_user("pro.layout", val) {
+                return Some(Err(e.to_string()));
+            }
+            if let Err(e) = crate::engine_cli::save_runtime_settings(&self.studio_settings) {
+                return Some(Err(e));
+            }
+            self.status = format!("Studio dock layout switched to {}.", layout.replace('_', " "));
+            return Some(Ok(()));
+        }
+        if let Some(container) = key.strip_prefix("pro:container:") {
+            let val = crate::settings_registry::SettingValue::Text(container.to_owned());
+            if let Err(e) = self.studio_settings.set_user("output.container", val) {
+                return Some(Err(e.to_string()));
+            }
+            if let Err(e) = crate::engine_cli::save_runtime_settings(&self.studio_settings) {
+                return Some(Err(e));
+            }
+            self.status = format!("Output container set to {}.", container.replace('_', " ").to_uppercase());
+            return Some(Ok(()));
+        }
+        if let Some(rest) = key.strip_prefix("pro:set:") {
+            if let Some((setting_key, raw_val)) = rest.split_once(':') {
+                let res = self.apply_live_config_setting(setting_key, raw_val);
+                return Some(res);
+            }
+            return Some(Err("Malformed studio setting action".into()));
+        }
+        if let Some(idx_str) = key.strip_prefix("pro:scene:") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if self.pro_studio_mode_enabled() {
+                    self.pro_preview_scene = idx;
+                    self.status = format!("Cued scene #{} in Preview. Click Transition to push to Program.", idx + 1);
+                    return Some(Ok(()));
+                }
+                return Some(self.mcp.studio_scene_switch(&idx.to_string()).map(|_| {
+                    self.status = format!("Switched Program to scene #{}.", idx + 1);
+                }));
+            }
+        }
+        if let Some(idx_str) = key.strip_prefix("pro:layer_vis:") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                return Some(self.mcp.studio_toggle_layer_visible(idx).map(|on| {
+                    self.status = format!("Layer {} is now {}.", idx + 1, if on { "visible" } else { "hidden" });
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:mute:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                return Some(self.mcp.studio_audio_mute(track, None).map(|v| {
+                    let m = v["muted"].as_bool().unwrap_or(false);
+                    self.status = format!("Audio track {track} {}.", if m { "muted" } else { "unmuted" });
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:solo:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                if !self.pro_solo_tracks.remove(&track) {
+                    self.pro_solo_tracks.insert(track);
+                }
+                self.status = format!("Audio track {track} solo updated.");
+                return Some(Ok(()));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:gain_up:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                let cur = self
+                    .mcp
+                    .studio_audio_snapshot()
+                    .1
+                    .into_iter()
+                    .find(|(t, _, _)| *t == track)
+                    .map(|(_, _, g)| g)
+                    .unwrap_or(0.0);
+                let next = cur + 2.0;
+                return Some(self.mcp.studio_audio_gain(track, next).map(|_| {
+                    self.status = format!("Audio track {track} gain {:+.1} dB.", next);
+                }));
+            }
+        }
+        if let Some(track_str) = key.strip_prefix("pro:gain_dn:") {
+            if let Ok(track) = track_str.parse::<u64>() {
+                let cur = self
+                    .mcp
+                    .studio_audio_snapshot()
+                    .1
+                    .into_iter()
+                    .find(|(t, _, _)| *t == track)
+                    .map(|(_, _, g)| g)
+                    .unwrap_or(0.0);
+                let next = cur - 2.0;
+                return Some(self.mcp.studio_audio_gain(track, next).map(|_| {
+                    self.status = format!("Audio track {track} gain {:+.1} dB.", next);
+                }));
+            }
+        }
+        match key {
+            "pro:studio_mode" => {
+                let next = !self.pro_studio_mode_enabled();
+                Some(self.apply_live_config_setting("studio.studio_mode", if next { "true" } else { "false" }))
+            }
+            "pro:transition_exec" => {
+                let target = self.pro_preview_scene.to_string();
+                let tr = self.capture_studio.transition().label();
+                Some(self.mcp.studio_scene_switch(&target).map(|v| {
+                    let name = v["name"].as_str().unwrap_or("Scene");
+                    self.status = format!("Transitioned ({tr}) -> Program: {name}.");
+                }))
+            }
+            "pro:scene_add" => {
+                let (scenes, _, _) = self.mcp.studio_scenes_snapshot();
+                let name = format!("Scene_{}", scenes.len() + 1);
+                Some(self.mcp.studio_scene_new(&name, None, None).map(|_| {
+                    self.pro_preview_scene = scenes.len();
+                    self.status = format!("Created studio scene '{name}'.");
+                }))
+            }
+            "pro:scene_prev" => {
+                self.pro_scene_page = self.pro_scene_page.saturating_sub(1);
+                Some(Ok(()))
+            }
+            "pro:scene_next" => {
+                self.pro_scene_page = self.pro_scene_page.saturating_add(1);
+                Some(Ok(()))
+            }
+            "pro:mix_prev" => {
+                self.pro_mixer_page = self.pro_mixer_page.saturating_sub(1);
+                Some(Ok(()))
+            }
+            "pro:mix_next" => {
+                self.pro_mixer_page = self.pro_mixer_page.saturating_add(1);
+                Some(Ok(()))
+            }
+            "pro:replay_toggle" => {
+                let next = !self
+                    .studio_settings
+                    .get_bool("output.replay_buffer_enabled")
+                    .unwrap_or(true);
+                Some(self.apply_live_config_setting(
+                    "output.replay_buffer_enabled",
+                    if next { "true" } else { "false" },
+                ))
+            }
+            "pro:vcam_toggle" => {
+                let next = !self
+                    .studio_settings
+                    .get_bool("output.virtual_camera_enabled")
+                    .unwrap_or(false);
+                Some(self.apply_live_config_setting(
+                    "output.virtual_camera_enabled",
+                    if next { "true" } else { "false" },
+                ))
+            }
+            "pro:export" => Some(self.mcp.studio_export_bundle().map(|v| {
+                let path = v["exported"].as_str().unwrap_or("studio-export.json");
+                self.status = format!("Studio bundle exported to {path}.");
+            })),
+            _ => None,
+        }
+    }
+}

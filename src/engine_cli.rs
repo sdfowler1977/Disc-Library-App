@@ -3114,6 +3114,33 @@ pub(crate) fn save_capture_studio_widgets(
     persist_capture_studio_result(&result)
 }
 
+/// Persist a full validated `SettingsRegistry` snapshot to `studio.json`
+/// under `studio.lock` so GUI Live Config, CLI `--settings-set`, and `--serve`
+/// share one atomic settings document.
+pub(crate) fn save_runtime_settings(
+    settings: &crate::settings_registry::SettingsRegistry,
+) -> R<()> {
+    let findings = settings.audit();
+    if let Some(first) = findings.first() {
+        return Err(format!("studio.json validation failed for {}: {}", first.key, first.reason));
+    }
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(dir.join("studio.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    save_settings_store(settings, &dir)
+}
+
+/// Path to the live `studio.json` configuration document.
+pub(crate) fn studio_settings_path() -> PathBuf {
+    crate::queue::home().join("studio.json")
+}
+
 /// Write the settings store to studio.json, retaining the older Studio values
 /// the unified picture store now owns, so the retained copies survive every
 /// save path.

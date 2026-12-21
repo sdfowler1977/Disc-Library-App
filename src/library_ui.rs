@@ -704,7 +704,7 @@ impl App {
             );
         } else if let Some(s) = self.lib.settings.clone() {
             // TV seasons spans right-311..right-159; keep Advanced left of it with a 9 px gap.
-            self.btn(c, right - 454, t + 17, 134, 34, "adv:open", "Professional Mode", if self.adv_open { 2 } else { 0 });
+            self.btn(c, right - 454, t + 17, 134, 34, "adv:open", "System Overrides", if self.adv_open { 2 } else { 0 });
             self.btn(c, right - 147, t + 17, 98, 34, "lib:scan", "Refresh", 0);
             c.txt(
                 x,
