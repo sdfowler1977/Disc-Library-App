@@ -1,4 +1,5 @@
 //! Caller-facing interfaces used by the desktop, command, and integration surfaces.
+extern crate self as disc_library;
 pub mod media_pipeline;
 pub mod subtitles_chapters;
 pub mod overrides;

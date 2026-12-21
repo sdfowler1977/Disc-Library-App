@@ -20,6 +20,17 @@ use super::types::{MarkerKind, MarkerSpan, MediaTags};
 
 type R<T> = Result<T, String>;
 
+/// Container brand written by [`Mp4Writer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerBrand {
+    /// Standard ISO/IEC 14496-12 MP4 (`ftyp isom`).
+    Mp4,
+    /// M4V ISO BMFF container (`ftyp M4V `).
+    M4v,
+    /// QuickTime File Format (`ftyp qt  `, `mhlr` handlers, `alis` data references).
+    Mov,
+}
+
 /// The audio codec carried by one output track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioCodec {
@@ -92,6 +103,7 @@ impl AudioTrackSpec {
 
 struct AudioState {
     spec: AudioTrackSpec,
+    alternate_group: u16,
     sizes: Vec<u32>,
     durations: Vec<u32>,
     media_start: u64,
@@ -159,6 +171,7 @@ const VIDEO_SAMPLE_DELTA: u32 = 1000;
 /// order the samples arrive.
 pub struct Mp4Writer {
     target: PathBuf,
+    brand: ContainerBrand,
     scratches: Vec<PathBuf>,
     video_scratch: PathBuf,
     video_file: Option<BufWriter<File>>,
@@ -198,6 +211,7 @@ impl Mp4Writer {
             .map_err(|e| format!("Cannot open the scratch file: {e}"))?;
         Ok(Self {
             target: target.to_path_buf(),
+            brand: ContainerBrand::Mp4,
             scratches: vec![video_scratch.clone()],
             video_scratch,
             video_file: Some(BufWriter::new(scratch_file)),
@@ -227,6 +241,18 @@ impl Mp4Writer {
     /// Supply the `avcC` decoder configuration record for the H.264 track.
     pub fn set_video_config(&mut self, avcc_record: Vec<u8>) {
         self.avcc_record = avcc_record;
+    }
+
+    /// Select the container brand (`Mp4`, `M4v`, or `Mov`) for the written file.
+    pub fn set_brand(&mut self, brand: ContainerBrand) {
+        self.brand = brand;
+    }
+
+    /// Set the `tkhd` alternate group for an audio track.
+    pub fn set_audio_alternate_group(&mut self, track: usize, group: u16) {
+        if let Some(state) = self.audio.get_mut(track) {
+            state.alternate_group = group;
+        }
     }
 
     /// Preserve a rational source picture rate in the MP4 media clock.
@@ -265,6 +291,7 @@ impl Mp4Writer {
         }
         self.audio.push(AudioState {
             spec,
+            alternate_group: 1,
             sizes: Vec::new(),
             durations: Vec::new(),
             media_start: 0,
@@ -546,7 +573,7 @@ impl Mp4Writer {
             }
         }
 
-        let ftyp = build_ftyp();
+        let ftyp = build_ftyp(self.brand);
         let order = self.ordered_audio();
 
         // Relative layout inside the mdat payload: video first, then each audio
@@ -862,7 +889,8 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&identity_matrix());
         tkhd_body.extend_from_slice(&(self.width << 16).to_be_bytes());
         tkhd_body.extend_from_slice(&(self.height << 16).to_be_bytes());
-        let tkhd = full_box(b"tkhd", 0, 0x000003, &tkhd_body);
+        let tkhd_flags = if self.brand == ContainerBrand::Mov { 0x0000_000F } else { 0x0000_0003 };
+        let tkhd = full_box(b"tkhd", 0, tkhd_flags, &tkhd_body);
 
         let mut mdhd_body = Vec::with_capacity(20);
         mdhd_body.extend_from_slice(&0u32.to_be_bytes());
@@ -873,9 +901,9 @@ impl Mp4Writer {
         mdhd_body.extend_from_slice(&0u16.to_be_bytes());
         let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
 
-        let hdlr = write_hdlr(b"vide", "");
+        let hdlr = write_hdlr(self.brand, b"vide", "");
         let vmhd = full_box(b"vmhd", 0, 1, &[0u8; 8]);
-        let dinf = write_dinf();
+        let dinf = write_dinf(self.brand);
 
         let avcc = box_wrap(b"avcC", &self.avcc_record);
         let mut avc1_body = Vec::with_capacity(78 + avcc.len());
@@ -975,7 +1003,12 @@ impl Mp4Writer {
             state.durations.iter().copied().fold(0u32, u32::saturating_add)
         };
 
-        let tkhd_flags = if is_default { 0x000003 } else { 0x000002 };
+        let tkhd_flags = match (self.brand, is_default) {
+            (ContainerBrand::Mov, true) => 0x0000_000F,
+            (ContainerBrand::Mov, false) => 0x0000_000E,
+            (_, true) => 0x0000_0003,
+            (_, false) => 0x0000_0002,
+        };
         let mut tkhd_body = Vec::with_capacity(80);
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
@@ -984,7 +1017,7 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&movie_dur_ms.to_be_bytes());
         tkhd_body.extend_from_slice(&[0u8; 8]);
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
-        tkhd_body.extend_from_slice(&1u16.to_be_bytes());
+        tkhd_body.extend_from_slice(&state.alternate_group.to_be_bytes());
         tkhd_body.extend_from_slice(&0x0100u16.to_be_bytes());
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&identity_matrix());
@@ -1001,9 +1034,9 @@ impl Mp4Writer {
         mdhd_body.extend_from_slice(&0u16.to_be_bytes());
         let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
 
-        let hdlr = write_hdlr(b"soun", &spec.name);
+        let hdlr = write_hdlr(self.brand, b"soun", &spec.name);
         let smhd = full_box(b"smhd", 0, 0, &[0u8; 4]);
-        let dinf = write_dinf();
+        let dinf = write_dinf(self.brand);
 
         let total_audio_bytes: u64 = state.sizes.iter().map(|s| u64::from(*s)).sum();
         let dur_secs = (f64::from(media_dur) / f64::from(sr)).max(0.1);
@@ -1143,7 +1176,8 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&identity_matrix());
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
-        let tkhd = full_box(b"tkhd", 0, 0x000003, &tkhd_body);
+        let tkhd_flags = if self.brand == ContainerBrand::Mov { 0x0000_000F } else { 0x0000_0003 };
+        let tkhd = full_box(b"tkhd", 0, tkhd_flags, &tkhd_body);
 
         let mut mdhd_body = Vec::with_capacity(20);
         mdhd_body.extend_from_slice(&0u32.to_be_bytes());
@@ -1154,7 +1188,7 @@ impl Mp4Writer {
         mdhd_body.extend_from_slice(&0u16.to_be_bytes());
         let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
 
-        let hdlr = write_hdlr(b"text", &spec.name);
+        let hdlr = write_hdlr(self.brand, b"text", &spec.name);
         // Graphics mode box: copy mode, black op colour, centred balance.
         let mut gmin_body = Vec::with_capacity(12);
         gmin_body.extend_from_slice(&0x0040u16.to_be_bytes());
@@ -1162,7 +1196,7 @@ impl Mp4Writer {
         gmin_body.extend_from_slice(&0x8000u16.to_be_bytes());
         gmin_body.extend_from_slice(&0u16.to_be_bytes());
         let gmhd = box_wrap(b"gmhd", &full_box(b"gmin", 0, 0, &gmin_body));
-        let dinf = write_dinf();
+        let dinf = write_dinf(self.brand);
 
         let mut stsd_body = Vec::with_capacity(4 + write_tx3g().len());
         stsd_body.extend_from_slice(&1u32.to_be_bytes());
@@ -1345,14 +1379,32 @@ fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     box_wrap(fourcc, &fb)
 }
 
-fn build_ftyp() -> Vec<u8> {
-    let mut body = Vec::with_capacity(24);
-    body.extend_from_slice(b"isom");
-    body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
-    body.extend_from_slice(b"isom");
-    body.extend_from_slice(b"iso2");
-    body.extend_from_slice(b"avc1");
-    body.extend_from_slice(b"mp41");
+fn build_ftyp(brand: ContainerBrand) -> Vec<u8> {
+    let mut body = Vec::with_capacity(28);
+    match brand {
+        ContainerBrand::Mp4 => {
+            body.extend_from_slice(b"isom");
+            body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+            body.extend_from_slice(b"isom");
+            body.extend_from_slice(b"iso2");
+            body.extend_from_slice(b"avc1");
+            body.extend_from_slice(b"mp41");
+        }
+        ContainerBrand::M4v => {
+            body.extend_from_slice(b"M4V ");
+            body.extend_from_slice(&0x0000_0001u32.to_be_bytes());
+            body.extend_from_slice(b"M4V ");
+            body.extend_from_slice(b"M4A ");
+            body.extend_from_slice(b"mp42");
+            body.extend_from_slice(b"isom");
+            body.extend_from_slice(b"avc1");
+        }
+        ContainerBrand::Mov => {
+            body.extend_from_slice(b"qt  ");
+            body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+            body.extend_from_slice(b"qt  ");
+        }
+    }
     box_wrap(b"ftyp", &body)
 }
 
@@ -1476,23 +1528,216 @@ fn write_dac3(header: &[u8]) -> Vec<u8> {
     box_wrap(b"dac3", &payload)
 }
 
-fn write_dinf() -> Vec<u8> {
-    let url = full_box(b"url ", 0, 1, &[]);
-    let mut dref_body = Vec::with_capacity(4 + url.len());
+fn write_dinf(brand: ContainerBrand) -> Vec<u8> {
+    let entry = if brand == ContainerBrand::Mov {
+        full_box(b"alis", 0, 1, &[])
+    } else {
+        full_box(b"url ", 0, 1, &[])
+    };
+    let mut dref_body = Vec::with_capacity(4 + entry.len());
     dref_body.extend_from_slice(&1u32.to_be_bytes());
-    dref_body.extend_from_slice(&url);
+    dref_body.extend_from_slice(&entry);
     let dref = full_box(b"dref", 0, 0, &dref_body);
-    box_wrap(b"dinf", &dref)
+    let dinf = box_wrap(b"dinf", &dref);
+    if brand == ContainerBrand::Mov {
+        let mut dhlr = Vec::with_capacity(36);
+        dhlr.extend_from_slice(b"dhlr");
+        dhlr.extend_from_slice(b"alis");
+        dhlr.extend_from_slice(&[0u8; 12]);
+        dhlr.push(11);
+        dhlr.extend_from_slice(b"DataHandler");
+        let mut out = full_box(b"hdlr", 0, 0, &dhlr);
+        out.extend_from_slice(&dinf);
+        out
+    } else {
+        dinf
+    }
 }
 
-fn write_hdlr(handler_type: &[u8; 4], name: &str) -> Vec<u8> {
-    let mut body = Vec::with_capacity(24 + name.len());
-    body.extend_from_slice(&0u32.to_be_bytes());
+fn write_hdlr(brand: ContainerBrand, handler_type: &[u8; 4], name: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(25 + name.len());
+    if brand == ContainerBrand::Mov {
+        body.extend_from_slice(b"mhlr");
+    } else {
+        body.extend_from_slice(&0u32.to_be_bytes());
+    }
     body.extend_from_slice(handler_type);
     body.extend_from_slice(&[0u8; 12]);
-    body.extend_from_slice(name.as_bytes());
-    body.push(0);
+    if brand == ContainerBrand::Mov {
+        let bytes = name.as_bytes();
+        let len = bytes.len().min(255);
+        body.push(len as u8);
+        body.extend_from_slice(&bytes[..len]);
+    } else {
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+    }
     full_box(b"hdlr", 0, 0, &body)
+}
+
+/// Write a standalone ISO BMFF M4A (`ftyp M4A `) audio file carrying AAC-LC frames.
+pub fn write_m4a_aac(
+    target: &Path,
+    sample_rate: u32,
+    channels: u16,
+    asc: [u8; 2],
+    samples_per_frame: u32,
+    frames: &[Vec<u8>],
+) -> R<u64> {
+    if frames.is_empty() {
+        return Err("No encoded AAC frames to write".into());
+    }
+    let sr = sample_rate.max(1);
+    let spf = samples_per_frame.max(1);
+    let sizes: Vec<u32> = frames.iter().map(|f| f.len() as u32).collect();
+    let payload_len: u64 = sizes.iter().map(|&s| u64::from(s)).sum();
+    let sample_count = frames.len() as u32;
+    let media_dur = sample_count.saturating_mul(spf);
+    let movie_dur_ms = ((u64::from(media_dur) * 1000) / u64::from(sr)).max(1) as u32;
+    let dur_secs = (f64::from(media_dur) / f64::from(sr)).max(0.1);
+    let avg_bps = ((payload_len as f64 * 8.0) / dur_secs).clamp(32_000.0, 1_536_000.0) as u32;
+
+    let mut ftyp_body = Vec::with_capacity(24);
+    ftyp_body.extend_from_slice(b"M4A ");
+    ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+    ftyp_body.extend_from_slice(b"M4A ");
+    ftyp_body.extend_from_slice(b"mp42");
+    ftyp_body.extend_from_slice(b"isom");
+    ftyp_body.extend_from_slice(b"iso2");
+    let ftyp = box_wrap(b"ftyp", &ftyp_body);
+
+    let large_mdat = payload_len + 16 > u64::from(u32::MAX);
+    let mdat_header_len: u64 = if large_mdat { 16 } else { 8 };
+    let use_co64 = payload_len + 1_048_576 > u64::from(u32::MAX);
+
+    let build_moov = |chunk_offset: u64| -> Vec<u8> {
+        let mut mvhd_body = Vec::with_capacity(96);
+        mvhd_body.extend_from_slice(&0u32.to_be_bytes());
+        mvhd_body.extend_from_slice(&0u32.to_be_bytes());
+        mvhd_body.extend_from_slice(&1000u32.to_be_bytes());
+        mvhd_body.extend_from_slice(&movie_dur_ms.to_be_bytes());
+        mvhd_body.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        mvhd_body.extend_from_slice(&0x0100u16.to_be_bytes());
+        mvhd_body.extend_from_slice(&[0u8; 10]);
+        mvhd_body.extend_from_slice(&identity_matrix());
+        mvhd_body.extend_from_slice(&[0u8; 24]);
+        mvhd_body.extend_from_slice(&2u32.to_be_bytes());
+        let mvhd = full_box(b"mvhd", 0, 0, &mvhd_body);
+
+        let mut tkhd_body = Vec::with_capacity(80);
+        tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+        tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+        tkhd_body.extend_from_slice(&1u32.to_be_bytes());
+        tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+        tkhd_body.extend_from_slice(&movie_dur_ms.to_be_bytes());
+        tkhd_body.extend_from_slice(&[0u8; 8]);
+        tkhd_body.extend_from_slice(&0u16.to_be_bytes());
+        tkhd_body.extend_from_slice(&1u16.to_be_bytes());
+        tkhd_body.extend_from_slice(&0x0100u16.to_be_bytes());
+        tkhd_body.extend_from_slice(&0u16.to_be_bytes());
+        tkhd_body.extend_from_slice(&identity_matrix());
+        tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+        tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+        let tkhd = full_box(b"tkhd", 0, 0x0000_0003, &tkhd_body);
+
+        let mut mdhd_body = Vec::with_capacity(20);
+        mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+        mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+        mdhd_body.extend_from_slice(&sr.to_be_bytes());
+        mdhd_body.extend_from_slice(&media_dur.to_be_bytes());
+        mdhd_body.extend_from_slice(&pack_iso639_2(b"und").to_be_bytes());
+        mdhd_body.extend_from_slice(&0u16.to_be_bytes());
+        let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
+
+        let hdlr = write_hdlr(ContainerBrand::Mp4, b"soun", "");
+        let smhd = full_box(b"smhd", 0, 0, &[0u8; 4]);
+        let dinf = write_dinf(ContainerBrand::Mp4);
+
+        let esds = write_esds_aac(&asc, avg_bps);
+        let mut entry_body = Vec::with_capacity(28 + esds.len());
+        entry_body.extend_from_slice(&[0u8; 6]);
+        entry_body.extend_from_slice(&1u16.to_be_bytes());
+        entry_body.extend_from_slice(&[0u8; 8]);
+        entry_body.extend_from_slice(&channels.to_be_bytes());
+        entry_body.extend_from_slice(&16u16.to_be_bytes());
+        entry_body.extend_from_slice(&0u16.to_be_bytes());
+        entry_body.extend_from_slice(&0u16.to_be_bytes());
+        entry_body.extend_from_slice(&(sr << 16).to_be_bytes());
+        entry_body.extend_from_slice(&esds);
+        let mp4a = box_wrap(b"mp4a", &entry_body);
+
+        let mut stsd_body = Vec::with_capacity(4 + mp4a.len());
+        stsd_body.extend_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(&mp4a);
+        let stsd = full_box(b"stsd", 0, 0, &stsd_body);
+
+        let mut stts_body = Vec::with_capacity(12);
+        stts_body.extend_from_slice(&1u32.to_be_bytes());
+        stts_body.extend_from_slice(&sample_count.to_be_bytes());
+        stts_body.extend_from_slice(&spf.to_be_bytes());
+        let stts = full_box(b"stts", 0, 0, &stts_body);
+
+        let stsc = write_stsc_single_chunk(sample_count);
+        let stsz = write_stsz(&sizes);
+        let stco = write_stco_or_co64(chunk_offset, use_co64);
+
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&stsd);
+        stbl_body.extend_from_slice(&stts);
+        stbl_body.extend_from_slice(&stsc);
+        stbl_body.extend_from_slice(&stsz);
+        stbl_body.extend_from_slice(&stco);
+        let stbl = box_wrap(b"stbl", &stbl_body);
+
+        let mut minf_body = Vec::new();
+        minf_body.extend_from_slice(&smhd);
+        minf_body.extend_from_slice(&dinf);
+        minf_body.extend_from_slice(&stbl);
+        let minf = box_wrap(b"minf", &minf_body);
+
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&mdhd);
+        mdia_body.extend_from_slice(&hdlr);
+        mdia_body.extend_from_slice(&minf);
+        let mdia = box_wrap(b"mdia", &mdia_body);
+
+        let mut trak_body = Vec::new();
+        trak_body.extend_from_slice(&tkhd);
+        trak_body.extend_from_slice(&mdia);
+        let trak = box_wrap(b"trak", &trak_body);
+
+        let mut moov_body = Vec::with_capacity(mvhd.len() + trak.len());
+        moov_body.extend_from_slice(&mvhd);
+        moov_body.extend_from_slice(&trak);
+        box_wrap(b"moov", &moov_body)
+    };
+
+    let moov_pass1 = build_moov(0);
+    let mdat_data_start = ftyp.len() as u64 + moov_pass1.len() as u64 + mdat_header_len;
+    let moov = build_moov(mdat_data_start);
+    if moov.len() != moov_pass1.len() {
+        return Err("The M4A movie header changed size between passes".into());
+    }
+
+    let mut out = Vec::with_capacity(
+        ftyp.len() + moov.len() + mdat_header_len as usize + payload_len as usize,
+    );
+    out.extend_from_slice(&ftyp);
+    out.extend_from_slice(&moov);
+    if large_mdat {
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(b"mdat");
+        out.extend_from_slice(&(payload_len + 16).to_be_bytes());
+    } else {
+        out.extend_from_slice(&((payload_len + 8) as u32).to_be_bytes());
+        out.extend_from_slice(b"mdat");
+    }
+    for frame in frames {
+        out.extend_from_slice(frame);
+    }
+    verify_clean_metadata(&out)?;
+    std::fs::write(target, &out).map_err(|e| format!("Cannot write the M4A file: {e}"))?;
+    Ok(out.len() as u64)
 }
 
 /// Build the `tx3g` sample entry of a timed-text track.
@@ -1758,8 +2003,17 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     let mut handler = [0u8; 4];
     let hdlr = find_box(mdia, b"hdlr")?;
     handler.copy_from_slice(hdlr.get(8..12)?);
-    let name = String::from_utf8_lossy(hdlr.get(24..).unwrap_or_default())
-        .trim_end_matches('\0').to_string();
+    let raw_name = hdlr.get(24..).unwrap_or_default();
+    let name = if hdlr.get(4..8) == Some(b"mhlr")
+        && !raw_name.is_empty()
+        && usize::from(raw_name[0]) + 1 == raw_name.len()
+    {
+        String::from_utf8_lossy(&raw_name[1..]).to_string()
+    } else {
+        String::from_utf8_lossy(raw_name)
+            .trim_end_matches('\0')
+            .to_string()
+    };
     let mdhd = find_box(mdia, b"mdhd")?;
     let mdhd_version = mdhd[0];
     let language_at = if mdhd_version == 1 { 32 } else { 20 };

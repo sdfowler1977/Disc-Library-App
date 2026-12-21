@@ -3605,14 +3605,7 @@ impl MpegTsWriter {
 }
 
 fn build_pes_packet(stream_id: u8, pts_90k: u64, payload: &[u8], unbounded_video: bool) -> Vec<u8> {
-    let pts = pts_90k & 0x1_FFFF_FFFF;
-    let pts_bytes = [
-        0x21 | (((pts >> 30) as u8 & 0x07) << 1),
-        ((pts >> 22) & 0xFF) as u8,
-        0x01 | (((pts >> 15) as u8 & 0x7F) << 1),
-        ((pts >> 7) & 0xFF) as u8,
-        0x01 | (((pts & 0x7F) as u8) << 1),
-    ];
+    let pts_bytes = crate::subtitles_chapters::encode_pts(pts_90k);
     let total_after_len = 3 + 5 + payload.len();
     let pes_len: u16 = if unbounded_video || total_after_len > usize::from(u16::MAX) {
         0
