@@ -250,8 +250,17 @@ fn port() -> u16 {
         .port()
 }
 
+fn drain_pipe(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut drained = Vec::new();
+        let _ = pipe.read_to_end(&mut drained);
+        drained
+    })
+}
+
 struct Server {
     child: Child,
+    stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
     port: u16,
     key: String,
 }
@@ -259,10 +268,20 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(drain) = self.stderr_drain.take() {
+            let _ = drain.join();
+        }
     }
 }
 impl Server {
     fn start(data: &Path) -> Self {
+        Self::start_with_env(data, &[], &[])
+    }
+    fn start_with_env(
+        data: &Path,
+        extra_env: &[(&str, &str)],
+        removed_env: &[&str],
+    ) -> Self {
         if !data.join("settings").exists() {
             fs::write(
                 data.join("settings"),
@@ -271,24 +290,54 @@ impl Server {
             .unwrap();
         }
         let port = port();
-        let mut child = Command::new(binary())
-            .arg("--serve")
+        let mut cmd = Command::new(binary());
+        cmd.arg("--serve")
             .arg(port.to_string())
             .env("DISC_LIBRARY_DATA", data)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        for key in removed_env {
+            cmd.env_remove(key);
+        }
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd.spawn().unwrap();
+        // Always drain child stderr on a background thread so a 4 KB Windows
+        // pipe buffer can never stall the server even when verbose diagnostics
+        // are explicitly enabled.
+        let stderr_drain = child.stderr.take().map(drain_pipe);
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
-        assert!(line.starts_with("http://127.0.0.1:"), "{line:?}");
+        if !line.starts_with("http://127.0.0.1:") {
+            let _ = child.kill();
+            let _ = child.wait();
+            let err = stderr_drain
+                .and_then(|handle| handle.join().ok())
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
+            panic!("--serve failed to print loopback address: {line:?} stderr={err:?}");
+        }
         let key = fs::read_to_string(data.join("harness-v2.key"))
             .unwrap()
             .trim()
             .to_string();
-        Self { child, port, key }
+        Self {
+            child,
+            stderr_drain,
+            port,
+            key,
+        }
+    }
+    fn stop_and_collect_stderr(mut self) -> Vec<u8> {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.stderr_drain
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default()
     }
     fn call(&self, name: &str, args: Value) -> Value {
         self.request(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}))["result"].clone()
@@ -833,6 +882,401 @@ fn rpc_device_schema_matches_measured_inventory() {
         let tool = catalog["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
         assert_eq!(tool["inputSchema"]["properties"]["device"]["enum"],json!(ids));
     }
-    assert_eq!(server.call("set_configuration",json!({"device":"absent"}))["isError"],true);
-    assert_eq!(server.call("get_configuration",json!({}))["structuredContent"]["devices"],json!(devices));
+    assert_eq!(
+        server.call("set_configuration", json!({"device":"absent"}))["isError"],
+        true
+    );
+    assert_eq!(
+        server.call("get_configuration", json!({}))["structuredContent"]["devices"],
+        json!(devices)
+    );
+    let before = server.call("get_configuration", json!({}))["structuredContent"].clone();
+    for id in ["gpu:unavailable-device", "npu:unavailable-device"] {
+        let rejected = server.call("set_configuration", json!({"device":id}));
+        assert_eq!(rejected["isError"], true, "{rejected}");
+        let after = server.call("get_configuration", json!({}));
+        assert_eq!(after["structuredContent"]["device"], before["device"]);
+    }
+}
+
+#[test]
+fn auto_backend_reports_actual_tiles_and_preserves_pixels() {
+    let data = data_dir();
+    let input = data.join("source.ppm");
+    let pixels = color_frame(&input, 39, 27);
+    let server = Server::start(&data);
+    let selected = server.call(
+        "accelerator.select",
+        json!({"accelerator":"auto","tile":16,"halo":2}),
+    );
+    assert_ne!(selected["isError"], true, "{selected}");
+    let output = data.join("auto");
+    let result = server.call(
+        "accelerator.bench",
+        json!({"input":input,"out":output,"scale":2}),
+    );
+    assert_ne!(result["isError"], true, "{result}");
+    let report = &result["structuredContent"];
+    assert_eq!(report["requested"], "auto");
+    let tiles = report["tiles"].as_u64().unwrap();
+    let cpu = report["cpu_tiles"].as_u64().unwrap();
+    let operators = report["device_operators"].as_array().unwrap();
+    assert_eq!(tiles, cpu + operators.len() as u64);
+    assert_eq!(report["device_tile_count"], operators.len());
+    for class in ["gpu", "npu", "dsp"] {
+        assert_eq!(
+            report[format!("{class}_tiles")],
+            operators.iter().filter(|op| op["backend"] == class).count()
+        );
+    }
+    check_frame(&output.join("frame.ppm"), &pixels, 39, 27, 2);
+}
+
+#[test]
+fn backend_overrides_are_scoped_and_report_measured_output() {
+    let data = data_dir();
+    let input = data.join("picture.ppm");
+    color_frame(&input, 37, 23);
+    let server = Server::start(&data);
+    let selected = server.call(
+        "accelerator.select",
+        json!({"accelerator":"cpu","tile":16,"halo":2}),
+    );
+    assert_eq!(selected["structuredContent"]["requested"], "cpu");
+    let inventory = server.call("accelerator.probe", json!({}))["structuredContent"]["devices"]
+        .as_array().cloned().unwrap();
+    let invalid = server.request(json!({"jsonrpc":"2.0","id":1,"method":"accelerator.bench",
+        "params":{"backend":"invalid","input":input,"out":data.join("invalid")}}));
+    assert!(invalid["error"].is_object(), "{invalid}");
+    assert!(!data.join("invalid/frame.ppm").exists());
+    let cli = |mode: &str, out: &Path, scale: usize| {
+        Command::new(binary())
+            .env("DISC_LIBRARY_DATA", &data)
+            .arg("--accel-bench")
+            .arg(&input)
+            .args(["--backend", mode, "--out"])
+            .arg(out)
+            .arg("--scale")
+            .arg(scale.to_string())
+            .output()
+            .unwrap()
+    };
+    let cli_probe = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--accel-probe", "--backend", "cpu"])
+        .output().unwrap();
+    assert!(cli_probe.status.success(), "{}", String::from_utf8_lossy(&cli_probe.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&cli_probe.stdout).unwrap()["requested"], "cpu");
+    assert!(!cli("invalid", &data.join("bad"), 1).status.success());
+    let conflict = server.request(json!({"jsonrpc":"2.0","id":3,"method":"accelerator.bench",
+        "params":{"input":input,"out":data.join("conflict"),"backend":"cpu","accelerator":"gpu"}}));
+    assert!(conflict["error"].is_object(), "{conflict}");
+    let alias = server.request(json!({"jsonrpc":"2.0","id":4,"method":"accelerator.bench",
+        "params":{"input":input,"out":data.join("alias"),"accelerator":"cpu"}}));
+    assert!(alias["error"].is_null(), "{alias}");
+    assert_eq!(alias["result"]["requested"], "cpu");
+    for scale in [1, 2] {
+        let cpu_dir = data.join(format!("reference-{scale}"));
+        let cpu = cli("cpu", &cpu_dir, scale);
+        assert!(
+            cpu.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cpu.stderr)
+        );
+        let (_, _, expected) = ppm(&cpu_dir.join("frame.ppm"));
+        for mode in ["gpu", "npu", "dsp"] {
+            let cli_dir = data.join(format!("cli-{mode}-{scale}"));
+            let output = cli(mode, &cli_dir, scale);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let rpc_dir = data.join(format!("rpc-{mode}-{scale}"));
+            let rpc = server.request(json!({"jsonrpc":"2.0","id":2,"method":"accelerator.bench",
+                "params":{"input":input,"out":rpc_dir,"scale":scale,"backend":mode}}));
+            assert!(rpc["error"].is_null(), "{rpc}");
+            for (report, dir) in [(&receipt, cli_dir), (&rpc["result"], rpc_dir)] {
+                assert_eq!(report["requested"], mode, "{report}");
+                assert_eq!(report["within_tolerance"], true, "{report}");
+                assert!(
+                    report["max_pixel_error"]
+                        .as_u64()
+                        .is_some_and(|error| error <= 1),
+                    "{report}"
+                );
+                let mse = report["mse"].as_f64().unwrap();
+                assert!(mse >= 0.0 && mse <= 1.0, "{report}");
+                assert!(
+                    if mse == 0.0 {
+                        report["psnr_db"].is_null()
+                    } else {
+                        report["psnr_db"].as_f64().is_some_and(|psnr| psnr >= 48.0)
+                    },
+                    "{report}"
+                );
+                let operators = report["device_operators"].as_array().unwrap();
+                let total = report["cpu_tiles"].as_u64().unwrap() + operators.len() as u64;
+                assert_eq!(report["tiles"], total);
+                assert_eq!(report["device_tile_count"], operators.len());
+                for class in ["gpu", "npu", "dsp"] {
+                    assert_eq!(
+                        report[format!("{class}_tiles")],
+                        operators.iter().filter(|op| op["backend"] == class).count()
+                    );
+                }
+                if report[format!("{mode}_tiles")] == 0 {
+                    assert!(
+                        report["fallback_reason"]
+                            .as_str()
+                            .is_some_and(|reason| !reason.is_empty()),
+                        "{report}"
+                    );
+                }
+                for op in operators {
+                    if let Some(id) = op["device_id"].as_str() {
+                        assert!(inventory.iter().any(|device| device["id"] == id && device["available"] == true), "{op}");
+                    } else {
+                        assert_eq!(op["backend"], "gpu", "{op}");
+                        assert!(!cfg!(windows), "{op}");
+                        assert!(inventory.iter().filter(|device| device["backend"] == "gpu" && device["available"] == true).count() > 1, "{op}");
+                    }
+                    assert!(
+                        op["max_pixel_error"]
+                            .as_u64()
+                            .is_some_and(|error| error <= 1),
+                        "{op}"
+                    );
+                    assert!(op["elapsed_us"].as_f64().is_some_and(|elapsed| elapsed.is_finite() && elapsed >= 0.0), "{op}");
+                    if op["backend"] == "npu" {
+                        assert_eq!(op["api"], "HTP", "{op}");
+                        assert_eq!(op["operators"], if scale == 1 { json!(["Conv2d"]) } else { json!(["Conv2d", "DepthToSpace"]) }, "{op}");
+                    } else if op["backend"] == "gpu" && cfg!(windows) {
+                        assert_eq!(op["api"], "DirectML", "{op}");
+                    }
+                }
+                let (width, height, actual) = ppm(&dir.join("frame.ppm"));
+                assert_eq!((width, height), (37 * scale, 23 * scale));
+                assert_eq!(actual.len(), expected.len());
+                assert!(
+                    actual
+                        .iter()
+                        .zip(&expected)
+                        .all(|(a, b)| a.abs_diff(*b) <= 1),
+                    "{report}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        server.call("accelerator.probe", json!({}))["structuredContent"]["requested"],
+        "cpu"
+    );
+}
+
+#[test]
+fn qnn_log_level_defaults_to_error_unless_verbose_env_is_set() {
+    use disc_os_ffi::compute::{
+        qnn_log_level, qnn_log_level_for, QNN_LOG_ENV, QNN_LOG_LEVEL_ERROR, QNN_LOG_LEVEL_VERBOSE,
+    };
+    if std::env::var_os("DISC_QNN_LOG_LEVEL_CHILD").is_some() {
+        println!("QNN_LEVEL={}", qnn_log_level());
+        return;
+    }
+
+    assert_eq!(QNN_LOG_ENV, "DISC_LIBRARY_QNN_LOG");
+    assert_eq!(QNN_LOG_LEVEL_ERROR, 1);
+    assert_eq!(QNN_LOG_LEVEL_VERBOSE, 4);
+    assert_eq!(qnn_log_level_for(None), QNN_LOG_LEVEL_ERROR);
+    for value in ["", "error", "warn", "info", "debug", "1", "false"] {
+        assert_eq!(
+            qnn_log_level_for(Some(value)),
+            QNN_LOG_LEVEL_ERROR,
+            "non-verbose value {value:?} must stay at ERROR"
+        );
+    }
+    for value in ["verbose", "VERBOSE", " verbose "] {
+        assert_eq!(
+            qnn_log_level_for(Some(value)),
+            QNN_LOG_LEVEL_VERBOSE,
+            "explicit opt-in {value:?} must select VERBOSE"
+        );
+    }
+
+    // Verify live process-env resolution in isolated child processes so
+    // parallel tests never race on process environment variables.
+    let exe = std::env::current_exe().unwrap();
+    let probe_child_level = |env_val: Option<&str>| -> u32 {
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "qnn_log_level_defaults_to_error_unless_verbose_env_is_set",
+            "--nocapture",
+        ])
+        .env("DISC_QNN_LOG_LEVEL_CHILD", "1");
+        match env_val {
+            Some(v) => {
+                cmd.env(QNN_LOG_ENV, v);
+            }
+            None => {
+                cmd.env_remove(QNN_LOG_ENV);
+            }
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("QNN_LEVEL="))
+            .expect("child reported QNN_LEVEL")
+            .trim()
+            .parse::<u32>()
+            .unwrap()
+    };
+
+    assert_eq!(probe_child_level(None), QNN_LOG_LEVEL_ERROR);
+    assert_eq!(probe_child_level(Some("info")), QNN_LOG_LEVEL_ERROR);
+    assert_eq!(probe_child_level(Some("verbose")), QNN_LOG_LEVEL_VERBOSE);
+
+    // Default --accel-probe must emit clean JSON on stdout and must never emit
+    // verbose QNN trace lines on stderr when DISC_LIBRARY_QNN_LOG is unset.
+    let data = data_dir();
+    let probe = Command::new(binary())
+        .args(["--accel-probe"])
+        .env("DISC_LIBRARY_DATA", &data)
+        .env_remove(QNN_LOG_ENV)
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&probe.stdout)
+        .expect("--accel-probe stdout must remain clean JSON");
+    assert!(parsed["selected"].is_string(), "{parsed}");
+    let stderr = String::from_utf8_lossy(&probe.stderr);
+    assert!(
+        !stderr.contains("[qnn level=4")
+            && !stderr.contains("[qnn level=3")
+            && !stderr.contains("[qnn level=2"),
+        "default probe emitted non-error QNN logs to stderr: {stderr}"
+    );
+}
+
+#[test]
+fn piped_stderr_child_producing_over_92kb_diagnostics_does_not_deadlock() {
+    use disc_os_ffi::compute::QNN_LOG_ENV;
+    const TARGET_BYTES: usize = 128 * 1024;
+    if std::env::var_os("DISC_STDERR_FLOOD_CHILD").is_some() {
+        let mut stdout = std::io::stdout();
+        writeln!(stdout, "FLOOD_READY").unwrap();
+        stdout.flush().unwrap();
+        let mut stderr = std::io::stderr();
+        let mut written = 0usize;
+        let mut index = 0u64;
+        while written < TARGET_BYTES {
+            let line = format!(
+                "[qnn level=4 ts={index}] HtpGraph diagnostic trace payload seq={index:06} status=ok\n"
+            );
+            stderr.write_all(line.as_bytes()).unwrap();
+            written += line.len();
+            index += 1;
+        }
+        stderr.flush().unwrap();
+        writeln!(
+            stdout,
+            "FLOOD_JSON={}",
+            json!({"ok": true, "bytes_emitted": written, "lines": index})
+        )
+        .unwrap();
+        stdout.flush().unwrap();
+        return;
+    }
+
+    // 1. Prove that a piped-stderr child writing >128 KB (>92 KB real Hexagon
+    //    HTP verbose volume, >64 KB Linux pipe buffer, and >32x Windows's 4 KB
+    //    pipe buffer) completes without deadlocking when drained by `drain_pipe`,
+    //    while keeping stdout free of diagnostic log pollution.
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(&exe)
+        .args([
+            "--exact",
+            "piped_stderr_child_producing_over_92kb_diagnostics_does_not_deadlock",
+            "--nocapture",
+        ])
+        .env("DISC_STDERR_FLOOD_CHILD", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr_drain = drain_pipe(child.stderr.take().unwrap());
+    let stdout_drain = drain_pipe(child.stdout.take().unwrap());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("piped-stderr child deadlocked after writing >128 KB of diagnostics");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "flood child exited with {status}");
+    let stdout_bytes = stdout_drain.join().unwrap();
+    let stderr_bytes = stderr_drain.join().unwrap();
+    let stdout_text = String::from_utf8(stdout_bytes).unwrap();
+    let stderr_text = String::from_utf8(stderr_bytes).unwrap();
+
+    assert!(
+        !stdout_text.contains("[qnn level="),
+        "QNN diagnostics polluted stdout: {stdout_text}"
+    );
+    let json_line = stdout_text
+        .lines()
+        .find_map(|line| line.strip_prefix("FLOOD_JSON="))
+        .expect("flood child wrote clean JSON payload to stdout");
+    let receipt: Value = serde_json::from_str(json_line).unwrap();
+    assert_eq!(receipt["ok"], true);
+    let emitted = receipt["bytes_emitted"].as_u64().unwrap() as usize;
+    assert!(emitted >= TARGET_BYTES, "emitted {emitted} < {TARGET_BYTES}");
+    assert!(
+        stderr_text.len() >= TARGET_BYTES,
+        "drained stderr {} < {TARGET_BYTES}",
+        stderr_text.len()
+    );
+    assert!(
+        stderr_text
+            .lines()
+            .filter(|line| line.starts_with("[qnn level=4 "))
+            .count()
+            == receipt["lines"].as_u64().unwrap() as usize
+    );
+
+    // 2. Prove the real `--serve` RPC server answers `accelerator.probe` and
+    //    `accelerator.bench` without deadlocking even when `DISC_LIBRARY_QNN_LOG=verbose`
+    //    is explicitly enabled.
+    let data = data_dir();
+    let input = data.join("verbose.ppm");
+    color_frame(&input, 35, 29);
+    let server = Server::start_with_env(&data, &[(QNN_LOG_ENV, "verbose")], &[]);
+    let probe = server.call("accelerator.probe", json!({}));
+    assert_ne!(probe["isError"], true, "{probe}");
+    assert!(probe["structuredContent"]["selected"].is_string(), "{probe}");
+    let out = data.join("verbose-out");
+    let bench = server.call(
+        "accelerator.bench",
+        json!({"input": input, "out": out, "scale": 1}),
+    );
+    assert_ne!(bench["isError"], true, "{bench}");
+    assert_eq!(bench["structuredContent"]["width"], 35);
+    assert_eq!(bench["structuredContent"]["height"], 29);
+    let _drained_verbose_stderr = server.stop_and_collect_stderr();
 }

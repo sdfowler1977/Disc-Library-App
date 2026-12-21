@@ -160,21 +160,13 @@ impl App {
                     0
                 },
             );
-            for (i, (label, d)) in [("CPU", "cpu"), ("GPU 0", "cuda:0"), ("GPU 1", "cuda:1")]
-                .iter()
-                .enumerate()
-            {
-                self.btn(
-                    c,
-                    x + i as i32 * 110,
-                    t + 259,
-                    101,
-                    34,
-                    if selected { d } else { "" },
-                    label,
-                    if self.edit.device == *d { 2 } else { 0 },
-                )
-            }
+            let position = self.peer_devices.iter().position(|(id, _)| id == &self.edit.device);
+            self.btn(c, x, t + 259, 44, 34, if selected { "peer:previous" } else { "" }, "‹", 0);
+            let (id, name) = position.and_then(|index| self.peer_devices.get(index))
+                .map(|(id, name)| (id.as_str(), name.as_str()))
+                .unwrap_or((self.edit.device.as_str(), "Unavailable on peer"));
+            c.txt(x + 52, t + 264, 230, &format!("{id}  {name}"), 13, true, SOFT);
+            self.btn(c, x + 288, t + 259, 44, 34, if selected { "peer:next" } else { "" }, "›", 0);
             c.txt(
                 x + 332,
                 t + 265,
@@ -765,7 +757,8 @@ impl App {
         if let Some((key, value)) = accelerator.invalid_policy_rows.first() {
             return Err(format!("Invalid saved {key} value {value:?}. Enter a replacement in Settings."));
         }
-        if !matches!(accelerator.accelerator.as_str(), "auto" | "npu" | "gpu" | "cpu" | "dsp")
+        if !(matches!(accelerator.accelerator.as_str(), "auto" | "npu" | "gpu" | "cpu" | "dsp")
+            || crate::accelerator::devices().iter().any(|device| device["id"] == accelerator.accelerator && device["available"] == true))
             || accelerator.accelerator_tile == 0
             || !accelerator.accelerator_budget_ms.is_finite()
             || accelerator.accelerator_budget_ms <= 0.0 {
@@ -872,14 +865,50 @@ impl App {
  "loadpeer"=>if let Some(p)=pick(self.win,false,"Choose a private Disc Library .peer file"){
  let cl=crate::net::Client::load(&p)?;fs::create_dir_all(home()).msg()?;
  save(&home().join("worker.peer"),&format!("{}\n{}",cl.addr,cl.key))?;
- self.peer_status=format!("Paired with {}. Test the connection.",cl.addr);self.action("usepeer")?
+ self.peer_devices = vec![("cpu".into(), "CPU".into())];
+ self.peer_status=format!("Paired with {}. Checking devices.",cl.addr);
+ self.action("usepeer")?;
+ self.action("testpeer")?
  },
  "testpeer"|"browse"=>{
  let tx=self.notice_tx.clone();let test=key=="testpeer";self.peer_status="Checking services…".into();
- thread::spawn(move||{let r=if test{crate::net::Client::load(&home().join("worker.peer")).and_then(|p|p.negotiate().map(|v|format!("{}   •   {}",p.addr,v["engines"])))}
- else{crate::net::discover().map(|v|if v["peers"].as_array().is_some_and(|a|a.is_empty()){"No local broadcasts found. Pair directly across Tailscale.".into()}else{v["peers"].as_array().unwrap().iter().filter_map(|x|x["url"].as_str()).collect::<Vec<_>>().join("   ")})};
- let _=tx.send(r.unwrap_or_else(|e|e));});},
- "cpu"|"cuda:0"|"cuda:1"=>self.edit.device=key.into(),
+ thread::spawn(move|| {
+     let result = if test {
+         crate::net::Client::load(&home().join("worker.peer")).and_then(|peer| peer.negotiate().map(|info| {
+             let mut devices = vec![("cpu".to_owned(), "CPU".to_owned())];
+             if let Some(entries) = info["devices"].as_array() {
+                 for entry in entries {
+                     if entry["available"] == true {
+                         if let Some(id) = entry["id"].as_str() {
+                             if !devices.iter().any(|(known, _)| known == id) {
+                                 devices.push((id.to_owned(), entry["name"].as_str().unwrap_or(id).to_owned()));
+                             }
+                         }
+                     }
+                 }
+             } else if let Some(entries) = info["optional_devices"].as_array() {
+                 for id in entries.iter().filter_map(|item| item.as_str()) {
+                     if !devices.iter().any(|(known, _)| known == id) { devices.push((id.to_owned(), id.to_owned())); }
+                 }
+             }
+             (format!("{}   •   {}", peer.addr, info["engines"]), Some(devices))
+         }))
+     } else {
+         crate::net::discover().map(|info| (if info["peers"].as_array().is_some_and(|entries| entries.is_empty()) {
+             "No local broadcasts found. Pair directly across Tailscale.".into()
+         } else {
+             info["peers"].as_array().unwrap().iter().filter_map(|entry| entry["url"].as_str()).collect::<Vec<_>>().join("   ")
+         }, None))
+     };
+     let _ = tx.send(result.unwrap_or_else(|error| (error, if test { Some(vec![("cpu".into(), "CPU".into())]) } else { None })));
+ });},
+ "peer:previous"|"peer:next"=>{
+     if !self.peer_devices.is_empty() {
+         let index = self.peer_devices.iter().position(|(id, _)| id == &self.edit.device).unwrap_or(0);
+         let next = if key == "peer:previous" { (index + self.peer_devices.len() - 1) % self.peer_devices.len() } else { (index + 1) % self.peer_devices.len() };
+         self.edit.device = self.peer_devices[next].0.clone();
+     }
+ },
  "rekey"=>{if confirm(self.win,"Replace this server's token? All previously paired harnesses will need the new token."){self.mcp.set(false);fs::create_dir_all(home()).msg()?;save(&home().join("harness-v2.key"),&crate::net::random())?;self.connect()}},
  "pause_job"=>{let j=&self.jobs[ii];if j.active(){j.control(false,!j.paused.load(Ordering::Relaxed))?;}},
             "unwatch" => self.edit.watch.clear(),

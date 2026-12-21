@@ -76,6 +76,7 @@ struct Harness {
     key: String,
     data: PathBuf,
     child: Child,
+    stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
 }
 
 impl Harness {
@@ -91,16 +92,25 @@ impl Harness {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the server starts");
+        let stderr_drain = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut drained = Vec::new();
+                let _ = pipe.read_to_end(&mut drained);
+                drained
+            })
+        });
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
         stdout.read_line(&mut line).expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
-            let mut err = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut err);
-            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let err = stderr_drain
+                .and_then(|handle| handle.join().ok())
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
             panic!("the server did not serve on loopback: {address:?} {err}");
         }
         let key = fs::read_to_string(data.join("harness-v2.key"))
@@ -108,7 +118,13 @@ impl Harness {
         let key = key.trim().to_string();
         assert_eq!(key.len(), 64, "the bearer key is 64 hex characters");
         assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
-        Harness { port, key, data, child }
+        Harness {
+            port,
+            key,
+            data,
+            child,
+            stderr_drain,
+        }
     }
 
     fn post(&self, auth: bool, body: &V) -> (u16, V) {
@@ -251,6 +267,9 @@ impl Drop for Harness {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(drain) = self.stderr_drain.take() {
+            let _ = drain.join();
+        }
         let _ = fs::remove_dir_all(&self.data);
     }
 }

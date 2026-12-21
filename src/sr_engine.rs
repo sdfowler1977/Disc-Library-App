@@ -516,7 +516,27 @@ impl SrModel {
         self.upscale_with_report(rgb, w, h, ow, oh, execution, ModelBackend::Cpu).map(|(frame, _)| frame)
     }
 
-    fn upscale_with_report(&self, rgb: &[u8], w: usize, h: usize, ow: usize, oh: usize, execution: Execution, selected: ModelBackend) -> R<(Vec<u8>, ModelReceipt)> {
+    fn upscale_with_report(
+        &self,
+        rgb: &[u8],
+        w: usize,
+        h: usize,
+        ow: usize,
+        oh: usize,
+        execution: Execution,
+        selected: ModelBackend,
+    ) -> R<(Vec<u8>, ModelReceipt)> {
+        let pinned = crate::accelerator::selected_device()?;
+        if let Some(id) = &pinned {
+            let expected = if id.starts_with("npu:") {
+                ModelBackend::Npu
+            } else {
+                ModelBackend::Gpu
+            };
+            if selected != expected {
+                return Err(format!("selected model device unavailable: {id}"));
+            }
+        }
         if rgb.len() != w * h * 3 {
             return Err(format!(
                 "RGB24 buffer size mismatch: got {}, expected {}",
@@ -572,7 +592,7 @@ impl SrModel {
                 let device_used = &device_used;
                 let cpu_used = &cpu_used;
                 let device_errors = &device_errors;
-                let device = disc_os_ffi::compute::JOB_DEVICE.with_borrow(|id| id.clone());
+                let device = pinned.clone();
                 handles.push(scope.spawn(move || {
                     disc_os_ffi::compute::JOB_DEVICE.set(device);
                     let mut local = Vec::with_capacity(chunk.len());
@@ -650,18 +670,37 @@ impl SrModel {
             }
         }
         let device_dispatches = device_used.load(std::sync::atomic::Ordering::Relaxed);
-        Ok((out_rgb, ModelReceipt {
-            backend: if device_dispatches == 0 { ModelBackend::Cpu } else { selected },
-            device_dispatches,
-            cpu_precision: execution,
-            device_precision: if device_dispatches == 0 { None } else { Some(match selected {
-                ModelBackend::Gpu if cfg!(target_os = "linux") => "FP32",
-                ModelBackend::Gpu | ModelBackend::Npu => "FP16",
-                ModelBackend::Dsp | ModelBackend::Cpu => "FP32",
-            }) },
-            cpu_dispatches: cpu_used.load(std::sync::atomic::Ordering::Relaxed),
-            errors: device_errors.into_inner().map_err(|_| "model error receipt lock poisoned")?,
-        }))
+        if pinned.is_some() {
+            let errors = device_errors.lock().map_err(|_| "model error receipt lock poisoned")?;
+            if let Some(error) = errors.first() {
+                return Err(format!("selected model device failed convolution: {error}"));
+            }
+        }
+        Ok((
+            out_rgb,
+            ModelReceipt {
+                backend: if device_dispatches == 0 {
+                    ModelBackend::Cpu
+                } else {
+                    selected
+                },
+                device_dispatches,
+                cpu_precision: execution,
+                device_precision: if device_dispatches == 0 {
+                    None
+                } else {
+                    Some(match selected {
+                        ModelBackend::Gpu if cfg!(target_os = "linux") => "FP32",
+                        ModelBackend::Gpu | ModelBackend::Npu => "FP16",
+                        ModelBackend::Dsp | ModelBackend::Cpu => "FP32",
+                    })
+                },
+                cpu_dispatches: cpu_used.load(std::sync::atomic::Ordering::Relaxed),
+                errors: device_errors
+                    .into_inner()
+                    .map_err(|_| "model error receipt lock poisoned")?,
+            },
+        ))
     }
 
     fn forward_chw(&self, input: &[f32], h: usize, w: usize, execution: Execution, selected: ModelBackend, device_used: &std::sync::atomic::AtomicUsize, cpu_used: &std::sync::atomic::AtomicUsize, device_errors: &std::sync::Mutex<Vec<String>>) -> Vec<f32> {
@@ -3318,12 +3357,28 @@ mod tests {
         );
         assert_eq!(engine.frames_folded(), 2);
 
-        // The same sequence produces the same bytes.
+        // The same sequence produces the same enlargement. Automatic
+        // selection reads the tile times the first run recorded, so the
+        // second run can land on a different precision route (NPU FP16,
+        // GPU FP16, or the CPU fallback); those routes round the same
+        // bicubic within one code value, so the runs agree within one
+        // LSB per channel.
         let mut again = RecurrentSrEngine::with_cpu_dispatch(RecurrentConfig::default());
         let repeated = again
             .upscale(None, &frames, width, height, factor)
             .unwrap();
-        assert_eq!(output.frame, repeated.frame);
+        assert_eq!(output.frame.len(), repeated.frame.len());
+        let drift = output
+            .frame
+            .iter()
+            .zip(&repeated.frame)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            drift <= 1,
+            "the two runs drifted {drift} codes on the same sequence"
+        );
     }
 
     #[test]

@@ -40,6 +40,18 @@ impl Drop for Scratch {
     }
 }
 
+fn drain_stderr(
+    stderr: Option<std::process::ChildStderr>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    stderr.map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut drained = Vec::new();
+            let _ = pipe.read_to_end(&mut drained);
+            drained
+        })
+    })
+}
+
 fn process(s: &Scratch) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"));
     cmd.env("DISC_LIBRARY_DATA", &s.0);
@@ -314,22 +326,26 @@ fn srt_cli_and_rpc_transfer_real_clip() {
     let bind = format!("127.0.0.1:{port}");
     let listen =
         json!({"action":"listen","role":"listener","output":output,"bind":bind,"timeout_ms":15000});
-    let receiver = process(&s)
+    let mut receiver = process(&s)
         .args(["--transport-srt", &listen.to_string()])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let receiver_stderr = drain_stderr(receiver.stderr.take());
     std::thread::sleep(Duration::from_millis(150));
     let send =
         json!({"action":"send","role":"caller","source":source,"bind":"127.0.0.1:0","peer":bind});
     let sent = cli(&s, "transport_srt", send);
     assert_eq!(sent["timeout_ms"], 6000, "{sent}");
     let received = receiver.wait_with_output().unwrap();
+    let receiver_err = receiver_stderr
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
     assert!(
         received.status.success(),
         "{}",
-        String::from_utf8_lossy(&received.stderr)
+        String::from_utf8_lossy(&receiver_err)
     );
     let receipt: Value = serde_json::from_slice(&received.stdout).unwrap();
     assert!(sent["packet_count"].as_u64().unwrap_or(0) > 0, "{sent}");
@@ -345,20 +361,24 @@ fn srt_cli_and_rpc_transfer_real_clip() {
     let bind = format!("127.0.0.1:{port}");
     let listen =
         json!({"action":"listen","role":"listener","output":second,"bind":bind,"timeout_ms":15000});
-    let receiver = process(&s)
+    let mut receiver = process(&s)
         .args(["--transport-srt", &listen.to_string()])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let receiver_stderr = drain_stderr(receiver.stderr.take());
     std::thread::sleep(Duration::from_millis(150));
     let sent = rpc.tool("transport_srt", json!({"action":"send","role":"caller","source":source,"bind":"127.0.0.1:0","peer":bind,"timeout_ms":15000}));
     assert_eq!(sent["timeout_ms"], 15000, "{sent}");
     let received = receiver.wait_with_output().unwrap();
+    let receiver_err = receiver_stderr
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
     assert!(
         received.status.success(),
         "{}",
-        String::from_utf8_lossy(&received.stderr)
+        String::from_utf8_lossy(&receiver_err)
     );
     assert!(sent["packet_count"].as_u64().unwrap_or(0) > 0);
     assert_eq!(fs::read(&source).unwrap(), fs::read(&second).unwrap());
@@ -366,19 +386,23 @@ fn srt_cli_and_rpc_transfer_real_clip() {
     let bind = format!("127.0.0.1:{}", free_udp_port());
     let listen =
         json!({"action":"listen","role":"listener","output":third,"bind":bind,"timeout_ms":15000});
-    let receiver = process(&s)
+    let mut receiver = process(&s)
         .args(["--transport-srt", &listen.to_string()])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let receiver_stderr = drain_stderr(receiver.stderr.take());
     std::thread::sleep(Duration::from_millis(150));
     let direct = rpc.call("transport_srt", json!({"action":"send","role":"caller","source":source,"bind":"127.0.0.1:0","peer":bind,"timeout_ms":15000}));
     let received = receiver.wait_with_output().unwrap();
+    let receiver_err = receiver_stderr
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
     assert!(
         received.status.success(),
         "{}",
-        String::from_utf8_lossy(&received.stderr)
+        String::from_utf8_lossy(&receiver_err)
     );
     assert!(direct["packet_count"].as_u64().unwrap_or(0) > 0, "{direct}");
     assert_eq!(fs::read(&source).unwrap(), fs::read(&third).unwrap());
@@ -407,18 +431,22 @@ fn rendezvous_from_command_sender_to_served_receiver() {
         )
     };
     let input = json!({"source":source,"role":"rendezvous","bind":sender,"peer":receiver,"timeout_ms":8000});
-    let command = process(&s)
+    let mut command = process(&s)
         .args(["--transport-srt", "send", &input.to_string()])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let command_stderr = drain_stderr(command.stderr.take());
     let report=rpc.tool("transport_srt",json!({"action":"receive","role":"rendezvous","output":received,"bind":receiver,"peer":sender,"timeout_ms":8000}));
     let sent = command.wait_with_output().unwrap();
+    let command_err = command_stderr
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
     assert!(
         sent.status.success(),
         "{}",
-        String::from_utf8_lossy(&sent.stderr)
+        String::from_utf8_lossy(&command_err)
     );
     let receipt: Value = serde_json::from_slice(&sent.stdout).unwrap();
     assert!(report["packet_count"].as_u64().unwrap() > 0);

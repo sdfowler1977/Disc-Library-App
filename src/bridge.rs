@@ -3552,8 +3552,15 @@ fn change(c: &mut Config, x: &V) -> R<()> {
         }
     }
     if let Some(device) = x["device"].as_str() {
-        if !device_ids().iter().any(|id| id == device) {
-            return Err("Choose an available device from accelerator.probe".into());
+        if device != "cpu" {
+            let peer_path = home().join("worker.peer");
+            if peer_path.is_file() {
+                let peer = net::Client::load(&peer_path)?;
+                let capabilities = peer.negotiate()?;
+                net::peer_device(&capabilities, device)?;
+            } else if !device_ids().iter().any(|id| id == device) {
+                return Err("Choose an available device from accelerator.probe".into());
+            }
         }
         c.device = device.into()
     }
@@ -3658,11 +3665,10 @@ impl App for Desktop {
  tool("organizer_ingest","Evaluate watch-folder file stability recursively using IngestScheduler.","directory extensions? poll_seconds?:n stability_seconds?:n elapsed_seconds?:n probe_content?:b"),
  tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
- tool("accelerator.select","Select an accelerator and processing budget.","accelerator:auto|npu|gpu|cpu|dsp tile?:n halo?:n budget_ms?:f"),
- tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n"),
+ tool("accelerator.select","Select an accelerator and processing budget.","accelerator tile?:n halo?:n budget_ms?:f"),
+ tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n backend?:s accelerator?:s tile?:n halo?:n budget_ms?:f"),
  tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize")
  ];
-        let choices = V::Array(device_ids());
         for entry in &mut tools {
             if entry["name"] == "scene_observe" {
                 let props = &mut entry["inputSchema"]["properties"];
@@ -3681,8 +3687,25 @@ impl App for Desktop {
                 props["vars"] = json!({"type":["object","array"]});
                 props["variables"] = json!({"type":["object","array"]});
             }
+            if entry["name"] == "accelerator.select" {
+                let mut routes = vec![
+                    json!("auto"),
+                    json!("cpu"),
+                    json!("gpu"),
+                    json!("npu"),
+                    json!("dsp"),
+                ];
+                for id in &device_ids() {
+                    if !routes.contains(id) {
+                        routes.push(id.clone());
+                    }
+                }
+                entry["inputSchema"]["properties"]["accelerator"]["enum"] = V::Array(routes);
+            }
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
-                device["enum"] = choices.clone();
+                if !home().join("worker.peer").is_file() {
+                    device["enum"] = V::Array(device_ids());
+                }
                 entry["inputSchema"]["properties"]["engine"]["enum"] = if entry["name"] == "request_upscale" {
                     json!(["adaptive", "realesrgan", "exchange"])
                 } else {
