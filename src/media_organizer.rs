@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -47,11 +48,295 @@ use std::time::Duration;
 /// guessing at it.
 pub const CATALOG_FORMAT: &str = "media-catalog";
 
-/// The media file extensions the organizer recognizes.
-const MEDIA_EXTENSIONS: [&str; 18] = [
-    "mp4", "mkv", "avi", "m4v", "mov", "mpg", "mpeg", "ts", "webm", "wmv", "flac", "mp3", "m4a",
-    "aac", "ogg", "opus", "wav", "m2v",
+/// The full unified union of legacy and modern media file extensions across
+/// broadcast, streaming, nonlinear editing, audio capture, disc, tape and
+/// archive formats. Callers may override or extend this list at runtime via
+/// [`is_media_with`] and `organizer.extensions`.
+pub const DEFAULT_MEDIA_EXTENSIONS: &[&str] = &[
+    // Modern & streaming video containers
+    "mp4", "m4v", "mkv", "mov", "webm", "ts", "m2ts", "mts", "m2t", "flv", "f4v", "mxf", "ogv",
+    "3gp", "3g2", "ivf", "y4m",
+    // Legacy, tape, disc, broadcast and game video formats
+    "avi", "wmv", "asf", "dv", "dif", "vob", "ifo", "bup", "bik", "bk2", "smk", "mpg", "mpeg",
+    "m2v", "m1v", "m2p", "mpv", "mod", "tod", "trp", "tp", "wtv", "dvr-ms", "rm", "rmvb", "divx",
+    "xvid", "nut", "r3d", "braw",
+    // Raw video elementary bitstreams
+    "h264", "264", "h265", "265", "hevc", "av1",
+    // Lossless & lossy audio formats
+    "flac", "alac", "mp3", "mp2", "aac", "m4a", "m4b", "wav", "wave", "aif", "aiff", "aifc",
+    "ogg", "oga", "opus", "wma", "ac3", "eac3", "dts", "mka", "caf", "wv", "ape", "mpc", "amr",
+    "pcm", "au", "snd",
 ];
+
+/// The recognized container/bitstream signature read directly from file bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MediaSignature {
+    /// DVD Video Manager information or backup file (`DVDVIDEO-VMG`).
+    DvdVmg,
+    /// DVD Video Title Set information or backup file (`DVDVIDEO-VTS`).
+    DvdVts,
+    /// IEC 61834 / SMPTE 314M raw DV DIF stream (`.dv` / `.dif`).
+    Dv,
+    /// ISO Base Media container (MP4 / M4V / M4A / 3GP / ALAC-in-MP4).
+    IsoBaseMedia,
+    /// Apple QuickTime container (`.mov`).
+    QuickTime,
+    /// EBML Matroska / WebM container (`.mkv` / `.webm` / `.mka`).
+    Matroska,
+    /// RIFF Audio Video Interleave (`.avi`).
+    Avi,
+    /// RIFF WAVE audio (`.wav`).
+    Wave,
+    /// Interchange File Format audio (`.aif` / `.aiff` / `.aifc`).
+    Aiff,
+    /// Free Lossless Audio Codec (`.flac`).
+    Flac,
+    /// Ogg container (`.ogg` / `.oga` / `.ogv` / `.opus`).
+    Ogg,
+    /// Flash Video (`.flv`).
+    Flv,
+    /// Advanced Systems Format (`.asf` / `.wmv` / `.wma`).
+    Asf,
+    /// MPEG Program Stream / DVD Video Object (`.mpg` / `.mpeg` / `.vob`).
+    MpegPs,
+    /// MPEG video elementary stream (`.m2v` / `.m1v`).
+    MpegEs,
+    /// 188-byte MPEG Transport Stream (`.ts` / `.mts`).
+    MpegTs,
+    /// 192-byte BDAV MPEG Transport Stream (`.m2ts`).
+    M2ts,
+    /// Bink video first generation (`.bik`).
+    Bink1,
+    /// Bink video second generation (`.bk2`).
+    Bink2,
+    /// Smacker video (`.smk`).
+    Smacker,
+    /// Material Exchange Format (`.mxf`).
+    Mxf,
+    /// MPEG audio with ID3v2 tag or sync header (`.mp3` / `.mp2`).
+    Mp3,
+    /// ADTS Advanced Audio Coding stream (`.aac`).
+    AacAdts,
+    /// Apple Core Audio Format (`.caf`).
+    Caf,
+    /// RealMedia container (`.rm` / `.rmvb`).
+    RealMedia,
+    /// WavPack lossless audio (`.wv`).
+    WavPack,
+    /// Monkey's Audio lossless container (`.ape`).
+    MonkeysAudio,
+}
+
+impl MediaSignature {
+    /// A neutral machine-readable format label for this signature.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DvdVmg => "dvd-vmg",
+            Self::DvdVts => "dvd-vts",
+            Self::Dv => "dv",
+            Self::IsoBaseMedia => "mp4",
+            Self::QuickTime => "mov",
+            Self::Matroska => "mkv",
+            Self::Avi => "avi",
+            Self::Wave => "wav",
+            Self::Aiff => "aiff",
+            Self::Flac => "flac",
+            Self::Ogg => "ogg",
+            Self::Flv => "flv",
+            Self::Asf => "asf",
+            Self::MpegPs => "mpeg-ps",
+            Self::MpegEs => "mpeg-es",
+            Self::MpegTs => "mpeg-ts",
+            Self::M2ts => "m2ts",
+            Self::Bink1 => "bink",
+            Self::Bink2 => "bink2",
+            Self::Smacker => "smacker",
+            Self::Mxf => "mxf",
+            Self::Mp3 => "mp3",
+            Self::AacAdts => "aac",
+            Self::Caf => "caf",
+            Self::RealMedia => "rm",
+            Self::WavPack => "wavpack",
+            Self::MonkeysAudio => "ape",
+        }
+    }
+
+    /// The primary file extension associated with this signature.
+    pub fn canonical_extension(self) -> &'static str {
+        match self {
+            Self::DvdVmg | Self::DvdVts => "ifo",
+            Self::Dv => "dv",
+            Self::IsoBaseMedia => "mp4",
+            Self::QuickTime => "mov",
+            Self::Matroska => "mkv",
+            Self::Avi => "avi",
+            Self::Wave => "wav",
+            Self::Aiff => "aiff",
+            Self::Flac => "flac",
+            Self::Ogg => "ogg",
+            Self::Flv => "flv",
+            Self::Asf => "asf",
+            Self::MpegPs => "mpg",
+            Self::MpegEs => "m2v",
+            Self::MpegTs => "ts",
+            Self::M2ts => "m2ts",
+            Self::Bink1 => "bik",
+            Self::Bink2 => "bk2",
+            Self::Smacker => "smk",
+            Self::Mxf => "mxf",
+            Self::Mp3 => "mp3",
+            Self::AacAdts => "aac",
+            Self::Caf => "caf",
+            Self::RealMedia => "rm",
+            Self::WavPack => "wv",
+            Self::MonkeysAudio => "ape",
+        }
+    }
+}
+
+/// Inspect the leading bytes of a media file for a known container or
+/// elementary-stream magic signature, including DVD IFO/BUP (`DVDVIDEO-VMG` /
+/// `DVDVIDEO-VTS`) and raw IEC 61834 / SMPTE 314M DV DIF headers.
+pub fn probe_magic(bytes: &[u8]) -> Option<MediaSignature> {
+    if bytes.len() >= 12 && &bytes[..12] == b"DVDVIDEO-VMG" {
+        return Some(MediaSignature::DvdVmg);
+    }
+    if bytes.len() >= 12 && &bytes[..12] == b"DVDVIDEO-VTS" {
+        return Some(MediaSignature::DvdVts);
+    }
+    // Raw DV DIF sequence 0 header block 0: SCT=000 + reserved (0x1F),
+    // Dseq=0000 + FSC=0 + reserved (0x07), DBN=0x00.
+    if bytes.len() >= 3 && bytes[0] == 0x1F && bytes[1] == 0x07 && bytes[2] == 0x00 {
+        return Some(MediaSignature::Dv);
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        if &bytes[8..12] == b"qt  " {
+            return Some(MediaSignature::QuickTime);
+        }
+        return Some(MediaSignature::IsoBaseMedia);
+    }
+    if bytes.len() >= 4 && bytes[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return Some(MediaSignature::Matroska);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"AVI " {
+        return Some(MediaSignature::Avi);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Some(MediaSignature::Wave);
+    }
+    if bytes.len() >= 12
+        && &bytes[..4] == b"FORM"
+        && (&bytes[8..12] == b"AIFF" || &bytes[8..12] == b"AIFC")
+    {
+        return Some(MediaSignature::Aiff);
+    }
+    if bytes.len() >= 4 && &bytes[..4] == b"fLaC" {
+        return Some(MediaSignature::Flac);
+    }
+    if bytes.len() >= 4 && &bytes[..4] == b"OggS" {
+        return Some(MediaSignature::Ogg);
+    }
+    if bytes.len() >= 4 && &bytes[..3] == b"FLV" && bytes[3] == 1 {
+        return Some(MediaSignature::Flv);
+    }
+    if bytes.len() >= 16
+        && bytes[..16]
+            == [
+                0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00,
+                0x62, 0xCE, 0x6C,
+            ]
+    {
+        return Some(MediaSignature::Asf);
+    }
+    if bytes.len() >= 4 && bytes[..4] == [0x00, 0x00, 0x01, 0xBA] {
+        return Some(MediaSignature::MpegPs);
+    }
+    if bytes.len() >= 4 && bytes[..4] == [0x00, 0x00, 0x01, 0xB3] {
+        return Some(MediaSignature::MpegEs);
+    }
+    if bytes.len() >= 376 && bytes[0] == 0x47 && bytes[188] == 0x47 {
+        return Some(MediaSignature::MpegTs);
+    }
+    if bytes.len() >= 388 && bytes[4] == 0x47 && bytes[196] == 0x47 {
+        return Some(MediaSignature::M2ts);
+    }
+    if bytes.len() >= 4 && &bytes[..3] == b"BIK" {
+        return Some(MediaSignature::Bink1);
+    }
+    if bytes.len() >= 4 && &bytes[..3] == b"KB2" {
+        return Some(MediaSignature::Bink2);
+    }
+    if bytes.len() >= 4 && &bytes[..3] == b"SMK" {
+        return Some(MediaSignature::Smacker);
+    }
+    if bytes.len() >= 14
+        && bytes[..14]
+            == [
+                0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x02,
+            ]
+    {
+        return Some(MediaSignature::Mxf);
+    }
+    if bytes.len() >= 4 && &bytes[..4] == b"caff" {
+        return Some(MediaSignature::Caf);
+    }
+    if bytes.len() >= 4 && &bytes[..4] == b".RMF" {
+        return Some(MediaSignature::RealMedia);
+    }
+    if bytes.len() >= 4 && &bytes[..4] == b"wvpk" {
+        return Some(MediaSignature::WavPack);
+    }
+    if bytes.len() >= 4 && &bytes[..4] == b"MAC " {
+        return Some(MediaSignature::MonkeysAudio);
+    }
+    if bytes.len() >= 3 && &bytes[..3] == b"ID3" {
+        return Some(MediaSignature::Mp3);
+    }
+    if bytes.len() >= 4 && bytes[0] == 0xFF {
+        if (bytes[1] & 0xF6) == 0xF0 {
+            return Some(MediaSignature::AacAdts);
+        }
+        if (bytes[1] & 0xE0) == 0xE0 && (bytes[1] & 0x18) != 0x08 && (bytes[1] & 0x06) != 0x00 {
+            return Some(MediaSignature::Mp3);
+        }
+    }
+    None
+}
+
+/// Open a regular file, read its leading bytes and detect its media signature.
+pub fn probe_magic_file(path: &Path) -> Result<Option<MediaSignature>, String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut head = [0u8; 512];
+    let mut filled = 0usize;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
+        }
+    }
+    Ok(probe_magic(&head[..filled]))
+}
+
+/// Parse a caller-supplied extension list (comma-, semicolon- or
+/// whitespace-separated, with optional leading dots) into canonical
+/// lowercased extensions with duplicates removed.
+pub fn parse_extensions(spec: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in spec.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let ext = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !ext.is_empty() && !out.contains(&ext) {
+            out.push(ext);
+        }
+    }
+    out
+}
+
+/// The default unified extension union formatted as a comma-separated list.
+pub fn default_extensions_csv() -> String {
+    DEFAULT_MEDIA_EXTENSIONS.join(",")
+}
 
 /// The audio marker words the title drops: they name the audio track, not
 /// the title.
@@ -82,27 +367,66 @@ const CODEC_EFFICIENCY_ORDER: [VideoCodec; 7] = [
     VideoCodec::Divx,
 ];
 
-/// Whether a path names a media file the organizer recognizes.
-pub fn is_media(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .map_or(false, |extension| {
-            MEDIA_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-        })
+/// Whether a path matches any configured media extension (case-insensitive,
+/// ignoring an optional leading dot on configured entries).
+pub fn is_media_with<S: AsRef<str>>(path: &Path, extensions: &[S]) -> bool {
+    let Some(ext) = path.extension().and_then(|extension| extension.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    extensions.iter().any(|allowed| {
+        allowed
+            .as_ref()
+            .trim()
+            .trim_start_matches('.')
+            .eq_ignore_ascii_case(&lower)
+    })
 }
 
-/// Enumerate recognized regular files in a recording folder for batch ingest.
-pub fn media_in_folder(folder: &Path) -> Result<Vec<PathBuf>, String> {
+/// Whether a path names a media file recognized by configured extensions or,
+/// when `probe_content` is enabled, by its on-disk magic byte signature.
+pub fn is_media_or_probe_with<S: AsRef<str>>(
+    path: &Path,
+    extensions: &[S],
+    probe_content: bool,
+) -> bool {
+    if is_media_with(path, extensions) {
+        return true;
+    }
+    if probe_content && path.is_file() {
+        return probe_magic_file(path).ok().flatten().is_some();
+    }
+    false
+}
+
+/// Whether a path names a media file the organizer recognizes under the
+/// default unified format union.
+pub fn is_media(path: &Path) -> bool {
+    is_media_with(path, DEFAULT_MEDIA_EXTENSIONS)
+}
+
+/// Enumerate recognized regular files in a folder using explicit extensions
+/// and optional content-signature probing.
+pub fn media_in_folder_with<S: AsRef<str>>(
+    folder: &Path,
+    extensions: &[S],
+    probe_content: bool,
+) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for entry in fs::read_dir(folder).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let kind = entry.file_type().map_err(|e| e.to_string())?;
-        if kind.is_file() && is_media(&entry.path()) {
+        if kind.is_file() && is_media_or_probe_with(&entry.path(), extensions, probe_content) {
             files.push(entry.path());
         }
     }
     files.sort();
     Ok(files)
+}
+
+/// Enumerate recognized regular files in a recording folder for batch ingest.
+pub fn media_in_folder(folder: &Path) -> Result<Vec<PathBuf>, String> {
+    media_in_folder_with(folder, DEFAULT_MEDIA_EXTENSIONS, true)
 }
 
 // ---------------------------------------------------------------------------

@@ -40,6 +40,8 @@ struct State {
     delete: H,
     ctrl: bool,
     shift: bool,
+    alt: bool,
+    super_key: bool,
     hand: H,
     arrow: H,
     current: H,
@@ -87,7 +89,7 @@ fn create(title: &str, hidden: bool, menu: bool) -> Result<(H, f32), String> {
         s.delete = ffi::safe_XInternAtom(d, c"WM_DELETE_WINDOW".as_ptr(), 0);
         ffi::safe_XSetWMProtocols(d, win, &mut s.delete, 1);
         ffi::safe_XStoreName(d, win, cs(title).as_ptr());
-        ffi::safe_XSelectInput(d, win, 1 | 4 | 8 | 64 | 32768 | 131072);
+        ffi::safe_XSelectInput(d, win, 1 | 2 | 4 | 8 | 64 | 32768 | 131072);
         if menu {
             let mut hints = [0i32; 20];
             hints[0] = 16 | 32;
@@ -198,7 +200,14 @@ pub fn display_bounds_are_physical() -> bool {
 }
 pub fn GetKeyState(k: i32) -> i16 {
     state(|s| {
-        if if k == 17 { s.ctrl } else { s.shift } {
+        let held = match k {
+            16 => s.shift,
+            17 => s.ctrl,
+            18 => s.alt,
+            91 | 92 => s.super_key,
+            _ => false,
+        };
+        if held {
             -1
         } else {
             0
@@ -221,6 +230,29 @@ pub fn test_key(hwnd: H, wp: usize) {
         s.pending.push_back(Msg {
             hwnd,
             id: 0x100,
+            wp,
+            lp: 0,
+        })
+    })
+}
+#[cfg(test)]
+pub fn test_key_chord(
+    hwnd: H,
+    wp: usize,
+    pressed: bool,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    super_key: bool,
+) {
+    state(|s| {
+        s.ctrl = ctrl;
+        s.shift = shift;
+        s.alt = alt;
+        s.super_key = super_key;
+        s.pending.push_back(Msg {
+            hwnd,
+            id: if pressed { 0x100 } else { 0x101 },
             wp,
             lp: 0,
         })
@@ -249,7 +281,8 @@ pub fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
             };
             s.text = None;
             match e[0] as i32 {
-                2 => {
+                2 | 3 => {
+                    let pressed = e[0] as i32 == 2;
                     let mut symbol = 0;
                     let mut buf = [0u8; 32];
                     let n = ffi::safe_XLookupString(
@@ -259,22 +292,41 @@ pub fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
                         &mut symbol,
                         null_mut(),
                     );
-                    s.ctrl = e[10] & 4 != 0;
                     s.shift = e[10] & 1 != 0;
-                    m.id = 0x100;
+                    s.ctrl = e[10] & 4 != 0;
+                    s.alt = e[10] & 8 != 0;
+                    s.super_key = e[10] & 64 != 0;
+                    m.id = if pressed { 0x100 } else { 0x101 };
                     m.wp = match symbol {
                         0xff1b => 27,
                         0xff0d | 0xff8d => 13,
                         0xff09 | 0xfe20 => 9,
+                        0xff50 => 36,
                         0xff51 => 37,
                         0xff52 => 38,
                         0xff53 => 39,
                         0xff54 => 40,
+                        0xff55 => 33,
+                        0xff56 => 34,
+                        0xff57 => 35,
+                        0xff63 => 45,
+                        0xffff => 46,
                         0xff08 => 8,
+                        0xffbe..=0xffc9 => 112 + (symbol as usize - 0xffbe),
+                        0xffe1 | 0xffe2 => 16,
+                        0xffe3 | 0xffe4 => 17,
+                        0xffe9 | 0xffea => 18,
+                        0xffeb | 0xffec => 91,
                         97..=122 => symbol as usize - 32,
                         _ => symbol as usize,
                     };
-                    if !s.ctrl && n > 0 && (buf[0] >= 32 || buf[0] == 8) {
+                    if pressed
+                        && !s.ctrl
+                        && !s.alt
+                        && !s.super_key
+                        && n > 0
+                        && (buf[0] >= 32 || buf[0] == 8)
+                    {
                         let ch = std::str::from_utf8(&buf[..n as usize])
                             .ok()
                             .and_then(|v| v.chars().next())
@@ -538,4 +590,78 @@ pub fn get_client_rect(w: H) -> Rect {
     let mut r = Rect::default();
     GetClientRect(w, &mut r);
     r
+}
+
+fn vk_to_key_token(vk: usize) -> Option<String> {
+    match vk {
+        16..=18 | 91 | 92 | 160..=165 => None,
+        65..=90 => Some(((vk as u8) as char).to_ascii_lowercase().to_string()),
+        48..=57 => Some(((vk as u8) as char).to_string()),
+        112..=123 => Some(format!("f{}", vk - 111)),
+        32 => Some("space".to_owned()),
+        13 => Some("enter".to_owned()),
+        27 => Some("escape".to_owned()),
+        9 => Some("tab".to_owned()),
+        8 => Some("backspace".to_owned()),
+        33 => Some("pageup".to_owned()),
+        34 => Some("pagedown".to_owned()),
+        35 => Some("end".to_owned()),
+        36 => Some("home".to_owned()),
+        37 => Some("left".to_owned()),
+        38 => Some("up".to_owned()),
+        39 => Some("right".to_owned()),
+        40 => Some("down".to_owned()),
+        45 => Some("insert".to_owned()),
+        46 => Some("delete".to_owned()),
+        _ => None,
+    }
+}
+
+/// Convert a native virtual-key code and modifier mask into a hotkey engine
+/// [`disc_library::hotkey_macros::KeyEvent`]. Pure modifier keys return `None`.
+pub fn key_event_from_vk(
+    vk: usize,
+    pressed: bool,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    super_key: bool,
+) -> Option<disc_library::hotkey_macros::KeyEvent> {
+    use disc_library::hotkey_macros::{KeyEvent, KeyStroke, Modifier};
+    let key = vk_to_key_token(vk)?;
+    let mut modifiers = Vec::new();
+    if ctrl {
+        modifiers.push(Modifier::Control);
+    }
+    if shift {
+        modifiers.push(Modifier::Shift);
+    }
+    if alt {
+        modifiers.push(Modifier::Alt);
+    }
+    if super_key {
+        modifiers.push(Modifier::Super);
+    }
+    Some(KeyEvent {
+        pressed,
+        stroke: KeyStroke::new(&modifiers, &key),
+    })
+}
+
+/// Translate an X11 window message into a [`disc_library::hotkey_macros::KeyEvent`]
+/// carrying the modifiers held at the instant the event arrived.
+pub fn key_event_from_msg(m: &Msg) -> Option<disc_library::hotkey_macros::KeyEvent> {
+    let pressed = match m.id {
+        0x100 | 0x104 => true,
+        0x101 | 0x105 => false,
+        _ => return None,
+    };
+    key_event_from_vk(
+        m.wp,
+        pressed,
+        get_key_state(17) < 0,
+        get_key_state(16) < 0,
+        get_key_state(18) < 0,
+        get_key_state(91) < 0 || get_key_state(92) < 0,
+    )
 }

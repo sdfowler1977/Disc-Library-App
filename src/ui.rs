@@ -89,6 +89,30 @@ struct App {
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     operation: OperationPanel,
+    /// Capture playbook manager/editor state.
+    pb_open: bool,
+    pb_list: Vec<String>,
+    pb_idx: usize,
+    pb_name: String,
+    pb_when: String,
+    pb_action: String,
+    pb_editing: String,
+    pb_auto: bool,
+    pb_note: String,
+    /// Hotkey & macro editor state.
+    hk_open: bool,
+    hk_profile: crate::hotkey_macros::Profile,
+    hk_path: String,
+    hk_stroke: String,
+    hk_op_idx: usize,
+    hk_target: String,
+    hk_macro_name: String,
+    hk_macro_delay: String,
+    hk_macro_idx: usize,
+    hk_editing: String,
+    hk_enabled: bool,
+    hk_auto_rules: bool,
+    hk_note: String,
 }
 impl App {
     fn new(win: H) -> Self {
@@ -152,13 +176,105 @@ impl App {
             accel_probe_started: HashSet::new(),
             serve: None,
             operation: OperationPanel::default(),
+            pb_open: false,
+            pb_list: Vec::new(),
+            pb_idx: 0,
+            pb_name: "studio-rule".into(),
+            pb_when: "capture.running == true".into(),
+            pb_action: "audio_gain track=1 gain_db=\"-3\"".into(),
+            pb_editing: String::new(),
+            pb_auto: true,
+            pb_note: String::new(),
+            hk_open: false,
+            hk_profile: crate::hotkey_macros::Profile::default(),
+            hk_path: home().join("hotkey-profile.json").display().to_string(),
+            hk_stroke: "control+shift+m".into(),
+            hk_op_idx: 1,
+            hk_target: "Untitled".into(),
+            hk_macro_name: "studio-macro".into(),
+            hk_macro_delay: "0".into(),
+            hk_macro_idx: 0,
+            hk_editing: String::new(),
+            hk_enabled: true,
+            hk_auto_rules: true,
+            hk_note: String::new(),
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
         }
         a.mcp.update(&a.jobs);
         a.connect();
+        a.refresh_playbooks_state();
+        a.refresh_hotkeys_state();
         a
+    }
+    fn is_text_input_focused(&self) -> bool {
+        self.page == Page::Operations
+            || self.page == Page::Batch
+            || (self.page == Page::Library && self.lib.formats_view && !self.lib.field.is_empty())
+            || (self.page == Page::Settings && self.accelerator_editing.is_some())
+            || (self.page == Page::Capture && !self.cap_editing.is_empty())
+            || (self.page == Page::Details && self.index().is_some_and(|i| !self.jobs[i].active() && self.jobs[i].phase != "Saved"))
+            || (self.pb_open && !self.pb_editing.is_empty())
+            || (self.hk_open && !self.hk_editing.is_empty())
+    }
+    fn dispatch_platform_hotkey(&mut self, event: &crate::hotkey_macros::KeyEvent) -> bool {
+        if !self.hk_enabled {
+            return false;
+        }
+        match self.mcp.dispatch_hotkey_event(event) {
+            Ok(result) if result["matched"] == true => {
+                let stroke = result["stroke"].as_str().unwrap_or("");
+                let ran = result["actions_run"].as_u64().unwrap_or(0);
+                self.status = format!("Hotkey {stroke} ran {ran} action(s).");
+                true
+            }
+            Ok(_) => false,
+            Err(error) => {
+                self.status = format!("Hotkey error: {error}");
+                true
+            }
+        }
+    }
+    fn refresh_playbooks_state(&mut self) {
+        let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
+        self.pb_auto = reg.get_bool("playbooks.auto_trigger").unwrap_or(true);
+        if let Ok(listing) = self.mcp.list_studio_playbooks() {
+            self.pb_list = listing["playbooks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["stem"].as_str().map(str::to_owned))
+                .collect();
+        } else {
+            self.pb_list.clear();
+        }
+        if self.pb_idx >= self.pb_list.len() {
+            self.pb_idx = 0;
+        }
+    }
+    fn refresh_hotkeys_state(&mut self) {
+        let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
+        self.hk_enabled = reg.get_bool("hotkeys.enabled").unwrap_or(true);
+        self.hk_auto_rules = reg.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
+        let configured = reg
+            .get_text("hotkeys.profile_path")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or_else(|| home().join("hotkey-profile.json").display().to_string());
+        self.hk_path = configured.clone();
+        let path = PathBuf::from(&configured);
+        if path.is_file() {
+            if let Ok(profile) = crate::hotkey_macros::Profile::load(&path) {
+                self.hk_profile = profile;
+                let _ = self
+                    .mcp
+                    .load_studio_hotkey_profile(&serde_json::json!({"path": configured}));
+            }
+        }
+        if self.hk_macro_idx >= self.hk_profile.macros.len() {
+            self.hk_macro_idx = 0;
+        }
     }
     fn connect(&mut self) {
         if self.search != self.cfg.watch {
@@ -1023,6 +1139,11 @@ impl App {
         if !is_full_page && self.page != Page::Main {
             self.overlay(c, w, h)
         }
+        if self.pb_open {
+            self.draw_playbook_panel(c, w, h)
+        } else if self.hk_open {
+            self.draw_hotkey_panel(c, w, h)
+        }
         if self.adv_open {
             self.draw_advanced(c, w, h)
         }
@@ -1593,6 +1714,171 @@ mod ui_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gui_playbook_hotkey_and_organizer_controls_work_end_to_end() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("gui-vertical-e2e");
+        let mut a = App::new(start(true));
+        let movies = home().join("Movies");
+        fs::create_dir_all(&movies).unwrap();
+        a.cfg.dest = movies.display().to_string();
+        a.edit = a.cfg.clone();
+
+        // 1. Capture playbook manager/editor UI: create, save, list, run, toggle auto-trigger.
+        a.action("capture_page").unwrap();
+        a.action("cap_pb_open").unwrap();
+        assert!(a.pb_open);
+        a.action("pb:new").unwrap();
+        a.input("live_ui_pb");
+        a.action("pb:edit:when").unwrap();
+        a.input("capture.running == false");
+        a.action("pb:edit:action").unwrap();
+        a.input("audio_mute track=1 mute=true");
+        a.action("pb:save").unwrap();
+        assert!(a.pb_list.iter().any(|name| name == "live_ui_pb"));
+        a.action("pb:run").unwrap();
+        assert!(a.pb_note.contains("1 trigger"), "{}", a.pb_note);
+        a.action("pb:auto_toggle").unwrap();
+        assert!(!a.pb_auto);
+        a.action("pb:auto_toggle").unwrap();
+        assert!(a.pb_auto);
+        for (w, h) in [(920, 610), (1200, 750), (1920, 1080)] {
+            let mut c = Canvas::new(w, h);
+            a.draw(&mut c);
+            let lw = (c.w as f32 / c.scale) as i32;
+            let lh = (c.h as f32 / c.scale) as i32;
+            for (i, r) in a.hits.iter().enumerate() {
+                assert!(r.x >= 3 && r.y >= 3 && r.x + r.w <= lw - 3 && r.y + r.h <= lh - 3);
+                for b in &a.hits[i + 1..] {
+                    assert!(
+                        r.x + r.w <= b.x || b.x + b.w <= r.x || r.y + r.h <= b.y || b.y + b.h <= r.y,
+                        "playbook panel overlap: {} vs {}",
+                        r.action,
+                        b.action
+                    );
+                }
+            }
+        }
+        a.action("pb:close").unwrap();
+        assert!(!a.pb_open);
+
+        // 2. Hotkey & macro editor UI + real platform key event dispatch into Studio.
+        a.action("cap_hk_open").unwrap();
+        assert!(a.hk_open);
+        a.action("hk:edit:stroke").unwrap();
+        a.input("control+shift+m");
+        a.hk_op_idx = 1; // ToggleSourceMute
+        a.action("hk:add_binding").unwrap();
+        assert_eq!(a.hk_profile.bindings.len(), 1);
+        a.action("hk:edit:macro_name").unwrap();
+        a.input("mute_macro");
+        a.action("hk:add_macro_step").unwrap();
+        a.action("hk:save").unwrap();
+        let saved_profile = fs::read_to_string(&a.hk_path).unwrap();
+        assert!(saved_profile.contains("\"hotkey-macro-profile\""));
+        assert!(!saved_profile.contains("disc-hotkey-macro-profile"));
+        a.action("hk:run_macro").unwrap();
+        assert!(a.hk_note.contains("1 action"), "{}", a.hk_note);
+        for (w, h) in [(920, 610), (1200, 750), (1920, 1080)] {
+            let mut c = Canvas::new(w, h);
+            a.draw(&mut c);
+            let lw = (c.w as f32 / c.scale) as i32;
+            let lh = (c.h as f32 / c.scale) as i32;
+            for (i, r) in a.hits.iter().enumerate() {
+                assert!(r.x >= 3 && r.y >= 3 && r.x + r.w <= lw - 3 && r.y + r.h <= lh - 3);
+                for b in &a.hits[i + 1..] {
+                    assert!(
+                        r.x + r.w <= b.x || b.x + b.w <= r.x || r.y + r.h <= b.y || b.y + b.h <= r.y,
+                        "hotkey panel overlap: {} vs {}",
+                        r.action,
+                        b.action
+                    );
+                }
+            }
+        }
+        a.action("hk:close").unwrap();
+        assert!(!a.hk_open);
+
+        // Deliver a real platform key event (Ctrl+Shift+M press & release) into the hotkey Engine.
+        #[cfg(target_os = "linux")]
+        {
+            crate::native::test_key_chord(a.win, b'M' as usize, true, true, true, false, false);
+            let mut msg = Msg::default();
+            assert!(peek_message(&mut msg));
+            let key_ev = key_event_from_msg(&msg).expect("key chord translated");
+            assert!(key_ev.pressed);
+            assert_eq!(key_ev.stroke.to_string(), "control+shift+m");
+            assert!(a.dispatch_platform_hotkey(&key_ev));
+            assert!(a.status.contains("control+shift+m"), "{}", a.status);
+
+            // Key release must not trigger the binding.
+            crate::native::test_key_chord(a.win, b'M' as usize, false, true, true, false, false);
+            assert!(peek_message(&mut msg));
+            let release_ev = key_event_from_msg(&msg).expect("key release translated");
+            assert!(!release_ev.pressed);
+            assert!(!a.dispatch_platform_hotkey(&release_ev));
+        }
+
+        // 3. Library organizer UI: catalog/duplicates & configurable media formats + DVD IFO/DV probes.
+        fs::write(movies.join("Film 2020 1080p x264.mkv"), b"\x1a\x45\xdf\xa3data").unwrap();
+        fs::write(movies.join("Film 2020 2160p HEVC.mp4"), b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00").unwrap();
+        fs::write(movies.join("VIDEO_TS.IFO"), b"DVDVIDEO-VMG\x00\x00\x00\x00").unwrap();
+        fs::write(movies.join("tape.dv"), &[0x1F, 0x07, 0x00, 0x3F, 0x78, 0x78, 0x78, 0x78]).unwrap();
+        a.page = Page::Library;
+        a.lib.settings = Some(Shelves::load(&movies));
+        a.lib.plan = crate::library::scan(a.lib.settings.as_ref().unwrap(), None, false).unwrap();
+        assert_eq!(a.lib.plan.catalog_entries, 4);
+        assert_eq!(a.lib.plan.duplicates.len(), 1);
+        a.action("lib:catalog").unwrap();
+        assert!(a.lib.catalog_view);
+        assert_eq!(a.lib.catalog_json["catalog_entries"], 4);
+        a.action("lib:catalog-organize").unwrap();
+        a.action("lib:catalog-ingest").unwrap();
+        for (w, h) in [(920, 610), (1200, 750), (1920, 1080)] {
+            let mut c = Canvas::new(w, h);
+            a.draw(&mut c);
+            let lw = (c.w as f32 / c.scale) as i32;
+            let lh = (c.h as f32 / c.scale) as i32;
+            for (i, r) in a.hits.iter().enumerate() {
+                assert!(r.x >= 3 && r.y >= 3 && r.x + r.w <= lw - 3 && r.y + r.h <= lh - 3);
+                for b in &a.hits[i + 1..] {
+                    assert!(
+                        r.x + r.w <= b.x || b.x + b.w <= r.x || r.y + r.h <= b.y || b.y + b.h <= r.y,
+                        "catalog view overlap: {} vs {}",
+                        r.action,
+                        b.action
+                    );
+                }
+            }
+        }
+        a.action("lib:catalog-back").unwrap();
+        a.action("lib:formats").unwrap();
+        assert!(a.lib.formats_view);
+        for (w, h) in [(920, 610), (1200, 750), (1920, 1080)] {
+            let mut c = Canvas::new(w, h);
+            a.draw(&mut c);
+            let lw = (c.w as f32 / c.scale) as i32;
+            let lh = (c.h as f32 / c.scale) as i32;
+            for (i, r) in a.hits.iter().enumerate() {
+                assert!(r.x >= 3 && r.y >= 3 && r.x + r.w <= lw - 3 && r.y + r.h <= lh - 3);
+                for b in &a.hits[i + 1..] {
+                    assert!(
+                        r.x + r.w <= b.x || b.x + b.w <= r.x || r.y + r.h <= b.y || b.y + b.h <= r.y,
+                        "formats view overlap: {} vs {}",
+                        r.action,
+                        b.action
+                    );
+                }
+            }
+        }
+        a.action("lib:toggle-probe").unwrap();
+        assert!(!a.lib.probe_content);
+        a.action("lib:formats-default").unwrap();
+        assert!(a.lib.probe_content);
+        a.action("lib:formats-save").unwrap();
+        assert!(!a.lib.formats_view);
     }
 }
 

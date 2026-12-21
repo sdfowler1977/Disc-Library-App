@@ -614,11 +614,9 @@ impl Profile {
         Ok(())
     }
 
-    /// Write the profile to a file: the readable format marker, every
-    /// configured value, and no identity fields. The write goes through a
-    /// sibling part file and an atomic rename, so a failed write never
-    /// truncates the stored profile.
-    pub fn save(&self, path: &Path) -> Result<(), String> {
+    /// Serialize the profile into its JSON document with the readable format
+    /// marker and no identity fields.
+    pub fn to_json(&self) -> Value {
         let bindings: Vec<Value> = self
             .bindings
             .iter()
@@ -662,31 +660,18 @@ impl Profile {
                 })
             })
             .collect();
-        let document = json!({
+        json!({
             "format": FORMAT_MARKER,
             "bindings": bindings,
             "macros": macros,
             "rules": rules,
-        });
-        let text = serde_json::to_string_pretty(&document)
-            .map_err(|e| format!("encode the profile: {e}"))?;
-        let mut part = path.as_os_str().to_os_string();
-        part.push(".part");
-        let part = Path::new(&part);
-        fs::write(part, format!("{text}\n"))
-            .map_err(|e| format!("write {}: {e}", part.display()))?;
-        fs::rename(part, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
-        Ok(())
+        })
     }
 
-    /// Read a persisted profile file. A file that carries no recognizable
-    /// format marker is refused rather than guessed at; unknown extra fields
-    /// are ignored, so a newer file still loads.
-    pub fn load(path: &Path) -> Result<Profile, String> {
-        let text =
-            fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let document: Value = serde_json::from_str(&text)
-            .map_err(|e| format!("parse the profile file: {e}"))?;
+    /// Parse a validated profile from a JSON value. Accepts both the current
+    /// `"hotkey-macro-profile"` marker and the legacy `"disc-hotkey-macro-profile"`
+    /// marker on load.
+    pub fn from_json(document: &Value) -> Result<Profile, String> {
         let format = document
             .get("format")
             .and_then(Value::as_str)
@@ -758,6 +743,34 @@ impl Profile {
         }
         profile.validate()?;
         Ok(profile)
+    }
+
+    /// Write the profile to a file: the readable format marker, every
+    /// configured value, and no identity fields. The write goes through a
+    /// sibling part file and an atomic rename, so a failed write never
+    /// truncates the stored profile.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let document = self.to_json();
+        let text = serde_json::to_string_pretty(&document)
+            .map_err(|e| format!("encode the profile: {e}"))?;
+        let mut part = path.as_os_str().to_os_string();
+        part.push(".part");
+        let part = Path::new(&part);
+        fs::write(part, format!("{text}\n"))
+            .map_err(|e| format!("write {}: {e}", part.display()))?;
+        fs::rename(part, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    /// Read a persisted profile file. A file that carries no recognizable
+    /// format marker is refused rather than guessed at; unknown extra fields
+    /// are ignored, so a newer file still loads.
+    pub fn load(path: &Path) -> Result<Profile, String> {
+        let text =
+            fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let document: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("parse the profile file: {e}"))?;
+        Self::from_json(&document)
     }
 }
 
@@ -945,10 +958,21 @@ impl Engine {
             operation: binding.operation.clone(),
         };
         match &hit.operation {
-            Operation::RunMacro { name } => self.run_macro(name, &mut Vec::new(), act, wait)?,
+            Operation::RunMacro { name } => self.run_macro_inner(name, &mut Vec::new(), act, wait)?,
             operation => act(operation.clone()),
         }
         Ok(Some(hit))
+    }
+
+    /// Execute a named macro directly through the caller's action and wait
+    /// sinks, expanding any nested macro steps in order.
+    pub fn run_macro(
+        &self,
+        name: &str,
+        act: &mut dyn FnMut(Operation),
+        wait: &mut dyn FnMut(u64),
+    ) -> Result<(), String> {
+        self.run_macro_inner(name, &mut Vec::new(), act, wait)
     }
 
     /// Evaluate one observation against the scene rules.
@@ -956,7 +980,7 @@ impl Engine {
         self.switcher.evaluate(observation)
     }
 
-    fn run_macro(
+    fn run_macro_inner(
         &self,
         name: &str,
         running: &mut Vec<String>,
@@ -981,7 +1005,7 @@ impl Engine {
             }
             match &step.operation {
                 Operation::RunMacro { name } => {
-                    self.run_macro(name, running, act, wait)?
+                    self.run_macro_inner(name, running, act, wait)?
                 }
                 operation => act(operation.clone()),
             }

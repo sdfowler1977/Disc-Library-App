@@ -1,9 +1,8 @@
 use crate::queue::{home, Job};
 use std::{
-    collections::HashMap,
     fs,
-    path::PathBuf,
     ops::{Deref, DerefMut},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
@@ -13,62 +12,124 @@ use std::{
     time::{Duration, Instant},
 };
 pub fn watch(root: String, live: Arc<AtomicBool>) -> Receiver<PathBuf> {
-
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut seen = HashMap::new();
+        use crate::media_organizer::{
+            HdrFormat, IngestScheduler, ObservedFile, Preset, VideoCodec, WatchFolder, WatchPolicy,
+        };
+        let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+        let poll_secs = settings
+            .get_int("organizer.watch_poll_seconds")
+            .ok()
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(5);
+        let stability_secs = settings
+            .get_int("organizer.watch_stability_seconds")
+            .ok()
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(15);
+        let folder = WatchFolder {
+            root: PathBuf::from(&root),
+            policy: WatchPolicy {
+                poll_interval: Duration::from_secs(poll_secs),
+                stability_window: Duration::from_secs(stability_secs),
+                target: Preset {
+                    name: "watch-ingest".to_owned(),
+                    height: 1080,
+                    video_codec: VideoCodec::H264,
+                    bitrate_kbps: 8000,
+                    audio_channels: 2,
+                    hdr: HdrFormat::Sdr,
+                },
+            },
+        };
+        let Ok(mut scheduler) = IngestScheduler::new(vec![folder]) else {
+            return;
+        };
+        let started = Instant::now();
         let mut first = true;
         loop {
             if !live.load(Ordering::Relaxed) {
                 break;
             }
+            let extensions = crate::library::configured_extensions();
+            let probe_content = crate::library::configured_probe_content();
+            let mut observed = Vec::new();
             if let Ok(dir) = fs::read_dir(&root) {
                 for e in dir.flatten() {
                     let p = e.path();
-                    if !matches!(
-                        p.extension()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_lowercase()
-                            .as_str(),
-                        "mp4" | "m4v" | "mkv" | "mov" | "vob" | "m2ts" | "ts" | "avi" | "wmv"
-                    ) {
-                        continue;
-                    }
                     let Ok(m) = p.symlink_metadata() else {
                         continue;
                     };
-                    if !m.file_type().is_file() {
+                    if !m.file_type().is_file() || m.len() <= 1024 {
                         continue;
                     }
-                    let stamp = (m.len(), m.modified().ok());
-                    let entry = seen
-                        .entry(p.clone())
-                        .or_insert((stamp, Instant::now(), first));
-                    if entry.0 != stamp {
-                        *entry = (stamp, Instant::now(), false)
+                    if !crate::media_organizer::is_media_or_probe_with(
+                        &p,
+                        &extensions,
+                        probe_content,
+                    ) {
+                        continue;
                     }
-                    if !entry.2
-                        && m.len() > 1024
-                        && entry.1.elapsed().as_secs() >= 15
-                        && {
-                            let mut o=fs::File::options();o.read(true);
-                            #[cfg(windows)] std::os::windows::fs::OpenOptionsExt::share_mode(&mut o,0);
-                            o.open(&p).is_ok_and(|f|{
-                                #[cfg(unix)] {f.try_lock().is_ok()}
-                                #[cfg(windows)] {let _=f;true}
-                            })
+                    let modified_ns = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0);
+                    observed.push(ObservedFile {
+                        path: p,
+                        size_bytes: m.len(),
+                        modified_ns,
+                    });
+                }
+                if first {
+                    let _ = scheduler.observe(0, 0, &observed);
+                    let warm = stability_secs.max(poll_secs).saturating_mul(1_000_000_000);
+                    if let Ok(report) = scheduler.observe(0, warm, &observed) {
+                        for item in report.enqueued {
+                            scheduler.mark_ingested(&item.path);
                         }
-                    {
-                        if tx.send(p).is_err() {
-                            return;
+                    }
+                    first = false;
+                } else {
+                    let offset = stability_secs
+                        .max(poll_secs)
+                        .saturating_add(1)
+                        .saturating_mul(1_000_000_000);
+                    let now_ns = offset.saturating_add(started.elapsed().as_nanos() as u64);
+                    if let Ok(report) = scheduler.observe(0, now_ns, &observed) {
+                        for item in report.enqueued {
+                            let unlocked = {
+                                let mut o = fs::File::options();
+                                o.read(true);
+                                #[cfg(windows)]
+                                std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 0);
+                                o.open(&item.path).is_ok_and(|f| {
+                                    #[cfg(unix)]
+                                    {
+                                        f.try_lock().is_ok()
+                                    }
+                                    #[cfg(windows)]
+                                    {
+                                        let _ = f;
+                                        true
+                                    }
+                                })
+                            };
+                            if unlocked {
+                                if tx.send(item.path.clone()).is_err() {
+                                    return;
+                                }
+                                scheduler.mark_ingested(&item.path);
+                            }
                         }
-                        entry.2 = true;
                     }
                 }
-                first = false;
             }
-            thread::sleep(Duration::from_secs(3))
+            thread::sleep(Duration::from_secs(poll_secs.min(3)))
         }
     });
     rx
@@ -152,6 +213,8 @@ struct StudioState {
     replay_config: ReplayConfig,
     replay: Arc<Mutex<ReplayBuffer>>,
     control: Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>,
+    hotkeys: Option<crate::hotkey_macros::Engine>,
+    hotkey_profile_path: Option<PathBuf>,
     events: std::collections::VecDeque<StudioEvent>,
     next_seq: u64,
 }
@@ -167,8 +230,37 @@ fn profile_path() -> PathBuf {
     home().join("capture-profile")
 }
 
-fn playbook_dir() -> PathBuf {
-    home().join("capture-playbooks")
+fn playbook_dir_for(limits: &crate::settings_registry::SettingsRegistry) -> PathBuf {
+    limits
+        .get_text("playbooks.directory")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join("capture-playbooks"))
+}
+
+fn default_hotkey_profile_path(limits: &crate::settings_registry::SettingsRegistry) -> PathBuf {
+    limits
+        .get_text("hotkeys.profile_path")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join("hotkey-profile.json"))
+}
+
+fn sync_auto_switcher(
+    control: &Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>,
+    engine: Option<&crate::hotkey_macros::Engine>,
+    enabled: bool,
+) {
+    let switcher = if enabled {
+        engine.and_then(|e| crate::hotkey_macros::SceneSwitcher::new(e.profile().rules.clone()).ok())
+    } else {
+        None
+    };
+    if let Ok(mut ctrl) = control.lock() {
+        ctrl.auto_switcher = switcher;
+    }
 }
 
 /// The encode profile selection on disk: one line, codec then preference.
@@ -200,6 +292,20 @@ impl StudioState {
     fn load(limits: crate::settings_registry::SettingsRegistry) -> Self {
         let config = ReplayConfig::default_for(CaptureMode::Professional);
         let track_count = limits.get_int("studio.audio_tracks").unwrap() as u64;
+        let control = Arc::new(Mutex::new(
+            crate::screen_capture::studio::recorder::LiveCaptureControl::default(),
+        ));
+        let profile_file = default_hotkey_profile_path(&limits);
+        let (hotkeys, hotkey_profile_path) = if profile_file.is_file() {
+            match crate::hotkey_macros::Engine::load(&profile_file) {
+                Ok(engine) => (Some(engine), Some(profile_file)),
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        let auto_rules = limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
+        sync_auto_switcher(&control, hotkeys.as_ref(), auto_rules);
         Self {
             scenes: SceneSet::load().unwrap_or_else(|_| SceneSet::default_set()),
             settings: EngineSettings::load(),
@@ -211,7 +317,9 @@ impl StudioState {
             profile: load_profile(),
             replay_config: config,
             replay: Arc::new(Mutex::new(ReplayBuffer::new(config))),
-            control: Arc::new(Mutex::new(Default::default())),
+            control,
+            hotkeys,
+            hotkey_profile_path,
             events: std::collections::VecDeque::new(),
             next_seq: 1,
         }
@@ -222,12 +330,14 @@ impl StudioState {
 /// command logged, no command starting an external program.
 struct Studio {
     state: Mutex<Option<StudioState>>,
+    auto_evaluating: AtomicBool,
 }
 
 impl Default for Studio {
     fn default() -> Self {
         Self {
             state: Mutex::new(None),
+            auto_evaluating: AtomicBool::new(false),
         }
     }
 }
@@ -305,9 +415,9 @@ fn replay_json(st: &StudioState) -> V {
     })
 }
 
-fn playbooks_json(limit: usize) -> Vec<V> {
+fn playbooks_json(dir: &Path, limit: usize) -> Vec<V> {
     let mut names = Vec::new();
-    if let Ok(entries) = fs::read_dir(playbook_dir()) {
+    if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.ends_with(".md") {
@@ -320,6 +430,53 @@ fn playbooks_json(limit: usize) -> Vec<V> {
         names.truncate(limit);
     }
     names
+}
+
+fn playbooks_detailed_json(
+    dir: &Path,
+    limit: usize,
+    limits: &capture_playbooks::PlaybookLimits,
+) -> Vec<V> {
+    let mut files = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_file() && name.ends_with(".md") {
+                files.push((name, path));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    if limit != 0 {
+        files.truncate(limit);
+    }
+    files
+        .into_iter()
+        .map(|(name, path)| {
+            let stem = name.strip_suffix(".md").unwrap_or(&name).to_owned();
+            match fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| {
+                capture_playbooks::with_limits(limits, || Playbook::parse(&text))
+                    .map_err(|e| e.to_string())
+            }) {
+                Ok(pb) => json!({
+                    "name": name,
+                    "stem": stem,
+                    "title": pb.name,
+                    "valid": true,
+                    "triggers": pb.triggers.len(),
+                    "base_actions": pb.base_actions.len(),
+                    "variables": pb.variables.len(),
+                }),
+                Err(error) => json!({
+                    "name": name,
+                    "stem": stem,
+                    "valid": false,
+                    "error": error,
+                }),
+            }
+        })
+        .collect()
 }
 
 /// The receipt of one saved clip: what was asked for and what arrived.
@@ -459,6 +616,26 @@ impl Studio {
             let inputs = crate::screen_capture::studio::recorder::audio_sources(&st.scenes);
             st.audio.keys().next_back().copied().unwrap_or(0).max(1 + inputs.len() as u64)
         } else { tracks as u64 };
+        let configured_profile = limits
+            .get_text("hotkeys.profile_path")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from);
+        let candidate = configured_profile
+            .clone()
+            .unwrap_or_else(|| home().join("hotkey-profile.json"));
+        let should_reload = candidate.is_file()
+            && (st.hotkeys.is_none()
+                || (configured_profile.is_some()
+                    && st.hotkey_profile_path.as_deref() != Some(candidate.as_path())));
+        if should_reload {
+            if let Ok(engine) = crate::hotkey_macros::Engine::load(&candidate) {
+                st.hotkeys = Some(engine);
+                st.hotkey_profile_path = Some(candidate);
+            }
+        }
+        let auto_rules = limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
+        sync_auto_switcher(&st.control, st.hotkeys.as_ref(), auto_rules);
         st.limits = limits;
         Ok(())
     }
@@ -467,21 +644,276 @@ impl Studio {
         StudioGuard(self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 
-    fn log(&self, st: &mut StudioState, kind: &str, detail: &str) {
-        st.events.push_back(StudioEvent {
+    fn log(&self, st: &mut StudioState, kind: &str, detail: &str) -> StudioEvent {
+        let event = StudioEvent {
             seq: st.next_seq,
             at_ms: now_ms(),
             kind: kind.to_string(),
             detail: detail.to_string(),
-        });
+        };
+        st.events.push_back(event.clone());
         st.next_seq += 1;
         let history = st.limits.get_int("studio.event_history").unwrap() as usize;
         while history != 0 && st.events.len() > history {
             st.events.pop_front();
         }
+        event
+    }
+
+    fn sync_capture_switches(&self) {
+        let switches = {
+            let st = self.lock();
+            let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut ctrl.pending_scene_switches)
+        };
+        for switch in switches {
+            let logged = {
+                let mut st = self.lock();
+                let ev = self.log(
+                    &mut st,
+                    "scene_rule_triggered",
+                    &format!("rule={} scene={}", switch.rule_id, switch.scene),
+                );
+                let switched = find_scene(&st.scenes, &switch.scene).map(|idx| {
+                    st.scenes.active = idx;
+                    let _ = st.scenes.save();
+                    self.log(
+                        &mut st,
+                        "scene_switched",
+                        &format!("index={idx} name={}", switch.scene),
+                    )
+                });
+                (ev, switched)
+            };
+            self.evaluate_event_playbooks(&logged.0);
+            if let Some(ev) = logged.1 {
+                self.evaluate_event_playbooks(&ev);
+            }
+        }
+    }
+
+    fn runtime_variables(&self, event: Option<&StudioEvent>) -> VariableTable {
+        let st = self.lock();
+        let active_scene = st.scenes.active_scene();
+        let scene_name = active_scene.map(|s| s.name.clone()).unwrap_or_default();
+        let scene_width = active_scene.map(|s| s.width).unwrap_or(0);
+        let scene_height = active_scene.map(|s| s.height).unwrap_or(0);
+        let (cap_running, cap_name, cap_frames, cap_elapsed_ms) = match &st.capture {
+            Some(running) => (
+                true,
+                running.name.clone(),
+                running.handle.frames(),
+                running.handle.elapsed().as_millis() as u64,
+            ),
+            None => (false, String::new(), 0, 0),
+        };
+        let stream_running = st.stream.is_some();
+        let track1 = st.audio.get(&1);
+        let audio_muted = track1.is_some_and(|t| t.muted);
+        let audio_gain_db = track1.map_or(0.0, |t| t.gain_db);
+        let replay = st.replay.lock().unwrap_or_else(|p| p.into_inner()).inspect();
+        let metrics = st
+            .control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .latest_metrics
+            .clone();
+        let latest_event = event.cloned().or_else(|| st.events.back().cloned());
+        let container = if st.settings.basic.container.trim().is_empty() {
+            "mp4".to_owned()
+        } else {
+            st.settings.basic.container.trim().to_ascii_lowercase()
+        };
+        let mut variables = VariableTable::new();
+        let _ = variables.insert("scene", PlaybookValue::Str(scene_name));
+        let _ = variables.insert("scene.active", PlaybookValue::Num(st.scenes.active as f64));
+        let _ = variables.insert(
+            "scene.count",
+            PlaybookValue::Num(st.scenes.scenes.len() as f64),
+        );
+        let _ = variables.insert("scene.width", PlaybookValue::Num(f64::from(scene_width)));
+        let _ = variables.insert("scene.height", PlaybookValue::Num(f64::from(scene_height)));
+        let _ = variables.insert("capture.running", PlaybookValue::Bool(cap_running));
+        let _ = variables.insert("capture.name", PlaybookValue::Str(cap_name));
+        let _ = variables.insert("capture.frames", PlaybookValue::Num(cap_frames as f64));
+        let _ = variables.insert(
+            "capture.elapsed_ms",
+            PlaybookValue::Num(cap_elapsed_ms as f64),
+        );
+        let _ = variables.insert("capture.container", PlaybookValue::Str(container.clone()));
+        let _ = variables.insert("container", PlaybookValue::Str(container));
+        let _ = variables.insert("stream.running", PlaybookValue::Bool(stream_running));
+        let _ = variables.insert("encoder.codec", PlaybookValue::Str(st.profile.codec.clone()));
+        let _ = variables.insert(
+            "encoder.preference",
+            PlaybookValue::Str(st.profile.preference.clone()),
+        );
+        let _ = variables.insert(
+            "encoder.fps",
+            PlaybookValue::Num(f64::from(st.settings.studio.fps)),
+        );
+        let _ = variables.insert(
+            "encoder.bitrate_kbps",
+            PlaybookValue::Num(f64::from(st.settings.studio.video_bitrate_kbps)),
+        );
+        let _ = variables.insert(
+            "encoder.audio_bitrate_kbps",
+            PlaybookValue::Num(f64::from(st.settings.studio.audio_bitrate_kbps)),
+        );
+        let _ = variables.insert(
+            "audio.track_count",
+            PlaybookValue::Num(st.track_count as f64),
+        );
+        let _ = variables.insert("audio.muted", PlaybookValue::Bool(audio_muted));
+        let _ = variables.insert("audio.gain_db", PlaybookValue::Num(audio_gain_db));
+        if let Some(m) = metrics {
+            let _ = variables.insert("audio.active", PlaybookValue::Bool(m.audio_active));
+            let _ = variables.insert(
+                "audio.level_dbfs",
+                PlaybookValue::Num(f64::from(m.audio_rms_dbfs_tenths) / 10.0),
+            );
+            let _ = variables.insert("audio.level", PlaybookValue::Num(m.audio_level));
+            let _ = variables.insert("video.visual", PlaybookValue::Str(m.visual.to_owned()));
+            let _ = variables.insert("video.mean_luma", PlaybookValue::Num(f64::from(m.mean_luma)));
+            let _ = variables.insert(
+                "video.motion_energy",
+                PlaybookValue::Num(f64::from(m.motion_energy)),
+            );
+            let _ = variables.insert(
+                "video.chroma_saturation",
+                PlaybookValue::Num(f64::from(m.chroma_saturation)),
+            );
+            let _ = variables.insert("video.dark_pct", PlaybookValue::Num(f64::from(m.dark_pct)));
+            let _ = variables.insert(
+                "video.bright_pct",
+                PlaybookValue::Num(f64::from(m.bright_pct)),
+            );
+            let _ = variables.insert("video.idle_ms", PlaybookValue::Num(m.idle_ms as f64));
+        } else {
+            let _ = variables.insert("audio.active", PlaybookValue::Bool(false));
+            let _ = variables.insert("audio.level_dbfs", PlaybookValue::Num(-200.0));
+            let _ = variables.insert("audio.level", PlaybookValue::Num(0.0));
+            let _ = variables.insert("video.visual", PlaybookValue::Str("idle".to_owned()));
+            let _ = variables.insert("video.mean_luma", PlaybookValue::Num(0.0));
+            let _ = variables.insert("video.motion_energy", PlaybookValue::Num(0.0));
+            let _ = variables.insert("video.chroma_saturation", PlaybookValue::Num(0.0));
+            let _ = variables.insert("video.dark_pct", PlaybookValue::Num(0.0));
+            let _ = variables.insert("video.bright_pct", PlaybookValue::Num(0.0));
+            let _ = variables.insert("video.idle_ms", PlaybookValue::Num(0.0));
+        }
+        let _ = variables.insert(
+            "replay.retention_ms",
+            PlaybookValue::Num(st.replay_config.retention_ms() as f64),
+        );
+        let _ = variables.insert(
+            "replay.packet_count",
+            PlaybookValue::Num(replay.packet_count as f64),
+        );
+        let _ = variables.insert(
+            "replay.resident_bytes",
+            PlaybookValue::Num(replay.resident_bytes as f64),
+        );
+        if let Some(ev) = latest_event {
+            let _ = variables.insert("event.kind", PlaybookValue::Str(ev.kind));
+            let _ = variables.insert("event.detail", PlaybookValue::Str(ev.detail));
+            let _ = variables.insert("event.seq", PlaybookValue::Num(ev.seq as f64));
+        } else {
+            let _ = variables.insert("event.kind", PlaybookValue::Str(String::new()));
+            let _ = variables.insert("event.detail", PlaybookValue::Str(String::new()));
+            let _ = variables.insert("event.seq", PlaybookValue::Num(0.0));
+        }
+        variables
+    }
+
+    fn evaluate_event_playbooks(&self, event: &StudioEvent) {
+        if matches!(event.kind.as_str(), "playbook_ran" | "playbook_auto_ran") {
+            return;
+        }
+        if self.auto_evaluating.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        struct Reset<'a>(&'a AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = Reset(&self.auto_evaluating);
+
+        let (enabled, dir, listing_limit, limits) = {
+            let st = self.lock();
+            let enabled = st.limits.get_bool("playbooks.auto_trigger").unwrap_or(true);
+            let dir = playbook_dir_for(&st.limits);
+            let listing_limit = st
+                .limits
+                .get_int("studio.playbook_listing")
+                .unwrap_or(0)
+                .max(0) as usize;
+            let limits = st
+                .limits
+                .get_text("capture_playbooks")
+                .ok()
+                .and_then(|raw| serde_json::from_str::<V>(&raw).ok())
+                .and_then(|opts| crate::engine_cli::playbook_limits(&opts).ok())
+                .unwrap_or_default();
+            (enabled, dir, listing_limit, limits)
+        };
+        if !enabled {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        let mut files: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (path.is_file() && name.ends_with(".md")).then_some((name, path))
+            })
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        if listing_limit != 0 {
+            files.truncate(listing_limit);
+        }
+        let variables = self.runtime_variables(Some(event));
+        capture_playbooks::with_limits(&limits, || {
+            for (name, path) in files {
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(playbook) = Playbook::parse(&text) else {
+                    continue;
+                };
+                if playbook.triggers.is_empty() {
+                    continue;
+                }
+                if let Ok(report) = capture_playbooks::run_triggers(&playbook, &variables, self) {
+                    if !report.triggers_fired.is_empty() || !report.failures.is_empty() {
+                        let stem = name.strip_suffix(".md").unwrap_or(&name);
+                        let mut st = self.lock();
+                        self.log(
+                            &mut st,
+                            "playbook_auto_ran",
+                            &format!(
+                                "name={stem} event={} actions={} triggers={} failures={}",
+                                event.kind,
+                                report.actions_run,
+                                report.triggers_fired.len(),
+                                report.failures.len()
+                            ),
+                        );
+                    }
+                }
+            }
+        });
     }
 
     fn status(&self, offset: u64) -> R<V> {
+        self.sync_capture_switches();
         let st = self.lock();
         let capture = match &st.capture {
             Some(running) => json!({
@@ -493,6 +925,26 @@ impl Studio {
             }),
             None => json!({"running": false}),
         };
+        let dir = playbook_dir_for(&st.limits);
+        let listing = st.limits.get_int("studio.playbook_listing").unwrap() as usize;
+        let hotkeys = st.hotkeys.as_ref().map(|engine| json!({
+            "loaded": true,
+            "path": st.hotkey_profile_path.as_ref().map(|p| p.display().to_string()),
+            "bindings": engine.profile().bindings.len(),
+            "macros": engine.profile().macros.len(),
+            "rules": engine.profile().rules.len(),
+        })).unwrap_or_else(|| json!({"loaded": false, "bindings": 0, "macros": 0, "rules": 0}));
+        let metrics = st.control.lock().unwrap_or_else(|p| p.into_inner()).latest_metrics.clone().map(|m| json!({
+            "pts_ms": m.pts_ms,
+            "visual": m.visual,
+            "mean_luma": m.mean_luma,
+            "motion_energy": m.motion_energy,
+            "chroma_saturation": m.chroma_saturation,
+            "audio_active": m.audio_active,
+            "audio_level": m.audio_level,
+            "audio_level_dbfs": f64::from(m.audio_rms_dbfs_tenths) / 10.0,
+            "idle_ms": m.idle_ms,
+        }));
         Ok(json!({
             "capture": capture,
             "stream": st.stream.as_ref().map(|running| json!({"running":true,"name":running.name,"frames":running.handle.frames()})).unwrap_or_else(||json!({"running":false})),
@@ -509,183 +961,250 @@ impl Studio {
             "track_offset": offset,
             "encoder": {"codec": st.profile.codec, "preference": st.profile.preference},
             "replay": replay_json(&st),
-            "playbooks": playbooks_json(st.limits.get_int("studio.playbook_listing").unwrap() as usize),
+            "playbooks": playbooks_json(&dir, listing),
+            "hotkeys": hotkeys,
+            "metrics": metrics,
             "events": {"count": st.events.len(), "next_seq": st.next_seq},
         }))
     }
 
     fn capture_start(&self, name: Option<&str>, scene: Option<&str>) -> R<V> {
-        let mut st = self.lock();
-        if st.capture.is_some() {
-            return Err("A capture is already running".into());
-        }
-        if let Some(target) = scene {
-            let index = find_scene(&st.scenes, target)
-                .ok_or_else(|| format!("The scene '{target}' does not exist"))?;
-            st.scenes.active = index;
-            st.scenes.save()?;
-        }
-        let name = match name {
-            Some(name) => sanitize_name(name)?,
-            None => format!("studio-capture-{}", st.next_seq),
+        let (result, event) = {
+            let mut st = self.lock();
+            if st.capture.is_some() {
+                return Err("A capture is already running".into());
+            }
+            if let Some(target) = scene {
+                let index = find_scene(&st.scenes, target)
+                    .ok_or_else(|| format!("The scene '{target}' does not exist"))?;
+                st.scenes.active = index;
+                st.scenes.save()?;
+            }
+            let name = match name {
+                Some(name) => sanitize_name(name)?,
+                None => format!("studio-capture-{}", st.next_seq),
+            };
+            let scene_name = st
+                .scenes
+                .active_scene()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            let out_dir = home().join("captures");
+            fs::create_dir_all(&out_dir).s()?;
+            let mut settings = st.settings.clone();
+            settings.studio.encoder = match st.profile.preference.as_str() {
+                "software" => EncoderPreference::Software,
+                "hardware" => EncoderPreference::Hardware,
+                _ => EncoderPreference::Auto,
+            };
+            crate::screen_capture::settings::apply_studio(&mut settings, &st.limits)?;
+            crate::screen_capture::settings::apply_overrides(&mut settings);
+            st.settings.studio.fps = settings.studio.fps;
+            st.settings.studio.audio_bitrate_kbps = settings.studio.audio_bitrate_kbps;
+            // Scene changes made before start are already in the saved scene set.
+            st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = None;
+            let handle =
+                capture_engine::start_capture_with_replay(EngineMode::Studio, &settings, &out_dir, &name, Some(st.replay.clone()), Some(st.control.clone()))?;
+            st.capture = Some(RunningCapture {
+                handle,
+                name: name.clone(),
+            });
+            let event = self.log(
+                &mut st,
+                "capture_started",
+                &format!("name={name} mode=Studio scene={scene_name}"),
+            );
+            (
+                json!({
+                    "running": true,
+                    "name": name,
+                    "mode": "Studio",
+                    "scene": scene_name,
+                    "output_directory": out_dir.display().to_string(),
+                }),
+                event,
+            )
         };
-        let scene_name = st
-            .scenes
-            .active_scene()
-            .map(|s| s.name.clone())
-            .unwrap_or_default();
-        let out_dir = home().join("captures");
-        fs::create_dir_all(&out_dir).s()?;
-        let mut settings = st.settings.clone();
-        settings.studio.encoder = match st.profile.preference.as_str() {
-            "software" => EncoderPreference::Software,
-            "hardware" => EncoderPreference::Hardware,
-            _ => EncoderPreference::Auto,
-        };
-        crate::screen_capture::settings::apply_studio(&mut settings, &st.limits)?;
-        crate::screen_capture::settings::apply_overrides(&mut settings);
-        st.settings.studio.fps = settings.studio.fps;
-        st.settings.studio.audio_bitrate_kbps = settings.studio.audio_bitrate_kbps;
-        // Scene changes made before start are already in the saved scene set.
-        st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = None;
-        let handle =
-            capture_engine::start_capture_with_replay(EngineMode::Studio, &settings, &out_dir, &name, Some(st.replay.clone()), Some(st.control.clone()))?;
-        st.capture = Some(RunningCapture {
-            handle,
-            name: name.clone(),
-        });
-        self.log(
-            &mut st,
-            "capture_started",
-            &format!("name={name} mode=Studio scene={scene_name}"),
-        );
-        Ok(json!({
-            "running": true,
-            "name": name,
-            "mode": "Studio",
-            "scene": scene_name,
-            "output_directory": out_dir.display().to_string(),
-        }))
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
     }
 
     fn capture_stop(&self) -> R<V> {
-        let mut st = self.lock();
-        let running = st.capture.take().ok_or("No capture is running")?;
-        match running.handle.stop() {
-            Ok(summary) => {
-                self.log(
-                    &mut st,
-                    "capture_stopped",
-                    &format!(
-                        "name={} frames={} duration_ms={} output={}",
-                        running.name,
-                        summary.frames,
-                        summary.duration_ms,
-                        summary.output.display()
-                    ),
-                );
-                Ok(json!({
-                    "stopped": true,
-                    "name": running.name,
-                    "output": summary.output.display().to_string(),
-                    "frames": summary.frames,
-                    "duration_ms": summary.duration_ms,
-                    "backend": summary.backend,
-                }))
+        self.sync_capture_switches();
+        let outcome = {
+            let mut st = self.lock();
+            let running = st.capture.take().ok_or("No capture is running")?;
+            match running.handle.stop() {
+                Ok(summary) => {
+                    let event = self.log(
+                        &mut st,
+                        "capture_stopped",
+                        &format!(
+                            "name={} frames={} duration_ms={} output={}",
+                            running.name,
+                            summary.frames,
+                            summary.duration_ms,
+                            summary.output.display()
+                        ),
+                    );
+                    Ok((
+                        json!({
+                            "stopped": true,
+                            "name": running.name,
+                            "output": summary.output.display().to_string(),
+                            "frames": summary.frames,
+                            "duration_ms": summary.duration_ms,
+                            "backend": summary.backend,
+                        }),
+                        event,
+                    ))
+                }
+                Err(e) => {
+                    let event = self.log(
+                        &mut st,
+                        "capture_stopped",
+                        &format!("name={} result=failed: {e}", running.name),
+                    );
+                    Err((e, event))
+                }
             }
-            Err(e) => {
-                self.log(
-                    &mut st,
-                    "capture_stopped",
-                    &format!("name={} result=failed: {e}", running.name),
-                );
-                Err(e)
+        };
+        match outcome {
+            Ok((value, event)) => {
+                self.evaluate_event_playbooks(&event);
+                Ok(value)
+            }
+            Err((err, event)) => {
+                self.evaluate_event_playbooks(&event);
+                Err(err)
             }
         }
     }
 
     fn stream_toggle(&self, endpoint: Option<&str>) -> R<V> {
-        let mut st = self.lock();
-        if let Some(running) = st.stream.take() {
-            let summary = running.handle.stop()?;
-            self.log(&mut st,"stream_stopped",&format!("name={} frames={}",running.name,summary.frames));
-            return Ok(json!({"running":false,"frames":summary.frames,"output":summary.output.display().to_string()}));
-        }
-        let mut settings = st.settings.clone();
-        crate::screen_capture::settings::apply_studio(&mut settings,&st.limits)?;
-        crate::screen_capture::settings::apply_overrides(&mut settings);
-        if let Some(endpoint) = endpoint { settings.studio.stream_endpoint = endpoint.to_string(); }
-        if settings.studio.stream_endpoint.trim().is_empty() { return Err("Configure a stream endpoint before starting streaming".into()); }
-        crate::screen_capture::studio::stream::Endpoint::parse(&settings.studio.stream_endpoint)
-            .map_err(|_| "Invalid stream endpoint")?;
-        let name = format!("stream-{}",now_ms());
-        let dir = home().join("captures");
-        fs::create_dir_all(&dir).s()?;
-        let handle = capture_engine::start_capture_with_replay(EngineMode::Studio,&settings,&dir,&name,None,Some(st.control.clone()))?;
-        st.stream = Some(RunningCapture {handle,name:name.clone()});
-        self.log(&mut st,"stream_started",&format!("name={name}"));
-        Ok(json!({"running":true,"name":name}))
+        let (result, event) = {
+            let mut st = self.lock();
+            if let Some(running) = st.stream.take() {
+                let summary = running.handle.stop()?;
+                let event = self.log(
+                    &mut st,
+                    "stream_stopped",
+                    &format!("name={} frames={}", running.name, summary.frames),
+                );
+                (
+                    json!({"running":false,"frames":summary.frames,"output":summary.output.display().to_string()}),
+                    event,
+                )
+            } else {
+                let mut settings = st.settings.clone();
+                crate::screen_capture::settings::apply_studio(&mut settings, &st.limits)?;
+                crate::screen_capture::settings::apply_overrides(&mut settings);
+                if let Some(endpoint) = endpoint {
+                    settings.studio.stream_endpoint = endpoint.to_string();
+                }
+                if settings.studio.stream_endpoint.trim().is_empty() {
+                    return Err("Configure a stream endpoint before starting streaming".into());
+                }
+                crate::screen_capture::studio::stream::Endpoint::parse(
+                    &settings.studio.stream_endpoint,
+                )
+                .map_err(|_| "Invalid stream endpoint")?;
+                let name = format!("stream-{}", now_ms());
+                let dir = home().join("captures");
+                fs::create_dir_all(&dir).s()?;
+                let handle = capture_engine::start_capture_with_replay(
+                    EngineMode::Studio,
+                    &settings,
+                    &dir,
+                    &name,
+                    None,
+                    Some(st.control.clone()),
+                )?;
+                st.stream = Some(RunningCapture {
+                    handle,
+                    name: name.clone(),
+                });
+                let event = self.log(&mut st, "stream_started", &format!("name={name}"));
+                (json!({"running":true,"name":name}), event)
+            }
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
     }
 
     fn scene_switch(&self, target: &str) -> R<V> {
-        let mut st = self.lock();
-        let index = match target.parse::<usize>() {
-            Ok(i) if i < st.scenes.scenes.len() => i,
-            Ok(_) => {
-                return Err(format!("The scene set holds {} scenes", st.scenes.scenes.len()))
-            }
-            Err(_) => find_scene(&st.scenes, target)
-                .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
+        let (result, event) = {
+            let mut st = self.lock();
+            let index = match target.parse::<usize>() {
+                Ok(i) if i < st.scenes.scenes.len() => i,
+                Ok(_) => {
+                    return Err(format!("The scene set holds {} scenes", st.scenes.scenes.len()))
+                }
+                Err(_) => find_scene(&st.scenes, target)
+                    .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
+            };
+            st.scenes.active = index;
+            let name = st.scenes.scenes[index].name.clone();
+            st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(name.clone());
+            st.scenes.save()?;
+            let event = self.log(&mut st, "scene_switched", &format!("index={index} name={name}"));
+            (
+                json!({"active": index, "name": name, "count": st.scenes.scenes.len()}),
+                event,
+            )
         };
-        st.scenes.active = index;
-        let name = st.scenes.scenes[index].name.clone();
-        st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(name.clone());
-        st.scenes.save()?;
-        self.log(&mut st, "scene_switched", &format!("index={index} name={name}"));
-        Ok(json!({"active": index, "name": name, "count": st.scenes.scenes.len()}))
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
     }
 
     fn scene_new(&self, name: &str, width: Option<u64>, height: Option<u64>) -> R<V> {
-        let mut st = self.lock();
-        let name = sanitize_name(name)?;
-        let (width, height) = match (width, height) {
-            (Some(w), Some(h)) => (w, h),
-            (None, None) => {
-                let scene =
-                    st.scenes.active_scene().ok_or("The scene set holds no active scene")?;
-                (scene.width as u64, scene.height as u64)
+        let (result, event) = {
+            let mut st = self.lock();
+            let name = sanitize_name(name)?;
+            let (width, height) = match (width, height) {
+                (Some(w), Some(h)) => (w, h),
+                (None, None) => {
+                    let scene =
+                        st.scenes.active_scene().ok_or("The scene set holds no active scene")?;
+                    (scene.width as u64, scene.height as u64)
+                }
+                _ => return Err("Provide both a width and a height, or neither".into()),
+            };
+            if width == 0 || height == 0 || width > u32::MAX as u64 || height > u32::MAX as u64 {
+                return Err("The canvas extents must be positive and fit the scene format".into());
             }
-            _ => return Err("Provide both a width and a height, or neither".into()),
+            if width % 2 != 0 || height % 2 != 0 {
+                return Err("The canvas extents must be even".into());
+            }
+            if st.scenes.scenes.iter().any(|s| s.name == name) {
+                return Err(format!("The scene '{name}' already exists"));
+            }
+            let mut scene = Scene::new(&name, width as u32, height as u32);
+            scene.layers.push(Layer::full_canvas(
+                "Backdrop",
+                SourceSpec {
+                    kind: SourceKind::Color,
+                    id: "color".into(),
+                },
+                width as u32,
+                height as u32,
+            ));
+            scene.validate()?;
+            st.scenes.scenes.push(scene);
+            st.scenes.active = st.scenes.scenes.len() - 1;
+            st.scenes.save()?;
+            let event = self.log(
+                &mut st,
+                "scene_created",
+                &format!("name={name} {width}x{height}"),
+            );
+            (
+                json!({"active": st.scenes.active, "name": name, "width": width, "height": height}),
+                event,
+            )
         };
-        if width == 0 || height == 0 || width > u32::MAX as u64 || height > u32::MAX as u64 {
-            return Err("The canvas extents must be positive and fit the scene format".into());
-        }
-        if width % 2 != 0 || height % 2 != 0 {
-            return Err("The canvas extents must be even".into());
-        }
-        if st.scenes.scenes.iter().any(|s| s.name == name) {
-            return Err(format!("The scene '{name}' already exists"));
-        }
-        let mut scene = Scene::new(&name, width as u32, height as u32);
-        scene.layers.push(Layer::full_canvas(
-            "Backdrop",
-            SourceSpec {
-                kind: SourceKind::Color,
-                id: "color".into(),
-            },
-            width as u32,
-            height as u32,
-        ));
-        scene.validate()?;
-        st.scenes.scenes.push(scene);
-        st.scenes.active = st.scenes.scenes.len() - 1;
-        st.scenes.save()?;
-        self.log(
-            &mut st,
-            "scene_created",
-            &format!("name={name} {width}x{height}"),
-        );
-        Ok(json!({"active": st.scenes.active, "name": name, "width": width, "height": height}))
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
     }
 
     fn source_switch(
@@ -700,94 +1219,106 @@ impl Studio {
                 "The source kind '{kind}' is not one of screen, window, camera, microphone, media, srt, sdi or color"
             )
         })?;
-        let mut st = self.lock();
-        let index = match scene {
-            Some(target) => find_scene(&st.scenes, target)
-                .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
-            None => st.scenes.active,
-        };
-        let id = match (kind, id) {
-            (SourceKind::MediaFile, Some(path)) if Path::new(path).is_file() => path.to_string(),
-            (SourceKind::MediaFile, Some(_)) => return Err("Media source needs an existing file path".into()),
-            (SourceKind::Srt, Some(endpoint)) => {
-                if !matches!(crate::screen_capture::studio::stream::Endpoint::parse(endpoint)?, crate::screen_capture::studio::stream::Endpoint::Srt { .. }) {
-                    return Err("SRT source needs an srt endpoint".into());
+        let (result, event) = {
+            let mut st = self.lock();
+            let index = match scene {
+                Some(target) => find_scene(&st.scenes, target)
+                    .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
+                None => st.scenes.active,
+            };
+            let id = match (kind, id) {
+                (SourceKind::MediaFile, Some(path)) if Path::new(path).is_file() => path.to_string(),
+                (SourceKind::MediaFile, Some(_)) => return Err("Media source needs an existing file path".into()),
+                (SourceKind::Srt, Some(endpoint)) => {
+                    if !matches!(crate::screen_capture::studio::stream::Endpoint::parse(endpoint)?, crate::screen_capture::studio::stream::Endpoint::Srt { .. }) {
+                        return Err("SRT source needs an srt endpoint".into());
+                    }
+                    endpoint.to_string()
                 }
-                endpoint.to_string()
+                (SourceKind::Srt, None) => return Err("SRT source needs an endpoint".into()),
+                (_, Some(id)) => sanitize_name(id)?,
+                (_, None) => kind.name().to_string(),
+            };
+            let layer_name = match layer_name {
+                Some(name) => sanitize_name(name)?,
+                None => kind.name().to_string(),
+            };
+            let canvas = (st.scenes.scenes[index].width, st.scenes.scenes[index].height);
+            let scene_name = st.scenes.scenes[index].name.clone();
+            st.scenes.scenes[index].layers.push(Layer::full_canvas(
+                &layer_name,
+                SourceSpec {
+                    kind,
+                    id: id.clone(),
+                },
+                canvas.0,
+                canvas.1,
+            ));
+            st.scenes.save()?;
+            if index == st.scenes.active {
+                st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
             }
-            (SourceKind::Srt, None) => return Err("SRT source needs an endpoint".into()),
-            (_, Some(id)) => sanitize_name(id)?,
-            (_, None) => kind.name().to_string(),
+            let event = self.log(
+                &mut st,
+                "source_switched",
+                &format!(
+                    "scene={scene_name} kind={} id={id} layer={layer_name}",
+                    kind.name()
+                ),
+            );
+            let layers: Vec<V> = st.scenes.scenes[index]
+                .layers
+                .iter()
+                .map(|layer| {
+                    json!({"name": layer.name, "source": layer.source.id, "kind": layer.source.kind.name()})
+                })
+                .collect();
+            (json!({"scene": scene_name, "layers": layers}), event)
         };
-        let layer_name = match layer_name {
-            Some(name) => sanitize_name(name)?,
-            None => kind.name().to_string(),
-        };
-        let canvas = (st.scenes.scenes[index].width, st.scenes.scenes[index].height);
-        let scene_name = st.scenes.scenes[index].name.clone();
-        st.scenes.scenes[index].layers.push(Layer::full_canvas(
-            &layer_name,
-            SourceSpec {
-                kind,
-                id: id.clone(),
-            },
-            canvas.0,
-            canvas.1,
-        ));
-        st.scenes.save()?;
-        if index == st.scenes.active {
-            st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
-        }
-        self.log(
-            &mut st,
-            "source_switched",
-            &format!(
-                "scene={scene_name} kind={} id={id} layer={layer_name}",
-                kind.name()
-            ),
-        );
-        let layers: Vec<V> = st.scenes.scenes[index]
-            .layers
-            .iter()
-            .map(|layer| {
-                json!({"name": layer.name, "source": layer.source.id, "kind": layer.source.kind.name()})
-            })
-            .collect();
-        Ok(json!({"scene": scene_name, "layers": layers}))
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
     }
 
     fn audio_mute(&self, track: u64, mute: Option<bool>) -> R<V> {
-        let mut st = self.lock();
-        let state = audio_track(&mut st, track)?;
-        state.muted = mute.unwrap_or(true);
-        let (muted, gain_db) = (state.muted, state.gain_db);
-        st.control.lock().unwrap_or_else(|p| p.into_inner()).tracks.insert(track, (muted, gain_db));
-        self.log(
-            &mut st,
-            "audio_track_changed",
-            &format!("track={track} muted={muted} gain_db={gain_db}"),
-        );
-        Ok(json!({"track": track, "muted": muted, "gain_db": gain_db}))
+        let (result, event) = {
+            let mut st = self.lock();
+            let state = audio_track(&mut st, track)?;
+            state.muted = mute.unwrap_or(true);
+            let (muted, gain_db) = (state.muted, state.gain_db);
+            st.control.lock().unwrap_or_else(|p| p.into_inner()).tracks.insert(track, (muted, gain_db));
+            let event = self.log(
+                &mut st,
+                "audio_track_changed",
+                &format!("track={track} muted={muted} gain_db={gain_db}"),
+            );
+            (json!({"track": track, "muted": muted, "gain_db": gain_db}), event)
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
     }
 
     fn audio_gain(&self, track: u64, gain_db: f64) -> R<V> {
         if !gain_db.is_finite() {
             return Err("The track gain must be a finite number of decibels".into());
         }
-        let mut st = self.lock();
-        let defaults = st.limits.get_text("studio_audio_mixer").map_err(|e| e.to_string())?;
-        let options = serde_json::from_str(&defaults).map_err(|e| format!("studio.json: studio_audio_mixer: {e}"))?;
-        crate::sound::check_gain(&options, gain_db)?;
-        let state = audio_track(&mut st, track)?;
-        state.gain_db = gain_db;
-        let (muted, gain_db) = (state.muted, state.gain_db);
-        st.control.lock().unwrap_or_else(|p| p.into_inner()).tracks.insert(track, (muted, gain_db));
-        self.log(
-            &mut st,
-            "audio_track_changed",
-            &format!("track={track} muted={muted} gain_db={gain_db}"),
-        );
-        Ok(json!({"track": track, "muted": muted, "gain_db": gain_db}))
+        let (result, event) = {
+            let mut st = self.lock();
+            let defaults = st.limits.get_text("studio_audio_mixer").map_err(|e| e.to_string())?;
+            let options = serde_json::from_str(&defaults).map_err(|e| format!("studio.json: studio_audio_mixer: {e}"))?;
+            crate::sound::check_gain(&options, gain_db)?;
+            let state = audio_track(&mut st, track)?;
+            state.gain_db = gain_db;
+            let (muted, gain_db) = (state.muted, state.gain_db);
+            st.control.lock().unwrap_or_else(|p| p.into_inner()).tracks.insert(track, (muted, gain_db));
+            let event = self.log(
+                &mut st,
+                "audio_track_changed",
+                &format!("track={track} muted={muted} gain_db={gain_db}"),
+            );
+            (json!({"track": track, "muted": muted, "gain_db": gain_db}), event)
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
     }
 
     fn encode_profile_select(&self, codec: &str, preference: Option<&str>) -> R<V> {
@@ -795,26 +1326,30 @@ impl Studio {
         if !CODECS.contains(&codec.as_str()) {
             return Err(format!("The codec '{codec}' is not one of h264, hevc or av1"));
         }
-        let mut st = self.lock();
-        let preference = match preference.unwrap_or(st.profile.preference.as_str()) {
-            p @ ("auto" | "software" | "hardware") => p.to_string(),
-            other => {
-                return Err(format!(
-                    "The encoder preference '{other}' is not one of auto, software or hardware"
-                ))
-            }
+        let (result, event) = {
+            let mut st = self.lock();
+            let preference = match preference.unwrap_or(st.profile.preference.as_str()) {
+                p @ ("auto" | "software" | "hardware") => p.to_string(),
+                other => {
+                    return Err(format!(
+                        "The encoder preference '{other}' is not one of auto, software or hardware"
+                    ))
+                }
+            };
+            st.profile = EncodeProfile {
+                codec: codec.clone(),
+                preference: preference.clone(),
+            };
+            save_profile(&st.profile)?;
+            let event = self.log(
+                &mut st,
+                "encode_profile_selected",
+                &format!("codec={codec} preference={preference}"),
+            );
+            (json!({"codec": codec, "preference": preference}), event)
         };
-        st.profile = EncodeProfile {
-            codec: codec.clone(),
-            preference: preference.clone(),
-        };
-        save_profile(&st.profile)?;
-        self.log(
-            &mut st,
-            "encode_profile_selected",
-            &format!("codec={codec} preference={preference}"),
-        );
-        Ok(json!({"codec": codec, "preference": preference}))
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
     }
 
     fn replay_save(
@@ -882,7 +1417,9 @@ impl Studio {
             let (audio_packets,encoded_bytes)=write_wave_movie(&path,&track,canvas,st.settings.studio.audio_bitrate_kbps)?;
             let measured_canvas=canvas.unwrap_or((64,64));
             let receipt=json!({"format":"mp4","saved":path.display().to_string(),"requested_duration_seconds":duration_seconds,"canvas_width":measured_canvas.0,"canvas_height":measured_canvas.1,"retention_grown":grown,"audio_encoding":"aac","audio_sample_rate":48_000,"audio_channels":track.channels,"duration_ms":(track.frames() as u128 * 1000 / track.sample_rate as u128) as u64,"packet_count":audio_packets+1,"byte_count":encoded_bytes,"video_packet_count":1,"audio_packet_count":audio_packets});
-            self.log(&mut st, "replay_saved", &format!("path={} frames={}",path.display(),track.frames()));
+            let event = self.log(&mut st, "replay_saved", &format!("path={} frames={}",path.display(),track.frames()));
+            drop(st);
+            self.evaluate_event_playbooks(&event);
             return Ok(receipt);
         }
         // Saving snapshots the ring so an output failure cannot destroy a live replay.
@@ -971,13 +1508,16 @@ impl Studio {
             receipt["byte_count"],
             clip.duration_ms
         );
-        self.log(&mut st, "replay_saved", &detail);
+        let event = self.log(&mut st, "replay_saved", &detail);
+        drop(st);
+        self.evaluate_event_playbooks(&event);
         Ok(receipt)
     }
 
     fn export(&self) -> R<V> {
         let bundle = {
             let st = self.lock();
+            let dir = playbook_dir_for(&st.limits);
             json!({
                 "format": "studio-export 1",
                 "scenes": scenes_json(&st.scenes),
@@ -987,7 +1527,7 @@ impl Studio {
                 "track_overrides": st.audio.iter().map(|(track,s)|json!({"track":track,"muted":s.muted,"gain_db":s.gain_db})).collect::<Vec<_>>(),
                 "encoder": {"codec": st.profile.codec, "preference": st.profile.preference},
                 "replay": replay_json(&st),
-                "playbooks": playbooks_json(st.limits.get_int("studio.playbook_listing").unwrap() as usize),
+                "playbooks": playbooks_json(&dir, st.limits.get_int("studio.playbook_listing").unwrap() as usize),
             })
         };
         let text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
@@ -996,48 +1536,106 @@ impl Studio {
         let path = dir.join(format!("studio-export-{}.json", now_ms()));
         fs::write(&path, &text).s()?;
         let sha = format!("{:x}", Sha256::digest(text.as_bytes()));
-        {
+        let event = {
             let mut st = self.lock();
             self.log(
                 &mut st,
                 "studio_exported",
                 &format!("path={} sha256={sha}", path.display()),
-            );
-        }
+            )
+        };
+        self.evaluate_event_playbooks(&event);
         Ok(json!({"exported": path.display().to_string(), "sha256": sha, "bytes": text.len()}))
     }
 
-    fn run_playbook(&self, name: &str) -> R<V> {
-        let settings = self.lock().limits.get_text("capture_playbooks").map_err(|e| e.to_string())?;
-        let options = serde_json::from_str(&settings).map_err(|e| format!("studio.json: capture_playbooks: {e}"))?;
-        let limits = crate::engine_cli::playbook_limits(&options)?;
-        capture_playbooks::with_limits(&limits, || self.execute_playbook(name))
+    fn playbook_list(&self) -> R<V> {
+        let (dir, listing, limits) = {
+            let st = self.lock();
+            let settings = st
+                .limits
+                .get_text("capture_playbooks")
+                .map_err(|e| e.to_string())?;
+            let options = serde_json::from_str(&settings)
+                .map_err(|e| format!("studio.json: capture_playbooks: {e}"))?;
+            let limits = crate::engine_cli::playbook_limits(&options)?;
+            (
+                playbook_dir_for(&st.limits),
+                st.limits.get_int("studio.playbook_listing").unwrap() as usize,
+                limits,
+            )
+        };
+        let playbooks = playbooks_detailed_json(&dir, listing, &limits);
+        Ok(json!({
+            "directory": dir.display().to_string(),
+            "count": playbooks.len(),
+            "playbooks": playbooks,
+        }))
     }
 
-    fn execute_playbook(&self, name: &str) -> R<V> {
-        let stem = name.strip_suffix(".md").unwrap_or(name);
-        let stem = sanitize_name(stem)?;
-        let path = playbook_dir().join(format!("{stem}.md"));
+    fn run_playbook(&self, name: &str) -> R<V> {
+        self.run_playbook_with_vars(name, &[], false)
+    }
+
+    fn run_playbook_with_vars(
+        &self,
+        name: &str,
+        extra_vars: &[(String, String)],
+        allow_path: bool,
+    ) -> R<V> {
+        let settings = self
+            .lock()
+            .limits
+            .get_text("capture_playbooks")
+            .map_err(|e| e.to_string())?;
+        let options = serde_json::from_str(&settings)
+            .map_err(|e| format!("studio.json: capture_playbooks: {e}"))?;
+        let limits = crate::engine_cli::playbook_limits(&options)?;
+        capture_playbooks::with_limits(&limits, || {
+            self.execute_playbook(name, extra_vars, allow_path)
+        })
+    }
+
+    fn execute_playbook(
+        &self,
+        name: &str,
+        extra_vars: &[(String, String)],
+        allow_path: bool,
+    ) -> R<V> {
+        let (stem, path) = if allow_path && Path::new(name).is_file() {
+            let p = PathBuf::from(name);
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("playbook")
+                .to_owned();
+            (stem, p)
+        } else {
+            let stem = name.strip_suffix(".md").unwrap_or(name);
+            let stem = sanitize_name(stem)?;
+            let dir = {
+                let st = self.lock();
+                playbook_dir_for(&st.limits)
+            };
+            (stem.clone(), dir.join(format!("{stem}.md")))
+        };
         let text = fs::read_to_string(&path)
             .map_err(|e| format!("The playbook '{stem}' was not found: {e}"))?;
         let playbook = Playbook::parse(&text).map_err(|e| e.to_string())?;
-        let (scene, running, codec) = {
-            let st = self.lock();
-            (
-                st.scenes
-                    .active_scene()
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default(),
-                st.capture.is_some(),
-                st.profile.codec.clone(),
-            )
-        };
-        let mut variables = VariableTable::new();
-        let _ = variables.insert("scene", PlaybookValue::Str(scene));
-        let _ = variables.insert("capture.running", PlaybookValue::Bool(running));
-        let _ = variables.insert("encoder.codec", PlaybookValue::Str(codec));
-        let report = capture_playbooks::run(&playbook, &variables, self)
-            .map_err(|e| e.to_string())?;
+        let mut variables = self.runtime_variables(None);
+        for (k, v) in extra_vars {
+            let val = if v == "true" {
+                PlaybookValue::Bool(true)
+            } else if v == "false" {
+                PlaybookValue::Bool(false)
+            } else if let Ok(n) = v.parse::<f64>() {
+                PlaybookValue::Num(n)
+            } else {
+                PlaybookValue::Str(v.clone())
+            };
+            variables.insert(k, val).map_err(|e| e.to_string())?;
+        }
+        let report =
+            capture_playbooks::run(&playbook, &variables, self).map_err(|e| e.to_string())?;
         let value = json!({
             "playbook": report.playbook,
             "triggers_fired": report.triggers_fired,
@@ -1060,8 +1658,370 @@ impl Studio {
         Ok(value)
     }
 
+    fn execute_expanded_action(
+        &self,
+        operation: crate::hotkey_macros::ExpandedAction,
+        context: &V,
+    ) -> R<V> {
+        use crate::hotkey_macros::ExpandedAction as Operation;
+        match operation {
+            Operation::SwitchScene { scene } => self.scene_switch(&scene),
+            Operation::ToggleSourceMute => {
+                let muted = self.lock().audio.get(&1).is_some_and(|track| track.muted);
+                self.audio_mute(1, Some(!muted))
+            }
+            Operation::FlushReplayBuffer => self.replay_save(
+                context["duration_seconds"].as_u64().unwrap_or(30),
+                None,
+                None,
+                context["name"].as_str(),
+                context["source_wav"].as_str(),
+            ),
+            Operation::ToggleRecording => {
+                if self.lock().capture.is_some() {
+                    self.capture_stop()
+                } else {
+                    self.capture_start(context["name"].as_str(), context["scene"].as_str())
+                }
+            }
+            Operation::ToggleStreaming => self.stream_toggle(context["endpoint"].as_str()),
+        }
+    }
+
+    fn load_hotkey_profile(&self, args: &V) -> R<V> {
+        use crate::hotkey_macros::{Engine, Profile, FORMAT_MARKER};
+        let (profile, source_path) = if let Some(path_str) = args["path"].as_str().filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(path_str);
+            (Profile::load(&p)?, Some(p))
+        } else if let Some(doc) = args.get("profile").filter(|v| v.is_object()) {
+            (Profile::from_json(doc)?, None)
+        } else if args.get("format").is_some()
+            || args.get("bindings").is_some()
+            || args.get("macros").is_some()
+            || args.get("rules").is_some()
+        {
+            let mut doc = args.clone();
+            if doc.get("format").is_none() {
+                doc["format"] = json!(FORMAT_MARKER);
+            }
+            if doc.get("bindings").is_none() {
+                doc["bindings"] = json!([]);
+            }
+            if doc.get("macros").is_none() {
+                doc["macros"] = json!([]);
+            }
+            if doc.get("rules").is_none() {
+                doc["rules"] = json!([]);
+            }
+            (Profile::from_json(&doc)?, None)
+        } else {
+            let default_path = {
+                let st = self.lock();
+                default_hotkey_profile_path(&st.limits)
+            };
+            (Profile::load(&default_path)?, Some(default_path))
+        };
+        if let Some(save_str) = args["save_path"].as_str().filter(|s| !s.is_empty()) {
+            let dest = Path::new(save_str);
+            if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).s()?;
+            }
+            profile.save(dest)?;
+        }
+        let engine = Engine::new(profile.clone())?;
+        let summary = json!({
+            "loaded": true,
+            "format": FORMAT_MARKER,
+            "path": source_path.as_ref().map(|p| p.display().to_string()),
+            "bindings_count": profile.bindings.len(),
+            "macros_count": profile.macros.len(),
+            "rules_count": profile.rules.len(),
+            "profile": profile.to_json(),
+        });
+        let event = {
+            let mut st = self.lock();
+            let auto_rules = st.limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
+            sync_auto_switcher(&st.control, Some(&engine), auto_rules);
+            st.hotkeys = Some(engine);
+            st.hotkey_profile_path = source_path;
+            self.log(
+                &mut st,
+                "hotkey_profile_loaded",
+                &format!(
+                    "bindings={} macros={} rules={}",
+                    profile.bindings.len(),
+                    profile.macros.len(),
+                    profile.rules.len()
+                ),
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(summary)
+    }
+
+    fn run_macro(&self, name: &str, profile_path: Option<&Path>, context: &V) -> R<V> {
+        use crate::hotkey_macros::{Engine, ExpandedAction, Profile};
+        let profile = if let Some(path) = profile_path {
+            Profile::load(path)?
+        } else if let Some(inline) = context.get("profile").filter(|v| v.is_object()) {
+            Profile::from_json(inline)?
+        } else {
+            let loaded = {
+                let st = self.lock();
+                st.hotkeys.as_ref().map(|e| e.profile().clone())
+            };
+            match loaded {
+                Some(p) => p,
+                None => {
+                    let default_path = {
+                        let st = self.lock();
+                        default_hotkey_profile_path(&st.limits)
+                    };
+                    if default_path.is_file() {
+                        Profile::load(&default_path)?
+                    } else {
+                        return Err(
+                            "No hotkey profile is loaded; load one with hotkey_profile_load or pass profile"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        };
+        let engine = Engine::new(profile)?;
+        let mut results = Vec::new();
+        let mut failure = None;
+        let stopped = std::cell::Cell::new(false);
+        engine.run_macro(
+            name,
+            &mut |operation| {
+                if !stopped.get() {
+                    match ExpandedAction::try_from(operation)
+                        .and_then(|op| self.execute_expanded_action(op, context))
+                    {
+                        Ok(result) => results.push(result),
+                        Err(error) => {
+                            stopped.set(true);
+                            failure = Some(error);
+                        }
+                    }
+                }
+            },
+            &mut |delay| {
+                if !stopped.get() {
+                    thread::sleep(Duration::from_millis(delay));
+                }
+            },
+        )?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let event = {
+            let mut st = self.lock();
+            self.log(
+                &mut st,
+                "macro_ran",
+                &format!("name={name} actions={}", results.len()),
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(json!({
+            "macro": name,
+            "actions_run": results.len(),
+            "results": results,
+        }))
+    }
+
+    fn dispatch_key_event(&self, event: &crate::hotkey_macros::KeyEvent, context: &V) -> R<V> {
+        use crate::hotkey_macros::{Engine, ExpandedAction};
+        let (enabled, profile) = {
+            let st = self.lock();
+            let enabled = st.limits.get_bool("hotkeys.enabled").unwrap_or(true);
+            (enabled, st.hotkeys.as_ref().map(|e| e.profile().clone()))
+        };
+        if !enabled {
+            return Ok(json!({"matched": false, "enabled": false, "actions_run": 0, "results": []}));
+        }
+        let Some(profile) = profile else {
+            return Ok(json!({"matched": false, "actions_run": 0, "results": []}));
+        };
+        let engine = Engine::new(profile)?;
+        let mut results = Vec::new();
+        let mut failure = None;
+        let stopped = std::cell::Cell::new(false);
+        let hit = engine.dispatch(
+            event,
+            &mut |operation| {
+                if !stopped.get() {
+                    match ExpandedAction::try_from(operation)
+                        .and_then(|op| self.execute_expanded_action(op, context))
+                    {
+                        Ok(result) => results.push(result),
+                        Err(error) => {
+                            stopped.set(true);
+                            failure = Some(error);
+                        }
+                    }
+                }
+            },
+            &mut |delay| {
+                if !stopped.get() {
+                    thread::sleep(Duration::from_millis(delay));
+                }
+            },
+        )?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if let Some(hit) = hit {
+            let ev = {
+                let mut st = self.lock();
+                self.log(
+                    &mut st,
+                    "hotkey_dispatched",
+                    &format!("stroke={} actions={}", hit.stroke, results.len()),
+                )
+            };
+            self.evaluate_event_playbooks(&ev);
+            return Ok(json!({
+                "matched": true,
+                "stroke": hit.stroke.to_string(),
+                "actions_run": results.len(),
+                "results": results,
+            }));
+        }
+        Ok(json!({"matched": false, "actions_run": 0, "results": []}))
+    }
+
+    fn observe_scene(&self, args: &V) -> R<V> {
+        use crate::hotkey_macros::SceneObservation;
+        use crate::screen_capture::analysis::{FrameAnalysis, VisualKind, AUDIO_GATE_DBFS_TENTHS};
+        use crate::screen_capture::studio::recorder::LiveCaptureMetrics;
+
+        let now = args["now_ms"].as_u64().unwrap_or_else(now_ms);
+        let idle_ms = args["idle_ms"].as_u64().unwrap_or(0);
+        let time_of_day_ms = args["time_of_day_ms"]
+            .as_u64()
+            .unwrap_or_else(|| now % 86_400_000);
+        let window_title = args["window_title"].as_str().unwrap_or("").to_owned();
+        let window_process = args["window_process"].as_str().unwrap_or("").to_owned();
+
+        let metrics = if args.get("mean_luma").is_some()
+            || args.get("motion_energy").is_some()
+            || args.get("audio_rms_dbfs_tenths").is_some()
+            || args.get("visual").is_some()
+        {
+            let rms_tenths = args["audio_rms_dbfs_tenths"]
+                .as_i64()
+                .map(|v| v as i32)
+                .unwrap_or_else(|| {
+                    let level = args["audio_level"].as_f64().unwrap_or(0.0);
+                    if level <= 0.0 {
+                        -2000
+                    } else {
+                        (200.0 * level.clamp(0.0, 1.0).log10()) as i32
+                    }
+                });
+            let visual = match args["visual"].as_str().unwrap_or("active_video") {
+                "black" => VisualKind::Black,
+                "static" => VisualKind::Static,
+                "scrolling_credits" => VisualKind::ScrollingCredits,
+                "commercial_ad" => VisualKind::CommercialAd,
+                _ => VisualKind::ActiveVideo,
+            };
+            let analysis = FrameAnalysis {
+                visual,
+                mean_luma: args["mean_luma"].as_u64().unwrap_or(0).min(255) as u8,
+                motion_energy: args["motion_energy"].as_u64().unwrap_or(0) as u32,
+                chroma_saturation: args["chroma_saturation"].as_u64().unwrap_or(0) as u32,
+                dark_pct: args["dark_pct"].as_u64().unwrap_or(0) as u32,
+                bright_pct: args["bright_pct"].as_u64().unwrap_or(0) as u32,
+                audio_active: args["audio_active"]
+                    .as_bool()
+                    .unwrap_or(rms_tenths > AUDIO_GATE_DBFS_TENTHS),
+                audio_rms_dbfs_tenths: rms_tenths,
+            };
+            Some(LiveCaptureMetrics::from_analysis(now, &analysis, idle_ms))
+        } else {
+            None
+        };
+
+        let obs = if let Some(ref m) = metrics {
+            let mut obs = m.to_observation(&window_title, &window_process, time_of_day_ms);
+            if let Some(level) = args["audio_level"].as_f64() {
+                obs.audio_level = level;
+            }
+            obs
+        } else {
+            SceneObservation {
+                now_ms: now,
+                window_title: window_title.clone(),
+                window_process: window_process.clone(),
+                audio_level: args["audio_level"].as_f64().unwrap_or(0.0),
+                idle_ms,
+                time_of_day_ms,
+            }
+        };
+
+        let switch = {
+            let mut st = self.lock();
+            if let Some(ref m) = metrics {
+                let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+                ctrl.latest_metrics = Some(m.clone());
+                if !window_title.is_empty() {
+                    ctrl.window_title = window_title.clone();
+                }
+                if !window_process.is_empty() {
+                    ctrl.window_process = window_process.clone();
+                }
+            }
+            let auto_rules = st.limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
+            if auto_rules {
+                st.hotkeys.as_mut().and_then(|engine| engine.evaluate(&obs))
+            } else {
+                None
+            }
+        };
+
+        let obs_json = json!({
+            "now_ms": obs.now_ms,
+            "window_title": obs.window_title,
+            "window_process": obs.window_process,
+            "audio_level": obs.audio_level,
+            "idle_ms": obs.idle_ms,
+            "time_of_day_ms": obs.time_of_day_ms,
+        });
+
+        if let Some(sw) = switch {
+            let ev = {
+                let mut st = self.lock();
+                self.log(
+                    &mut st,
+                    "scene_rule_triggered",
+                    &format!("rule={} scene={}", sw.rule_id, sw.scene),
+                )
+            };
+            self.evaluate_event_playbooks(&ev);
+            let scene_result = self.scene_switch(&sw.scene);
+            return Ok(json!({
+                "switched": true,
+                "rule_id": sw.rule_id,
+                "scene": sw.scene,
+                "scene_applied": scene_result.is_ok(),
+                "scene_result": scene_result.ok(),
+                "observation": obs_json,
+            }));
+        }
+
+        Ok(json!({
+            "switched": false,
+            "observation": obs_json,
+        }))
+    }
+
     fn events(&self) -> V {
         if let Err(error) = self.refresh_settings() { return json!({"error": error}); }
+        self.sync_capture_switches();
         let st = self.lock();
         json!({
             "events": st.events.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
@@ -1071,6 +2031,7 @@ impl Studio {
     }
 
     fn events_after(&self, after: Option<u64>, limit: Option<u64>) -> R<V> {
+        self.sync_capture_switches();
         let st = self.lock();
         let after = after.unwrap_or(0);
         let limit = limit.and_then(|n| usize::try_from(n).ok()).unwrap_or(st.events.len());
@@ -1185,6 +2146,26 @@ impl State {
         thread::spawn(move || {
             let _ = result.send(shared.dispatch(&name, &input));
         });
+    }
+    pub(crate) fn dispatch_hotkey_event(&self, event: &crate::hotkey_macros::KeyEvent) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.dispatch_key_event(event, &json!({}))
+    }
+    pub(crate) fn list_studio_playbooks(&self) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.playbook_list()
+    }
+    pub(crate) fn run_studio_playbook(&self, name: &str) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.run_playbook(name)
+    }
+    pub(crate) fn load_studio_hotkey_profile(&self, args: &V) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.load_hotkey_profile(args)
+    }
+    pub(crate) fn run_studio_macro(&self, name: &str, profile: Option<&Path>) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.run_macro(name, profile, &json!({}))
     }
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
     /// Uses the same setup as --serve; dropping the returned state stops the server.
@@ -1459,6 +2440,13 @@ impl App for Desktop {
  tool("replay_save","Save retained media as a clip. source_wav reads and packs a wave file when supplied; an empty replay cannot be saved. Width and height describe the clip canvas.","duration_seconds:n width?:n height?:n name? source_wav?"),
  tool("studio_export","Write the studio configuration - scenes, mixer, profile, ring and playbook list - to a file.",""),
  tool("playbook_run","Run a capture playbook by file name from the playbooks folder.","name"),
+ tool("playbook_list","List capture playbooks from the playbooks folder with parsed titles and trigger counts.",""),
+ tool("hotkey_profile_load","Load, validate and activate a hotkey, macro and scene-rule profile.","path? profile? save_path?"),
+ tool("macro_run","Run a named macro through the live studio command router.","name profile? scene? track?:n mute?:b duration_seconds?:n endpoint?"),
+ tool("scene_observe","Feed a scene observation or capture analysis sample into automatic scene rules.","now_ms?:n window_title? window_process? audio_level?:f audio_rms_dbfs_tenths?:n idle_ms?:n time_of_day_ms?:n mean_luma?:n motion_energy?:n visual?"),
+ tool("organizer_scan","Scan a directory with configured media extensions and content signature probing, saving a media-catalog.","directory extensions? catalog_path? probe_content?:b"),
+ tool("organizer_organize","Organize a media directory using auto-tagging, canonical names, signature probing, catalog persistence and duplicate ranking.","directory extensions? catalog_path? probe_content?:b apply?:b"),
+ tool("organizer_ingest","Evaluate watch-folder file stability using IngestScheduler.","directory extensions? poll_seconds?:n stability_seconds?:n elapsed_seconds?:n probe_content?:b"),
  tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
  tool("accelerator.select","Select an accelerator and processing budget.","accelerator:auto|npu|gpu|cpu|dsp tile?:n halo?:n budget_ms?:f"),
@@ -1467,6 +2455,18 @@ impl App for Desktop {
  ];
         let choices = V::Array(device_ids());
         for entry in &mut tools {
+            if entry["name"] == "scene_observe" {
+                let props = &mut entry["inputSchema"]["properties"];
+                props["audio_rms_dbfs_tenths"] = json!({"type":"integer"});
+                props["audio_level"] = json!({"type":"number"});
+                props["audio_active"] = json!({"type":"boolean"});
+                props["chroma_saturation"] = json!({"type":"integer","minimum":0});
+                props["dark_pct"] = json!({"type":"integer","minimum":0});
+                props["bright_pct"] = json!({"type":"integer","minimum":0});
+            }
+            if entry["name"] == "hotkey_profile_load" {
+                entry["inputSchema"]["properties"]["profile"] = json!({"type":["object","string"]});
+            }
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
                 device["enum"] = choices.clone();
                 entry["inputSchema"]["properties"]["engine"]["enum"] = if entry["name"] == "request_upscale" {
@@ -1523,21 +2523,7 @@ impl App for Desktop {
                 return crate::engine_cli::operation(k, &input);
             }
             let actions = crate::dispatch_shortcut(x, |operation| {
-                use crate::hotkey_macros::ExpandedAction as Operation;
-                match operation {
-                    Operation::SwitchScene { scene } => self.studio.scene_switch(&scene),
-                    Operation::ToggleSourceMute => {
-                        let muted = self.studio.lock().audio.get(&1).is_some_and(|track| track.muted);
-                        self.studio.audio_mute(1, Some(!muted))
-                    }
-                    Operation::FlushReplayBuffer => self.studio.replay_save(
-                        x["duration_seconds"].as_u64().unwrap_or(30), None, None, x["name"].as_str(), None),
-                    Operation::ToggleRecording => {
-                        if self.studio.lock().capture.is_some() { self.studio.capture_stop() }
-                        else { self.studio.capture_start(x["name"].as_str(), x["scene"].as_str()) }
-                    }
-                    Operation::ToggleStreaming => self.studio.stream_toggle(x["endpoint"].as_str()),
-                }
+                self.studio.execute_expanded_action(operation, x)
             })?;
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
@@ -1550,7 +2536,25 @@ impl App for Desktop {
             };
             return crate::engine_cli::operation(k, &input);
         }
-        if k.starts_with("studio_") || matches!(k, "capture_start" | "capture_stop" | "scene_switch" | "scene_new" | "source_switch" | "audio_mute" | "audio_gain" | "encode_profile" | "replay_save" | "playbook_run") {
+        if k.starts_with("studio_")
+            || matches!(
+                k,
+                "capture_start"
+                    | "capture_stop"
+                    | "scene_switch"
+                    | "scene_new"
+                    | "source_switch"
+                    | "audio_mute"
+                    | "audio_gain"
+                    | "encode_profile"
+                    | "replay_save"
+                    | "playbook_run"
+                    | "playbook_list"
+                    | "hotkey_profile_load"
+                    | "macro_run"
+                    | "scene_observe"
+            )
+        {
             self.studio.refresh_settings()?;
         }
         let mut c = self
@@ -1736,10 +2740,89 @@ impl App for Desktop {
             ),
             "studio_export" => self.studio.export(),
             "playbook_run" => self.studio.run_playbook(field(x, "name")?),
+            "playbook_list" => self.studio.playbook_list(),
+            "hotkey_profile_load" => self.studio.load_hotkey_profile(x),
+            "macro_run" => self.studio.run_macro(
+                field(x, "name")?,
+                x["profile"].as_str().filter(|s| !s.is_empty()).map(Path::new),
+                x,
+            ),
+            "scene_observe" => self.studio.observe_scene(x),
+            "organizer_scan" => {
+                let dir = Path::new(field(x, "directory")?);
+                let exts = x["extensions"]
+                    .as_str()
+                    .map(crate::media_organizer::parse_extensions);
+                let catalog = x["catalog_path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(Path::new);
+                crate::library::organizer_catalog_scan(
+                    dir,
+                    exts.as_deref(),
+                    catalog,
+                    x["probe_content"].as_bool(),
+                )
+            }
+            "organizer_organize" => {
+                let dir = Path::new(field(x, "directory")?);
+                let exts = x["extensions"]
+                    .as_str()
+                    .map(crate::media_organizer::parse_extensions);
+                let catalog = x["catalog_path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(Path::new);
+                crate::library::organizer_organize_dir(
+                    dir,
+                    exts.as_deref(),
+                    catalog,
+                    x["probe_content"].as_bool(),
+                    x["apply"].as_bool().unwrap_or(false),
+                )
+            }
+            "organizer_ingest" => {
+                let dir = Path::new(field(x, "directory")?);
+                let exts = x["extensions"]
+                    .as_str()
+                    .map(crate::media_organizer::parse_extensions);
+                crate::library::organizer_ingest_check(
+                    dir,
+                    exts.as_deref(),
+                    x["poll_seconds"].as_u64(),
+                    x["stability_seconds"].as_u64(),
+                    x["probe_content"].as_bool(),
+                    x["elapsed_seconds"].as_u64(),
+                )
+            }
             "studio_events" => self.studio.events_after(x["after"].as_u64(), x["limit"].as_u64()),
             _ => Err("Unknown action".into()),
         }
     }
+}
+
+pub fn cli_playbook_list() -> R<V> {
+    let studio = Studio::default();
+    studio.refresh_settings()?;
+    studio.playbook_list()
+}
+
+pub fn cli_playbook_run(name: &str, extra_vars: &[(String, String)]) -> R<V> {
+    let studio = Studio::default();
+    studio.refresh_settings()?;
+    studio.run_playbook_with_vars(name, extra_vars, true)
+}
+
+pub fn cli_hotkey_profile(path: &Path) -> R<V> {
+    let studio = Studio::default();
+    studio.refresh_settings()?;
+    studio.load_hotkey_profile(&json!({"path": path.display().to_string()}))
+}
+
+pub fn cli_macro_run(name: &str, profile: Option<&Path>, context: &V) -> R<V> {
+    let studio = Studio::default();
+    studio.refresh_settings()?;
+    studio.run_macro(name, profile, context)
 }
 
 pub fn headless(port: Option<u64>) -> R<()> {

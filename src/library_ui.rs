@@ -13,6 +13,11 @@ struct Librarian {
     queen: Option<Receiver<R<DiscPlan>>>,
     confirm: bool,
     seasons: Option<Vec<crate::library::SeasonRow>>,
+    catalog_view: bool,
+    formats_view: bool,
+    extensions_draft: String,
+    probe_content: bool,
+    catalog_json: DiscPlan,
 }
 impl App {
     fn poll_library(&mut self) -> bool {
@@ -148,6 +153,114 @@ impl App {
         }
         if self.lib.waiting.is_some() || self.lib.queen.is_some() {
             return Err("Check in progress.".into());
+        }
+        if k == "catalog" || k.starts_with("catalog-") {
+            let s = self
+                .lib
+                .settings
+                .clone()
+                .ok_or("Choose a movie folder first")?;
+            match k {
+                "catalog-back" => {
+                    self.lib.catalog_view = false;
+                    self.lib.pos = 0;
+                    self.lib.note.clear();
+                }
+                "catalog" | "catalog-scan" => {
+                    self.lib.catalog_view = true;
+                    self.lib.formats_view = false;
+                    self.lib.seasons = None;
+                    self.lib.pos = 0;
+                    let result =
+                        crate::library::organizer_catalog_scan(&s.movies, None, None, None)?;
+                    self.lib.note = format!(
+                        "Catalogued {} file(s), {} duplicate group(s).",
+                        result["catalog_entries"].as_u64().unwrap_or(0),
+                        result["duplicate_groups"].as_array().map_or(0, Vec::len)
+                    );
+                    self.lib.catalog_json = result;
+                }
+                "catalog-organize" => {
+                    let result =
+                        crate::library::organizer_organize_dir(&s.movies, None, None, None, false)?;
+                    self.lib.note = format!(
+                        "Scanned {} file(s); {} canonical rename(s) suggested.",
+                        result["scanned"].as_u64().unwrap_or(0),
+                        result["proposed_renames"].as_array().map_or(0, Vec::len)
+                    );
+                    self.lib.catalog_json = result;
+                }
+                "catalog-ingest" => {
+                    let result = crate::library::organizer_ingest_check(
+                        &s.movies,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(0),
+                    )?;
+                    self.lib.note = format!(
+                        "Ingest check: {} held, {} enqueued.",
+                        result["held"].as_array().map_or(0, Vec::len),
+                        result["enqueued"].as_array().map_or(0, Vec::len)
+                    );
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if k == "formats" || k.starts_with("formats-") || k == "toggle-probe" {
+            match k {
+                "formats-back" => {
+                    self.lib.formats_view = false;
+                    self.lib.field.clear();
+                    self.lib.note.clear();
+                }
+                "formats" => {
+                    self.lib.formats_view = true;
+                    self.lib.catalog_view = false;
+                    self.lib.seasons = None;
+                    self.lib.extensions_draft = crate::library::configured_extensions().join(",");
+                    self.lib.probe_content = crate::library::configured_probe_content();
+                    self.lib.note =
+                        "Edit recognized media extensions (comma-separated) and press Save formats."
+                            .into();
+                }
+                "toggle-probe" => {
+                    self.lib.probe_content = !self.lib.probe_content;
+                }
+                "formats-default" => {
+                    self.lib.extensions_draft = crate::media_organizer::default_extensions_csv();
+                    self.lib.probe_content = true;
+                    self.lib.note = "Restored unified format list. Press Save formats to persist."
+                        .into();
+                }
+                "formats-save" => {
+                    let parsed =
+                        crate::media_organizer::parse_extensions(&self.lib.extensions_draft);
+                    if parsed.is_empty() {
+                        return Err("Enter at least one media extension.".into());
+                    }
+                    let joined = parsed.join(",");
+                    crate::engine_cli::settings_command(&[
+                        "--settings-set".to_owned(),
+                        format!("organizer.extensions={joined}"),
+                    ])?;
+                    crate::engine_cli::settings_command(&[
+                        "--settings-set".to_owned(),
+                        format!("organizer.probe_content={}", self.lib.probe_content),
+                    ])?;
+                    self.lib.extensions_draft = joined;
+                    self.lib.formats_view = false;
+                    self.lib.field.clear();
+                    self.lib.note = format!("Saved {} media extension(s).", parsed.len());
+                    if self.lib.settings.is_some() && !self.cfg.dest.is_empty() {
+                        self.library_worker("scan")?;
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
         }
         if k == "seasons" || k.starts_with("season-") {
             let s = Shelves::load(std::path::Path::new(&self.cfg.dest));
@@ -344,6 +457,149 @@ impl App {
         let right = x + span;
         let bottom = t + sh;
         let batch = self.page == Page::Batch;
+        if self.lib.formats_view {
+            c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
+            c.txt(x, t + 19, span - 120, "Media organizer formats", 24, true, WHITE);
+            self.btn(c, right - 96, t + 17, 96, 34, "lib:formats-back", "Back", 0);
+            c.txt(
+                x,
+                t + 64,
+                span,
+                "Configure recognized extensions across modern and legacy video and audio containers.",
+                14,
+                false,
+                SOFT,
+            );
+            c.txt(x, t + 100, span, "Recognized extensions (comma-separated)", 14, true, WHITE);
+            let ext_text = self.lib.extensions_draft.clone();
+            self.disc_field(
+                c,
+                x,
+                t + 126,
+                span,
+                "extensions",
+                &ext_text,
+                "mp4,mkv,mov,dv,vob,ifo,bup,flac,wav",
+            );
+            self.btn(
+                c,
+                x,
+                t + 178,
+                270,
+                36,
+                "lib:toggle-probe",
+                if self.lib.probe_content {
+                    "Content signature probe  ·  On"
+                } else {
+                    "Content signature probe  ·  Off"
+                },
+                if self.lib.probe_content { 2 } else { 0 },
+            );
+            self.btn(
+                c,
+                x + 284,
+                t + 178,
+                220,
+                36,
+                "lib:formats-default",
+                "Reset unified defaults",
+                0,
+            );
+            self.btn(c, right - 160, t + 178, 160, 36, "lib:formats-save", "Save formats", 1);
+            let count = crate::media_organizer::parse_extensions(&ext_text).len();
+            c.txt(
+                x,
+                t + 234,
+                span,
+                &format!(
+                    "{count} extension(s) configured. Signature probing also detects DVD IFO/BUP and raw DV streams."
+                ),
+                14,
+                false,
+                SOFT,
+            );
+            c.txt(x, bottom - 50, span, &self.lib.note, 14, false, AMBER);
+            return;
+        }
+        if self.lib.catalog_view {
+            c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
+            c.txt(x, t + 19, span - 120, "Media catalog & duplicates", 24, true, WHITE);
+            self.btn(c, right - 96, t + 17, 96, 34, "lib:catalog-back", "Back", 0);
+            self.btn(c, x, t + 64, 150, 34, "lib:catalog-scan", "Scan & catalog", 1);
+            self.btn(c, x + 160, t + 64, 160, 34, "lib:catalog-organize", "Preview names", 0);
+            self.btn(c, x + 330, t + 64, 150, 34, "lib:catalog-ingest", "Check ingest", 0);
+            let dups = self.lib.catalog_json["duplicate_groups"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let entries = self.lib.catalog_json["entries"]
+                .as_array()
+                .or_else(|| self.lib.catalog_json["items"].as_array())
+                .cloned()
+                .unwrap_or_default();
+            c.txt(
+                x,
+                t + 112,
+                span,
+                &format!(
+                    "{} CATALOG ENTRIES   /   {} DUPLICATE GROUPS",
+                    entries.len(),
+                    dups.len()
+                ),
+                13,
+                true,
+                CYAN,
+            );
+            let mut rows_text: Vec<(String, String, bool)> = Vec::new();
+            for group in &dups {
+                let keeper = group["keeper"].as_str().unwrap_or("");
+                let count = group["copies"].as_array().map_or(0, Vec::len);
+                rows_text.push((
+                    format!("Duplicate group ({count} copies)"),
+                    format!("Keeper: {keeper}"),
+                    true,
+                ));
+            }
+            for entry in &entries {
+                let name = entry["file_name"].as_str().unwrap_or("");
+                let canon = entry["canonical_name"].as_str().unwrap_or("");
+                let sig = entry["signature"].as_str().unwrap_or("ext");
+                rows_text.push((name.to_owned(), format!("[{sig}] -> {canon}"), false));
+            }
+            let rows = ((sh - 230) / 42).max(1) as usize;
+            self.lib.rows = rows;
+            let pos = self.lib.pos.min(rows_text.len().saturating_sub(1));
+            self.lib.pos = pos;
+            for (idx, (left_t, right_t, is_dup)) in
+                rows_text.iter().enumerate().skip(pos).take(rows)
+            {
+                let y = t + 142 + (idx - pos) as i32 * 42;
+                c.txt(x, y + 4, span / 2 - 12, left_t, 14, true, if *is_dup { AMBER } else { WHITE });
+                c.txt(x + span / 2, y + 4, span / 2, right_t, 14, false, SOFT);
+            }
+            self.btn(
+                c,
+                x,
+                bottom - 58,
+                100,
+                36,
+                if pos > 0 { "lib:prev" } else { "" },
+                "Previous",
+                0,
+            );
+            self.btn(
+                c,
+                x + 110,
+                bottom - 58,
+                86,
+                36,
+                if pos + rows < rows_text.len() { "lib:next" } else { "" },
+                "Next",
+                0,
+            );
+            c.txt(x + 210, bottom - 50, span - 210, &self.lib.note, 14, false, AMBER);
+            return;
+        }
         if let Some(list) = self.lib.seasons.clone() {
             c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
             c.txt(x, t + 19, span - 120, "TV seasons", 24, true, WHITE);
@@ -762,6 +1018,26 @@ impl App {
             );
             self.btn(
                 c,
+                x + 518,
+                t + 121,
+                110,
+                36,
+                "lib:catalog",
+                "Catalog",
+                if !self.lib.plan.duplicates.is_empty() { 2 } else { 0 },
+            );
+            self.btn(
+                c,
+                x + 636,
+                t + 121,
+                110,
+                36,
+                "lib:formats",
+                "Formats",
+                0,
+            );
+            self.btn(
+                c,
                 right - 152,
                 t + 121,
                 152,
@@ -776,8 +1052,10 @@ impl App {
                 t + 181,
                 span,
                 &format!(
-                    "{} FILES SCANNED      /      {count} SELECTED      /      {} TO CHECK",
+                    "{} FILES SCANNED   /   {count} SELECTED   /   {} CATALOG   /   {} DUP GROUPS   /   {} TO CHECK",
                     self.lib.plan.count,
+                    self.lib.plan.catalog_entries,
+                    self.lib.plan.duplicates.len(),
                     self.lib.plan.issues.len()
                 ),
                 13,

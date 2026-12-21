@@ -2715,6 +2715,11 @@ pub fn help() -> String {
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
+         --playbook-list | --playbook-run NAME [--var KEY=VALUE]    List or execute capture playbooks\n\
+         --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
+         --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
+         --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
+         --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
@@ -3104,4 +3109,227 @@ pub fn playbook_limits(options: &Value) -> R<crate::capture_playbooks::PlaybookL
         .map(crate::capture_playbooks::PlaybookLimits::from_json)
         .transpose()
         .map(Option::unwrap_or_default)
+}
+
+fn cli_flag_value(args: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    for (index, item) in args.iter().enumerate() {
+        if let Some(value) = item.strip_prefix(&prefix) {
+            return Some(value.to_owned());
+        }
+        if item == flag {
+            if let Some(next) = args.get(index + 1) {
+                if !next.starts_with("--") {
+                    return Some(next.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn call_studio_connection(connection: &str, method: &str, arguments: Value) -> R<Value> {
+    let client = crate::net::Client::load(Path::new(connection))?;
+    client.rpc(
+        "initialize",
+        json!({"protocolVersion":crate::net::VERSION,"capabilities":{},"clientInfo":{"name":"Studio","version":crate::net::VERSION}}),
+    )?;
+    client.rpc("notifications/initialized", json!({}))?;
+    client.call(method, arguments)
+}
+
+pub fn playbook_list(args: &[String]) -> R<String> {
+    let value = if let Some(connection) = cli_flag_value(args, "--connection") {
+        call_studio_connection(&connection, "playbook_list", json!({}))?
+    } else {
+        crate::bridge::cli_playbook_list()?
+    };
+    Ok(value.to_string())
+}
+
+pub fn playbook_run(args: &[String]) -> R<String> {
+    let name = args
+        .first()
+        .filter(|s| !s.starts_with("--"))
+        .ok_or("usage: --playbook-run NAME [--var KEY=VALUE ...] [--connection FILE]")?;
+    let mut extra_vars = Vec::new();
+    let mut i = 1usize;
+    while i < args.len() {
+        if args[i] == "--var" {
+            let pair = args
+                .get(i + 1)
+                .ok_or("--var requires KEY=VALUE")?;
+            let (k, v) = pair
+                .split_once('=')
+                .ok_or("--var requires KEY=VALUE")?;
+            extra_vars.push((k.to_owned(), v.to_owned()));
+            i += 2;
+        } else if let Some(pair) = args[i].strip_prefix("--var=") {
+            let (k, v) = pair
+                .split_once('=')
+                .ok_or("--var requires KEY=VALUE")?;
+            extra_vars.push((k.to_owned(), v.to_owned()));
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    let value = if let Some(connection) = cli_flag_value(args, "--connection") {
+        call_studio_connection(&connection, "playbook_run", json!({"name": name}))?
+    } else {
+        crate::bridge::cli_playbook_run(name, &extra_vars)?
+    };
+    Ok(value.to_string())
+}
+
+pub fn hotkey_profile(args: &[String]) -> R<String> {
+    let file = args
+        .first()
+        .filter(|s| !s.starts_with("--"))
+        .ok_or("usage: --hotkey-profile FILE [--save OUT] [--macro-run NAME] [--connection FILE]")?;
+    let abs = std::path::absolute(file).map_err(|e| e.to_string())?;
+    let abs_str = abs.display().to_string();
+    let save_out = cli_flag_value(args, "--save");
+    let connection = cli_flag_value(args, "--connection");
+    let loaded = if let Some(ref conn) = connection {
+        let mut req = json!({"path": abs_str});
+        if let Some(ref out) = save_out {
+            req["save_path"] = json!(out);
+        }
+        call_studio_connection(conn, "hotkey_profile_load", req)?
+    } else {
+        let res = crate::bridge::cli_hotkey_profile(&abs)?;
+        if let Some(ref out) = save_out {
+            let profile = crate::hotkey_macros::Profile::load(&abs)?;
+            let dest = Path::new(out);
+            if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            profile.save(dest)?;
+        }
+        if !args.iter().any(|a| a == "--no-persist") {
+            let _ = settings_command(&[
+                "--settings-set".to_owned(),
+                format!("hotkeys.profile_path={abs_str}"),
+            ]);
+        }
+        res
+    };
+    if let Some(macro_name) = cli_flag_value(args, "--macro-run") {
+        let mut ctx = json!({});
+        if let Some(scene) = cli_flag_value(args, "--scene") {
+            ctx["scene"] = json!(scene);
+        }
+        if let Some(endpoint) = cli_flag_value(args, "--endpoint") {
+            ctx["endpoint"] = json!(endpoint);
+        }
+        if let Some(dur) = cli_flag_value(args, "--duration").and_then(|s| s.parse::<u64>().ok()) {
+            ctx["duration_seconds"] = json!(dur);
+        }
+        let ran = if let Some(ref conn) = connection {
+            let mut req = ctx;
+            req["name"] = json!(macro_name);
+            req["profile"] = json!(abs_str);
+            call_studio_connection(conn, "macro_run", req)?
+        } else {
+            crate::bridge::cli_macro_run(&macro_name, Some(&abs), &ctx)?
+        };
+        return Ok(json!({
+            "profile_loaded": true,
+            "path": abs_str,
+            "macro": ran["macro"],
+            "actions_run": ran["actions_run"],
+            "results": ran["results"],
+        })
+        .to_string());
+    }
+    Ok(loaded.to_string())
+}
+
+pub fn macro_run(args: &[String]) -> R<String> {
+    let name = args
+        .first()
+        .filter(|s| !s.starts_with("--"))
+        .ok_or("usage: --macro-run NAME [--hotkey-profile FILE] [--connection FILE]")?;
+    let profile = cli_flag_value(args, "--hotkey-profile")
+        .or_else(|| cli_flag_value(args, "--profile"))
+        .map(|p| std::path::absolute(&p).map_err(|e| e.to_string()))
+        .transpose()?;
+    let mut ctx = json!({});
+    if let Some(scene) = cli_flag_value(args, "--scene") {
+        ctx["scene"] = json!(scene);
+    }
+    if let Some(endpoint) = cli_flag_value(args, "--endpoint") {
+        ctx["endpoint"] = json!(endpoint);
+    }
+    if let Some(dur) = cli_flag_value(args, "--duration").and_then(|s| s.parse::<u64>().ok()) {
+        ctx["duration_seconds"] = json!(dur);
+    }
+    let value = if let Some(connection) = cli_flag_value(args, "--connection") {
+        let mut req = ctx;
+        req["name"] = json!(name);
+        if let Some(ref p) = profile {
+            req["profile"] = json!(p.display().to_string());
+        }
+        call_studio_connection(&connection, "macro_run", req)?
+    } else {
+        crate::bridge::cli_macro_run(name, profile.as_deref(), &ctx)?
+    };
+    Ok(value.to_string())
+}
+
+pub fn organize(args: &[String]) -> R<String> {
+    let dir = args
+        .first()
+        .filter(|s| !s.starts_with("--"))
+        .ok_or("usage: --organize DIR [--extensions EXT1,EXT2,...] [--catalog FILE] [--apply] [--probe|--no-probe]")?;
+    let abs_dir = std::path::absolute(dir).map_err(|e| e.to_string())?;
+    let extensions = cli_flag_value(args, "--extensions")
+        .map(|spec| crate::media_organizer::parse_extensions(&spec));
+    let catalog = cli_flag_value(args, "--catalog")
+        .map(|p| std::path::absolute(&p).map_err(|e| e.to_string()))
+        .transpose()?;
+    let probe = if args.iter().any(|a| a == "--no-probe") {
+        Some(false)
+    } else if args.iter().any(|a| a == "--probe") {
+        Some(true)
+    } else {
+        None
+    };
+    let apply = args.iter().any(|a| a == "--apply");
+    let value = crate::library::organizer_organize_dir(
+        &abs_dir,
+        extensions.as_deref(),
+        catalog.as_deref(),
+        probe,
+        apply,
+    )?;
+    Ok(value.to_string())
+}
+
+pub fn catalog_scan(args: &[String]) -> R<String> {
+    let dir = args
+        .first()
+        .filter(|s| !s.starts_with("--"))
+        .ok_or("usage: --catalog-scan DIR [--extensions EXT1,EXT2,...] [--catalog FILE] [--probe|--no-probe]")?;
+    let abs_dir = std::path::absolute(dir).map_err(|e| e.to_string())?;
+    let extensions = cli_flag_value(args, "--extensions")
+        .map(|spec| crate::media_organizer::parse_extensions(&spec));
+    let catalog = cli_flag_value(args, "--catalog")
+        .map(|p| std::path::absolute(&p).map_err(|e| e.to_string()))
+        .transpose()?;
+    let probe = if args.iter().any(|a| a == "--no-probe") {
+        Some(false)
+    } else if args.iter().any(|a| a == "--probe") {
+        Some(true)
+    } else {
+        None
+    };
+    let value = crate::library::organizer_catalog_scan(
+        &abs_dir,
+        extensions.as_deref(),
+        catalog.as_deref(),
+        probe,
+    )?;
+    Ok(value.to_string())
 }

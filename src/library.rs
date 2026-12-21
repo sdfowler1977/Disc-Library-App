@@ -157,15 +157,42 @@ impl Settings {
 fn stem(p: &Path) -> &str {
     p.file_stem().and_then(|s| s.to_str()).unwrap_or("")
 }
+pub fn configured_extensions() -> Vec<String> {
+    let parsed = crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|s| s.get_text("organizer.extensions").ok())
+        .map(|spec| crate::media_organizer::parse_extensions(&spec))
+        .unwrap_or_default();
+    if parsed.is_empty() {
+        crate::media_organizer::DEFAULT_MEDIA_EXTENSIONS
+            .iter()
+            .map(|ext| (*ext).to_owned())
+            .collect()
+    } else {
+        parsed
+    }
+}
+pub fn configured_probe_content() -> bool {
+    crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|s| s.get_bool("organizer.probe_content").ok())
+        .unwrap_or(true)
+}
+pub fn configured_catalog_path() -> PathBuf {
+    crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|s| s.get_text("organizer.catalog_path").ok())
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join("media-catalog.json"))
+}
+fn media_with(p: &Path, extensions: &[String], probe_content: bool) -> bool {
+    crate::media_organizer::is_media_or_probe_with(p, extensions, probe_content)
+}
 fn media(p: &Path) -> bool {
-    matches!(
-        p.extension()
-            .and_then(|x| x.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str(),
-        "mp4" | "mkv" | "avi" | "m4v" | "mov" | "mpg" | "mpeg" | "ts" | "webm" | "wmv"
-    )
+    let extensions = configured_extensions();
+    let probe_content = configured_probe_content();
+    media_with(p, &extensions, probe_content)
 }
 fn norm(s: &str) -> String {
     s.to_lowercase()
@@ -267,11 +294,21 @@ pub struct Change {
     pub ai: bool,
     stamp: V,
 }
+#[derive(Clone, Debug)]
+pub struct DuplicateSummary {
+    pub key: String,
+    pub title: String,
+    pub keeper: String,
+    pub copies: Vec<String>,
+}
 #[derive(Default, Debug)]
 pub struct Plan {
     pub changes: Vec<Change>,
     pub issues: Vec<String>,
     pub count: usize,
+    pub catalog_entries: usize,
+    pub catalog_path: Option<PathBuf>,
+    pub duplicates: Vec<DuplicateSummary>,
 }
 fn stamp(p: &Path) -> R<V> {
     let m = fs::symlink_metadata(p).msg()?;
@@ -350,8 +387,11 @@ fn propose(plan: &mut Plan, p: &Path, to: PathBuf, list: &[PathBuf], ai: bool) -
 
 pub fn scan(s: &Settings, focus: Option<&Path>, ask: bool) -> R<Plan> {
     s.validate()?;
+    let extensions = configured_extensions();
+    let probe_content = configured_probe_content();
     let list = files(&s.movies)?;
     let mut plan = Plan::default();
+    let mut catalog = crate::media_organizer::MediaCatalog::new();
     let mut groups: BTreeMap<String, Vec<(String, u32, PathBuf)>> = BTreeMap::new();
     let mut episodes = BTreeMap::<String, Vec<(PathBuf, PathBuf)>>::new();
     let mut singles = Vec::new();
@@ -365,9 +405,22 @@ pub fn scan(s: &Settings, focus: Option<&Path>, ask: bool) -> R<Plan> {
     let mut names = HashSet::new();
     for p in list
         .iter()
-        .filter(|x| media(x) && !stem(x).starts_with('.'))
+        .filter(|x| media_with(x, &extensions, probe_content) && !stem(x).starts_with('.'))
     {
         plan.count += 1;
+        if let Some(file_name) = p.file_name().and_then(|n| n.to_str()) {
+            let tags = crate::media_organizer::auto_tag(p);
+            let size_bytes = fs::symlink_metadata(p).map(|m| m.len()).unwrap_or(0);
+            let facts = crate::media_organizer::QualityFacts {
+                size_bytes,
+                height: tags.resolution,
+                bitrate_kbps: None,
+                video_codec: tags.video_codec,
+                audio_channels: tags.audio_channels,
+                hdr: tags.hdr,
+            };
+            let _ = catalog.add(file_name, tags, Some(facts));
+        }
         let title = stem(p);
         if !names.insert(norm(title)) {
             plan.issues.push(format!("Possible duplicate · {title}"))
@@ -386,7 +439,7 @@ pub fn scan(s: &Settings, focus: Option<&Path>, ask: bool) -> R<Plan> {
                 p.clone(),
                 target.join(format!(
                     "{name}.{}",
-                    p.extension().unwrap().to_string_lossy()
+                    p.extension().unwrap_or_default().to_string_lossy()
                 )),
             ));
         } else if let Some((root, num)) = franchise(title) {
@@ -397,6 +450,30 @@ pub fn scan(s: &Settings, focus: Option<&Path>, ask: bool) -> R<Plan> {
         } else {
             singles.push(p.clone())
         }
+    }
+    plan.catalog_entries = catalog.len();
+    plan.duplicates = catalog
+        .duplicate_groups()
+        .into_iter()
+        .map(|group| DuplicateSummary {
+            key: group.key.clone(),
+            title: group
+                .keeper()
+                .tags
+                .title
+                .clone()
+                .unwrap_or_else(|| group.keeper().file_name.clone()),
+            keeper: group.keeper().file_name.clone(),
+            copies: group
+                .entries
+                .iter()
+                .map(|entry| entry.file_name.clone())
+                .collect(),
+        })
+        .collect();
+    let catalog_path = s.store().join("media-catalog.json");
+    if fs::create_dir_all(s.store()).is_ok() && catalog.save(&catalog_path).is_ok() {
+        plan.catalog_path = Some(catalog_path);
     }
     for values in episodes.values() {
         if values.len() > 1 {
@@ -783,4 +860,345 @@ impl Settings {
         rows.sort_by_key(|r| (r.name.to_lowercase(), r.number));
         Ok(rows)
     }
+}
+
+fn collect_media_recursive(
+    dir: &Path,
+    extensions: &[String],
+    probe_content: bool,
+    out: &mut Vec<PathBuf>,
+) -> R<()> {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(dir).msg()? {
+        let entry = entry.msg()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        entries.push(entry.path());
+    }
+    entries.sort();
+    for path in entries {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_media_recursive(&path, extensions, probe_content, out)?;
+        } else if meta.is_file() && media_with(&path, extensions, probe_content) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn duplicate_groups_json(catalog: &crate::media_organizer::MediaCatalog) -> Vec<V> {
+    catalog
+        .duplicate_groups()
+        .into_iter()
+        .map(|group| {
+            json!({
+                "key": group.key,
+                "title": group.keeper().tags.title,
+                "keeper": group.keeper().file_name,
+                "copies": group.entries.iter().map(|entry| json!({
+                    "file_name": entry.file_name,
+                    "size_bytes": entry.facts.map(|f| f.size_bytes),
+                    "height": entry.facts.and_then(|f| f.height),
+                    "audio_channels": entry.facts.and_then(|f| f.audio_channels),
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+fn build_quality_facts(path: &Path, tags: &crate::media_organizer::MediaTags) -> crate::media_organizer::QualityFacts {
+    let size_bytes = fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
+    crate::media_organizer::QualityFacts {
+        size_bytes,
+        height: tags.resolution,
+        bitrate_kbps: None,
+        video_codec: tags.video_codec,
+        audio_channels: tags.audio_channels,
+        hdr: tags.hdr,
+    }
+}
+
+/// Scan a media directory recursively using configured extensions and content
+/// signature probing, persisting a `"media-catalog"` and returning duplicate groups.
+pub fn organizer_catalog_scan(
+    dir: &Path,
+    extensions: Option<&[String]>,
+    catalog_path: Option<&Path>,
+    probe_content: Option<bool>,
+) -> R<V> {
+    if !dir.is_dir() {
+        return Err(format!("Catalog scan directory does not exist: {}", dir.display()));
+    }
+    let extensions = extensions
+        .filter(|list| !list.is_empty())
+        .map(|list| list.to_vec())
+        .unwrap_or_else(configured_extensions);
+    let probe_content = probe_content.unwrap_or_else(configured_probe_content);
+    let mut found = Vec::new();
+    collect_media_recursive(dir, &extensions, probe_content, &mut found)?;
+    let mut catalog = crate::media_organizer::MediaCatalog::new();
+    let mut entries_json = Vec::with_capacity(found.len());
+    let mut probed_by_magic = 0usize;
+    for path in &found {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("Media path carries an invalid file name")?;
+        let by_ext = crate::media_organizer::is_media_with(path, &extensions);
+        let signature = if probe_content {
+            crate::media_organizer::probe_magic_file(path).ok().flatten()
+        } else {
+            None
+        };
+        if !by_ext && signature.is_some() {
+            probed_by_magic += 1;
+        }
+        let tags = crate::media_organizer::auto_tag(path);
+        let facts = build_quality_facts(path, &tags);
+        let canonical = crate::media_organizer::normalized_file_name(path);
+        let key = crate::media_organizer::identity_key(&tags);
+        catalog.add(file_name, tags.clone(), Some(facts))?;
+        entries_json.push(json!({
+            "path": path.display().to_string(),
+            "file_name": file_name,
+            "canonical_name": canonical,
+            "key": key,
+            "matched_by_extension": by_ext,
+            "signature": signature.map(|s| s.label()),
+            "title": tags.title,
+            "kind": match tags.kind {
+                crate::media_organizer::MediaKind::Movie => "movie",
+                crate::media_organizer::MediaKind::Series => "series",
+                crate::media_organizer::MediaKind::Music => "music",
+            },
+            "year": tags.year,
+            "season": tags.season,
+            "episode": tags.episode,
+            "size_bytes": facts.size_bytes,
+        }));
+    }
+    let catalog_path = catalog_path
+        .map(PathBuf::from)
+        .unwrap_or_else(configured_catalog_path);
+    if let Some(parent) = catalog_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).msg()?;
+    }
+    catalog.save(&catalog_path)?;
+    let duplicates = duplicate_groups_json(&catalog);
+    Ok(json!({
+        "directory": dir.display().to_string(),
+        "extensions": extensions,
+        "probe_content": probe_content,
+        "files_scanned": found.len(),
+        "probed_by_magic": probed_by_magic,
+        "catalog_path": catalog_path.display().to_string(),
+        "catalog_format": crate::media_organizer::CATALOG_FORMAT,
+        "catalog_entries": catalog.len(),
+        "duplicate_groups": duplicates,
+        "entries": entries_json,
+    }))
+}
+
+/// Organize a media directory using auto-tagging, canonical name normalization,
+/// magic-signature probing, duplicate ranking and catalog persistence.
+pub fn organizer_organize_dir(
+    dir: &Path,
+    extensions: Option<&[String]>,
+    catalog_path: Option<&Path>,
+    probe_content: Option<bool>,
+    apply: bool,
+) -> R<V> {
+    if !dir.is_dir() {
+        return Err(format!("Organize directory does not exist: {}", dir.display()));
+    }
+    let extensions = extensions
+        .filter(|list| !list.is_empty())
+        .map(|list| list.to_vec())
+        .unwrap_or_else(configured_extensions);
+    let probe_content = probe_content.unwrap_or_else(configured_probe_content);
+    let files = crate::media_organizer::media_in_folder_with(dir, &extensions, probe_content)?;
+    let mut catalog = crate::media_organizer::MediaCatalog::new();
+    let mut items = Vec::with_capacity(files.len());
+    let mut proposed_renames = Vec::new();
+    let mut renamed = Vec::new();
+    let mut probed_by_magic = 0usize;
+    let mut claimed_targets: HashSet<String> = HashSet::new();
+
+    for path in &files {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("Media path carries an invalid file name")?
+            .to_owned();
+        let by_ext = crate::media_organizer::is_media_with(path, &extensions);
+        let signature = if probe_content {
+            crate::media_organizer::probe_magic_file(path).ok().flatten()
+        } else {
+            None
+        };
+        if !by_ext && signature.is_some() {
+            probed_by_magic += 1;
+        }
+        let tags = crate::media_organizer::auto_tag(path);
+        let facts = build_quality_facts(path, &tags);
+        let mut canonical = crate::media_organizer::normalized_file_name(path);
+        if path.extension().is_none() {
+            if let Some(sig) = signature {
+                if !canonical.is_empty() {
+                    canonical = format!("{canonical}.{}", sig.canonical_extension());
+                }
+            }
+        }
+        let mut final_name = file_name.clone();
+        if !canonical.is_empty() && canonical != file_name && !canonical.contains(['/', '\\']) {
+            let target = dir.join(&canonical);
+            let target_key = canonical.to_ascii_lowercase();
+            let can_rename = !target.exists() && claimed_targets.insert(target_key);
+            if can_rename {
+                proposed_renames.push(json!({"from": file_name, "to": canonical}));
+                if apply {
+                    fs::rename(path, &target).msg()?;
+                    renamed.push(json!({"from": file_name, "to": canonical}));
+                    final_name = canonical.clone();
+                }
+            }
+        }
+        catalog.add(&final_name, tags.clone(), Some(facts))?;
+        items.push(json!({
+            "file_name": final_name,
+            "original_name": file_name,
+            "canonical_name": canonical,
+            "key": crate::media_organizer::identity_key(&tags),
+            "signature": signature.map(|s| s.label()),
+            "matched_by_extension": by_ext,
+            "title": tags.title,
+            "size_bytes": facts.size_bytes,
+        }));
+    }
+    let catalog_path = catalog_path
+        .map(PathBuf::from)
+        .unwrap_or_else(configured_catalog_path);
+    if let Some(parent) = catalog_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).msg()?;
+    }
+    catalog.save(&catalog_path)?;
+    let duplicates = duplicate_groups_json(&catalog);
+    Ok(json!({
+        "directory": dir.display().to_string(),
+        "extensions": extensions,
+        "probe_content": probe_content,
+        "scanned": files.len(),
+        "probed_by_magic": probed_by_magic,
+        "applied": apply,
+        "proposed_renames": proposed_renames,
+        "renamed": renamed,
+        "catalog_path": catalog_path.display().to_string(),
+        "catalog_format": crate::media_organizer::CATALOG_FORMAT,
+        "catalog_entries": catalog.len(),
+        "duplicate_groups": duplicates,
+        "items": items,
+    }))
+}
+
+/// Evaluate watch-folder ingest stability for a directory using
+/// [`crate::media_organizer::IngestScheduler`].
+pub fn organizer_ingest_check(
+    dir: &Path,
+    extensions: Option<&[String]>,
+    poll_seconds: Option<u64>,
+    stability_seconds: Option<u64>,
+    probe_content: Option<bool>,
+    elapsed_seconds: Option<u64>,
+) -> R<V> {
+    use crate::media_organizer::{
+        HdrFormat, IngestScheduler, ObservedFile, Preset, VideoCodec, WatchFolder, WatchPolicy,
+    };
+    use std::time::Duration;
+    if !dir.is_dir() {
+        return Err(format!("Watch directory does not exist: {}", dir.display()));
+    }
+    let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+    let poll_secs = poll_seconds.unwrap_or_else(|| {
+        settings
+            .get_int("organizer.watch_poll_seconds")
+            .ok()
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(5)
+    });
+    let stability_secs = stability_seconds.unwrap_or_else(|| {
+        settings
+            .get_int("organizer.watch_stability_seconds")
+            .ok()
+            .and_then(|v| u64::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(15)
+    });
+    let extensions = extensions
+        .filter(|list| !list.is_empty())
+        .map(|list| list.to_vec())
+        .unwrap_or_else(configured_extensions);
+    let probe_content = probe_content.unwrap_or_else(configured_probe_content);
+    let files = crate::media_organizer::media_in_folder_with(dir, &extensions, probe_content)?;
+    let mut observed = Vec::with_capacity(files.len());
+    for path in &files {
+        let meta = fs::symlink_metadata(path).msg()?;
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        observed.push(ObservedFile {
+            path: path.clone(),
+            size_bytes: meta.len(),
+            modified_ns,
+        });
+    }
+    let folder = WatchFolder {
+        root: dir.to_path_buf(),
+        policy: WatchPolicy {
+            poll_interval: Duration::from_secs(poll_secs),
+            stability_window: Duration::from_secs(stability_secs),
+            target: Preset {
+                name: "library-ingest".to_owned(),
+                height: 1080,
+                video_codec: VideoCodec::H264,
+                bitrate_kbps: 8000,
+                audio_channels: 2,
+                hdr: HdrFormat::Sdr,
+            },
+        },
+    };
+    let mut scheduler = IngestScheduler::new(vec![folder])?;
+    let first = scheduler.observe(0, 0, &observed)?;
+    let report = if let Some(elapsed) = elapsed_seconds {
+        scheduler.observe(0, elapsed.saturating_mul(1_000_000_000), &observed)?
+    } else {
+        first
+    };
+    Ok(json!({
+        "directory": dir.display().to_string(),
+        "poll_seconds": poll_secs,
+        "stability_seconds": stability_secs,
+        "admitted": report.admitted,
+        "enqueued": report.enqueued.iter().map(|item| json!({
+            "file_name": item.file_name,
+            "path": item.path.display().to_string(),
+            "target": item.target,
+            "title": item.tags.title,
+        })).collect::<Vec<_>>(),
+        "held": report.held.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "removed": report.removed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "queue_len": scheduler.queue().len(),
+    }))
 }

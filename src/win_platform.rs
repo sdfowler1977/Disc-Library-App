@@ -274,3 +274,78 @@ pub fn get_client_rect(w: H) -> Rect {
 pub fn post_key_message(hwnd: H, key: usize) -> bool {
     ffi::post_key_message(hwnd, key)
 }
+
+fn vk_to_key_token(vk: usize) -> Option<String> {
+    match vk {
+        16..=18 | 91 | 92 | 160..=165 => None,
+        65..=90 => Some(((vk as u8) as char).to_ascii_lowercase().to_string()),
+        48..=57 => Some(((vk as u8) as char).to_string()),
+        112..=123 => Some(format!("f{}", vk - 111)),
+        32 => Some("space".to_owned()),
+        13 => Some("enter".to_owned()),
+        27 => Some("escape".to_owned()),
+        9 => Some("tab".to_owned()),
+        8 => Some("backspace".to_owned()),
+        33 => Some("pageup".to_owned()),
+        34 => Some("pagedown".to_owned()),
+        35 => Some("end".to_owned()),
+        36 => Some("home".to_owned()),
+        37 => Some("left".to_owned()),
+        38 => Some("up".to_owned()),
+        39 => Some("right".to_owned()),
+        40 => Some("down".to_owned()),
+        45 => Some("insert".to_owned()),
+        46 => Some("delete".to_owned()),
+        _ => None,
+    }
+}
+
+/// Convert a Win32 virtual-key code and modifier mask into a hotkey engine
+/// [`disc_library::hotkey_macros::KeyEvent`]. Pure modifier keys return `None`.
+pub fn key_event_from_vk(
+    vk: usize,
+    pressed: bool,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    super_key: bool,
+) -> Option<disc_library::hotkey_macros::KeyEvent> {
+    use disc_library::hotkey_macros::{KeyEvent, KeyStroke, Modifier};
+    let key = vk_to_key_token(vk)?;
+    let mut modifiers = Vec::new();
+    if ctrl {
+        modifiers.push(Modifier::Control);
+    }
+    if shift {
+        modifiers.push(Modifier::Shift);
+    }
+    if alt {
+        modifiers.push(Modifier::Alt);
+    }
+    if super_key {
+        modifiers.push(Modifier::Super);
+    }
+    Some(KeyEvent {
+        pressed,
+        stroke: KeyStroke::new(&modifiers, &key),
+    })
+}
+
+/// Translate a Win32 key message (`WM_KEYDOWN`/`WM_KEYUP`/`WM_SYSKEYDOWN`/
+/// `WM_SYSKEYUP`) into a [`disc_library::hotkey_macros::KeyEvent`] carrying the
+/// modifiers held at that instant.
+pub fn key_event_from_msg(m: &Msg) -> Option<disc_library::hotkey_macros::KeyEvent> {
+    let pressed = match m.id {
+        0x100 | 0x104 => true,
+        0x101 | 0x105 => false,
+        _ => return None,
+    };
+    key_event_from_vk(
+        m.wp,
+        pressed,
+        get_key_state(0x11) < 0,
+        get_key_state(0x10) < 0,
+        get_key_state(0x12) < 0,
+        get_key_state(0x5B) < 0 || get_key_state(0x5C) < 0,
+    )
+}

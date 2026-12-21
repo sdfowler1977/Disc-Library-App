@@ -509,6 +509,16 @@ impl App {
         self.stream = None;
         self.focus = usize::MAX;
         self.cap_editing.clear();
+        if self.pb_open {
+            self.pb_open = false;
+            self.pb_editing.clear();
+            return;
+        }
+        if self.hk_open {
+            self.hk_open = false;
+            self.hk_editing.clear();
+            return;
+        }
         self.page = match self.page {
             Page::Preview if self.operation.previewing => { self.operation.previewing = false; Page::Operations },
             Page::Preview => Page::Details,
@@ -516,6 +526,65 @@ impl App {
         }
     }
     fn input(&mut self, s: &str) {
+        if self.pb_open {
+            let field = match self.pb_editing.as_str() {
+                "name" => Some(&mut self.pb_name),
+                "when" => Some(&mut self.pb_when),
+                "action" => Some(&mut self.pb_action),
+                _ => None,
+            };
+            if let Some(field) = field {
+                if self.all {
+                    field.clear();
+                    self.all = false;
+                }
+                for ch in s.chars() {
+                    if ch == '\u{8}' {
+                        field.pop();
+                    } else if !ch.is_control() {
+                        field.push(ch);
+                    }
+                }
+            }
+            return;
+        }
+        if self.hk_open {
+            let field = match self.hk_editing.as_str() {
+                "stroke" => Some(&mut self.hk_stroke),
+                "target" => Some(&mut self.hk_target),
+                "macro_name" => Some(&mut self.hk_macro_name),
+                "delay" => Some(&mut self.hk_macro_delay),
+                _ => None,
+            };
+            if let Some(field) = field {
+                if self.all {
+                    field.clear();
+                    self.all = false;
+                }
+                for ch in s.chars() {
+                    if ch == '\u{8}' {
+                        field.pop();
+                    } else if !ch.is_control() {
+                        field.push(ch);
+                    }
+                }
+            }
+            return;
+        }
+        if self.page == Page::Library && self.lib.formats_view && self.lib.field == "extensions" {
+            if self.all {
+                self.lib.extensions_draft.clear();
+                self.all = false;
+            }
+            for ch in s.chars() {
+                if ch == '\u{8}' {
+                    self.lib.extensions_draft.pop();
+                } else if !ch.is_control() {
+                    self.lib.extensions_draft.push(ch);
+                }
+            }
+            return;
+        }
         if self.page == Page::Operations {self.operation.input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Settings {
@@ -657,6 +726,12 @@ impl App {
             if let Err(e)=self.library_action(action){self.lib.note=e.clone();return Err(e)}
             return Ok(())
         }
+        if let Some(action) = key.strip_prefix("pb:") {
+            return self.playbook_action(action);
+        }
+        if let Some(action) = key.strip_prefix("hk:") {
+            return self.hotkey_action(action);
+        }
         let ii = self.index().unwrap_or(0);
         match key {
             "dvd_menu"|"job_menu"=>self.open_dvd_menu(key=="job_menu")?,
@@ -733,7 +808,70 @@ impl App {
                 if self.cap_idx >= self.cap_sources.len() {
                     self.cap_idx = 0;
                 }
+                self.refresh_playbooks_state();
+                self.refresh_hotkeys_state();
                 self.page = Page::Capture;
+            }
+            "cap_pb_open" => {
+                self.refresh_playbooks_state();
+                self.pb_open = true;
+                self.hk_open = false;
+                self.pb_editing.clear();
+            }
+            "cap_pb_prev" => {
+                if !self.pb_list.is_empty() {
+                    self.pb_idx = self.pb_idx.checked_sub(1).unwrap_or(self.pb_list.len() - 1);
+                }
+            }
+            "cap_pb_next" => {
+                if !self.pb_list.is_empty() {
+                    self.pb_idx = (self.pb_idx + 1) % self.pb_list.len();
+                }
+            }
+            "cap_pb_run" => {
+                let Some(name) = self.pb_list.get(self.pb_idx).cloned() else {
+                    return Err("No playbooks found in the playbooks folder.".into());
+                };
+                let report = self.mcp.run_studio_playbook(&name)?;
+                self.status = format!(
+                    "Playbook {} ran {} action(s).",
+                    report["playbook"].as_str().unwrap_or(&name),
+                    report["actions_run"].as_u64().unwrap_or(0)
+                );
+            }
+            "cap_hk_open" => {
+                self.refresh_hotkeys_state();
+                self.hk_open = true;
+                self.pb_open = false;
+                self.hk_editing.clear();
+            }
+            "cap_macro_prev" => {
+                if !self.hk_profile.macros.is_empty() {
+                    self.hk_macro_idx = self
+                        .hk_macro_idx
+                        .checked_sub(1)
+                        .unwrap_or(self.hk_profile.macros.len() - 1);
+                }
+            }
+            "cap_macro_next" => {
+                if !self.hk_profile.macros.is_empty() {
+                    self.hk_macro_idx = (self.hk_macro_idx + 1) % self.hk_profile.macros.len();
+                }
+            }
+            "cap_macro_run" => {
+                let Some(macro_def) = self.hk_profile.macros.get(self.hk_macro_idx).cloned() else {
+                    return Err("No macros loaded in the hotkey profile.".into());
+                };
+                let path = PathBuf::from(&self.hk_path);
+                let result = self.mcp.run_studio_macro(
+                    &macro_def.name,
+                    path.is_file().then_some(path.as_path()),
+                )?;
+                self.status = format!(
+                    "Macro {} ran {} action(s).",
+                    macro_def.name,
+                    result["actions_run"].as_u64().unwrap_or(0)
+                );
             }
             "capmode:basic" => {
                 self.edit.extra.capture_mode = "basic".into();

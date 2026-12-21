@@ -2547,4 +2547,107 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    entries.push(descriptor(
+        "playbooks.auto_trigger",
+        "Evaluate playbook triggers automatically on studio events",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "playbooks.directory",
+        "Playbooks folder (empty for default)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "hotkeys.enabled",
+        "Enable platform hotkey and macro dispatch",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "hotkeys.profile_path",
+        "Hotkey and macro profile file (empty for default)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "hotkeys.auto_scene_rules",
+        "Evaluate automatic scene rules from capture analysis",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "organizer.extensions",
+        "Recognized media extensions (comma-separated)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(
+            "mp4,m4v,mkv,mov,webm,ts,m2ts,mts,m2t,flv,f4v,mxf,ogv,3gp,3g2,ivf,y4m,avi,wmv,asf,dv,dif,vob,ifo,bup,bik,bk2,smk,mpg,mpeg,m2v,m1v,m2p,mpv,mod,tod,trp,tp,wtv,dvr-ms,rm,rmvb,divx,xvid,nut,r3d,braw,h264,264,h265,265,hevc,av1,flac,alac,mp3,mp2,aac,m4a,m4b,wav,wave,aif,aiff,aifc,ogg,oga,opus,wma,ac3,eac3,dts,mka,caf,wv,ape,mpc,amr,pcm,au,snd"
+                .to_owned(),
+        ),
+        Rule::Text,
+        BOTH_MODES,
+        4,
+    ));
+    entries.push(descriptor(
+        "organizer.catalog_path",
+        "Media organizer catalog file (empty for default)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "organizer.probe_content",
+        "Inspect file signatures when scanning media",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "organizer.watch_poll_seconds",
+        "Watch-folder poll interval in seconds",
+        ValueType::Int,
+        Unit::Seconds,
+        SettingValue::Int(5),
+        Rule::Positive,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "organizer.watch_stability_seconds",
+        "File stability window before ingest in seconds",
+        ValueType::Int,
+        Unit::Seconds,
+        SettingValue::Int(15),
+        Rule::Positive,
+        BOTH_MODES,
+        2,
+    ));
 }
