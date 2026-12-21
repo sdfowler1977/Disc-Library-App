@@ -1725,42 +1725,80 @@ impl Scheduler {
 /// * `width`, `height` — the plane size in pixels; 1920 by 1080 by default.
 /// * `channels` — the plane's channels; 3 by default.
 /// * `preferred` — "auto" (the default; the saved accelerator setting),
-///   "npu", "gpu", "cpu" or "dsp".
+///   "npu", "gpu" or "cpu".
 ///
+const WORKLOAD_SCHEDULER_FIELDS: [&str; 5] = [
+    "action",
+    "width",
+    "height",
+    "channels",
+    "preferred",
+];
+
+fn scheduler_text<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<&'a str>> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+fn scheduler_positive_u32(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<u32>> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(num)) => {
+            let raw = num
+                .as_u64()
+                .ok_or_else(|| format!("{key} must be a positive integer"))?;
+            if raw == 0 {
+                return Err(format!("{key} must be at least 1"));
+            }
+            let parsed = u32::try_from(raw)
+                .map_err(|_| format!("{key} exceeds 32-bit geometry"))?;
+            Ok(Some(parsed))
+        }
+        Some(_) => Err(format!("{key} must be a positive integer")),
+    }
+}
+
 /// The report carries the accelerators the operating system exposes, the
 /// compute and signal paths the platform reports, the saved scheduler
 /// configuration, and — for a schedule call — the placement of the
-/// representative job, so the queue across NPU, GPU, CPU and DSP is visible.
+/// representative job, so the queue across NPU, GPU and CPU is visible.
 pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
-    let action = match input.get("action").and_then(serde_json::Value::as_str) {
+    let map = input
+        .as_object()
+        .ok_or_else(|| "workload_scheduler: expected a JSON object".to_string())?;
+    for key in map.keys() {
+        if !WORKLOAD_SCHEDULER_FIELDS.contains(&key.as_str()) {
+            return Err(format!("workload_scheduler: unknown field {key:?}"));
+        }
+    }
+    let action = match scheduler_text(map, "action")? {
         None | Some("schedule") => "schedule",
         Some("status") => "status",
         Some(other) => return Err(format!("Unknown action {other:?}")),
     };
-    let width = input
-        .get("width")
-        .and_then(serde_json::Value::as_u64)
-        .filter(|width| *width > 0)
-        .and_then(|width| u32::try_from(width).ok())
-        .unwrap_or(1920);
-    let height = input
-        .get("height")
-        .and_then(serde_json::Value::as_u64)
-        .filter(|height| *height > 0)
-        .and_then(|height| u32::try_from(height).ok())
-        .unwrap_or(1080);
-    let channels = input
-        .get("channels")
-        .and_then(serde_json::Value::as_u64)
-        .filter(|channels| *channels > 0)
-        .and_then(|channels| u32::try_from(channels).ok())
-        .unwrap_or(3);
+    let width = scheduler_positive_u32(map, "width")?.unwrap_or(1920);
+    let height = scheduler_positive_u32(map, "height")?.unwrap_or(1080);
+    let channels = scheduler_positive_u32(map, "channels")?.unwrap_or(3);
     let saved = crate::overrides::accelerator_options()?;
-    let requested = match input.get("preferred").and_then(serde_json::Value::as_str) {
-        None | Some("auto") => saved.0.as_str(),
-        Some("npu") | Some("gpu") | Some("cpu") | Some("dsp") => {
-            input["preferred"].as_str().unwrap_or("auto")
-        }
+    let requested = match scheduler_text(map, "preferred")? {
+        None | Some("auto") => match saved.0.as_str() {
+            "npu" => "npu",
+            "gpu" => "gpu",
+            "cpu" => "cpu",
+            _ => "auto",
+        },
+        Some("npu") => "npu",
+        Some("gpu") => "gpu",
+        Some("cpu") => "cpu",
         Some(other) => return Err(format!("Unknown accelerator {other:?}")),
     };
     let (tile, halo) = scheduler_geometry(saved.1, saved.2, width, height)?;
@@ -1834,8 +1872,9 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
     if action == "status" {
         return Ok(out);
     }
+    let gpu_engine = graphics_engine();
     let mut profiles = Vec::new();
-    if report.npu.is_ok() && requested != "gpu" && requested != "cpu" {
+    if report.npu.is_ok() {
         profiles.push(DeviceProfile::accelerator(
             Engine::HexagonNpu,
             FORMAT_INT8,
@@ -1846,9 +1885,9 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
             accelerators.iter().any(|accelerator| accelerator.unified),
         ));
     }
-    if report.gpu.is_ok() && requested != "cpu" {
+    if report.gpu.is_ok() {
         profiles.push(DeviceProfile::accelerator(
-            Engine::DirectMl,
+            gpu_engine,
             FORMAT_FLOAT16,
             accelerators
                 .iter()
@@ -1860,12 +1899,12 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
     profiles.push(DeviceProfile::cpu());
     let scheduler = Scheduler::new(ComputeRouter::new(profiles, policy), tile, halo);
     let spec = TensorSpec::new(
-        TensorShape::new(vec![width, height]),
+        TensorShape::new(vec![channels, width, height]),
         QuantizationDescriptor::float16(),
     );
     let preferred = match requested {
         "npu" => Some(Engine::HexagonNpu),
-        "gpu" => Some(Engine::DirectMl),
+        "gpu" => Some(gpu_engine),
         "cpu" => Some(Engine::Cpu),
         _ => None,
     };
@@ -1884,7 +1923,7 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
         .plan(&request)
         .map_err(|error| error.to_string())?;
     let mut placements = Vec::new();
-    for engine in [Engine::HexagonNpu, Engine::DirectMl, Engine::Cpu] {
+    for engine in [Engine::HexagonNpu, gpu_engine, Engine::Cpu] {
         let placed = ComputeRequest {
             id: 0,
             input: request.input.clone(),
@@ -1912,7 +1951,7 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
             "engine": placement_decision.engine.label(),
             "batch": placement_decision.batch,
             "total_dispatches": placement_plan.total_dispatches,
-            "preferred_honored": placement_decision.preferred_honored,
+            "preferred_honored": placement_decision.engine == engine,
             "skipped": placement_decision
                 .skipped
                 .iter()
@@ -1923,6 +1962,7 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
                 .collect::<Vec<_>>(),
         }));
     }
+    let honored = preferred.is_some_and(|pref| pref == decision.engine);
     out["selected"] = serde_json::json!(decision.engine.label());
     out["schedule"] = serde_json::json!({
         "engine": plan.engine.label(),
@@ -1930,6 +1970,7 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
         "per_sample_bytes": plan.per_sample_bytes,
         "budget_bytes": plan.budget_bytes,
         "tiles": {
+            "slices": plan.tiles.slices,
             "columns": plan.tiles.columns,
             "rows": plan.tiles.rows,
             "tiles_per_sample": plan.tiles.tiles_per_sample,
@@ -1945,7 +1986,7 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
             "to": relocation.to.label(),
             "cause": format!("{:?}", relocation.cause),
         })),
-        "preferred_honored": decision.preferred_honored,
+        "preferred_honored": honored,
         "skipped": decision
             .skipped
             .iter()

@@ -1630,58 +1630,104 @@ pub struct NegotiatedTuning {
     pub codec: NegotiatedCodec,
 }
 
+const HW_ENCODER_TUNING_FIELDS: [&str; 8] = [
+    "action",
+    "codec",
+    "hardware",
+    "quality",
+    "width",
+    "height",
+    "frame_rate",
+    "bitrate_kbps",
+];
+
+fn tuning_text<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<&'a str>> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+fn tuning_bool(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<bool>> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
+}
+
+fn tuning_positive_u32(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<u32>> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(number)) => {
+            let raw = number
+                .as_u64()
+                .ok_or_else(|| format!("{key} must be a positive integer"))?;
+            if raw == 0 {
+                return Err(format!("{key} must be at least 1"));
+            }
+            let val = u32::try_from(raw)
+                .map_err(|_| format!("{key} exceeds 32-bit range"))?;
+            Ok(Some(val))
+        }
+        Some(_) => Err(format!("{key} must be a positive integer")),
+    }
+}
+
 /// Read the delivery settings one encoder negotiation works from.
 ///
 /// The saved output height and video bitrate seed the picture and the rate
 /// when the input does not name them; every field can be named explicitly.
 pub fn read_tuning_input(input: &serde_json::Value, saved: &SavedDelivery) -> R<TuningInput> {
-    let action = match input.get("action").and_then(serde_json::Value::as_str) {
+    let map = input
+        .as_object()
+        .ok_or_else(|| "hw_encoder_tuning: expected a JSON object".to_string())?;
+    let action = match tuning_text(map, "action")? {
         None | Some("plan") => NegotiationAction::Plan,
         Some("renegotiate") => NegotiationAction::Renegotiate,
         Some(other) => return Err(format!("Unknown action {other:?}")),
     };
-    let codec = match input.get("codec").and_then(serde_json::Value::as_str) {
+    let codec = match tuning_text(map, "codec")? {
         None | Some("auto") => VideoCodec::Hevc,
         Some("h264") => VideoCodec::H264,
         Some("hevc") => VideoCodec::Hevc,
         Some("av1") => VideoCodec::Av1,
         Some(other) => return Err(format!("Unknown codec {other:?}")),
     };
-    let hardware = input
-        .get("hardware")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
-    let step = match input.get("quality").and_then(serde_json::Value::as_str) {
+    let hardware = tuning_bool(map, "hardware")?.unwrap_or(true);
+    let step = match tuning_text(map, "quality")? {
         None | Some("normal") | Some("standard") => RateStep::Standard,
         Some("high") => RateStep::High,
         Some("maximum") => RateStep::Maximum,
         Some(other) => return Err(format!("Unknown quality step {other:?}")),
     };
-    let height = input
-        .get("height")
-        .and_then(serde_json::Value::as_u64)
-        .filter(|height| *height > 0)
-        .and_then(|height| u32::try_from(height).ok())
-        .filter(|height| *height > 0)
-        .unwrap_or_else(|| if saved.output_height > 0 { saved.output_height } else { 1080 });
-    let width = input
-        .get("width")
-        .and_then(serde_json::Value::as_u64)
-        .filter(|width| *width > 0)
-        .and_then(|width| u32::try_from(width).ok())
-        .unwrap_or_else(|| (u64::from(height) * 16 / 9) as u32);
-    let frame_rate = input
-        .get("frame_rate")
-        .and_then(serde_json::Value::as_u64)
-        .filter(|rate| *rate > 0)
-        .and_then(|rate| u32::try_from(rate).ok())
-        .unwrap_or(25);
-    let software_bitrate_kbps = input
-        .get("bitrate_kbps")
-        .and_then(serde_json::Value::as_u64)
-        .filter(|rate| *rate > 0)
-        .and_then(|rate| u32::try_from(rate).ok())
-        .unwrap_or(saved.bitrate_kbps);
+    let height = match tuning_positive_u32(map, "height")? {
+        Some(height) => height,
+        None => {
+            if saved.output_height > 0 {
+                saved.output_height
+            } else {
+                1080
+            }
+        }
+    };
+    let width = match tuning_positive_u32(map, "width")? {
+        Some(width) => width,
+        None => ((u64::from(height) * 16 / 9).max(1)).min(u64::from(u32::MAX)) as u32,
+    };
+    let frame_rate = tuning_positive_u32(map, "frame_rate")?.unwrap_or(25);
+    let software_bitrate_kbps = tuning_positive_u32(map, "bitrate_kbps")?
+        .unwrap_or_else(|| saved.bitrate_kbps.max(1));
     Ok(TuningInput {
         action,
         codec,
@@ -1751,6 +1797,14 @@ pub fn operation(
     saved: &SavedDelivery,
     families: &[CodecSupport],
 ) -> R<serde_json::Value> {
+    let map = input
+        .as_object()
+        .ok_or_else(|| "hw_encoder_tuning: expected a JSON object".to_string())?;
+    for key in map.keys() {
+        if !HW_ENCODER_TUNING_FIELDS.contains(&key.as_str()) {
+            return Err(format!("hw_encoder_tuning: unknown field {key:?}"));
+        }
+    }
     let tuning = negotiate_tuning(&read_tuning_input(input, saved)?, families)?;
     let input = &tuning.input;
     let profile = tuning.plan.profile();

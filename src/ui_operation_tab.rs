@@ -494,6 +494,518 @@ fn format_drive_watch_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_bytes_compact(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    const KIB: u64 = 1024;
+    if bytes >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_hw_encoder_tuning_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let platform = response["platform"].as_str().unwrap_or("Host encoder");
+    let action = response["action"].as_str().unwrap_or("plan");
+    let accepted = if response["accepted"].as_bool().unwrap_or(false) {
+        "Accepted"
+    } else {
+        "Rejected"
+    };
+    let hw_pref = if response["hardware_preferred"].as_bool().unwrap_or(true) {
+        "yes"
+    } else {
+        "no"
+    };
+    push_wrapped(
+        &mut lines,
+        format!("Platform: {platform}  ·  Action: {action}  ·  Status: {accepted}  ·  Hardware preferred: {hw_pref}"),
+    );
+
+    let width = response["picture"]["width"].as_u64().unwrap_or(0);
+    let height = response["picture"]["height"].as_u64().unwrap_or(0);
+    let fps = response["picture"]["frames_per_second"].as_u64().unwrap_or(0);
+    let quality = response["quality_step"].as_str().unwrap_or("normal");
+    let requested_codec = response["codec_request"].as_str().unwrap_or("HEVC");
+    push_wrapped(
+        &mut lines,
+        format!("Picture: {width}x{height} @ {fps} fps  ·  Quality: {quality}  ·  Requested codec: {requested_codec}"),
+    );
+
+    let codec_obj = &response["codec"];
+    let neg_codec = codec_obj["codec"].as_str().unwrap_or(requested_codec);
+    let pix_fmt = codec_obj["pixel_format"].as_str().unwrap_or("NV12");
+    let bit_depth = codec_obj["bit_depth"].as_u64().unwrap_or(8);
+    let path_kind = if codec_obj["hardware"].as_bool().unwrap_or(false) {
+        "hardware"
+    } else {
+        "software"
+    };
+    let rc_mode = codec_obj["rate_control"]
+        .as_str()
+        .or_else(|| response["rate"]["mode"].as_str())
+        .unwrap_or("variable bitrate");
+    let lookahead = codec_obj["lookahead_frames"].as_u64().unwrap_or(0);
+    let mut codec_line = format!(
+        "Negotiated codec: {neg_codec} ({pix_fmt}, {bit_depth}-bit, {path_kind})  ·  Rate control: {rc_mode}"
+    );
+    if lookahead > 0 {
+        codec_line.push_str(&format!("  ·  Lookahead: {lookahead} frame(s)"));
+    }
+    push_wrapped(&mut lines, codec_line);
+
+    let rate = &response["rate"];
+    let target_kbps = rate["target_bitrate_kbps"].as_u64().unwrap_or(0);
+    let max_kbps = rate["max_bitrate_kbps"].as_u64().unwrap_or(0);
+    let buf_kb = rate["buffer_size_kbits"].as_u64().unwrap_or(0);
+    let sw_kbps = response["software_bitrate_kbps"].as_u64().unwrap_or(0);
+    let qmin = rate["min_quantizer"].as_u64().unwrap_or(0);
+    let qmax = rate["max_quantizer"].as_u64().unwrap_or(51);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Bitrate: target {target_kbps} kbps  ·  max {max_kbps} kbps  ·  buffer {buf_kb} kb  ·  software {sw_kbps} kbps  ·  QP {qmin}-{qmax}"
+        ),
+    );
+
+    let gop = &response["picture_group"];
+    let kf = gop["keyframe_interval_frames"].as_u64().unwrap_or(0);
+    let bf = gop["max_b_frames"].as_u64().unwrap_or(0);
+    let refs = gop["reference_frames"].as_u64().unwrap_or(0);
+    let scene_cut = if gop["scene_cut_keyframes"].as_bool().unwrap_or(false) {
+        "on"
+    } else {
+        "off"
+    };
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Picture group: keyframe {kf} frames  ·  B-frames: {bf}  ·  References: {refs}  ·  Scene-cut keyframes: {scene_cut}"
+        ),
+    );
+
+    if let Some(attempts) = response["attempts"].as_array().filter(|a| !a.is_empty()) {
+        let summary = attempts
+            .iter()
+            .enumerate()
+            .map(|(idx, attempt)| {
+                let kind = if attempt["hardware"].as_bool().unwrap_or(false) {
+                    "Hardware"
+                } else {
+                    "Software"
+                };
+                let kbps = attempt["bitrate_kbps"].as_u64().unwrap_or(0);
+                format!("{}. {kind} @ {kbps} kbps", idx + 1)
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        push_wrapped(&mut lines, format!("Attempts: {summary}"));
+    }
+
+    let mut any_adjustment = false;
+    for adj in response["adjustments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(codec_obj["adjustments"].as_array().into_iter().flatten())
+    {
+        if let Some(detail) = adj["detail"].as_str().filter(|s| !s.is_empty()) {
+            any_adjustment = true;
+            push_wrapped(&mut lines, format!("Adjustment: {detail}"));
+        }
+    }
+    if !any_adjustment {
+        lines.push("Adjustments: none".to_owned());
+    }
+    lines
+}
+
+fn format_workload_scheduler_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("schedule");
+    let requested = response["requested"].as_str().unwrap_or("auto");
+    let accels = response
+        .pointer("/devices/accelerators")
+        .and_then(OperationValue::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let adapters = response
+        .pointer("/devices/compute/device_count")
+        .and_then(OperationValue::as_u64)
+        .unwrap_or(0);
+
+    if let Some(selected) = response["selected"].as_str() {
+        let honored = if response
+            .pointer("/schedule/preferred_honored")
+            .and_then(OperationValue::as_bool)
+            .unwrap_or(false)
+        {
+            "yes"
+        } else {
+            "no"
+        };
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Scheduler: {action}  ·  Requested: {requested}  ·  Selected: {selected}  ·  Preferred honored: {honored}"
+            ),
+        );
+    } else {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Scheduler: {action}  ·  Requested: {requested}  ·  Accelerators: {}  ·  Compute devices: {adapters}",
+                accels.len()
+            ),
+        );
+    }
+
+    let width = response["workload"]["width"].as_u64().unwrap_or(0);
+    let height = response["workload"]["height"].as_u64().unwrap_or(0);
+    let channels = response["workload"]["channels"].as_u64().unwrap_or(0);
+    let fmt = response["workload"]["format"].as_str().unwrap_or("fp16");
+    let tile_cfg = response["configuration"]["tile"].as_u64().unwrap_or(0);
+    let halo_cfg = response["configuration"]["halo"].as_u64().unwrap_or(0);
+    let budget_ms = response["configuration"]["budget_ms"].as_f64().unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Workload: {width}x{height}x{channels} ({fmt})  ·  Tile: {tile_cfg} px (halo {halo_cfg} px)  ·  Frame budget: {budget_ms:.2} ms"
+        ),
+    );
+
+    let budget = &response["budget"];
+    let mode = budget["mode"].as_str().unwrap_or("standard");
+    let ceiling = format_bytes_compact(budget["system_ceiling_bytes"].as_u64().unwrap_or(0));
+    let avail = format_bytes_compact(budget["system_available_bytes"].as_u64().unwrap_or(0));
+    let total = format_bytes_compact(budget["system_total_bytes"].as_u64().unwrap_or(0));
+    push_wrapped(
+        &mut lines,
+        format!("Memory budget ({mode}): ceiling {ceiling}  ·  available {avail} of {total}"),
+    );
+
+    if let Some(schedule) = response.get("schedule").filter(|v| v.is_object()) {
+        let engine = schedule["engine"].as_str().unwrap_or("CPU");
+        let dispatches = schedule["total_dispatches"].as_u64().unwrap_or(0);
+        let cols = schedule["tiles"]["columns"].as_u64().unwrap_or(0);
+        let rows = schedule["tiles"]["rows"].as_u64().unwrap_or(0);
+        let tw = schedule["tiles"]["tile"]["width"].as_u64().unwrap_or(0);
+        let th = schedule["tiles"]["tile"]["height"].as_u64().unwrap_or(0);
+        let batch = schedule["batch"].as_u64().unwrap_or(1);
+        let sample_bytes = format_bytes_compact(schedule["per_sample_bytes"].as_u64().unwrap_or(0));
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Execution plan: {engine}  ·  {dispatches} dispatch(es) ({cols}x{rows} grid, {tw}x{th} tile)  ·  Batch: {batch}  ·  Sample: {sample_bytes}"
+            ),
+        );
+
+        if let Some(placements) = response["placements"].as_array().filter(|p| !p.is_empty()) {
+            let summary = placements
+                .iter()
+                .map(|p| {
+                    let pref = p["preferred"].as_str().unwrap_or("engine");
+                    if p["placed"].as_bool().unwrap_or(false) {
+                        let eng = p["engine"].as_str().unwrap_or("CPU");
+                        let disp = p["total_dispatches"].as_u64().unwrap_or(0);
+                        let tag = if p["preferred_honored"].as_bool().unwrap_or(false) {
+                            ", honored"
+                        } else {
+                            ", fallback"
+                        };
+                        format!("{pref} -> {eng} ({disp} dispatches{tag})")
+                    } else {
+                        let err = p["error"].as_str().unwrap_or("unavailable");
+                        format!("{pref} -> refused ({err})")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+            push_wrapped(&mut lines, format!("Placements: {summary}"));
+        }
+
+        if let Some(skipped) = schedule["skipped"].as_array().filter(|s| !s.is_empty()) {
+            let summary = skipped
+                .iter()
+                .filter_map(|s| {
+                    Some(format!(
+                        "{} ({})",
+                        s["engine"].as_str()?,
+                        s["reason"].as_str()?
+                    ))
+                })
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+            if !summary.is_empty() {
+                push_wrapped(&mut lines, format!("Skipped engines: {summary}"));
+            }
+        }
+    }
+
+    if accels.is_empty() {
+        lines.push("Devices: CPU multicore baseline active (no discrete accelerator reported)".to_owned());
+    } else {
+        for accel in accels {
+            let kind = accel["kind"].as_str().unwrap_or("accelerator");
+            let name = accel["name"].as_str().unwrap_or("device");
+            let mem = format_bytes_compact(accel["device_bytes"].as_u64().unwrap_or(0));
+            let unified = if accel["unified"].as_bool().unwrap_or(false) {
+                "unified"
+            } else {
+                "dedicated"
+            };
+            push_wrapped(&mut lines, format!("Device: {kind} — {name} ({mem}, {unified})"));
+        }
+    }
+    lines
+}
+
+fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("scan");
+    let platform = response["platform"].as_str().unwrap_or("host");
+    let devices = response["devices"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let engines = response["engines"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let eligible_count = engines
+        .iter()
+        .filter(|e| e["eligible"].as_bool().unwrap_or(false))
+        .count();
+
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Accelerator kernels: {action}  ·  Platform: {platform}  ·  Eligible engines: {eligible_count}/{}  ·  OS devices: {}",
+            engines.len(),
+            devices.len()
+        ),
+    );
+
+    if action == "dispatch" {
+        let kernel = response["kernel"].as_str().unwrap_or("Lanczos3");
+        let sw = response["source"]["width"].as_u64().unwrap_or(0);
+        let sh = response["source"]["height"].as_u64().unwrap_or(0);
+        let sfmt = response["source"]["format"].as_str().unwrap_or("Gray8");
+        let tw = response["target"]["width"].as_u64().unwrap_or(0);
+        let th = response["target"]["height"].as_u64().unwrap_or(0);
+        let tfmt = response["target"]["format"].as_str().unwrap_or("Gray8");
+        let tile_w = response["tile"]["width"].as_u64().unwrap_or(0);
+        let tile_h = response["tile"]["height"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Dispatch: {kernel}  ·  Source: {sw}x{sh} ({sfmt}) -> Target: {tw}x{th} ({tfmt})  ·  Tile: {tile_w}x{tile_h}"
+            ),
+        );
+        let receipt = &response["receipt"];
+        let count = receipt["dispatches"].as_array().map_or(0, Vec::len);
+        let out_bytes = format_bytes_compact(receipt["output"]["bytes"].as_u64().unwrap_or(0));
+        let planes = receipt["output"]["planes"].as_u64().unwrap_or(0);
+        let det = if receipt["deterministic"].as_bool().unwrap_or(false) {
+            "yes"
+        } else {
+            "no"
+        };
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Receipt: {count} tile dispatch(es)  ·  Output: {out_bytes} ({planes} plane(s))  ·  Deterministic: {det}"
+            ),
+        );
+    }
+
+    if action == "bind" {
+        let tile_w = response["tile"]["width"].as_u64().unwrap_or(0);
+        let tile_h = response["tile"]["height"].as_u64().unwrap_or(0);
+        let stages = response
+            .pointer("/graph/stages")
+            .and_then(OperationValue::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{} -> {}x{}",
+                            s["kernel"].as_str().unwrap_or("kernel"),
+                            s["target_width"].as_u64().unwrap_or(0),
+                            s["target_height"].as_u64().unwrap_or(0)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" -> ")
+            })
+            .unwrap_or_default();
+        push_wrapped(
+            &mut lines,
+            format!("Graph: {stages}  ·  Tile: {tile_w}x{tile_h}"),
+        );
+        for binding in response["bindings"].as_array().into_iter().flatten() {
+            let eng = binding["engine"].as_str().unwrap_or("Engine");
+            if binding["bound"].as_bool().unwrap_or(false) {
+                let desc = binding["describe"].as_str().unwrap_or("bound");
+                let nodes = binding["nodes"].as_u64().unwrap_or(0);
+                push_wrapped(&mut lines, format!("Binding {eng}: {desc} ({nodes} node(s))"));
+            } else {
+                let err = binding["error"].as_str().unwrap_or("unavailable");
+                push_wrapped(&mut lines, format!("Binding {eng}: unbound — {err}"));
+            }
+        }
+    }
+
+    for eng in engines {
+        let name = eng["engine"].as_str().unwrap_or("Engine");
+        let status = if eng["eligible"].as_bool().unwrap_or(false) {
+            "eligible"
+        } else if eng["present"].as_bool().unwrap_or(false) {
+            "disabled"
+        } else {
+            "not present"
+        };
+        let vec_bytes = eng["vector_bytes"].as_u64().unwrap_or(0);
+        let wg = eng["workgroup"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|v| v.as_u64().unwrap_or(1).to_string())
+                    .collect::<Vec<_>>()
+                    .join("x")
+            })
+            .unwrap_or_else(|| "1x1x1".to_owned());
+        push_wrapped(
+            &mut lines,
+            format!("Engine {name}: {status}  ·  Vector width: {vec_bytes} B  ·  Workgroup: {wg}"),
+        );
+    }
+    lines
+}
+
+fn format_codec_widgets_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let enc = &response["encoder"];
+    let telem = &response["state"]["widget.disc-library.encoder-telemetry"];
+    let hdr = &response["state"]["widget.disc-library.hdr-color"];
+
+    let telem_state = telem["state"].as_str().unwrap_or("measured");
+    let platform = enc["platform"].as_str().unwrap_or("Host encoder");
+    let codec = enc["codec"].as_str().unwrap_or("HEVC");
+    let pix_fmt = enc["pixel_format"].as_str().unwrap_or("NV12");
+    let depth = enc["bit_depth"].as_u64().unwrap_or(8);
+    let rc = enc["rate_control"].as_str().unwrap_or("variable bitrate");
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Encoder telemetry ({telem_state}): {platform}  ·  Negotiated: {codec} {pix_fmt} ({depth}-bit, {rc})"
+        ),
+    );
+
+    let m_enc = enc["measured_encoder"].as_str().unwrap_or("H.264");
+    let mw = enc["measurement"]["width"].as_u64().unwrap_or(0);
+    let mh = enc["measurement"]["height"].as_u64().unwrap_or(0);
+    let mf = enc["measurement"]["frames"].as_u64().unwrap_or(0);
+    let m_bytes = enc["measured_bytes"].as_u64().unwrap_or(0);
+    let m_kbps = enc["measured_bitrate_kbps"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Measured run: {m_enc} {mw}x{mh} ({mf} frames)  ·  {m_bytes} bytes  ·  {m_kbps} kbps"
+        ),
+    );
+
+    if let Some(rows) = telem["rows"].as_array() {
+        let lookup = |field: &str| -> Option<&str> {
+            rows.iter()
+                .find(|r| r["field"].as_str() == Some(field))
+                .and_then(|r| r["value"].as_str())
+        };
+        let mut parts = Vec::new();
+        if let Some(v) = lookup("target_rate") {
+            parts.push(format!("target {v}"));
+        }
+        if let Some(v) = lookup("maximum_rate") {
+            parts.push(format!("max {v}"));
+        }
+        if let Some(v) = lookup("buffer") {
+            parts.push(format!("buffer {v}"));
+        }
+        if let Some(v) = lookup("quantizer_range") {
+            parts.push(format!("QP {v}"));
+        }
+        if let Some(v) = lookup("quantizer") {
+            parts.push(format!("settled QP {v}"));
+        }
+        if let Some(v) = lookup("keyframe_interval") {
+            parts.push(format!("keyframe {v}"));
+        }
+        if !parts.is_empty() {
+            push_wrapped(&mut lines, format!("Telemetry: {}", parts.join("  ·  ")));
+        }
+    }
+
+    if response["stream"].is_object() {
+        let scodec = response["stream"]["codec"]
+            .as_str()
+            .unwrap_or("stream")
+            .to_uppercase();
+        let sbytes = response["stream"]["bytes"].as_u64().unwrap_or(0);
+        let spath = response["stream"]["path"].as_str().unwrap_or("");
+        let mut stream_line = format!("Stream: {scodec}  ·  {sbytes} bytes");
+        if let Some(seq) = response["stream"]
+            .get("sequence_header")
+            .filter(|v| v.is_object())
+        {
+            let w = seq["width"].as_u64().unwrap_or(0);
+            let h = seq["height"].as_u64().unwrap_or(0);
+            let bd = seq["bit_depth"].as_u64().unwrap_or(8);
+            let prof = seq["profile_name"].as_str().unwrap_or("main");
+            stream_line.push_str(&format!("  ·  {w}x{h} {bd}-bit ({prof})"));
+        }
+        if !spath.is_empty() {
+            stream_line.push_str(&format!("  ·  {spath}"));
+        }
+        push_wrapped(&mut lines, stream_line);
+    } else {
+        lines.push("Stream: none presented".to_owned());
+    }
+
+    let hdr_state = hdr["state"].as_str().unwrap_or("unreported");
+    if let Some(rows) = hdr["rows"].as_array().filter(|r| !r.is_empty()) {
+        let summary = rows
+            .iter()
+            .filter_map(|r| {
+                let field = r["field"].as_str()?.replace('_', " ");
+                let val = r["value"].as_str()?;
+                Some(format!("{field}: {val}"))
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        push_wrapped(&mut lines, format!("HDR & colour ({hdr_state}): {summary}"));
+    }
+
+    if let Some(outcomes) = response["outcomes"].as_array().filter(|o| !o.is_empty()) {
+        let summary = outcomes
+            .iter()
+            .filter_map(|o| {
+                Some(format!(
+                    "{} -> {} ({})",
+                    o["command"].as_str()?,
+                    o["outcome"].as_str()?,
+                    o["state"].as_str().unwrap_or("ok")
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        if !summary.is_empty() {
+            push_wrapped(&mut lines, format!("Commands: {summary}"));
+        }
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -521,8 +1033,20 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "hw_encoder_tuning" {
+            let lines = format_hw_encoder_tuning_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "crash_safe_recover" {
             let lines = format_crash_safe_recover_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "workload_scheduler" {
+            let lines = format_workload_scheduler_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -531,6 +1055,18 @@ fn operation_result_lines(
             let lines = format_studio_status_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
+            }
+        }
+        if kind == "accel_kernels" {
+            let lines = format_accel_kernels_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "codec_widgets" {
+            let lines = format_codec_widgets_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Rows"));
             }
         }
         if resp
@@ -566,7 +1102,15 @@ fn operation_result_lines(
         }
         if matches!(
             kind,
-            "disc_identify" | "drive_watch" | "replay_save" | "crash_safe_recover" | "studio_status"
+            "disc_identify"
+                | "drive_watch"
+                | "replay_save"
+                | "crash_safe_recover"
+                | "studio_status"
+                | "hw_encoder_tuning"
+                | "workload_scheduler"
+                | "accel_kernels"
+                | "codec_widgets"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1165,6 +1709,21 @@ impl App {
                     }
                     self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(true));
                 }
+            }
+            if value == "hw_encoder_tuning" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                if origin != crate::settings_registry::Origin::BuiltInDefault
+                    && configured.get("hardware").is_some()
+                {
+                    self.operation.configured_bools.insert("hardware".into());
+                }
+                self.operation.bool_defaults.insert(
+                    "hardware".into(),
+                    configured["hardware"].as_bool().unwrap_or(true),
+                );
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             self.operation.rows.clear();
@@ -2203,6 +2762,10 @@ impl App {
                                     | "replay_save"
                                     | "crash_safe_recover"
                                     | "studio_status"
+                                    | "hw_encoder_tuning"
+                                    | "workload_scheduler"
+                                    | "accel_kernels"
+                                    | "codec_widgets"
                             )
                         {
                             CYAN
@@ -3330,6 +3893,10 @@ mod operation_tests {
         // carries the command to the engine like every other field, and the
         // operation runs against the real host encoder.
         app.action("op:kind:hw_encoder_tuning").unwrap();
+        assert!(
+            app.operation.effective_bool("hardware"),
+            "GUI hardware toggle must default to true to match engine default"
+        );
         app.action("op:choice:action:renegotiate").unwrap();
         app.action("op:choice:codec:hevc").unwrap();
         let payload: OperationValue =
@@ -3342,7 +3909,23 @@ mod operation_tests {
         assert_eq!(report["operation"], "hw_encoder_tuning");
         assert_eq!(report["action"], "renegotiate");
         assert_eq!(report["codec_request"], "HEVC");
+        assert_eq!(report["hardware_preferred"], true);
         assert!(report["attempts"].as_array().is_some_and(|a| !a.is_empty()));
+        let (tuning_lines, _) = operation_result_lines(
+            "hw_encoder_tuning",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("hw_encoder_tuning formats human-readable lines");
+        assert!(tuning_lines[0].starts_with("Platform:"), "{tuning_lines:?}");
+        assert!(tuning_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{tuning_lines:?}");
+
+        // Toggling hardware once turns it to false and sends hardware=false.
+        app.action("op:toggle:hardware").unwrap();
+        assert!(!app.operation.effective_bool("hardware"));
+        let toggled_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(toggled_payload["hardware"], false);
 
         // The scheduler command travels the same way.
         app.action("op:kind:workload_scheduler").unwrap();
@@ -3356,6 +3939,14 @@ mod operation_tests {
         assert_eq!(report["operation"], "workload_scheduler");
         assert_eq!(report["action"], "status");
         assert!(report["devices"]["accelerators"].is_array());
+        let (sched_lines, _) = operation_result_lines(
+            "workload_scheduler",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("workload_scheduler formats human-readable lines");
+        assert!(sched_lines[0].starts_with("Scheduler:"), "{sched_lines:?}");
+        assert!(sched_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{sched_lines:?}");
 
         // The kernel command too.
         app.action("op:kind:accel_kernels").unwrap();
@@ -3368,6 +3959,17 @@ mod operation_tests {
             serde_json::from_str(&app.operation.result).expect(&app.operation.result);
         assert_eq!(report["operation"], "accel_kernels");
         assert!(report["engines"].as_array().is_some_and(|e| !e.is_empty()));
+        let (kernel_lines, _) = operation_result_lines(
+            "accel_kernels",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("accel_kernels formats human-readable lines");
+        assert!(
+            kernel_lines[0].starts_with("Accelerator kernels:"),
+            "{kernel_lines:?}"
+        );
+        assert!(kernel_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{kernel_lines:?}");
     }
 
     #[test]
@@ -3404,5 +4006,16 @@ mod operation_tests {
             report["state"]["widget.disc-library.encoder-telemetry"]["state"],
             "measured"
         );
+        let (widget_lines, _) = operation_result_lines(
+            "codec_widgets",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("codec_widgets formats human-readable lines");
+        assert!(
+            widget_lines[0].starts_with("Encoder telemetry"),
+            "{widget_lines:?}"
+        );
+        assert!(widget_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{widget_lines:?}");
     }
 }
