@@ -7,6 +7,18 @@ use std::{
     time::Duration,
 };
 
+fn drain_stderr(
+    stderr: Option<std::process::ChildStderr>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    stderr.map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut drained = Vec::new();
+            let _ = pipe.read_to_end(&mut drained);
+            drained
+        })
+    })
+}
+
 struct Server(Child);
 fn wait_receiver_ready(address: std::net::SocketAddr) {
     for _ in 0..150 {
@@ -46,7 +58,7 @@ fn served_capture_saves_playable_replay() {
         .local_addr()
         .unwrap();
     let phrase = "local program connection";
-    let receiver = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+    let mut receiver = Command::new(env!("CARGO_BIN_EXE_disc-library"))
         .env("DISC_LIBRARY_DATA", &root)
         .env("DISC_LIBRARY_SRT_PASSPHRASE", phrase)
         .args([
@@ -59,6 +71,7 @@ fn served_capture_saves_playable_replay() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let receiver_stderr = drain_stderr(receiver.stderr.take());
     wait_receiver_ready(address);
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_disc-library"))
@@ -139,10 +152,13 @@ fn served_capture_saves_playable_replay() {
         false
     );
     let stream = receiver.wait_with_output().unwrap();
+    let receiver_err = receiver_stderr
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
     assert!(
         stream.status.success(),
         "{}",
-        String::from_utf8_lossy(&stream.stderr)
+        String::from_utf8_lossy(&receiver_err)
     );
     let streamed: Value = serde_json::from_slice(&stream.stdout).unwrap();
     let packets = streamed["packets"].as_array().unwrap();
@@ -181,11 +197,12 @@ fn served_capture_saves_playable_replay() {
     assert!(bytes.windows(4).any(|part| part == b"mdat"));
     assert!(bytes.windows(4).any(|part| part == b"moov"));
     let address = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let receiver = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+    let mut receiver = Command::new(env!("CARGO_BIN_EXE_disc-library"))
         .env("DISC_LIBRARY_DATA",&root)
         .env("DISC_LIBRARY_SRT_PASSPHRASE",phrase)
         .args(["--transport-srt","live-receive",&json!({"role":"listener","bind":address.to_string(),"count":2,"timeout_ms":30000}).to_string()])
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let receiver_stderr = drain_stderr(receiver.stderr.take());
     wait_receiver_ready(address);
     let endpoint=format!("srt://{address}?mode=caller");
     let toggle=json!({"stroke":"Ctrl+S","endpoint":endpoint,"bindings":{"Ctrl+S":{"kind":"toggle_streaming"}}});
@@ -195,7 +212,10 @@ fn served_capture_saves_playable_replay() {
     assert!(started.to_string().find(&endpoint).is_none(),"endpoint is private");
     assert_eq!(call("studio_status",json!({}))["structuredContent"]["stream"]["running"],true);
     let streamed=receiver.wait_with_output().unwrap();
-    assert!(streamed.status.success(),"{}",String::from_utf8_lossy(&streamed.stderr));
+    let receiver_err = receiver_stderr
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    assert!(streamed.status.success(),"{}",String::from_utf8_lossy(&receiver_err));
     let received: Value=serde_json::from_slice(&streamed.stdout).unwrap();
     assert!(received["packets"].as_array().is_some_and(|packets|!packets.is_empty()));
     let stopped=call("hotkey_macros",toggle);

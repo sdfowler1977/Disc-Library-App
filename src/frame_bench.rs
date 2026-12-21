@@ -29,7 +29,12 @@ fn token(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
     String::from_utf8(bytes[start..*pos].to_vec()).map_err(|e| e.to_string())
 }
 
-pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
+pub fn bench(
+    input: &Path,
+    out: &Path,
+    scale: usize,
+    request: Option<&crate::accelerator::Options>,
+) -> Result<Value, String> {
     crate::accelerator::configuration_check()?;
     if scale == 0 {
         return Err("Scale must be positive".into());
@@ -83,7 +88,8 @@ pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
     let output_bytes = u64::try_from(out_len).map_err(|_| "Output size overflow")?;
     let resident_bytes = input_bytes
         .checked_mul(5)
-        .and_then(|n| output_bytes.checked_mul(9).and_then(|m| n.checked_add(m)))
+        // Includes both the measured output and the full FP32 CPU reference.
+        .and_then(|n| output_bytes.checked_mul(13).and_then(|m| n.checked_add(m)))
         .ok_or("Frame memory overflow")?;
     let policy = crate::memory_budget::BudgetPolicy::new(
         crate::memory_budget::ResourceMode::Standard,
@@ -109,7 +115,27 @@ pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
         );
     }
     let start = Instant::now();
-    let (result, receipt) = crate::accelerator::process_channels(&pixels, width, height, scale, 3)?;
+    let (result, receipt) = crate::accelerator::benchmark(&pixels, width, height, scale, request)?;
+    let elapsed_us = receipt["elapsed_us"].as_u64().map(u128::from).unwrap_or_else(|| start.elapsed().as_micros());
+    let reference = crate::accelerator::cpu_reference(&pixels, width, height, scale, 3)?;
+    if reference.len() != result.len() {
+        return Err("CPU reference dimensions differ".into());
+    }
+    // Compare emitted eight-bit samples so the metric matches frame.ppm.
+    let mut max_pixel_error = 0u8;
+    let mut sum_square_error = 0.0f64;
+    for (&actual, &expected) in result.iter().zip(&reference) {
+        let code = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let delta = code(actual).abs_diff(code(expected));
+        max_pixel_error = max_pixel_error.max(delta);
+        sum_square_error += f64::from(delta).powi(2);
+    }
+    let mse = sum_square_error / result.len() as f64;
+    let psnr_db = if mse == 0.0 {
+        None
+    } else {
+        Some(10.0 * (255.0f64.powi(2) / mse).log10())
+    };
     let plane_len = ow.checked_mul(oh).ok_or("Output size overflow")?;
     if result.len() != plane_len.checked_mul(3).ok_or("Output size overflow")? {
         return Err("Accelerator returned incorrect dimensions".into());
@@ -125,7 +151,6 @@ pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
             output[pixel * 3 + channel] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
-    let elapsed_us = start.elapsed().as_micros();
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
     if !out
         .symlink_metadata()
@@ -161,7 +186,11 @@ pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
         reason
     } else if requested == "cpu" {
         "CPU requested"
-    } else if backend == requested {
+    } else if backend
+        == requested
+            .split_once(':')
+            .map_or(requested, |(kind, _)| kind)
+    {
         "Requested accelerator executed"
     } else if requested == "auto" && backend == "cpu" {
         "No eligible accelerator selected; CPU executed"
@@ -173,7 +202,7 @@ pub fn bench(input: &Path, out: &Path, scale: usize) -> Result<Value, String> {
         "Accelerator dispatch failed; fallback executed"
     };
     Ok(
-        json!({"requested":requested,"selected":receipt["selected"],"backend":backend,"active_backend":receipt["active_backend"],"device_tile_count":receipt["device_tile_count"],"cpu_tile_count":receipt["cpu_tile_count"],"reason":reason,"fallback_reason":receipt["fallback_reason"],"device_operators":receipt["device_operators"],"elapsed_us":elapsed_us,"tiles":receipt["tiles"],"output":target.display().to_string(),"width":ow,"height":oh,"planes":receipt["planes"],"p95_ms":receipt["p95_ms"],"p95_tile_ms":receipt["p95_tile_ms"],"p95_estimated_frame_ms":receipt["p95_estimated_frame_ms"],"p95_frame_elapsed_ms":receipt["p95_frame_elapsed_ms"],"fallback_errors":fallback_errors,"npu_tiles":receipt["npu_tiles"],"gpu_tiles":receipt["gpu_tiles"],"cpu_tiles":receipt["cpu_tiles"],"dsp_tiles":receipt["dsp_tiles"]}),
+        json!({"requested":requested,"selected":receipt["selected"],"backend":backend,"active_backend":receipt["active_backend"],"device_tile_count":receipt["device_tile_count"],"cpu_tile_count":receipt["cpu_tile_count"],"reason":reason,"fallback_reason":receipt["fallback_reason"],"device_operators":receipt["device_operators"],"elapsed_us":elapsed_us,"tiles":receipt["tiles"],"output":target.display().to_string(),"width":ow,"height":oh,"planes":receipt["planes"],"max_pixel_error":max_pixel_error,"mse":mse,"psnr_db":psnr_db,"within_tolerance":max_pixel_error <= 1,"p95_ms":receipt["p95_ms"],"p95_tile_ms":receipt["p95_tile_ms"],"p95_estimated_frame_ms":receipt["p95_estimated_frame_ms"],"p95_frame_elapsed_ms":receipt["p95_frame_elapsed_ms"],"fallback_errors":fallback_errors,"npu_tiles":receipt["npu_tiles"],"gpu_tiles":receipt["gpu_tiles"],"cpu_tiles":receipt["cpu_tiles"],"dsp_tiles":receipt["dsp_tiles"]}),
     )
 }
 
@@ -187,9 +216,10 @@ fn parsed_args(a: &[String]) -> Result<(Vec<String>, Option<crate::accelerator::
         ("--accel-halo", "halo"),
         ("--accel-budget-ms", "budget"),
     ];
+    let frame = a.iter().any(|value| matches!(value.as_str(), "--accel-probe" | "--accel-bench"));
     let mut i = 1;
     while i < a.len() {
-        let found = flags.iter().enumerate().find_map(|(n, (flag, field))| {
+        let found = flags.iter().enumerate().chain(frame.then_some((0, &("--backend", "accelerator")))).find_map(|(n, (flag, field))| {
             if a[i] == *flag {
                 Some((n, *flag, *field, None))
             } else {
@@ -221,13 +251,6 @@ fn parsed_args(a: &[String]) -> Result<(Vec<String>, Option<crate::accelerator::
     }
     Ok((clean, options))
 }
-pub fn configure_args(a: &[String]) -> Result<(), String> {
-    let (_, options) = parsed_args(a)?;
-    if let Some(o) = options {
-        crate::accelerator::configure(&o.accelerator, o.tile, o.halo, o.budget_ms)?;
-    }
-    Ok(())
-}
 pub fn configure_and_strip(a: &[String]) -> Result<Vec<String>, String> {
     let (clean, options) = parsed_args(a)?;
     if let Some(o) = options {
@@ -246,7 +269,10 @@ fn set_option(o: &mut crate::accelerator::Options, field: &str, value: &str) -> 
 }
 pub fn cli(a: &[String]) -> Result<String, String> {
     crate::accelerator::configuration_check()?;
-    configure_args(a)?;
+    let (_, request) = parsed_args(a)?;
+    if let Some(o) = &request {
+        crate::accelerator::configure(&o.accelerator, o.tile, o.halo, o.budget_ms)?;
+    }
     if a.iter().any(|v| v == "--accel-probe") {
         return Ok(crate::accelerator::probe().to_string());
     }
@@ -271,7 +297,7 @@ pub fn cli(a: &[String]) -> Result<String, String> {
     } else {
         2
     };
-    Ok(bench(Path::new(input), Path::new(out), scale)?.to_string())
+    Ok(bench(Path::new(input), Path::new(out), scale, None)?.to_string())
 }
 
 pub fn rpc(name: &str, args: &Value) -> Result<Value, String> {
@@ -313,7 +339,19 @@ pub fn rpc(name: &str, args: &Value) -> Result<Value, String> {
                 Ok(crate::accelerator::status())
             }
         }
-        "accelerator.bench" => bench(
+        "accelerator.bench" => {
+            let mut options = crate::accelerator::options();
+            let scoped = ["backend", "accelerator", "tile", "halo", "budget_ms"].iter().any(|key| args.get(*key).is_some());
+            let requested = match (args.get("backend"), args.get("accelerator")) {
+                (Some(_), Some(_)) => return Err("Duplicate accelerator selection".into()),
+                (Some(value), None) | (None, Some(value)) => Some(value.as_str().ok_or("Invalid accelerator")?),
+                (None, None) => None,
+            };
+            if let Some(value) = requested { options.accelerator = value.into(); }
+            if let Some(value) = args.get("tile") { options.tile = usize::try_from(value.as_u64().ok_or("Invalid tile")?).map_err(|_| "Invalid tile")?; }
+            if let Some(value) = args.get("halo") { options.halo = usize::try_from(value.as_u64().ok_or("Invalid halo")?).map_err(|_| "Invalid halo")?; }
+            if let Some(value) = args.get("budget_ms") { options.budget_ms = value.as_f64().ok_or("Invalid budget_ms")?; }
+            bench(
             Path::new(args["input"].as_str().ok_or("Missing input")?),
             Path::new(args["out"].as_str().ok_or("Missing out")?),
             usize::try_from(match args.get("scale") {
@@ -321,7 +359,9 @@ pub fn rpc(name: &str, args: &Value) -> Result<Value, String> {
                 None => 2,
             })
             .map_err(|_| "Invalid scale")?,
-        ),
+            scoped.then_some(&options),
+        )
+        },
         _ => Err("Unknown accelerator method".into()),
     }
 }

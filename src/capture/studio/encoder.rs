@@ -1123,10 +1123,32 @@ mod tests {
 
         let restored = read_packet_file(&path).unwrap();
         assert_eq!(restored.packets, packets);
-        // The recording states the codec and the picture format it holds.
+        // The recording states the codec, the picture format and the
+        // lookahead it holds: whatever this machine's own negotiation
+        // landed on. A machine without a HEVC encoder falls back to AV1,
+        // and a machine whose AV1 encoder takes the picture at ten bits
+        // records a P010 picture; the announcement names the real profile
+        // and the file carries it back unchanged.
+        let receipt = config.receipt();
         assert_eq!(restored.announcement, config.announcement());
         assert!(
-            restored.announcement.contains("format=NV12"),
+            restored
+                .announcement
+                .contains(&format!("codec={}", receipt.codec.label())),
+            "{}",
+            restored.announcement
+        );
+        assert!(
+            restored
+                .announcement
+                .contains(&format!("format={}", receipt.pixel_format.label())),
+            "{}",
+            restored.announcement
+        );
+        assert!(
+            restored
+                .announcement
+                .contains(&format!("lookahead={}", receipt.lookahead_frames)),
             "{}",
             restored.announcement
         );
