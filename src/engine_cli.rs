@@ -4927,6 +4927,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "accel_kernels" => crate::accel_kernels::operation(&x),
         "color_scopes" => {
             sync_memory_budget_settings()?;
+            let _ = color_scopes::VIDEO_DECODER.set(decode_color_scopes_video);
             color_scopes::operation(&x)
         }
         _ => Err("Unknown operation".into()),
@@ -4941,6 +4942,285 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
     }
     result
+}
+
+fn color_scopes_frame_from_rgb24(
+    width: usize,
+    height: usize,
+    rgb: &[u8],
+) -> R<crate::color_scopes::Frame> {
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("Decoded video picture geometry overflows")?;
+    let expected = pixels
+        .checked_mul(3)
+        .ok_or("Decoded video RGB byte count overflows")?;
+    if rgb.len() != expected {
+        return Err(format!(
+            "Decoded video picture carries {} bytes, expected {} for {}x{}",
+            rgb.len(),
+            expected,
+            width,
+            height
+        ));
+    }
+    let mut red = Vec::new();
+    let mut green = Vec::new();
+    let mut blue = Vec::new();
+    red.try_reserve_exact(pixels)
+        .map_err(|e| format!("Could not allocate decoded red plane: {e}"))?;
+    green
+        .try_reserve_exact(pixels)
+        .map_err(|e| format!("Could not allocate decoded green plane: {e}"))?;
+    blue.try_reserve_exact(pixels)
+        .map_err(|e| format!("Could not allocate decoded blue plane: {e}"))?;
+    for px in rgb.chunks_exact(3) {
+        red.push(px[0]);
+        green.push(px[1]);
+        blue.push(px[2]);
+    }
+    crate::color_scopes::Frame::from_eight_bit(width, height, &red, &green, &blue)
+}
+
+fn select_color_scopes_video_frame(
+    selection: crate::color_scopes::VideoSelection,
+    total_frames: usize,
+    pts_ns: &[u64],
+    duration_ns: u64,
+) -> R<(usize, u64)> {
+    if total_frames == 0 || pts_ns.is_empty() {
+        return Err("The video source contains no decodable picture frames".into());
+    }
+    let selected = match selection {
+        crate::color_scopes::VideoSelection::Default => 0,
+        crate::color_scopes::VideoSelection::Frame(index) => {
+            if index >= total_frames {
+                return Err(format!(
+                    "frame {index} is out of range for video source with {total_frames} frames \
+                     (0..={})",
+                    total_frames - 1
+                ));
+            }
+            index
+        }
+        crate::color_scopes::VideoSelection::TimestampNs(target_ns) => {
+            let max_ns = duration_ns.max(*pts_ns.last().unwrap_or(&0));
+            if target_ns > max_ns {
+                return Err(format!(
+                    "Requested timestamp ({} ms) exceeds video duration ({} ms)",
+                    target_ns / 1_000_000,
+                    max_ns / 1_000_000
+                ));
+            }
+            let mut chosen = 0usize;
+            for (idx, &pts) in pts_ns.iter().enumerate() {
+                if pts <= target_ns {
+                    chosen = idx;
+                } else {
+                    break;
+                }
+            }
+            chosen
+        }
+    };
+    let timestamp_ms = (pts_ns[selected] + 500_000) / 1_000_000;
+    Ok((selected, timestamp_ms))
+}
+
+fn decode_color_scopes_video(
+    path: &std::path::Path,
+    selection: crate::color_scopes::VideoSelection,
+) -> R<crate::color_scopes::VideoSourceFrame> {
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    let head_len = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .map_err(|e| format!("The video at {} could not be read: {e}", path.display()))?;
+    let probe = &head[..head_len];
+
+    let looks_iso_bmff = probe.len() >= 8
+        && matches!(
+            &probe[4..8],
+            b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot" | b"udta" | b"uuid"
+        );
+    let ext_mov = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mov") || e.eq_ignore_ascii_case("qt"));
+
+    if looks_iso_bmff || ext_mov {
+        let format = if (probe.len() >= 12 && &probe[4..8] == b"ftyp" && &probe[8..12] == b"qt  ")
+            || (probe.len() >= 8 && matches!(&probe[4..8], b"wide" | b"pnot"))
+            || ext_mov
+        {
+            "mov"
+        } else {
+            "mp4"
+        };
+        let tracks = crate::media_pipeline::mp4::read_tracks(path)
+            .map_err(|e| format!("Cannot read {format} container at {}: {e}", path.display()))?;
+        let video = tracks
+            .iter()
+            .find(|t| t.is_video())
+            .ok_or_else(|| format!("The {format} container at {} has no video track", path.display()))?;
+        let total_frames = video.sizes.len();
+        if total_frames == 0 {
+            return Err(format!(
+                "The {format} video track at {} contains zero frames",
+                path.display()
+            ));
+        }
+        if video.timescale == 0
+            || video.sample_durations.len() != total_frames
+            || video.sample_durations.contains(&0)
+        {
+            return Err(format!(
+                "The {format} video track at {} has an invalid sample clock",
+                path.display()
+            ));
+        }
+
+        let mut display_order = Vec::with_capacity(total_frames);
+        let mut decode_tick = 0i128;
+        for idx in 0..total_frames {
+            let offset = i128::from(video.composition_offsets.get(idx).copied().unwrap_or(0));
+            display_order.push((decode_tick + offset, idx));
+            decode_tick += i128::from(video.sample_durations[idx]);
+        }
+        display_order.sort_by_key(|&(tick, idx)| (tick, idx));
+        let first_tick = display_order[0].0;
+        let timescale = u128::from(video.timescale);
+        let pts_ns: Vec<u64> = display_order
+            .iter()
+            .map(|&(tick, _)| {
+                let rel = (tick - first_tick).max(0) as u128;
+                (rel * 1_000_000_000 / timescale) as u64
+            })
+            .collect();
+        let total_ticks = if video.duration_ticks > 0 {
+            u128::from(video.duration_ticks)
+        } else {
+            decode_tick.max(0) as u128
+        };
+        let duration_ns = (total_ticks * 1_000_000_000 / timescale) as u64;
+        let (selected_frame, timestamp_ms) =
+            select_color_scopes_video_frame(selection, total_frames, &pts_ns, duration_ns)?;
+        let target_decode_idx = display_order[selected_frame].1;
+
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let frame = match video.codec.as_str() {
+            "avc1" | "avc3" => {
+                let start_idx = if video.composition_offsets.iter().all(|&c| c == 0) {
+                    if video.sync_samples.is_empty() {
+                        target_decode_idx
+                    } else {
+                        video
+                            .sync_samples
+                            .iter()
+                            .filter_map(|&s| (s as usize).checked_sub(1))
+                            .filter(|&idx| idx <= target_decode_idx)
+                            .max()
+                            .unwrap_or(0)
+                    }
+                } else {
+                    0
+                };
+                let mut decoder =
+                    crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+                let mut chosen_rgb = None;
+                for idx in start_idx..=target_decode_idx {
+                    let sample = crate::media_pipeline::mp4::read_sample(&mut file, video, idx)?;
+                    let yuv = decoder.decode_avcc_sample(&sample)?;
+                    if idx == target_decode_idx {
+                        chosen_rgb = Some((
+                            yuv.width,
+                            yuv.height,
+                            crate::media_pipeline::color::yuv420p_to_rgb24(
+                                &yuv.y, &yuv.u, &yuv.v, yuv.width, yuv.height,
+                            )?,
+                        ));
+                    }
+                }
+                let (w, h, rgb) = chosen_rgb.ok_or("H.264 decoder produced no frame")?;
+                color_scopes_frame_from_rgb24(w, h, &rgb)?
+            }
+            "hvc1" | "hev1" => {
+                let mut samples = Vec::with_capacity(total_frames);
+                for idx in 0..total_frames {
+                    samples.push(crate::media_pipeline::mp4::read_sample(&mut file, video, idx)?);
+                }
+                let (w, h, pictures) =
+                    crate::legacy_footage::hevc::decode_hvcc_samples(&video.avcc_record, &samples)?;
+                let rgb = pictures
+                    .get(target_decode_idx)
+                    .ok_or("HEVC decoder returned an incomplete picture sequence")?;
+                color_scopes_frame_from_rgb24(w, h, rgb)?
+            }
+            "jpeg" | "mjpg" | "png " => {
+                let sample =
+                    crate::media_pipeline::mp4::read_sample(&mut file, video, target_decode_idx)?;
+                crate::color_scopes::decode_still_picture(path, &sample)?.0
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported video codec '{other}' in {format} container {}",
+                    path.display()
+                ));
+            }
+        };
+
+        return Ok(crate::color_scopes::VideoSourceFrame {
+            frame,
+            format,
+            total_frames,
+            selected_frame,
+            timestamp_ms,
+        });
+    }
+
+    let format = match crate::media_pipeline::source::detect(path) {
+        Ok(crate::media_pipeline::source::SourceKind::Matroska) => "mkv",
+        Ok(crate::media_pipeline::source::SourceKind::Avi) => "avi",
+        Ok(crate::media_pipeline::source::SourceKind::Asf) => "asf",
+        Ok(crate::media_pipeline::source::SourceKind::ProgramStream) => "mpeg_ps",
+        Ok(crate::media_pipeline::source::SourceKind::TransportStream) => "mpeg_ts",
+        Ok(crate::media_pipeline::source::SourceKind::Mpeg2Elementary) => "mpeg2",
+        _ => "video",
+    };
+
+    let clip = crate::footage::read_picture_only(path).map_err(|e| {
+        format!(
+            "The source at {} could not be decoded as a supported image or video: {e}",
+            path.display()
+        )
+    })?;
+    if clip.frames.is_empty() || clip.width == 0 || clip.height == 0 {
+        return Err(format!(
+            "The source at {} contains no decodable video frames",
+            path.display()
+        ));
+    }
+    let total_frames = clip.frames.len();
+    let fps_num = u128::from(clip.fps.0.max(1));
+    let fps_den = u128::from(clip.fps.1.max(1));
+    let pts_ns: Vec<u64> = (0..total_frames)
+        .map(|idx| ((idx as u128) * 1_000_000_000 * fps_den / fps_num) as u64)
+        .collect();
+    let duration_ns = ((total_frames as u128) * 1_000_000_000 * fps_den / fps_num) as u64;
+    let (selected_frame, timestamp_ms) =
+        select_color_scopes_video_frame(selection, total_frames, &pts_ns, duration_ns)?;
+    let frame = color_scopes_frame_from_rgb24(
+        clip.width,
+        clip.height,
+        &clip.frames[selected_frame],
+    )?;
+    Ok(crate::color_scopes::VideoSourceFrame {
+        frame,
+        format,
+        total_frames,
+        selected_frame,
+        timestamp_ms,
+    })
 }
 
 /// The configuration the local media library catalog runs with: the

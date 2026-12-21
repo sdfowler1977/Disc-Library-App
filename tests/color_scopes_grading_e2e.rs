@@ -1104,7 +1104,9 @@ fn the_operation_is_served_over_rpc() {
 
     // Cross-action fields, mixed input + direct args, nulls, blanks, and wrong types are refused over MCP.
     for bad_args in [
-        json!({"action": "measure", "source": source.to_str().unwrap(), "output": dir.join("x.ppm").to_str().unwrap()}),
+        json!({"action": "measure", "source": source.to_str().unwrap(), "lut": dir.join("x.cube").to_str().unwrap()}),
+        json!({"action": "measure", "source": source.to_str().unwrap(), "output": dir.join("x.mp4").to_str().unwrap()}),
+        json!({"action": "measure", "source": source.to_str().unwrap(), "report": dir.join("r.mp4").to_str().unwrap()}),
         json!({"action": "grade", "source": source.to_str().unwrap(), "output": dir.join("x.ppm").to_str().unwrap(), "scopes": "all"}),
         json!({"action": "export_lut", "output": dir.join("x.cube").to_str().unwrap(), "source": source.to_str().unwrap()}),
         json!({"input": {"action": "measure", "source": source.to_str().unwrap()}, "scopes": "all"}),
@@ -1216,7 +1218,9 @@ fn unknown_fields_and_bad_values_are_refused() {
 
     // Cross-action, null, blank, float-for-count, nested unknown, and out-of-range refusals.
     for bad in [
-        json!({"action": "measure", "source": source.to_str().unwrap(), "output": dir.join("bad.ppm").to_str().unwrap()}),
+        json!({"action": "measure", "source": source.to_str().unwrap(), "lut": dir.join("bad.cube").to_str().unwrap()}),
+        json!({"action": "measure", "source": source.to_str().unwrap(), "output": dir.join("bad.mp4").to_str().unwrap()}),
+        json!({"action": "measure", "source": source.to_str().unwrap(), "report": dir.join("bad.mov").to_str().unwrap()}),
         json!({"action": "measure", "source": source.to_str().unwrap(), "shadow_red": 0.2}),
         json!({"action": "measure", "source": source.to_str().unwrap(), "scopes": "parade", "vectorscope_cells": 0}),
         json!({"action": "measure", "source": source.to_str().unwrap(), "scopes": "parade", "histogram_bins": 0}),
@@ -1494,15 +1498,15 @@ fn format_spoofing_output_extensions_are_refused_across_cli_and_rpc() {
     let source = write_picture(&dir, "fixture.ppm", &FIXTURE);
     let report = dir.join("never-written-report.json");
 
-    // 1. CLI refuses mismatched/unsupported grade output extensions (.mp4, .png, .mov, .jpg, .txt, .cube, none)
+    // 1. CLI refuses mismatched/unsupported grade output extensions (.mp4, .mov, .mkv, .txt, .cube, .json, none)
     //    with non-zero exit and zero output bytes written.
     for (bad_name, expected_token) in [
         ("grade-out.mp4", ".mp4"),
-        ("grade-out.png", ".png"),
         ("grade-out.mov", ".mov"),
-        ("grade-out.jpg", ".jpg"),
+        ("grade-out.mkv", ".mkv"),
         ("grade-out.txt", ".txt"),
         ("grade-out.cube", ".cube"),
+        ("grade-out.json", ".json"),
         ("grade-out-no-ext", "no .ppm"),
     ] {
         let bad_out = dir.join(bad_name);
@@ -1599,11 +1603,11 @@ fn format_spoofing_output_extensions_are_refused_across_cli_and_rpc() {
 
     for (bad_name, expected_token) in [
         ("rpc-grade.mp4", ".mp4"),
-        ("rpc-grade.png", ".png"),
         ("rpc-grade.mov", ".mov"),
-        ("rpc-grade.jpg", ".jpg"),
+        ("rpc-grade.mkv", ".mkv"),
         ("rpc-grade.txt", ".txt"),
         ("rpc-grade.cube", ".cube"),
+        ("rpc-grade.json", ".json"),
         ("rpc-grade-no-ext", "no .ppm"),
     ] {
         let bad_out = dir.join(bad_name);

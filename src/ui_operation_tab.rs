@@ -1332,14 +1332,30 @@ fn format_color_scopes_lines(response: &OperationValue) -> Vec<String> {
             let width = response["width"].as_u64().unwrap_or(0);
             let height = response["height"].as_u64().unwrap_or(0);
             let frames = response["frames"].as_u64().unwrap_or(1);
+            let frame_idx = response["frame"].as_u64().unwrap_or(0);
+            let ts_ms = response["timestamp_ms"].as_u64().unwrap_or(0);
+            let frame_summary = if frames > 1 {
+                format!("{frames} frames, selected #{frame_idx} @ {ts_ms} ms")
+            } else {
+                format!("{frames} frame")
+            };
             push_wrapped(
                 &mut lines,
                 format!(
-                    "Colour scopes  ·  Action: measure  ·  Picture: {width}x{height} ({frames} frame)  ·  Workers: {workers}"
+                    "Colour scopes  ·  Action: measure  ·  Picture: {width}x{height} ({frame_summary})  ·  Workers: {workers}"
                 ),
             );
             if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
                 push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                let sw = response["scope_width"].as_u64().unwrap_or(0);
+                let sh = response["scope_height"].as_u64().unwrap_or(0);
+                let sfmt = response["scope_format"].as_str().unwrap_or("png").to_ascii_uppercase();
+                push_wrapped(
+                    &mut lines,
+                    format!("Scope image ({sw}x{sh} {sfmt}): {output}"),
+                );
             }
             if let Some(scopes) = response.get("scopes").and_then(OperationValue::as_object) {
                 if let Some(parade) = scopes.get("parade").and_then(OperationValue::as_object) {
@@ -5146,9 +5162,12 @@ mod operation_tests {
         }
 
         // Measure honors live GUI selections (scopes=vectorscope, vectorscope_cells=16)
-        // overriding saved vectorscope_cells=4 from studio.json.
+        // overriding saved vectorscope_cells=4 from studio.json, and renders a genuine scope PNG when output is set.
+        let scope_png = data.path.join("gui-vectorscope.png");
         app.action("op:field:source").unwrap();
         app.input(src.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(scope_png.to_str().unwrap());
         app.action("op:choice:scopes:vectorscope").unwrap();
         app.action("op:field:vectorscope_cells").unwrap();
         app.input("16");
@@ -5157,7 +5176,10 @@ mod operation_tests {
         assert_eq!(measure_payload["action"], "measure");
         assert_eq!(measure_payload["scopes"], "vectorscope");
         assert_eq!(measure_payload["vectorscope_cells"], 16);
+        assert_eq!(measure_payload["output"], scope_png.to_str().unwrap());
         execute(&mut app, &mut canvas);
+        let scope_bytes = fs::read(&scope_png).expect("GUI measure writes scope PNG");
+        assert!(scope_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         let (measure_lines, label) = operation_result_lines(
             "color_scopes",
@@ -5167,6 +5189,12 @@ mod operation_tests {
         .expect("measure formats readable lines");
         assert_eq!(label, "Scopes");
         assert!(measure_lines[0].starts_with("Colour scopes"), "{measure_lines:?}");
+        assert!(
+            measure_lines
+                .iter()
+                .any(|l| l.starts_with("Scope image (512x512 PNG):")),
+            "GUI measure must report rendered scope image: {measure_lines:?}"
+        );
         assert!(
             measure_lines.iter().any(|l| l.contains("Vectorscope (16x16)")),
             "live GUI vectorscope_cells=16 must override saved 4: {measure_lines:?}"
@@ -5179,6 +5207,7 @@ mod operation_tests {
         // Switching to grade strips measure-only fields (scopes, vectorscope_cells)
         // from the payload and writes the real graded picture.
         app.action("op:action:grade").unwrap();
+        app.operation.output.clear();
         app.action("op:field:output").unwrap();
         app.input(graded_out.to_str().unwrap());
         app.action("op:field:shadow_red").unwrap();

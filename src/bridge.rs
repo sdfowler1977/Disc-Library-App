@@ -4938,6 +4938,9 @@ impl Desktop {
                 for path_key in ["source", "output", "report", "lut"] {
                     props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
                 }
+                props.insert("frame".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("timestamp_ms".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("timestamp_seconds".into(), json!({"type": "number", "minimum": 0}));
                 props.insert("scopes".into(), json!({"type": "string", "enum": ["all", "parade", "waveform", "vectorscope", "histogram"]}));
                 props.insert(
                     "vectorscope_cells".into(),
