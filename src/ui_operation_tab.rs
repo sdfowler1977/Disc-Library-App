@@ -480,7 +480,10 @@ impl OperationPanel {
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
-        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav") {
+        if matches!(
+            self.kind,
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+        ) {
             values.insert("action".into(), self.action.into());
         }
         if self.kind == "transport_srt" {
@@ -847,6 +850,10 @@ impl App {
                 "send"
             } else if value == "dvd_nav" {
                 "play"
+            } else if value == "network_delivery" {
+                "deliver"
+            } else if value == "memory_budget" {
+                "status"
             } else {
                 "render"
             };
@@ -963,6 +970,16 @@ impl App {
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
                 "summary" => "summary",
+                "deliver" => "deliver",
+                "verify" => "verify",
+                "recover" => "recover",
+                "configure" => "configure",
+                "policy" => "policy",
+                "reserve" => "reserve",
+                "ceiling" => "ceiling",
+                "load" => "load",
+                "unload" => "unload",
+                "touch" => "touch",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -1013,6 +1030,7 @@ impl App {
             }
             let folder = matches!(field, "directory" | "source_folder")
                 || (self.operation.kind == "dvd_nav" && field == "source")
+                || (self.operation.kind == "network_delivery" && field == "output")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
             if let Some(path) = pick(self.win, folder, &format!("Choose {field}")) {
                 if let Some(target) = self.operation.field_mut(field) {

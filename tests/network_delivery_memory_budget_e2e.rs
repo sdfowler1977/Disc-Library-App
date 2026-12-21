@@ -1,0 +1,981 @@
+//! End-to-end coverage for network delivery and the runtime memory budget:
+//! the command line, the saved settings and environment overrides, the
+//! served RPC tools and the operations widget catalog.
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh folder inside the project work tree, removed when the guard drops.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("network-delivery-memory-budget-scratch")
+            .join(format!("{label}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("the scratch folder is created");
+        Scratch(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn data(&self) -> PathBuf {
+        let data = self.0.join("data");
+        fs::create_dir_all(&data).expect("the data folder is created");
+        data
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn source_bytes(len: usize) -> Vec<u8> {
+    (0..len).map(|index| (index % 251) as u8).collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn command(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    command.args(args).env("DISC_LIBRARY_DATA", data);
+    for name in [
+        "DISC_LIBRARY_NETWORK_DELIVERY_CHUNK_BYTES",
+        "DISC_LIBRARY_NETWORK_DELIVERY_MAX_ATTEMPTS",
+        "DISC_LIBRARY_NETWORK_DELIVERY_RETRY_BACKOFF_MS",
+        "DISC_LIBRARY_NETWORK_DELIVERY_RESERVE_BYTES",
+        "DISC_LIBRARY_MEMORY_BUDGET_MODE",
+        "DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES",
+        "DISC_LIBRARY_MEMORY_BUDGET_RESERVE_BYTES",
+    ] {
+        command.env_remove(name);
+    }
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    command
+}
+
+fn run_cli(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    command(data, args, envs)
+        .output()
+        .expect("the product binary runs")
+}
+
+fn combined(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn cli_ok(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
+    let output = run_cli(data, args, envs);
+    assert!(
+        output.status.success(),
+        "the command {args:?} succeeds: {}",
+        combined(&output)
+    );
+    let text = String::from_utf8(output.stdout).expect("the answer is UTF-8");
+    serde_json::from_str(text.trim())
+        .unwrap_or_else(|e| panic!("the command {args:?} answers with JSON: {e}: {text}"))
+}
+
+fn cli_fails(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> String {
+    let output = run_cli(data, args, envs);
+    assert!(
+        !output.status.success(),
+        "the command {args:?} must fail: {}",
+        combined(&output)
+    );
+    combined(&output)
+}
+
+fn settings_set(data: &Path, pair: &str) -> Value {
+    cli_ok(data, &["--settings-set", pair], &[])
+}
+
+/// One free loopback port, taken and released for the server to bind.
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is found");
+    listener.local_addr().expect("the port is reported").port()
+}
+
+fn seed_settings(data: &Path, overrides: Option<Value>) {
+    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    fs::write(data.join("settings"), settings).expect("the settings file is written");
+    if let Some(overrides) = overrides {
+        fs::write(data.join("studio.json"), json!({ "overrides": overrides }).to_string())
+            .expect("the saved settings are written");
+    }
+}
+
+struct Server {
+    port: u16,
+    key: String,
+    child: Child,
+}
+
+impl Server {
+    fn start(data: &Path) -> Self {
+        let port = free_port();
+        let mut child = command(data, &["--serve", &port.to_string()], &[])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the server starts");
+        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("the address line arrives");
+        let address = line.trim().to_string();
+        if !address.starts_with("http://127.0.0.1:") {
+            let mut err = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err);
+            }
+            panic!("the server did not serve on loopback: {address:?} {err}");
+        }
+        let key = fs::read_to_string(data.join("harness-v2.key"))
+            .expect("the bearer key exists once the server starts");
+        Server { port, key: key.trim().to_string(), child }
+    }
+
+    fn post(&self, body: &Value) -> (u16, Value) {
+        let payload = body.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port))
+            .expect("the server is reachable");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("the read timeout is set");
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.port,
+            self.key,
+            payload.len()
+        );
+        stream.write_all(head.as_bytes()).expect("the request head is sent");
+        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("the response arrives");
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("the response is a complete HTTP message");
+        let status = String::from_utf8_lossy(&raw[..split])
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        let body = &raw[split + 4..];
+        let value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(body).unwrap_or_else(|e| {
+                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+            })
+        };
+        (status, value)
+    }
+
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        let (status, value) = self.post(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        }));
+        assert_eq!(status, 200, "the {method} request is answered");
+        value
+            .get("result")
+            .unwrap_or_else(|| panic!("the {method} request returns a result: {value}"))
+            .clone()
+    }
+
+    fn handshake(&self) -> Value {
+        self.rpc(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "clientInfo": { "name": "delivery-budget-e2e", "version": "1.0" },
+                "capabilities": {},
+            }),
+        );
+        let (status, _) = self.post(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+        }));
+        assert_eq!(status, 202, "the initialized notification is accepted");
+        self.rpc("tools/list", json!({}))
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        let result = self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        );
+        assert_eq!(
+            result["isError"],
+            json!(false),
+            "the {name} call succeeds: {}",
+            result["content"][0]["text"]
+        );
+        result["structuredContent"].clone()
+    }
+
+    fn fails(&self, name: &str, arguments: Value) -> String {
+        let result = self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        );
+        assert_eq!(result["isError"], json!(true), "the {name} call fails");
+        result["content"][0]["text"].as_str().unwrap_or("").to_string()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn cli_delivers_verifies_recovers_and_reports_an_empty_target() {
+    let scratch = Scratch::new("delivery-cli");
+    let data = scratch.data();
+    let destination = scratch.path().join("dest");
+    fs::create_dir_all(&destination).unwrap();
+    let source = scratch.path().join("movie.bin");
+    let bytes = source_bytes(2_300_000);
+    fs::write(&source, &bytes).unwrap();
+    let digest = sha256_hex(&bytes);
+
+    let receipt = cli_ok(
+        &data,
+        &[
+            "--verify-delivery",
+            source.to_str().unwrap(),
+            destination.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(receipt["verified"], json!(true));
+    assert_eq!(receipt["kind"], json!("local"));
+    assert_eq!(receipt["network_root"], Value::Null);
+    assert_eq!(receipt["size"], json!(bytes.len()));
+    assert_eq!(receipt["digest"], json!(digest));
+    assert_eq!(receipt["chunks"], json!(3));
+    assert_eq!(receipt["attempts"], json!(1));
+    assert_eq!(receipt["resumed"], json!(false));
+    assert!(receipt["job"].as_str().is_some_and(|job| !job.is_empty()));
+    let delivered = destination.join("movie.bin");
+    assert_eq!(Path::new(receipt["destination"].as_str().unwrap()), delivered);
+    assert_eq!(fs::read(&delivered).unwrap(), bytes);
+
+    let second_source = scratch.path().join("custom.src");
+    let second_bytes = source_bytes(1_048_576);
+    fs::write(&second_source, &second_bytes).unwrap();
+    let second_digest = sha256_hex(&second_bytes);
+    let delivered_second = cli_ok(
+        &data,
+        &[
+            "--deliver-network",
+            second_source.to_str().unwrap(),
+            destination.to_str().unwrap(),
+            "custom.bin",
+        ],
+        &[],
+    );
+    assert_eq!(delivered_second["verified"], json!(true));
+    assert_eq!(delivered_second["digest"], json!(second_digest));
+    assert_eq!(delivered_second["chunks"], json!(1));
+    assert_eq!(delivered_second["size"], json!(1_048_576));
+    assert_eq!(
+        Path::new(delivered_second["destination"].as_str().unwrap()),
+        destination.join("custom.bin")
+    );
+    assert_eq!(fs::read(destination.join("custom.bin")).unwrap(), second_bytes);
+
+    let repeated = cli_ok(
+        &data,
+        &[
+            "--deliver-network",
+            second_source.to_str().unwrap(),
+            destination.to_str().unwrap(),
+            "custom.bin",
+        ],
+        &[],
+    );
+    assert_eq!(repeated["verified"], json!(true));
+    assert_eq!(repeated["digest"], json!(second_digest));
+    assert_eq!(repeated["attempts"], json!(1));
+    assert_eq!(fs::read(destination.join("custom.bin")).unwrap(), second_bytes);
+
+    let empty = scratch.path().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let report = cli_ok(
+        &data,
+        &["--verify-network-target", empty.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(report["root"], json!(empty.display().to_string()));
+    assert_eq!(report["kind"], json!("local"));
+    assert_eq!(report["network_root"], Value::Null);
+    assert_eq!(report["verified"], json!(0));
+    assert_eq!(report["failed"], json!(0));
+    assert_eq!(report["untracked"], json!(0));
+    assert_eq!(report["files"], json!([]));
+    assert!(report["free_bytes"].as_u64().is_some());
+    if cfg!(target_os = "linux") {
+        assert!(report["fstype"].as_str().is_some_and(|kind| !kind.is_empty()));
+    }
+
+    let recovery = cli_ok(
+        &data,
+        &[
+            "--network-delivery",
+            "recover",
+            &json!({ "output": empty.display().to_string() }).to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(recovery["jobs"], json!([]));
+
+    let recovered = cli_ok(
+        &data,
+        &[
+            "--network-delivery",
+            "recover",
+            &json!({ "output": destination.display().to_string() }).to_string(),
+        ],
+        &[],
+    );
+    let jobs = recovered["jobs"].as_array().expect("the recovery reports jobs");
+    assert_eq!(jobs.len(), 3);
+    for job in jobs {
+        assert_eq!(job["action"], json!("confirmed"));
+        assert!(job["job"].as_str().is_some_and(|id| !id.is_empty()));
+        assert!(job["note"].as_str().is_some_and(|note| !note.is_empty()));
+    }
+}
+
+#[test]
+fn verify_target_hashes_tracked_untracked_nested_and_tampered_files() {
+    let scratch = Scratch::new("verify-target");
+    let data = scratch.data();
+    let destination = scratch.path().join("dest");
+    fs::create_dir_all(&destination).unwrap();
+    let first = scratch.path().join("first.bin");
+    let first_bytes = source_bytes(512);
+    fs::write(&first, &first_bytes).unwrap();
+    let first_receipt = cli_ok(
+        &data,
+        &[
+            "--deliver-network",
+            first.to_str().unwrap(),
+            destination.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let second = scratch.path().join("second.bin");
+    let second_bytes = source_bytes(768);
+    fs::write(&second, &second_bytes).unwrap();
+    let second_receipt = cli_ok(
+        &data,
+        &[
+            "--deliver-network",
+            second.to_str().unwrap(),
+            destination.to_str().unwrap(),
+        ],
+        &[],
+    );
+
+    let extra = b"untracked bytes".to_vec();
+    fs::write(destination.join("extra.txt"), &extra).unwrap();
+    fs::create_dir_all(destination.join("nested")).unwrap();
+    let nested = b"nested untracked bytes".to_vec();
+    fs::write(destination.join("nested").join("deep.txt"), &nested).unwrap();
+    let tampered = source_bytes(768);
+    let tampered: Vec<u8> = tampered.into_iter().map(|byte| byte ^ 0x5a).collect();
+    fs::write(destination.join("second.bin"), &tampered).unwrap();
+
+    let report = cli_ok(
+        &data,
+        &["--verify-network-target", destination.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(report["kind"], json!("local"));
+    assert_eq!(report["verified"], json!(1));
+    assert_eq!(report["failed"], json!(1));
+    assert_eq!(report["untracked"], json!(2));
+    let files = report["files"].as_array().expect("the report lists files");
+    let find = |name: &str| {
+        files
+            .iter()
+            .find(|file| file["name"] == json!(name))
+            .unwrap_or_else(|| panic!("the report lists {name}: {files:?}"))
+    };
+    let first_entry = find("first.bin");
+    assert_eq!(first_entry["verified"], json!(true));
+    assert_eq!(first_entry["digest"], json!(sha256_hex(&first_bytes)));
+    assert_eq!(first_entry["job"], first_receipt["job"]);
+    assert_eq!(first_entry["size"], json!(512));
+    assert_eq!(first_entry["note"], json!("The bytes match the delivered digest."));
+
+    let second_entry = find("second.bin");
+    assert_eq!(second_entry["verified"], json!(false));
+    assert_eq!(second_entry["digest"], json!(sha256_hex(&tampered)));
+    assert_eq!(second_entry["job"], second_receipt["job"]);
+    assert_eq!(second_entry["size"], json!(768));
+    assert!(second_entry["note"]
+        .as_str()
+        .is_some_and(|note| !note.is_empty()));
+
+    let extra_entry = find("extra.txt");
+    assert_eq!(extra_entry["verified"], json!(false));
+    assert_eq!(extra_entry["digest"], json!(sha256_hex(&extra)));
+    assert_eq!(extra_entry["job"], Value::Null);
+    assert_eq!(extra_entry["size"], json!(extra.len()));
+    assert!(extra_entry["note"]
+        .as_str()
+        .is_some_and(|note| note.contains("does not name")));
+
+    let nested_entry = find("nested/deep.txt");
+    assert_eq!(nested_entry["verified"], json!(false));
+    assert_eq!(nested_entry["digest"], json!(sha256_hex(&nested)));
+    assert_eq!(nested_entry["size"], json!(nested.len()));
+
+    fs::remove_file(destination.join("first.bin")).unwrap();
+    let after = cli_ok(
+        &data,
+        &["--verify-network-target", destination.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(after["verified"], json!(0));
+    assert_eq!(after["failed"], json!(2));
+    let missing = after["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["name"] == json!("first.bin"))
+        .expect("the missing file is still journaled");
+    assert_eq!(missing["verified"], json!(false));
+    assert_eq!(missing["digest"], json!(""));
+    assert_eq!(missing["note"], json!("The target does not hold the delivered file."));
+}
+
+#[test]
+fn delivery_settings_and_overrides_drive_the_chunk_plan_and_refusals() {
+    let scratch = Scratch::new("delivery-settings");
+    let data = scratch.data();
+    let destination = scratch.path().join("dest");
+    fs::create_dir_all(&destination).unwrap();
+    let source = scratch.path().join("input.bin");
+    let bytes = source_bytes(2_500);
+    fs::write(&source, &bytes).unwrap();
+
+    let row = settings_set(&data, "network_delivery.chunk_bytes=1024");
+    assert_eq!(row["value"], json!(1024));
+    assert_eq!(row["unit"], json!("bytes"));
+    settings_set(&data, "network_delivery.max_attempts=2");
+    settings_set(&data, "network_delivery.retry_backoff_ms=0");
+    settings_set(&data, "network_delivery.reserve_bytes=0");
+
+    let receipt = cli_ok(
+        &data,
+        &[
+            "--deliver-network",
+            source.to_str().unwrap(),
+            destination.to_str().unwrap(),
+            "saved.bin",
+        ],
+        &[],
+    );
+    assert_eq!(receipt["chunks"], json!(3));
+    assert_eq!(receipt["size"], json!(2_500));
+    assert_eq!(receipt["verified"], json!(true));
+
+    let overridden = cli_ok(
+        &data,
+        &[
+            "--network-delivery",
+            "deliver",
+            &json!({
+                "source": source.display().to_string(),
+                "output": destination.display().to_string(),
+                "file_name": "explicit.bin",
+                "chunk_bytes": 600,
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(overridden["chunks"], json!(5));
+    assert_eq!(
+        Path::new(overridden["destination"].as_str().unwrap()),
+        destination.join("explicit.bin")
+    );
+
+    let env_receipt = cli_ok(
+        &data,
+        &[
+            "--network-delivery",
+            "deliver",
+            &json!({
+                "source": source.display().to_string(),
+                "output": destination.display().to_string(),
+                "file_name": "env.bin",
+            })
+            .to_string(),
+        ],
+        &[("DISC_LIBRARY_NETWORK_DELIVERY_CHUNK_BYTES", "500")],
+    );
+    assert_eq!(env_receipt["chunks"], json!(5));
+
+    let failed = cli_fails(
+        &data,
+        &[
+            "--network-delivery",
+            "deliver",
+            &json!({
+                "source": source.display().to_string(),
+                "output": destination.display().to_string(),
+                "file_name": "zero.bin",
+                "chunk_bytes": 0,
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(failed.contains("chunk_bytes must be at least one"), "{failed}");
+
+    let missing = scratch.path().join("absent");
+    let failed = cli_fails(
+        &data,
+        &[
+            "--deliver-network",
+            source.to_str().unwrap(),
+            missing.to_str().unwrap(),
+            "missing.bin",
+        ],
+        &[],
+    );
+    assert!(failed.contains("destination folder"), "{failed}");
+    assert!(!missing.exists());
+
+    let failed = cli_fails(
+        &data,
+        &[
+            "--deliver-network",
+            source.to_str().unwrap(),
+            destination.to_str().unwrap(),
+            "nested/name.bin",
+        ],
+        &[],
+    );
+    assert!(failed.contains("plain file name"), "{failed}");
+
+    let failed = cli_fails(
+        &data,
+        &[
+            "--deliver-network",
+            source.to_str().unwrap(),
+            destination.to_str().unwrap(),
+            "huge-reserve.bin",
+        ],
+        &[("DISC_LIBRARY_NETWORK_DELIVERY_RESERVE_BYTES", "9000000000000000000")],
+    );
+    assert!(failed.contains("free bytes"), "{failed}");
+    assert!(failed.contains("needs"), "{failed}");
+
+    let failed = cli_fails(
+        &data,
+        &[
+            "--deliver-network",
+            source.to_str().unwrap(),
+            destination.to_str().unwrap(),
+            "bad-env.bin",
+        ],
+        &[("DISC_LIBRARY_NETWORK_DELIVERY_CHUNK_BYTES", "zero")],
+    );
+    assert!(failed.contains("DISC_LIBRARY_NETWORK_DELIVERY_CHUNK_BYTES"), "{failed}");
+}
+
+#[test]
+fn memory_budget_cli_settings_actions_and_refusals() {
+    let scratch = Scratch::new("budget-cli");
+    let data = scratch.data();
+
+    let initial = cli_ok(&data, &["--memory-budget-status"], &[]);
+    assert_eq!(initial["mode"], json!("Standard"));
+    assert_eq!(initial["ceiling"], json!("Automatic"));
+    assert_eq!(initial["ceiling_source"], json!("auto"));
+    assert_eq!(initial["ceiling_bytes"], Value::Null);
+    assert_eq!(initial["reserve_bytes"], json!(2u64 << 30));
+    assert_eq!(initial["modules"], json!([]));
+
+    let policy = cli_ok(
+        &data,
+        &["--memory-budget", r#"{"action":"policy","mode":"performance"}"#],
+        &[],
+    );
+    assert_eq!(policy["mode"], json!("Performance"));
+    assert_eq!(policy["ceiling"], json!("Automatic"));
+    assert_eq!(policy["bounded"], json!(true));
+    assert_eq!(policy["reserve_bytes"], json!(2u64 << 30));
+    let performance_ceiling = policy["system_ceiling"].as_u64().unwrap();
+    assert!(performance_ceiling > 0);
+
+    let saved = settings_set(&data, "memory_budget.mode=performance");
+    assert_eq!(saved["value"], json!("performance"));
+    settings_set(&data, "memory_budget.ceiling_bytes=104857600");
+    settings_set(&data, "memory_budget.reserve_bytes=8192");
+    let status = cli_ok(&data, &["--memory-budget-status"], &[]);
+    assert_eq!(status["mode"], json!("Performance"));
+    assert_eq!(status["ceiling"], json!("Configured"));
+    assert_eq!(status["ceiling_source"], json!("configured"));
+    assert_eq!(status["ceiling_bytes"], json!(104_857_600));
+    assert_eq!(status["reserve_bytes"], json!(8192));
+    assert_eq!(status["system_ceiling"], json!(104_857_600));
+    let operation_status = cli_ok(&data, &["--memory-budget", r#"{"action":"status"}"#], &[]);
+    assert_eq!(operation_status["mode"], json!("Performance"));
+    assert_eq!(operation_status["ceiling_bytes"], json!(104_857_600));
+
+    let explicit = cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            r#"{"action":"policy","mode":"standard"}"#,
+        ],
+        &[],
+    );
+    assert_eq!(explicit["mode"], json!("Standard"));
+    let env_status = cli_ok(
+        &data,
+        &["--memory-budget-status"],
+        &[("DISC_LIBRARY_MEMORY_BUDGET_MODE", "standard")],
+    );
+    assert_eq!(env_status["mode"], json!("Standard"));
+    assert_eq!(env_status["ceiling_bytes"], json!(104_857_600));
+
+    cli_fails(
+        &data,
+        &["--memory-budget-status"],
+        &[("DISC_LIBRARY_MEMORY_BUDGET_MODE", "warp")],
+    );
+    let failed = cli_fails(&data, &["--settings-set", "memory_budget.mode=warp"], &[]);
+    assert!(failed.contains("memory_budget.mode"), "{failed}");
+    cli_fails(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=-1"],
+        &[],
+    );
+    let failed = cli_fails(
+        &data,
+        &["--memory-budget", r#"{"action":"configure","ceiling_bytes":"big"}"#],
+        &[],
+    );
+    assert!(failed.contains("memory ceiling"), "{failed}");
+    let failed = cli_fails(
+        &data,
+        &["--memory-budget", r#"{"action":"configure","reserve_bytes":-1}"#],
+        &[],
+    );
+    assert!(failed.contains("memory reservation"), "{failed}");
+
+    let configured = cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            r#"{"action":"configure","mode":"performance","ceiling_bytes":104857600,"reserve_bytes":4096}"#,
+        ],
+        &[],
+    );
+    assert_eq!(configured["mode"], json!("Performance"));
+    assert_eq!(configured["ceiling_source"], json!("configured"));
+    assert_eq!(configured["ceiling_system"], json!(104_857_600));
+    assert_eq!(configured["status"]["ceiling"], json!("Configured"));
+    assert_eq!(configured["status"]["ceiling_bytes"], json!(104_857_600));
+    assert_eq!(configured["status"]["reserve_bytes"], json!(4096));
+    let loaded = cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            r#"{"action":"load","name":"fixture","system_bytes":1048576}"#,
+        ],
+        &[],
+    );
+    assert_eq!(loaded["name"], json!("fixture"));
+    assert_eq!(loaded["resident_system"], json!(1_048_576));
+    assert_eq!(loaded["headroom_system"], json!(104_857_600 - 1_048_576));
+    assert_eq!(loaded["status"]["modules"].as_array().unwrap().len(), 1);
+
+    let touched = cli_ok(
+        &data,
+        &["--memory-budget", r#"{"action":"touch","name":"fixture"}"#],
+        &[],
+    );
+    assert_eq!(touched["resident"], json!(false));
+
+    let released = cli_ok(
+        &data,
+        &["--memory-budget", r#"{"action":"unload","name":"fixture"}"#],
+        &[],
+    );
+    assert_eq!(released["released"], json!(false));
+    assert_eq!(released["status"]["modules"], json!([]));
+
+    let reserve = cli_ok(
+        &data,
+        &["--memory-budget", r#"{"action":"reserve","reserve_bytes":8192}"#],
+        &[],
+    );
+    assert_eq!(reserve["status"]["reserve_bytes"], json!(8192));
+    let uncapped = cli_ok(
+        &data,
+        &["--memory-budget", r#"{"action":"ceiling","ceiling_bytes":null}"#],
+        &[],
+    );
+    assert_eq!(uncapped["status"]["ceiling"], json!("Uncapped"));
+    assert_eq!(uncapped["status"]["ceiling_bytes"], Value::Null);
+    assert_eq!(uncapped["status"]["ceiling_source"], json!("configured"));
+    assert_eq!(uncapped["status"]["system_ceiling"], json!(u64::MAX));
+    let automatic = cli_ok(
+        &data,
+        &["--memory-budget", r#"{"action":"ceiling","ceiling_bytes":0}"#],
+        &[],
+    );
+    assert_eq!(automatic["status"]["ceiling"], json!("Automatic"));
+    assert_eq!(automatic["status"]["ceiling_source"], json!("auto"));
+}
+
+#[test]
+fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
+    let scratch = Scratch::new("serve-rpc");
+    let data = scratch.data();
+    seed_settings(&data, Some(json!({ "memory_budget.mode": "performance" })));
+    let server = Server::start(&data);
+    let catalog = server.handshake();
+
+    let tools = catalog["tools"].as_array().expect("the catalog lists tools");
+    let delivery_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("network_delivery"))
+        .expect("the catalog exposes network_delivery");
+    assert!(delivery_tool["description"]
+        .as_str()
+        .is_some_and(|text| text.contains("Deliver a file")));
+    assert_eq!(delivery_tool["inputSchema"]["additionalProperties"], json!(true));
+    let budget_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("memory_budget"))
+        .expect("the catalog exposes memory_budget");
+    assert!(budget_tool["description"]
+        .as_str()
+        .is_some_and(|text| text.contains("memory budget")));
+    assert_eq!(budget_tool["inputSchema"]["additionalProperties"], json!(true));
+
+    let status = server.call("memory_budget", json!({}));
+    assert_eq!(status["mode"], json!("Performance"));
+    assert_eq!(status["ceiling"], json!("Automatic"));
+    assert_eq!(status["reserve_bytes"], json!(2u64 << 30));
+    assert_eq!(status["modules"], json!([]));
+
+    let configured = server.call(
+        "memory_budget",
+        json!({
+            "action": "configure",
+            "mode": "standard",
+            "ceiling_bytes": 104857600,
+            "reserve_bytes": 4096,
+        }),
+    );
+    assert_eq!(configured["mode"], json!("Standard"));
+    assert_eq!(configured["ceiling_source"], json!("configured"));
+    let status = server.call("memory_budget", json!({ "action": "status" }));
+    assert_eq!(status["mode"], json!("Standard"));
+    assert_eq!(status["ceiling"], json!("Configured"));
+    assert_eq!(status["ceiling_bytes"], json!(104_857_600));
+    assert_eq!(status["reserve_bytes"], json!(4096));
+
+    let loaded = server.call(
+        "memory_budget",
+        json!({ "action": "load", "name": "fixture", "system_bytes": 1048576 }),
+    );
+    assert_eq!(loaded["name"], json!("fixture"));
+    assert_eq!(loaded["resident_system"], json!(1_048_576));
+    let loaded = server.call(
+        "memory_budget",
+        json!({ "action": "load", "name": "second", "system_bytes": 2097152 }),
+    );
+    assert_eq!(loaded["resident_system"], json!(3_145_728));
+    assert_eq!(loaded["status"]["modules"].as_array().unwrap().len(), 2);
+    let touched = server.call("memory_budget", json!({ "action": "touch", "name": "fixture" }));
+    assert_eq!(touched["resident"], json!(true));
+    let touched = server.call("memory_budget", json!({ "action": "touch", "name": "absent" }));
+    assert_eq!(touched["resident"], json!(false));
+
+    let refused = server.fails(
+        "memory_budget",
+        json!({
+            "action": "load",
+            "name": "too-big",
+            "system_bytes": 104_857_601u64,
+        }),
+    );
+    let refused: Value = serde_json::from_str(&refused).expect("the refusal is JSON");
+    assert_eq!(refused["error"], json!("the module does not fit the budget"));
+    assert_eq!(refused["name"], json!("too-big"));
+    assert_eq!(refused["binding"], json!("system"));
+    assert_eq!(refused["ceiling"], json!(104_857_600));
+    let status = server.call("memory_budget", json!({ "action": "status" }));
+    assert_eq!(status["modules"].as_array().unwrap().len(), 2);
+    let refused = server.fails(
+        "memory_budget",
+        json!({ "action": "load", "name": "bad-size", "system_bytes": -1 }),
+    );
+    assert!(refused.contains("system_bytes"), "{refused}");
+
+    let released = server.call("memory_budget", json!({ "action": "unload", "name": "fixture" }));
+    assert_eq!(released["released"], json!(true));
+    assert_eq!(released["status"]["modules"].as_array().unwrap().len(), 1);
+    let released = server.call("memory_budget", json!({ "action": "unload", "name": "second" }));
+    assert_eq!(released["released"], json!(true));
+    assert_eq!(released["status"]["modules"], json!([]));
+
+    let reserved = server.call("memory_budget", json!({ "action": "reserve", "reserve_bytes": 8192 }));
+    assert_eq!(reserved["status"]["reserve_bytes"], json!(8192));
+    let uncapped = server.call("memory_budget", json!({ "action": "ceiling", "ceiling_bytes": null }));
+    assert_eq!(uncapped["status"]["ceiling"], json!("Uncapped"));
+    assert_eq!(uncapped["status"]["system_ceiling"], json!(u64::MAX));
+    let automatic = server.call("memory_budget", json!({ "action": "ceiling", "ceiling_bytes": 0 }));
+    assert_eq!(automatic["status"]["ceiling"], json!("Automatic"));
+    let policy = server.call("memory_budget", json!({ "action": "policy", "mode": "performance" }));
+    assert_eq!(policy["mode"], json!("Performance"));
+    let refused = server.fails("memory_budget", json!({ "action": "jump" }));
+    assert!(refused.contains("Unknown memory budget action"), "{refused}");
+
+    let destination = scratch.path().join("rpc-dest");
+    fs::create_dir_all(&destination).unwrap();
+    let source = scratch.path().join("rpc-source.bin");
+    let bytes = source_bytes(4096);
+    fs::write(&source, &bytes).unwrap();
+    let digest = sha256_hex(&bytes);
+    let receipt = server.call(
+        "network_delivery",
+        json!({
+            "action": "deliver",
+            "source": source.display().to_string(),
+            "output": destination.display().to_string(),
+            "file_name": "rpc.bin",
+            "chunk_bytes": 1024,
+        }),
+    );
+    assert_eq!(receipt["verified"], json!(true));
+    assert_eq!(receipt["kind"], json!("local"));
+    assert_eq!(receipt["size"], json!(4096));
+    assert_eq!(receipt["digest"], json!(digest));
+    assert_eq!(receipt["chunks"], json!(4));
+    assert_eq!(receipt["attempts"], json!(1));
+    assert_eq!(fs::read(destination.join("rpc.bin")).unwrap(), bytes);
+
+    let report = server.call(
+        "network_delivery",
+        json!({ "action": "verify", "output": destination.display().to_string() }),
+    );
+    assert_eq!(report["kind"], json!("local"));
+    assert_eq!(report["verified"], json!(1));
+    assert_eq!(report["failed"], json!(0));
+    assert_eq!(report["untracked"], json!(0));
+    let files = report["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["name"], json!("rpc.bin"));
+    assert_eq!(files[0]["verified"], json!(true));
+    assert_eq!(files[0]["digest"], json!(digest));
+
+    let recovery = server.call(
+        "network_delivery",
+        json!({ "action": "recover", "output": destination.display().to_string() }),
+    );
+    let jobs = recovery["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["action"], json!("confirmed"));
+
+    let refused = server.fails(
+        "network_delivery",
+        json!({
+            "action": "deliver",
+            "source": source.display().to_string(),
+            "output": destination.display().to_string(),
+            "file_name": "nested/name.bin",
+        }),
+    );
+    assert!(refused.contains("plain file name"), "{refused}");
+    let refused = server.fails("network_delivery", json!({ "action": "teleport" }));
+    assert!(refused.contains("Unknown network delivery action"), "{refused}");
+    let refused = server.fails(
+        "memory_budget",
+        json!({ "action": "configure", "mode": "warp" }),
+    );
+    assert!(refused.contains("Unknown memory budget mode"), "{refused}");
+}
+
+#[test]
+fn settings_describe_lists_the_delivery_and_budget_controls() {
+    let scratch = Scratch::new("settings-describe");
+    let data = scratch.data();
+    let rows = cli_ok(&data, &["--settings-describe"], &[]);
+    let rows = rows.as_array().expect("the describe answer is an array");
+    let find = |key: &str| {
+        rows.iter()
+            .find(|row| row["key"] == json!(key))
+            .unwrap_or_else(|| panic!("the describe answer lists {key}"))
+    };
+    let chunk = find("network_delivery.chunk_bytes");
+    assert_eq!(chunk["value"], json!(1_048_576));
+    assert_eq!(chunk["unit"], json!("bytes"));
+    let attempts = find("network_delivery.max_attempts");
+    assert_eq!(attempts["value"], json!(5));
+    let backoff = find("network_delivery.retry_backoff_ms");
+    assert_eq!(backoff["value"], json!(250));
+    assert_eq!(backoff["unit"], json!("milliseconds"));
+    let reserve = find("network_delivery.reserve_bytes");
+    assert_eq!(reserve["value"], json!(64u64 << 20));
+    let mode = find("memory_budget.mode");
+    assert_eq!(mode["value"], json!("standard"));
+    assert_eq!(mode["unit"], json!("choice"));
+    let ceiling = find("memory_budget.ceiling_bytes");
+    assert_eq!(ceiling["value"], json!(0));
+    assert_eq!(ceiling["unit"], json!("bytes"));
+    let budget_reserve = find("memory_budget.reserve_bytes");
+    assert_eq!(budget_reserve["value"], json!(2u64 << 30));
+    let delivery = find("network_delivery");
+    assert_eq!(delivery["value"], json!("{}"));
+    let budget = find("memory_budget");
+    assert_eq!(budget["value"], json!("{}"));
+}
