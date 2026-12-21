@@ -1851,6 +1851,8 @@ impl State {
         // the server takes a single command.
         crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
+        crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
+            .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
         let c = Config::load();
         if !c.mcp {
             return Err("Enable MCP in Connections first".into());

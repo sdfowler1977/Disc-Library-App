@@ -3001,6 +3001,29 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     Ok(Value::Object(fields))
 }
 
+/// The saved delivery settings the encoder tuning and codec widget
+/// operations seed their negotiation from: the saved render height and the
+/// saved video bitrate, with the product's defaults when nothing is saved.
+fn saved_delivery() -> R<crate::hw_encoder_tuning::SavedDelivery> {
+    let settings = runtime_settings()?;
+    Ok(crate::hw_encoder_tuning::SavedDelivery {
+        output_height: settings
+            .get("render.height")
+            .ok()
+            .and_then(|value| value.as_int())
+            .filter(|height| *height > 0)
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        bitrate_kbps: settings
+            .get("render.bitrate_kbps")
+            .ok()
+            .and_then(|value| value.as_int())
+            .filter(|rate| *rate > 0)
+            .and_then(|rate| u32::try_from(rate).ok())
+            .unwrap_or(6000),
+    })
+}
+
 fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     use crate::*;
     let x = operation_input(name, input, gui)?;
@@ -3024,6 +3047,14 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
         "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
+        "hw_encoder_tuning" => {
+            crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
+        }
+        "codec_widgets" => {
+            crate::dazzle_codec_widgets::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
+        }
+        "workload_scheduler" => crate::npu_scheduler::operation(&x),
+        "accel_kernels" => crate::accel_kernels::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
