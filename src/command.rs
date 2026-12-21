@@ -91,7 +91,17 @@ pub fn cli(a: &[String]) -> R<String> {
             .map(String::as_str)
             .ok_or("Missing argument".to_string())
     };
-    if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| name != "dvd_nav" || a.get(2).is_some_and(|arg| arg.trim_start().starts_with('{'))) {
+    // The DVD navigation command and the two high dynamic range engine
+    // commands carry their inputs as positional arguments; a JSON object in
+    // their place is the operation form and goes to the engine the bridge
+    // answers with. Every other operation is only ever called with JSON.
+    let operation_form = |name: &str| match name {
+        "dvd_nav" | "hdr_dynamic_meta" | "hdr_gainmap" => a
+            .get(2)
+            .is_some_and(|arg| arg.trim_start().starts_with('{')),
+        _ => true,
+    };
+    if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| operation_form(name)) {
         let input = crate::engine_cli::operation_arguments(name, &a[2..])?;
         let watch_start = name == "render_queue"
             && serde_json::from_str::<serde_json::Value>(&input)

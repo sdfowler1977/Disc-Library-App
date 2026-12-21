@@ -1404,8 +1404,8 @@ pub fn hdr_gainmap(a: &[String]) -> R<String> {
     )?;
     let collapsed = crate::hdr_gainmap::collapse_hdr10_to_sdr(&lifted, SDR_PEAK_NIT, HDR_PEAK_NIT)?;
     let mut worst = 0.0f32;
-    for (left, right) in luma.iter().zip(collapsed.iter()) {
-        worst = worst.max((left - right).abs());
+    for (left, right) in luma.iter().zip(collapsed.chunks(3)) {
+        worst = worst.max((left - right[0]).abs());
     }
     Ok(json!({
         "source": file_name(&source),
@@ -1428,6 +1428,343 @@ fn repeat_colour(luma: &[f32], width: usize, height: usize) -> Vec<f32> {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// high dynamic range operations
+// ---------------------------------------------------------------------------
+
+/// A text field of an operation request.
+///
+/// The operation panel and the bridge hand every field over; a path is read
+/// here and refused when the request does not carry one as text.
+fn operation_text(x: &Value, key: &str) -> R<String> {
+    match x.get(key) {
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.trim().to_owned()),
+        Some(Value::String(_)) => Err(format!("the {key} field of the request is empty")),
+        Some(_) => Err(format!("the {key} field of the request is not text")),
+        None => Err(format!("the request carries no {key} field")),
+    }
+}
+
+/// A number field of an operation request, with the default the product
+/// starts from when the request does not carry it.
+///
+/// The panel hands numbers over as numbers and the command line may carry
+/// them as text; both are read, and anything else is refused.
+fn operation_number(x: &Value, key: &str, default: f64) -> R<f64> {
+    match x.get(key) {
+        None => Ok(default),
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| format!("the {key} field of the request is not a number")),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| format!("the {key} field of the request is not a number")),
+        Some(_) => Err(format!("the {key} field of the request is not a number")),
+    }
+}
+
+/// A choice field of an operation request, with the default the product
+/// starts from when the request does not carry it.
+fn operation_choice(x: &Value, key: &str, allowed: &[&str], default: &str) -> R<String> {
+    let value = match x.get(key) {
+        None => return Ok(default.to_owned()),
+        Some(Value::String(text)) => text.trim().to_owned(),
+        Some(_) => return Err(format!("the {key} field of the request is not text")),
+    };
+    if allowed.contains(&value.as_str()) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "the {key} field of the request is not one of {}",
+            allowed.join(", ")
+        ))
+    }
+}
+
+/// The largest encoded sample the picture carries, the signal the conversion
+/// starts from.
+fn max_signal(samples: &[f32]) -> f64 {
+    samples.iter().fold(0.0f64, |peak, &sample| peak.max(sample as f64))
+}
+
+/// The number of pixels whose colour the conversion moved, counted over the
+/// three channels of a pixel.
+fn changed_pixels(before: &[f32], after: &[f32]) -> usize {
+    let mut moved = 0;
+    for (left, right) in before.iter().zip(after.iter()) {
+        if (left - right).abs() > f32::EPSILON {
+            moved += 1;
+        }
+    }
+    moved
+}
+
+/// A tone mapped picture written as the PPM frame the product carries.
+///
+/// The samples are the encoded values of the picture, one per channel, and
+/// the frame is written at eight bits per channel, the depth the picture
+/// engines read.
+fn write_tone_mapped_picture(path: &Path, width: usize, height: usize, samples: &[f32]) -> R<()> {
+    let mut out = Vec::with_capacity(width * height * 3 + 32);
+    out.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
+    for sample in samples {
+        out.push((sample.clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
+    std::fs::write(path, &out).map_err(|fault| format!("{}: {fault}", path.display()))
+}
+
+/// The first picture of a source and its luma as encoded values.
+///
+/// The luma is the light the picture carries, one encoded value per pixel,
+/// row after row, with the white of the picture at one.
+fn first_picture_luma(source: &Path) -> R<(u32, u32, Vec<f32>)> {
+    let pictures = picture_engine_frames(source, 1)?;
+    let picture = pictures
+        .first()
+        .ok_or_else(|| format!("{}: the source carries no pictures", file_name(source)))?;
+    let luma = picture
+        .luma
+        .iter()
+        .map(|&sample| sample as f32 / 255.0)
+        .collect::<Vec<f32>>();
+    Ok((picture.width, picture.height, luma))
+}
+
+/// The HDR colour operation: bring an HDR picture down to the range of a
+/// display.
+///
+/// The first picture of the source is read in process and its luma is
+/// carried as the light of the source transfer the request names. The colour
+/// pipeline decodes it, pulls it inside the range of the display and encodes
+/// it for the target; the tone mapped picture is written to the output as a
+/// PPM frame. The answer carries the geometry, the peaks, the modes the
+/// conversion ran in, the signal it measured before and after it, and the
+/// number of pixels the conversion moved.
+fn hdr_tone_map_operation(x: &Value) -> R<Value> {
+    let source = PathBuf::from(operation_text(x, "source")?);
+    let output = PathBuf::from(operation_text(x, "output")?);
+    let source_peak = operation_number(x, "source_peak_nits", 1000.0)?;
+    let target_peak = operation_number(x, "target_peak_nits", 100.0)?;
+    if source_peak <= 0.0 || target_peak <= 0.0 {
+        return Err("the peaks of the conversion must stand above zero".to_owned());
+    }
+    let gamut = operation_choice(x, "gamut", &["standard", "wide"], "wide")?;
+    let transfer = operation_choice(x, "transfer", &["auto", "pq", "hlg", "sdr"], "auto")?;
+
+    let (width, height, luma) = first_picture_luma(&source)?;
+    let width = width as usize;
+    let height = height as usize;
+    let samples = repeat_colour(&luma, width, height);
+
+    let source_transfer = match transfer.as_str() {
+        "pq" => crate::hdr_color::TransferFunction::PerceptualQuantiser,
+        "hlg" => crate::hdr_color::TransferFunction::HybridLogarithmic,
+        "sdr" => crate::hdr_color::TransferFunction::StandardDefinition,
+        // "auto" carries the high dynamic range the product ships: the
+        // quantiser curve of an HDR10 picture.
+        _ => crate::hdr_color::TransferFunction::PerceptualQuantiser,
+    };
+    let source_space = if gamut == "standard" {
+        crate::hdr_color::ColourSpace::StandardDefinition
+    } else {
+        crate::hdr_color::ColourSpace::WideGamut
+    };
+    let source_settings = crate::hdr_color::PictureSettings {
+        space: source_space,
+        transfer: source_transfer,
+        content_peak: source_peak,
+        display_peak: source_peak,
+        // The reference white a curve is measured against: the quantiser and
+        // the logarithmic curve are measured at two hundred and three candelas,
+        // the standard definition curve at its own peak.
+        white: if source_transfer.carries_absolute_light()
+            || source_transfer == crate::hdr_color::TransferFunction::HybridLogarithmic
+        {
+            203.0
+        } else {
+            100.0
+        },
+    };
+    let target_settings = crate::hdr_color::PictureSettings {
+        space: crate::hdr_color::ColourSpace::StandardDefinition,
+        transfer: crate::hdr_color::TransferFunction::StandardDefinition,
+        content_peak: target_peak,
+        display_peak: target_peak,
+        white: target_peak,
+    };
+
+    let before_max = max_signal(&samples);
+    let converted = crate::hdr_color::convert_picture(
+        &samples,
+        source_settings,
+        target_settings,
+        crate::hdr_color::ToneMapper::Bt2390,
+    )?;
+    let after_max = max_signal(&converted);
+    let moved = changed_pixels(&samples, &converted);
+    write_tone_mapped_picture(&output, width, height, &converted)?;
+
+    Ok(json!({
+        "source": file_name(&source),
+        "output": file_name(&output),
+        "width": width,
+        "height": height,
+        "pixels": width * height,
+        "source_peak_nits": source_peak,
+        "target_peak_nits": target_peak,
+        "gamut": gamut,
+        "transfer": transfer,
+        "source_signal": source_transfer.label().to_owned(),
+        "target_signal": target_settings.transfer.label().to_owned(),
+        "max_source_signal": before_max,
+        "max_target_signal": after_max,
+        "changed_pixels": moved,
+    }))
+}
+
+/// The HDR gain map operation: build the map of a picture and expand it.
+///
+/// The first picture of the source is read in process and its gain map is
+/// built from its luma, the map that says how much light the lift onto a high
+/// dynamic range display adds to every pixel. The picture is expanded through
+/// that map at the intensity the request names, the map is written to the
+/// output encoded with the engine's quantiser, and the expansion is carried
+/// back down to show the light the lift added. The answer carries the
+/// geometry, the largest gain, the length of the encoded map, the intensity
+/// the expansion ran at, and the worst sample error of the round trip.
+fn hdr_gainmap_operation(x: &Value) -> R<Value> {
+    let source = PathBuf::from(operation_text(x, "source")?);
+    let output = PathBuf::from(operation_text(x, "output")?);
+    let source_peak = operation_number(x, "source_peak_nits", SDR_PEAK_NIT)?;
+    let target_peak = operation_number(x, "target_peak_nits", HDR_PEAK_NIT)?;
+    let intensity = operation_number(x, "intensity", 1.0)?;
+    if source_peak <= 0.0 || target_peak <= 0.0 {
+        return Err("the peaks of the conversion must stand above zero".to_owned());
+    }
+    if !(0.0..=1.0).contains(&intensity) {
+        return Err("the intensity of the map must sit between zero and one".to_owned());
+    }
+    if target_peak <= source_peak {
+        return Err("the target peak must stand above the source peak".to_owned());
+    }
+
+    let (width, height, luma) = first_picture_luma(&source)?;
+    let width = width as usize;
+    let height = height as usize;
+
+    let gain_map =
+        crate::hdr_gainmap::GainMap::from_luma(&luma, width, height, source_peak, target_peak)?;
+    let encoded = crate::hdr_gainmap::encode_gain_map(gain_map.gains(), gain_map.max_gain())?;
+    std::fs::write(&output, &encoded).map_err(|fault| format!("{}: {fault}", output.display()))?;
+
+    // The picture is expanded through its own map at the intensity the
+    // request names, then carried back down to show the light the lift added.
+    let samples = repeat_colour(&luma, width, height);
+    let expanded = crate::hdr_gainmap::expand_picture_with_gain_map(
+        &samples,
+        width,
+        height,
+        &gain_map,
+        intensity,
+        source_peak,
+        target_peak,
+    )?;
+    let collapsed = crate::hdr_gainmap::collapse_hdr10_to_sdr(&expanded, source_peak, target_peak)?;
+    let mut worst = 0.0f64;
+    for (left, right) in luma.iter().zip(collapsed.chunks(3)) {
+        worst = worst.max((*left as f64 - right[0] as f64).abs());
+    }
+
+    Ok(json!({
+        "source": file_name(&source),
+        "output": file_name(&output),
+        "width": width,
+        "height": height,
+        "pixels": width * height,
+        "max_gain": gain_map.max_gain(),
+        "encoded_bytes": encoded.len(),
+        "intensity": intensity,
+        "source_peak_nits": source_peak,
+        "target_peak_nits": target_peak,
+        "round_trip_worst_sample_error": worst,
+    }))
+}
+
+/// The HDR dynamic metadata operation: measure the light every picture of a
+/// source carries.
+///
+/// Every picture of the source is read in process and its luma is carried as
+/// the light it carries, one nit per step of the code. The scene is measured
+/// - the peak of the content, the peak of a frame, the light percentiles and
+/// the share of the gamut the picture holds - and the dynamic metadata is
+/// built for the display peak the request names. The answer carries the
+/// measurement and the metadata the display carries.
+fn hdr_dynamic_meta_operation(x: &Value) -> R<Value> {
+    let source = PathBuf::from(operation_text(x, "source")?);
+    let display_peak = operation_number(x, "display_peak_nits", HDR_PEAK_NIT)?;
+    if display_peak <= 0.0 {
+        return Err("the peak of the display must stand above zero".to_owned());
+    }
+
+    let pictures = picture_engine_frames(&source, PICTURE_ENGINE_LIMIT)?;
+    if pictures.is_empty() {
+        return Err(format!("{}: the source carries no pictures", file_name(&source)));
+    }
+    // A standard dynamic range picture carries its light in eight bits; the
+    // code values of a high dynamic range picture carry the same light in
+    // ten, so the lift is exact.
+    let code_values: Vec<Vec<u16>> = pictures
+        .iter()
+        .map(|picture| picture.luma.iter().map(|&sample| (sample as u16) * 257).collect())
+        .collect();
+    let samples: Vec<crate::hdr_dynamic_meta::FrameSamples<'_>> = pictures
+        .iter()
+        .zip(code_values.iter())
+        .map(|(picture, pq)| crate::hdr_dynamic_meta::FrameSamples {
+            width: picture.width,
+            height: picture.height,
+            pq,
+            colour: None,
+        })
+        .collect();
+    let scene = crate::hdr_dynamic_meta::analyse_scene(&samples)?;
+    let payload = crate::hdr_dynamic_meta::build_dynamic_meta(&scene, display_peak as f32)?;
+
+    Ok(json!({
+        "source": file_name(&source),
+        "pictures": samples.len(),
+        "display_peak": payload.display_peak,
+        "max_content_light_level": scene.max_content,
+        "max_frame_average_light_level": scene.max_frame_average,
+        "percentiles": {
+            "p1": scene.percentiles.p1,
+            "p5": scene.percentiles.p5,
+            "p10": scene.percentiles.p10,
+            "p25": scene.percentiles.p25,
+            "p50": scene.percentiles.p50,
+            "p75": scene.percentiles.p75,
+            "p90": scene.percentiles.p90,
+            "p95": scene.percentiles.p95,
+            "p99": scene.percentiles.p99,
+        },
+        "gamut_occupancy": scene.gamut_occupancy,
+        "frames": payload
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(index, curve)| json!({
+                "picture": index,
+                "peak": curve.peak,
+                "points": curve.points.len(),
+            }))
+            .collect::<Vec<Value>>(),
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -2953,12 +3290,16 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             fields.extend(saved_map);
         }
     }
-    if let Some(prefix) = match name {
-        "render_queue" => Some("render."),
-        "transport_srt" => Some("srt."),
-        "time_remap" => Some("time_remap."),
-        _ => None,
-    } {
+    let prefixes: &[&str] = match name {
+        "render_queue" => &["render."],
+        "transport_srt" => &["srt."],
+        "time_remap" => &["time_remap."],
+        "hdr_tone_map" => &["hdr.tone_map."],
+        "hdr_gainmap" => &["hdr.gain_map."],
+        "hdr_dynamic_meta" => &["hdr.dynamic_meta."],
+        _ => &[],
+    };
+    for prefix in prefixes {
         for descriptor in settings.descriptors() {
             let key = descriptor.key;
             let Some(field) = key.strip_prefix(prefix) else {
@@ -3020,6 +3361,9 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
+        "hdr_tone_map" => hdr_tone_map_operation(&x),
+        "hdr_gainmap" => hdr_gainmap_operation(&x),
+        "hdr_dynamic_meta" => hdr_dynamic_meta_operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.

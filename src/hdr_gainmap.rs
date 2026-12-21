@@ -485,7 +485,7 @@ impl GainMap {
         }
         let mut gains = Vec::with_capacity(expected);
         for sample in luma {
-            let light = (*sample as f64).clamp(0.0, 1.0) * sdr_peak;
+            let light = sdr_to_light(*sample as f64) * sdr_peak;
             if light <= 0.0 {
                 gains.push(1.0);
                 continue;
@@ -522,6 +522,11 @@ impl GainMap {
             .fold(0.0f64, |best, gain| best.max(gain as f64))
     }
 
+    /// The gains of the map, one per pixel, row after row.
+    pub fn gains(&self) -> &[f32] {
+        &self.gains
+    }
+
     /// The colour of a pixel with the gain of the map applied to it.
     ///
     /// The gain scales every channel of the colour by the same amount, so
@@ -529,6 +534,34 @@ impl GainMap {
     pub fn apply_to_colour(&self, x: usize, y: usize, colour: [f64; 3]) -> R<[f64; 3]> {
         let gain = self.gain_at(x, y)?;
         Ok([colour[0] * gain, colour[1] * gain, colour[2] * gain])
+    }
+
+    /// The colour of a pixel with the gain of the map applied to it at an
+    /// intensity.
+    ///
+    /// The intensity carries how much of the lift the map gives: a gain of
+    /// one is neutral at every intensity, and a gain above one moves towards
+    /// neutral as the intensity falls towards zero. At an intensity of one
+    /// the result equals [`GainMap::apply_to_colour`].
+    pub fn apply_to_colour_at(
+        &self,
+        x: usize,
+        y: usize,
+        colour: [f64; 3],
+        intensity: f64,
+    ) -> R<[f64; 3]> {
+        if !(0.0..=1.0).contains(&intensity) {
+            return Err(
+                "the intensity of the gain map must sit between zero and one".to_string()
+            );
+        }
+        let gain = self.gain_at(x, y)?;
+        let carried = 1.0 + (gain - 1.0) * intensity;
+        Ok([
+            colour[0] * carried,
+            colour[1] * carried,
+            colour[2] * carried,
+        ])
     }
 }
 
@@ -667,6 +700,72 @@ pub fn collapse_hdr10_to_sdr(samples: &[f32], sdr_peak: f64, hdr_peak: f64) -> R
         for channel in 0..3 {
             let relative = converted[channel] * scale / sdr_peak;
             out.push(light_to_sdr(relative) as f32);
+        }
+    }
+    Ok(out)
+}
+
+/// The samples of a picture expanded through its gain map at an intensity.
+///
+/// The samples are the encoded colour values of the picture, three per
+/// pixel, with the red value first, and the picture is carried from the
+/// standard definition range into the wide gamut the way [`expand_sdr_to_hdr10`]
+/// carries it. The lift each pixel receives is the gain the map carries for
+/// that pixel, scaled by the intensity: at an intensity of zero every pixel
+/// keeps the light the expansion's scale gives it, and at an intensity of one
+/// the lift is the full lift the map carries, so a map built from the light
+/// of the picture expands it exactly the way [`expand_sdr_to_hdr10`] does.
+pub fn expand_picture_with_gain_map(
+    samples: &[f32],
+    width: usize,
+    height: usize,
+    gain_map: &GainMap,
+    intensity: f64,
+    sdr_peak: f64,
+    hdr_peak: f64,
+) -> R<Vec<f32>> {
+    if width == 0 || height == 0 {
+        return Err("the picture needs positive dimensions".to_string());
+    }
+    if samples.len() != width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .unwrap_or(usize::MAX)
+    {
+        return Err("the picture does not hold the samples it needs".to_string());
+    }
+    if gain_map.width() != width || gain_map.height() != height {
+        return Err("the gain map does not cover the picture".to_string());
+    }
+    if !(0.0..=1.0).contains(&intensity) {
+        return Err(
+            "the intensity of the gain map must sit between zero and one".to_string()
+        );
+    }
+    if sdr_peak <= 0.0 {
+        return Err("the standard dynamic range needs a peak light".to_string());
+    }
+    if hdr_peak <= sdr_peak {
+        return Err("the high dynamic range peak must stand above the standard peak".to_string());
+    }
+    let knee = hdr_peak * HIGHLIGHT_ROLL_OFF_KNEE;
+    let mut out = Vec::with_capacity(samples.len());
+    for (index, pixel) in samples.chunks(3).enumerate() {
+        let x = index % width;
+        let y = index / width;
+        let mut relative = [0.0; 3];
+        for channel in 0..3 {
+            relative[channel] = sdr_to_light(pixel[channel] as f64);
+        }
+        let converted = convert_colour(relative, Gamut::StandardDefinition, Gamut::WideGamut);
+        let applied = gain_map.apply_to_colour_at(x, y, converted, intensity)?;
+        let luma = luma_of(applied, Gamut::WideGamut);
+        let light = luma * sdr_peak;
+        let rolled = roll_off(light, knee, hdr_peak);
+        let scale = if luma > 0.0 { rolled / luma } else { 0.0 };
+        for channel in 0..3 {
+            let value = light_to_pq(applied[channel] * scale);
+            out.push(value as f32);
         }
     }
     Ok(out)
@@ -1455,5 +1554,137 @@ mod tests {
         for value in &collapsed {
             assert_eq!(*value, 0.0);
         }
+    }
+
+    // -- the expansion through a gain map --
+
+    /// The luma plane of a picture: the encoded luma of every pixel in the
+    /// wide gamut, the value the gain map decodes to the light it measures.
+    fn wide_luma_plane(samples: &[f32], width: usize, height: usize) -> Vec<f32> {
+        let mut luma = Vec::with_capacity(width * height);
+        for pixel in samples.chunks(3) {
+            let encoded = [pixel[0] as f64, pixel[1] as f64, pixel[2] as f64];
+            let converted = convert_colour(encoded, Gamut::StandardDefinition, Gamut::WideGamut);
+            luma.push(luma_of(converted, Gamut::WideGamut) as f32);
+        }
+        assert_eq!(luma.len(), width * height);
+        luma
+    }
+
+    #[test]
+    fn the_gains_of_a_map_are_the_gains_it_applies() {
+        let samples = [0.2f32, 0.2, 0.2, 0.9, 0.9, 0.9];
+        let luma = wide_luma_plane(&samples, 2, 1);
+        let map = GainMap::from_luma(&luma, 2, 1, 100.0, 1_000.0).unwrap();
+        assert_eq!(map.gains().len(), 2);
+        for index in 0..2 {
+            assert_eq!(
+                map.gains()[index] as f64,
+                map.gain_at(index, 0).unwrap(),
+                "the accessor and the position disagree at {index}"
+            );
+        }
+        assert!(map.max_gain() >= map.gains()[1] as f64);
+    }
+
+    #[test]
+    fn a_picture_expanded_through_its_map_matches_the_direct_expansion() {
+        // The map built from the light of a picture expands it the same way
+        // the direct expansion does, at an intensity of one.
+        let colours: [[f32; 3]; 6] = [
+            [0.05, 0.05, 0.05],
+            [0.4, 0.4, 0.4],
+            [0.7, 0.7, 0.7],
+            [0.85, 0.85, 0.85],
+            [0.95, 0.95, 0.95],
+            [1.0, 1.0, 1.0],
+        ];
+        let mut samples = Vec::new();
+        for colour in colours {
+            samples.extend_from_slice(&colour);
+        }
+        let luma = wide_luma_plane(&samples, 3, 2);
+        let map = GainMap::from_luma(&luma, 3, 2, 100.0, 1_000.0).unwrap();
+        let through = expand_picture_with_gain_map(&samples, 3, 2, &map, 1.0, 100.0, 1_000.0)
+            .unwrap();
+        let direct = expand_sdr_to_hdr10(&samples, 100.0, 1_000.0).unwrap();
+        assert_eq!(through.len(), direct.len());
+        for index in 0..through.len() {
+            // The gain carries a division, so the two paths agree to within
+            // the places the division rounds away.
+            assert!(
+                (through[index] as f64 - direct[index] as f64).abs() < 1e-5,
+                "the sample {index} gives {} through the map and {} directly",
+                through[index],
+                direct[index]
+            );
+        }
+    }
+
+    #[test]
+    fn the_intensity_of_the_map_moves_the_lift() {
+        // A pixel above the knee of the inverse tone mapping carries a gain
+        // above one, and the intensity carries how much of that lift the
+        // picture receives.
+        let samples = [0.95f32, 0.95, 0.95];
+        let luma = wide_luma_plane(&samples, 1, 1);
+        let map = GainMap::from_luma(&luma, 1, 1, 100.0, 1_000.0).unwrap();
+        let held = expand_picture_with_gain_map(&samples, 1, 1, &map, 0.0, 100.0, 1_000.0)
+            .unwrap();
+        let lifted = expand_picture_with_gain_map(&samples, 1, 1, &map, 1.0, 100.0, 1_000.0)
+            .unwrap();
+        let held_light = pq_to_light(held[0] as f64);
+        let lifted_light = pq_to_light(lifted[0] as f64);
+        assert!(
+            lifted_light > held_light,
+            "the lift does not move at {held_light} held and {lifted_light} lifted"
+        );
+        // At an intensity of zero the pixel keeps the light of the picture:
+        // the expansion's scale gives the light back unchanged below the
+        // roll-off knee. The quantiser curve rounds the light it carries, so
+        // the light is held to the precision of the curve.
+        let picture_light = sdr_to_light(0.95) * 100.0;
+        assert!(
+            (held_light - picture_light).abs() < 1e-5,
+            "the held light {held_light} is not the picture light {picture_light}"
+        );
+    }
+
+    #[test]
+    fn the_map_applied_at_an_intensity_is_neutral_below_a_full_lift() {
+        let map = GainMap::from_luma(&[0.9], 1, 1, 100.0, 1_000.0).unwrap();
+        let colour = [0.5, 0.25, 0.75];
+        let full = map.apply_to_colour(0, 0, colour).unwrap();
+        let at_one = map.apply_to_colour_at(0, 0, colour, 1.0).unwrap();
+        let at_zero = map.apply_to_colour_at(0, 0, colour, 0.0).unwrap();
+        for channel in 0..3 {
+            assert!(close(full[channel], at_one[channel]));
+            assert!(close(at_zero[channel], colour[channel]));
+        }
+        assert!(map.apply_to_colour_at(0, 0, colour, 1.5).is_err());
+        assert!(map.apply_to_colour_at(0, 0, colour, -0.1).is_err());
+    }
+
+    #[test]
+    fn the_expansion_through_a_map_rejects_what_does_not_fit() {
+        let map = GainMap::from_luma(&[0.5], 1, 1, 100.0, 1_000.0).unwrap();
+        // The picture does not hold a whole colour value.
+        assert!(
+            expand_picture_with_gain_map(&[0.5, 0.5], 1, 1, &map, 1.0, 100.0, 1_000.0).is_err()
+        );
+        // The map does not cover the picture.
+        assert!(
+            expand_picture_with_gain_map(&[0.5, 0.5, 0.5], 2, 1, &map, 1.0, 100.0, 1_000.0)
+                .is_err()
+        );
+        // The intensity falls outside the range of the map.
+        assert!(
+            expand_picture_with_gain_map(&[0.5, 0.5, 0.5], 1, 1, &map, 1.5, 100.0, 1_000.0)
+                .is_err()
+        );
+        // The peaks do not carry the picture into high dynamic range.
+        assert!(
+            expand_picture_with_gain_map(&[0.5, 0.5, 0.5], 1, 1, &map, 1.0, 100.0, 100.0).is_err()
+        );
     }
 }

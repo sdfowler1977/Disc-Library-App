@@ -2415,6 +2415,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
     ),
+    (
+        "hdr_tone_map",
+        "HDR colour (bring an HDR picture down to the range of a display)",
+        r#"{}"#,
+    ),
+    (
+        "hdr_gainmap",
+        "HDR gain map (build the map of a picture and expand it)",
+        r#"{}"#,
+    ),
+    (
+        "hdr_dynamic_meta",
+        "HDR dynamic metadata (measure the light every picture of a source carries)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -2487,6 +2502,84 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             ValueType::Text,
             Unit::None,
             SettingValue::Text(String::new()),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    // The high dynamic range colour surface: the tone map, the gain map and
+    // the dynamic metadata measurement each read their peaks and controls
+    // from here, so a saved setting outranks the built-in default of an
+    // operation call.
+    for (key, label, value, rule) in [
+        (
+            "hdr.tone_map.source_peak_nits",
+            "Source peak light of the tone map in candelas per square metre",
+            1000.0,
+            Rule::Positive,
+        ),
+        (
+            "hdr.tone_map.target_peak_nits",
+            "Display peak light of the tone map in candelas per square metre",
+            100.0,
+            Rule::Positive,
+        ),
+        (
+            "hdr.gain_map.source_peak_nits",
+            "Source peak light of the gain map in candelas per square metre",
+            100.0,
+            Rule::Positive,
+        ),
+        (
+            "hdr.gain_map.target_peak_nits",
+            "Target peak light of the gain map in candelas per square metre",
+            1000.0,
+            Rule::Positive,
+        ),
+        (
+            "hdr.gain_map.intensity",
+            "Intensity the gain map gives to the picture",
+            1.0,
+            Rule::Fraction,
+        ),
+        (
+            "hdr.dynamic_meta.display_peak_nits",
+            "Display peak light of the dynamic metadata in candelas per square metre",
+            1000.0,
+            Rule::Positive,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Float,
+            Unit::None,
+            SettingValue::Float(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value, rule) in [
+        (
+            "hdr.tone_map.gamut",
+            "Colour gamut the HDR source carries",
+            "wide",
+            Rule::Choice(&["standard", "wide"]),
+        ),
+        (
+            "hdr.tone_map.transfer",
+            "Transfer function the HDR source carries",
+            "auto",
+            Rule::Choice(&["auto", "pq", "hlg", "sdr"]),
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(value.to_owned()),
             rule,
             BOTH_MODES,
             1,
