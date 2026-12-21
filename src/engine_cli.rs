@@ -3283,7 +3283,27 @@ fn call_studio_connection(connection: &str, method: &str, arguments: Value) -> R
 }
 
 pub fn playbook_list(args: &[String]) -> R<String> {
-    let value = if let Some(connection) = cli_flag_value(args, "--connection") {
+    let mut connection: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--connection" {
+            let val = args
+                .get(i + 1)
+                .filter(|s| !s.starts_with('-'))
+                .ok_or("--connection requires a file path")?;
+            connection = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = args[i].strip_prefix("--connection=") {
+            if val.trim().is_empty() {
+                return Err("--connection requires a file path".into());
+            }
+            connection = Some(val.to_owned());
+            i += 1;
+        } else {
+            return Err(format!("Unknown argument '{}' for --playbook-list", args[i]));
+        }
+    }
+    let value = if let Some(connection) = connection {
         call_studio_connection(&connection, "playbook_list", json!({}))?
     } else {
         crate::bridge::cli_playbook_list()?
@@ -3292,36 +3312,69 @@ pub fn playbook_list(args: &[String]) -> R<String> {
 }
 
 pub fn playbook_run(args: &[String]) -> R<String> {
-    let name = args
-        .first()
-        .filter(|s| !s.starts_with("--"))
-        .ok_or("usage: --playbook-run NAME [--var KEY=VALUE ...] [--connection FILE]")?;
-    let mut extra_vars = Vec::new();
-    let mut i = 1usize;
+    let mut name: Option<String> = None;
+    let mut extra_vars: Vec<(String, String)> = Vec::new();
+    let mut connection: Option<String> = None;
+    let mut i = 0usize;
     while i < args.len() {
-        if args[i] == "--var" {
+        let arg = &args[i];
+        if arg == "--var" {
             let pair = args
                 .get(i + 1)
                 .ok_or("--var requires KEY=VALUE")?;
             let (k, v) = pair
                 .split_once('=')
                 .ok_or("--var requires KEY=VALUE")?;
-            extra_vars.push((k.to_owned(), v.to_owned()));
+            if k.trim().is_empty() {
+                return Err("--var variable name cannot be empty".into());
+            }
+            extra_vars.push((k.trim().to_owned(), v.to_owned()));
             i += 2;
-        } else if let Some(pair) = args[i].strip_prefix("--var=") {
+        } else if let Some(pair) = arg.strip_prefix("--var=") {
             let (k, v) = pair
                 .split_once('=')
                 .ok_or("--var requires KEY=VALUE")?;
-            extra_vars.push((k.to_owned(), v.to_owned()));
+            if k.trim().is_empty() {
+                return Err("--var variable name cannot be empty".into());
+            }
+            extra_vars.push((k.trim().to_owned(), v.to_owned()));
+            i += 1;
+        } else if arg == "--connection" {
+            let val = args
+                .get(i + 1)
+                .filter(|s| !s.starts_with('-'))
+                .ok_or("--connection requires a file path")?;
+            connection = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--connection=") {
+            if val.trim().is_empty() {
+                return Err("--connection requires a file path".into());
+            }
+            connection = Some(val.to_owned());
+            i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("Unknown flag '{arg}' for --playbook-run"));
+        } else if name.is_none() {
+            name = Some(arg.clone());
             i += 1;
         } else {
-            i += 1;
+            return Err(format!("Unexpected argument '{arg}' for --playbook-run"));
         }
     }
-    let value = if let Some(connection) = cli_flag_value(args, "--connection") {
-        call_studio_connection(&connection, "playbook_run", json!({"name": name}))?
+    let name = name
+        .ok_or("usage: --playbook-run NAME [--var KEY=VALUE ...] [--connection FILE]")?;
+    let value = if let Some(connection) = connection {
+        let mut req = json!({"name": name});
+        if !extra_vars.is_empty() {
+            let mut vars_map = serde_json::Map::new();
+            for (k, v) in &extra_vars {
+                vars_map.insert(k.clone(), json!(v));
+            }
+            req["vars"] = Value::Object(vars_map);
+        }
+        call_studio_connection(&connection, "playbook_run", req)?
     } else {
-        crate::bridge::cli_playbook_run(name, &extra_vars)?
+        crate::bridge::cli_playbook_run(&name, &extra_vars)?
     };
     Ok(value.to_string())
 }
@@ -3423,52 +3476,263 @@ pub fn macro_run(args: &[String]) -> R<String> {
 }
 
 pub fn organize(args: &[String]) -> R<String> {
-    let dir = args
-        .first()
-        .filter(|s| !s.starts_with("--"))
-        .ok_or("usage: --organize DIR [--extensions EXT1,EXT2,...] [--catalog FILE] [--apply] [--probe|--no-probe]")?;
-    let abs_dir = std::path::absolute(dir).map_err(|e| e.to_string())?;
-    let extensions = cli_flag_value(args, "--extensions")
-        .map(|spec| crate::media_organizer::parse_extensions(&spec));
-    let catalog = cli_flag_value(args, "--catalog")
+    let mut dir: Option<String> = None;
+    let mut extensions_spec: Option<String> = None;
+    let mut catalog_arg: Option<String> = None;
+    let mut connection: Option<String> = None;
+    let mut apply = false;
+    let mut undo = false;
+    let mut probe_yes = false;
+    let mut probe_no = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "--apply" => {
+                apply = true;
+                i += 1;
+            }
+            "--undo" => {
+                undo = true;
+                i += 1;
+            }
+            "--probe" => {
+                probe_yes = true;
+                i += 1;
+            }
+            "--no-probe" => {
+                probe_no = true;
+                i += 1;
+            }
+            "--extensions" => {
+                let val = args
+                    .get(i + 1)
+                    .filter(|s| !s.starts_with('-'))
+                    .ok_or("--extensions requires a comma-separated extension list")?;
+                extensions_spec = Some(val.clone());
+                i += 2;
+            }
+            "--catalog" => {
+                let val = args
+                    .get(i + 1)
+                    .filter(|s| !s.starts_with('-'))
+                    .ok_or("--catalog requires a file path")?;
+                catalog_arg = Some(val.clone());
+                i += 2;
+            }
+            "--connection" => {
+                let val = args
+                    .get(i + 1)
+                    .filter(|s| !s.starts_with('-'))
+                    .ok_or("--connection requires a file path")?;
+                connection = Some(val.clone());
+                i += 2;
+            }
+            _ if arg.starts_with("--extensions=") => {
+                let val = &arg["--extensions=".len()..];
+                if val.trim().is_empty() {
+                    return Err("--extensions requires a comma-separated extension list".into());
+                }
+                extensions_spec = Some(val.to_owned());
+                i += 1;
+            }
+            _ if arg.starts_with("--catalog=") => {
+                let val = &arg["--catalog=".len()..];
+                if val.trim().is_empty() {
+                    return Err("--catalog requires a file path".into());
+                }
+                catalog_arg = Some(val.to_owned());
+                i += 1;
+            }
+            _ if arg.starts_with("--connection=") => {
+                let val = &arg["--connection=".len()..];
+                if val.trim().is_empty() {
+                    return Err("--connection requires a file path".into());
+                }
+                connection = Some(val.to_owned());
+                i += 1;
+            }
+            _ if arg.starts_with('-') => {
+                return Err(format!("Unknown flag '{arg}' for --organize"));
+            }
+            _ => {
+                if dir.is_some() {
+                    return Err(format!("Unexpected extra argument '{arg}' for --organize"));
+                }
+                dir = Some(arg.clone());
+                i += 1;
+            }
+        }
+    }
+    if apply && undo {
+        return Err("--organize cannot combine --apply and --undo".into());
+    }
+    if probe_yes && probe_no {
+        return Err("--organize cannot combine --probe and --no-probe".into());
+    }
+    let dir = dir.ok_or(
+        "usage: --organize DIR [--extensions EXT1,EXT2,...] [--catalog FILE] [--apply|--undo] [--probe|--no-probe] [--connection FILE]",
+    )?;
+    let abs_dir = std::path::absolute(&dir).map_err(|e| e.to_string())?;
+    let catalog = catalog_arg
         .map(|p| std::path::absolute(&p).map_err(|e| e.to_string()))
         .transpose()?;
-    let probe = if args.iter().any(|a| a == "--no-probe") {
+    let probe = if probe_no {
         Some(false)
-    } else if args.iter().any(|a| a == "--probe") {
+    } else if probe_yes {
         Some(true)
     } else {
         None
     };
-    let apply = args.iter().any(|a| a == "--apply");
-    let value = crate::library::organizer_organize_dir(
-        &abs_dir,
-        extensions.as_deref(),
-        catalog.as_deref(),
-        probe,
-        apply,
-    )?;
+    if let Some(conn) = connection {
+        let mut req = json!({
+            "directory": abs_dir.display().to_string(),
+        });
+        if undo {
+            req["undo"] = json!(true);
+        } else {
+            req["apply"] = json!(apply);
+        }
+        if let Some(spec) = extensions_spec {
+            req["extensions"] = json!(spec);
+        }
+        if let Some(cat) = catalog {
+            req["catalog_path"] = json!(cat.display().to_string());
+        }
+        if let Some(p) = probe {
+            req["probe_content"] = json!(p);
+        }
+        let value = call_studio_connection(&conn, "organizer_organize", req)?;
+        return Ok(value.to_string());
+    }
+    let value = if undo {
+        crate::library::organizer_undo_dir(&abs_dir, catalog.as_deref())?
+    } else {
+        let extensions = extensions_spec.map(|spec| crate::media_organizer::parse_extensions(&spec));
+        crate::library::organizer_organize_dir(
+            &abs_dir,
+            extensions.as_deref(),
+            catalog.as_deref(),
+            probe,
+            apply,
+        )?
+    };
     Ok(value.to_string())
 }
 
 pub fn catalog_scan(args: &[String]) -> R<String> {
-    let dir = args
-        .first()
-        .filter(|s| !s.starts_with("--"))
-        .ok_or("usage: --catalog-scan DIR [--extensions EXT1,EXT2,...] [--catalog FILE] [--probe|--no-probe]")?;
-    let abs_dir = std::path::absolute(dir).map_err(|e| e.to_string())?;
-    let extensions = cli_flag_value(args, "--extensions")
-        .map(|spec| crate::media_organizer::parse_extensions(&spec));
-    let catalog = cli_flag_value(args, "--catalog")
+    let mut dir: Option<String> = None;
+    let mut extensions_spec: Option<String> = None;
+    let mut catalog_arg: Option<String> = None;
+    let mut connection: Option<String> = None;
+    let mut probe_yes = false;
+    let mut probe_no = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "--probe" => {
+                probe_yes = true;
+                i += 1;
+            }
+            "--no-probe" => {
+                probe_no = true;
+                i += 1;
+            }
+            "--extensions" => {
+                let val = args
+                    .get(i + 1)
+                    .filter(|s| !s.starts_with('-'))
+                    .ok_or("--extensions requires a comma-separated extension list")?;
+                extensions_spec = Some(val.clone());
+                i += 2;
+            }
+            "--catalog" => {
+                let val = args
+                    .get(i + 1)
+                    .filter(|s| !s.starts_with('-'))
+                    .ok_or("--catalog requires a file path")?;
+                catalog_arg = Some(val.clone());
+                i += 2;
+            }
+            "--connection" => {
+                let val = args
+                    .get(i + 1)
+                    .filter(|s| !s.starts_with('-'))
+                    .ok_or("--connection requires a file path")?;
+                connection = Some(val.clone());
+                i += 2;
+            }
+            _ if arg.starts_with("--extensions=") => {
+                let val = &arg["--extensions=".len()..];
+                if val.trim().is_empty() {
+                    return Err("--extensions requires a comma-separated extension list".into());
+                }
+                extensions_spec = Some(val.to_owned());
+                i += 1;
+            }
+            _ if arg.starts_with("--catalog=") => {
+                let val = &arg["--catalog=".len()..];
+                if val.trim().is_empty() {
+                    return Err("--catalog requires a file path".into());
+                }
+                catalog_arg = Some(val.to_owned());
+                i += 1;
+            }
+            _ if arg.starts_with("--connection=") => {
+                let val = &arg["--connection=".len()..];
+                if val.trim().is_empty() {
+                    return Err("--connection requires a file path".into());
+                }
+                connection = Some(val.to_owned());
+                i += 1;
+            }
+            _ if arg.starts_with('-') => {
+                return Err(format!("Unknown flag '{arg}' for --catalog-scan"));
+            }
+            _ => {
+                if dir.is_some() {
+                    return Err(format!("Unexpected extra argument '{arg}' for --catalog-scan"));
+                }
+                dir = Some(arg.clone());
+                i += 1;
+            }
+        }
+    }
+    if probe_yes && probe_no {
+        return Err("--catalog-scan cannot combine --probe and --no-probe".into());
+    }
+    let dir = dir.ok_or(
+        "usage: --catalog-scan DIR [--extensions EXT1,EXT2,...] [--catalog FILE] [--probe|--no-probe] [--connection FILE]",
+    )?;
+    let abs_dir = std::path::absolute(&dir).map_err(|e| e.to_string())?;
+    let catalog = catalog_arg
         .map(|p| std::path::absolute(&p).map_err(|e| e.to_string()))
         .transpose()?;
-    let probe = if args.iter().any(|a| a == "--no-probe") {
+    let probe = if probe_no {
         Some(false)
-    } else if args.iter().any(|a| a == "--probe") {
+    } else if probe_yes {
         Some(true)
     } else {
         None
     };
+    if let Some(conn) = connection {
+        let mut req = json!({
+            "directory": abs_dir.display().to_string(),
+        });
+        if let Some(spec) = extensions_spec {
+            req["extensions"] = json!(spec);
+        }
+        if let Some(cat) = catalog {
+            req["catalog_path"] = json!(cat.display().to_string());
+        }
+        if let Some(p) = probe {
+            req["probe_content"] = json!(p);
+        }
+        let value = call_studio_connection(&conn, "organizer_scan", req)?;
+        return Ok(value.to_string());
+    }
+    let extensions = extensions_spec.map(|spec| crate::media_organizer::parse_extensions(&spec));
     let value = crate::library::organizer_catalog_scan(
         &abs_dir,
         extensions.as_deref(),

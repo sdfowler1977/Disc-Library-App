@@ -280,7 +280,7 @@ fn vk_to_key_token(vk: usize) -> Option<String> {
         16..=18 | 91 | 92 | 160..=165 => None,
         65..=90 => Some(((vk as u8) as char).to_ascii_lowercase().to_string()),
         48..=57 => Some(((vk as u8) as char).to_string()),
-        112..=123 => Some(format!("f{}", vk - 111)),
+        112..=135 => Some(format!("f{}", vk - 111)),
         32 => Some("space".to_owned()),
         13 => Some("enter".to_owned()),
         27 => Some("escape".to_owned()),
@@ -298,6 +298,95 @@ fn vk_to_key_token(vk: usize) -> Option<String> {
         46 => Some("delete".to_owned()),
         _ => None,
     }
+}
+
+fn key_token_to_win32_vk(token: &str) -> Option<u32> {
+    let lower = token.trim().to_ascii_lowercase();
+    if lower.len() == 1 {
+        let b = lower.as_bytes()[0];
+        if b.is_ascii_lowercase() {
+            return Some((b - b'a' + b'A') as u32);
+        }
+        if b.is_ascii_digit() {
+            return Some(b as u32);
+        }
+    }
+    if let Some(num) = lower.strip_prefix('f').and_then(|s| s.parse::<u32>().ok()) {
+        if (1..=24).contains(&num) {
+            return Some(0x70 + num - 1);
+        }
+    }
+    match lower.as_str() {
+        "space" => Some(0x20),
+        "enter" | "return" => Some(0x0D),
+        "escape" | "esc" => Some(0x1B),
+        "tab" => Some(0x09),
+        "backspace" => Some(0x08),
+        "pageup" => Some(0x21),
+        "pagedown" => Some(0x22),
+        "end" => Some(0x23),
+        "home" => Some(0x24),
+        "left" => Some(0x25),
+        "up" => Some(0x26),
+        "right" => Some(0x27),
+        "down" => Some(0x28),
+        "insert" => Some(0x2D),
+        "delete" => Some(0x2E),
+        _ => None,
+    }
+}
+
+thread_local! {
+    static WIN_REGISTERED_HOTKEYS: std::cell::RefCell<Vec<(H, i32)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// True when `win` is currently the Win32 foreground window (or in headless tests).
+pub fn window_is_focused(win: H) -> bool {
+    if win == 0 {
+        return true;
+    }
+    ffi::foreground_window() == win
+}
+
+/// Synchronize OS-level Win32 global hotkeys (`RegisterHotKey` / `UnregisterHotKey`)
+/// with the active hotkey profile so global bindings fire via `WM_HOTKEY` (`0x0312`).
+pub fn sync_global_hotkeys(
+    win: H,
+    strokes: &[disc_library::hotkey_macros::KeyStroke],
+    enabled: bool,
+) -> usize {
+    use disc_library::hotkey_macros::Modifier;
+    WIN_REGISTERED_HOTKEYS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        for (prev_hwnd, id) in list.drain(..) {
+            ffi::unregister_hot_key(prev_hwnd, id);
+        }
+        if !enabled || win == 0 {
+            return 0;
+        }
+        let mut count = 0usize;
+        for (idx, stroke) in strokes.iter().enumerate() {
+            let Some(vk) = key_token_to_win32_vk(stroke.key()) else {
+                continue;
+            };
+            let mut mods = 0x4000u32; // MOD_NOREPEAT
+            for m in stroke.modifiers() {
+                match m {
+                    Modifier::Alt => mods |= 0x0001,
+                    Modifier::Control => mods |= 0x0002,
+                    Modifier::Shift => mods |= 0x0004,
+                    Modifier::Super => mods |= 0x0008,
+                }
+            }
+            let id = 0x5100 + idx as i32;
+            if ffi::register_hot_key(win, id, mods, vk) {
+                list.push((win, id));
+                count += 1;
+            }
+        }
+        count
+    })
 }
 
 /// Convert a Win32 virtual-key code and modifier mask into a hotkey engine
@@ -332,9 +421,21 @@ pub fn key_event_from_vk(
 }
 
 /// Translate a Win32 key message (`WM_KEYDOWN`/`WM_KEYUP`/`WM_SYSKEYDOWN`/
-/// `WM_SYSKEYUP`) into a [`disc_library::hotkey_macros::KeyEvent`] carrying the
-/// modifiers held at that instant.
+/// `WM_SYSKEYUP`) or global hotkey message (`WM_HOTKEY` `0x0312`) into a
+/// [`disc_library::hotkey_macros::KeyEvent`].
 pub fn key_event_from_msg(m: &Msg) -> Option<disc_library::hotkey_macros::KeyEvent> {
+    if m.id == 0x0312 {
+        let mods = (m.lp as usize) & 0xffff;
+        let vk = ((m.lp as usize) >> 16) & 0xffff;
+        return key_event_from_vk(
+            vk,
+            true,
+            mods & 2 != 0,
+            mods & 4 != 0,
+            mods & 1 != 0,
+            mods & 8 != 0,
+        );
+    }
     let pressed = match m.id {
         0x100 | 0x104 => true,
         0x101 | 0x105 => false,

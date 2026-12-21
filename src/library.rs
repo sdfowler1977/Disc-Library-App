@@ -408,18 +408,20 @@ pub fn scan(s: &Settings, focus: Option<&Path>, ask: bool) -> R<Plan> {
         .filter(|x| media_with(x, &extensions, probe_content) && !stem(x).starts_with('.'))
     {
         plan.count += 1;
-        if let Some(file_name) = p.file_name().and_then(|n| n.to_str()) {
-            let tags = crate::media_organizer::auto_tag(p);
-            let size_bytes = fs::symlink_metadata(p).map(|m| m.len()).unwrap_or(0);
-            let facts = crate::media_organizer::QualityFacts {
-                size_bytes,
-                height: tags.resolution,
-                bitrate_kbps: None,
-                video_codec: tags.video_codec,
-                audio_channels: tags.audio_channels,
-                hdr: tags.hdr,
-            };
-            let _ = catalog.add(file_name, tags, Some(facts));
+        let protected = crate::media_organizer::is_reserved_disc_structure(p);
+        let tags = crate::media_organizer::auto_tag(p);
+        let size_bytes = fs::symlink_metadata(p).map(|m| m.len()).unwrap_or(0);
+        let facts = crate::media_organizer::QualityFacts {
+            size_bytes,
+            height: tags.resolution,
+            bitrate_kbps: None,
+            video_codec: tags.video_codec,
+            audio_channels: tags.audio_channels,
+            hdr: tags.hdr,
+        };
+        let _ = catalog.add_path(p, tags, Some(facts));
+        if protected {
+            continue;
         }
         let title = stem(p);
         if !names.insert(norm(title)) {
@@ -904,8 +906,10 @@ fn duplicate_groups_json(catalog: &crate::media_organizer::MediaCatalog) -> Vec<
                 "key": group.key,
                 "title": group.keeper().tags.title,
                 "keeper": group.keeper().file_name,
+                "keeper_path": group.keeper().path,
                 "copies": group.entries.iter().map(|entry| json!({
                     "file_name": entry.file_name,
+                    "path": entry.path,
                     "size_bytes": entry.facts.map(|f| f.size_bytes),
                     "height": entry.facts.and_then(|f| f.height),
                     "audio_channels": entry.facts.and_then(|f| f.audio_channels),
@@ -913,6 +917,55 @@ fn duplicate_groups_json(catalog: &crate::media_organizer::MediaCatalog) -> Vec<
             })
         })
         .collect()
+}
+
+fn organizer_store_for(dir: &Path) -> PathBuf {
+    let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let norm_key = key(abs.to_string_lossy().trim_end_matches(['/', '\\']).as_ref());
+    home().join("libraries").join(format!(
+        "{:x}",
+        Sha256::digest(norm_key.as_bytes())
+    ))
+}
+
+fn organizer_lock(dir: &Path) -> R<fs::File> {
+    let store = organizer_store_for(dir);
+    fs::create_dir_all(&store).msg()?;
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(store.join("organizer-renames.lock"))
+        .msg()?;
+    f.try_lock()
+        .map_err(|_| "Media organizer journal is busy. Try again shortly.")?;
+    Ok(f)
+}
+
+fn organizer_journal_path(dir: &Path) -> PathBuf {
+    organizer_store_for(dir).join("organizer-renames.json")
+}
+
+fn read_organizer_journal(dir: &Path) -> R<Vec<V>> {
+    let path = organizer_journal_path(dir);
+    if !path.try_exists().msg()? {
+        return Ok(Vec::new());
+    }
+    read(&path)?
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "Cannot read media organizer undo journal".into())
+}
+
+fn write_organizer_journal(dir: &Path, batches: &[V]) -> R<()> {
+    let store = organizer_store_for(dir);
+    fs::create_dir_all(&store).msg()?;
+    save(&organizer_journal_path(dir), &json!(batches).to_string())
+}
+
+pub fn organizer_undo_available(dir: &Path) -> bool {
+    read_organizer_journal(dir).is_ok_and(|batches| !batches.is_empty())
 }
 
 fn build_quality_facts(path: &Path, tags: &crate::media_organizer::MediaTags) -> crate::media_organizer::QualityFacts {
@@ -965,13 +1018,22 @@ pub fn organizer_catalog_scan(
         let tags = crate::media_organizer::auto_tag(path);
         let facts = build_quality_facts(path, &tags);
         let canonical = crate::media_organizer::normalized_file_name(path);
-        let key = crate::media_organizer::identity_key(&tags);
-        catalog.add(file_name, tags.clone(), Some(facts))?;
+        let entry_key = crate::media_organizer::identity_key(&tags);
+        let protected = crate::media_organizer::is_reserved_disc_structure(path)
+            || matches!(
+                signature,
+                Some(
+                    crate::media_organizer::MediaSignature::DvdVmg
+                        | crate::media_organizer::MediaSignature::DvdVts
+                )
+            );
+        catalog.add_path(path, tags.clone(), Some(facts))?;
         entries_json.push(json!({
             "path": path.display().to_string(),
             "file_name": file_name,
             "canonical_name": canonical,
-            "key": key,
+            "protected": protected,
+            "key": entry_key,
             "matched_by_extension": by_ext,
             "signature": signature.map(|s| s.label()),
             "title": tags.title,
@@ -1008,8 +1070,9 @@ pub fn organizer_catalog_scan(
     }))
 }
 
-/// Organize a media directory using auto-tagging, canonical name normalization,
-/// magic-signature probing, duplicate ranking and catalog persistence.
+/// Organize a media directory recursively using auto-tagging, canonical name
+/// normalization, DVD-Video/BDMV disc-structure protection, magic-signature
+/// probing, persistent undo journaling, duplicate ranking and catalog persistence.
 pub fn organizer_organize_dir(
     dir: &Path,
     extensions: Option<&[String]>,
@@ -1020,17 +1083,29 @@ pub fn organizer_organize_dir(
     if !dir.is_dir() {
         return Err(format!("Organize directory does not exist: {}", dir.display()));
     }
+    let _guard = if apply {
+        Some(organizer_lock(dir)?)
+    } else {
+        None
+    };
     let extensions = extensions
         .filter(|list| !list.is_empty())
         .map(|list| list.to_vec())
         .unwrap_or_else(configured_extensions);
     let probe_content = probe_content.unwrap_or_else(configured_probe_content);
-    let files = crate::media_organizer::media_in_folder_with(dir, &extensions, probe_content)?;
+    let mut files = Vec::new();
+    collect_media_recursive(dir, &extensions, probe_content, &mut files)?;
+    let resolved_catalog_path = catalog_path
+        .map(PathBuf::from)
+        .unwrap_or_else(configured_catalog_path);
     let mut catalog = crate::media_organizer::MediaCatalog::new();
     let mut items = Vec::with_capacity(files.len());
     let mut proposed_renames = Vec::new();
     let mut renamed = Vec::new();
+    let mut journal_entries = Vec::new();
+    let mut applied_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut probed_by_magic = 0usize;
+    let mut protected_count = 0usize;
     let mut claimed_targets: HashSet<String> = HashSet::new();
 
     for path in &files {
@@ -1048,10 +1123,25 @@ pub fn organizer_organize_dir(
         if !by_ext && signature.is_some() {
             probed_by_magic += 1;
         }
+        let protected = crate::media_organizer::is_reserved_disc_structure(path)
+            || matches!(
+                signature,
+                Some(
+                    crate::media_organizer::MediaSignature::DvdVmg
+                        | crate::media_organizer::MediaSignature::DvdVts
+                )
+            );
+        if protected {
+            protected_count += 1;
+        }
         let tags = crate::media_organizer::auto_tag(path);
         let facts = build_quality_facts(path, &tags);
-        let mut canonical = crate::media_organizer::normalized_file_name(path);
-        if path.extension().is_none() {
+        let mut canonical = if protected {
+            file_name.clone()
+        } else {
+            crate::media_organizer::normalized_file_name(path)
+        };
+        if !protected && path.extension().is_none() {
             if let Some(sig) = signature {
                 if !canonical.is_empty() {
                     canonical = format!("{canonical}.{}", sig.canonical_extension());
@@ -1059,24 +1149,59 @@ pub fn organizer_organize_dir(
             }
         }
         let mut final_name = file_name.clone();
-        if !canonical.is_empty() && canonical != file_name && !canonical.contains(['/', '\\']) {
-            let target = dir.join(&canonical);
-            let target_key = canonical.to_ascii_lowercase();
-            let can_rename = !target.exists() && claimed_targets.insert(target_key);
+        let mut final_path = path.clone();
+        if !protected
+            && !canonical.is_empty()
+            && canonical != file_name
+            && !canonical.contains(['/', '\\'])
+        {
+            let parent = path.parent().unwrap_or(dir);
+            let target = parent.join(&canonical);
+            let target_key = key(&target);
+            let can_rename =
+                !same(path, &target) && !target.exists() && claimed_targets.insert(target_key);
             if can_rename {
-                proposed_renames.push(json!({"from": file_name, "to": canonical}));
+                proposed_renames.push(json!({
+                    "from": file_name,
+                    "to": canonical,
+                    "from_path": path.display().to_string(),
+                    "to_path": target.display().to_string(),
+                }));
                 if apply {
-                    fs::rename(path, &target).msg()?;
-                    renamed.push(json!({"from": file_name, "to": canonical}));
+                    if let Err(err) = fs::rename(path, &target).msg() {
+                        for (orig, moved) in applied_pairs.iter().rev() {
+                            let _ = fs::rename(moved, orig);
+                        }
+                        return Err(format!("Rename rolled back after failure: {err}"));
+                    }
+                    applied_pairs.push((path.clone(), target.clone()));
+                    renamed.push(json!({
+                        "from": file_name,
+                        "to": canonical,
+                        "from_path": path.display().to_string(),
+                        "to_path": target.display().to_string(),
+                    }));
+                    journal_entries.push(json!({
+                        "from": file_name,
+                        "to": canonical,
+                        "from_path": path.display().to_string(),
+                        "to_path": target.display().to_string(),
+                        "size_bytes": facts.size_bytes,
+                        "catalog_path": resolved_catalog_path.display().to_string(),
+                    }));
                     final_name = canonical.clone();
+                    final_path = target;
                 }
             }
         }
-        catalog.add(&final_name, tags.clone(), Some(facts))?;
+        catalog.add_path(&final_path, tags.clone(), Some(facts))?;
         items.push(json!({
+            "path": final_path.display().to_string(),
+            "original_path": path.display().to_string(),
             "file_name": final_name,
             "original_name": file_name,
             "canonical_name": canonical,
+            "protected": protected,
             "key": crate::media_organizer::identity_key(&tags),
             "signature": signature.map(|s| s.label()),
             "matched_by_extension": by_ext,
@@ -1084,28 +1209,154 @@ pub fn organizer_organize_dir(
             "size_bytes": facts.size_bytes,
         }));
     }
-    let catalog_path = catalog_path
-        .map(PathBuf::from)
-        .unwrap_or_else(configured_catalog_path);
-    if let Some(parent) = catalog_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if apply && !journal_entries.is_empty() {
+        let mut journal = match read_organizer_journal(dir) {
+            Ok(j) => j,
+            Err(err) => {
+                for (orig, moved) in applied_pairs.iter().rev() {
+                    let _ = fs::rename(moved, orig);
+                }
+                return Err(err);
+            }
+        };
+        journal.push(json!(journal_entries));
+        if let Err(err) = write_organizer_journal(dir, &journal) {
+            for (orig, moved) in applied_pairs.iter().rev() {
+                let _ = fs::rename(moved, orig);
+            }
+            return Err(format!("Failed to persist undo journal; renames rolled back: {err}"));
+        }
+    }
+    if let Some(parent) = resolved_catalog_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).msg()?;
     }
-    catalog.save(&catalog_path)?;
+    catalog.save(&resolved_catalog_path)?;
     let duplicates = duplicate_groups_json(&catalog);
+    let journal_file = organizer_journal_path(dir);
+    let undo_avail = organizer_undo_available(dir);
     Ok(json!({
         "directory": dir.display().to_string(),
         "extensions": extensions,
         "probe_content": probe_content,
         "scanned": files.len(),
         "probed_by_magic": probed_by_magic,
+        "protected_files": protected_count,
         "applied": apply,
         "proposed_renames": proposed_renames,
         "renamed": renamed,
-        "catalog_path": catalog_path.display().to_string(),
+        "journal_path": journal_file.display().to_string(),
+        "undo_available": undo_avail,
+        "catalog_path": resolved_catalog_path.display().to_string(),
         "catalog_format": crate::media_organizer::CATALOG_FORMAT,
         "catalog_entries": catalog.len(),
         "duplicate_groups": duplicates,
         "items": items,
+    }))
+}
+
+/// Reverse the most recently applied batch of `--organize --apply` renames for
+/// `dir` using the persistent organizer undo journal, then refresh the catalog.
+pub fn organizer_undo_dir(dir: &Path, catalog_path: Option<&Path>) -> R<V> {
+    if !dir.is_dir() {
+        return Err(format!("Organize directory does not exist: {}", dir.display()));
+    }
+    let _guard = organizer_lock(dir)?;
+    let mut journal = read_organizer_journal(dir)?;
+    let batch = journal
+        .last()
+        .and_then(V::as_array)
+        .cloned()
+        .ok_or("No applied organizer renames to undo for this directory.")?;
+    if batch.is_empty() {
+        return Err("No applied organizer renames to undo for this directory.".into());
+    }
+    // Pre-flight check every entry in reverse order before mutating disk.
+    let mut plan_pairs: Vec<(PathBuf, PathBuf, String, String)> = Vec::new();
+    let mut batch_catalog: Option<PathBuf> = None;
+    for entry in batch.iter().rev() {
+        let from_str = entry["from_path"]
+            .as_str()
+            .ok_or("Invalid organizer undo journal entry: missing from_path")?;
+        let to_str = entry["to_path"]
+            .as_str()
+            .ok_or("Invalid organizer undo journal entry: missing to_path")?;
+        let orig_name = entry["from"].as_str().unwrap_or("").to_owned();
+        let renamed_name = entry["to"].as_str().unwrap_or("").to_owned();
+        if batch_catalog.is_none() {
+            batch_catalog = entry["catalog_path"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+        }
+        let orig_path = PathBuf::from(from_str);
+        let curr_path = PathBuf::from(to_str);
+        let orig_exists = orig_path.try_exists().msg()?;
+        let curr_exists = curr_path.try_exists().msg()?;
+        if !curr_exists && orig_exists {
+            // Already reversed in an interrupted undo attempt.
+            continue;
+        }
+        if !curr_exists {
+            return Err(format!(
+                "Cannot undo rename: renamed file is missing at {}",
+                curr_path.display()
+            ));
+        }
+        if orig_exists {
+            return Err(format!(
+                "Cannot undo rename: original path already exists at {}",
+                orig_path.display()
+            ));
+        }
+        if let Some(expected_size) = entry["size_bytes"].as_u64() {
+            let actual_size = fs::symlink_metadata(&curr_path).msg()?.len();
+            if actual_size != expected_size {
+                return Err(format!(
+                    "Cannot undo rename: {} changed size since organize ({actual_size} != {expected_size})",
+                    curr_path.display()
+                ));
+            }
+        }
+        plan_pairs.push((curr_path, orig_path, renamed_name, orig_name));
+    }
+
+    let mut reversed_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut restored_json = Vec::with_capacity(plan_pairs.len());
+    for (curr_path, orig_path, renamed_name, orig_name) in plan_pairs {
+        if let Err(err) = fs::rename(&curr_path, &orig_path).msg() {
+            for (src, dst) in reversed_pairs.iter().rev() {
+                let _ = fs::rename(dst, src);
+            }
+            return Err(format!("Undo rolled back after failure: {err}"));
+        }
+        restored_json.push(json!({
+            "from": renamed_name,
+            "to": orig_name,
+            "from_path": curr_path.display().to_string(),
+            "to_path": orig_path.display().to_string(),
+        }));
+        reversed_pairs.push((curr_path, orig_path));
+    }
+
+    journal.pop();
+    write_organizer_journal(dir, &journal)?;
+
+    let resolved_catalog = catalog_path
+        .map(PathBuf::from)
+        .or(batch_catalog)
+        .unwrap_or_else(configured_catalog_path);
+    let refreshed = organizer_catalog_scan(dir, None, Some(&resolved_catalog), None)?;
+    Ok(json!({
+        "directory": dir.display().to_string(),
+        "undone": true,
+        "restored_count": restored_json.len(),
+        "restored": restored_json,
+        "remaining_batches": journal.len(),
+        "undo_available": !journal.is_empty(),
+        "journal_path": organizer_journal_path(dir).display().to_string(),
+        "catalog_path": resolved_catalog.display().to_string(),
+        "catalog_entries": refreshed["catalog_entries"],
+        "duplicate_groups": refreshed["duplicate_groups"],
     }))
 }
 
@@ -1148,7 +1399,8 @@ pub fn organizer_ingest_check(
         .map(|list| list.to_vec())
         .unwrap_or_else(configured_extensions);
     let probe_content = probe_content.unwrap_or_else(configured_probe_content);
-    let files = crate::media_organizer::media_in_folder_with(dir, &extensions, probe_content)?;
+    let mut files = Vec::new();
+    collect_media_recursive(dir, &extensions, probe_content, &mut files)?;
     let mut observed = Vec::with_capacity(files.len());
     for path in &files {
         let meta = fs::symlink_metadata(path).msg()?;

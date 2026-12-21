@@ -21,10 +21,10 @@
 mod media_organizer;
 
 use media_organizer::{
-    auto_tag, auto_tag_stem, canonical_stem, compare_quality, identity_key, is_media, is_upgrade,
-    normalized_file_name, plan_batch, preset_satisfies, CATALOG_FORMAT, HdrFormat,
-    IngestScheduler, MediaCatalog, MediaKind, ObservedFile, Preset, QualityFacts, VideoCodec,
-    WatchFolder, WatchPolicy,
+    auto_tag, auto_tag_stem, canonical_stem, compare_quality, identity_key, is_media,
+    is_reserved_disc_structure, is_upgrade, normalized_file_name, plan_batch, preset_satisfies,
+    CATALOG_FORMAT, HdrFormat, IngestScheduler, MediaCatalog, MediaKind, ObservedFile, Preset,
+    QualityFacts, VideoCodec, WatchFolder, WatchPolicy,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -1116,6 +1116,98 @@ fn the_catalog_document_carries_no_host_or_user_identity() {
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
         fs::read_to_string(&second).unwrap()
+    );
+}
+
+#[test]
+fn reserved_disc_structures_and_full_path_duplicates_behave_honestly() {
+    let temp = TempDir::new("disc-structures-and-full-path");
+
+    for reserved in [
+        "Disc/VIDEO_TS/VIDEO_TS.IFO",
+        "Disc/VIDEO_TS/VIDEO_TS.BUP",
+        "Disc/VIDEO_TS/VIDEO_TS.VOB",
+        "Disc/VIDEO_TS/VTS_01_0.IFO",
+        "Disc/VIDEO_TS/VTS_01_0.BUP",
+        "Disc/VIDEO_TS/VTS_01_1.VOB",
+        "BluRay/BDMV/index.bdmv",
+        "BluRay/BDMV/MovieObject.bdmv",
+        "BluRay/BDMV/STREAM/00000.m2ts",
+        "BluRay/BDMV/PLAYLIST/00000.mpls",
+        "BluRay/BDMV/CLIPINF/00000.clpi",
+        "VIDEO_TS.IFO",
+        "VIDEO_TS.BUP",
+        "VTS_01_1.VOB",
+    ] {
+        assert!(
+            is_reserved_disc_structure(Path::new(reserved)),
+            "expected reserved disc structure: {reserved}"
+        );
+    }
+    for regular in [
+        "Movies/Arrival.2016.1080p.x264.mkv",
+        "Shows/Season 1/Show.S01E02.mp4",
+        "Archive/concert_capture.m2ts",
+    ] {
+        assert!(
+            !is_reserved_disc_structure(Path::new(regular)),
+            "unexpected reserved match: {regular}"
+        );
+    }
+
+    assert_eq!(normalized_file_name(Path::new("VIDEO_TS.IFO")), "VIDEO_TS.IFO");
+    assert_eq!(normalized_file_name(Path::new("VIDEO_TS.BUP")), "VIDEO_TS.BUP");
+    assert_eq!(normalized_file_name(Path::new("VTS_01_0.IFO")), "VTS_01_0.IFO");
+    assert_eq!(normalized_file_name(Path::new("VTS_01_1.VOB")), "VTS_01_1.VOB");
+    assert_eq!(normalized_file_name(Path::new("index.bdmv")), "index.bdmv");
+
+    // Full-path catalog entries keep distinct copies that share the same filename across folders,
+    // while VIDEO_TS.IFO and VIDEO_TS.BUP are never grouped as duplicates.
+    let mut catalog = MediaCatalog::new();
+    let p_a = Path::new("/library/sub_a/Solaris (1972).mkv");
+    let p_b = Path::new("/library/sub_b/Solaris (1972).mkv");
+    let vmg_ifo = Path::new("/library/Disc/VIDEO_TS/VIDEO_TS.IFO");
+    let vmg_bup = Path::new("/library/Disc/VIDEO_TS/VIDEO_TS.BUP");
+
+    catalog
+        .add_path(
+            p_a,
+            auto_tag_stem("Solaris 1972 1080p x264"),
+            Some(facts(2_000_000_000, Some(1080), Some(4_000), Some(VideoCodec::H264), Some(2), None)),
+        )
+        .unwrap();
+    catalog
+        .add_path(
+            p_b,
+            auto_tag_stem("Solaris 1972 2160p HEVC"),
+            Some(facts(8_000_000_000, Some(2160), Some(18_000), Some(VideoCodec::Hevc), Some(6), Some(HdrFormat::Hdr10))),
+        )
+        .unwrap();
+    catalog
+        .add_path(vmg_ifo, auto_tag_stem("VIDEO_TS"), Some(facts(12_288, None, None, None, None, None)))
+        .unwrap();
+    catalog
+        .add_path(vmg_bup, auto_tag_stem("VIDEO_TS"), Some(facts(12_288, None, None, None, None, None)))
+        .unwrap();
+
+    assert_eq!(catalog.len(), 4);
+    let groups = catalog.duplicate_groups();
+    assert_eq!(groups.len(), 1, "VIDEO_TS.IFO/.BUP must never form a duplicate group");
+    assert_eq!(groups[0].entries.len(), 2);
+    assert_eq!(
+        groups[0].keeper().path.as_deref(),
+        Some("/library/sub_b/Solaris (1972).mkv")
+    );
+
+    let saved = temp.file("full-path-catalog.json");
+    catalog.save(&saved).unwrap();
+    let reloaded = MediaCatalog::load(&saved).unwrap();
+    assert_eq!(reloaded.len(), 4);
+    let reloaded_groups = reloaded.duplicate_groups();
+    assert_eq!(reloaded_groups.len(), 1);
+    assert_eq!(
+        reloaded_groups[0].keeper().path.as_deref(),
+        Some("/library/sub_b/Solaris (1972).mkv")
     );
 }
 

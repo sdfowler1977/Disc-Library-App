@@ -1035,7 +1035,16 @@ impl App {
             .map(|name| format!("Run: {name}"))
             .unwrap_or_else(|| "No playbooks".into());
         let ix = 24 + (gw + 24) + 16;
-        c.txt(ix, strip_y + 8, iw, "AI assistance", 14, true, WHITE);
+        c.txt(ix, strip_y + 8, 104, "AI assistance", 14, true, WHITE);
+        c.txt(
+            ix + 108,
+            strip_y + 10,
+            (iw - 108).max(40),
+            "Everything runs locally when AI is off.",
+            11,
+            false,
+            MUTED,
+        );
         self.toggle(
             c,
             ix,
@@ -1187,14 +1196,23 @@ impl App {
         let span = sw - 48;
         let right = x + span;
         let bottom = t + sh;
+        let pb_decl = crate::dazzle_catalog_widgets::capture_playbooks_widget();
         c.panel(l, t, sw, sh, 18, PANEL, 0x3c536a);
-        c.txt(x, t + 18, span - 160, "Capture Playbooks", 22, true, WHITE);
+        c.txt(
+            x,
+            t + 18,
+            span - 210,
+            pb_decl.root_title("Capture Playbooks"),
+            22,
+            true,
+            WHITE,
+        );
         self.btn(c, right - 92, t + 16, 92, 32, "pb:close", "Close", 0);
         self.btn(c, right - 196, t + 16, 96, 32, "pb:refresh", "Refresh", 0);
         self.toggle(
             c,
             x,
-            t + 58,
+            t + 54,
             span,
             "pb:auto_toggle",
             "Evaluate playbook triggers automatically on studio events",
@@ -1203,85 +1221,227 @@ impl App {
         let list_w = 240;
         let edit_x = x + list_w + 18;
         let edit_w = span - list_w - 18;
-        c.txt(x, t + 104, list_w, "Saved playbooks", 14, true, CYAN);
         let list = self.pb_list.clone();
-        for (idx, name) in list.iter().take(7).enumerate() {
+        let list_top = t + 126;
+        let list_avail = (bottom - 62 - list_top).max(34);
+        let row_step = 34;
+        let visible = (list_avail / row_step).max(1) as usize;
+        let max_scroll = list.len().saturating_sub(visible);
+        self.pb_scroll = self.pb_scroll.min(max_scroll);
+        c.txt(
+            x,
+            t + 98,
+            list_w - 68,
+            &format!("Playbooks ({})", list.len()),
+            14,
+            true,
+            CYAN,
+        );
+        if list.len() > visible {
+            self.btn(
+                c,
+                x + list_w - 60,
+                t + 94,
+                28,
+                26,
+                if self.pb_scroll > 0 { "pb:scroll_prev" } else { "" },
+                "<",
+                0,
+            );
+            self.btn(
+                c,
+                x + list_w - 28,
+                t + 94,
+                28,
+                26,
+                if self.pb_scroll + visible < list.len() { "pb:scroll_next" } else { "" },
+                ">",
+                0,
+            );
+        }
+        for (slot, (idx, name)) in list
+            .iter()
+            .enumerate()
+            .skip(self.pb_scroll)
+            .take(visible)
+            .enumerate()
+        {
             self.btn(
                 c,
                 x,
-                t + 128 + idx as i32 * 36,
+                list_top + slot as i32 * row_step,
                 list_w,
-                30,
+                28,
                 &format!("pb:select:{idx}"),
                 name,
                 if idx == self.pb_idx { 2 } else { 0 },
             );
         }
         if list.is_empty() {
-            c.txt(x, t + 132, list_w, "No saved playbooks yet.", 13, false, MUTED);
+            c.txt(x, list_top + 4, list_w, "No saved playbooks yet.", 13, false, MUTED);
         }
-        self.btn(c, x, bottom - 56, 114, 34, "pb:new", "New playbook", 0);
+        self.btn(c, x, bottom - 52, 116, 32, "pb:new", "New playbook", 0);
         self.btn(
             c,
-            x + 122,
-            bottom - 56,
-            118,
-            34,
+            x + 124,
+            bottom - 52,
+            116,
+            32,
             "pb:run",
             "Run selected",
             if list.is_empty() { 3 } else { 1 },
         );
-        c.txt(edit_x, t + 104, edit_w, "Playbook file stem", 13, true, WHITE);
+
+        // Right column: lossless editor preserving title, variables, base actions, and all triggers/actions.
+        let stem_w = 210;
+        let title_x = edit_x + stem_w + 14;
+        let title_w = (edit_w - stem_w - 14).max(120);
+        c.txt(edit_x, t + 96, stem_w, "File stem", 12, true, WHITE);
         let pb_name = self.pb_name.clone();
         self.studio_field(
             c,
             edit_x,
-            t + 124,
-            edit_w,
-            32,
+            t + 114,
+            stem_w,
+            28,
             "pb:edit:name",
             self.pb_editing == "name",
             &pb_name,
             "studio-rule",
         );
-        c.txt(edit_x, t + 168, edit_w, "Trigger condition (when)", 13, true, WHITE);
+        c.txt(title_x, t + 96, title_w, "Playbook heading title", 12, true, WHITE);
+        let pb_title = self.pb_title.clone();
+        self.studio_field(
+            c,
+            title_x,
+            t + 114,
+            title_w,
+            28,
+            "pb:edit:title",
+            self.pb_editing == "title",
+            &pb_title,
+            "Defaults to file stem",
+        );
+
+        c.txt(
+            edit_x,
+            t + 150,
+            edit_w,
+            "Base actions (unconditional; separate multiple commands with ;)",
+            12,
+            true,
+            WHITE,
+        );
+        let pb_base = self.pb_base_actions_buf.clone();
+        self.studio_field(
+            c,
+            edit_x,
+            t + 168,
+            edit_w,
+            28,
+            "pb:edit:base_actions",
+            self.pb_editing == "base_actions",
+            &pb_base,
+            "Optional unconditional studio actions",
+        );
+
+        let trig_total = self
+            .pb_doc
+            .as_ref()
+            .map(|d| d.triggers.len())
+            .unwrap_or(0)
+            .max(1);
+        let trig_disp = self.pb_trig_idx.min(trig_total - 1) + 1;
+        c.txt(
+            edit_x,
+            t + 206,
+            150,
+            &format!("Trigger {trig_disp} of {trig_total}"),
+            13,
+            true,
+            CYAN,
+        );
+        self.btn(c, edit_x + 156, t + 202, 28, 26, "pb:trig_prev", "<", 0);
+        self.btn(c, edit_x + 188, t + 202, 28, 26, "pb:trig_next", ">", 0);
+        self.btn(c, edit_x + 224, t + 202, 108, 26, "pb:trig_add", "Add trigger", 0);
+        self.btn(c, edit_x + 338, t + 202, 104, 26, "pb:trig_del", "Remove trig", 0);
+
+        c.txt(edit_x, t + 240, 104, "Trigger name", 12, true, WHITE);
+        let pb_tname = self.pb_trig_name.clone();
+        self.studio_field(
+            c,
+            edit_x + 110,
+            t + 234,
+            edit_w - 110,
+            28,
+            "pb:edit:trig_name",
+            self.pb_editing == "trig_name",
+            &pb_tname,
+            "Defaults to file stem",
+        );
+
+        c.txt(edit_x, t + 270, edit_w, "Trigger condition (when)", 12, true, WHITE);
         let pb_when = self.pb_when.clone();
         self.studio_field(
             c,
             edit_x,
-            t + 188,
+            t + 288,
             edit_w,
-            32,
+            28,
             "pb:edit:when",
             self.pb_editing == "when",
             &pb_when,
             "capture.running == true",
         );
-        c.txt(edit_x, t + 232, edit_w, "Action command", 13, true, WHITE);
+        c.txt(
+            edit_x,
+            t + 324,
+            edit_w,
+            "Trigger actions (separate multiple commands with ;)",
+            12,
+            true,
+            WHITE,
+        );
         let pb_action = self.pb_action.clone();
         self.studio_field(
             c,
             edit_x,
-            t + 252,
+            t + 342,
             edit_w,
-            32,
+            28,
             "pb:edit:action",
             self.pb_editing == "action",
             &pb_action,
             "audio_gain track=1 gain_db=\"-3\"",
         );
+        let var_count = self
+            .pb_doc
+            .as_ref()
+            .map(|d| d.variables.len())
+            .unwrap_or(0);
         c.txt(
             edit_x,
-            t + 298,
+            t + 378,
             edit_w,
-            "Runtime variables: scene, capture.running, encoder.codec, container, audio.level, video.mean_luma",
-            12,
+            &format!(
+                "{var_count} table variable(s) preserved · Runtime: scene, capture.running, encoder.codec, container, audio.level, video.mean_luma"
+            ),
+            11,
             false,
             SOFT,
         );
-        self.btn(c, edit_x, t + 332, 160, 36, "pb:save", "Save playbook", 1);
+        self.btn(
+            c,
+            edit_x,
+            t + 402,
+            160,
+            34,
+            "pb:save",
+            pb_decl.action_label("playbook_save", "Save playbook"),
+            1,
+        );
         let note = self.pb_note.clone();
-        c.txt(edit_x, bottom - 52, edit_w, &note, 13, false, AMBER);
+        c.txt(edit_x, bottom - 46, edit_w, &note, 13, false, AMBER);
     }
 
     fn draw_hotkey_panel(&mut self, c: &mut Canvas, w: i32, h: i32) {
@@ -1297,127 +1457,660 @@ impl App {
         let span = sw - 48;
         let right = x + span;
         let bottom = t + sh;
+        let hk_decl = crate::dazzle_catalog_widgets::hotkey_macros_widget();
         c.panel(l, t, sw, sh, 18, PANEL, 0x3c536a);
-        c.txt(x, t + 18, span - 220, "Hotkeys & Macros", 22, true, WHITE);
-        self.btn(c, right - 92, t + 16, 92, 32, "hk:close", "Close", 0);
-        self.btn(c, right - 204, t + 16, 104, 32, "hk:load", "Load profile", 0);
+        c.txt(
+            x,
+            t + 16,
+            span - 220,
+            hk_decl.root_title("Hotkeys & Macros"),
+            22,
+            true,
+            WHITE,
+        );
+        self.btn(c, right - 92, t + 14, 92, 32, "hk:close", "Close", 0);
+        self.btn(c, right - 204, t + 14, 104, 32, "hk:load", "Load profile", 0);
         let half = (span - 16) / 2;
-        self.toggle(c, x, t + 58, half, "hk:toggle_enabled", "Enable hotkeys", self.hk_enabled);
+        self.toggle(c, x, t + 52, half, "hk:toggle_enabled", "Enable hotkeys", self.hk_enabled);
         self.toggle(
             c,
             x + half + 16,
-            t + 58,
+            t + 52,
             half,
             "hk:toggle_rules",
             "Auto scene rules",
             self.hk_auto_rules,
         );
-        let op_names = [
-            "Switch scene",
-            "Toggle mute",
-            "Flush replay",
-            "Toggle record",
-            "Toggle stream",
-            "Run macro",
-        ];
-        let op_label = op_names[self.hk_op_idx % op_names.len()];
-        c.txt(x, t + 104, half, "Key stroke", 13, true, WHITE);
-        let stroke = self.hk_stroke.clone();
-        self.studio_field(
+        let focus_label = match self.hk_focus_policy.as_str() {
+            "focused" => "Focus: Window",
+            "unfocused" => "Focus: Background",
+            _ => "Focus: Always",
+        };
+        self.btn(
             c,
             x,
-            t + 124,
-            half,
-            30,
-            "hk:edit:stroke",
-            self.hk_editing == "stroke",
-            &stroke,
-            "control+shift+m",
+            t + 96,
+            172,
+            28,
+            "hk:tab:bindings",
+            &format!("Bindings ({})", self.hk_profile.bindings.len()),
+            if self.hk_tab == 0 { 2 } else { 0 },
         );
-        c.txt(x + half + 16, t + 104, half, "Operation & target", 13, true, WHITE);
-        self.btn(c, x + half + 16, t + 124, 150, 30, "hk:op_cycle", op_label, 2);
-        let target = self.hk_target.clone();
-        self.studio_field(
+        self.btn(
             c,
-            x + half + 174,
-            t + 124,
-            half - 158,
-            30,
-            "hk:edit:target",
-            self.hk_editing == "target",
-            &target,
-            "Scene or macro name",
+            x + 180,
+            t + 96,
+            164,
+            28,
+            "hk:tab:rules",
+            &format!("Scene Rules ({})", self.hk_profile.rules.len()),
+            if self.hk_tab == 1 { 2 } else { 0 },
         );
-        self.btn(c, x, t + 164, 150, 32, "hk:add_binding", "Add binding", 1);
-        c.txt(x + 166, t + 164, 100, "Macro name", 12, true, SOFT);
-        let mname = self.hk_macro_name.clone();
-        self.studio_field(
-            c,
-            x + 166,
-            t + 180,
-            180,
-            30,
-            "hk:edit:macro_name",
-            self.hk_editing == "macro_name",
-            &mname,
-            "studio-macro",
-        );
-        c.txt(x + 356, t + 164, 80, "Delay ms", 12, true, SOFT);
-        let mdelay = self.hk_macro_delay.clone();
-        self.studio_field(
-            c,
-            x + 356,
-            t + 180,
-            90,
-            30,
-            "hk:edit:delay",
-            self.hk_editing == "delay",
-            &mdelay,
-            "0",
-        );
-        self.btn(c, x + 456, t + 180, 140, 30, "hk:add_macro_step", "Add macro step", 0);
-        self.btn(c, x + 604, t + 180, 130, 30, "hk:run_macro", "Run macro", 2);
+        self.btn(c, x + 352, t + 96, 170, 28, "hk:focus_cycle", focus_label, 0);
 
-        c.txt(
-            x,
-            t + 222,
-            span,
-            &format!(
-                "Bindings ({})   /   Macros ({})   /   Scene rules ({})",
-                self.hk_profile.bindings.len(),
-                self.hk_profile.macros.len(),
-                self.hk_profile.rules.len()
-            ),
-            13,
-            true,
-            CYAN,
-        );
-        let bindings = self.hk_profile.bindings.clone();
-        for (idx, binding) in bindings.iter().take(6).enumerate() {
-            let y = t + 248 + idx as i32 * 36;
+        if self.hk_tab == 0 {
+            let op_names = [
+                "Switch scene",
+                "Toggle mute",
+                "Flush replay",
+                "Toggle record",
+                "Toggle stream",
+                "Run macro",
+            ];
+            let op_label = op_names[self.hk_op_idx % op_names.len()];
+            c.txt(x, t + 132, half, "Key stroke", 12, true, WHITE);
+            let stroke = self.hk_stroke.clone();
+            self.studio_field(
+                c,
+                x,
+                t + 148,
+                half,
+                28,
+                "hk:edit:stroke",
+                self.hk_editing == "stroke",
+                &stroke,
+                "control+shift+m",
+            );
+            c.txt(x + half + 16, t + 132, half, "Operation & target", 12, true, WHITE);
+            self.btn(c, x + half + 16, t + 148, 150, 28, "hk:op_cycle", op_label, 2);
+            let target = self.hk_target.clone();
+            self.studio_field(
+                c,
+                x + half + 174,
+                t + 148,
+                half - 158,
+                28,
+                "hk:edit:target",
+                self.hk_editing == "target",
+                &target,
+                "Scene or macro name",
+            );
+            self.btn(c, x, t + 186, 144, 28, "hk:add_binding", "Add binding", 1);
+            let mname = self.hk_macro_name.clone();
+            self.studio_field(
+                c,
+                x + 154,
+                t + 186,
+                180,
+                28,
+                "hk:edit:macro_name",
+                self.hk_editing == "macro_name",
+                &mname,
+                "studio-macro",
+            );
+            let mdelay = self.hk_macro_delay.clone();
+            self.studio_field(
+                c,
+                x + 342,
+                t + 186,
+                84,
+                28,
+                "hk:edit:delay",
+                self.hk_editing == "delay",
+                &mdelay,
+                "0",
+            );
+            self.btn(c, x + 434, t + 186, 142, 28, "hk:add_macro_step", "Add macro step", 0);
+            self.btn(c, x + 584, t + 186, 126, 28, "hk:run_macro", "Run macro", 2);
+
+            let bindings = self.hk_profile.bindings.clone();
+            let list_top = t + 244;
+            let row_step = 34;
+            let visible = ((bottom - 58 - list_top).max(row_step) / row_step).max(1) as usize;
+            let max_scroll = bindings.len().saturating_sub(visible);
+            self.hk_scroll = self.hk_scroll.min(max_scroll);
+            if bindings.len() > visible {
+                self.btn(
+                    c,
+                    right - 62,
+                    t + 96,
+                    28,
+                    28,
+                    if self.hk_scroll > 0 { "hk:scroll_prev" } else { "" },
+                    "<",
+                    0,
+                );
+                self.btn(
+                    c,
+                    right - 28,
+                    t + 96,
+                    28,
+                    28,
+                    if self.hk_scroll + visible < bindings.len() {
+                        "hk:scroll_next"
+                    } else {
+                        ""
+                    },
+                    ">",
+                    0,
+                );
+            }
             c.txt(
                 x,
-                y + 6,
-                span - 110,
-                &format!("{}   ->   {}", binding.stroke, binding.operation.to_json()),
-                13,
-                false,
-                WHITE,
+                t + 222,
+                span,
+                &format!(
+                    "Bindings ({})   /   Macros ({})   /   Scene rules ({})",
+                    bindings.len(),
+                    self.hk_profile.macros.len(),
+                    self.hk_profile.rules.len()
+                ),
+                12,
+                true,
+                CYAN,
             );
+            if bindings.is_empty() {
+                c.txt(
+                    x,
+                    list_top + 4,
+                    span,
+                    "No hotkey bindings configured yet.",
+                    13,
+                    false,
+                    MUTED,
+                );
+            }
+            for (slot, (idx, binding)) in bindings
+                .iter()
+                .enumerate()
+                .skip(self.hk_scroll)
+                .take(visible)
+                .enumerate()
+            {
+                let y = list_top + slot as i32 * row_step;
+                let formatted_op = Self::format_hotkey_operation(&binding.operation);
+                c.txt(
+                    x,
+                    y + 5,
+                    span - 110,
+                    &format!("{}   ·   {formatted_op}", binding.stroke),
+                    13,
+                    false,
+                    WHITE,
+                );
+                self.btn(
+                    c,
+                    right - 96,
+                    y,
+                    96,
+                    28,
+                    &format!("hk:del_binding:{idx}"),
+                    "Remove",
+                    0,
+                );
+            }
+        } else {
+            let kind_labels = [
+                "Window title",
+                "Window process",
+                "Audio level (%)",
+                "Idle at least (ms)",
+                "Schedule (min)",
+            ];
+            let kind_hints = [
+                "Substring (e.g. Slides)",
+                "Process (e.g. player)",
+                "Enter,Exit % (40,10)",
+                "Idle ms (e.g. 5000)",
+                "Start,End min (1320,360)",
+            ];
+            let kind_idx = self.hk_rule_kind_idx % kind_labels.len();
+            c.txt(x, t + 132, 160, "Rule ID", 12, true, WHITE);
+            let rid = self.hk_rule_id.clone();
+            self.studio_field(
+                c,
+                x,
+                t + 148,
+                160,
+                28,
+                "hk:edit:rule_id",
+                self.hk_editing == "rule_id",
+                &rid,
+                "rule-id",
+            );
+            c.txt(x + 170, t + 132, 170, "Target scene", 12, true, WHITE);
+            let rscene = self.hk_rule_scene.clone();
+            self.studio_field(
+                c,
+                x + 170,
+                t + 148,
+                170,
+                28,
+                "hk:edit:rule_scene",
+                self.hk_editing == "rule_scene",
+                &rscene,
+                "Scene name",
+            );
+            c.txt(x + 350, t + 132, 168, "Trigger kind", 12, true, WHITE);
             self.btn(
                 c,
-                right - 96,
-                y,
-                96,
-                30,
-                &format!("hk:del_binding:{idx}"),
-                "Remove",
-                0,
+                x + 350,
+                t + 148,
+                168,
+                28,
+                "hk:rule_kind_cycle",
+                kind_labels[kind_idx],
+                2,
             );
+            c.txt(x + 528, t + 132, span - 528, "Condition value", 12, true, WHITE);
+            let rparam = self.hk_rule_param.clone();
+            self.studio_field(
+                c,
+                x + 528,
+                t + 148,
+                span - 528,
+                28,
+                "hk:edit:rule_param",
+                self.hk_editing == "rule_param",
+                &rparam,
+                kind_hints[kind_idx],
+            );
+
+            c.txt(x, t + 182, 110, "Priority", 12, true, WHITE);
+            let rprio = self.hk_rule_priority.clone();
+            self.studio_field(
+                c,
+                x,
+                t + 198,
+                110,
+                28,
+                "hk:edit:rule_priority",
+                self.hk_editing == "rule_priority",
+                &rprio,
+                "100",
+            );
+            c.txt(x + 122, t + 182, 120, "Hold ms", 12, true, WHITE);
+            let rhold = self.hk_rule_hold.clone();
+            self.studio_field(
+                c,
+                x + 122,
+                t + 198,
+                120,
+                28,
+                "hk:edit:rule_hold",
+                self.hk_editing == "rule_hold",
+                &rhold,
+                "500",
+            );
+            c.txt(x + 254, t + 182, 120, "Release ms", 12, true, WHITE);
+            let rrel = self.hk_rule_release.clone();
+            self.studio_field(
+                c,
+                x + 254,
+                t + 198,
+                120,
+                28,
+                "hk:edit:rule_release",
+                self.hk_editing == "rule_release",
+                &rrel,
+                "1000",
+            );
+            self.btn(c, x + 388, t + 198, 148, 28, "hk:save_rule", "Save scene rule", 1);
+
+            let rules = self.hk_profile.rules.clone();
+            let list_top = t + 254;
+            let row_step = 34;
+            let visible = ((bottom - 58 - list_top).max(row_step) / row_step).max(1) as usize;
+            let max_scroll = rules.len().saturating_sub(visible);
+            self.hk_rule_scroll = self.hk_rule_scroll.min(max_scroll);
+            if rules.len() > visible {
+                self.btn(
+                    c,
+                    right - 62,
+                    t + 96,
+                    28,
+                    28,
+                    if self.hk_rule_scroll > 0 { "hk:rule_prev" } else { "" },
+                    "<",
+                    0,
+                );
+                self.btn(
+                    c,
+                    right - 28,
+                    t + 96,
+                    28,
+                    28,
+                    if self.hk_rule_scroll + visible < rules.len() {
+                        "hk:rule_next"
+                    } else {
+                        ""
+                    },
+                    ">",
+                    0,
+                );
+            }
+            c.txt(
+                x,
+                t + 232,
+                span,
+                "Scene-switch rules (select any row to load & edit)",
+                12,
+                true,
+                CYAN,
+            );
+            if rules.is_empty() {
+                c.txt(
+                    x,
+                    list_top + 4,
+                    span,
+                    "No automatic scene-switch rules configured yet.",
+                    13,
+                    false,
+                    MUTED,
+                );
+            }
+            for (slot, (idx, rule)) in rules
+                .iter()
+                .enumerate()
+                .skip(self.hk_rule_scroll)
+                .take(visible)
+                .enumerate()
+            {
+                let y = list_top + slot as i32 * row_step;
+                let summary = format!(
+                    "{} (p={}) -> {} · {}",
+                    rule.id,
+                    rule.priority,
+                    rule.scene,
+                    Self::format_rule_trigger(&rule.trigger)
+                );
+                self.btn(
+                    c,
+                    x,
+                    y,
+                    span - 106,
+                    28,
+                    &format!("hk:select_rule:{idx}"),
+                    &summary,
+                    if self.hk_rule_id == rule.id { 2 } else { 0 },
+                );
+                self.btn(
+                    c,
+                    right - 96,
+                    y,
+                    96,
+                    28,
+                    &format!("hk:del_rule:{idx}"),
+                    "Remove",
+                    0,
+                );
+            }
         }
-        self.btn(c, x, bottom - 56, 152, 36, "hk:save", "Save profile", 1);
+        self.btn(c, x, bottom - 50, 152, 34, "hk:save", "Save profile", 1);
         let note = self.hk_note.clone();
-        c.txt(x + 168, bottom - 48, span - 168, &note, 13, false, AMBER);
+        c.txt(x + 168, bottom - 42, span - 168, &note, 13, false, AMBER);
+    }
+
+    fn format_hotkey_operation(op: &crate::hotkey_macros::Operation) -> String {
+        use crate::hotkey_macros::Operation;
+        match op {
+            Operation::SwitchScene { scene } => format!("Switch scene: {scene}"),
+            Operation::ToggleSourceMute => "Toggle source mute".to_owned(),
+            Operation::FlushReplayBuffer => "Save replay buffer".to_owned(),
+            Operation::ToggleRecording => "Toggle recording".to_owned(),
+            Operation::ToggleStreaming => "Toggle streaming".to_owned(),
+            Operation::RunMacro { name } => format!("Run macro: {name}"),
+        }
+    }
+
+    fn format_rule_trigger(trigger: &crate::hotkey_macros::RuleTrigger) -> String {
+        use crate::hotkey_macros::RuleTrigger;
+        match trigger {
+            RuleTrigger::WindowTitle { contains } => format!("Title contains '{contains}'"),
+            RuleTrigger::WindowProcess { process } => format!("Process '{process}'"),
+            RuleTrigger::AudioLevel { enter_at, exit_at } => format!(
+                "Audio enter {}% / exit {}%",
+                (enter_at * 100.0).round() as i64,
+                (exit_at * 100.0).round() as i64
+            ),
+            RuleTrigger::IdleAtLeast { millis } => format!("Idle >= {millis} ms"),
+            RuleTrigger::ScheduledWindow { start, end } => {
+                format!("Schedule {start}..{end} min")
+            }
+        }
+    }
+
+    fn format_playbook_action_line(act: &crate::capture_playbooks::Action) -> String {
+        if act.arguments.is_empty() {
+            return act.command.clone();
+        }
+        let args = act
+            .arguments
+            .iter()
+            .map(|(k, v)| {
+                if v.is_empty()
+                    || v.chars().any(|c| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '-' | '{' | '}')
+                    })
+                {
+                    format!("{k}=\"{v}\"")
+                } else {
+                    format!("{k}={v}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("{} {args}", act.command)
+    }
+
+    fn format_playbook_actions_list(actions: &[crate::capture_playbooks::Action]) -> String {
+        actions
+            .iter()
+            .map(Self::format_playbook_action_line)
+            .collect::<Vec<_>>()
+            .join(" ; ")
+    }
+
+    fn split_playbook_action_commands(raw: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut current = String::new();
+        let mut quote: Option<char> = None;
+        for ch in raw.chars() {
+            match quote {
+                Some(q) => {
+                    if ch == q {
+                        quote = None;
+                    }
+                    current.push(ch);
+                }
+                None => {
+                    if ch == '"' || ch == '\'' {
+                        quote = Some(ch);
+                        current.push(ch);
+                    } else if ch == ';' || ch == '\n' {
+                        let trimmed = current.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed.to_owned());
+                        }
+                        current.clear();
+                    } else {
+                        current.push(ch);
+                    }
+                }
+            }
+        }
+        let trimmed = current.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+        out
+    }
+
+    fn parse_playbook_actions_buf(raw: &str) -> R<Vec<crate::capture_playbooks::Action>> {
+        let lines = Self::split_playbook_action_commands(raw);
+        if lines.is_empty() {
+            return Ok(Vec::new());
+        }
+        let snippet = format!("# Scratch\n\n```action\n{}\n```\n", lines.join("\n"));
+        let parsed = crate::capture_playbooks::Playbook::parse(&snippet)
+            .map_err(|e| e.to_string())?;
+        Ok(parsed.base_actions)
+    }
+
+    fn load_trigger_fields_from_doc(&mut self) {
+        if let Some(ref doc) = self.pb_doc {
+            if !doc.triggers.is_empty() {
+                self.pb_trig_idx = self.pb_trig_idx.min(doc.triggers.len() - 1);
+                let trig = &doc.triggers[self.pb_trig_idx];
+                self.pb_trig_name = trig.name.clone().unwrap_or_default();
+                self.pb_when = trig.when.source().to_owned();
+                self.pb_action = Self::format_playbook_actions_list(&trig.actions);
+            } else {
+                self.pb_trig_idx = 0;
+                self.pb_trig_name.clear();
+                self.pb_when.clear();
+                self.pb_action.clear();
+            }
+        }
+    }
+
+    fn commit_current_trigger_into_doc(&mut self) -> R<()> {
+        let when = self.pb_when.trim().to_owned();
+        let act_raw = self.pb_action.trim().to_owned();
+        let trig_name = {
+            let t = self.pb_trig_name.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_owned())
+            }
+        };
+        let doc = self.pb_doc.get_or_insert_with(|| crate::capture_playbooks::Playbook {
+            name: if self.pb_title.trim().is_empty() {
+                self.pb_name.trim().to_owned()
+            } else {
+                self.pb_title.trim().to_owned()
+            },
+            variables: crate::capture_playbooks::VariableTable::new(),
+            base_actions: Vec::new(),
+            triggers: Vec::new(),
+        });
+        if when.is_empty() && act_raw.is_empty() {
+            if self.pb_trig_idx < doc.triggers.len() && doc.triggers.len() == 1 {
+                doc.triggers.clear();
+                self.pb_trig_idx = 0;
+            }
+            return Ok(());
+        }
+        if when.is_empty() && !act_raw.is_empty() && doc.triggers.is_empty() {
+            // Unconditional actions with no trigger condition belong to base_actions.
+            let extra = Self::parse_playbook_actions_buf(&act_raw)?;
+            let mut base = Self::parse_playbook_actions_buf(&self.pb_base_actions_buf)?;
+            base.extend(extra);
+            self.pb_base_actions_buf = Self::format_playbook_actions_list(&base);
+            self.pb_action.clear();
+            return Ok(());
+        }
+        if when.is_empty() {
+            return Err("Enter a trigger condition (when) or move unconditional steps to Base actions.".into());
+        }
+        let expr = crate::capture_playbooks::Expression::parse(&when)
+            .map_err(|e| format!("Trigger condition: {}", e.message))?;
+        expr.validate_condition()?;
+        let actions = Self::parse_playbook_actions_buf(&act_raw)?;
+        if actions.is_empty() {
+            return Err("A trigger requires at least one studio action command.".into());
+        }
+        let updated = crate::capture_playbooks::Trigger {
+            line: 1,
+            name: trig_name.or_else(|| {
+                let stem = self.pb_name.trim().trim_end_matches(".md");
+                (!stem.is_empty()).then(|| stem.to_owned())
+            }),
+            when: expr,
+            actions,
+        };
+        if self.pb_trig_idx < doc.triggers.len() {
+            doc.triggers[self.pb_trig_idx] = updated;
+        } else {
+            doc.triggers.push(updated);
+            self.pb_trig_idx = doc.triggers.len() - 1;
+        }
+        Ok(())
+    }
+
+    fn serialize_playbook_markdown(pb: &crate::capture_playbooks::Playbook) -> String {
+        let mut out = format!("# {}\n\n", pb.name.trim());
+        if !pb.variables.is_empty() {
+            out.push_str("| Variable | Value |\n| --- | --- |\n");
+            for name in pb.variables.names() {
+                if let Some(val) = pb.variables.get(name) {
+                    out.push_str(&format!("| {name} | {} |\n", val.display()));
+                }
+            }
+            out.push('\n');
+        }
+        if !pb.base_actions.is_empty() {
+            out.push_str("```action\n");
+            for act in &pb.base_actions {
+                out.push_str(&Self::format_playbook_action_line(act));
+                out.push('\n');
+            }
+            out.push_str("```\n\n");
+        }
+        for trig in &pb.triggers {
+            out.push_str("```trigger\n");
+            if let Some(ref name) = trig.name {
+                if !name.trim().is_empty() {
+                    out.push_str(&format!("name: {}\n", name.trim()));
+                }
+            }
+            out.push_str(&format!("when: {}\n", trig.when.source()));
+            out.push_str("```\n\n");
+            if !trig.actions.is_empty() {
+                out.push_str("```action\n");
+                for act in &trig.actions {
+                    out.push_str(&Self::format_playbook_action_line(act));
+                    out.push('\n');
+                }
+                out.push_str("```\n\n");
+            }
+        }
+        out
+    }
+
+    fn load_playbook_into_editor(&mut self, idx: usize) {
+        let Some(stem) = self.pb_list.get(idx).cloned() else {
+            return;
+        };
+        self.pb_idx = idx;
+        self.pb_name = stem.clone();
+        let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
+        let dir = reg
+            .get_text("playbooks.directory")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join("capture-playbooks"));
+        if let Ok(text) = fs::read_to_string(dir.join(format!("{stem}.md"))) {
+            if let Ok(pb) = crate::capture_playbooks::Playbook::parse(&text) {
+                self.pb_title = pb.name.clone();
+                self.pb_base_actions_buf = Self::format_playbook_actions_list(&pb.base_actions);
+                self.pb_trig_idx = 0;
+                self.pb_doc = Some(pb);
+                self.load_trigger_fields_from_doc();
+            }
+        }
     }
 
     fn playbook_action(&mut self, action: &str) -> R<()> {
@@ -1429,6 +2122,14 @@ impl App {
             "refresh" => {
                 self.refresh_playbooks_state();
                 self.pb_note = format!("Loaded {} playbook(s).", self.pb_list.len());
+            }
+            "scroll_prev" => {
+                self.pb_scroll = self.pb_scroll.saturating_sub(1);
+            }
+            "scroll_next" => {
+                if self.pb_scroll + 1 < self.pb_list.len() {
+                    self.pb_scroll += 1;
+                }
             }
             "auto_toggle" => {
                 self.pb_auto = !self.pb_auto;
@@ -1443,12 +2144,71 @@ impl App {
                 };
             }
             "new" => {
+                self.pb_doc = None;
                 self.pb_name = "new-playbook".into();
+                self.pb_title.clear();
+                self.pb_base_actions_buf.clear();
+                self.pb_trig_idx = 0;
+                self.pb_trig_name.clear();
                 self.pb_when = "capture.running == true".into();
                 self.pb_action = "audio_gain track=1 gain_db=\"-3\"".into();
                 self.pb_editing = "name".into();
                 self.all = true;
                 self.pb_note = "Edit fields and press Save playbook.".into();
+            }
+            "trig_prev" => {
+                let count = self.pb_doc.as_ref().map_or(0, |d| d.triggers.len());
+                if count > 1 {
+                    self.commit_current_trigger_into_doc()?;
+                    self.pb_trig_idx = self.pb_trig_idx.checked_sub(1).unwrap_or(count - 1);
+                    self.load_trigger_fields_from_doc();
+                }
+            }
+            "trig_next" => {
+                let count = self.pb_doc.as_ref().map_or(0, |d| d.triggers.len());
+                if count > 1 {
+                    self.commit_current_trigger_into_doc()?;
+                    self.pb_trig_idx = (self.pb_trig_idx + 1) % count;
+                    self.load_trigger_fields_from_doc();
+                }
+            }
+            "trig_add" => {
+                self.commit_current_trigger_into_doc()?;
+                let doc = self.pb_doc.get_or_insert_with(|| crate::capture_playbooks::Playbook {
+                    name: if self.pb_title.trim().is_empty() {
+                        self.pb_name.trim().to_owned()
+                    } else {
+                        self.pb_title.trim().to_owned()
+                    },
+                    variables: crate::capture_playbooks::VariableTable::new(),
+                    base_actions: Vec::new(),
+                    triggers: Vec::new(),
+                });
+                let next_num = doc.triggers.len() + 1;
+                let expr = crate::capture_playbooks::Expression::parse("capture.running == true")
+                    .map_err(|e| e.to_string())?;
+                let actions = Self::parse_playbook_actions_buf("audio_mute track=1 mute=true")?;
+                doc.triggers.push(crate::capture_playbooks::Trigger {
+                    line: 1,
+                    name: Some(format!("trigger-{next_num}")),
+                    when: expr,
+                    actions,
+                });
+                self.pb_trig_idx = doc.triggers.len() - 1;
+                self.load_trigger_fields_from_doc();
+                self.pb_note = format!("Added trigger #{next_num}.");
+            }
+            "trig_del" => {
+                if let Some(ref mut doc) = self.pb_doc {
+                    if self.pb_trig_idx < doc.triggers.len() {
+                        doc.triggers.remove(self.pb_trig_idx);
+                        if self.pb_trig_idx >= doc.triggers.len() {
+                            self.pb_trig_idx = doc.triggers.len().saturating_sub(1);
+                        }
+                    }
+                }
+                self.load_trigger_fields_from_doc();
+                self.pb_note = "Removed trigger.".into();
             }
             "save" => {
                 let stem = self.pb_name.trim().trim_end_matches(".md").to_owned();
@@ -1459,16 +2219,24 @@ impl App {
                 {
                     return Err("Playbook name may carry letters, digits, dashes and underscores only.".into());
                 }
-                let when = self.pb_when.trim();
-                let act = self.pb_action.trim();
-                let mut doc = format!("# {stem}\n\n");
-                if !when.is_empty() {
-                    doc.push_str(&format!("```trigger\nname: {stem}\nwhen: {when}\n```\n\n"));
-                }
-                if !act.is_empty() {
-                    doc.push_str(&format!("```action\n{act}\n```\n"));
-                }
-                crate::capture_playbooks::Playbook::parse(&doc).map_err(|e| e.to_string())?;
+                let base_actions = Self::parse_playbook_actions_buf(&self.pb_base_actions_buf)?;
+                self.commit_current_trigger_into_doc()?;
+                let pb = self.pb_doc.get_or_insert_with(|| crate::capture_playbooks::Playbook {
+                    name: stem.clone(),
+                    variables: crate::capture_playbooks::VariableTable::new(),
+                    base_actions: Vec::new(),
+                    triggers: Vec::new(),
+                });
+                pb.name = if self.pb_title.trim().is_empty() {
+                    stem.clone()
+                } else {
+                    self.pb_title.trim().to_owned()
+                };
+                pb.base_actions = base_actions;
+                let doc = Self::serialize_playbook_markdown(pb);
+                let parsed =
+                    crate::capture_playbooks::Playbook::parse(&doc).map_err(|e| e.to_string())?;
+                self.pb_doc = Some(parsed);
                 let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
                 let dir = reg
                     .get_text("playbooks.directory")
@@ -1502,35 +2270,7 @@ impl App {
             _ if action.starts_with("select:") => {
                 let idx = action["select:".len()..].parse::<usize>().unwrap_or(0);
                 if let Some(stem) = self.pb_list.get(idx).cloned() {
-                    self.pb_idx = idx;
-                    self.pb_name = stem.clone();
-                    let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
-                    let dir = reg
-                        .get_text("playbooks.directory")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| home().join("capture-playbooks"));
-                    if let Ok(text) = fs::read_to_string(dir.join(format!("{stem}.md"))) {
-                        if let Ok(pb) = crate::capture_playbooks::Playbook::parse(&text) {
-                            if let Some(trig) = pb.triggers.first() {
-                                self.pb_when = trig.when.source().to_owned();
-                                if let Some(act) = trig.actions.first() {
-                                    let args = act
-                                        .arguments
-                                        .iter()
-                                        .map(|(k, v)| format!("{k}=\"{v}\""))
-                                        .collect::<Vec<_>>()
-                                        .join(" ");
-                                    self.pb_action = if args.is_empty() {
-                                        act.command.clone()
-                                    } else {
-                                        format!("{} {args}", act.command)
-                                    };
-                                }
-                            }
-                        }
-                    }
+                    self.load_playbook_into_editor(idx);
                     self.pb_note = format!("Selected playbook {stem}.");
                 }
             }
@@ -1566,12 +2306,145 @@ impl App {
         })
     }
 
+    fn build_gui_scene_rule(&self) -> R<crate::hotkey_macros::SceneRule> {
+        use crate::hotkey_macros::{RuleTrigger, SceneRule};
+        let id = self.hk_rule_id.trim().to_owned();
+        if id.is_empty() {
+            return Err("Enter a scene rule ID.".into());
+        }
+        let scene = self.hk_rule_scene.trim().to_owned();
+        if scene.is_empty() {
+            return Err("Enter a target scene name for the rule.".into());
+        }
+        let priority = self
+            .hk_rule_priority
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| "Rule priority must be an integer.")?;
+        let hold_ms = self
+            .hk_rule_hold
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "Rule hold duration must be a non-negative integer in ms.")?;
+        let release_ms = self
+            .hk_rule_release
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "Rule release duration must be a non-negative integer in ms.")?;
+        let param = self.hk_rule_param.trim();
+        let trigger = match self.hk_rule_kind_idx % 5 {
+            0 => {
+                if param.is_empty() {
+                    return Err("Enter a window title substring to match.".into());
+                }
+                RuleTrigger::WindowTitle {
+                    contains: param.to_owned(),
+                }
+            }
+            1 => {
+                if param.is_empty() {
+                    return Err("Enter a window process name to match.".into());
+                }
+                RuleTrigger::WindowProcess {
+                    process: param.to_owned(),
+                }
+            }
+            2 => {
+                let (a, b) = param
+                    .split_once(',')
+                    .ok_or("Enter audio thresholds as ENTER,EXIT (e.g. 40,10).")?;
+                let raw_enter = a
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| "Invalid audio enter threshold.")?;
+                let raw_exit = b
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| "Invalid audio exit threshold.")?;
+                let scale = if raw_enter > 1.0 || raw_exit > 1.0 {
+                    0.01
+                } else {
+                    1.0
+                };
+                RuleTrigger::AudioLevel {
+                    enter_at: (raw_enter * scale).clamp(0.0, 1.0),
+                    exit_at: (raw_exit * scale).clamp(0.0, 1.0),
+                }
+            }
+            3 => {
+                let millis = param
+                    .parse::<u64>()
+                    .map_err(|_| "Idle threshold must be a non-negative integer in ms.")?;
+                RuleTrigger::IdleAtLeast { millis }
+            }
+            _ => {
+                let (a, b) = param
+                    .split_once(',')
+                    .ok_or("Enter schedule window as START_MIN,END_MIN (0..1439).")?;
+                let start = a
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| "Invalid schedule start minute.")?;
+                let end = b
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| "Invalid schedule end minute.")?;
+                RuleTrigger::ScheduledWindow { start, end }
+            }
+        };
+        Ok(SceneRule {
+            id,
+            priority,
+            scene,
+            trigger,
+            hold_ms,
+            release_ms,
+        })
+    }
+
     fn hotkey_action(&mut self, action: &str) -> R<()> {
-        use crate::hotkey_macros::{Binding, KeyStroke, Macro, MacroStep};
+        use crate::hotkey_macros::{Binding, KeyStroke, Macro, MacroStep, RuleTrigger};
         match action {
             "close" => {
                 self.hk_open = false;
                 self.hk_editing.clear();
+            }
+            "tab:bindings" => {
+                self.hk_tab = 0;
+                self.hk_editing.clear();
+            }
+            "tab:rules" => {
+                self.hk_tab = 1;
+                self.hk_editing.clear();
+            }
+            "scroll_prev" => {
+                self.hk_scroll = self.hk_scroll.saturating_sub(1);
+            }
+            "scroll_next" => {
+                if self.hk_scroll + 1 < self.hk_profile.bindings.len() {
+                    self.hk_scroll += 1;
+                }
+            }
+            "rule_prev" => {
+                self.hk_rule_scroll = self.hk_rule_scroll.saturating_sub(1);
+            }
+            "rule_next" => {
+                if self.hk_rule_scroll + 1 < self.hk_profile.rules.len() {
+                    self.hk_rule_scroll += 1;
+                }
+            }
+            "focus_cycle" => {
+                self.hk_focus_policy = match self.hk_focus_policy.as_str() {
+                    "always" => "focused".into(),
+                    "focused" => "unfocused".into(),
+                    _ => "always".into(),
+                };
+                let _ = crate::engine_cli::settings_command(&[
+                    "--settings-set".to_owned(),
+                    format!("hotkeys.focus_policy={}", self.hk_focus_policy),
+                ])?;
+                self.sync_platform_hotkeys();
+                self.hk_note = format!("Hotkey focus policy set to {}.", self.hk_focus_policy);
             }
             "toggle_enabled" => {
                 self.hk_enabled = !self.hk_enabled;
@@ -1579,6 +2452,7 @@ impl App {
                     "--settings-set".to_owned(),
                     format!("hotkeys.enabled={}", self.hk_enabled),
                 ])?;
+                self.sync_platform_hotkeys();
                 self.hk_note = if self.hk_enabled {
                     "Hotkey dispatch enabled.".into()
                 } else {
@@ -1600,6 +2474,33 @@ impl App {
             "op_cycle" => {
                 self.hk_op_idx = (self.hk_op_idx + 1) % 6;
             }
+            "rule_kind_cycle" => {
+                self.hk_rule_kind_idx = (self.hk_rule_kind_idx + 1) % 5;
+                self.hk_rule_param = match self.hk_rule_kind_idx {
+                    0 => "VLC".into(),
+                    1 => "obs".into(),
+                    2 => "40,10".into(),
+                    3 => "5000".into(),
+                    _ => "1320,360".into(),
+                };
+            }
+            "save_rule" => {
+                let rule = self.build_gui_scene_rule()?;
+                let rule_id = rule.id.clone();
+                let mut draft = self.hk_profile.clone();
+                if let Some(existing) = draft.rules.iter_mut().find(|r| r.id == rule_id) {
+                    *existing = rule;
+                } else {
+                    draft.rules.push(rule);
+                }
+                draft.validate()?;
+                self.hk_profile = draft;
+                let _ = self.mcp.load_studio_hotkey_profile(&serde_json::json!({
+                    "profile": self.hk_profile.to_json(),
+                    "persist": false,
+                }));
+                self.hk_note = format!("Saved scene-switch rule {rule_id}.");
+            }
             "add_binding" => {
                 let stroke = KeyStroke::parse(self.hk_stroke.trim())?;
                 let operation = self.current_hotkey_operation()?;
@@ -1611,6 +2512,7 @@ impl App {
                 });
                 draft.validate()?;
                 self.hk_profile = draft;
+                self.sync_platform_hotkeys();
                 self.hk_note = format!("Added binding {stroke}.");
             }
             "add_macro_step" => {
@@ -1643,9 +2545,10 @@ impl App {
                     return Err("Enter a macro name to run.".into());
                 }
                 self.hk_profile.validate()?;
-                let _ = self
-                    .mcp
-                    .load_studio_hotkey_profile(&serde_json::json!({"profile": self.hk_profile.to_json()}))?;
+                let _ = self.mcp.load_studio_hotkey_profile(&serde_json::json!({
+                    "profile": self.hk_profile.to_json(),
+                    "persist": false,
+                }))?;
                 let result = self.mcp.run_studio_macro(&name, None)?;
                 self.hk_note = format!(
                     "Macro {name} ran {} action(s).",
@@ -1672,6 +2575,7 @@ impl App {
                 let _ = self
                     .mcp
                     .load_studio_hotkey_profile(&serde_json::json!({"path": path_str}))?;
+                self.sync_platform_hotkeys();
                 self.hk_note = "Saved and activated hotkey profile.".into();
                 self.status = self.hk_note.clone();
             }
@@ -1682,6 +2586,7 @@ impl App {
                 let _ = self
                     .mcp
                     .load_studio_hotkey_profile(&serde_json::json!({"path": self.hk_path}))?;
+                self.sync_platform_hotkeys();
                 self.hk_note = format!(
                     "Loaded {} binding(s), {} macro(s), {} rule(s).",
                     self.hk_profile.bindings.len(),
@@ -1693,7 +2598,52 @@ impl App {
                 let idx = action["del_binding:".len()..].parse::<usize>().unwrap_or(usize::MAX);
                 if idx < self.hk_profile.bindings.len() {
                     let removed = self.hk_profile.bindings.remove(idx);
+                    self.sync_platform_hotkeys();
                     self.hk_note = format!("Removed binding {}.", removed.stroke);
+                }
+            }
+            _ if action.starts_with("select_rule:") => {
+                let idx = action["select_rule:".len()..].parse::<usize>().unwrap_or(usize::MAX);
+                if let Some(rule) = self.hk_profile.rules.get(idx) {
+                    self.hk_rule_id = rule.id.clone();
+                    self.hk_rule_scene = rule.scene.clone();
+                    self.hk_rule_priority = rule.priority.to_string();
+                    self.hk_rule_hold = rule.hold_ms.to_string();
+                    self.hk_rule_release = rule.release_ms.to_string();
+                    match &rule.trigger {
+                        RuleTrigger::WindowTitle { contains } => {
+                            self.hk_rule_kind_idx = 0;
+                            self.hk_rule_param = contains.clone();
+                        }
+                        RuleTrigger::WindowProcess { process } => {
+                            self.hk_rule_kind_idx = 1;
+                            self.hk_rule_param = process.clone();
+                        }
+                        RuleTrigger::AudioLevel { enter_at, exit_at } => {
+                            self.hk_rule_kind_idx = 2;
+                            self.hk_rule_param = format!("{},{}", enter_at, exit_at);
+                        }
+                        RuleTrigger::IdleAtLeast { millis } => {
+                            self.hk_rule_kind_idx = 3;
+                            self.hk_rule_param = millis.to_string();
+                        }
+                        RuleTrigger::ScheduledWindow { start, end } => {
+                            self.hk_rule_kind_idx = 4;
+                            self.hk_rule_param = format!("{start},{end}");
+                        }
+                    }
+                    self.hk_note = format!("Editing scene rule {}.", rule.id);
+                }
+            }
+            _ if action.starts_with("del_rule:") => {
+                let idx = action["del_rule:".len()..].parse::<usize>().unwrap_or(usize::MAX);
+                if idx < self.hk_profile.rules.len() {
+                    let removed = self.hk_profile.rules.remove(idx);
+                    let _ = self.mcp.load_studio_hotkey_profile(&serde_json::json!({
+                        "profile": self.hk_profile.to_json(),
+                        "persist": false,
+                    }));
+                    self.hk_note = format!("Removed scene rule {}.", removed.id);
                 }
             }
             _ if action.starts_with("edit:") => {

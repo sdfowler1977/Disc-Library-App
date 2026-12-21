@@ -405,6 +405,72 @@ pub fn is_media(path: &Path) -> bool {
     is_media_with(path, DEFAULT_MEDIA_EXTENSIONS)
 }
 
+/// True when `path` belongs to a DVD-Video, DVD-Audio, Blu-ray BDMV or BDAV
+/// structural layout whose filenames and relative hierarchy are mandated by
+/// the disc format (`VIDEO_TS.IFO`/`.BUP`/`.VOB`, `VTS_NN_M.*`, `BDMV/*`,
+/// `AUDIO_TS/*`, `.ifo`, `.bup`, `.bdmv`, `.mpls`, `.clpi`).
+pub fn is_reserved_disc_structure(path: &Path) -> bool {
+    if let Some(parent) = path.parent() {
+        for component in parent.components() {
+            if let std::path::Component::Normal(name) = component {
+                let lower = name.to_string_lossy().to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "video_ts"
+                        | "audio_ts"
+                        | "bdmv"
+                        | "bdav"
+                        | "certificate"
+                        | "aacs"
+                        | "jacket_p"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "video_ts.ifo"
+            | "video_ts.bup"
+            | "video_ts.vob"
+            | "index.bdmv"
+            | "movieobject.bdmv"
+            | "sound.bdmv"
+    ) {
+        return true;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if matches!(
+        ext.as_deref(),
+        Some("ifo" | "bup" | "bdmv" | "mpls" | "clpi" | "bdjo")
+    ) {
+        return true;
+    }
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        let stem_lower = stem.to_ascii_lowercase();
+        for prefix in ["vts_", "ats_"] {
+            if let Some(rest) = stem_lower.strip_prefix(prefix) {
+                if !rest.is_empty()
+                    && rest.bytes().any(|b| b.is_ascii_digit())
+                    && rest.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+                    && matches!(ext.as_deref(), Some("ifo" | "bup" | "vob" | "aob"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Enumerate recognized regular files in a folder using explicit extensions
 /// and optional content-signature probing.
 pub fn media_in_folder_with<S: AsRef<str>>(
@@ -1137,7 +1203,14 @@ pub fn canonical_stem(tags: &MediaTags) -> String {
 
 /// The canonical name the organizer gives one file: the canonical stem of
 /// the tags its name states, plus the lower-cased original extension.
+/// Reserved DVD-Video and BDMV structural filenames are returned untouched.
 pub fn normalized_file_name(path: &Path) -> String {
+    if is_reserved_disc_structure(path) {
+        return path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+    }
     let canonical = canonical_stem(&auto_tag(path));
     match path.extension().and_then(|extension| extension.to_str()) {
         Some(extension) => format!("{canonical}.{}", extension.to_ascii_lowercase()),
@@ -1312,15 +1385,16 @@ fn optional_higher_first<T: Ord>(left: Option<T>, right: Option<T>) -> Ordering 
 // The catalog
 // ---------------------------------------------------------------------------
 
-/// One catalogued copy: the name it carries, the identity its tags state,
-/// and the measured facts. The entry holds no path, no user, no host and no
-/// clock (R16).
+/// One catalogued copy: the name it carries, its full path when scanned from
+/// disk, the identity its tags state, and the measured facts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogEntry {
     /// The identity key the entry's tags state.
     pub key: String,
     /// The file name, with no directory part.
     pub file_name: String,
+    /// The full path when catalogued from disk, or `None` for name-only entries.
+    pub path: Option<String>,
     /// The tags the entry's name states.
     pub tags: MediaTags,
     /// The measured facts, when they were measured.
@@ -1343,10 +1417,24 @@ impl DuplicateGroup {
     }
 }
 
+/// Normalize a full path into a deterministic catalog map key.
+fn catalog_path_slot(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+/// True when a catalog entry represents a reserved DVD-Video or BDMV structure
+/// file that must never be grouped as a duplicate media copy.
+fn entry_is_disc_structure(entry: &CatalogEntry) -> bool {
+    entry
+        .path
+        .as_deref()
+        .is_some_and(|p| is_reserved_disc_structure(Path::new(p)))
+        || is_reserved_disc_structure(Path::new(&entry.file_name))
+}
+
 /// The owned library catalog: every copy the organizer knows about, keyed
-/// by the identity its tags state and its file name. The catalog persists
-/// as one JSON document carrying a readable format marker (R21) and no
-/// host, user, machine, author or clock field, and no path at all (R16).
+/// by the identity its tags state and its full path (or file name for
+/// standalone name-only entries).
 #[derive(Debug, Default)]
 pub struct MediaCatalog {
     entries: BTreeMap<(String, String), CatalogEntry>,
@@ -1358,9 +1446,9 @@ impl MediaCatalog {
         Self::default()
     }
 
-    /// Adds one copy. The entry is keyed by the identity its tags state and
-    /// its file name; adding the same name twice replaces the earlier copy,
-    /// so a re-scan never duplicates an entry.
+    /// Adds one copy by file name. The entry is keyed by the identity its tags
+    /// state and its file name; adding the same name twice replaces the
+    /// earlier copy, so a re-scan never duplicates an entry.
     pub fn add(
         &mut self,
         file_name: &str,
@@ -1374,6 +1462,7 @@ impl MediaCatalog {
             CatalogEntry {
                 key,
                 file_name: file_name.to_owned(),
+                path: None,
                 tags,
                 facts,
             },
@@ -1381,22 +1470,67 @@ impl MediaCatalog {
         Ok(())
     }
 
-    /// Removes one copy by identity key and file name. Returns whether a
-    /// copy stood there.
-    pub fn remove(&mut self, key: &str, file_name: &str) -> bool {
-        self.entries
-            .remove(&(key.to_owned(), file_name.to_owned()))
-            .is_some()
+    /// Adds one copy keyed by its full path so two files with the same
+    /// filename in different subdirectories coexist in the catalog and
+    /// participate in duplicate detection.
+    pub fn add_path(
+        &mut self,
+        path: &Path,
+        tags: MediaTags,
+        facts: Option<QualityFacts>,
+    ) -> Result<(), String> {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "a catalog entry needs a file name".to_owned())?;
+        validate_file_name(file_name)?;
+        let full_path = path.to_string_lossy().into_owned();
+        if full_path.is_empty() {
+            return Err("a catalog path entry needs a non-empty path".to_owned());
+        }
+        let slot = catalog_path_slot(&full_path);
+        let key = identity_key(&tags);
+        self.entries.insert(
+            (key.clone(), slot),
+            CatalogEntry {
+                key,
+                file_name: file_name.to_owned(),
+                path: Some(full_path),
+                tags,
+                facts,
+            },
+        );
+        Ok(())
     }
 
-    /// Every entry, ordered by identity key and file name.
+    /// Removes one copy by identity key and file name (or full path). Returns
+    /// whether a copy stood there.
+    pub fn remove(&mut self, key: &str, file_name: &str) -> bool {
+        if self
+            .entries
+            .remove(&(key.to_owned(), file_name.to_owned()))
+            .is_some()
+        {
+            return true;
+        }
+        let slot = catalog_path_slot(file_name);
+        self.entries.remove(&(key.to_owned(), slot)).is_some()
+    }
+
+    /// Every entry, ordered by identity key and path/name slot.
     pub fn entries(&self) -> Vec<&CatalogEntry> {
         self.entries.values().collect()
     }
 
-    /// The entry the identity key and file name name, when one stands there.
+    /// The entry the identity key and file name (or full path) name, when one
+    /// stands there.
     pub fn entry(&self, key: &str, file_name: &str) -> Option<&CatalogEntry> {
-        self.entries.get(&(key.to_owned(), file_name.to_owned()))
+        self.entries
+            .get(&(key.to_owned(), file_name.to_owned()))
+            .or_else(|| {
+                let slot = catalog_path_slot(file_name);
+                self.entries.get(&(key.to_owned(), slot))
+            })
     }
 
     /// The number of catalogued copies.
@@ -1409,11 +1543,16 @@ impl MediaCatalog {
         self.entries.is_empty()
     }
 
-    /// The duplicate groups: every identity held by more than one copy,
-    /// each ranked highest quality first.
+    /// The duplicate groups: every non-structural identity held by more than
+    /// one copy, each ranked highest quality first. Reserved DVD-Video and
+    /// BDMV structure files (`VIDEO_TS.IFO`/`.BUP`/`.VOB`, `VTS_*`, `BDMV/*`)
+    /// are never grouped as duplicates.
     pub fn duplicate_groups(&self) -> Vec<DuplicateGroup> {
         let mut groups: BTreeMap<String, Vec<CatalogEntry>> = BTreeMap::new();
         for entry in self.entries.values() {
+            if entry_is_disc_structure(entry) {
+                continue;
+            }
             groups
                 .entry(entry.key.clone())
                 .or_default()
@@ -1428,6 +1567,7 @@ impl MediaCatalog {
                 entry_quality_rank(right)
                     .cmp(&entry_quality_rank(left))
                     .then_with(|| left.file_name.cmp(&right.file_name))
+                    .then_with(|| left.path.cmp(&right.path))
             });
             out.push(DuplicateGroup {
                 key,
@@ -1448,6 +1588,9 @@ impl MediaCatalog {
                 let mut record = Map::new();
                 record.insert("key".to_owned(), json!(entry.key.clone()));
                 record.insert("file_name".to_owned(), json!(entry.file_name.clone()));
+                if let Some(ref entry_path) = entry.path {
+                    record.insert("path".to_owned(), json!(entry_path));
+                }
                 record.insert("tags".to_owned(), tags_to_json(&entry.tags));
                 if let Some(facts) = entry.facts {
                     record.insert("facts".to_owned(), facts_to_json(&facts));
@@ -1502,6 +1645,11 @@ impl MediaCatalog {
                 .and_then(Value::as_str)
                 .ok_or("a catalog entry carries no file name")?;
             validate_file_name(file_name)?;
+            let entry_path = match value.get("path") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                _ => return Err("a catalog entry carries an invalid path".to_owned()),
+            };
             let tags_value = value
                 .get("tags")
                 .ok_or("a catalog entry carries no tags object")?;
@@ -1516,11 +1664,16 @@ impl MediaCatalog {
                 None | Some(Value::Null) => None,
                 Some(facts_value) => Some(facts_from_value(facts_value)?),
             };
+            let slot = entry_path
+                .as_deref()
+                .map(catalog_path_slot)
+                .unwrap_or_else(|| file_name.to_owned());
             catalog.entries.insert(
-                (key.to_owned(), file_name.to_owned()),
+                (key.to_owned(), slot),
                 CatalogEntry {
                     key: key.to_owned(),
                     file_name: file_name.to_owned(),
+                    path: entry_path,
                     tags,
                     facts,
                 },

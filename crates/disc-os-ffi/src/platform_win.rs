@@ -90,9 +90,12 @@ extern "system" {
     fn GetClipboardData(f: u32) -> H;
     fn DestroyWindow(w: H) -> i32;
     fn SetForegroundWindow(w: H) -> i32;
+    fn GetForegroundWindow() -> H;
     fn SetFocus(w: H) -> H;
     fn AdjustWindowRect(r: *mut Rect, style: u32, menu: i32) -> i32;
     fn PostMessageW(w: H, m: u32, k: usize, l: isize) -> i32;
+    fn RegisterHotKey(w: H, id: i32, modifiers: u32, vk: u32) -> i32;
+    fn UnregisterHotKey(w: H, id: i32) -> i32;
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -220,6 +223,18 @@ pub fn get_client_rect(w: H) -> Rect {
 pub fn post_key_message(hwnd: H, key: usize) -> bool {
     // SAFETY: WM_KEYDOWN (0x100) takes only scalar wParam/lParam values and no pointers.
     unsafe { PostMessageW(hwnd, 0x100, key, 0) != 0 }
+}
+pub fn register_hot_key(hwnd: H, id: i32, modifiers: u32, vk: u32) -> bool {
+    // SAFETY: RegisterHotKey takes scalar window handle, hotkey id, modifier mask and virtual-key code.
+    unsafe { RegisterHotKey(hwnd, id, modifiers, vk) != 0 }
+}
+pub fn unregister_hot_key(hwnd: H, id: i32) -> bool {
+    // SAFETY: UnregisterHotKey takes scalar window handle and hotkey id.
+    unsafe { UnregisterHotKey(hwnd, id) != 0 }
+}
+pub fn foreground_window() -> H {
+    // SAFETY: GetForegroundWindow takes no arguments and returns the foreground HWND or 0.
+    unsafe { GetForegroundWindow() }
 }
 
 // Process and module

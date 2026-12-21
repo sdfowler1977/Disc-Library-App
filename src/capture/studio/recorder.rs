@@ -377,10 +377,20 @@ fn run(
     let mut audio = AudioSource::open();
     let mut prev_canvas: Option<Frame> = None;
     let mut idle_since_ms: Option<u64> = None;
+    let mut last_window_probe_ms: Option<u64> = None;
+    let mut os_window_title = String::new();
+    let mut os_window_process = String::new();
     while !stop.load(Ordering::Relaxed) {
         let tick = Instant::now();
         let pts = start.elapsed().as_millis() as u64;
         clock.store(pts, Ordering::Relaxed);
+        if last_window_probe_ms.is_none_or(|prev| pts.saturating_sub(prev) >= 200) {
+            last_window_probe_ms = Some(pts);
+            if let Some((fg_title, fg_process)) = devices::active_window_info() {
+                os_window_title = fg_title;
+                os_window_process = fg_process;
+            }
+        }
         let (scene, tracks) = if let Some(control) = &control {
             let mut control = control.lock().map_err(|_| "Capture control lock failed".to_string())?;
             (control.scene.take(), control.tracks.clone())
@@ -405,15 +415,14 @@ fn run(
         if let Some(control) = &control {
             if let Ok(mut ctrl) = control.lock() {
                 ctrl.latest_metrics = Some(metrics.clone());
-                let title = if ctrl.window_title.is_empty() {
-                    session
-                        .scenes()
-                        .active_scene()
-                        .map(|s| s.name.clone())
-                        .unwrap_or_default()
-                } else {
-                    ctrl.window_title.clone()
-                };
+                if !os_window_title.is_empty() || !os_window_process.is_empty() {
+                    ctrl.window_title = os_window_title.clone();
+                    ctrl.window_process = os_window_process.clone();
+                }
+                // Use only the real tracked foreground window (or an explicit
+                // observation override); never fabricate a window title from
+                // the active scene name.
+                let title = ctrl.window_title.clone();
                 let process = ctrl.window_process.clone();
                 let tod_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

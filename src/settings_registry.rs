@@ -2603,6 +2603,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.push(descriptor(
+        "hotkeys.focus_policy",
+        "When platform hotkeys act relative to window focus",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("always".to_owned()),
+        Rule::Choice(&["always", "focused", "unfocused"]),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
         "organizer.extensions",
         "Recognized media extensions (comma-separated)",
         ValueType::Text,

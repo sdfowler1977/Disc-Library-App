@@ -556,3 +556,482 @@ fn organizer_unified_formats_magic_probes_cli_rpc_catalog_and_ingest() {
     assert_eq!(ready["enqueued"].as_array().unwrap().len(), 1);
     assert_eq!(ready["enqueued"][0]["file_name"], json!("Dune - (2021).mkv"));
 }
+
+#[test]
+fn organizer_protects_dvd_bdmv_recursively_dedups_by_path_and_undoes_renames_cli_and_rpc() {
+    let scratch = Scratch::new("disc-protect-undo");
+    let root = scratch.path().join("library");
+    let video_ts = root.join("MovieDVD").join("VIDEO_TS");
+    let bdmv_dir = root.join("MovieBD").join("BDMV");
+    let bdmv_stream = bdmv_dir.join("STREAM");
+    let sub_a = root.join("ArchiveA");
+    let sub_b = root.join("ArchiveB");
+    let show_dir = root.join("Series").join("Season1");
+    for d in [&video_ts, &bdmv_stream, &sub_a, &sub_b, &show_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    // Real DVD-Video structure with byte-identical VIDEO_TS.IFO and VIDEO_TS.BUP + VTS files.
+    let vmg_bytes = b"DVDVIDEO-VMG\x00\x01\x02\x03identical-ifo-and-bup-header";
+    let vts_bytes = b"DVDVIDEO-VTS\x00\x01\x02\x03identical-vts-ifo-and-bup";
+    fs::write(video_ts.join("VIDEO_TS.IFO"), vmg_bytes).unwrap();
+    fs::write(video_ts.join("VIDEO_TS.BUP"), vmg_bytes).unwrap();
+    fs::write(video_ts.join("VIDEO_TS.VOB"), b"\x00\x00\x01\xba\x44\x00\x04\x00menu").unwrap();
+    fs::write(video_ts.join("VTS_01_0.IFO"), vts_bytes).unwrap();
+    fs::write(video_ts.join("VTS_01_0.BUP"), vts_bytes).unwrap();
+    fs::write(video_ts.join("VTS_01_1.VOB"), b"\x00\x00\x01\xba\x44\x00\x04\x00feature").unwrap();
+
+    // Real BDMV structure.
+    fs::write(bdmv_dir.join("index.bdmv"), b"INDX0200\x00\x00\x00\x00").unwrap();
+    fs::write(bdmv_dir.join("MovieObject.bdmv"), b"MOBJ0200\x00\x00\x00\x00").unwrap();
+    fs::write(bdmv_stream.join("00000.m2ts"), b"bdmv-stream-m2ts-payload").unwrap();
+
+    // Two subdirectories carrying the EXACT same filename (full-path duplicate catalog check!)
+    // plus nested messy movie and episode filenames.
+    fs::write(sub_a.join("Metropolis (1927).mkv"), b"\x1A\x45\xDF\xA3small-copy").unwrap();
+    fs::write(
+        sub_b.join("Metropolis (1927).mkv"),
+        b"\x1A\x45\xDF\xA3much-larger-remastered-copy-payload-0123456789",
+    )
+    .unwrap();
+    fs::write(
+        sub_a.join("Blade.Runner.1982.1080p.x264.mkv"),
+        b"\x1A\x45\xDF\xA3blade-runner",
+    )
+    .unwrap();
+    fs::write(
+        show_dir.join("Cosmos.S01E03.720p.HEVC.mp4"),
+        b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00cosmos",
+    )
+    .unwrap();
+
+    // 1. Recursive --catalog-scan keys entries by full path (both Metropolis copies retained)
+    // and never groups VIDEO_TS.IFO/.BUP as duplicates.
+    let scan = scratch.cli(&["--catalog-scan", root.to_str().unwrap()]);
+    let entries = scan["entries"].as_array().unwrap();
+    let metro_entries: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e["file_name"] == "Metropolis (1927).mkv")
+        .collect();
+    assert_eq!(
+        metro_entries.len(),
+        2,
+        "same-filename copies in different subfolders must both remain in catalog: {scan}"
+    );
+    let dups = scan["duplicate_groups"].as_array().unwrap();
+    assert_eq!(
+        dups.len(),
+        1,
+        "only Metropolis should form a duplicate group (never VIDEO_TS.IFO/.BUP): {dups:?}"
+    );
+    assert!(
+        dups[0]["keeper_path"]
+            .as_str()
+            .unwrap()
+            .contains("ArchiveB"),
+        "larger ArchiveB copy must rank as keeper: {:?}",
+        dups[0]
+    );
+
+    // 2. CLI --organize --apply renames all 4 nested loose media files recursively while leaving
+    // EVERY DVD-Video and BDMV file untouched!
+    let applied = scratch.cli(&["--organize", root.to_str().unwrap(), "--apply"]);
+    assert_eq!(applied["applied"], json!(true));
+    assert_eq!(applied["renamed"].as_array().unwrap().len(), 4);
+    assert!(sub_a.join("Metropolis - (1927).mkv").exists());
+    assert!(sub_b.join("Metropolis - (1927).mkv").exists());
+    assert!(sub_a.join("Blade Runner - (1982).mkv").exists());
+    assert!(!sub_a.join("Blade.Runner.1982.1080p.x264.mkv").exists());
+    assert!(show_dir.join("Cosmos - S01E03.mp4").exists());
+    assert!(!show_dir.join("Cosmos.S01E03.720p.HEVC.mp4").exists());
+
+    for untouched in [
+        video_ts.join("VIDEO_TS.IFO"),
+        video_ts.join("VIDEO_TS.BUP"),
+        video_ts.join("VIDEO_TS.VOB"),
+        video_ts.join("VTS_01_0.IFO"),
+        video_ts.join("VTS_01_0.BUP"),
+        video_ts.join("VTS_01_1.VOB"),
+        bdmv_dir.join("index.bdmv"),
+        bdmv_dir.join("MovieObject.bdmv"),
+        bdmv_stream.join("00000.m2ts"),
+    ] {
+        assert!(
+            untouched.exists(),
+            "reserved disc structure file was renamed or lost: {}",
+            untouched.display()
+        );
+    }
+
+    // 3. CLI --organize DIR --undo reverses the applied renames cleanly from the persistent journal!
+    let undone = scratch.cli(&["--organize", root.to_str().unwrap(), "--undo"]);
+    assert_eq!(undone["undone"], json!(true));
+    assert_eq!(undone["restored_count"], json!(4));
+    assert!(sub_a.join("Metropolis (1927).mkv").exists());
+    assert!(sub_b.join("Metropolis (1927).mkv").exists());
+    assert!(sub_a.join("Blade.Runner.1982.1080p.x264.mkv").exists());
+    assert!(!sub_a.join("Blade Runner - (1982).mkv").exists());
+    assert!(show_dir.join("Cosmos.S01E03.720p.HEVC.mp4").exists());
+    assert!(!show_dir.join("Cosmos - S01E03.mp4").exists());
+
+    // 4. Repeat over --serve RPC: organizer_organize(apply=true), recursive organizer_ingest, and organizer_undo!
+    let server = LiveServer::start(scratch.path());
+    let rpc_apply = server.ok(
+        "organizer_organize",
+        json!({"directory": root.to_str().unwrap(), "apply": true}),
+    );
+    assert_eq!(rpc_apply["applied"], json!(true));
+    assert_eq!(rpc_apply["renamed"].as_array().unwrap().len(), 4);
+    assert!(sub_a.join("Blade Runner - (1982).mkv").exists());
+    assert!(video_ts.join("VIDEO_TS.IFO").exists());
+    assert!(bdmv_stream.join("00000.m2ts").exists());
+
+    let rpc_ingest = server.ok(
+        "organizer_ingest",
+        json!({
+            "directory": root.to_str().unwrap(),
+            "poll_seconds": 1,
+            "stability_seconds": 5,
+            "elapsed_seconds": 10
+        }),
+    );
+    let enqueued = rpc_ingest["enqueued"].as_array().unwrap();
+    assert!(
+        enqueued
+            .iter()
+            .any(|item| item["file_name"] == "Blade Runner - (1982).mkv"),
+        "recursive ingest must find nested organized movie: {rpc_ingest}"
+    );
+    assert!(
+        enqueued
+            .iter()
+            .any(|item| item["file_name"] == "Cosmos - S01E03.mp4"),
+        "recursive ingest must find nested organized episode: {rpc_ingest}"
+    );
+
+    let rpc_undo = server.ok(
+        "organizer_undo",
+        json!({"directory": root.to_str().unwrap()}),
+    );
+    assert_eq!(rpc_undo["undone"], json!(true));
+    assert_eq!(rpc_undo["restored_count"], json!(4));
+    assert!(sub_a.join("Metropolis (1927).mkv").exists());
+    assert!(sub_b.join("Metropolis (1927).mkv").exists());
+    assert!(sub_a.join("Blade.Runner.1982.1080p.x264.mkv").exists());
+    assert!(show_dir.join("Cosmos.S01E03.720p.HEVC.mp4").exists());
+}
+
+#[test]
+fn honest_playbook_errors_rpc_var_forwarding_atomic_macro_rollback_and_profile_persistence() {
+    let scratch = Scratch::new("honest-errors-vars-rollback");
+    let pb_dir = scratch.path().join("capture-playbooks");
+    fs::create_dir_all(&pb_dir).unwrap();
+
+    // 1. Invalid playbooks: unknown command, missing required arg, non-boolean `when`, syntax error.
+    fs::write(
+        pb_dir.join("bad_cmd.md"),
+        "# Bad Command\n\n```action\nnonexistent_studio_cmd foo=1\n```\n",
+    )
+    .unwrap();
+    fs::write(
+        pb_dir.join("bad_arg.md"),
+        "# Missing Scene\n\n```action\nscene_switch\n```\n",
+    )
+    .unwrap();
+    fs::write(
+        pb_dir.join("bad_when.md"),
+        "# Non Boolean When\n\n```trigger\nname: bad\nwhen: 42\n```\n\n```action\naudio_mute track=1 mute=true\n```\n",
+    )
+    .unwrap();
+    fs::write(
+        pb_dir.join("bad_syntax.md"),
+        "# Bad Syntax\n\n```trigger\nwhen: ==\n```\n",
+    )
+    .unwrap();
+    // Playbook valid statically, but fails dynamically when target scene does not exist.
+    fs::write(
+        pb_dir.join("runtime_fail.md"),
+        "# Runtime Fail\n\n```action\nscene_switch scene=NoSuchScene\n```\n",
+    )
+    .unwrap();
+    // Parameterized playbook driven by --var over --connection and RPC `vars`.
+    fs::write(
+        pb_dir.join("var_driven.md"),
+        "# Var Driven\n\n```trigger\nname: remote-cut\nwhen: mode == \"live\" and target_gain == -7\n```\n\n```action\nscene_switch scene={target_scene}\naudio_gain track=1 gain_db=\"{target_gain}\"\n```\n",
+    )
+    .unwrap();
+
+    // CLI --playbook-list must NEVER mark invalid playbooks valid: true!
+    let cli_list = scratch.cli(&["--playbook-list"]);
+    for stem in ["bad_cmd", "bad_arg", "bad_when", "bad_syntax"] {
+        let row = cli_list["playbooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["stem"] == stem)
+            .unwrap_or_else(|| panic!("missing {stem} in {cli_list}"));
+        assert_eq!(row["valid"], json!(false), "{stem} marked valid on CLI: {row}");
+        assert!(
+            row["error"].as_str().is_some_and(|s| !s.is_empty()),
+            "{stem} missing error detail: {row}"
+        );
+
+        let out = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", scratch.path())
+            .args(["--playbook-run", stem])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "CLI --playbook-run {stem} unexpectedly exited 0"
+        );
+    }
+    // Dynamic action failure must ALSO exit non-zero on CLI!
+    let dyn_fail = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", scratch.path())
+        .args(["--playbook-run", "runtime_fail"])
+        .output()
+        .unwrap();
+    assert!(
+        !dyn_fail.status.success(),
+        "CLI --playbook-run runtime_fail unexpectedly exited 0"
+    );
+
+    // Start --serve #1 to verify RPC `playbook_list`, `isError: true` on `playbook_run`,
+    // `--var` forwarding over `--connection`, atomic macro rollback, and RPC profile persistence!
+    let server = LiveServer::start(scratch.path());
+    let rpc_list = server.ok("playbook_list", json!({}));
+    for stem in ["bad_cmd", "bad_arg", "bad_when", "bad_syntax"] {
+        let row = rpc_list["playbooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["stem"] == stem)
+            .unwrap();
+        assert_eq!(row["valid"], json!(false), "{stem} marked valid on RPC: {row}");
+        let err_res = server.call("playbook_run", json!({"name": stem}));
+        assert_eq!(err_res["isError"], json!(true), "RPC playbook_run {stem} must return isError: true: {err_res}");
+    }
+    let dyn_rpc = server.call("playbook_run", json!({"name": "runtime_fail"}));
+    assert_eq!(dyn_rpc["isError"], json!(true), "RPC runtime_fail must return isError: true: {dyn_rpc}");
+
+    // 2. Forward --var over --connection AND direct RPC `vars`!
+    server.ok("scene_new", json!({"name": "RemoteStage", "width": 1280, "height": 720}));
+    server.ok("scene_new", json!({"name": "RollbackStage", "width": 1280, "height": 720}));
+    server.ok("scene_switch", json!({"scene": "Untitled"}));
+
+    let conn_file = scratch.path().join("rpc-conn.txt");
+    fs::write(
+        &conn_file,
+        format!("http://127.0.0.1:{}/mcp\n{}\n", server.port, server.key),
+    )
+    .unwrap();
+
+    let via_conn = scratch.cli(&[
+        "--playbook-run",
+        "var_driven",
+        "--var",
+        "mode=live",
+        "--var",
+        "target_scene=RemoteStage",
+        "--var",
+        "target_gain=-7",
+        "--connection",
+        conn_file.to_str().unwrap(),
+    ]);
+    assert_eq!(via_conn["triggers_fired"], json!(["remote-cut"]));
+    assert_eq!(via_conn["actions_run"], json!(2));
+    let st_after_conn = server.ok("studio_status", json!({}));
+    assert_eq!(st_after_conn["scene"]["name"], json!("RemoteStage"));
+    assert_eq!(st_after_conn["audio_tracks"][0]["gain_db"].as_f64(), Some(-7.0));
+
+    // Also verify direct RPC `vars` object on `playbook_run`.
+    server.ok("scene_switch", json!({"scene": "Untitled"}));
+    let via_rpc_vars = server.ok(
+        "playbook_run",
+        json!({
+            "name": "var_driven",
+            "vars": {
+                "mode": "live",
+                "target_scene": "RemoteStage",
+                "target_gain": -7
+            }
+        }),
+    );
+    assert_eq!(via_rpc_vars["actions_run"], json!(2));
+
+    // 3. Atomic mid-sequence macro rollback + RPC hotkey_profile_load persistence + focus policy!
+    server.ok("scene_switch", json!({"scene": "Untitled"}));
+    server.ok("audio_mute", json!({"track": 1, "mute": false}));
+
+    let atomic_profile = json!({
+        "format": "hotkey-macro-profile",
+        "bindings": [
+            {"stroke": "control+shift+f9", "operation": {"kind": "run_macro", "name": "fail_midway"}},
+            {"stroke": "control+shift+f10", "operation": {"kind": "toggle_source_mute"}}
+        ],
+        "macros": [
+            {
+                "name": "fail_midway",
+                "steps": [
+                    {"delay_ms": 0, "operation": {"kind": "switch_scene", "scene": "RollbackStage"}},
+                    {"delay_ms": 0, "operation": {"kind": "toggle_source_mute"}},
+                    {"delay_ms": 0, "operation": {"kind": "switch_scene", "scene": "MissingScene"}}
+                ]
+            },
+            {
+                "name": "clean_switch",
+                "steps": [
+                    {"delay_ms": 0, "operation": {"kind": "switch_scene", "scene": "RollbackStage"}}
+                ]
+            }
+        ],
+        "rules": []
+    });
+    let loaded = server.ok("hotkey_profile_load", json!({"profile": atomic_profile}));
+    assert_eq!(loaded["loaded"], json!(true));
+
+    // Failing macro on RPC `macro_run` must return `isError: true` and roll back step 1 (scene) & step 2 (mute)!
+    let macro_err = server.call("macro_run", json!({"name": "fail_midway"}));
+    assert_eq!(macro_err["isError"], json!(true), "failing macro must return isError: true: {macro_err}");
+    let st_rolled_back = server.ok("studio_status", json!({}));
+    assert_eq!(
+        st_rolled_back["scene"]["name"],
+        json!("Untitled"),
+        "partial scene switch must roll back on macro failure"
+    );
+    assert_eq!(
+        st_rolled_back["audio_tracks"][0]["muted"],
+        json!(false),
+        "partial mute must roll back on macro failure"
+    );
+
+    // Failing macro dispatched via RPC `hotkey_macros` stroke must ALSO roll back atomically!
+    let stroke_err = server.call(
+        "hotkey_macros",
+        json!({"stroke": "control+shift+f9", "pressed": true}),
+    );
+    assert_eq!(stroke_err["isError"], json!(true));
+    let st_rolled_back_2 = server.ok("studio_status", json!({}));
+    assert_eq!(st_rolled_back_2["scene"]["name"], json!("Untitled"));
+    assert_eq!(st_rolled_back_2["audio_tracks"][0]["muted"], json!(false));
+
+    // Focus policy gating via settings_set + RPC hotkey_macros (`focused: false` vs `focused: true`).
+    scratch.cli(&["--settings-set", "hotkeys.focus_policy=focused"]);
+    let blocked_unfocused = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "control+shift+f10", "pressed": true, "focused": false}),
+    );
+    assert_eq!(blocked_unfocused["blocked_by_focus_policy"], json!(true));
+    assert_eq!(blocked_unfocused["actions_run"], json!(0));
+    assert_eq!(
+        server.ok("studio_status", json!({}))["audio_tracks"][0]["muted"],
+        json!(false)
+    );
+    let allowed_focused = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "control+shift+f10", "pressed": true, "focused": true}),
+    );
+    assert_eq!(allowed_focused["actions_run"], json!(1));
+    assert_eq!(
+        server.ok("studio_status", json!({}))["audio_tracks"][0]["muted"],
+        json!(true)
+    );
+    scratch.cli(&["--settings-set", "hotkeys.focus_policy=always"]);
+
+    // Drop server #1 and start brand-new server #2 on same DISC_LIBRARY_DATA:
+    // hotkey profile loaded via RPC in server #1 MUST persist across restart!
+    drop(server);
+    let server2 = LiveServer::start(scratch.path());
+    let persisted_macro = server2.ok("macro_run", json!({"name": "clean_switch"}));
+    assert_eq!(persisted_macro["actions_run"], json!(1));
+    assert_eq!(
+        server2.ok("studio_status", json!({}))["scene"]["name"],
+        json!("RollbackStage")
+    );
+
+    // CLI --macro-run fail_midway must ALSO exit non-zero and leave RollbackStage intact!
+    let cli_fail_macro = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", scratch.path())
+        .args(["--macro-run", "fail_midway"])
+        .output()
+        .unwrap();
+    assert!(!cli_fail_macro.status.success());
+    drop(server2);
+    let server3 = LiveServer::start(scratch.path());
+    assert_eq!(
+        server3.ok("studio_status", json!({}))["scene"]["name"],
+        json!("RollbackStage"),
+        "CLI macro failure must not corrupt persisted scenes.json"
+    );
+}
+
+#[test]
+fn cli_rejects_unknown_flags_and_four_new_dzv3_declarations_verify_digests() {
+    let scratch = Scratch::new("cli-flags-and-dzv3");
+    let media_dir = scratch.path().join("media");
+    fs::create_dir_all(&media_dir).unwrap();
+
+    // 1. Unknown or conflicting CLI flags must exit non-zero instead of silently succeeding.
+    for bad_args in [
+        &["--organize", media_dir.to_str().unwrap(), "--bogus-flag"][..],
+        &["--organize", media_dir.to_str().unwrap(), "--apply", "--undo"][..],
+        &["--organize", media_dir.to_str().unwrap(), "extra-positional"][..],
+        &["--catalog-scan", media_dir.to_str().unwrap(), "--unknown-typo"][..],
+        &["--catalog-scan", media_dir.to_str().unwrap(), "extra-positional"][..],
+        &["--playbook-list", "--typo"][..],
+        &["--playbook-run", "demo", "--unknown-flag"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", scratch.path())
+            .args(bad_args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "CLI {bad_args:?} unexpectedly succeeded with stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // 2. Foreground window probe is real OS FFI (never fabricates scene names; safe in headless env).
+    if let Some((title, _proc_name)) = disc_os_ffi::capture_devices::active_window_info() {
+        assert!(!title.trim().is_empty());
+    }
+
+    // 3. All 4 new .dzv3 widget declarations exist on disk and match their canonical sha256 content_digest.
+    use sha2::{Digest, Sha256};
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (file, expected_id) in [
+        (
+            "design/widgets/widget.disc-library.capture-playbooks.dzv3",
+            "widget.disc-library.capture-playbooks",
+        ),
+        (
+            "design/widgets/widget.disc-library.hotkey-macros.dzv3",
+            "widget.disc-library.hotkey-macros",
+        ),
+        (
+            "design/widgets/widget.disc-library.organizer-catalog.dzv3",
+            "widget.disc-library.organizer-catalog",
+        ),
+        (
+            "design/widgets/widget.disc-library.library-formats.dzv3",
+            "widget.disc-library.library-formats",
+        ),
+    ] {
+        let raw = fs::read_to_string(manifest_dir.join(file)).unwrap();
+        assert!(!raw.contains("/home/"), "{file} contains hardcoded host path");
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(doc["id"], json!(expected_id));
+        assert_eq!(doc["format"], json!("dazzle.source.v3"));
+        let declared = doc["content_digest"].as_str().unwrap().to_owned();
+        let mut body = doc.clone();
+        body.as_object_mut().unwrap().remove("content_digest");
+        let canonical = serde_json::to_string(&body).unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(canonical.as_bytes());
+        let digest_hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(declared, format!("sha256:{digest_hex}"), "digest mismatch in {file}");
+    }
+}

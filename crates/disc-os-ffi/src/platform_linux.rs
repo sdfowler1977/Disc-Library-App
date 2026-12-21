@@ -76,6 +76,12 @@ api!(xlib,
  XCreateImage(d:P,vis:P,depth:u32,format:i32,offset:i32,data:P,w:u32,h:u32,pad:i32,line:i32)->P;
  XPutImage(d:P,w:H,gc:P,im:P,x:i32,y:i32,a:i32,b:i32,width:u32,height:u32)->i32;
  XDestroyImage(im:P)->i32;
+ XKeysymToKeycode(d:P,ks:H)->u8;
+ XGrabKey(d:P,keycode:i32,modifiers:u32,grab_window:H,owner_events:i32,pointer_mode:i32,keyboard_mode:i32)->i32;
+ XUngrabKey(d:P,keycode:i32,modifiers:u32,grab_window:H)->i32;
+ XGetInputFocus(d:P,focus:*mut H,revert:*mut i32)->i32;
+ XSetErrorHandler(handler:Option<unsafe extern "C" fn(P,P)->i32>)->P;
+ XSync(d:P,discard:i32)->i32;
 );
 api!(gtk,
  gtk_init_check(argc:P,argv:P)->i32;gtk_file_chooser_native_new(title:*const i8,parent:P,action:i32,accept:*const i8,cancel:*const i8)->P;
@@ -453,5 +459,67 @@ pub fn ximage_detach_data(image: P) {
     // SAFETY: image is a live XImage; offset 16 holds its data pointer on the supported Linux ABIs.
     unsafe {
         *image.cast::<u8>().add(16).cast::<P>() = null_mut();
+    }
+}
+
+static X11_GRAB_ERROR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+unsafe extern "C" fn record_x11_grab_error(_d: P, _e: P) -> i32 {
+    X11_GRAB_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
+    0
+}
+
+/// Safe wrapper for XKeysymToKeycode (xlib).
+pub fn safe_XKeysymToKeycode(d: P, ks: H) -> u8 {
+    // SAFETY: d is an open X11 Display pointer and ks is a KeySym scalar.
+    unsafe { XKeysymToKeycode(d, ks) }
+}
+
+/// Safe wrapper for XGetInputFocus (xlib).
+pub fn safe_XGetInputFocus(d: P, focus: *mut H, revert: *mut i32) -> i32 {
+    // SAFETY: d is an open X11 Display pointer and out pointers address caller-owned stack variables.
+    unsafe { XGetInputFocus(d, focus, revert) }
+}
+
+/// Grab a key chord on `grab_window` (typically `XDefaultRootWindow`) using
+/// `XGrabKey` with `GrabModeAsync`, catching any `BadAccess` conflict safely
+/// via `XSetErrorHandler` + `XSync` and returning `true` when the grab succeeded.
+pub fn safe_grab_key(d: P, keycode: i32, modifiers: u32, grab_window: H) -> bool {
+    if d.is_null() || keycode <= 0 {
+        return false;
+    }
+    X11_GRAB_ERROR.store(false, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: d is a live X11 Display; XSetErrorHandler swaps the process error
+    // callback around XGrabKey + XSync and restores the previous handler before returning.
+    unsafe {
+        let prev = XSetErrorHandler(Some(record_x11_grab_error));
+        XGrabKey(d, keycode, modifiers, grab_window, 1, 1, 1);
+        XSync(d, 0);
+        let prev_fn = if prev.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<P, unsafe extern "C" fn(P, P) -> i32>(prev))
+        };
+        XSetErrorHandler(prev_fn);
+    }
+    !X11_GRAB_ERROR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Release a previously grabbed key chord on `grab_window` safely.
+pub fn safe_ungrab_key(d: P, keycode: i32, modifiers: u32, grab_window: H) {
+    if d.is_null() || keycode <= 0 {
+        return;
+    }
+    // SAFETY: d is a live X11 Display; XUngrabKey + XSync run under a non-fatal error handler.
+    unsafe {
+        let prev = XSetErrorHandler(Some(record_x11_grab_error));
+        XUngrabKey(d, keycode, modifiers, grab_window);
+        XSync(d, 0);
+        let prev_fn = if prev.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<P, unsafe extern "C" fn(P, P) -> i32>(prev))
+        };
+        XSetErrorHandler(prev_fn);
     }
 }

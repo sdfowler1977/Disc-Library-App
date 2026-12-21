@@ -111,7 +111,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
             | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
-            | "organizer_organize" | "organizer_ingest" | "render_queue" | "dvd_nav") {
+            | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;

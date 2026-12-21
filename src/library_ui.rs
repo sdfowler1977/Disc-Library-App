@@ -190,6 +190,26 @@ impl App {
                     );
                     self.lib.catalog_json = result;
                 }
+                "catalog-apply" => {
+                    let result =
+                        crate::library::organizer_organize_dir(&s.movies, None, None, None, true)?;
+                    self.lib.note = format!(
+                        "Applied {} canonical rename(s) across {} scanned file(s).",
+                        result["renamed"].as_array().map_or(0, Vec::len),
+                        result["scanned"].as_u64().unwrap_or(0)
+                    );
+                    self.lib.catalog_json = result;
+                }
+                "catalog-undo" => {
+                    let undone = crate::library::organizer_undo_dir(&s.movies, None)?;
+                    let refreshed =
+                        crate::library::organizer_catalog_scan(&s.movies, None, None, None)?;
+                    self.lib.note = format!(
+                        "Undid {} organizer rename(s).",
+                        undone["restored_count"].as_u64().unwrap_or(0)
+                    );
+                    self.lib.catalog_json = refreshed;
+                }
                 "catalog-ingest" => {
                     let result = crate::library::organizer_ingest_check(
                         &s.movies,
@@ -458,8 +478,17 @@ impl App {
         let bottom = t + sh;
         let batch = self.page == Page::Batch;
         if self.lib.formats_view {
+            let fmt_decl = crate::dazzle_catalog_widgets::library_formats_widget();
             c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
-            c.txt(x, t + 19, span - 120, "Media organizer formats", 24, true, WHITE);
+            c.txt(
+                x,
+                t + 19,
+                span - 120,
+                fmt_decl.root_title("Media organizer formats"),
+                24,
+                true,
+                WHITE,
+            );
             self.btn(c, right - 96, t + 17, 96, 34, "lib:formats-back", "Back", 0);
             c.txt(
                 x,
@@ -502,10 +531,19 @@ impl App {
                 220,
                 36,
                 "lib:formats-default",
-                "Reset unified defaults",
+                fmt_decl.action_label("formats_reset_defaults", "Reset unified defaults"),
                 0,
             );
-            self.btn(c, right - 160, t + 178, 160, 36, "lib:formats-save", "Save formats", 1);
+            self.btn(
+                c,
+                right - 160,
+                t + 178,
+                160,
+                36,
+                "lib:formats-save",
+                fmt_decl.action_label("formats_save", "Save formats"),
+                1,
+            );
             let count = crate::media_organizer::parse_extensions(&ext_text).len();
             c.txt(
                 x,
@@ -522,12 +560,73 @@ impl App {
             return;
         }
         if self.lib.catalog_view {
+            let cat_decl = crate::dazzle_catalog_widgets::organizer_catalog_widget();
             c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
-            c.txt(x, t + 19, span - 120, "Media catalog & duplicates", 24, true, WHITE);
+            c.txt(
+                x,
+                t + 19,
+                span - 120,
+                cat_decl.root_title("Media catalog & duplicates"),
+                24,
+                true,
+                WHITE,
+            );
             self.btn(c, right - 96, t + 17, 96, 34, "lib:catalog-back", "Back", 0);
-            self.btn(c, x, t + 64, 150, 34, "lib:catalog-scan", "Scan & catalog", 1);
-            self.btn(c, x + 160, t + 64, 160, 34, "lib:catalog-organize", "Preview names", 0);
-            self.btn(c, x + 330, t + 64, 150, 34, "lib:catalog-ingest", "Check ingest", 0);
+            let undo_ready = self
+                .lib
+                .settings
+                .as_ref()
+                .is_some_and(|s| crate::library::organizer_undo_available(&s.movies));
+            self.btn(
+                c,
+                x,
+                t + 64,
+                146,
+                34,
+                "lib:catalog-scan",
+                cat_decl.action_label("catalog_scan", "Scan & catalog"),
+                1,
+            );
+            self.btn(
+                c,
+                x + 156,
+                t + 64,
+                146,
+                34,
+                "lib:catalog-organize",
+                cat_decl.action_label("organizer_preview", "Preview names"),
+                0,
+            );
+            self.btn(
+                c,
+                x + 312,
+                t + 64,
+                146,
+                34,
+                "lib:catalog-apply",
+                cat_decl.action_label("organizer_apply", "Apply names"),
+                2,
+            );
+            self.btn(
+                c,
+                x + 468,
+                t + 64,
+                140,
+                34,
+                if undo_ready { "lib:catalog-undo" } else { "" },
+                cat_decl.action_label("organizer_undo", "Undo names"),
+                0,
+            );
+            self.btn(
+                c,
+                x + 618,
+                t + 64,
+                146,
+                34,
+                "lib:catalog-ingest",
+                cat_decl.action_label("organizer_ingest_check", "Check ingest"),
+                0,
+            );
             let dups = self.lib.catalog_json["duplicate_groups"]
                 .as_array()
                 .cloned()

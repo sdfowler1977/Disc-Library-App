@@ -402,6 +402,8 @@ impl StudioState {
 struct Studio {
     state: Mutex<Option<StudioState>>,
     auto_evaluating: AtomicBool,
+    macro_depth: std::sync::atomic::AtomicUsize,
+    deferred_events: Mutex<Vec<StudioEvent>>,
 }
 
 impl Default for Studio {
@@ -409,6 +411,8 @@ impl Default for Studio {
         Self {
             state: Mutex::new(None),
             auto_evaluating: AtomicBool::new(false),
+            macro_depth: std::sync::atomic::AtomicUsize::new(0),
+            deferred_events: Mutex::new(Vec::new()),
         }
     }
 }
@@ -503,6 +507,307 @@ fn playbooks_json(dir: &Path, limit: usize) -> Vec<V> {
     names
 }
 
+fn has_template_placeholder(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'.')
+            {
+                j += 1;
+            }
+            if j > start && j < bytes.len() && bytes[j] == b'}' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn validate_studio_action_schema(action: &Action) -> R<()> {
+    let find = |key: &str| {
+        action
+            .arguments
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let require_non_empty = |key: &str| -> R<&str> {
+        find(key)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("line {}: command '{}' requires {key}", action.line, action.command))
+    };
+    let require_static_u64 = |key: &str, positive: bool| -> R<()> {
+        let val = require_non_empty(key)?;
+        if !has_template_placeholder(val) {
+            let parsed = val.parse::<u64>().map_err(|_| {
+                format!(
+                    "line {}: '{}' argument {key}='{val}' must be a non-negative integer",
+                    action.line, action.command
+                )
+            })?;
+            if positive && parsed == 0 {
+                return Err(format!(
+                    "line {}: '{}' argument {key} must be at least 1",
+                    action.line, action.command
+                ));
+            }
+        }
+        Ok(())
+    };
+    let check_allowed_keys = |allowed: &[&str]| -> R<()> {
+        for (k, _) in &action.arguments {
+            if !allowed.contains(&k.as_str()) {
+                return Err(format!(
+                    "line {}: '{}' does not accept argument '{k}'",
+                    action.line, action.command
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    match action.command.as_str() {
+        "capture_start" => {
+            check_allowed_keys(&["name", "scene"])?;
+            if let Some(name) = find("name").filter(|n| !n.is_empty() && !has_template_placeholder(n)) {
+                sanitize_name(name).map_err(|e| format!("line {}: {e}", action.line))?;
+            }
+            Ok(())
+        }
+        "capture_stop" | "stream_stop" | "rescan_sources" | "studio_export" | "studio_status" => {
+            check_allowed_keys(&[])
+        }
+        "stream_start" | "stream_toggle" => check_allowed_keys(&["endpoint"]),
+        "scene_switch" => {
+            check_allowed_keys(&["scene"])?;
+            let _ = require_non_empty("scene")?;
+            Ok(())
+        }
+        "scene_new" => {
+            check_allowed_keys(&["name", "width", "height"])?;
+            let name = require_non_empty("name")?;
+            if !has_template_placeholder(name) {
+                sanitize_name(name).map_err(|e| format!("line {}: {e}", action.line))?;
+            }
+            let w = find("width");
+            let h = find("height");
+            if w.is_some() != h.is_some() {
+                return Err(format!(
+                    "line {}: 'scene_new' requires both width and height or neither",
+                    action.line
+                ));
+            }
+            for key in ["width", "height"] {
+                if let Some(val) = find(key).filter(|v| !has_template_placeholder(v)) {
+                    let n = val.parse::<u64>().map_err(|_| {
+                        format!("line {}: 'scene_new' {key} must be a positive even integer", action.line)
+                    })?;
+                    if n == 0 || n % 2 != 0 {
+                        return Err(format!(
+                            "line {}: 'scene_new' {key} must be a positive even integer",
+                            action.line
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        "source_switch" => {
+            check_allowed_keys(&["kind", "id", "layer", "scene"])?;
+            let kind = require_non_empty("kind")?;
+            if !has_template_placeholder(kind) && SourceKind::parse(kind).is_none() {
+                return Err(format!(
+                    "line {}: unknown source kind '{kind}'",
+                    action.line
+                ));
+            }
+            Ok(())
+        }
+        "set_mode" => {
+            check_allowed_keys(&["mode"])?;
+            let mode = require_non_empty("mode")?;
+            if !has_template_placeholder(mode) && !matches!(mode, "basic" | "professional") {
+                return Err(format!("line {}: unknown studio mode '{mode}'", action.line));
+            }
+            Ok(())
+        }
+        "set_frame_rate" => {
+            check_allowed_keys(&["frame_rate"])?;
+            require_static_u64("frame_rate", true)
+        }
+        "set_bitrate_kbps" => {
+            check_allowed_keys(&["bitrate_kbps"])?;
+            require_static_u64("bitrate_kbps", true)
+        }
+        "set_constant_frame_rate" | "set_multi_track_audio" => {
+            check_allowed_keys(&["on"])?;
+            let on = require_non_empty("on")?;
+            if !has_template_placeholder(on) && !matches!(on, "true" | "on" | "false" | "off") {
+                return Err(format!(
+                    "line {}: '{}' argument on='{on}' must be true or false",
+                    action.line, action.command
+                ));
+            }
+            Ok(())
+        }
+        "select_transition" => {
+            check_allowed_keys(&["transition"])?;
+            let tr = require_non_empty("transition")?;
+            if !has_template_placeholder(tr)
+                && !matches!(tr, "cut" | "fade" | "swipe" | "luma_wipe")
+            {
+                return Err(format!(
+                    "line {}: unknown transition '{tr}'",
+                    action.line
+                ));
+            }
+            Ok(())
+        }
+        "audio_mute" => {
+            check_allowed_keys(&["track", "mute"])?;
+            require_static_u64("track", true)?;
+            if let Some(m) = find("mute").filter(|v| !has_template_placeholder(v)) {
+                if !matches!(m, "true" | "false") {
+                    return Err(format!(
+                        "line {}: 'audio_mute' mute='{m}' must be true or false",
+                        action.line
+                    ));
+                }
+            }
+            Ok(())
+        }
+        "audio_gain" => {
+            check_allowed_keys(&["track", "gain_db"])?;
+            require_static_u64("track", true)?;
+            let gain = require_non_empty("gain_db")?;
+            if !has_template_placeholder(gain) {
+                let parsed = gain.parse::<f64>().map_err(|_| {
+                    format!(
+                        "line {}: 'audio_gain' gain_db='{gain}' must be a finite number",
+                        action.line
+                    )
+                })?;
+                if !parsed.is_finite() {
+                    return Err(format!(
+                        "line {}: 'audio_gain' gain_db must be finite",
+                        action.line
+                    ));
+                }
+            }
+            Ok(())
+        }
+        "encode_profile" => {
+            check_allowed_keys(&["codec", "preference"])?;
+            let codec = require_non_empty("codec")?;
+            if !has_template_placeholder(codec) {
+                let lower = codec.to_ascii_lowercase();
+                if !CODECS.contains(&lower.as_str()) {
+                    return Err(format!(
+                        "line {}: unknown codec '{codec}' (expected h264, hevc or av1)",
+                        action.line
+                    ));
+                }
+            }
+            if let Some(pref) = find("preference").filter(|v| !has_template_placeholder(v)) {
+                if !matches!(pref, "auto" | "software" | "hardware") {
+                    return Err(format!(
+                        "line {}: unknown encoder preference '{pref}'",
+                        action.line
+                    ));
+                }
+            }
+            Ok(())
+        }
+        "replay_save" => {
+            check_allowed_keys(&["duration_seconds", "width", "height", "name", "source_wav"])?;
+            require_static_u64("duration_seconds", true)?;
+            if find("width").is_some() != find("height").is_some() {
+                return Err(format!(
+                    "line {}: 'replay_save' requires both width and height or neither",
+                    action.line
+                ));
+            }
+            Ok(())
+        }
+        "playbook_run" => {
+            check_allowed_keys(&["name"])?;
+            let _ = require_non_empty("name")?;
+            Ok(())
+        }
+        "studio_events" => {
+            check_allowed_keys(&["after", "limit"])?;
+            for key in ["after", "limit"] {
+                if let Some(val) = find(key).filter(|v| !has_template_placeholder(v)) {
+                    val.parse::<u64>().map_err(|_| {
+                        format!("line {}: 'studio_events' {key} must be an integer", action.line)
+                    })?;
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "line {}: unknown studio command '{other}'",
+            action.line
+        )),
+    }
+}
+
+fn playbook_has_heading(text: &str) -> bool {
+    let mut in_fence = false;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence && trimmed.starts_with('#') && !trimmed.trim_start_matches('#').trim().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_studio_playbook(text: &str, pb: &Playbook) -> R<()> {
+    if text.trim().is_empty() {
+        return Err("the playbook file is empty".into());
+    }
+    if !playbook_has_heading(text)
+        && pb.base_actions.is_empty()
+        && pb.triggers.is_empty()
+        && pb.variables.is_empty()
+    {
+        return Err("the playbook carries no heading, variables, triggers or actions".into());
+    }
+    for action in &pb.base_actions {
+        validate_studio_action_schema(action)?;
+    }
+    for trigger in &pb.triggers {
+        let label = trigger
+            .name
+            .as_deref()
+            .unwrap_or("unnamed trigger");
+        trigger
+            .when
+            .validate_condition()
+            .map_err(|e| format!("line {} ({label}): {e}", trigger.line))?;
+        if trigger.actions.is_empty() {
+            return Err(format!(
+                "line {}: trigger '{label}' has no action block",
+                trigger.line
+            ));
+        }
+        for action in &trigger.actions {
+            validate_studio_action_schema(action)?;
+        }
+    }
+    Ok(())
+}
+
 fn playbooks_detailed_json(
     dir: &Path,
     limit: usize,
@@ -527,8 +832,10 @@ fn playbooks_detailed_json(
         .map(|(name, path)| {
             let stem = name.strip_suffix(".md").unwrap_or(&name).to_owned();
             match fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| {
-                capture_playbooks::with_limits(limits, || Playbook::parse(&text))
-                    .map_err(|e| e.to_string())
+                let pb = capture_playbooks::with_limits(limits, || Playbook::parse(&text))
+                    .map_err(|e| e.to_string())?;
+                validate_studio_playbook(&text, &pb)?;
+                Ok(pb)
             }) {
                 Ok(pb) => json!({
                     "name": name,
@@ -934,6 +1241,13 @@ impl Studio {
         if matches!(event.kind.as_str(), "playbook_ran" | "playbook_auto_ran") {
             return;
         }
+        if self.macro_depth.load(Ordering::Acquire) > 0 {
+            self.deferred_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(event.clone());
+            return;
+        }
         if self.auto_evaluating.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1032,14 +1346,42 @@ impl Studio {
         };
         let dir = playbook_dir_for(&st.limits);
         let listing = st.limits.get_int("studio.playbook_listing").unwrap() as usize;
+        let hk_enabled = st.limits.get_bool("hotkeys.enabled").unwrap_or(true);
+        let hk_focus_policy = st
+            .limits
+            .get_text("hotkeys.focus_policy")
+            .unwrap_or_else(|_| "always".to_owned());
+        let hk_suppress = st
+            .limits
+            .get_bool("hotkeys.suppress_from_source")
+            .unwrap_or(true);
         let hotkeys = st.hotkeys.as_ref().map(|engine| json!({
             "loaded": true,
+            "enabled": hk_enabled,
+            "focus_policy": hk_focus_policy,
+            "suppress_from_source": hk_suppress,
             "path": st.hotkey_profile_path.as_ref().map(|p| p.display().to_string()),
             "bindings": engine.profile().bindings.len(),
             "macros": engine.profile().macros.len(),
             "rules": engine.profile().rules.len(),
-        })).unwrap_or_else(|| json!({"loaded": false, "bindings": 0, "macros": 0, "rules": 0}));
-        let metrics = st.control.lock().unwrap_or_else(|p| p.into_inner()).latest_metrics.clone().map(|m| json!({
+        })).unwrap_or_else(|| json!({
+            "loaded": false,
+            "enabled": hk_enabled,
+            "focus_policy": hk_focus_policy,
+            "suppress_from_source": hk_suppress,
+            "bindings": 0,
+            "macros": 0,
+            "rules": 0,
+        }));
+        let (latest_metrics, fg_title, fg_process) = {
+            let ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                ctrl.latest_metrics.clone(),
+                ctrl.window_title.clone(),
+                ctrl.window_process.clone(),
+            )
+        };
+        let metrics = latest_metrics.map(|m| json!({
             "pts_ms": m.pts_ms,
             "visual": m.visual,
             "mean_luma": m.mean_luma,
@@ -1049,6 +1391,8 @@ impl Studio {
             "audio_level": m.audio_level,
             "audio_level_dbfs": f64::from(m.audio_rms_dbfs_tenths) / 10.0,
             "idle_ms": m.idle_ms,
+            "window_title": fg_title,
+            "window_process": fg_process,
         }));
         Ok(json!({
             "capture": capture,
@@ -1771,6 +2115,7 @@ impl Studio {
         let text = fs::read_to_string(&path)
             .map_err(|e| format!("The playbook '{stem}' was not found: {e}"))?;
         let playbook = Playbook::parse(&text).map_err(|e| e.to_string())?;
+        validate_studio_playbook(&text, &playbook)?;
         let mut variables = self.runtime_variables(None);
         for (k, v) in extra_vars {
             let val = if v == "true" {
@@ -1786,12 +2131,6 @@ impl Studio {
         }
         let report =
             capture_playbooks::run(&playbook, &variables, self).map_err(|e| e.to_string())?;
-        let value = json!({
-            "playbook": report.playbook,
-            "triggers_fired": report.triggers_fired,
-            "actions_run": report.actions_run,
-            "failures": report.failures.iter().map(|f| json!({"line": f.line, "command": f.command, "error": f.error})).collect::<Vec<_>>(),
-        });
         {
             let mut st = self.lock();
             self.log(
@@ -1805,7 +2144,144 @@ impl Studio {
                 ),
             );
         }
+        if !report.failures.is_empty() {
+            let details = report
+                .failures
+                .iter()
+                .map(|f| format!("line {} ({}): {}", f.line, f.command, f.error))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!(
+                "Playbook '{}' failed ({} error(s)): {}",
+                report.playbook,
+                report.failures.len(),
+                details
+            ));
+        }
+        let value = json!({
+            "playbook": report.playbook,
+            "triggers_fired": report.triggers_fired,
+            "actions_run": report.actions_run,
+            "failures": [],
+        });
         Ok(value)
+    }
+
+    fn run_atomic_sequence<T>(&self, run_steps: impl FnOnce(&mut Vec<PathBuf>) -> R<T>) -> R<T> {
+        struct StudioSnapshot {
+            scenes: SceneSet,
+            audio: std::collections::BTreeMap<u64, AudioTrackState>,
+            profile: EncodeProfile,
+            settings: EngineSettings,
+            transition: String,
+            mode: String,
+            selected_playbook: Option<String>,
+            pad_grid: (usize, usize),
+            track_count: u64,
+            events_len: usize,
+            next_seq: u64,
+            was_capturing: bool,
+            was_streaming: bool,
+            ctrl_scene: Option<String>,
+            ctrl_tracks: std::collections::BTreeMap<u64, (bool, f64)>,
+        }
+        struct MacroDepthGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for MacroDepthGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let snapshot = {
+            let st = self.lock();
+            let ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+            StudioSnapshot {
+                scenes: st.scenes.clone(),
+                audio: st.audio.clone(),
+                profile: st.profile.clone(),
+                settings: st.settings.clone(),
+                transition: st.transition.clone(),
+                mode: st.mode.clone(),
+                selected_playbook: st.selected_playbook.clone(),
+                pad_grid: st.pad_grid,
+                track_count: st.track_count,
+                events_len: st.events.len(),
+                next_seq: st.next_seq,
+                was_capturing: st.capture.is_some(),
+                was_streaming: st.stream.is_some(),
+                ctrl_scene: ctrl.scene.clone(),
+                ctrl_tracks: ctrl.tracks.clone(),
+            }
+        };
+        let deferred_start = self
+            .deferred_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        self.macro_depth.fetch_add(1, Ordering::AcqRel);
+        let depth_guard = MacroDepthGuard(&self.macro_depth);
+        let mut created_files: Vec<PathBuf> = Vec::new();
+        let outcome = run_steps(&mut created_files);
+        drop(depth_guard);
+
+        match outcome {
+            Ok(value) => {
+                if self.macro_depth.load(Ordering::Acquire) == 0 {
+                    let committed = std::mem::take(
+                        &mut *self.deferred_events.lock().unwrap_or_else(|p| p.into_inner()),
+                    );
+                    for ev in &committed {
+                        self.evaluate_event_playbooks(ev);
+                    }
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                self.deferred_events
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .truncate(deferred_start);
+                if !snapshot.was_capturing {
+                    let started = self.lock().capture.take();
+                    if let Some(running) = started {
+                        if let Ok(summary) = running.handle.stop() {
+                            let _ = fs::remove_file(summary.output);
+                        }
+                    }
+                }
+                if !snapshot.was_streaming {
+                    let started = self.lock().stream.take();
+                    if let Some(running) = started {
+                        if let Ok(summary) = running.handle.stop() {
+                            let _ = fs::remove_file(summary.output);
+                        }
+                    }
+                }
+                for path in created_files {
+                    let _ = fs::remove_file(path);
+                }
+                {
+                    let mut st = self.lock();
+                    st.scenes = snapshot.scenes;
+                    let _ = st.scenes.save();
+                    st.audio = snapshot.audio;
+                    st.profile = snapshot.profile;
+                    let _ = save_profile(&st.profile);
+                    st.settings = snapshot.settings;
+                    st.transition = snapshot.transition;
+                    st.mode = snapshot.mode;
+                    st.selected_playbook = snapshot.selected_playbook;
+                    st.pad_grid = snapshot.pad_grid;
+                    st.track_count = snapshot.track_count;
+                    st.events.truncate(snapshot.events_len);
+                    st.next_seq = snapshot.next_seq;
+                    let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+                    ctrl.scene = snapshot.ctrl_scene;
+                    ctrl.tracks = snapshot.ctrl_tracks;
+                }
+                Err(error)
+            }
+        }
     }
 
     fn execute_expanded_action(
@@ -1840,8 +2316,9 @@ impl Studio {
 
     fn load_hotkey_profile(&self, args: &V) -> R<V> {
         use crate::hotkey_macros::{Engine, Profile, FORMAT_MARKER};
-        let (profile, source_path) = if let Some(path_str) = args["path"].as_str().filter(|s| !s.is_empty()) {
-            let p = PathBuf::from(path_str);
+        let persist = args.get("persist").and_then(V::as_bool).unwrap_or(true);
+        let (profile, mut source_path) = if let Some(path_str) = args["path"].as_str().filter(|s| !s.is_empty()) {
+            let p = std::path::absolute(path_str).unwrap_or_else(|_| PathBuf::from(path_str));
             (Profile::load(&p)?, Some(p))
         } else if let Some(doc) = args.get("profile").filter(|v| v.is_object()) {
             (Profile::from_json(doc)?, None)
@@ -1872,15 +2349,41 @@ impl Studio {
             (Profile::load(&default_path)?, Some(default_path))
         };
         if let Some(save_str) = args["save_path"].as_str().filter(|s| !s.is_empty()) {
-            let dest = Path::new(save_str);
+            let dest = std::path::absolute(save_str).unwrap_or_else(|_| PathBuf::from(save_str));
             if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent).s()?;
             }
-            profile.save(dest)?;
+            profile.save(&dest)?;
+            if source_path.is_none() {
+                source_path = Some(dest);
+            }
+        }
+        if persist {
+            let target_path = match &source_path {
+                Some(p) => p.clone(),
+                None => {
+                    let default_dest = {
+                        let st = self.lock();
+                        default_hotkey_profile_path(&st.limits)
+                    };
+                    if let Some(parent) = default_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        fs::create_dir_all(parent).s()?;
+                    }
+                    profile.save(&default_dest)?;
+                    source_path = Some(default_dest.clone());
+                    default_dest
+                }
+            };
+            let target_str = target_path.display().to_string();
+            crate::engine_cli::settings_command(&[
+                "--settings-set".to_owned(),
+                format!("hotkeys.profile_path={target_str}"),
+            ])?;
         }
         let engine = Engine::new(profile.clone())?;
         let summary = json!({
             "loaded": true,
+            "persisted": persist,
             "format": FORMAT_MARKER,
             "path": source_path.as_ref().map(|p| p.display().to_string()),
             "bindings_count": profile.bindings.len(),
@@ -1888,8 +2391,12 @@ impl Studio {
             "rules_count": profile.rules.len(),
             "profile": profile.to_json(),
         });
+        let updated_limits = crate::engine_cli::runtime_settings().ok();
         let event = {
             let mut st = self.lock();
+            if let Some(limits) = updated_limits {
+                st.limits = limits;
+            }
             let auto_rules = st.limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
             sync_auto_switcher(&st.control, Some(&engine), auto_rules);
             st.hotkeys = Some(engine);
@@ -1939,33 +2446,41 @@ impl Studio {
             }
         };
         let engine = Engine::new(profile)?;
-        let mut results = Vec::new();
-        let mut failure = None;
-        let stopped = std::cell::Cell::new(false);
-        engine.run_macro(
-            name,
-            &mut |operation| {
-                if !stopped.get() {
-                    match ExpandedAction::try_from(operation)
-                        .and_then(|op| self.execute_expanded_action(op, context))
-                    {
-                        Ok(result) => results.push(result),
-                        Err(error) => {
-                            stopped.set(true);
-                            failure = Some(error);
+        let results = self.run_atomic_sequence(|created_files| {
+            let mut step_results = Vec::new();
+            let mut failure = None;
+            let stopped = std::cell::Cell::new(false);
+            engine.run_macro(
+                name,
+                &mut |operation| {
+                    if !stopped.get() {
+                        match ExpandedAction::try_from(operation)
+                            .and_then(|op| self.execute_expanded_action(op, context))
+                        {
+                            Ok(result) => {
+                                if let Some(saved) = result.get("saved").and_then(V::as_str) {
+                                    created_files.push(PathBuf::from(saved));
+                                }
+                                step_results.push(result);
+                            }
+                            Err(error) => {
+                                stopped.set(true);
+                                failure = Some(error);
+                            }
                         }
                     }
-                }
-            },
-            &mut |delay| {
-                if !stopped.get() {
-                    thread::sleep(Duration::from_millis(delay));
-                }
-            },
-        )?;
-        if let Some(error) = failure {
-            return Err(error);
-        }
+                },
+                &mut |delay| {
+                    if !stopped.get() {
+                        thread::sleep(Duration::from_millis(delay));
+                    }
+                },
+            )?;
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            Ok(step_results)
+        })?;
         let event = {
             let mut st = self.lock();
             self.log(
@@ -1984,45 +2499,78 @@ impl Studio {
 
     fn dispatch_key_event(&self, event: &crate::hotkey_macros::KeyEvent, context: &V) -> R<V> {
         use crate::hotkey_macros::{Engine, ExpandedAction};
-        let (enabled, profile) = {
+        let (enabled, focus_policy, profile) = {
             let st = self.lock();
             let enabled = st.limits.get_bool("hotkeys.enabled").unwrap_or(true);
-            (enabled, st.hotkeys.as_ref().map(|e| e.profile().clone()))
+            let focus_policy = st
+                .limits
+                .get_text("hotkeys.focus_policy")
+                .unwrap_or_else(|_| "always".to_owned());
+            (
+                enabled,
+                focus_policy,
+                st.hotkeys.as_ref().map(|e| e.profile().clone()),
+            )
         };
         if !enabled {
             return Ok(json!({"matched": false, "enabled": false, "actions_run": 0, "results": []}));
+        }
+        if let Some(focused) = context.get("focused").and_then(V::as_bool) {
+            let allowed = match focus_policy.as_str() {
+                "focused" => focused,
+                "unfocused" => !focused,
+                _ => true,
+            };
+            if !allowed {
+                return Ok(json!({
+                    "matched": false,
+                    "focus_blocked": true,
+                    "blocked_by_focus_policy": true,
+                    "focus_policy": focus_policy,
+                    "actions_run": 0,
+                    "results": [],
+                }));
+            }
         }
         let Some(profile) = profile else {
             return Ok(json!({"matched": false, "actions_run": 0, "results": []}));
         };
         let engine = Engine::new(profile)?;
-        let mut results = Vec::new();
-        let mut failure = None;
-        let stopped = std::cell::Cell::new(false);
-        let hit = engine.dispatch(
-            event,
-            &mut |operation| {
-                if !stopped.get() {
-                    match ExpandedAction::try_from(operation)
-                        .and_then(|op| self.execute_expanded_action(op, context))
-                    {
-                        Ok(result) => results.push(result),
-                        Err(error) => {
-                            stopped.set(true);
-                            failure = Some(error);
+        let (hit, results) = self.run_atomic_sequence(|created_files| {
+            let mut step_results = Vec::new();
+            let mut failure = None;
+            let stopped = std::cell::Cell::new(false);
+            let hit = engine.dispatch(
+                event,
+                &mut |operation| {
+                    if !stopped.get() {
+                        match ExpandedAction::try_from(operation)
+                            .and_then(|op| self.execute_expanded_action(op, context))
+                        {
+                            Ok(result) => {
+                                if let Some(saved) = result.get("saved").and_then(V::as_str) {
+                                    created_files.push(PathBuf::from(saved));
+                                }
+                                step_results.push(result);
+                            }
+                            Err(error) => {
+                                stopped.set(true);
+                                failure = Some(error);
+                            }
                         }
                     }
-                }
-            },
-            &mut |delay| {
-                if !stopped.get() {
-                    thread::sleep(Duration::from_millis(delay));
-                }
-            },
-        )?;
-        if let Some(error) = failure {
-            return Err(error);
-        }
+                },
+                &mut |delay| {
+                    if !stopped.get() {
+                        thread::sleep(Duration::from_millis(delay));
+                    }
+                },
+            )?;
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            Ok((hit, step_results))
+        })?;
         if let Some(hit) = hit {
             let ev = {
                 let mut st = self.lock();
@@ -2207,10 +2755,13 @@ impl Studio {
     }
 
     fn playbook_stems(&self) -> Vec<String> {
-        let dir = {
-            let st = self.lock();
-            playbook_dir_for(&st.limits)
-        };
+        let dir = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|st| playbook_dir_for(&st.limits))
+            .unwrap_or_else(|| home().join("capture-playbooks"));
         let mut names = Vec::new();
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
@@ -2644,6 +3195,7 @@ impl Studio {
             "capture_stop" => self.capture_stop(),
             "stream_start" => self.stream_start(find("endpoint")),
             "stream_stop" => self.stream_stop(),
+            "stream_toggle" => self.stream_toggle(find("endpoint")),
             "scene_switch" => self.scene_switch(required("scene")?),
             "scene_new" => self.scene_new(
                 required("name")?,
@@ -2773,6 +3325,7 @@ impl State {
         self.shared.studio.run_playbook(name)
     }
     pub(crate) fn studio_playbooks(&self) -> Vec<String> {
+        let _ = self.shared.studio.refresh_settings();
         self.shared.studio.playbook_stems()
     }
     pub(crate) fn studio_apply_widget_settings(
@@ -2791,9 +3344,15 @@ impl State {
             let _ = result.send(shared.dispatch(&name, &input));
         });
     }
-    pub(crate) fn dispatch_hotkey_event(&self, event: &crate::hotkey_macros::KeyEvent) -> R<V> {
+    pub(crate) fn dispatch_hotkey_event_with_focus(
+        &self,
+        event: &crate::hotkey_macros::KeyEvent,
+        focused: bool,
+    ) -> R<V> {
         self.shared.studio.refresh_settings()?;
-        self.shared.studio.dispatch_key_event(event, &json!({}))
+        self.shared
+            .studio
+            .dispatch_key_event(event, &json!({"focused": focused}))
     }
     pub(crate) fn list_studio_playbooks(&self) -> R<V> {
         self.shared.studio.refresh_settings()?;
@@ -3088,14 +3647,15 @@ impl App for Desktop {
  tool("encode_profile","Select the encode profile: the codec and the encoder preference the next capture records with.","codec:h264|hevc|av1 preference?:auto|software|hardware"),
  tool("replay_save","Save retained media as a clip. source_wav reads and packs a wave file when supplied; an empty replay cannot be saved. Width and height describe the clip canvas.","duration_seconds:n width?:n height?:n name? source_wav?"),
  tool("studio_export","Write the studio configuration - scenes, mixer, profile, ring and playbook list - to a file.",""),
- tool("playbook_run","Run a capture playbook by file name from the playbooks folder.","name"),
+ tool("playbook_run","Run a capture playbook by file name from the playbooks folder with optional variable overrides.","name vars? variables?"),
  tool("playbook_list","List capture playbooks from the playbooks folder with parsed titles and trigger counts.",""),
- tool("hotkey_profile_load","Load, validate and activate a hotkey, macro and scene-rule profile.","path? profile? save_path?"),
+ tool("hotkey_profile_load","Load, validate, persist and activate a hotkey, macro and scene-rule profile.","path? profile? save_path? persist?:b"),
  tool("macro_run","Run a named macro through the live studio command router.","name profile? scene? track?:n mute?:b duration_seconds?:n endpoint?"),
  tool("scene_observe","Feed a scene observation or capture analysis sample into automatic scene rules.","now_ms?:n window_title? window_process? audio_level?:f audio_rms_dbfs_tenths?:n idle_ms?:n time_of_day_ms?:n mean_luma?:n motion_energy?:n visual?"),
  tool("organizer_scan","Scan a directory with configured media extensions and content signature probing, saving a media-catalog.","directory extensions? catalog_path? probe_content?:b"),
- tool("organizer_organize","Organize a media directory using auto-tagging, canonical names, signature probing, catalog persistence and duplicate ranking.","directory extensions? catalog_path? probe_content?:b apply?:b"),
- tool("organizer_ingest","Evaluate watch-folder file stability using IngestScheduler.","directory extensions? poll_seconds?:n stability_seconds?:n elapsed_seconds?:n probe_content?:b"),
+ tool("organizer_organize","Organize a media directory recursively using auto-tagging, canonical names, DVD-Video/BDMV protection, signature probing, undo journaling, catalog persistence and duplicate ranking.","directory extensions? catalog_path? probe_content?:b apply?:b undo?:b"),
+ tool("organizer_undo","Reverse the most recently applied batch of media organizer renames for a directory.","directory catalog_path?"),
+ tool("organizer_ingest","Evaluate watch-folder file stability recursively using IngestScheduler.","directory extensions? poll_seconds?:n stability_seconds?:n elapsed_seconds?:n probe_content?:b"),
  tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
  tool("accelerator.select","Select an accelerator and processing budget.","accelerator:auto|npu|gpu|cpu|dsp tile?:n halo?:n budget_ms?:f"),
@@ -3115,6 +3675,11 @@ impl App for Desktop {
             }
             if entry["name"] == "hotkey_profile_load" {
                 entry["inputSchema"]["properties"]["profile"] = json!({"type":["object","string"]});
+            }
+            if entry["name"] == "playbook_run" {
+                let props = &mut entry["inputSchema"]["properties"];
+                props["vars"] = json!({"type":["object","array"]});
+                props["variables"] = json!({"type":["object","array"]});
             }
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
                 device["enum"] = choices.clone();
@@ -3171,8 +3736,53 @@ impl App for Desktop {
                 let input = x.to_string();
                 return crate::engine_cli::operation(k, &input);
             }
-            let actions = crate::dispatch_shortcut(x, |operation| {
-                self.studio.execute_expanded_action(operation, x)
+            if x.get("bindings").is_none()
+                && x.get("profile").is_none()
+                && x.get("shortcut").is_none()
+            {
+                let has_loaded_profile = self.studio.lock().hotkeys.is_some();
+                if has_loaded_profile {
+                    let stroke = crate::hotkey_macros::KeyStroke::parse(
+                        x["stroke"].as_str().ok_or("Provide a stroke")?,
+                    )?;
+                    let pressed = x["pressed"].as_bool().unwrap_or(true);
+                    return self.studio.dispatch_key_event(
+                        &crate::hotkey_macros::KeyEvent { pressed, stroke },
+                        x,
+                    );
+                }
+            }
+            if let Some(focused) = x.get("focused").and_then(V::as_bool) {
+                let focus_policy = self
+                    .studio
+                    .lock()
+                    .limits
+                    .get_text("hotkeys.focus_policy")
+                    .unwrap_or_else(|_| "always".to_owned());
+                let allowed = match focus_policy.as_str() {
+                    "focused" => focused,
+                    "unfocused" => !focused,
+                    _ => true,
+                };
+                if !allowed {
+                    return Ok(json!({
+                        "matched": false,
+                        "focus_blocked": true,
+                        "blocked_by_focus_policy": true,
+                        "focus_policy": focus_policy,
+                        "actions_run": 0,
+                        "results": [],
+                    }));
+                }
+            }
+            let actions = self.studio.run_atomic_sequence(|created_files| {
+                crate::dispatch_shortcut(x, |operation| {
+                    let result = self.studio.execute_expanded_action(operation, x)?;
+                    if let Some(saved) = result.get("saved").and_then(V::as_str) {
+                        created_files.push(PathBuf::from(saved));
+                    }
+                    Ok(result)
+                })
             })?;
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
@@ -3429,7 +4039,10 @@ impl App for Desktop {
                 x["source_wav"].as_str().filter(|v| !v.is_empty()),
             ),
             "studio_export" => self.studio.export(),
-            "playbook_run" => self.studio.run_playbook(field(x, "name")?),
+            "playbook_run" => {
+                let extra_vars = parse_rpc_playbook_vars(x)?;
+                self.studio.run_playbook_with_vars(field(x, "name")?, &extra_vars, false)
+            }
             "playbook_list" => self.studio.playbook_list(),
             "hotkey_profile_load" => self.studio.load_hotkey_profile(x),
             "macro_run" => self.studio.run_macro(
@@ -3456,20 +4069,37 @@ impl App for Desktop {
             }
             "organizer_organize" => {
                 let dir = Path::new(field(x, "directory")?);
-                let exts = x["extensions"]
-                    .as_str()
-                    .map(crate::media_organizer::parse_extensions);
+                let apply = x["apply"].as_bool().unwrap_or(false);
+                let undo = x["undo"].as_bool().unwrap_or(false);
+                if apply && undo {
+                    return Err("organizer_organize cannot combine apply=true and undo=true".into());
+                }
                 let catalog = x["catalog_path"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(Path::new);
-                crate::library::organizer_organize_dir(
-                    dir,
-                    exts.as_deref(),
-                    catalog,
-                    x["probe_content"].as_bool(),
-                    x["apply"].as_bool().unwrap_or(false),
-                )
+                if undo {
+                    crate::library::organizer_undo_dir(dir, catalog)
+                } else {
+                    let exts = x["extensions"]
+                        .as_str()
+                        .map(crate::media_organizer::parse_extensions);
+                    crate::library::organizer_organize_dir(
+                        dir,
+                        exts.as_deref(),
+                        catalog,
+                        x["probe_content"].as_bool(),
+                        apply,
+                    )
+                }
+            }
+            "organizer_undo" => {
+                let dir = Path::new(field(x, "directory")?);
+                let catalog = x["catalog_path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(Path::new);
+                crate::library::organizer_undo_dir(dir, catalog)
             }
             "organizer_ingest" => {
                 let dir = Path::new(field(x, "directory")?);
@@ -3489,6 +4119,66 @@ impl App for Desktop {
             _ => Err("Unknown action".into()),
         }
     }
+}
+
+fn parse_rpc_playbook_vars(x: &V) -> R<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for key in ["vars", "variables"] {
+        let Some(raw) = x.get(key) else {
+            continue;
+        };
+        if raw.is_null() {
+            continue;
+        }
+        match raw {
+            V::Object(map) => {
+                for (k, val) in map {
+                    let text = match val {
+                        V::String(s) => s.clone(),
+                        V::Bool(b) => b.to_string(),
+                        V::Number(n) => n.to_string(),
+                        _ => {
+                            return Err(format!(
+                                "Playbook variable '{k}' must be a string, number or boolean"
+                            ))
+                        }
+                    };
+                    out.push((k.clone(), text));
+                }
+            }
+            V::Array(items) => {
+                for item in items {
+                    if let Some(pair) = item.as_str() {
+                        let (k, v) = pair
+                            .split_once('=')
+                            .ok_or_else(|| format!("Playbook variable '{pair}' must be KEY=VALUE"))?;
+                        if k.trim().is_empty() {
+                            return Err("Playbook variable name cannot be empty".into());
+                        }
+                        out.push((k.trim().to_owned(), v.to_owned()));
+                    } else if let Some(obj) = item.as_object() {
+                        let k = obj
+                            .get("key")
+                            .or_else(|| obj.get("name"))
+                            .and_then(V::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or("Playbook variable entry requires key/name")?;
+                        let v = match obj.get("value") {
+                            Some(V::String(s)) => s.clone(),
+                            Some(V::Bool(b)) => b.to_string(),
+                            Some(V::Number(n)) => n.to_string(),
+                            _ => return Err("Playbook variable entry requires scalar value".into()),
+                        };
+                        out.push((k.to_owned(), v));
+                    } else {
+                        return Err("Playbook vars array entries must be KEY=VALUE strings".into());
+                    }
+                }
+            }
+            _ => return Err("Playbook vars must be an object or array of KEY=VALUE strings".into()),
+        }
+    }
+    Ok(out)
 }
 
 pub fn cli_playbook_list() -> R<V> {

@@ -529,6 +529,9 @@ impl App {
         if self.pb_open {
             let field = match self.pb_editing.as_str() {
                 "name" => Some(&mut self.pb_name),
+                "title" => Some(&mut self.pb_title),
+                "base_actions" => Some(&mut self.pb_base_actions_buf),
+                "trig_name" => Some(&mut self.pb_trig_name),
                 "when" => Some(&mut self.pb_when),
                 "action" => Some(&mut self.pb_action),
                 _ => None,
@@ -554,6 +557,12 @@ impl App {
                 "target" => Some(&mut self.hk_target),
                 "macro_name" => Some(&mut self.hk_macro_name),
                 "delay" => Some(&mut self.hk_macro_delay),
+                "rule_id" => Some(&mut self.hk_rule_id),
+                "rule_scene" => Some(&mut self.hk_rule_scene),
+                "rule_param" => Some(&mut self.hk_rule_param),
+                "rule_priority" => Some(&mut self.hk_rule_priority),
+                "rule_hold" => Some(&mut self.hk_rule_hold),
+                "rule_release" => Some(&mut self.hk_rule_release),
                 _ => None,
             };
             if let Some(field) = field {
@@ -919,6 +928,9 @@ impl App {
             }
             "cap_pb_open" => {
                 self.refresh_playbooks_state();
+                if !self.pb_list.is_empty() && self.pb_doc.is_none() {
+                    self.load_playbook_into_editor(self.pb_idx);
+                }
                 self.pb_open = true;
                 self.hk_open = false;
                 self.pb_editing.clear();

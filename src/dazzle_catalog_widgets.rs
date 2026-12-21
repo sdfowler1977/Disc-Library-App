@@ -36,6 +36,18 @@ pub const SETTINGS_SOURCE: &str =
 /// The library catalog declaration, compiled into the binary.
 pub const LIBRARY_SOURCE: &str =
     include_str!("../design/widgets/widget.disc-library.library-catalog.dzv3");
+/// The capture playbooks declaration, compiled into the binary.
+pub const CAPTURE_PLAYBOOKS_SOURCE: &str =
+    include_str!("../design/widgets/widget.disc-library.capture-playbooks.dzv3");
+/// The hotkeys and macros declaration, compiled into the binary.
+pub const HOTKEY_MACROS_SOURCE: &str =
+    include_str!("../design/widgets/widget.disc-library.hotkey-macros.dzv3");
+/// The media organizer catalog declaration, compiled into the binary.
+pub const ORGANIZER_CATALOG_SOURCE: &str =
+    include_str!("../design/widgets/widget.disc-library.organizer-catalog.dzv3");
+/// The media organizer formats declaration, compiled into the binary.
+pub const LIBRARY_FORMATS_SOURCE: &str =
+    include_str!("../design/widgets/widget.disc-library.library-formats.dzv3");
 
 /// The source format every declaration this program reads carries.
 pub const SOURCE_FORMAT: &str = "dazzle.source.v3";
@@ -235,6 +247,18 @@ impl Declaration {
             .filter(|node| node.inventory_row().is_some())
             .collect()
     }
+    /// The title declared on the root widget node.
+    pub fn root_title<'a>(&'a self, fallback: &'a str) -> &'a str {
+        self.root().text("title").unwrap_or(fallback)
+    }
+    /// The user-facing label declared on an action button node by command name.
+    pub fn action_label<'a>(&'a self, command: &str, fallback: &'a str) -> &'a str {
+        self.slot_children("actions")
+            .into_iter()
+            .find(|node| node.text("command") == Some(command))
+            .and_then(|node| node.text("label"))
+            .unwrap_or(fallback)
+    }
 }
 
 /// The settings panel declaration.
@@ -284,6 +308,50 @@ pub fn library_catalog() -> &'static Declaration {
     DECLARATION.get_or_init(|| {
         parse(LIBRARY_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| panic!("the library catalog declaration is unreadable: {error}"))
+    })
+}
+
+/// The capture playbooks declaration.
+pub fn capture_playbooks_widget() -> &'static Declaration {
+    static DECLARATION: OnceLock<Declaration> = OnceLock::new();
+    DECLARATION.get_or_init(|| {
+        parse(CAPTURE_PLAYBOOKS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+            .unwrap_or_else(|error| {
+                panic!("the capture playbooks declaration is unreadable: {error}")
+            })
+    })
+}
+
+/// The hotkeys and macros declaration.
+pub fn hotkey_macros_widget() -> &'static Declaration {
+    static DECLARATION: OnceLock<Declaration> = OnceLock::new();
+    DECLARATION.get_or_init(|| {
+        parse(HOTKEY_MACROS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+            .unwrap_or_else(|error| {
+                panic!("the hotkeys and macros declaration is unreadable: {error}")
+            })
+    })
+}
+
+/// The media organizer catalog and duplicates declaration.
+pub fn organizer_catalog_widget() -> &'static Declaration {
+    static DECLARATION: OnceLock<Declaration> = OnceLock::new();
+    DECLARATION.get_or_init(|| {
+        parse(ORGANIZER_CATALOG_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+            .unwrap_or_else(|error| {
+                panic!("the organizer catalog declaration is unreadable: {error}")
+            })
+    })
+}
+
+/// The media organizer formats declaration.
+pub fn library_formats_widget() -> &'static Declaration {
+    static DECLARATION: OnceLock<Declaration> = OnceLock::new();
+    DECLARATION.get_or_init(|| {
+        parse(LIBRARY_FORMATS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+            .unwrap_or_else(|error| {
+                panic!("the library formats declaration is unreadable: {error}")
+            })
     })
 }
 
@@ -1308,6 +1376,47 @@ pub fn library_actions() -> [&'static str; 3] {
     ["library_refresh", "library_save", "library_recover"]
 }
 
+/// The actions the capture playbooks surface exposes, in declaration order.
+pub fn capture_playbooks_actions() -> [&'static str; 4] {
+    [
+        "playbook_run",
+        "playbook_new",
+        "playbook_add_trigger",
+        "playbook_save",
+    ]
+}
+
+/// The actions the hotkeys and macros surface exposes, in declaration order.
+pub fn hotkey_macros_actions() -> [&'static str; 5] {
+    [
+        "hotkey_bind",
+        "hotkey_cycle_focus",
+        "macro_run",
+        "macro_record_toggle",
+        "scene_rule_save",
+    ]
+}
+
+/// The actions the media organizer catalog surface exposes, in declaration order.
+pub fn organizer_catalog_actions() -> [&'static str; 5] {
+    [
+        "catalog_scan",
+        "organizer_preview",
+        "organizer_apply",
+        "organizer_undo",
+        "organizer_ingest_check",
+    ]
+}
+
+/// The actions the media organizer formats surface exposes, in declaration order.
+pub fn library_formats_actions() -> [&'static str; 3] {
+    [
+        "formats_toggle_probe",
+        "formats_reset_defaults",
+        "formats_save",
+    ]
+}
+
 /// The commands the action nodes of one declaration carry, in order.
 fn action_commands(declaration: &Declaration) -> Vec<String> {
     declaration
@@ -1758,12 +1867,100 @@ mod tests {
         );
         // The top-level actions array stays empty: every action is a node in
         // the actions slot, as every shipped declaration keeps it.
-        for source in [SETTINGS_SOURCE, LIBRARY_SOURCE] {
+        assert_eq!(
+            action_commands(capture_playbooks_widget()),
+            capture_playbooks_actions().map(str::to_owned)
+        );
+        assert_eq!(
+            action_commands(hotkey_macros_widget()),
+            hotkey_macros_actions().map(str::to_owned)
+        );
+        assert_eq!(
+            action_commands(organizer_catalog_widget()),
+            organizer_catalog_actions().map(str::to_owned)
+        );
+        assert_eq!(
+            action_commands(library_formats_widget()),
+            library_formats_actions().map(str::to_owned)
+        );
+        for source in [
+            SETTINGS_SOURCE,
+            LIBRARY_SOURCE,
+            CAPTURE_PLAYBOOKS_SOURCE,
+            HOTKEY_MACROS_SOURCE,
+            ORGANIZER_CATALOG_SOURCE,
+            LIBRARY_FORMATS_SOURCE,
+        ] {
             let doc: Value = serde_json::from_str(source).unwrap();
             assert_eq!(
                 doc.get("actions").and_then(Value::as_array).unwrap().len(),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn playbook_hotkey_organizer_and_format_declarations_conform_strictly() {
+        let specs: [(&str, &str, &Declaration, &[&str], &str); 4] = [
+            (
+                "design/widgets/widget.disc-library.capture-playbooks.dzv3",
+                CAPTURE_PLAYBOOKS_SOURCE,
+                capture_playbooks_widget(),
+                &capture_playbooks_actions(),
+                "capture.playbooks",
+            ),
+            (
+                "design/widgets/widget.disc-library.hotkey-macros.dzv3",
+                HOTKEY_MACROS_SOURCE,
+                hotkey_macros_widget(),
+                &hotkey_macros_actions(),
+                "capture.hotkeys",
+            ),
+            (
+                "design/widgets/widget.disc-library.organizer-catalog.dzv3",
+                ORGANIZER_CATALOG_SOURCE,
+                organizer_catalog_widget(),
+                &organizer_catalog_actions(),
+                "organizer.catalog",
+            ),
+            (
+                "design/widgets/widget.disc-library.library-formats.dzv3",
+                LIBRARY_FORMATS_SOURCE,
+                library_formats_widget(),
+                &library_formats_actions(),
+                "organizer.formats",
+            ),
+        ];
+        for (rel_path, embedded, decl, actions, primary_contract) in specs {
+            let on_disk = crate::dazzle_scaling_widgets::load_widget(rel_path)
+                .unwrap_or_else(|e| panic!("{rel_path}: {e}"));
+            let from_str: Value = serde_json::from_str(embedded).unwrap();
+            assert_eq!(on_disk, from_str, "{rel_path} embedded bytes drifted from disk");
+            crate::dazzle_scaling_widgets::validate_widget(
+                &on_disk,
+                &decl.id,
+                actions,
+                primary_contract,
+            )
+            .unwrap_or_else(|e| panic!("{rel_path} failed strict widget validation: {e}"));
+            assert_eq!(decl.slot_children("decoration").len(), 1);
+            assert_eq!(decl.slot_children("content").len(), 1);
+            assert_eq!(decl.slot_children("status").len(), 1);
+            assert_eq!(decl.slot_children("actions").len(), actions.len());
+            for label in decl.labels() {
+                assert_eq!(
+                    forbidden_label(label),
+                    None,
+                    "{} carries forbidden label {label:?}",
+                    decl.id
+                );
+                assert_eq!(
+                    version_number(label),
+                    None,
+                    "{} carries version {label:?}",
+                    decl.id
+                );
+            }
         }
     }
 

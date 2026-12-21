@@ -1085,10 +1085,6 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                 } else {
                     crate::media_organizer::MediaCatalog::new()
                 };
-                let file_name = output_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .ok_or("Invalid output file name")?;
                 let facts = crate::media_organizer::QualityFacts {
                     size_bytes: std::fs::metadata(output_path)
                         .map_err(|e| e.to_string())?
@@ -1104,7 +1100,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                         .and_then(|a| u32::try_from(a.channels).ok()),
                     hdr: None,
                 };
-                catalog.add(file_name, tags.clone(), Some(facts))?;
+                catalog.add_path(output_path, tags.clone(), Some(facts))?;
                 catalog.save(path)?;
                 receipt["catalog_path"] = json!(path);
                 receipt["canonical_name"] = json!(format!(

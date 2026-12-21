@@ -292,6 +292,7 @@ mod platform {
         fn GetWindowTextW(w: H, buf: *mut u16, max: i32) -> i32;
         fn GetWindowRect(w: H, r: *mut Rect) -> i32;
         fn GetWindowThreadProcessId(w: H, pid: *mut u32) -> u32;
+        fn GetForegroundWindow() -> H;
         fn GetDC(w: H) -> H;
         fn ReleaseDC(w: H, dc: H) -> i32;
         fn GetSystemMetrics(i: i32) -> i32;
@@ -320,6 +321,9 @@ mod platform {
         fn LoadLibraryExW(path: *const u16, file: P, flags: u32) -> P;
         fn GetProcAddress(lib: P, name: *const u8) -> P;
         fn FreeLibrary(module: P) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> P;
+        fn QueryFullProcessImageNameW(process: P, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+        fn CloseHandle(handle: P) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -468,6 +472,58 @@ mod platform {
             EnumWindows(window_cb, (&mut list as *mut Vec<WindowInfo>) as isize);
         }
         list
+    }
+
+    /// Read the real foreground window title and owning process name.
+    pub fn active_window_info() -> Option<(String, String)> {
+        // SAFETY: Win32 window and process queries write into stack-owned UTF-16
+        // buffers and close the temporary limited-information process handle.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd == 0 {
+                return None;
+            }
+            let mut buf = [0u16; 512];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            let title = if len > 0 {
+                String::from_utf16_lossy(&buf[..len as usize])
+            } else {
+                String::new()
+            };
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            let mut process = String::new();
+            if pid != 0 {
+                let hproc = OpenProcess(0x1000, 0, pid);
+                if !hproc.is_null() {
+                    let mut img = [0u16; 520];
+                    let mut cap = img.len() as u32;
+                    if QueryFullProcessImageNameW(hproc, 0, img.as_mut_ptr(), &mut cap) != 0
+                        && cap > 0
+                    {
+                        let full =
+                            String::from_utf16_lossy(&img[..(cap as usize).min(img.len())]);
+                        if let Some(stem) = std::path::Path::new(&full)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                        {
+                            process = stem.to_owned();
+                        } else if let Some(name) = std::path::Path::new(&full)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                        {
+                            process = name.to_owned();
+                        }
+                    }
+                    CloseHandle(hproc);
+                }
+            }
+            if title.is_empty() && process.is_empty() {
+                None
+            } else {
+                Some((title, process))
+            }
+        }
     }
 
     /// Grab one virtual-screen region as top-down BGRA.
@@ -750,6 +806,23 @@ mod platform {
         get_image: unsafe extern "C" fn(P, usize, i32, i32, u32, u32, u64, i32) -> *mut XImage,
         destroy_image: unsafe extern "C" fn(*mut XImage) -> i32,
         set_error_handler: unsafe extern "C" fn(Option<unsafe extern "C" fn(P, P) -> i32>) -> P,
+        intern_atom: unsafe extern "C" fn(P, *const std::ffi::c_char, i32) -> usize,
+        get_window_property: unsafe extern "C" fn(
+            P,
+            usize,
+            usize,
+            isize,
+            isize,
+            i32,
+            usize,
+            *mut usize,
+            *mut i32,
+            *mut usize,
+            *mut usize,
+            *mut *mut u8,
+        ) -> i32,
+        get_input_focus: unsafe extern "C" fn(P, *mut usize, *mut i32) -> i32,
+        x_free: unsafe extern "C" fn(P) -> i32,
     }
 
     extern "C" fn ignore_x_error(_display: P, _event: P) -> i32 {
@@ -791,9 +864,152 @@ mod platform {
                 get_image: symbol(handle, "XGetImage")?,
                 destroy_image: symbol(handle, "XDestroyImage")?,
                 set_error_handler: symbol(handle, "XSetErrorHandler")?,
+                intern_atom: symbol(handle, "XInternAtom")?,
+                get_window_property: symbol(handle, "XGetWindowProperty")?,
+                get_input_focus: symbol(handle, "XGetInputFocus")?,
+                x_free: symbol(handle, "XFree")?,
             })
         })
         .as_ref()
+    }
+
+    unsafe fn x11_cardinal_prop(x: &XLib, display: P, win: usize, atom: usize) -> Option<usize> {
+        if atom == 0 || win <= 1 {
+            return None;
+        }
+        let mut actual_type = 0usize;
+        let mut actual_format = 0i32;
+        let mut nitems = 0usize;
+        let mut bytes_after = 0usize;
+        let mut prop: *mut u8 = std::ptr::null_mut();
+        // SAFETY: display is open, out pointers are stack locals, and prop is freed via XFree.
+        let rc = unsafe {
+            (x.get_window_property)(
+                display,
+                win,
+                atom,
+                0,
+                1,
+                0,
+                0,
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut prop,
+            )
+        };
+        if rc != 0 || prop.is_null() {
+            if !prop.is_null() {
+                // SAFETY: prop was allocated by XGetWindowProperty.
+                unsafe { (x.x_free)(prop as P) };
+            }
+            return None;
+        }
+        let val = if actual_format == 32 && nitems >= 1 {
+            // SAFETY: Xlib format 32 stores `unsigned long` (`usize`) elements.
+            Some(unsafe { *(prop as *const usize) })
+        } else {
+            None
+        };
+        // SAFETY: prop was allocated by XGetWindowProperty.
+        unsafe { (x.x_free)(prop as P) };
+        val
+    }
+
+    unsafe fn x11_text_prop(x: &XLib, display: P, win: usize, atom: usize) -> Option<String> {
+        if atom == 0 || win <= 1 {
+            return None;
+        }
+        let mut actual_type = 0usize;
+        let mut actual_format = 0i32;
+        let mut nitems = 0usize;
+        let mut bytes_after = 0usize;
+        let mut prop: *mut u8 = std::ptr::null_mut();
+        // SAFETY: display is open, out pointers are stack locals, and prop is freed via XFree.
+        let rc = unsafe {
+            (x.get_window_property)(
+                display,
+                win,
+                atom,
+                0,
+                1024,
+                0,
+                0,
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut prop,
+            )
+        };
+        if rc != 0 || prop.is_null() {
+            if !prop.is_null() {
+                // SAFETY: prop was allocated by XGetWindowProperty.
+                unsafe { (x.x_free)(prop as P) };
+            }
+            return None;
+        }
+        let text = if actual_format == 8 && nitems > 0 {
+            // SAFETY: format 8 means prop points to nitems single bytes.
+            let slice = unsafe { std::slice::from_raw_parts(prop, nitems) };
+            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+            let s = String::from_utf8_lossy(&slice[..end]).trim().to_owned();
+            (!s.is_empty()).then_some(s)
+        } else {
+            None
+        };
+        // SAFETY: prop was allocated by XGetWindowProperty.
+        unsafe { (x.x_free)(prop as P) };
+        text
+    }
+
+    /// Read the real X11 foreground window title (`_NET_WM_NAME` / `WM_NAME`)
+    /// and owning process name (`_NET_WM_PID` -> `/proc/<pid>/comm`).
+    pub fn active_window_info() -> Option<(String, String)> {
+        let x = xlib()?;
+        // SAFETY: XOpenDisplay connects to $DISPLAY (null when headless), installs
+        // the non-fatal error handler, reads EWMH/ICCCM properties, and closes display.
+        unsafe {
+            let display = (x.open_display)(std::ptr::null_mut());
+            if display.is_null() {
+                return None;
+            }
+            (x.set_error_handler)(Some(ignore_x_error));
+            let screen = (x.default_screen)(display);
+            let root = (x.root_window)(display, screen);
+            let atom_active = (x.intern_atom)(display, c"_NET_ACTIVE_WINDOW".as_ptr(), 1);
+            let mut active = x11_cardinal_prop(x, display, root, atom_active).unwrap_or(0);
+            if active <= 1 {
+                let mut focus_win = 0usize;
+                let mut revert = 0i32;
+                (x.get_input_focus)(display, &mut focus_win, &mut revert);
+                if focus_win > 1 {
+                    active = focus_win;
+                }
+            }
+            if active <= 1 {
+                (x.close_display)(display);
+                return None;
+            }
+            let atom_net_name = (x.intern_atom)(display, c"_NET_WM_NAME".as_ptr(), 1);
+            let atom_wm_name = (x.intern_atom)(display, c"WM_NAME".as_ptr(), 0);
+            let title = x11_text_prop(x, display, active, atom_net_name)
+                .or_else(|| x11_text_prop(x, display, active, atom_wm_name))
+                .unwrap_or_default();
+            let atom_pid = (x.intern_atom)(display, c"_NET_WM_PID".as_ptr(), 1);
+            let process = x11_cardinal_prop(x, display, active, atom_pid)
+                .filter(|&pid| pid > 0)
+                .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok())
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default();
+            (x.close_display)(display);
+            if title.is_empty() && process.is_empty() {
+                None
+            } else {
+                Some((title, process))
+            }
+        }
     }
 
     /// Enumerate displays through X11. XRandr is not linked, so a multi-head
@@ -1011,6 +1227,23 @@ pub fn list_cameras() -> Vec<CameraInfo> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         Vec::new()
+    }
+}
+
+/// Read the real foreground window title and owning process name, or `None`
+/// when no interactive desktop window is active.
+pub fn active_window_info() -> Option<(String, String)> {
+    #[cfg(windows)]
+    {
+        platform::active_window_info()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform::active_window_info()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
     }
 }
 

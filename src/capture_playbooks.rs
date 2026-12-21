@@ -509,6 +509,68 @@ impl Expression {
         let mut steps = 0usize;
         eval_node(&self.root, variables, &mut steps)
     }
+
+    /// Statically verify that this expression can produce a boolean trigger
+    /// condition and contains no impossible literal arithmetic or division by zero.
+    pub fn validate_condition(&self) -> Result<(), String> {
+        validate_bool_node(&self.root)
+    }
+}
+
+fn validate_value_node(node: &Node) -> Result<(), String> {
+    match node {
+        Node::Literal(_) | Node::Variable(_) | Node::Template(_) => Ok(()),
+        Node::Not(inner) => validate_bool_node(inner),
+        Node::And(l, r) | Node::Or(l, r) => {
+            validate_bool_node(l)?;
+            validate_bool_node(r)
+        }
+        Node::Compare(op, l, r) => {
+            validate_value_node(l)?;
+            validate_value_node(r)?;
+            if !matches!(op, CompareOp::Eq | CompareOp::Ne) {
+                if let (Node::Literal(lv), Node::Literal(rv)) = (l.as_ref(), r.as_ref()) {
+                    compare(*op, lv, rv).map_err(|e| e.message)?;
+                }
+            }
+            Ok(())
+        }
+        Node::Arith(op, l, r) => {
+            validate_value_node(l)?;
+            validate_value_node(r)?;
+            if matches!(op, ArithOp::Div | ArithOp::Mod) {
+                if let Node::Literal(Value::Num(n)) = r.as_ref() {
+                    if *n == 0.0 {
+                        return Err("division by zero".to_owned());
+                    }
+                }
+            }
+            if let (Node::Literal(lv), Node::Literal(rv)) = (l.as_ref(), r.as_ref()) {
+                arithmetic(*op, lv, rv).map_err(|e| e.message)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_bool_node(node: &Node) -> Result<(), String> {
+    match node {
+        Node::Literal(Value::Bool(_)) => Ok(()),
+        Node::Literal(other) => Err(format!(
+            "trigger condition evaluates to {}, expected true or false",
+            other.type_name()
+        )),
+        Node::Arith(_, _, _) => Err(
+            "trigger condition evaluates to an arithmetic value, expected true or false".to_owned(),
+        ),
+        Node::Variable(_) | Node::Template(_) => Ok(()),
+        Node::Not(inner) => validate_bool_node(inner),
+        Node::And(l, r) | Node::Or(l, r) => {
+            validate_bool_node(l)?;
+            validate_bool_node(r)
+        }
+        Node::Compare(_, _, _) => validate_value_node(node),
+    }
 }
 
 /// Evaluate without consuming the call stack, preserving short-circuit logic.

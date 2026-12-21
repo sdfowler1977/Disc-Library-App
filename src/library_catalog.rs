@@ -759,9 +759,6 @@ impl Catalog {
         let mut catalog = crate::media_organizer::MediaCatalog::new();
         for entry in self.entries.values() {
             let path = Path::new(&entry.path);
-            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
             let tags = crate::media_organizer::auto_tag(path);
             let facts = crate::media_organizer::QualityFacts {
                 size_bytes: entry.size,
@@ -771,7 +768,7 @@ impl Catalog {
                 audio_channels: tags.audio_channels,
                 hdr: tags.hdr,
             };
-            let _ = catalog.add(file_name, tags, Some(facts));
+            let _ = catalog.add_path(path, tags, Some(facts));
         }
         catalog
     }
@@ -915,6 +912,9 @@ impl Catalog {
         let mut by_digest: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut by_fingerprint: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for entry in self.entries.values() {
+            if crate::media_organizer::is_reserved_disc_structure(Path::new(&entry.path)) {
+                continue;
+            }
             if let Some(digest) = &entry.digest {
                 by_digest.entry(digest.clone()).or_default().push(entry.path.clone());
             }

@@ -114,7 +114,13 @@ struct App {
     pb_open: bool,
     pb_list: Vec<String>,
     pb_idx: usize,
+    pb_scroll: usize,
+    pb_doc: Option<crate::capture_playbooks::Playbook>,
     pb_name: String,
+    pb_title: String,
+    pb_base_actions_buf: String,
+    pb_trig_idx: usize,
+    pb_trig_name: String,
     pb_when: String,
     pb_action: String,
     pb_editing: String,
@@ -122,6 +128,9 @@ struct App {
     pb_note: String,
     /// Hotkey & macro editor state.
     hk_open: bool,
+    hk_tab: usize,
+    hk_scroll: usize,
+    hk_rule_scroll: usize,
     hk_profile: crate::hotkey_macros::Profile,
     hk_path: String,
     hk_stroke: String,
@@ -130,9 +139,18 @@ struct App {
     hk_macro_name: String,
     hk_macro_delay: String,
     hk_macro_idx: usize,
+    hk_rule_id: String,
+    hk_rule_scene: String,
+    hk_rule_kind_idx: usize,
+    hk_rule_param: String,
+    hk_rule_priority: String,
+    hk_rule_hold: String,
+    hk_rule_release: String,
     hk_editing: String,
     hk_enabled: bool,
     hk_auto_rules: bool,
+    hk_focus_policy: String,
+    hk_suppress_source: bool,
     hk_note: String,
 }
 impl App {
@@ -215,13 +233,22 @@ impl App {
             pb_open: false,
             pb_list: Vec::new(),
             pb_idx: 0,
+            pb_scroll: 0,
+            pb_doc: None,
             pb_name: "studio-rule".into(),
+            pb_title: String::new(),
+            pb_base_actions_buf: String::new(),
+            pb_trig_idx: 0,
+            pb_trig_name: String::new(),
             pb_when: "capture.running == true".into(),
             pb_action: "audio_gain track=1 gain_db=\"-3\"".into(),
             pb_editing: String::new(),
             pb_auto: true,
             pb_note: String::new(),
             hk_open: false,
+            hk_tab: 0,
+            hk_scroll: 0,
+            hk_rule_scroll: 0,
             hk_profile: crate::hotkey_macros::Profile::default(),
             hk_path: home().join("hotkey-profile.json").display().to_string(),
             hk_stroke: "control+shift+m".into(),
@@ -230,9 +257,18 @@ impl App {
             hk_macro_name: "studio-macro".into(),
             hk_macro_delay: "0".into(),
             hk_macro_idx: 0,
+            hk_rule_id: "scene-rule".into(),
+            hk_rule_scene: "Untitled".into(),
+            hk_rule_kind_idx: 0,
+            hk_rule_param: "VLC".into(),
+            hk_rule_priority: "100".into(),
+            hk_rule_hold: "500".into(),
+            hk_rule_release: "1000".into(),
             hk_editing: String::new(),
             hk_enabled: true,
             hk_auto_rules: true,
+            hk_focus_policy: "always".into(),
+            hk_suppress_source: true,
             hk_note: String::new(),
         };
         if !a.cfg.dest.is_empty() {
@@ -258,11 +294,27 @@ impl App {
             || (self.pb_open && !self.pb_editing.is_empty())
             || (self.hk_open && !self.hk_editing.is_empty())
     }
+    #[cfg(test)]
     fn dispatch_platform_hotkey(&mut self, event: &crate::hotkey_macros::KeyEvent) -> bool {
+        self.dispatch_platform_hotkey_with_focus(event, window_is_focused(self.win))
+    }
+    fn dispatch_platform_hotkey_with_focus(
+        &mut self,
+        event: &crate::hotkey_macros::KeyEvent,
+        focused: bool,
+    ) -> bool {
         if !self.hk_enabled {
             return false;
         }
-        match self.mcp.dispatch_hotkey_event(event) {
+        let allowed = match self.hk_focus_policy.as_str() {
+            "focused" => focused,
+            "unfocused" => !focused,
+            _ => true,
+        };
+        if !allowed {
+            return false;
+        }
+        match self.mcp.dispatch_hotkey_event_with_focus(event, focused) {
             Ok(result) if result["matched"] == true => {
                 let stroke = result["stroke"].as_str().unwrap_or("");
                 let ran = result["actions_run"].as_u64().unwrap_or(0);
@@ -275,6 +327,18 @@ impl App {
                 true
             }
         }
+    }
+    fn sync_platform_hotkeys(&self) {
+        let should_grab_global = self.hk_enabled
+            && self.hk_suppress_source
+            && self.hk_focus_policy != "focused";
+        let strokes: Vec<crate::hotkey_macros::KeyStroke> = self
+            .hk_profile
+            .bindings
+            .iter()
+            .map(|b| b.stroke.clone())
+            .collect();
+        let _ = sync_global_hotkeys(self.win, &strokes, should_grab_global);
     }
     fn refresh_playbooks_state(&mut self) {
         let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
@@ -298,6 +362,10 @@ impl App {
         let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
         self.hk_enabled = reg.get_bool("hotkeys.enabled").unwrap_or(true);
         self.hk_auto_rules = reg.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
+        self.hk_focus_policy = reg
+            .get_text("hotkeys.focus_policy")
+            .unwrap_or_else(|_| "always".into());
+        self.hk_suppress_source = reg.get_bool("hotkeys.suppress_from_source").unwrap_or(true);
         let configured = reg
             .get_text("hotkeys.profile_path")
             .ok()
@@ -310,12 +378,13 @@ impl App {
                 self.hk_profile = profile;
                 let _ = self
                     .mcp
-                    .load_studio_hotkey_profile(&serde_json::json!({"path": configured}));
+                    .load_studio_hotkey_profile(&serde_json::json!({"path": configured, "persist": false}));
             }
         }
         if self.hk_macro_idx >= self.hk_profile.macros.len() {
             self.hk_macro_idx = 0;
         }
+        self.sync_platform_hotkeys();
     }
     fn connect(&mut self) {
         if self.search != self.cfg.watch {
@@ -2188,6 +2257,241 @@ mod ui_tests {
         assert!(a.lib.probe_content);
         a.action("lib:formats-save").unwrap();
         assert!(!a.lib.formats_view);
+    }
+
+    #[test]
+    fn gui_lossless_playbook_editor_scrolling_scene_rules_focus_policy_and_organizer_undo() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("gui-bar27-e2e");
+
+        // Pre-seed 11 playbooks (> old .take(7) cap) including a rich multi-trigger playbook
+        // with custom heading, Markdown variable table, multiple base actions, and multiple triggers.
+        let pb_dir = data.path.join("capture-playbooks");
+        fs::create_dir_all(&pb_dir).unwrap();
+        for idx in 1..=10 {
+            fs::write(
+                pb_dir.join(format!("extra_pb_{idx:02}.md")),
+                format!(
+                    "# Extra Book {idx}\n\n```trigger\nname: step-{idx}\nwhen: capture.running == false\n```\n\n```action\naudio_mute track=1 mute=false\n```\n"
+                ),
+            )
+            .unwrap();
+        }
+        let rich_md = "\
+# Broadcast Master Plan
+
+| Variable | Value |
+| --- | --- |
+| target_scene | StageCam |
+| duck_gain | -12 |
+
+```action
+scene_new name=StageCam width=1280 height=720
+audio_mute track=2 mute=true
+```
+
+```trigger
+name: intro-cut
+when: capture.running == false
+```
+
+```action
+scene_switch scene={target_scene}
+audio_mute track=1 mute=false
+```
+
+```trigger
+name: luma-duck
+when: video.mean_luma >= 40
+```
+
+```action
+audio_gain track=1 gain_db=\"{duck_gain}\"
+audio_mute track=3 mute=true
+```
+";
+        fs::write(pb_dir.join("aa_master.md"), rich_md).unwrap();
+
+        let mut a = App::new(start(true));
+        let movies = home().join("MoviesNested");
+        fs::create_dir_all(movies.join("VIDEO_TS")).unwrap();
+        fs::create_dir_all(movies.join("BDMV").join("STREAM")).unwrap();
+        fs::create_dir_all(movies.join("SubA")).unwrap();
+        fs::create_dir_all(movies.join("SubB")).unwrap();
+        a.cfg.dest = movies.display().to_string();
+        a.edit = a.cfg.clone();
+
+        // 1. Lossless GUI playbook editor + >7 scrolling without truncation.
+        a.action("capture_page").unwrap();
+        a.action("cap_pb_open").unwrap();
+        assert_eq!(a.pb_list.len(), 11);
+        assert_eq!(a.pb_list[0], "aa_master");
+
+        let mut canvas = Canvas::new(1200, 750);
+        a.draw(&mut canvas);
+        // Scroll down to reach the last playbook (#11) beyond the visible viewport!
+        while a.hits.iter().any(|h| h.action == "pb:scroll_next") {
+            a.action("pb:scroll_next").unwrap();
+            a.draw(&mut canvas);
+        }
+        assert!(
+            a.hits.iter().any(|h| h.action == "pb:select:10"),
+            "last playbook must be reachable via scrolling"
+        );
+        while a.hits.iter().any(|h| h.action == "pb:scroll_prev") {
+            a.action("pb:scroll_prev").unwrap();
+            a.draw(&mut canvas);
+        }
+
+        // Select aa_master, navigate to trigger 2, add trigger 3, and save.
+        a.action("pb:select:0").unwrap();
+        assert_eq!(a.pb_title, "Broadcast Master Plan");
+        assert!(a.pb_base_actions_buf.contains("scene_new"));
+        assert!(a.pb_base_actions_buf.contains("audio_mute"));
+        a.action("pb:trig_next").unwrap();
+        assert_eq!(a.pb_trig_idx, 1);
+        assert_eq!(a.pb_trig_name, "luma-duck");
+        a.action("pb:trig_add").unwrap();
+        assert_eq!(a.pb_trig_idx, 2);
+        a.pb_trig_name = "outro-mute".into();
+        a.pb_when = "capture.running == false".into();
+        a.pb_action = "audio_mute track=1 mute=true".into();
+        a.action("pb:save").unwrap();
+
+        let saved_md = fs::read_to_string(pb_dir.join("aa_master.md")).unwrap();
+        let reparsed = crate::capture_playbooks::Playbook::parse(&saved_md).unwrap();
+        assert_eq!(reparsed.name, "Broadcast Master Plan");
+        assert_eq!(reparsed.variables.len(), 2);
+        assert_eq!(reparsed.base_actions.len(), 2);
+        assert_eq!(reparsed.triggers.len(), 3);
+        assert_eq!(reparsed.triggers[0].name.as_deref(), Some("intro-cut"));
+        assert_eq!(reparsed.triggers[0].actions.len(), 2);
+        assert_eq!(reparsed.triggers[1].name.as_deref(), Some("luma-duck"));
+        assert_eq!(reparsed.triggers[1].actions.len(), 2);
+        assert_eq!(reparsed.triggers[2].name.as_deref(), Some("outro-mute"));
+        assert_eq!(reparsed.triggers[2].actions.len(), 1);
+        a.action("pb:close").unwrap();
+
+        // 2. Hotkeys: >6 bindings scrolling (zero raw JSON), scene-switch rules editor, focus policy & global hotkey!
+        a.action("cap_hk_open").unwrap();
+        for idx in 1..=10 {
+            a.hk_stroke = format!("control+alt+f{idx}");
+            a.hk_op_idx = idx % 5;
+            if a.hk_op_idx == 0 {
+                a.hk_target = "Untitled".into();
+            }
+            a.action("hk:add_binding").unwrap();
+        }
+        assert_eq!(a.hk_profile.bindings.len(), 10);
+        a.draw(&mut canvas);
+        while a.hits.iter().any(|h| h.action == "hk:scroll_next") {
+            a.action("hk:scroll_next").unwrap();
+            a.draw(&mut canvas);
+        }
+        assert!(
+            a.hits.iter().any(|h| h.action == "hk:del_binding:9"),
+            "10th binding must be reachable via scrolling"
+        );
+        for binding in &a.hk_profile.bindings {
+            let formatted = App::format_hotkey_operation(&binding.operation);
+            assert!(!formatted.contains('{') && !formatted.contains("\"kind\""));
+        }
+
+        // Switch to Scene Rules tab and create + edit a rule in GUI!
+        a.action("hk:tab:rules").unwrap();
+        assert_eq!(a.hk_tab, 1);
+        a.hk_rule_id = "slides-window".into();
+        a.hk_rule_scene = "Untitled".into();
+        a.hk_rule_kind_idx = 0; // WindowTitle
+        a.hk_rule_param = "Presentation".into();
+        a.hk_rule_priority = "150".into();
+        a.hk_rule_hold = "400".into();
+        a.hk_rule_release = "900".into();
+        a.action("hk:save_rule").unwrap();
+        assert_eq!(a.hk_profile.rules.len(), 1);
+        a.action("hk:select_rule:0").unwrap();
+        assert_eq!(a.hk_rule_param, "Presentation");
+        for (w, h) in [(920, 610), (1200, 750), (1920, 1080)] {
+            let mut c = Canvas::new(w, h);
+            a.draw(&mut c);
+            let lw = (c.w as f32 / c.scale) as i32;
+            let lh = (c.h as f32 / c.scale) as i32;
+            for (i, r) in a.hits.iter().enumerate() {
+                assert!(r.x >= 3 && r.y >= 3 && r.x + r.w <= lw - 3 && r.y + r.h <= lh - 3);
+                for b in &a.hits[i + 1..] {
+                    assert!(
+                        r.x + r.w <= b.x || b.x + b.w <= r.x || r.y + r.h <= b.y || b.y + b.h <= r.y,
+                        "scene rules overlap: {} vs {}",
+                        r.action,
+                        b.action
+                    );
+                }
+            }
+        }
+        a.action("hk:save").unwrap();
+        let saved_hk = fs::read_to_string(&a.hk_path).unwrap();
+        assert!(saved_hk.contains("slides-window"));
+        assert!(saved_hk.contains("Presentation"));
+
+        // Cycle focus policy: always -> focused -> unfocused -> always, testing global hotkey & window focus gating!
+        assert_eq!(a.hk_focus_policy, "always");
+        #[cfg(target_os = "linux")]
+        {
+            // Focused policy: dispatches when focused, blocked when unfocused.
+            a.action("hk:focus_cycle").unwrap();
+            assert_eq!(a.hk_focus_policy, "focused");
+            crate::native::test_set_window_focused(false);
+            crate::native::test_global_hotkey(a.win, 0x70, true, false, true, false);
+            let mut msg = Msg::default();
+            assert!(peek_message(&mut msg));
+            assert_eq!(msg.id, 0x0312);
+            let ev = key_event_from_msg(&msg).expect("WM_HOTKEY translated");
+            assert_eq!(ev.stroke.to_string(), "control+alt+f1");
+            assert!(!a.dispatch_platform_hotkey(&ev), "focused policy must ignore unfocused hotkey");
+
+            crate::native::test_set_window_focused(true);
+            assert!(a.dispatch_platform_hotkey(&ev), "focused policy must dispatch when focused");
+
+            // Unfocused policy: blocked when focused, dispatches when unfocused.
+            a.action("hk:focus_cycle").unwrap();
+            assert_eq!(a.hk_focus_policy, "unfocused");
+            assert!(!a.dispatch_platform_hotkey(&ev), "unfocused policy must ignore focused hotkey");
+            crate::native::test_set_window_focused(false);
+            assert!(a.dispatch_platform_hotkey(&ev), "unfocused policy must dispatch when unfocused");
+
+            // Back to always: dispatches regardless of focus.
+            a.action("hk:focus_cycle").unwrap();
+            assert_eq!(a.hk_focus_policy, "always");
+            crate::native::test_set_window_focused(true);
+            assert!(a.dispatch_platform_hotkey(&ev));
+        }
+        a.action("hk:close").unwrap();
+
+        // 3. GUI Organizer Apply & Undo protecting DVD-Video/BDMV structures + recursive full-path dedup!
+        fs::write(movies.join("VIDEO_TS/VIDEO_TS.IFO"), b"DVDVIDEO-VMG\x00\x00\x00\x00").unwrap();
+        fs::write(movies.join("VIDEO_TS/VIDEO_TS.BUP"), b"DVDVIDEO-VMG\x00\x00\x00\x00").unwrap();
+        fs::write(movies.join("VIDEO_TS/VTS_01_1.VOB"), b"\x00\x00\x01\xba\x44\x00\x04\x00").unwrap();
+        fs::write(movies.join("BDMV/index.bdmv"), b"INDX0200\x00\x00\x00\x00").unwrap();
+        fs::write(movies.join("BDMV/STREAM/00000.m2ts"), b"bdmv-stream-payload").unwrap();
+        fs::write(movies.join("SubA/Stalker 1979 1080p x264.mkv"), b"\x1a\x45\xdf\xa3small").unwrap();
+        fs::write(movies.join("SubB/Stalker (1979).mkv"), b"\x1a\x45\xdf\xa3larger-copy-payload").unwrap();
+
+        a.page = Page::Library;
+        a.lib.settings = Some(Shelves::load(&movies));
+        a.action("lib:catalog").unwrap();
+        assert_eq!(a.lib.catalog_json["duplicate_groups"].as_array().unwrap().len(), 1);
+        a.action("lib:catalog-apply").unwrap();
+        assert!(movies.join("SubA/Stalker - (1979).mkv").exists());
+        assert!(movies.join("VIDEO_TS/VIDEO_TS.IFO").exists());
+        assert!(movies.join("VIDEO_TS/VIDEO_TS.BUP").exists());
+        assert!(movies.join("VIDEO_TS/VTS_01_1.VOB").exists());
+        assert!(movies.join("BDMV/index.bdmv").exists());
+        assert!(movies.join("BDMV/STREAM/00000.m2ts").exists());
+
+        // Undo names reverses the applied rename cleanly on disk!
+        a.action("lib:catalog-undo").unwrap();
+        assert!(movies.join("SubA/Stalker 1979 1080p x264.mkv").exists());
+        assert!(!movies.join("SubA/Stalker - (1979).mkv").exists());
     }
 }
 

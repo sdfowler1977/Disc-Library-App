@@ -42,6 +42,9 @@ struct State {
     shift: bool,
     alt: bool,
     super_key: bool,
+    focused: bool,
+    hidden: bool,
+    grabbed: Vec<(i32, u32)>,
     hand: H,
     arrow: H,
     current: H,
@@ -63,6 +66,7 @@ fn create(title: &str, hidden: bool, menu: bool) -> Result<(H, f32), String> {
         if s.d.is_null() {
             if hidden {
                 s.window = 1;
+                s.focused = true;
                 return Ok((1, 1.));
             }
             return Err("Open Disc Library from a Linux desktop with X11 or XWayland.".into());
@@ -86,10 +90,12 @@ fn create(title: &str, hidden: bool, menu: bool) -> Result<(H, f32), String> {
             0x080e17,
         );
         s.window = win;
+        s.hidden = hidden;
+        s.focused = true;
         s.delete = ffi::safe_XInternAtom(d, c"WM_DELETE_WINDOW".as_ptr(), 0);
         ffi::safe_XSetWMProtocols(d, win, &mut s.delete, 1);
         ffi::safe_XStoreName(d, win, cs(title).as_ptr());
-        ffi::safe_XSelectInput(d, win, 1 | 2 | 4 | 8 | 64 | 32768 | 131072);
+        ffi::safe_XSelectInput(d, win, 1 | 2 | 4 | 8 | 64 | 32768 | 131072 | 2097152);
         if menu {
             let mut hints = [0i32; 20];
             hints[0] = 16 | 32;
@@ -296,8 +302,7 @@ pub fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
                     s.ctrl = e[10] & 4 != 0;
                     s.alt = e[10] & 8 != 0;
                     s.super_key = e[10] & 64 != 0;
-                    m.id = if pressed { 0x100 } else { 0x101 };
-                    m.wp = match symbol {
+                    let vk = match symbol {
                         0xff1b => 27,
                         0xff0d | 0xff8d => 13,
                         0xff09 | 0xfe20 => 9,
@@ -312,7 +317,7 @@ pub fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
                         0xff63 => 45,
                         0xffff => 46,
                         0xff08 => 8,
-                        0xffbe..=0xffc9 => 112 + (symbol as usize - 0xffbe),
+                        0xffbe..=0xffd5 => 112 + (symbol as usize - 0xffbe),
                         0xffe1 | 0xffe2 => 16,
                         0xffe3 | 0xffe4 => 17,
                         0xffe9 | 0xffea => 18,
@@ -320,6 +325,31 @@ pub fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
                         97..=122 => symbol as usize - 32,
                         _ => symbol as usize,
                     };
+                    if e[4] as H != s.window {
+                        // Root-window XGrabKey event while unfocused: deliver as WM_HOTKEY (0x0312).
+                        if !pressed {
+                            continue;
+                        }
+                        let mut wmods = 0usize;
+                        if s.alt {
+                            wmods |= 1;
+                        }
+                        if s.ctrl {
+                            wmods |= 2;
+                        }
+                        if s.shift {
+                            wmods |= 4;
+                        }
+                        if s.super_key {
+                            wmods |= 8;
+                        }
+                        m.id = 0x0312;
+                        m.wp = vk;
+                        m.lp = (wmods | ((vk & 0xffff) << 16)) as isize;
+                        return 1;
+                    }
+                    m.id = if pressed { 0x100 } else { 0x101 };
+                    m.wp = vk;
                     if pressed
                         && !s.ctrl
                         && !s.alt
@@ -337,6 +367,14 @@ pub fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
                             ..*m
                         })
                     }
+                }
+                9 => {
+                    s.focused = true;
+                    continue;
+                }
+                10 => {
+                    s.focused = false;
+                    continue;
                 }
                 4 | 5 | 6 => {
                     if e[0] as i32 != 6 && (e[10] >> 32) as i32 != 1 {
@@ -597,7 +635,7 @@ fn vk_to_key_token(vk: usize) -> Option<String> {
         16..=18 | 91 | 92 | 160..=165 => None,
         65..=90 => Some(((vk as u8) as char).to_ascii_lowercase().to_string()),
         48..=57 => Some(((vk as u8) as char).to_string()),
-        112..=123 => Some(format!("f{}", vk - 111)),
+        112..=135 => Some(format!("f{}", vk - 111)),
         32 => Some("space".to_owned()),
         13 => Some("enter".to_owned()),
         27 => Some("escape".to_owned()),
@@ -615,6 +653,149 @@ fn vk_to_key_token(vk: usize) -> Option<String> {
         46 => Some("delete".to_owned()),
         _ => None,
     }
+}
+
+fn key_token_to_x11_keysym(token: &str) -> Option<H> {
+    let lower = token.trim().to_ascii_lowercase();
+    if lower.len() == 1 {
+        let b = lower.as_bytes()[0];
+        if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            return Some(b as H);
+        }
+    }
+    if let Some(num) = lower.strip_prefix('f').and_then(|s| s.parse::<usize>().ok()) {
+        if (1..=24).contains(&num) {
+            return Some((0xffbe + num - 1) as H);
+        }
+    }
+    match lower.as_str() {
+        "space" => Some(0x0020),
+        "enter" | "return" => Some(0xff0d),
+        "escape" | "esc" => Some(0xff1b),
+        "tab" => Some(0xff09),
+        "backspace" => Some(0xff08),
+        "home" => Some(0xff50),
+        "left" => Some(0xff51),
+        "up" => Some(0xff52),
+        "right" => Some(0xff53),
+        "down" => Some(0xff54),
+        "pageup" => Some(0xff55),
+        "pagedown" => Some(0xff56),
+        "end" => Some(0xff57),
+        "insert" => Some(0xff63),
+        "delete" => Some(0xffff),
+        _ => None,
+    }
+}
+
+/// True when `win` currently holds input focus on the X11 desktop (or in unit tests).
+pub fn window_is_focused(win: H) -> bool {
+    state(|s| {
+        if s.d.is_null() || win <= 1 || s.hidden {
+            return s.focused;
+        }
+        let mut focus_win: H = 0;
+        let mut revert = 0i32;
+        ffi::safe_XGetInputFocus(s.d, &mut focus_win, &mut revert);
+        if focus_win > 1 {
+            s.focused = focus_win == win;
+        }
+        s.focused
+    })
+}
+
+/// Synchronize OS-level X11 global key grabs (`XGrabKey` on the root window,
+/// covering CapsLock/NumLock combinations) with the active hotkey profile.
+pub fn sync_global_hotkeys(
+    _win: H,
+    strokes: &[disc_library::hotkey_macros::KeyStroke],
+    enabled: bool,
+) -> usize {
+    use disc_library::hotkey_macros::Modifier;
+    state(|s| {
+        if s.d.is_null() {
+            s.grabbed.clear();
+            return 0;
+        }
+        let d = s.d;
+        let root = ffi::safe_XDefaultRootWindow(d);
+        for (keycode, mask) in s.grabbed.drain(..) {
+            ffi::safe_ungrab_key(d, keycode, mask, root);
+        }
+        if !enabled {
+            ffi::safe_XFlush(d);
+            return 0;
+        }
+        let mut count = 0usize;
+        for stroke in strokes {
+            let Some(keysym) = key_token_to_x11_keysym(stroke.key()) else {
+                continue;
+            };
+            let keycode = ffi::safe_XKeysymToKeycode(d, keysym) as i32;
+            if keycode <= 0 {
+                continue;
+            }
+            let mut base_mods = 0u32;
+            for m in stroke.modifiers() {
+                match m {
+                    Modifier::Shift => base_mods |= 1,
+                    Modifier::Control => base_mods |= 4,
+                    Modifier::Alt => base_mods |= 8,
+                    Modifier::Super => base_mods |= 64,
+                }
+            }
+            let mut grabbed_any = false;
+            for lock_mask in [0u32, 2, 16, 18] {
+                let full_mask = base_mods | lock_mask;
+                if ffi::safe_grab_key(d, keycode, full_mask, root) {
+                    s.grabbed.push((keycode, full_mask));
+                    grabbed_any = true;
+                }
+            }
+            if grabbed_any {
+                count += 1;
+            }
+        }
+        ffi::safe_XFlush(d);
+        count
+    })
+}
+
+#[cfg(test)]
+pub fn test_set_window_focused(focused: bool) {
+    state(|s| s.focused = focused)
+}
+
+#[cfg(test)]
+pub fn test_global_hotkey(
+    hwnd: H,
+    wp: usize,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    super_key: bool,
+) {
+    let mut wmods = 0usize;
+    if alt {
+        wmods |= 1;
+    }
+    if ctrl {
+        wmods |= 2;
+    }
+    if shift {
+        wmods |= 4;
+    }
+    if super_key {
+        wmods |= 8;
+    }
+    state(|s| {
+        s.pending.push_back(Msg {
+            hwnd,
+            id: 0x0312,
+            wp,
+            lp: (wmods | ((wp & 0xffff) << 16)) as isize,
+        })
+    })
 }
 
 /// Convert a native virtual-key code and modifier mask into a hotkey engine
@@ -648,9 +829,21 @@ pub fn key_event_from_vk(
     })
 }
 
-/// Translate an X11 window message into a [`disc_library::hotkey_macros::KeyEvent`]
-/// carrying the modifiers held at the instant the event arrived.
+/// Translate an X11 window message or global hotkey message (`0x0312`) into a
+/// [`disc_library::hotkey_macros::KeyEvent`].
 pub fn key_event_from_msg(m: &Msg) -> Option<disc_library::hotkey_macros::KeyEvent> {
+    if m.id == 0x0312 {
+        let mods = (m.lp as usize) & 0xffff;
+        let vk = ((m.lp as usize) >> 16) & 0xffff;
+        return key_event_from_vk(
+            vk,
+            true,
+            mods & 2 != 0,
+            mods & 4 != 0,
+            mods & 1 != 0,
+            mods & 8 != 0,
+        );
+    }
     let pressed = match m.id {
         0x100 | 0x104 => true,
         0x101 | 0x105 => false,

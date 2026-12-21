@@ -155,13 +155,20 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         down = None
                     }
                 }
+                0x0312 => {
+                    if let Some(ref ev) = key_event_from_msg(&msg) {
+                        if a.dispatch_platform_hotkey_with_focus(ev, window_is_focused(win)) {
+                            dirty = true;
+                        }
+                    }
+                }
                 0x100 | 0x101 | 0x104 | 0x105 => {
                     let key_event = key_event_from_msg(&msg);
                     let hotkey_consumed = if let Some(ref ev) = key_event {
                         let is_chord = !ev.stroke.modifiers().is_empty()
                             || (ev.stroke.key().starts_with('f') && ev.stroke.key().len() >= 2);
                         if is_chord || !a.is_text_input_focused() {
-                            a.dispatch_platform_hotkey(ev)
+                            a.dispatch_platform_hotkey_with_focus(ev, window_is_focused(win))
                         } else {
                             false
                         }

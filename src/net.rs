@@ -327,6 +327,8 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 Some("string") => v.as_str().is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
                 Some("number") => v.is_number(),
                 Some("integer") => v.is_i64() || v.is_u64(),
+                Some("boolean") => v.is_boolean(),
+                Some("array") => v.is_array(),
                 Some("object") => v.is_object(),
                 _ => false,
             })),
