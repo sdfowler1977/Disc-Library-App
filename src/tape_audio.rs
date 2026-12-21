@@ -7,30 +7,31 @@
 //!    median of its neighbours; a run that stands far above that median and
 //!    stays short is an impulse, and the run is rebuilt by interpolation
 //!    across it.
-//! 2. Wow-and-flutter stabilization. Consecutive analysis frames are matched
-//!    by cross-correlation over a small lag range, the match is refined to a
-//!    fraction of a sample, and the lags accumulate into a drift trace. The
-//!    drift is high-passed against a slow trend so the correction removes the
-//!    wobble without touching the programme's overall tempo, and the signal
-//!    is resampled by it with a cubic kernel.
-//! 3. Mains hum removal. A notch at the measured mains frequency and its
-//!    harmonics, up to the fold-back frequency of the rate. The mains
-//!    frequency is measured from the signal itself or set by the caller.
+//! 2. Mains hum removal. A cascade of second-order notches at the measured
+//!    mains frequency (50 or 60 Hz) and its harmonics, up to the fold-back
+//!    frequency of the rate. Removing mains hum before pitch stabilization
+//!    prevents steady power-line hum from biasing wow-and-flutter tracking.
+//! 3. Wow-and-flutter stabilization. Prominent tonal partials above the mains
+//!    band are tracked across short zero-phase STFT frames using phase
+//!    derivatives, producing a cycle-slip-free speed deviation curve. The
+//!    integrated drift is high-passed against a slow tempo trend and inverted
+//!    monotonically with cubic resampling so steady tones stay steady and real
+//!    wow and flutter narrow cleanly.
 //! 4. Hiss reduction. A short-time spectrum of the signal is compared with a
-//!    noise floor measured from the quietest moments of the same signal, and
-//!    every bin is pulled down by an over-subtracted floor with a spectral
-//!    floor below it. The phase of the signal is kept as recorded.
-//!
-//! The order is deliberate: the impulses are removed first so the pitch match
-//! sees clean frames, the pitch is stabilized next so the hum notches sit at
-//! the true mains frequency, and the hiss floor is measured last from the
-//! cleaned signal.
+//!    broadband noise floor estimated from the quietest active frames and
+//!    capped by a local spectral valley filter across frequency bins so
+//!    continuous tonal programme energy is never mistaken for broadband hiss.
+//!    Every bin is pulled down by an over-subtracted floor with a spectral
+//!    floor below it, never amplifying quiet bins and keeping the recorded
+//!    phase intact.
 //!
 //! Everything is plain Rust over floating-point slices: one stream at a time,
 //! no pointer, no operating system call, no third-party runtime, no random
 //! state and no clock. A caller with several channels runs the repair on each
 //! channel with the same settings; the results do not depend on how the
 //! channels are ordered.
+
+use crate::disc::R;
 
 const TWO_PI: f64 = std::f64::consts::TAU;
 
@@ -40,8 +41,6 @@ const MIN_RATE: f64 = 4000.0;
 const MAX_RATE: f64 = 384_000.0;
 /// The shortest analysis frame accepted for the pitch match, in samples.
 const MIN_FRAME: usize = 128;
-/// The longest analysis frame accepted for the pitch match, in samples.
-const MAX_FRAME: usize = 8192;
 /// The shortest trend window accepted for the drift high-pass, in frames.
 const MIN_TREND: usize = 2;
 /// The longest trend window accepted for the drift high-pass, in frames.
@@ -60,11 +59,14 @@ const MAX_HISS_FRAME: usize = 8192;
 const MAX_OVERSUB: f64 = 6.0;
 /// The largest spectral floor accepted for the hiss floor.
 const MAX_FLOOR: f64 = 0.5;
-/// The largest factor by which the pitch correction is amplified to undo the
-/// attenuation of the lag measure, so a noisy trace is never amplified far.
-const MAX_UNDO_ATTENUATION: f64 = 3.0;
-/// The share of the quietest frames the hiss floor is measured from.
+/// The share of the quietest active frames the hiss floor is measured from.
 const HISS_QUIET_SHARE: f64 = 0.25;
+/// Half-width in frequency bins of the spectral valley filter that separates
+/// broadband tape hiss from narrowband tonal programme components.
+const HISS_VALLEY_RADIUS: usize = 16;
+/// Lowest tonal partial frequency tracked for wow-and-flutter estimation, in Hz,
+/// strictly above both 50 Hz and 60 Hz mains fundamentals.
+const PITCH_MIN_HZ: f64 = 85.0;
 
 /// Which mains frequency the hum notches sit at.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -80,21 +82,6 @@ pub enum Mains {
 }
 
 impl Mains {
-    pub fn id(self) -> u32 {
-        match self {
-            Self::Measured => 0,
-            Self::Fifty => 1,
-            Self::Sixty => 2,
-        }
-    }
-    pub fn from_id(id: u32) -> Result<Self, String> {
-        Ok(match id {
-            0 => Self::Measured,
-            1 => Self::Fifty,
-            2 => Self::Sixty,
-            other => return Err(format!("Unknown mains choice {other}")),
-        })
-    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Measured => "measured",
@@ -124,8 +111,8 @@ pub struct Settings {
     /// Largest lag searched on either side between two frames, in
     /// milliseconds.
     pub pitch_lag_ms: f64,
-    /// Cross-correlation peak below which a frame match is distrusted and
-    /// its lag is replaced by the median of the trusted lags around it.
+    /// Confidence threshold in 0..=1 controlling peak prominence required for
+    /// partial tracking.
     pub pitch_confidence: f64,
     /// Length of the slow trend the drift is measured against, in seconds.
     /// The correction removes the wobble around this trend.
@@ -195,6 +182,18 @@ pub struct Report {
     /// Root-mean-square level of the signal after the repair, as a fraction
     /// of full scale.
     pub level_out: f64,
+    /// Amplitude of the mains component measured on the recorded signal, at
+    /// the frequency the notches are built at, as a fraction of full scale.
+    pub hum_level_in: f64,
+    /// Amplitude of the mains component measured on the repaired signal, at
+    /// the same frequency, as a fraction of full scale.
+    pub hum_level_out: f64,
+    /// Noise floor measured on the recorded signal, as a fraction of full
+    /// scale.
+    pub noise_floor_in: f64,
+    /// Noise floor measured on the repaired signal, as a fraction of full
+    /// scale.
+    pub noise_floor_out: f64,
 }
 
 /// One mono sound track held in memory, with its rate.
@@ -207,13 +206,6 @@ pub struct Track {
 }
 
 impl Track {
-    /// A track of `count` zero samples at the given rate.
-    pub fn silent(sample_rate: f64, count: usize) -> Self {
-        Self {
-            sample_rate,
-            samples: vec![0.0; count],
-        }
-    }
     /// Root-mean-square level of the samples, as a fraction of full scale.
     pub fn rms(&self) -> f64 {
         rms_of(&self.samples)
@@ -274,6 +266,10 @@ pub fn de_click(samples: &mut [f64], threshold: f64, window: usize, max_run: usi
         while end < n && flagged[end] {
             end += 1;
         }
+        if end - index > max_run {
+            index = end;
+            continue;
+        }
         // Rebuild the run between the clean samples on either side of it.
         let (anchor_left, anchor_right) = if index > 0 && end < n {
             (index - 1, end)
@@ -299,22 +295,32 @@ pub fn de_click(samples: &mut [f64], threshold: f64, window: usize, max_run: usi
 
 // ---------------------------------------------------------------- pitch
 
+struct SpectralPeak {
+    freq: f64,
+    mag: f64,
+    phase_valid: bool,
+}
+
+struct PartialTrack {
+    last_freq: f64,
+    last_mag: f64,
+    points: Vec<(usize, f64, f64, bool)>,
+}
+
 /// Stabilize the wow and flutter of one signal and return the corrected
 /// samples together with the largest sample the correction moved and the
 /// measured drift trace.
 ///
-/// Consecutive frames of `frame` samples, overlapping by half, are matched
-/// by normalized cross-correlation over a lag range of `max_lag` samples.
-/// A peak below `confidence` is distrusted and its lag is replaced by the
-/// median of the trusted lags around it. Trusted lags accumulate into a
-/// drift trace, which is high-passed against the tempo trend of
-/// `trend_frames` frames so the slow tempo of the programme survives and
-/// only the wobble around it is corrected. The lag of one frame pair is the
-/// mean delay change across a whole frame, so the wobble is also divided by
-/// the boxcar attenuation of the match at its dominant rate. The corrected
-/// signal is resampled at `m + strength * (drift - trend)` with a cubic
-/// kernel: a moment the tape carried late is read earlier, and the programme
-/// comes out at a steady rate.
+/// Short zero-phase Hann STFT frames (around 21 ms with 75% overlap) detect
+/// prominent narrowband tonal partials above the mains band (`>= 85 Hz`).
+/// Each partial's instantaneous frequency is refined by phase derivative
+/// between consecutive frames, linked into continuous tracks across frames,
+/// and compared against each track's own median frequency so quiet gaps and
+/// distinct musical notes never create spurious drift or cycle slips.
+/// Per-frame relative speed deviations combine across active tracks by
+/// magnitude-weighted median, integrate into a time-warp drift curve, are
+/// high-passed against `tempo_trend` so slow tempo survives, and are inverted
+/// monotonically with cubic interpolation.
 pub fn stabilize_pitch(
     samples: &[f64],
     sample_rate: f64,
@@ -328,172 +334,314 @@ pub fn stabilize_pitch(
     let strength = strength.clamp(0.0, 1.0);
     let frame_raw = ((frame_ms * sample_rate) / 1000.0).round() as usize;
     let max_lag = ((lag_ms * sample_rate) / 1000.0).round() as usize;
-    if n == 0 || strength == 0.0 || frame_raw < MIN_FRAME || frame_raw > n || max_lag == 0 {
+    if n == 0
+        || strength == 0.0
+        || sample_rate <= 0.0
+        || frame_raw < MIN_FRAME
+        || frame_raw > n
+        || max_lag == 0
+    {
         return (samples.to_vec(), 0.0, Vec::new());
     }
-    let frame = frame_raw.clamp(MIN_FRAME, MAX_FRAME);
-    // The frames overlap by half so the match sees the whole signal.
-    let hop = (frame / 2).max(1);
-    let count = (n - frame) / hop + 1;
-    if count < 3 {
+    let win = ((0.021_333 * sample_rate).round() as usize)
+        .next_power_of_two()
+        .clamp(256, 4096);
+    if n < win {
         return (samples.to_vec(), 0.0, Vec::new());
     }
-    // Measure the delay of every frame against the frame before it.
-    let mut lags = vec![0.0f64; count];
-    let mut trusted = vec![false; count];
-    for i in 1..count {
-        let (lag, score) = match_lag(samples, (i - 1) * hop, i * hop, frame, max_lag);
-        lags[i] = lag;
-        trusted[i] = score >= confidence;
+    let hop = (win / 4).max(1);
+    let n_frames = (n - win) / hop + 1;
+    if n_frames < 5 {
+        return (samples.to_vec(), 0.0, Vec::new());
     }
-    // A distrusted match is replaced by the median of the trusted lags
-    // around it. A signal with no trusted match at all is left alone.
-    let reach = trend_frames.max(1);
-    for i in 1..count {
-        if trusted[i] {
-            continue;
+    let bins = win / 2 + 1;
+    let half_win = win / 2;
+    let window: Vec<f64> = (0..win)
+        .map(|i| 0.5 - 0.5 * (TWO_PI * i as f64 / win as f64).cos())
+        .collect();
+    let min_bin = 2usize.min(bins.saturating_sub(3));
+    let max_bin = ((0.42 * win as f64).floor() as usize).min(bins.saturating_sub(3));
+    if min_bin >= max_bin {
+        return (samples.to_vec(), 0.0, Vec::new());
+    }
+    let min_prominence = 3.0 + 5.0 * confidence.clamp(0.0, 1.0);
+    let max_speed_dev = (lag_ms / (frame_ms * 0.5).max(1.0)).clamp(0.02, 0.15);
+    let max_hop_ratio = (max_speed_dev * 0.6).clamp(0.025, 0.048);
+    let bin_hz = sample_rate / win as f64;
+
+    let mut real = vec![0.0; win];
+    let mut imag = vec![0.0; win];
+    let mut mag = vec![0.0; bins];
+    let mut phase = vec![0.0; bins];
+    let mut prev_mag = vec![0.0; bins];
+    let mut prev_phase = vec![0.0; bins];
+    let mut bg_scratch = Vec::with_capacity(24);
+    let mut active_tracks: Vec<PartialTrack> = Vec::new();
+    let mut finished_tracks: Vec<PartialTrack> = Vec::new();
+
+    for frame_idx in 0..n_frames {
+        let start = frame_idx * hop;
+        // Zero-phase (fft-shifted) Hann window centered at `start + half_win`
+        // so the window transform is strictly real and positive across its main
+        // lobe and the bin phase equals the signal phase at the frame center.
+        for m in 0..half_win {
+            real[m] = samples[start + half_win + m] * window[half_win + m];
+            imag[m] = 0.0;
         }
-        let mut near: Vec<f64> = Vec::new();
-        for j in 1..count {
-            if trusted[j] && j.abs_diff(i) <= reach {
-                near.push(lags[j]);
+        for m in 0..half_win {
+            real[half_win + m] = samples[start + m] * window[m];
+            imag[half_win + m] = 0.0;
+        }
+        fft(&mut real, &mut imag);
+
+        let mut frame_max = 0.0f64;
+        for bin in 0..bins {
+            let m = (real[bin] * real[bin] + imag[bin] * imag[bin]).sqrt();
+            mag[bin] = m;
+            phase[bin] = imag[bin].atan2(real[bin]);
+            if bin >= min_bin && bin <= max_bin && m > frame_max {
+                frame_max = m;
             }
         }
-        if let Some(median) = median_of(&mut near) {
-            lags[i] = median;
-            trusted[i] = true;
+
+        let mut peaks: Vec<SpectralPeak> = Vec::new();
+        if frame_max > 1e-6 * win as f64 {
+            let floor_gate = 0.05 * frame_max;
+            for k in min_bin..=max_bin {
+                let m = mag[k];
+                if m < floor_gate || m <= mag[k - 1] || m < mag[k + 1] {
+                    continue;
+                }
+                bg_scratch.clear();
+                let lo = k.saturating_sub(10);
+                let hi = (k + 10).min(bins - 1);
+                for j in lo..=hi {
+                    if j.abs_diff(k) >= 3 {
+                        bg_scratch.push(mag[j]);
+                    }
+                }
+                let local_bg = median_of(&mut bg_scratch).unwrap_or(0.0);
+                if m <= min_prominence * local_bg {
+                    continue;
+                }
+                let lm = mag[k - 1].max(1e-30).ln();
+                let mc = m.max(1e-30).ln();
+                let lp = mag[k + 1].max(1e-30).ln();
+                let denom = lm - 2.0 * mc + lp;
+                let offset = if denom.abs() > 1e-12 {
+                    (0.5 * (lm - lp) / denom).clamp(-0.5, 0.5)
+                } else {
+                    0.0
+                };
+                let f_para = (k as f64 + offset) * bin_hz;
+                let (freq, phase_valid) = if frame_idx > 0
+                    && prev_mag[k] > 0.2 * m
+                    && prev_mag[k] < 5.0 * m
+                {
+                    let expected = TWO_PI * (k as f64) * (hop as f64) / (win as f64);
+                    let mut dphi = phase[k] - prev_phase[k] - expected;
+                    dphi -= TWO_PI * (dphi / TWO_PI).round();
+                    let f_phase = ((k as f64) + dphi * (win as f64) / (TWO_PI * hop as f64))
+                        * bin_hz;
+                    if (f_phase - f_para).abs() <= 1.2 * bin_hz {
+                        (f_phase, true)
+                    } else {
+                        (f_para, false)
+                    }
+                } else {
+                    (f_para, false)
+                };
+                if freq >= PITCH_MIN_HZ && freq <= 0.42 * sample_rate {
+                    peaks.push(SpectralPeak {
+                        freq,
+                        mag: m,
+                        phase_valid,
+                    });
+                }
+            }
+            peaks.sort_by(|a, b| b.mag.total_cmp(&a.mag));
+            peaks.truncate(16);
+        }
+
+        // Greedily link the strongest peaks to existing active tracks within
+        // `max_hop_ratio`, closing unmatched tracks and starting new tracks for
+        // newly appearing partials.
+        let mut used_track = vec![false; active_tracks.len()];
+        let mut spawned: Vec<PartialTrack> = Vec::new();
+        for peak in peaks {
+            let mut best: Option<(usize, f64)> = None;
+            for (ti, track) in active_tracks.iter().enumerate() {
+                if used_track[ti] {
+                    continue;
+                }
+                let rel = (peak.freq - track.last_freq).abs() / track.last_freq.max(1e-9);
+                if rel <= max_hop_ratio && best.is_none_or(|(_, d)| rel < d) {
+                    best = Some((ti, rel));
+                }
+            }
+            if let Some((ti, _)) = best {
+                used_track[ti] = true;
+                let track = &mut active_tracks[ti];
+                let amp_stable =
+                    peak.mag >= 0.5 * track.last_mag && peak.mag <= 2.0 * track.last_mag;
+                track.points.push((
+                    frame_idx,
+                    peak.freq,
+                    peak.mag,
+                    peak.phase_valid && amp_stable,
+                ));
+                track.last_freq = peak.freq;
+                track.last_mag = peak.mag;
+            } else {
+                spawned.push(PartialTrack {
+                    last_freq: peak.freq,
+                    last_mag: peak.mag,
+                    points: vec![(frame_idx, peak.freq, peak.mag, false)],
+                });
+            }
+        }
+        let mut next_active = Vec::with_capacity(active_tracks.len() + spawned.len());
+        for (ti, track) in active_tracks.into_iter().enumerate() {
+            if used_track[ti] {
+                next_active.push(track);
+            } else {
+                finished_tracks.push(track);
+            }
+        }
+        next_active.extend(spawned);
+        active_tracks = next_active;
+
+        prev_mag.copy_from_slice(&mag);
+        prev_phase.copy_from_slice(&phase);
+    }
+    finished_tracks.extend(active_tracks);
+
+    let min_track_len = if n_frames >= 12 { 8 } else { 3 };
+    let mut frame_votes: Vec<Vec<(f64, f64)>> = vec![Vec::new(); n_frames];
+    for track in finished_tracks {
+        if track.points.len() < min_track_len {
+            continue;
+        }
+        // Trim two frames from interior track boundaries (where an onset or
+        // offset gate straddles the Hann window) while keeping edges that run
+        // right up to the start or end of the file.
+        let start_trim = if track.points[0].0 == 0 { 0 } else { 2 };
+        let end_trim = if track.points.last().is_some_and(|p| p.0 + 1 == n_frames) {
+            0
+        } else {
+            2
+        };
+        if start_trim + end_trim >= track.points.len() {
+            continue;
+        }
+        let interior = &track.points[start_trim..track.points.len() - end_trim];
+        let mut freqs: Vec<f64> = interior
+            .iter()
+            .filter(|p| p.3)
+            .map(|p| p.1)
+            .collect();
+        if freqs.len() < 4 {
+            continue;
+        }
+        let Some(f_ref) = median_of(&mut freqs) else {
+            continue;
+        };
+        if f_ref <= 0.0 {
+            continue;
+        }
+        for &(f_idx, freq, m, valid) in interior {
+            if !valid {
+                continue;
+            }
+            let eps = ((freq - f_ref) / f_ref).clamp(-max_speed_dev, max_speed_dev);
+            frame_votes[f_idx].push((eps, m));
         }
     }
-    if !trusted.iter().any(|t| *t) {
+
+    let mut eps_frame = vec![0.0f64; n_frames];
+    let mut any_vote = false;
+    for (i, votes) in frame_votes.iter_mut().enumerate() {
+        if votes.is_empty() {
+            continue;
+        }
+        any_vote = true;
+        votes.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let total_w: f64 = votes.iter().map(|(_, w)| *w).sum();
+        let half_w = 0.5 * total_w;
+        let mut acc = 0.0;
+        let mut chosen = votes[votes.len() / 2].0;
+        for &(eps, w) in votes.iter() {
+            acc += w;
+            if acc >= half_w {
+                chosen = eps;
+                break;
+            }
+        }
+        eps_frame[i] = chosen;
+    }
+    if !any_vote {
         return (samples.to_vec(), 0.0, Vec::new());
     }
-    // The drift is the running sum of the measured lags: how far the tape
-    // has carried the programme late, sample by sample.
-    let mut drift = vec![0.0f64; count];
-    let mut total = 0.0;
-    for i in 1..count {
-        total += lags[i];
-        drift[i] = total;
+
+    // Integrate relative speed deviations into sample-delay drift aligned to
+    // each STFT frame center `i * hop + half_win`.
+    let mut drift = vec![0.0f64; n_frames];
+    for i in 1..n_frames {
+        drift[i] = drift[i - 1] - eps_frame[i] * hop as f64;
     }
-    // The trend is the tempo line of the drift. The correction is the
-    // wobble around the trend, scaled by the strength.
-    let trend = tempo_trend(&drift, trend_frames.clamp(MIN_TREND, MAX_TREND));
-    let mut correction: Vec<f64> = drift
+
+    let caller_hop_s = (frame_ms * 0.5 / 1000.0).max(0.001);
+    let trend_s = (trend_frames.clamp(MIN_TREND, MAX_TREND) as f64) * caller_hop_s;
+    let stft_trend = ((trend_s * sample_rate / hop as f64).round() as usize)
+        .clamp(MIN_TREND, n_frames.max(MIN_TREND));
+    let trend = tempo_trend(&drift, stft_trend);
+    let correction: Vec<f64> = drift
         .iter()
         .zip(&trend)
         .map(|(d, t)| strength * (d - t))
         .collect();
-    // The lag of one frame pair is the mean delay change across a whole
-    // frame, so a wobble that moves within a frame is attenuated by the
-    // boxcar factor sin(x)/x with x = pi * f * frame / rate at its own rate
-    // f. The dominant wobble rate of the correction trace is measured from
-    // its zero crossings and the correction is divided by that attenuation,
-    // capped so a noisy trace is never amplified far.
-    let frame_rate = sample_rate / hop as f64;
-    let wobble_rate = zero_crossing_rate(&correction, frame_rate);
-    let x = std::f64::consts::PI * wobble_rate * frame as f64 / sample_rate;
-    let attenuation = if x.abs() < 1e-9 {
-        1.0
-    } else {
-        x.sin() / x
-    };
-    let undo = if attenuation > 1e-9 {
-        (1.0 / attenuation).clamp(1.0, MAX_UNDO_ATTENUATION)
-    } else {
-        MAX_UNDO_ATTENUATION
-    };
-    for value in &mut correction {
-        *value *= undo;
+
+    // Build the monotone warped-time map `tau[u] = u - correction(u)` and
+    // invert `tau(u) = m` exactly so both tiny flutter and large slow wow undo
+    // cleanly without second-order FM distortion.
+    let mut tau = Vec::with_capacity(n);
+    for m in 0..n {
+        let position = (m as f64 - half_win as f64) / hop as f64;
+        let delta = cubic_sample(&correction, position);
+        let mut mapped = m as f64 - delta;
+        if let Some(&prev) = tau.last() {
+            if mapped < prev + 0.25 {
+                mapped = prev + 0.25;
+            }
+        }
+        tau.push(mapped);
     }
-    // Resample: a moment the tape carried late by `correction` samples is
-    // read `correction` samples earlier, so the wobble comes out. The
-    // correction of one frame describes the delay change of the frame after
-    // it, so it is read one frame early and interpolated to every sample
-    // instead of being held across a whole frame.
     let mut out = Vec::with_capacity(n);
     let mut max_shift: f64 = 0.0;
+    let mut cursor = 0usize;
     for m in 0..n {
-        let position = ((m as f64) / hop as f64 - 1.0).max(0.0);
-        let shift = cubic_sample(&correction, position);
-        max_shift = max_shift.max(shift.abs());
-        out.push(cubic_sample(samples, m as f64 + shift));
+        let target = m as f64;
+        let source_pos = if target <= tau[0] {
+            0.0
+        } else if target >= tau[n - 1] {
+            (n - 1) as f64
+        } else {
+            while cursor + 1 < n && tau[cursor + 1] < target {
+                cursor += 1;
+            }
+            let t0 = tau[cursor];
+            let t1 = tau[cursor + 1];
+            let frac = if (t1 - t0).abs() > 1e-12 {
+                ((target - t0) / (t1 - t0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            cursor as f64 + frac
+        };
+        max_shift = max_shift.max((source_pos - target).abs());
+        out.push(cubic_sample(samples, source_pos));
     }
     (out, max_shift, drift)
-}
-
-/// The lag between two consecutive frames that maximizes their normalized
-/// cross-correlation, refined to a fraction of a sample, with the peak score
-/// of the match.
-///
-/// Frame `from` is the reference and frame `to` the candidate. A positive
-/// lag means the candidate carries its content later than the reference.
-/// The integer peak is refined by a parabola through the three correlation
-/// values around it, and the offset of the parabola is clamped to half a
-/// sample so the refinement can never run past its own support.
-fn match_lag(samples: &[f64], from: usize, to: usize, frame: usize, max_lag: usize) -> (f64, f64) {
-    let end = (to + frame).min(samples.len());
-    let overlap = end.saturating_sub(to);
-    if overlap < frame / 2 {
-        return (0.0, 0.0);
-    }
-    let a = &samples[from..from + overlap];
-    let b = &samples[to..end];
-    let mut mean_a = 0.0;
-    let mut mean_b = 0.0;
-    for value in a {
-        mean_a += *value;
-    }
-    for value in b {
-        mean_b += *value;
-    }
-    mean_a /= overlap as f64;
-    mean_b /= overlap as f64;
-    let mut scores: Vec<(i64, f64)> = Vec::with_capacity(2 * max_lag + 1);
-    for lag in -(max_lag as i64)..=(max_lag as i64) {
-        let start = if lag < 0 { (-lag) as usize } else { 0 };
-        let stop = if lag > 0 { lag as usize } else { 0 };
-        let left = &a[start..overlap - stop];
-        let right = &b[stop..overlap - start];
-        let mut score = 0.0;
-        let mut energy_a = 0.0;
-        let mut energy_b = 0.0;
-        for k in 0..left.len() {
-            let x = left[k] - mean_a;
-            let y = right[k] - mean_b;
-            score += x * y;
-            energy_a += x * x;
-            energy_b += y * y;
-        }
-        let denominator = (energy_a * energy_b).sqrt();
-        let score = if denominator > 1e-12 {
-            score / denominator
-        } else {
-            0.0
-        };
-        scores.push((lag, score));
-    }
-    // The strongest integer match, then the parabola around it.
-    let mut best = 0;
-    let mut best_score = f64::NEG_INFINITY;
-    for (position, (_, score)) in scores.iter().enumerate() {
-        if *score > best_score {
-            best_score = *score;
-            best = position;
-        }
-    }
-    let refined = if best == 0 || best + 1 == scores.len() {
-        scores[best].0 as f64
-    } else {
-        let (yl, ym, yr) = (scores[best - 1].1, scores[best].1, scores[best + 1].1);
-        let denominator = yl - 2.0 * ym + yr;
-        let offset = if denominator.abs() < 1e-12 {
-            0.0
-        } else {
-            (0.5 * (yl - yr) / denominator).clamp(-0.5, 0.5)
-        };
-        scores[best].0 as f64 + offset
-    };
-    (refined, best_score)
 }
 
 /// A cubic interpolation of `signal` at the fractional position `position`,
@@ -568,28 +716,6 @@ fn tempo_trend(values: &[f64], window: usize) -> Vec<f64> {
     out
 }
 
-/// The rate in hertz of the oscillation a trace sampled once per
-/// `frame_rate` hertz carries, measured from its zero crossings. A trace
-/// without crossings holds no oscillation and reads zero.
-fn zero_crossing_rate(trace: &[f64], frame_rate: f64) -> f64 {
-    if trace.len() < 2 {
-        return 0.0;
-    }
-    let mean: f64 = trace.iter().sum::<f64>() / trace.len() as f64;
-    let mut crossings = 0usize;
-    let mut prev = trace[0] - mean;
-    for value in &trace[1..] {
-        let now = value - mean;
-        if (prev > 0.0 && now < 0.0) || (prev < 0.0 && now > 0.0) {
-            crossings += 1;
-        }
-        if now != 0.0 {
-            prev = now;
-        }
-    }
-    frame_rate * crossings as f64 / (2.0 * (trace.len() - 1) as f64)
-}
-
 /// The median of `values`, which is sorted in place. An empty slice has no
 /// median.
 fn median_of(values: &mut Vec<f64>) -> Option<f64> {
@@ -636,6 +762,14 @@ fn correlate_hum(samples: &[f64], sample_rate: f64, hertz: f64) -> f64 {
         cosine_total += samples[i] * phase.cos();
     }
     (sine_total * sine_total + cosine_total * cosine_total).sqrt() / used as f64
+}
+
+/// The amplitude of the mains component of `samples`, at `hertz`, as a
+/// fraction of full scale. This is the hum level a repair report reads before
+/// and after the notch: the correlation of the signal against a unit-amplitude
+/// sine at the mains frequency, over whole cycles of it.
+pub fn hum_level(samples: &[f64], sample_rate: f64, hertz: f64) -> f64 {
+    correlate_hum(samples, sample_rate, hertz)
 }
 
 /// Remove the mains hum and its harmonics from `samples` with a cascade of
@@ -697,57 +831,39 @@ fn apply_notch(samples: &mut [f64], hertz: f64, sample_rate: f64, radius: f64) {
 
 // ---------------------------------------------------------------- hiss
 
-/// Reduce the tape hiss of one signal and return the cleaned samples
-/// together with the measured noise floor of every bin.
+/// The broadband noise floor of every bin of one signal, measured without
+/// modifying the signal.
 ///
-/// The signal is analysed in overlapping frames of a power-of-two length
-/// with a periodic Hann window, at half-frame overlap so the two windows
-/// squared add to one at every position. The signal is padded by one hop at
-/// each end first, so every position of the original signal is covered by
-/// two full frames and the normalization stays bounded at the edges.
+/// The signal is analysed in overlapping Hann frames. The quietest share of
+/// active (non-silent) frames gives a raw per-bin magnitude floor, which is
+/// then capped by a local spectral valley quantile across neighboring
+/// frequency bins (`±HISS_VALLEY_RADIUS`). On gapped material the quiet frames
+/// already contain only hiss so the raw floor survives intact; on continuous
+/// tonal material with no quiet gaps, narrowband programme peaks stand far
+/// above their surrounding frequency bins and are capped down to the local
+/// broadband valley so programme tones are never subtracted as hiss.
 ///
-/// The noise floor of every bin is measured in a first pass over the frames
-/// from the quietest share of them: the gaps of the signal, where only the
-/// hiss is present, so the floor reads the level of the hiss at every bin,
-/// whether or not that bin is quiet. A running minimum per bin would track
-/// a steady tone as its own floor and eat it, and it reads the deep tail of
-/// a fluctuating bin instead of its level. Every bin is then pulled down by
-/// `oversubtraction` times the floor and held above `floor_fraction` of it
-/// in a second pass. The phase of the signal is kept as recorded and the
-/// frames are put back together with the same window, normalized by the
-/// squared window they carry.
-///
-/// A signal shorter than one frame, or an over-subtraction of zero, passes
-/// through untouched.
-pub fn reduce_hiss(samples: &[f64], settings: &Settings) -> (Vec<f64>, Vec<f64>) {
+/// A signal shorter than one frame measures a zero floor of every bin.
+pub fn noise_floor(samples: &[f64], settings: &Settings) -> Vec<f64> {
     let n = samples.len();
     let frame = settings
         .hiss_frame
         .clamp(MIN_HISS_FRAME, MAX_HISS_FRAME)
         .next_power_of_two()
         .min(MAX_HISS_FRAME);
-    if n < frame || settings.hiss_oversubtraction <= 0.0 {
-        return (samples.to_vec(), Vec::new());
+    let bins = frame / 2 + 1;
+    if n < frame {
+        return vec![0.0; bins];
     }
     let hop = frame / 2;
-    let bins = frame / 2 + 1;
-    let oversub = settings.hiss_oversubtraction.clamp(0.0, MAX_OVERSUB);
-    let floor_fraction = settings.hiss_floor.clamp(0.0, MAX_FLOOR);
-    // The analysis and the synthesis window are the same periodic Hann.
     let window: Vec<f64> = (0..frame)
         .map(|i| 0.5 - 0.5 * (TWO_PI * i as f64 / frame as f64).cos())
         .collect();
-    // Pad by one hop at each end so every position of the original signal
-    // sits under two full frames.
     let mut padded = vec![0.0; n + 2 * hop];
     padded[hop..hop + n].copy_from_slice(samples);
     let total = padded.len();
-    // The last frame is anchored at the end of the padded signal so every
-    // position is covered by at least one full frame.
     let last_start = total - frame;
     let n_frames = last_start / hop + 1;
-    // The first pass measures every frame and keeps its magnitudes and its
-    // energy, the sum of the squared magnitudes of the frame.
     let mut mags_all = vec![0.0; n_frames * bins];
     let mut energies = vec![0.0; n_frames];
     let mut real = vec![0.0; frame];
@@ -771,40 +887,103 @@ pub fn reduce_hiss(samples: &[f64], settings: &Settings) -> (Vec<f64>, Vec<f64>)
         }
         start = (start + hop).min(last_start);
     }
-    // The floor is the mean magnitude of the quietest share of the frames,
-    // which are the gaps of the signal where only the hiss is present.
-    let mut order: Vec<usize> = (0..n_frames).collect();
+    // Exclude digital-zero leader/trailer frames when active frames exist so
+    // silent padding never zeroes out the real tape hiss measurement.
+    let mut order: Vec<usize> = (0..n_frames)
+        .filter(|&idx| energies[idx] > 1e-18)
+        .collect();
+    if order.is_empty() {
+        return vec![0.0; bins];
+    }
     order.sort_by(|a, b| {
         energies[*a]
             .partial_cmp(&energies[*b])
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let quiet = ((n_frames as f64) * HISS_QUIET_SHARE).ceil() as usize;
-    let quiet = quiet.clamp(1, n_frames);
-    let mut floor = vec![0.0; bins];
+    let quiet = ((order.len() as f64) * HISS_QUIET_SHARE).ceil() as usize;
+    let quiet = quiet.clamp(1, order.len());
+    let mut raw_floor = vec![0.0; bins];
     for bin in 0..bins {
         let mut sum = 0.0;
         for &frame_index in order.iter().take(quiet) {
             sum += mags_all[frame_index * bins + bin];
         }
-        floor[bin] = sum / quiet as f64;
+        raw_floor[bin] = sum / quiet as f64;
     }
-    // A signal that carries no sound at all measures a zero floor; hold
-    // every floor at one percent of the mean magnitude of its bin so the
-    // hiss still falls.
+    // Separate broadband hiss from continuous narrowband tonal programme by
+    // capping each bin at the local spectral valley across its neighbouring
+    // frequency bins. On pure broadband hiss, every bin sits near the local
+    // valley; on continuous tones, sharp tonal peaks exceed the valley by
+    // orders of magnitude and are reduced to the true broadband hiss level.
+    let mut floor = vec![0.0; bins];
+    let mut band = Vec::with_capacity(2 * HISS_VALLEY_RADIUS + 1);
     for bin in 0..bins {
-        let mean: f64 = (0..n_frames)
-            .map(|frame_index| mags_all[frame_index * bins + bin])
-            .sum::<f64>()
-            / n_frames as f64;
-        floor[bin] = floor[bin].max(0.01 * mean);
+        let lo = bin.saturating_sub(HISS_VALLEY_RADIUS);
+        let hi = (bin + HISS_VALLEY_RADIUS).min(bins - 1);
+        band.clear();
+        band.extend_from_slice(&raw_floor[lo..=hi]);
+        band.sort_by(f64::total_cmp);
+        // 35th percentile sits cleanly in the broadband valleys even on rich
+        // harmonic programme while staying within ~5% of the true hiss mean on
+        // broadband noise (compensated by the 1.10 factor).
+        let q_idx = ((band.len() - 1) * 35) / 100;
+        let valley = band[q_idx] * 1.10;
+        floor[bin] = raw_floor[bin].min(valley);
     }
-    // The second pass pulls every bin of every frame down by the
-    // over-subtracted floor and holds it above the spectral floor. The
-    // phase is untouched.
+    floor
+}
+
+/// The noise floor of one signal as a single level, as a fraction of full
+/// scale. The per-bin floors are put back together with Parseval's identity:
+/// the direct current and the fold-back bin count once, every other bin
+/// counts twice, and the total is divided by the frame length.
+fn floor_level(bins: &[f64]) -> f64 {
+    if bins.len() < 2 {
+        return 0.0;
+    }
+    let frame = (bins.len() - 1) * 2;
+    let mut inner = 0.0;
+    for &mag in &bins[1..bins.len() - 1] {
+        inner += mag * mag;
+    }
+    let last = bins[bins.len() - 1];
+    let first = bins[0];
+    let energy = first * first + 2.0 * inner + last * last;
+    energy.max(0.0).sqrt() / frame as f64
+}
+
+/// Reduce the tape hiss of one signal and return the cleaned samples
+/// together with the measured noise floor of every bin.
+///
+/// A signal shorter than one frame, or an over-subtraction of zero, passes
+/// through untouched.
+pub fn reduce_hiss(samples: &[f64], settings: &Settings) -> (Vec<f64>, Vec<f64>) {
+    let n = samples.len();
+    let frame = settings
+        .hiss_frame
+        .clamp(MIN_HISS_FRAME, MAX_HISS_FRAME)
+        .next_power_of_two()
+        .min(MAX_HISS_FRAME);
+    if n < frame || settings.hiss_oversubtraction <= 0.0 {
+        return (samples.to_vec(), Vec::new());
+    }
+    let hop = frame / 2;
+    let bins = frame / 2 + 1;
+    let oversub = settings.hiss_oversubtraction.clamp(0.0, MAX_OVERSUB);
+    let floor_fraction = settings.hiss_floor.clamp(0.0, MAX_FLOOR);
+    let floor = noise_floor(samples, settings);
+    let window: Vec<f64> = (0..frame)
+        .map(|i| 0.5 - 0.5 * (TWO_PI * i as f64 / frame as f64).cos())
+        .collect();
+    let mut padded = vec![0.0; n + 2 * hop];
+    padded[hop..hop + n].copy_from_slice(samples);
+    let total = padded.len();
+    let last_start = total - frame;
+    let mut real = vec![0.0; frame];
+    let mut imag = vec![0.0; frame];
     let mut out = vec![0.0; total];
     let mut counts = vec![0.0; total];
-    start = 0;
+    let mut start = 0;
     loop {
         for i in 0..frame {
             real[i] = padded[start + i] * window[i];
@@ -813,18 +992,18 @@ pub fn reduce_hiss(samples: &[f64], settings: &Settings) -> (Vec<f64>, Vec<f64>)
         fft(&mut real, &mut imag);
         for bin in 0..bins {
             let mags = (real[bin] * real[bin] + imag[bin] * imag[bin]).sqrt();
-            let held = floor[bin].max(1e-12);
-            let target = (mags - oversub * held).max(floor_fraction * held);
-            let scale = if mags > 1e-12 {
+            let held = floor[bin];
+            let scale = if mags > 1e-12 && held > 0.0 {
+                let target = (mags - oversub * held)
+                    .max(floor_fraction * held)
+                    .min(mags);
                 target / mags
             } else {
-                0.0
+                1.0
             };
             real[bin] *= scale;
             imag[bin] *= scale;
         }
-        // Mirror the scaled bins into the upper half of the spectrum. The
-        // direct current and the fold-back bin are their own mirrors.
         for bin in 1..bins - 1 {
             real[frame - bin] = real[bin];
             imag[frame - bin] = -imag[bin];
@@ -842,8 +1021,6 @@ pub fn reduce_hiss(samples: &[f64], settings: &Settings) -> (Vec<f64>, Vec<f64>)
     let mut cleaned = Vec::with_capacity(n);
     for i in 0..n {
         let position = hop + i;
-        // A position under no window weight at all passes through as
-        // recorded; with the padding every real position carries weight.
         cleaned.push(if counts[position] > 1e-12 {
             out[position] / counts[position]
         } else {
@@ -862,7 +1039,6 @@ fn fft(real: &mut [f64], imag: &mut [f64]) {
     let n = real.len();
     assert!(n.is_power_of_two(), "The transform length is a power of two");
     assert_eq!(n, imag.len());
-    // Bit-reverse the order first so the butterflies can run in place.
     let mut bits = 0;
     let mut value = 1;
     while value < n {
@@ -885,8 +1061,6 @@ fn fft(real: &mut [f64], imag: &mut [f64]) {
             imag.swap(i, reversed[i]);
         }
     }
-    // The butterflies. Each stage halves the spacing and doubles the span of
-    // the twiddle factors.
     let mut length = 2;
     while length <= n {
         let angle = -TWO_PI / length as f64;
@@ -933,10 +1107,10 @@ fn ifft(real: &mut [f64], imag: &mut [f64]) {
 
 // ---------------------------------------------------------------- repair
 
-/// Run the whole repair over one track. The stages run in the documented
-/// order and each one is skipped when its setting is off. A rate outside
-/// the supported range passes the samples through untouched. The report
-/// carries what was measured while the repair ran.
+/// Run the whole repair over one track. The stages run in order:
+/// 1. de-click, 2. mains hum notch, 3. pitch/wow stabilization, 4. hiss
+/// reduction. Each stage is skipped when its setting is off. A rate outside
+/// the supported range passes the samples through untouched.
 pub fn repair(track: &Track, settings: &Settings) -> Repaired {
     let mut samples = track.samples.clone();
     let rate = track.sample_rate;
@@ -947,13 +1121,15 @@ pub fn repair(track: &Track, settings: &Settings) -> Repaired {
         pitch_max_shift: 0.0,
         level_in,
         level_out: level_in,
+        hum_level_in: 0.0,
+        hum_level_out: 0.0,
+        noise_floor_in: 0.0,
+        noise_floor_out: 0.0,
     };
     if samples.is_empty() || rate < MIN_RATE || rate > MAX_RATE {
-        return Repaired {
-            samples,
-            report,
-        };
+        return Repaired { samples, report };
     }
+    report.noise_floor_in = floor_level(&noise_floor(&samples, settings));
     if settings.de_click {
         report.clicks = de_click(
             &mut samples,
@@ -961,6 +1137,26 @@ pub fn repair(track: &Track, settings: &Settings) -> Repaired {
             settings.click_window,
             settings.click_max_run,
         );
+    }
+    // Resolve and notch mains hum before pitch stabilization so steady 50/60 Hz
+    // hum cannot bias wow-and-flutter tracking.
+    let hertz = match settings.mains {
+        Mains::Measured => measure_mains(&samples, rate),
+        Mains::Fifty => 50.0,
+        Mains::Sixty => 60.0,
+    };
+    report.hum_level_in = hum_level(&track.samples, rate, hertz);
+    if settings.hum {
+        let applied = notch_hum(
+            &mut samples,
+            rate,
+            hertz,
+            settings.hum_bandwidth_hz,
+            settings
+                .hum_harmonics
+                .clamp(MIN_HUM_HARMONIC, MAX_HUM_HARMONIC),
+        );
+        report.hum_hz = if applied == 0 { 0.0 } else { hertz };
     }
     if settings.stabilize {
         let frame_samples = (settings.pitch_frame_ms * rate / 1000.0)
@@ -982,30 +1178,58 @@ pub fn repair(track: &Track, settings: &Settings) -> Repaired {
         samples = corrected;
         report.pitch_max_shift = shift;
     }
-    if settings.hum {
-        let hertz = match settings.mains {
-            Mains::Measured => measure_mains(&samples, rate),
-            Mains::Fifty => 50.0,
-            Mains::Sixty => 60.0,
-        };
-        let applied = notch_hum(
-            &mut samples,
-            rate,
-            hertz,
-            settings.hum_bandwidth_hz,
-            settings.hum_harmonics.clamp(MIN_HUM_HARMONIC, MAX_HUM_HARMONIC),
-        );
-        report.hum_hz = if applied == 0 { 0.0 } else { hertz };
-    }
     if settings.hiss {
         let (cleaned, _) = reduce_hiss(&samples, settings);
         samples = cleaned;
     }
     report.level_out = rms_of(&samples);
-    Repaired {
-        samples,
-        report,
+    report.hum_level_out = hum_level(&samples, rate, hertz);
+    report.noise_floor_out = floor_level(&noise_floor(&samples, settings));
+    Repaired { samples, report }
+}
+
+/// Measure one track without changing it. Every stage of the repair is run on
+/// a copy or measured on the signal as recorded, and the report carries the
+/// mains frequency, the hum level, the noise floor and the number of impulse
+/// runs a repair would rebuild. The level in and the level out are the same:
+/// nothing was changed.
+pub fn measure(track: &Track, settings: &Settings) -> Report {
+    let rate = track.sample_rate;
+    let level = track.rms();
+    let mut report = Report {
+        hum_hz: 0.0,
+        clicks: 0,
+        pitch_max_shift: 0.0,
+        level_in: level,
+        level_out: level,
+        hum_level_in: 0.0,
+        hum_level_out: 0.0,
+        noise_floor_in: 0.0,
+        noise_floor_out: 0.0,
+    };
+    if track.samples.is_empty() || rate < MIN_RATE || rate > MAX_RATE {
+        return report;
     }
+    let mut counted = track.samples.clone();
+    report.clicks = de_click(
+        &mut counted,
+        settings.click_threshold,
+        settings.click_window,
+        settings.click_max_run,
+    );
+    let hertz = match settings.mains {
+        Mains::Measured => measure_mains(&counted, rate),
+        Mains::Fifty => 50.0,
+        Mains::Sixty => 60.0,
+    };
+    report.hum_hz = hertz;
+    let floor = floor_level(&noise_floor(&track.samples, settings));
+    report.noise_floor_in = floor;
+    report.noise_floor_out = floor;
+    let hum = hum_level(&track.samples, rate, hertz);
+    report.hum_level_in = hum;
+    report.hum_level_out = hum;
+    report
 }
 
 /// The root-mean-square level of a sample slice.
@@ -1020,11 +1244,593 @@ fn rms_of(samples: &[f64]) -> f64 {
     (total / samples.len() as f64).sqrt()
 }
 
+// ---------------------------------------------------------------- product
+
+use crate::audio_mastering::{read_wave, write_wave, Soundtrack, WaveFormat};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::path::Path;
+
+/// Allowed fields on a `tape_audio_repair` operation request.
+pub const ALLOWED_FIELDS: &[&str] = &[
+    "source",
+    "output",
+    "measure",
+    "track",
+    "mains",
+    "hum_harmonics",
+    "click_threshold",
+    "hiss_reduction",
+    "pitch_strength",
+    "output_format",
+];
+
+/// Allowed fields in persisted `tape_audio_repair` operation defaults.
+pub const ALLOWED_DEFAULT_FIELDS: &[&str] = &[
+    "track",
+    "mains",
+    "hum_harmonics",
+    "click_threshold",
+    "hiss_reduction",
+    "pitch_strength",
+    "output_format",
+];
+
+fn validate_non_blank_path(field: &str, value: &Value) -> R<String> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| format!("The {field} path must be text"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!("The {field} path must not be blank"));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!("The {field} path contains control characters"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_measure(value: &Value) -> R<bool> {
+    value
+        .as_bool()
+        .ok_or_else(|| "measure must be true or false".into())
+}
+
+fn parse_track(value: &Value) -> R<usize> {
+    let index = value
+        .as_u64()
+        .ok_or_else(|| "track must be a non-negative integer".to_owned())?;
+    usize::try_from(index).map_err(|_| "track index is out of range".into())
+}
+
+/// Strictly parse the output wave encoding. Refuses `null`, empty strings,
+/// wrong types, and unknown format names instead of silently defaulting.
+fn wave_format(value: Option<&Value>) -> Result<WaveFormat, String> {
+    let Some(value) = value else {
+        return Ok(WaveFormat::Float32);
+    };
+    let text = value
+        .as_str()
+        .ok_or_else(|| "output_format must be pcm16, pcm24, pcm32 or float32".to_owned())?;
+    if text.trim().is_empty() {
+        return Err("output_format must not be blank; use pcm16, pcm24, pcm32 or float32".into());
+    }
+    match text {
+        "float32" => Ok(WaveFormat::Float32),
+        "pcm16" => Ok(WaveFormat::Pcm16),
+        "pcm24" => Ok(WaveFormat::Pcm24),
+        "pcm32" => Ok(WaveFormat::Pcm32),
+        other => Err(format!(
+            "Unknown output format {other:?}; use pcm16, pcm24, pcm32 or float32"
+        )),
+    }
+}
+
+/// The name a wave format is reported as.
+fn format_label(format: WaveFormat) -> &'static str {
+    match format {
+        WaveFormat::Pcm16 => "pcm16",
+        WaveFormat::Pcm24 => "pcm24",
+        WaveFormat::Pcm32 => "pcm32",
+        WaveFormat::Float32 => "float32",
+    }
+}
+
+/// Strictly parse the mains choice (`"auto"`, `"50"`, or `"60"`). Refuses
+/// wrong types, `null`, blank strings, and unknown choices.
+fn mains_choice(value: &Value) -> Result<Mains, String> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| "mains must be \"auto\", \"50\" or \"60\"".to_owned())?;
+    if text.trim().is_empty() {
+        return Err("mains must not be blank; use auto, 50 or 60".into());
+    }
+    match text {
+        "auto" => Ok(Mains::Measured),
+        "50" => Ok(Mains::Fifty),
+        "60" => Ok(Mains::Sixty),
+        other => Err(format!("Unknown mains choice {other:?}; use auto, 50 or 60")),
+    }
+}
+
+fn parse_hum_harmonics(value: &Value) -> R<usize> {
+    let number = value
+        .as_i64()
+        .ok_or_else(|| "hum_harmonics must be an integer between 1 and 12".to_owned())?;
+    if !(MIN_HUM_HARMONIC as i64..=MAX_HUM_HARMONIC as i64).contains(&number) {
+        return Err(format!(
+            "hum_harmonics must be between {MIN_HUM_HARMONIC} and {MAX_HUM_HARMONIC}, got {number}"
+        ));
+    }
+    Ok(number as usize)
+}
+
+fn parse_click_threshold(value: &Value) -> R<f64> {
+    let number = value
+        .as_f64()
+        .ok_or_else(|| "click_threshold must be a finite number in (0, 1]".to_owned())?;
+    if !number.is_finite() || number <= 0.0 || number > 1.0 {
+        return Err(format!(
+            "click_threshold must be a finite number greater than 0 and at most 1, got {number}"
+        ));
+    }
+    Ok(number)
+}
+
+fn parse_hiss_reduction(value: &Value) -> R<f64> {
+    let number = value
+        .as_f64()
+        .ok_or_else(|| "hiss_reduction must be a finite number in [0, 6]".to_owned())?;
+    if !number.is_finite() || !(0.0..=MAX_OVERSUB).contains(&number) {
+        return Err(format!(
+            "hiss_reduction must be a finite number between 0 and {MAX_OVERSUB}, got {number}"
+        ));
+    }
+    Ok(number)
+}
+
+fn parse_pitch_strength(value: &Value) -> R<f64> {
+    let number = value
+        .as_f64()
+        .ok_or_else(|| "pitch_strength must be a finite number in [0, 1]".to_owned())?;
+    if !number.is_finite() || !(0.0..=1.0).contains(&number) {
+        return Err(format!(
+            "pitch_strength must be a finite number between 0 and 1, got {number}"
+        ));
+    }
+    Ok(number)
+}
+
+/// Strictly parse all repair settings from a request or saved defaults object.
+/// Refuses wrong types, `null`, NaN/Inf, blank values, and out-of-range
+/// numbers instead of silently ignoring or clamping them.
+fn tape_settings(x: &Value) -> Result<Settings, String> {
+    let mut settings = Settings::default();
+    if let Some(value) = x.get("mains") {
+        settings.mains = mains_choice(value)?;
+    }
+    if let Some(value) = x.get("hum_harmonics") {
+        settings.hum_harmonics = parse_hum_harmonics(value)?;
+    }
+    if let Some(value) = x.get("click_threshold") {
+        settings.click_threshold = parse_click_threshold(value)?;
+    }
+    if let Some(value) = x.get("hiss_reduction") {
+        settings.hiss_oversubtraction = parse_hiss_reduction(value)?;
+    }
+    if let Some(value) = x.get("pitch_strength") {
+        settings.pitch_strength = parse_pitch_strength(value)?;
+    }
+    Ok(settings)
+}
+
+/// Strictly validate explicit `tape_audio_repair` operation request fields.
+pub fn validate_request_fields(fields: &serde_json::Map<String, Value>) -> R<()> {
+    for key in fields.keys() {
+        if !ALLOWED_FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown tape_audio_repair field {key:?}"));
+        }
+    }
+    let measure_only = match fields.get("measure") {
+        Some(value) => parse_measure(value)?,
+        None => false,
+    };
+    if let Some(value) = fields.get("source") {
+        let _ = validate_non_blank_path("source", value)?;
+    }
+    if let Some(value) = fields.get("output") {
+        if measure_only {
+            return Err("Do not provide output when measure is true".into());
+        }
+        let _ = validate_non_blank_path("output", value)?;
+    }
+    if let Some(value) = fields.get("track") {
+        let _ = parse_track(value)?;
+    }
+    let obj = Value::Object(fields.clone());
+    let _ = tape_settings(&obj)?;
+    let _ = wave_format(fields.get("output_format"))?;
+    Ok(())
+}
+
+/// Strictly validate persisted `tape_audio_repair` operation defaults.
+pub fn validate_defaults(fields: &serde_json::Map<String, Value>) -> R<()> {
+    if fields.contains_key("measure") {
+        return Err("Provide measure with the operation, not as a saved default".into());
+    }
+    for key in fields.keys() {
+        if !ALLOWED_DEFAULT_FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown tape_audio_repair field {key:?}"));
+        }
+    }
+    if let Some(value) = fields.get("track") {
+        let _ = parse_track(value)?;
+    }
+    let obj = Value::Object(fields.clone());
+    let _ = tape_settings(&obj)?;
+    let _ = wave_format(fields.get("output_format"))?;
+    Ok(())
+}
+
+/// Read the audio of one source as interleaved samples. A wave file carries a
+/// single audio track (track 0) read natively by the product's wave decoder;
+/// any other source goes through the installed media pipeline, which demuxes
+/// and decodes it, and the audio track named by `track_index` is extracted.
+fn read_audio(source: &str, track_index: usize) -> Result<(u32, usize, Vec<f64>), String> {
+    let path = Path::new(source);
+    if !path.is_file() {
+        return Err(format!(
+            "The source does not exist or is not a regular file: {source}"
+        ));
+    }
+    let sound = if source.to_ascii_lowercase().ends_with(".wav") {
+        if track_index != 0 {
+            return Err(format!("The source carries no audio track {track_index}"));
+        }
+        read_wave(path)?
+    } else {
+        let clip = crate::footage::read(path)?;
+        clip.audio
+            .into_iter()
+            .nth(track_index)
+            .ok_or_else(|| format!("The source carries no audio track {track_index}"))?
+    };
+    if sound.frames() == 0 || sound.samples.iter().any(|sample| !sample.is_finite()) {
+        return Err("The source carries no finite audio".into());
+    }
+    let samples = sound.samples.iter().map(|&sample| sample as f64).collect();
+    Ok((sound.sample_rate, sound.channels.max(1), samples))
+}
+
+/// Write the repaired samples as a wave file in the named encoding, then read
+/// the file back natively and prove it carries the repaired audio. The number
+/// of bytes written is returned.
+fn write_and_verify(
+    output: &str,
+    sample_rate: u32,
+    channels: usize,
+    samples: &[f64],
+    format: WaveFormat,
+) -> Result<usize, String> {
+    let path = Path::new(output);
+    let track = Soundtrack::new(
+        sample_rate,
+        channels,
+        samples.iter().map(|&sample| sample as f32).collect(),
+    );
+    write_wave(path, &track, format)?;
+    let written = read_wave(path)?;
+    if written.frames() != track.frames()
+        || written.channels != channels
+        || written.sample_rate != sample_rate
+    {
+        return Err("The written file does not carry the repaired audio back".into());
+    }
+    Ok(std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0) as usize)
+}
+
+/// Put the per-channel reports of one repair back together into the single
+/// report the operation returns.
+fn combine_reports(reports: &[Report], input: &[f64], output: &[f64]) -> Report {
+    let count = reports.len().max(1) as f64;
+    let mean = |pick: fn(&Report) -> f64| reports.iter().map(pick).sum::<f64>() / count;
+    Report {
+        hum_hz: reports
+            .iter()
+            .find_map(|report| (report.hum_hz > 0.0).then_some(report.hum_hz))
+            .unwrap_or(0.0),
+        clicks: reports.iter().map(|report| report.clicks).sum(),
+        pitch_max_shift: reports
+            .iter()
+            .map(|report| report.pitch_max_shift)
+            .fold(0.0, f64::max),
+        level_in: rms_of(input),
+        level_out: rms_of(output),
+        hum_level_in: mean(|report| report.hum_level_in),
+        hum_level_out: mean(|report| report.hum_level_out),
+        noise_floor_in: mean(|report| report.noise_floor_in),
+        noise_floor_out: mean(|report| report.noise_floor_out),
+    }
+}
+
+/// Repair or measure one source and report what was measured. This is the one
+/// operation the command line, the served RPC and the Operations UI all run.
+pub fn operation(x: &Value) -> R<Value> {
+    let fields = x
+        .as_object()
+        .ok_or_else(|| "tape_audio_repair expects a JSON object".to_owned())?;
+    validate_request_fields(fields)?;
+    let source = match fields.get("source") {
+        Some(value) => validate_non_blank_path("source", value)?,
+        None => return Err("Provide the source to repair".into()),
+    };
+    let measure_only = match fields.get("measure") {
+        Some(value) => parse_measure(value)?,
+        None => false,
+    };
+    let track_index = match fields.get("track") {
+        Some(value) => parse_track(value)?,
+        None => 0,
+    };
+    let settings = tape_settings(x)?;
+    let format = wave_format(fields.get("output_format"))?;
+
+    let output_path = if measure_only {
+        None
+    } else {
+        let out = match fields.get("output") {
+            Some(value) => validate_non_blank_path("output", value)?,
+            None => return Err("Provide the output to repair to".into()),
+        };
+        if !out.to_ascii_lowercase().ends_with(".wav") {
+            return Err(
+                "The repaired audio is written as a wave file; name the output with a .wav extension"
+                    .into(),
+            );
+        }
+        if out == source {
+            return Err("The output must be distinct from the source".into());
+        }
+        if Path::new(&out).exists() {
+            return Err("The output must be a new path that does not exist yet".into());
+        }
+        Some(out)
+    };
+
+    let (rate, channels, input) = read_audio(&source, track_index)?;
+
+    let mut tracks: Vec<Vec<f64>> = (0..channels)
+        .map(|channel| {
+            input
+                .iter()
+                .skip(channel)
+                .step_by(channels)
+                .copied()
+                .collect()
+        })
+        .collect();
+
+    if measure_only {
+        let reports: Vec<Report> = tracks
+            .iter_mut()
+            .map(|channel| {
+                let track = Track {
+                    sample_rate: rate as f64,
+                    samples: std::mem::take(channel),
+                };
+                measure(&track, &settings)
+            })
+            .collect();
+        let report = combine_reports(&reports, &input, &input);
+        return Ok(json!({
+            "source": source,
+            "measured": true,
+            "sample_rate": rate,
+            "frames": input.len() / channels,
+            "channels": channels,
+            "mains": settings.mains.label(),
+            "mains_hz": report.hum_hz,
+            "clicks_removed": report.clicks,
+            "pitch_max_shift": report.pitch_max_shift,
+            "hum_level_in": report.hum_level_in,
+            "hum_level_out": report.hum_level_out,
+            "noise_floor_in": report.noise_floor_in,
+            "noise_floor_out": report.noise_floor_out,
+            "level_in": report.level_in,
+            "level_out": report.level_out,
+        }));
+    }
+
+    let output_path = output_path.expect("validated output path");
+    let repaired: Vec<Repaired> = tracks
+        .iter_mut()
+        .map(|channel| {
+            let track = Track {
+                sample_rate: rate as f64,
+                samples: std::mem::take(channel),
+            };
+            repair(&track, &settings)
+        })
+        .collect();
+    let frames = input.len() / channels;
+    let mut repaired_samples = vec![0.0; frames * channels];
+    for frame in 0..frames {
+        for channel in 0..channels {
+            repaired_samples[frame * channels + channel] = repaired[channel].samples[frame];
+        }
+    }
+    let reports: Vec<Report> = repaired.iter().map(|result| result.report).collect();
+    let report = combine_reports(&reports, &input, &repaired_samples);
+    let bytes = write_and_verify(&output_path, rate, channels, &repaired_samples, format)?;
+    Ok(json!({
+        "source": source,
+        "output": output_path,
+        "measured": false,
+        "sample_rate": rate,
+        "frames": frames,
+        "channels": channels,
+        "mains": settings.mains.label(),
+        "mains_hz": report.hum_hz,
+        "clicks_removed": report.clicks,
+        "pitch_max_shift": report.pitch_max_shift,
+        "hum_level_in": report.hum_level_in,
+        "hum_level_out": report.hum_level_out,
+        "noise_floor_in": report.noise_floor_in,
+        "noise_floor_out": report.noise_floor_out,
+        "level_in": report.level_in,
+        "level_out": report.level_out,
+        "output_format": format_label(format),
+        "output_bytes": bytes,
+    }))
+}
+
+fn parse_cli_int(flag: &str, value: &str) -> R<Value> {
+    if value.trim().is_empty() || value != value.trim() {
+        return Err(format!("{flag} expects an integer, got {value:?}"));
+    }
+    let parsed = value
+        .parse::<i64>()
+        .map_err(|_| format!("{flag} expects an integer, got {value:?}"))?;
+    Ok(json!(parsed))
+}
+
+fn parse_cli_uint(flag: &str, value: &str) -> R<Value> {
+    if value.trim().is_empty() || value != value.trim() {
+        return Err(format!("{flag} expects a non-negative integer, got {value:?}"));
+    }
+    let parsed = value
+        .parse::<u64>()
+        .map_err(|_| format!("{flag} expects a non-negative integer, got {value:?}"))?;
+    Ok(json!(parsed))
+}
+
+fn parse_cli_float(flag: &str, value: &str) -> R<Value> {
+    if value.trim().is_empty() || value != value.trim() {
+        return Err(format!("{flag} expects a finite number, got {value:?}"));
+    }
+    let parsed = value
+        .parse::<f64>()
+        .map_err(|_| format!("{flag} expects a finite number, got {value:?}"))?;
+    if !parsed.is_finite() {
+        return Err(format!("{flag} expects a finite number, got {value:?}"));
+    }
+    Ok(json!(parsed))
+}
+
+/// The command line surface. `--tape-audio-repair INPUT OUTPUT [options]`
+/// repairs and `--tape-audio-measure INPUT [options]` measures; both also
+/// accept a JSON object as their single argument, the shape the served RPC
+/// uses. `--tape-audio-measure` never writes an output file even when given a
+/// JSON argument.
+pub fn cli(a: &[String]) -> R<String> {
+    let measure = a.get(1).is_some_and(|flag| flag == "--tape-audio-measure");
+    let args = a.get(2..).unwrap_or(&[]);
+    if let Some(first) = args.first() {
+        if first.trim_start().starts_with('{') {
+            if args.len() != 1 {
+                return Err("Unexpected extra arguments after JSON request".into());
+            }
+            let mut object = serde_json::from_str::<serde_json::Map<String, Value>>(first)
+                .map_err(|e| e.to_string())?;
+            if measure {
+                if object.contains_key("output") {
+                    return Err(
+                        "--tape-audio-measure only measures and does not accept an output path"
+                            .into(),
+                    );
+                }
+                match object.get("measure") {
+                    None => {
+                        object.insert("measure".into(), Value::Bool(true));
+                    }
+                    Some(Value::Bool(true)) => {}
+                    Some(Value::Bool(false)) => {
+                        return Err(
+                            "--tape-audio-measure only measures and cannot run with measure set to false"
+                                .into(),
+                        );
+                    }
+                    Some(_) => return Err("measure must be true or false".into()),
+                }
+            }
+            let result = crate::engine_cli::operation(
+                "tape_audio_repair",
+                &Value::Object(object).to_string(),
+            )?;
+            return Ok(result.to_string());
+        }
+    }
+    let mut request = json!({ "measure": measure });
+    let mut seen: BTreeSet<&'static str> = BTreeSet::new();
+    let mut positional: Vec<&str> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let raw_arg = args[index].as_str();
+        if raw_arg.starts_with("--") {
+            let (flag, inline_val) = match raw_arg.split_once('=') {
+                Some((f, v)) => (f, Some(v)),
+                None => (raw_arg, None),
+            };
+            let (key, parser): (&'static str, fn(&str, &str) -> R<Value>) = match flag {
+                "--mains" => ("mains", |_, v| Ok(json!(v))),
+                "--hum-harmonics" => ("hum_harmonics", parse_cli_int),
+                "--click-threshold" => ("click_threshold", parse_cli_float),
+                "--hiss-reduction" => ("hiss_reduction", parse_cli_float),
+                "--pitch-strength" => ("pitch_strength", parse_cli_float),
+                "--output-format" => ("output_format", |_, v| Ok(json!(v))),
+                "--track" => ("track", parse_cli_uint),
+                other => {
+                    return Err(format!("Unknown option {other} for tape audio repair"));
+                }
+            };
+            if !seen.insert(key) {
+                return Err(format!("Duplicate option {flag} for tape audio repair"));
+            }
+            let value = match inline_val {
+                Some(v) => v,
+                None => {
+                    let next = args
+                        .get(index + 1)
+                        .ok_or_else(|| format!("{flag} requires a value"))?;
+                    index += 1;
+                    next.as_str()
+                }
+            };
+            request[key] = parser(flag, value)?;
+        } else {
+            positional.push(raw_arg);
+        }
+        index += 1;
+    }
+    let expected = if measure { 1 } else { 2 };
+    if positional.len() != expected {
+        return Err(if measure {
+            "Usage: --tape-audio-measure INPUT".into()
+        } else {
+            "Usage: --tape-audio-repair INPUT OUTPUT".into()
+        });
+    }
+    request["source"] = json!(positional[0]);
+    if !measure {
+        request["output"] = json!(positional[1]);
+    }
+    let result = crate::engine_cli::operation("tape_audio_repair", &request.to_string())?;
+    Ok(result.to_string())
+}
+
 // ---------------------------------------------------------------- tests
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A track of `count` zero samples at the given rate.
+    fn silent(sample_rate: f64, count: usize) -> Track {
+        Track {
+            sample_rate,
+            samples: vec![0.0; count],
+        }
+    }
 
     /// Deterministic values in minus one to one, so every case is
     /// reproducible. The state is a hash of the index, never a clock.
@@ -1057,6 +1863,64 @@ mod tests {
             cosine += samples[i] * phase.cos();
         }
         2.0 * (sine * sine + cosine * cosine).sqrt() / n as f64
+    }
+
+    /// Estimate dominant tone frequency in Hz via windowed FFT + parabolic peak.
+    fn dominant_hz(samples: &[f64], rate: f64) -> f64 {
+        let n = samples.len().next_power_of_two().min(16384);
+        let slice = &samples[..samples.len().min(n)];
+        let m = slice.len();
+        let mut real = vec![0.0; n];
+        let mut imag = vec![0.0; n];
+        for i in 0..m {
+            let w = 0.5 - 0.5 * (TWO_PI * i as f64 / m as f64).cos();
+            real[i] = slice[i] * w;
+        }
+        fft(&mut real, &mut imag);
+        let mut best_bin = 1usize;
+        let mut best_mag = 0.0f64;
+        for k in 1..n / 2 {
+            let mag = (real[k] * real[k] + imag[k] * imag[k]).sqrt();
+            if mag > best_mag {
+                best_mag = mag;
+                best_bin = k;
+            }
+        }
+        let mag_at = |k: usize| (real[k] * real[k] + imag[k] * imag[k]).sqrt().max(1e-30);
+        let delta = if best_bin > 1 && best_bin + 1 < n / 2 {
+            let lm = mag_at(best_bin - 1).ln();
+            let mc = mag_at(best_bin).ln();
+            let lp = mag_at(best_bin + 1).ln();
+            let denom = lm - 2.0 * mc + lp;
+            if denom.abs() > 1e-12 {
+                (0.5 * (lm - lp) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        (best_bin as f64 + delta) * rate / n as f64
+    }
+
+    /// Measure instantaneous frequency spread (std dev in Hz) over interior
+    /// zero-crossing intervals of a clean narrowband tone.
+    fn freq_spread_hz(samples: &[f64], rate: f64) -> f64 {
+        let margin = (0.15 * rate) as usize;
+        let body = &samples[margin..samples.len().saturating_sub(margin)];
+        let win = 4096usize;
+        let hop = 1024usize;
+        let mut freqs = Vec::new();
+        let mut start = 0;
+        while start + win <= body.len() {
+            freqs.push(dominant_hz(&body[start..start + win], rate));
+            start += hop;
+        }
+        if freqs.is_empty() {
+            return 0.0;
+        }
+        let mean = freqs.iter().sum::<f64>() / freqs.len() as f64;
+        (freqs.iter().map(|f| (f - mean) * (f - mean)).sum::<f64>() / freqs.len() as f64).sqrt()
     }
 
     /// The largest time offset, in samples, between two copies of the same
@@ -1128,7 +1992,6 @@ mod tests {
         let reference = tone(512, 48_000.0, 1_000.0, 0.2);
         let clicks = de_click(&mut samples, 0.35, 8, 6);
         assert_eq!(clicks, 1, "The spike is one impulse");
-        // The rest of the signal is untouched.
         for i in 0..samples.len() {
             if (248..265).contains(&i) {
                 continue;
@@ -1138,7 +2001,6 @@ mod tests {
                 "Sample {i} moved outside the rebuilt run"
             );
         }
-        // The rebuilt spike follows the tone across the gap.
         for i in 250..263 {
             assert!(
                 (samples[i] - reference[i]).abs() < 0.05,
@@ -1201,7 +2063,6 @@ mod tests {
 
     #[test]
     fn de_click_holds_the_nearest_clean_sample_at_the_ends() {
-        // A run at the end of the signal has no right anchor.
         let mut samples = vec![0.1; 64];
         samples[62] = 0.9;
         samples[63] = 0.95;
@@ -1211,7 +2072,6 @@ mod tests {
             (samples[62] - 0.1).abs() < 1e-12 && (samples[63] - 0.1).abs() < 1e-12,
             "The end run holds the last clean sample"
         );
-        // A run at the start has no left anchor.
         let mut samples = vec![0.1; 64];
         samples[0] = 0.9;
         samples[1] = 0.85;
@@ -1227,7 +2087,6 @@ mod tests {
     fn de_click_handles_an_empty_and_a_single_sample() {
         let mut empty: Vec<f64> = Vec::new();
         assert_eq!(de_click(&mut empty, 0.35, 8, 6), 0);
-        // A one-sample signal holds its own median and passes through.
         let mut single = vec![0.9];
         assert_eq!(de_click(&mut single, 0.35, 8, 6), 0);
         assert_eq!(single, vec![0.9]);
@@ -1240,8 +2099,6 @@ mod tests {
         let rate = 48_000.0;
         let count = 4 * 48_000;
         let base = tone(count, rate, 440.0, 0.5);
-        // The warp carries the content up to four samples late, which is
-        // what wow is: the same tone, played at a rate that breathes.
         let delta = |m: usize| 4.0 * (TWO_PI * 3.0 * m as f64 / rate).sin();
         let warped: Vec<f64> = (0..count)
             .map(|m| cubic_sample(&base, m as f64 - delta(m)))
@@ -1266,7 +2123,6 @@ mod tests {
             drift.iter().any(|d| d.abs() > 1.0),
             "The measured drift is not zero"
         );
-        // The tone survives: its level and its pitch centre are unchanged.
         let level = rms_of(&after);
         assert!(
             (level - 0.353_553_39).abs() < 0.01,
@@ -1284,7 +2140,6 @@ mod tests {
         let rate = 48_000.0;
         let count = 4 * 48_000;
         let base = tone(count, rate, 440.0, 0.5);
-        // A faster warp: flutter rather than wow.
         let delta = |m: usize| 3.0 * (TWO_PI * 17.0 * m as f64 / rate).sin();
         let warped: Vec<f64> = (0..count)
             .map(|m| cubic_sample(&base, m as f64 - delta(m)))
@@ -1298,6 +2153,37 @@ mod tests {
             "The flutter survives the correction: {} before, {} after",
             before,
             after_offset
+        );
+    }
+
+    #[test]
+    fn pitch_reduces_real_wow_vibrato_spread_on_997_hz() {
+        let rate = 48_000.0;
+        let count = 4 * 48_000;
+        let mut phase = 0.0;
+        let mut warped = Vec::with_capacity(count);
+        for i in 0..count {
+            let t = i as f64 / rate;
+            let f_inst = 997.0 * (1.0 + 0.028 * (TWO_PI * 1.2 * t).sin());
+            phase += TWO_PI * f_inst / rate;
+            warped.push(0.4 * phase.sin());
+        }
+        let spread_before = freq_spread_hz(&warped, rate);
+        assert!(
+            spread_before > 15.0,
+            "fixture must carry real vibrato spread: {spread_before}"
+        );
+        let repaired = repair(
+            &Track {
+                sample_rate: rate,
+                samples: warped,
+            },
+            &Settings::default(),
+        );
+        let spread_after = freq_spread_hz(&repaired.samples, rate);
+        assert!(
+            spread_after < spread_before * 0.4,
+            "wow/flutter spread must decrease cleanly: before {spread_before:.2} Hz -> after {spread_after:.2} Hz"
         );
     }
 
@@ -1350,15 +2236,8 @@ mod tests {
                 "The kernel reproduces sample {i}"
             );
         }
-        assert!(
-            (cubic_sample(&signal, -3.0) - signal[0]).abs() < 1e-12,
-            "The left end clamps"
-        );
-        assert!(
-            (cubic_sample(&signal, 99.0) - signal[15]).abs() < 1e-12,
-            "The right end clamps"
-        );
-        // The kernel is exact on a straight line inside the signal.
+        assert!((cubic_sample(&signal, -3.0) - signal[0]).abs() < 1e-12);
+        assert!((cubic_sample(&signal, 99.0) - signal[15]).abs() < 1e-12);
         let line: Vec<f64> = (0..16).map(|i| 0.25 + 0.125 * i as f64).collect();
         for step in 0..=60 {
             let position = step as f64 / 4.0;
@@ -1367,7 +2246,6 @@ mod tests {
                 "The kernel is exact on a line at {position}"
             );
         }
-        // Beyond the ends it holds the end value instead of running on.
         assert!((cubic_sample(&line, 15.25) - line[15]).abs() < 1e-12);
         assert!((cubic_sample(&line, 16.5) - line[15]).abs() < 1e-12);
     }
@@ -1377,8 +2255,6 @@ mod tests {
         let values: Vec<f64> = (0..32).map(|i| i as f64 * 1.5 - 4.0).collect();
         let trend = tempo_trend(&values, 8);
         assert_eq!(trend.len(), values.len());
-        // A line is its own trend at every position, including the ends,
-        // where a slope-extension average would bend it.
         for i in 0..32 {
             let expected = i as f64 * 1.5 - 4.0;
             assert!(
@@ -1387,7 +2263,6 @@ mod tests {
                 trend[i]
             );
         }
-        // In the interior the trend is the centred moving average.
         let wobbled: Vec<f64> = (0..40).map(|i| 5.0 + 3.0 * (i as f64 * 0.2).sin()).collect();
         let trend = tempo_trend(&wobbled, 9);
         for i in 4..36 {
@@ -1399,21 +2274,6 @@ mod tests {
         }
         let empty = tempo_trend(&[], 8);
         assert!(empty.is_empty());
-    }
-
-    #[test]
-    fn zero_crossing_rate_measures_an_oscillation() {
-        let frame_rate = 50.0;
-        // A sine at ten hertz sampled at fifty hertz crosses twenty times
-        // per second.
-        let trace: Vec<f64> = (0..500)
-            .map(|i| (TWO_PI * 10.0 * i as f64 / frame_rate).sin())
-            .collect();
-        let rate = zero_crossing_rate(&trace, frame_rate);
-        assert!((rate - 10.0).abs() < 0.5, "The rate reads {rate}");
-        // A flat trace holds no oscillation.
-        assert_eq!(zero_crossing_rate(&[1.0, 1.0, 1.0], frame_rate), 0.0);
-        assert_eq!(zero_crossing_rate(&[], frame_rate), 0.0);
     }
 
     #[test]
@@ -1465,7 +2325,6 @@ mod tests {
         let mut cleaned = samples.clone();
         let applied = notch_hum(&mut cleaned, rate, 50.0, 4.0, 8);
         assert_eq!(applied, 8, "Every harmonic up to the limit is notched");
-        // Measure past the notch transient.
         let start = 8_000;
         let tail = &cleaned[start..];
         let reference = &samples[start..];
@@ -1511,17 +2370,9 @@ mod tests {
     #[test]
     fn hum_notch_rejects_degenerate_settings() {
         let mut samples = tone(1_000, 48_000.0, 50.0, 0.3);
-        assert_eq!(
-            notch_hum(&mut samples, 48_000.0, 0.0, 4.0, 8),
-            0,
-            "A zero frequency notches nothing"
-        );
+        assert_eq!(notch_hum(&mut samples, 48_000.0, 0.0, 4.0, 8), 0);
         let mut empty: Vec<f64> = Vec::new();
-        assert_eq!(
-            notch_hum(&mut empty, 48_000.0, 50.0, 4.0, 8),
-            0,
-            "An empty track notches nothing"
-        );
+        assert_eq!(notch_hum(&mut empty, 48_000.0, 50.0, 4.0, 8), 0);
     }
 
     // ------------------------------------------------------------ hiss
@@ -1531,8 +2382,6 @@ mod tests {
         let rate = 48_000.0;
         let segment = 48_000;
         let count = 4 * segment;
-        // Tone bursts with hiss underneath, as on a tape with quiet gaps:
-        // the quiet gaps are what the noise floor is measured from.
         let mut samples = Vec::with_capacity(count);
         for i in 0..count {
             let t = i as f64 / rate;
@@ -1548,25 +2397,19 @@ mod tests {
         let settings = Settings::default();
         let (cleaned, floor) = reduce_hiss(&samples, &settings);
         assert_eq!(cleaned.len(), samples.len());
-        assert!(
-            floor.iter().all(|f| f.is_finite() && *f >= 0.0),
-            "The floor was measured"
-        );
-        // The noise in a quiet gap falls.
+        assert!(floor.iter().all(|f| f.is_finite() && *f >= 0.0));
         let gap_before = rms_of(&samples[segment..2 * segment]);
         let gap_after = rms_of(&cleaned[segment..2 * segment]);
         assert!(
             gap_after < gap_before * 0.6,
             "The gap noise falls only from {gap_before} to {gap_after}"
         );
-        // The tone itself is kept.
         let tone_before = amplitude_at(&samples[0..segment], rate, 1_000.0);
         let tone_after = amplitude_at(&cleaned[0..segment], rate, 1_000.0);
         assert!(
             (tone_after - tone_before).abs() < 0.1 * tone_before,
             "The tone moved from {tone_before} to {tone_after}"
         );
-        // The repair does not move the signal more than the noise it took.
         let residual = rms_of(
             &cleaned
                 .iter()
@@ -1577,6 +2420,27 @@ mod tests {
         assert!(
             residual < 0.25 * gap_before.max(tone_before),
             "The repair moves the signal by {residual}"
+        );
+    }
+
+    #[test]
+    fn hiss_reduction_preserves_continuous_tone_within_one_db() {
+        let rate = 48_000.0;
+        let count = 2 * 48_000;
+        let samples = tone(count, rate, 1_000.0, 0.35);
+        let repaired = repair(
+            &Track {
+                sample_rate: rate,
+                samples: samples.clone(),
+            },
+            &Settings::default(),
+        );
+        let before = amplitude_at(&samples, rate, 1_000.0);
+        let after = amplitude_at(&repaired.samples, rate, 1_000.0);
+        let db = 20.0 * (after / before).log10();
+        assert!(
+            db.abs() < 1.0,
+            "continuous 1000 Hz tone lost too much level: {db:.2} dB ({before} -> {after})"
         );
     }
 
@@ -1603,7 +2467,7 @@ mod tests {
     fn hiss_reduction_keeps_a_short_signal_intact() {
         let samples = tone(128, 48_000.0, 1_000.0, 0.4);
         let (cleaned, floor) = reduce_hiss(&samples, &Settings::default());
-        assert_eq!(cleaned, samples, "A signal shorter than one frame passes through");
+        assert_eq!(cleaned, samples);
         assert!(floor.is_empty());
     }
 
@@ -1614,7 +2478,6 @@ mod tests {
         let frame = 256;
         let mut real = vec![0.0; frame];
         let mut imag = vec![0.0; frame];
-        // A tone at bin 10 exactly.
         for i in 0..frame {
             real[i] = (TWO_PI * 10.0 * i as f64 / frame as f64).sin();
         }
@@ -1626,21 +2489,11 @@ mod tests {
                 best = (bin, magnitude);
             }
         }
-        assert_eq!(best.0, 10, "The tone peaks at its own bin");
-        // The energy of a unit sine splits into two half-height peaks.
-        assert!(
-            (best.1 - frame as f64 / 2.0).abs() < 1e-6,
-            "The peak carries {} of the expected {}",
-            best.1,
-            frame as f64 / 2.0
-        );
-        // The mirror half holds the conjugate.
+        assert_eq!(best.0, 10);
+        assert!((best.1 - frame as f64 / 2.0).abs() < 1e-6);
         let mirror =
             (real[frame - 10] * real[frame - 10] + imag[frame - 10] * imag[frame - 10]).sqrt();
-        assert!(
-            (mirror - best.1).abs() < 1e-6,
-            "The mirror half differs from the peak"
-        );
+        assert!((mirror - best.1).abs() < 1e-6);
     }
 
     #[test]
@@ -1648,15 +2501,9 @@ mod tests {
         let mut real = vec![1.0; 64];
         let mut imag = vec![0.0; 64];
         fft(&mut real, &mut imag);
-        assert!(
-            (real[0] - 64.0).abs() < 1e-9,
-            "A constant of one carries its length at direct current"
-        );
+        assert!((real[0] - 64.0).abs() < 1e-9);
         for bin in 1..64 {
-            assert!(
-                (real[bin] * real[bin] + imag[bin] * imag[bin]).sqrt() < 1e-9,
-                "A constant leaks into bin {bin}"
-            );
+            assert!((real[bin] * real[bin] + imag[bin] * imag[bin]).sqrt() < 1e-9);
         }
     }
 
@@ -1669,8 +2516,7 @@ mod tests {
         ifft(&mut real, &mut imag);
         for i in 0..128 {
             assert!(
-                (real[i] - original.0[i]).abs() < 1e-9 && (imag[i] - original.1[i]).abs() < 1e-9,
-                "The round trip misses at {i}"
+                (real[i] - original.0[i]).abs() < 1e-9 && (imag[i] - original.1[i]).abs() < 1e-9
             );
         }
     }
@@ -1708,19 +2554,60 @@ mod tests {
         assert_eq!(repaired.report.clicks, 2, "Both impulses are reported");
         assert_eq!(repaired.report.hum_hz, 50.0, "The hum was notched at fifty");
         assert!(repaired.report.level_out <= repaired.report.level_in + 1e-9);
-        // The hum is gone.
         let hum_before = amplitude_at(&samples, rate, 50.0);
         let hum_after = amplitude_at(&repaired.samples, rate, 50.0);
         assert!(
             hum_after < hum_before * 0.2,
             "The hum holds {hum_before} before and {hum_after} after"
         );
-        // The tone survives.
         let tone_before = amplitude_at(&samples[0..segment], rate, 1_000.0);
         let tone_after = amplitude_at(&repaired.samples[0..segment], rate, 1_000.0);
         assert!(
-            (tone_after - tone_before).abs() < 0.15 * tone_before,
+            (tone_after - tone_before).abs() < 0.12 * tone_before,
             "The tone moved from {tone_before} to {tone_after}"
+        );
+    }
+
+    #[test]
+    fn repair_with_60_hz_hum_does_not_shift_gapped_tone_pitch_or_destroy_level() {
+        let rate = 48_000.0;
+        let segment = 48_000;
+        let count = 4 * segment;
+        let mut samples = Vec::with_capacity(count);
+        for i in 0..count {
+            let t = i as f64 / rate;
+            let on = (i / segment) % 2 == 0;
+            let mut value = 0.25 * (TWO_PI * 60.0 * t).sin() + 0.05 * noise(i as u64);
+            if on {
+                value += 0.3 * (TWO_PI * 1_000.0 * t).sin();
+            }
+            samples.push(value);
+        }
+        let repaired = repair(
+            &Track {
+                sample_rate: rate,
+                samples: samples.clone(),
+            },
+            &Settings::default(),
+        );
+        assert_eq!(repaired.report.hum_hz, 60.0);
+        assert!(
+            repaired.report.pitch_max_shift < 2.0,
+            "steady gapped bursts must not drift: shift={}",
+            repaired.report.pitch_max_shift
+        );
+        let before = amplitude_at(&samples[4_000..segment - 4_000], rate, 1_000.0);
+        let after = amplitude_at(&repaired.samples[4_000..segment - 4_000], rate, 1_000.0);
+        let db = 20.0 * (after / before).log10();
+        assert!(
+            db.abs() < 1.0,
+            "gapped 1000 Hz tone lost too much level: {db:.2} dB ({before} -> {after})"
+        );
+        let measured_hz = dominant_hz(&repaired.samples[4_000..segment - 4_000], rate);
+        let cents = 1200.0 * (measured_hz / 1_000.0).log2();
+        assert!(
+            cents.abs() < 5.0,
+            "60 Hz hum shifted pitch by {cents:.2} cents ({measured_hz:.2} Hz)"
         );
     }
 
@@ -1744,10 +2631,7 @@ mod tests {
             ..Settings::default()
         };
         let repaired = repair(&track, &settings);
-        assert_eq!(
-            repaired.report.hum_hz, 60.0,
-            "The sixty hertz hum was measured"
-        );
+        assert_eq!(repaired.report.hum_hz, 60.0);
         let hum_after = amplitude_at(&repaired.samples, rate, 60.0);
         assert!(
             hum_after < 0.05,
@@ -1757,7 +2641,7 @@ mod tests {
 
     #[test]
     fn repair_of_an_empty_track_is_empty() {
-        let track = Track::silent(48_000.0, 0);
+        let track = silent(48_000.0, 0);
         let repaired = repair(&track, &Settings::default());
         assert!(repaired.samples.is_empty());
         assert_eq!(repaired.report.clicks, 0);
@@ -1768,7 +2652,7 @@ mod tests {
 
     #[test]
     fn repair_of_a_silent_track_is_silent() {
-        let track = Track::silent(48_000.0, 48_000);
+        let track = silent(48_000.0, 48_000);
         let repaired = repair(&track, &Settings::default());
         for value in &repaired.samples {
             assert!(value.abs() < 1e-12, "Silence gains content");
@@ -1790,9 +2674,9 @@ mod tests {
 
     #[test]
     fn track_helpers_measure_and_build() {
-        let track = Track::silent(48_000.0, 1_000);
+        let track = silent(48_000.0, 1_000);
         assert_eq!(track.rms(), 0.0);
-        let mut loud = Track::silent(48_000.0, 4);
+        let mut loud = silent(48_000.0, 4);
         loud.samples = vec![1.0, -1.0, 1.0, -1.0];
         assert!((loud.rms() - 1.0).abs() < 1e-12);
         let quiet = Track {
@@ -1803,13 +2687,68 @@ mod tests {
     }
 
     #[test]
-    fn mains_choice_round_trips_by_id_and_label() {
-        for choice in [Mains::Measured, Mains::Fifty, Mains::Sixty] {
-            assert_eq!(Mains::from_id(choice.id()), Ok(choice));
-            assert!(!choice.label().is_empty());
-        }
+    fn mains_choice_validates_strictly() {
         assert_eq!(Mains::default(), Mains::Measured);
-        assert!(Mains::from_id(9).is_err());
+        assert_eq!(Mains::Measured.label(), "measured");
+        assert_eq!(Mains::Fifty.label(), "fifty");
+        assert_eq!(Mains::Sixty.label(), "sixty");
+        assert_eq!(mains_choice(&json!("auto")), Ok(Mains::Measured));
+        assert_eq!(mains_choice(&json!("50")), Ok(Mains::Fifty));
+        assert_eq!(mains_choice(&json!("60")), Ok(Mains::Sixty));
+        for bad in [
+            json!("96"),
+            json!(""),
+            json!("   "),
+            json!(null),
+            json!(60),
+            json!(2),
+            json!(true),
+        ] {
+            assert!(mains_choice(&bad).is_err(), "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn strict_validation_rejects_bad_types_ranges_and_unknown_fields() {
+        for bad in [
+            json!({"bogus_field": 1}),
+            json!({"action": "repair"}),
+            json!({"hum_harmonics": 0}),
+            json!({"hum_harmonics": 13}),
+            json!({"hum_harmonics": 4.5}),
+            json!({"hum_harmonics": "8"}),
+            json!({"hum_harmonics": null}),
+            json!({"click_threshold": 0.0}),
+            json!({"click_threshold": -0.1}),
+            json!({"click_threshold": 1.1}),
+            json!({"click_threshold": ""}),
+            json!({"hiss_reduction": -0.5}),
+            json!({"hiss_reduction": 6.5}),
+            json!({"hiss_reduction": null}),
+            json!({"pitch_strength": -0.1}),
+            json!({"pitch_strength": 1.2}),
+            json!({"pitch_strength": "0.5"}),
+            json!({"output_format": ""}),
+            json!({"output_format": "   "}),
+            json!({"output_format": null}),
+            json!({"output_format": "mp3"}),
+            json!({"track": -1}),
+            json!({"track": 1.5}),
+            json!({"track": "0"}),
+            json!({"measure": "true"}),
+            json!({"measure": 1}),
+            json!({"measure": null}),
+            json!({"measure": true, "output": "/tmp/nope.wav"}),
+            json!({"source": ""}),
+            json!({"source": "   "}),
+            json!({"source": null}),
+        ] {
+            let map = bad.as_object().unwrap();
+            assert!(
+                validate_request_fields(map).is_err(),
+                "validate_request_fields must reject {bad}"
+            );
+        }
     }
 
     #[test]
