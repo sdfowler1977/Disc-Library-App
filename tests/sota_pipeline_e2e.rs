@@ -1644,6 +1644,7 @@ fn monitor(index: usize, x: i32, y: i32, w: u32, h: u32, primary: bool, scale: u
         bounds: CaptureRect::new(x, y, w, h),
         primary,
         scale_percent: scale,
+        dpi_x1000: scale * 960,
     }
 }
 

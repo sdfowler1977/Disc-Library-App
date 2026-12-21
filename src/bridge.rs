@@ -2015,6 +2015,10 @@ impl Studio {
             let out_dir = home().join("captures");
             fs::create_dir_all(&out_dir).s()?;
             let mut settings = st.settings.clone();
+            settings.basic.focus = crate::screen_capture::config::MonitorFocus::AutoDetect;
+            settings.basic.capture_region = None;
+            settings.basic.region_mode = "manual".to_owned();
+            settings.basic.dpi_framing = true;
             settings.studio.encoder = match st.profile.preference.as_str() {
                 "software" => EncoderPreference::Software,
                 "hardware" => EncoderPreference::Hardware,
@@ -2167,6 +2171,10 @@ impl Studio {
                 return Err("A stream is already running".into());
             }
             let mut settings = st.settings.clone();
+            settings.basic.focus = crate::screen_capture::config::MonitorFocus::AutoDetect;
+            settings.basic.capture_region = None;
+            settings.basic.region_mode = "manual".to_owned();
+            settings.basic.dpi_framing = true;
             settings.studio.encoder = match st.profile.preference.as_str() {
                 "software" => EncoderPreference::Software,
                 "hardware" => EncoderPreference::Hardware,
@@ -4461,6 +4469,9 @@ impl State {
             .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
         crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
             .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
+        crate::dazzle_monitor_picker::validate_shipped_declaration()
+            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
+        let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
         let c = Config::load();
         if !c.mcp {
             return Err("Enable MCP in Connections first".into());
@@ -4747,6 +4758,13 @@ impl App for Desktop {
  tool("organizer_undo","Reverse the most recently applied batch of media organizer renames for a directory.","directory catalog_path?"),
  tool("organizer_ingest","Evaluate watch-folder file stability recursively using IngestScheduler.","directory extensions? poll_seconds?:n stability_seconds?:n elapsed_seconds?:n probe_content?:b"),
  tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
+ tool("display_list","List every display the desktop reports: position in the virtual desktop, reported and physical size, scale, density and the primary flag. A layout path reads a described desktop instead of the live one.","layout?"),
+ tool("window_list","List every window the desktop reports with bounds, title, owning display index and visibility.",""),
+ tool("capture_select_source","Choose the capture source: auto, primary, all, a display index or a comma list, monitor:N, monitor:ID, monitors:N,M or window:ID. The optional region x,y,w,h frames the selection in physical pixels and persists with the choice.","source region? layout?"),
+ tool("capture_region_detect","Measure the content region the selection carries. The measured crop removes black borders and stands on its own; with ai standing the adviser tightens it and the proposal stays advisory.","source? ai?:b layout?"),
+ tool("capture_region_set","Set the manual capture region as x,y,w,h in physical pixels. An empty region clears it and the selection frames itself.","region layout?"),
+ tool("capture_settings","Read the capture settings the product runs with - source, region, region mode, DPI-aware framing - and the command-line, environment, config or GUI layer each came from.",""),
+ tool("capture_display","Capture the selected display, monitor set, or window to an output file using the saved or overridden source, region, region mode, and DPI-aware framing. Output format strictly matches the file extension.","out source? region? ai?:b dpi_framing?:b layout?"),
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
  tool("accelerator.select","Select an accelerator and processing budget.","accelerator:auto|npu|gpu|cpu|dsp tile?:n halo?:n budget_ms?:f"),
  tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n"),
@@ -4774,6 +4792,17 @@ impl App for Desktop {
                 let props = &mut entry["inputSchema"]["properties"];
                 props["vars"] = json!({"type":["object","array"]});
                 props["variables"] = json!({"type":["object","array"]});
+            }
+            if matches!(
+                entry["name"].as_str(),
+                Some("capture_region_set" | "capture_select_source" | "capture_display")
+            ) {
+                entry["inputSchema"]["properties"]["region"] =
+                    json!({"type":"string","minLength":0});
+            }
+            if entry["name"] == "settings_set" {
+                entry["inputSchema"]["properties"]["value"] =
+                    json!({"type":["string","boolean","number"],"minLength":0});
             }
             if let Some(device) = entry["inputSchema"]["properties"].get_mut("device") {
                 device["enum"] = choices.clone();
@@ -5112,34 +5141,42 @@ impl App for Desktop {
                     }));
                 }
                 let mut reg = crate::engine_cli::runtime_settings()?;
-                let desc = reg
-                    .descriptor(key)
-                    .ok_or_else(|| format!("Unknown setting key '{key}'"))?;
-                let parsed = match desc.kind {
-                    crate::settings_registry::ValueType::Bool => match raw_val.trim() {
-                        "true" | "1" | "on" | "yes" => crate::settings_registry::SettingValue::Bool(true),
-                        "false" | "0" | "off" | "no" => crate::settings_registry::SettingValue::Bool(false),
-                        _ => return Err(format!("Setting '{key}' expects true or false")),
-                    },
-                    crate::settings_registry::ValueType::Int => {
-                        let n = raw_val
-                            .trim()
-                            .parse::<i64>()
-                            .map_err(|_| format!("Setting '{key}' expects an integer"))?;
-                        crate::settings_registry::SettingValue::Int(n)
-                    }
-                    crate::settings_registry::ValueType::Float => {
-                        let f = raw_val
-                            .trim()
-                            .parse::<f64>()
-                            .map_err(|_| format!("Setting '{key}' expects a number"))?;
-                        crate::settings_registry::SettingValue::Float(f)
-                    }
-                    crate::settings_registry::ValueType::Text => {
-                        crate::settings_registry::SettingValue::Text(raw_val.clone())
-                    }
-                };
-                reg.set_user(key, parsed).map_err(|e| e.to_string())?;
+                if crate::capture_select::is_capture_setting_key(key) {
+                    reg = crate::capture_select::apply_capture_updates_live(
+                        &reg,
+                        &[(key, raw_val.as_str())],
+                        crate::settings_registry::Origin::UserOverride,
+                    )?;
+                } else {
+                    let desc = reg
+                        .descriptor(key)
+                        .ok_or_else(|| format!("Unknown setting key '{key}'"))?;
+                    let parsed = match desc.kind {
+                        crate::settings_registry::ValueType::Bool => match raw_val.trim() {
+                            "true" | "1" | "on" | "yes" => crate::settings_registry::SettingValue::Bool(true),
+                            "false" | "0" | "off" | "no" => crate::settings_registry::SettingValue::Bool(false),
+                            _ => return Err(format!("Setting '{key}' expects true or false")),
+                        },
+                        crate::settings_registry::ValueType::Int => {
+                            let n = raw_val
+                                .trim()
+                                .parse::<i64>()
+                                .map_err(|_| format!("Setting '{key}' expects an integer"))?;
+                            crate::settings_registry::SettingValue::Int(n)
+                        }
+                        crate::settings_registry::ValueType::Float => {
+                            let f = raw_val
+                                .trim()
+                                .parse::<f64>()
+                                .map_err(|_| format!("Setting '{key}' expects a number"))?;
+                            crate::settings_registry::SettingValue::Float(f)
+                        }
+                        crate::settings_registry::ValueType::Text => {
+                            crate::settings_registry::SettingValue::Text(raw_val.clone())
+                        }
+                    };
+                    reg.set_user(key, parsed).map_err(|e| e.to_string())?;
+                }
                 crate::engine_cli::save_runtime_settings(&reg)?;
                 self.studio.refresh_settings()?;
                 if matches!(key, "replay.retention_ms" | "replay.retention_seconds") {
@@ -5424,6 +5461,170 @@ impl App for Desktop {
                 )
             }
             "studio_events" => self.studio.events_after(x["after"].as_u64(), x["limit"].as_u64()),
+            "display_list" => {
+                let registry = crate::capture_select::load_registry()?;
+                let dpi_framing = crate::capture_select::capture_setting(
+                    &registry,
+                    crate::capture_select::DPI_FRAMING_KEY,
+                )
+                .0
+                .as_bool()
+                .unwrap_or(true);
+                let displays = match x["layout"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+                    Some(path) => crate::capture_select::read_layout(std::path::Path::new(path))?,
+                    None => crate::capture_select::list_displays(),
+                };
+                Ok(
+                    json!({"displays":displays.iter().map(|d|d.to_json(dpi_framing)).collect::<Vec<_>>()}),
+                )
+            }
+            "window_list" => Ok(
+                json!({"windows":crate::capture_select::list_windows().iter().map(crate::capture_select::WindowRecord::to_json).collect::<Vec<_>>()}),
+            ),
+            "capture_select_source" => {
+                let source_raw = field(x, "source")?;
+                let mut registry = crate::capture_select::load_registry()?;
+                let mut updates: Vec<(&str, &str)> =
+                    vec![(crate::capture_select::SOURCE_KEY, source_raw)];
+                let region_opt = x.get("region").and_then(V::as_str).map(str::trim);
+                if let Some(region_raw) = region_opt {
+                    updates.push((crate::capture_select::REGION_KEY, region_raw));
+                }
+                let updated = if let Some(layout_path) = x["layout"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    let displays =
+                        crate::capture_select::read_layout(std::path::Path::new(layout_path))?;
+                    let windows = crate::capture_select::list_windows();
+                    crate::capture_select::apply_capture_updates_with_desktop(
+                        &registry,
+                        &updates,
+                        crate::settings_registry::Origin::Profile,
+                        &displays,
+                        &windows,
+                    )?
+                } else {
+                    crate::capture_select::apply_capture_updates_live(
+                        &registry,
+                        &updates,
+                        crate::settings_registry::Origin::Profile,
+                    )?
+                };
+                crate::capture_select::save_registry(&updated)?;
+                self.studio.refresh_settings()?;
+                registry = updated;
+                Ok(crate::capture_select::load_capture_settings(&registry)?.to_json())
+            }
+            "capture_region_detect" => {
+                let registry = crate::capture_select::load_registry()?;
+                let settings = crate::capture_select::load_capture_settings(&registry)?;
+                let selection = match x["source"].as_str().map(str::trim).filter(|v| !v.is_empty())
+                {
+                    Some(spec) => crate::capture_select::SourceSelection::parse(spec)?,
+                    None => settings.source.clone(),
+                };
+                let assist = x["ai"].as_bool().unwrap_or(true);
+                let layout_path = x["layout"].as_str().map(str::trim).filter(|v| !v.is_empty());
+                let displays = match layout_path {
+                    Some(path) => crate::capture_select::read_layout(std::path::Path::new(path))?,
+                    None => crate::capture_select::list_displays(),
+                };
+                let windows = crate::capture_select::list_windows();
+                let resolved = crate::capture_select::resolve_selection(
+                    &selection,
+                    &displays,
+                    &windows,
+                    settings.region,
+                    settings.dpi_framing,
+                )?;
+                let frame = crate::capture_select::grab_frame_for_desktop(
+                    &resolved.grab,
+                    layout_path.is_some(),
+                    selection.is_window(),
+                )?;
+                let detection = crate::capture_select::detect_region(&frame, assist)?;
+                let mut value = detection.to_json();
+                value["resolved"] = resolved.to_json();
+                Ok(value)
+            }
+            "capture_region_set" => {
+                let region = x["region"].as_str().unwrap_or("").trim();
+                let mut registry = crate::capture_select::load_registry()?;
+                if let Some(layout_path) = x["layout"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    let displays =
+                        crate::capture_select::read_layout(std::path::Path::new(layout_path))?;
+                    let windows = crate::capture_select::list_windows();
+                    crate::capture_select::set_setting_with_desktop(
+                        &mut registry,
+                        crate::capture_select::REGION_KEY,
+                        region,
+                        &displays,
+                        &windows,
+                    )?;
+                } else {
+                    crate::capture_select::set_setting(
+                        &mut registry,
+                        crate::capture_select::REGION_KEY,
+                        region,
+                    )?;
+                }
+                self.studio.refresh_settings()?;
+                Ok(crate::capture_select::load_capture_settings(&registry)?.to_json())
+            }
+            "capture_settings" => {
+                let registry = crate::capture_select::load_registry()?;
+                Ok(crate::capture_select::load_capture_settings(&registry)?.to_json())
+            }
+            "capture_display" => {
+                let out = field(x, "out")?;
+                let registry = crate::capture_select::load_registry()?;
+                let settings = crate::capture_select::load_capture_settings(&registry)?;
+                let selection = match x["source"].as_str().map(str::trim).filter(|v| !v.is_empty())
+                {
+                    Some(spec) => crate::capture_select::SourceSelection::parse(spec)?,
+                    None => settings.source.clone(),
+                };
+                let explicit_region = x["region"].as_str().map(str::trim);
+                let region = match explicit_region {
+                    Some("") => None,
+                    Some(spec) => Some(crate::capture_select::parse_region(spec)?),
+                    None => settings.region,
+                };
+                let ai_region = match x["ai"].as_bool() {
+                    Some(flag) => flag,
+                    None if explicit_region.is_some_and(|s| !s.is_empty()) => false,
+                    None => settings.region_mode == crate::capture_select::RegionMode::Ai,
+                };
+                let dpi_framing = x["dpi_framing"].as_bool().unwrap_or(settings.dpi_framing);
+                let layout = x["layout"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::Path::new);
+                let outcome = crate::capture_select::capture_one_shot_with_layout(
+                    &selection,
+                    region,
+                    ai_region,
+                    std::path::Path::new(out),
+                    dpi_framing,
+                    layout,
+                )?;
+                Ok(json!({
+                    "out": outcome.out.display().to_string(),
+                    "format": outcome.format,
+                    "width": outcome.resolved.width,
+                    "height": outcome.resolved.height,
+                    "dpi_framing": dpi_framing,
+                    "resolved": outcome.resolved.to_json(),
+                    "detection": outcome.detection.as_ref().map(|d| d.to_json()),
+                }))
+            }
             _ => Err("Unknown action".into()),
         }
     }
@@ -5514,6 +5715,7 @@ pub fn cli_macro_run(name: &str, profile: Option<&Path>, context: &V) -> R<V> {
 }
 
 pub fn headless(port: Option<u64>) -> R<()> {
+    let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
     let mut queue = crate::queue::history();
     println!("{}", s.address());

@@ -231,23 +231,96 @@ type Clock = Arc<AtomicU64>;
 pub struct DisplaySource {
     rect: CaptureRect,
     pts_ms: Clock,
+    #[cfg(target_os = "linux")]
+    session: Option<devices::X11CaptureSession>,
 }
 
 impl DisplaySource {
     pub fn new(rect: CaptureRect, pts_ms: Clock) -> Self {
-        Self { rect, pts_ms }
+        Self {
+            rect,
+            pts_ms,
+            #[cfg(target_os = "linux")]
+            session: None,
+        }
+    }
+
+    /// The region the studio records: honors saved `capture.source`,
+    /// `capture.region`, `capture.region_mode`, and `capture.dpi_framing`,
+    /// falling back to the primary display when no specific selection stands.
+    pub fn configured_display(settings: &EngineSettings) -> R<CaptureRect> {
+        let dpi_aware = devices::set_dpi_awareness();
+        let monitors = devices::enumerate_monitors();
+        if monitors.is_empty() {
+            return Err("No display reports a capture region".into());
+        }
+        let has_explicit = !matches!(
+            settings.basic.focus,
+            super::super::config::MonitorFocus::AutoDetect
+        ) || settings.basic.capture_region.is_some()
+            || settings.basic.region_mode.eq_ignore_ascii_case("ai")
+            || !settings.basic.dpi_framing;
+        let mut rect = if !has_explicit {
+            Self::primary_display()?
+        } else {
+            let windows = if matches!(
+                settings.basic.focus,
+                super::super::config::MonitorFocus::Window(_)
+            ) {
+                devices::enumerate_windows()
+            } else {
+                Vec::new()
+            };
+            super::super::basic::resolve_basic_capture_rect(
+                &settings.basic,
+                &monitors,
+                &windows,
+                dpi_aware,
+            )?
+            .even()
+        };
+        if rect.width < 2 || rect.height < 2 {
+            return Err("The display region is too small to record".into());
+        }
+        // Verify that the selected display region produces readable pixels before
+        // opening any output file so an unbacked or locked display fails honestly
+        // rather than writing a solid-black recording.
+        let (fw, fh, bgra) = devices::capture_region_bgra(rect)?;
+        if fw < 2 || fh < 2 {
+            return Err("The display region carries no picture".into());
+        }
+        if settings.basic.capture_region.is_none()
+            && settings.basic.region_mode.eq_ignore_ascii_case("ai")
+        {
+            let refined = super::super::basic::refine_ai_capture_rect(
+                rect,
+                fw as u32,
+                fh as u32,
+                &bgra,
+            );
+            if refined != rect {
+                let (rw, rh, _) = devices::capture_region_bgra(refined)?;
+                if rw < 2 || rh < 2 {
+                    return Err("The detected display region carries no picture".into());
+                }
+                rect = refined;
+            }
+        }
+        Ok(rect)
     }
 
     /// The region the studio records: the primary display when the platform
     /// reports one, otherwise the first display it finds.
     pub fn primary_display() -> R<CaptureRect> {
+        let dpi_aware = devices::set_dpi_awareness();
         let monitors = devices::enumerate_monitors();
         let monitor = monitors
             .iter()
             .find(|m| m.primary)
             .or_else(|| monitors.first())
             .ok_or("No display reports a capture region")?;
-        let rect = monitor.bounds.even();
+        let (pw, ph) = super::super::basic::capture_dimensions(monitor, dpi_aware);
+        let rect = CaptureRect::new(monitor.bounds.x, monitor.bounds.y, pw, ph).even();
         if rect.width < 2 || rect.height < 2 {
             return Err("The display region is too small to record".into());
         }
@@ -257,12 +330,71 @@ impl DisplaySource {
 
 impl FrameSource for DisplaySource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
-        let (w, h, bgra) = devices::capture_region_bgra(self.rect)?;
+        #[cfg(target_os = "linux")]
+        let (w, h, mut bgra) = {
+            if self.session.is_none() {
+                self.session = devices::X11CaptureSession::open().ok();
+            }
+            if let Some(ref mut sess) = self.session {
+                sess.capture_region_bgra(self.rect)?
+            } else {
+                devices::capture_region_bgra(self.rect)?
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (w, h, mut bgra) = devices::capture_region_bgra(self.rect)?;
         if w < 2 || h < 2 {
             return Ok(None);
         }
+        for px in bgra.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
         let pts = self.pts_ms.load(Ordering::Relaxed);
         Ok(Some(Frame::from_bgra(w as u32, h as u32, pts, bgra)?))
+    }
+}
+
+/// True when `scene` has no visible layers yet or consists solely of full-canvas
+/// screen/window capture layers, so its recording canvas should match the
+/// resolved display/window crop size rather than letterboxing onto 1920x1080.
+pub fn scene_tracks_display_bounds(scene: &super::scene::Scene) -> bool {
+    for layer in scene.layers.iter().filter(|l| l.visible) {
+        let is_display_kind = matches!(layer.source.kind, SourceKind::Screen | SourceKind::Window);
+        let is_full_canvas = layer.transform.x == 0
+            && layer.transform.y == 0
+            && layer.transform.width == scene.width
+            && layer.transform.height == scene.height;
+        if !is_display_kind || !is_full_canvas {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resize the active scene canvas (and any full-canvas layers on it) to `width`
+/// by `height` even physical pixels so recordings come out at exact crop size.
+pub fn resize_active_scene_canvas(
+    scenes: &mut super::scene::SceneSet,
+    width: u32,
+    height: u32,
+) {
+    let w = (width & !1).max(2);
+    let h = (height & !1).max(2);
+    if let Some(scene) = scenes.active_scene_mut() {
+        let prev_w = scene.width;
+        let prev_h = scene.height;
+        scene.width = w;
+        scene.height = h;
+        for layer in &mut scene.layers {
+            if layer.transform.x == 0
+                && layer.transform.y == 0
+                && layer.transform.width == prev_w
+                && layer.transform.height == prev_h
+            {
+                layer.transform.width = w;
+                layer.transform.height = h;
+            }
+        }
     }
 }
 
@@ -405,9 +537,33 @@ fn run(
     replay: Option<Arc<Mutex<ReplayBuffer>>>,
     control: Option<Arc<Mutex<LiveCaptureControl>>>,
 ) -> R<StudioSummary> {
-    let mut session = StudioSession::load(settings)?;
+    let mut scenes =
+        super::scene::SceneSet::load().unwrap_or_else(|_| super::scene::SceneSet::default_set());
+    let pre_resolved_display = if scenes
+        .active_scene()
+        .is_some_and(scene_tracks_display_bounds)
+    {
+        let rect = DisplaySource::configured_display(settings)?;
+        resize_active_scene_canvas(&mut scenes, rect.width, rect.height);
+        Some(rect)
+    } else {
+        None
+    };
+    let mut session = StudioSession::load_with_scenes(settings, scenes)?;
+    let pinned_canvas = (
+        session
+            .scenes()
+            .active_scene()
+            .map(|s| s.width)
+            .unwrap_or(session.encoder_config().width),
+        session
+            .scenes()
+            .active_scene()
+            .map(|s| s.height)
+            .unwrap_or(session.encoder_config().height),
+    );
     let clock: Clock = Arc::new(AtomicU64::new(0));
-    register_scene_sources(&mut session, &clock, &stop)?;
+    register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
 
     // The recording file: the platform encoder writes the composited
     // picture into a real media file.
@@ -506,7 +662,9 @@ fn run(
     let mut last_window_probe_ms: Option<u64> = None;
     let mut os_window_title = String::new();
     let mut os_window_process = String::new();
-    while !stop.load(Ordering::Relaxed) {
+    let mut step_iters = 0u64;
+    while !stop.load(Ordering::Relaxed) || (count == 0 && step_iters < 4) {
+        step_iters += 1;
         let tick = Instant::now();
         let pts = start.elapsed().as_millis() as u64;
         clock.store(pts, Ordering::Relaxed);
@@ -538,7 +696,8 @@ fn run(
                 .position(|scene| scene.name == name)
                 .ok_or_else(|| format!("Scene {name:?} is unavailable to the capture"))?;
             session.scenes_mut().active = index;
-            register_scene_sources(&mut session, &clock, &stop)?;
+            resize_active_scene_canvas(session.scenes_mut(), pinned_canvas.0, pinned_canvas.1);
+            register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
             if let Some((tr_kind, tr_dur)) = pending_tr {
                 session.begin_transition(prev_active, &tr_kind, tr_dur, Some(pts));
             }
@@ -1106,9 +1265,20 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
         .collect();
     let w = session.scenes().scenes[scene_index].width;
     let h = session.scenes().scenes[scene_index].height;
-    if target_layers.is_empty() || target_layers.iter().any(|(k, _)| *k == SourceKind::Screen) {
-        if let Ok(rect) = DisplaySource::primary_display() {
+    if target_layers.is_empty()
+        || target_layers
+            .iter()
+            .any(|(k, _)| matches!(*k, SourceKind::Screen | SourceKind::Window))
+    {
+        if let Ok(rect) = DisplaySource::configured_display(settings).or_else(|_| DisplaySource::primary_display()) {
             attach_display(&mut session, rect, clock.clone());
+            for (kind, id) in &target_layers {
+                if matches!(*kind, SourceKind::Screen | SourceKind::Window) && id != DISPLAY_SOURCE_ID {
+                    session
+                        .registry_mut()
+                        .register(id, Box::new(DisplaySource::new(rect, clock.clone())));
+                }
+            }
         }
     }
     for (kind, id) in target_layers {
@@ -1137,7 +1307,9 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
 
 fn register_scene_sources(
     session: &mut StudioSession,
+    settings: &EngineSettings,
     clock: &Clock,
+    pre_resolved: Option<CaptureRect>,
     stop: &Arc<AtomicBool>,
 ) -> R<()> {
     let active_idx = session.scenes().active;
@@ -1155,9 +1327,23 @@ fn register_scene_sources(
         })
         .collect();
     let active_has_layers = all_visible.iter().any(|(is_act, _, _, _, _)| *is_act);
-    if !active_has_layers || all_visible.iter().any(|(is_act, kind, _, _, _)| *is_act && *kind == SourceKind::Screen) {
-        let rect = DisplaySource::primary_display()?;
+    if !active_has_layers
+        || all_visible
+            .iter()
+            .any(|(_, kind, _, _, _)| matches!(*kind, SourceKind::Screen | SourceKind::Window))
+    {
+        let rect = match pre_resolved {
+            Some(rect) => rect,
+            None => DisplaySource::configured_display(settings)?,
+        };
         attach_display(session, rect, clock.clone());
+        for (_, kind, id, _, _) in &all_visible {
+            if matches!(*kind, SourceKind::Screen | SourceKind::Window) && id != DISPLAY_SOURCE_ID {
+                session
+                    .registry_mut()
+                    .register(id, Box::new(DisplaySource::new(rect, clock.clone())));
+            }
+        }
     }
     for (is_active, kind, id, width, height) in all_visible {
         match kind {

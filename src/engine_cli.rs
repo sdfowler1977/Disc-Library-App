@@ -4124,6 +4124,48 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
     }
 }
 
+/// Persist the shared `studio.json` registry document under `studio.lock`,
+/// retaining any legacy unified picture overrides verbatim.
+pub fn save_studio_settings(registry: &crate::settings_registry::SettingsRegistry) -> R<()> {
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(dir.join("studio.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    save_studio_settings_unlocked(registry, &dir)
+}
+
+fn save_studio_settings_unlocked(
+    registry: &crate::settings_registry::SettingsRegistry,
+    dir: &Path,
+) -> R<()> {
+    let mut document = registry.to_json();
+    // Retain older Studio values as user data, even though the
+    // unified settings file is now authoritative for these controls.
+    remove_unified_overrides(&mut document);
+    let studio_path = dir.join("studio.json");
+    match std::fs::read_to_string(&studio_path) {
+        Ok(text) => {
+            let previous: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("{}: {e}", studio_path.display()))?;
+            for key in UNIFIED_KEYS {
+                if let Some(value) = previous.get("overrides").and_then(|v| v.get(key)).cloned() {
+                    if let Some(saved) = document.get_mut("overrides").and_then(Value::as_object_mut) {
+                        saved.insert(key.to_owned(), value);
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", studio_path.display())),
+    }
+    crate::queue::save(&studio_path, &document.to_string())
+}
+
 // Consult the unified picture store only for requested values. An invalid
 // row must not prevent unrelated Studio work or reads of other settings.
 fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, requested: Option<&str>) -> R<()> {
@@ -4490,7 +4532,7 @@ fn persist_widget_state(
             crate::settings_registry::SettingValue::Text(wrapped.to_string()),
         )
         .map_err(|e| e.to_string())?;
-    save_settings_store(settings, &dir)
+    save_studio_settings_unlocked(settings, &dir)
 }
 
 /// Persist the state produced by a capture studio widget operation result.
@@ -4549,44 +4591,12 @@ pub(crate) fn save_runtime_settings(
     if let Some(first) = findings.first() {
         return Err(format!("studio.json validation failed for {}: {}", first.key, first.reason));
     }
-    let dir = crate::queue::home();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let lock = File::options()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(dir.join("studio.lock"))
-        .map_err(|e| e.to_string())?;
-    lock.lock().map_err(|e| e.to_string())?;
-    save_settings_store(settings, &dir)
+    save_studio_settings(settings)
 }
 
 /// Path to the live `studio.json` configuration document.
 pub(crate) fn studio_settings_path() -> PathBuf {
     crate::queue::home().join("studio.json")
-}
-
-/// Write the settings store to studio.json, retaining the older Studio values
-/// the unified picture store now owns, so the retained copies survive every
-/// save path.
-fn save_settings_store(
-    settings: &crate::settings_registry::SettingsRegistry,
-    dir: &std::path::Path,
-) -> R<()> {
-    let mut document = settings.to_json();
-    remove_unified_overrides(&mut document);
-    if let Ok(text) = std::fs::read_to_string(dir.join("studio.json")) {
-        if let Ok(previous) = serde_json::from_str::<Value>(&text) {
-            for key in UNIFIED_KEYS {
-                if let Some(value) = previous.get("overrides").and_then(|v| v.get(key)).cloned() {
-                    if let Some(saved) = document.get_mut("overrides").and_then(Value::as_object_mut) {
-                        saved.insert(key.to_owned(), value);
-                    }
-                }
-            }
-        }
-    }
-    crate::queue::save(&dir.join("studio.json"), &document.to_string())
 }
 
 pub fn settings_command(args: &[String]) -> R<String> {
@@ -4623,6 +4633,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
         }
         _ => {}
     }
+    let before_settings = settings.clone();
     let value = match cli_dispatch(args, &mut settings) {
         CliOutcome::Described(rows) => {
             for (key, _, _) in OPERATIONS {
@@ -4660,13 +4671,28 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 let defaults = settings.get_text(row.key).map_err(|e| e.to_string())?;
                 operation_defaults(row.key, &defaults)?;
             }
-            settings
-                .set_user(row.key, row.value.clone())
-                .map_err(|e| e.to_string())?;
+            let final_row = if crate::capture_select::is_capture_setting_key(row.key) {
+                let raw = args
+                    .get(1)
+                    .and_then(|pair| pair.split_once('='))
+                    .map(|(_, value)| value)
+                    .unwrap_or_default();
+                settings = crate::capture_select::apply_capture_updates_live(
+                    &before_settings,
+                    &[(row.key, raw)],
+                    crate::settings_registry::Origin::Profile,
+                )?;
+                settings.view(row.key).map_err(|e| e.to_string())?
+            } else {
+                settings
+                    .set_user(row.key, row.value.clone())
+                    .map_err(|e| e.to_string())?;
+                row
+            };
             let dir = crate::queue::home();
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            save_settings_store(&settings, &dir)?;
-            view_to_json(&row)
+            save_studio_settings_unlocked(&settings, &dir)?;
+            view_to_json(&final_row)
         }
     };
     Ok(value.to_string())

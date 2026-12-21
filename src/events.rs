@@ -5,6 +5,8 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
     crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
         .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
+    crate::dazzle_monitor_picker::validate_shipped_declaration()
+        .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
     let win = start(snapshot.is_some());
     let mut a = App::try_new(win)?;
     let mut c = Canvas::new(1200, 750);
@@ -154,6 +156,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     let mut initial_scan=true;
     let mut dirty = true;
     let mut down = None;
+    let mut down_pt = (-1i32, -1i32);
     let mut msg = Msg::default();
     let mut last = Instant::now();
     loop {
@@ -173,10 +176,18 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     }
                     cursor(ix.is_some());
                     if msg.id == 0x201 {
-                        down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone())
+                        down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone());
+                        down_pt = a.hover;
                     }
                     if msg.id == 0x202 {
-                        if let Some(i) = ix {
+                        if down.as_deref() == Some("cap_overlay_preview")
+                            && ((a.hover.0 - down_pt.0).abs() >= 4
+                                || (a.hover.1 - down_pt.1).abs() >= 4)
+                        {
+                            if a.drag_cap_overlay_preview(down_pt, a.hover) {
+                                dirty = true;
+                            }
+                        } else if let Some(i) = ix {
                             if down.as_ref() == Some(&a.hits[i].action) {
                                 hit = Some(i)
                             }
@@ -208,41 +219,44 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         dirty = true;
                     } else if msg.id == 0x100 {
                         dirty = true;
-                        match msg.wp {
-                            27 if a.page == Page::Settings && a.settings_editing.is_some() => {
-                                a.settings_editing = None;
-                                a.all = false;
-                            }
-                            27 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
-                                a.accelerator_editing = None;
-                                a.all = false;
-                            }
-                            27 => a.close(),
-                            13 if a.page == Page::Settings && a.settings_editing.is_some() => {
-                                if let Err(error) = a.commit_studio_json_edit() { a.status = error; }
-                            }
-                            13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
-                                if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
-                            }
-                            9 => {
-                                let len = a.hits.len().max(1);
-                                a.focus = if get_key_state(16) < 0 {
-                                    a.focus.min(len).checked_sub(1).unwrap_or(len - 1)
-                                } else {
-                                    a.focus.wrapping_add(1) % len
+                        let shift = get_key_state(16) < 0;
+                        if !a.handle_capture_key(msg.wp, ctrl, shift) {
+                            match msg.wp {
+                                27 if a.page == Page::Settings && a.settings_editing.is_some() => {
+                                    a.settings_editing = None;
+                                    a.all = false;
                                 }
-                            }
-                            13 | 32 if a.focus < a.hits.len() => {
-                                hit = Some(a.focus);
-                            }
-                            65 if ctrl => a.all = true,
-                            86 if ctrl => a.input(&clip(win, None)),
-                            13 if a.page == Page::Details => {
-                                if let Some(i) = a.hits.iter().position(|h| h.action == "retry") {
-                                    hit = Some(i)
+                                27 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
+                                    a.accelerator_editing = None;
+                                    a.all = false;
                                 }
+                                27 => a.close(),
+                                13 if a.page == Page::Settings && a.settings_editing.is_some() => {
+                                    if let Err(error) = a.commit_studio_json_edit() { a.status = error; }
+                                }
+                                13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
+                                    if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
+                                }
+                                9 => {
+                                    let len = a.hits.len().max(1);
+                                    a.focus = if shift {
+                                        a.focus.min(len).checked_sub(1).unwrap_or(len - 1)
+                                    } else {
+                                        a.focus.wrapping_add(1) % len
+                                    }
+                                }
+                                13 | 32 if a.focus < a.hits.len() => {
+                                    hit = Some(a.focus);
+                                }
+                                65 if ctrl => a.all = true,
+                                86 if ctrl => a.input(&clip(win, None)),
+                                13 if a.page == Page::Details => {
+                                    if let Some(i) = a.hits.iter().position(|h| h.action == "retry") {
+                                        hit = Some(i)
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 }
