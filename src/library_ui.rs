@@ -15,9 +15,11 @@ struct Librarian {
     seasons: Option<Vec<crate::library::SeasonRow>>,
     catalog_view: bool,
     formats_view: bool,
+    library_view: bool,
     extensions_draft: String,
     probe_content: bool,
     catalog_json: DiscPlan,
+    library_json: DiscPlan,
 }
 impl App {
     fn poll_library(&mut self) -> bool {
@@ -136,10 +138,114 @@ impl App {
         self.all = false;
         self.page = Page::Batch;
     }
+    /// Resolves the movie folder for the local media library catalog from
+    /// active config, organizer shelves, or `disc.movie_folder` in `studio.json`.
+    fn library_catalog_root(&self) -> Option<PathBuf> {
+        let candidates = [
+            Some(self.cfg.dest.trim().to_owned()),
+            self.lib
+                .settings
+                .as_ref()
+                .map(|s| s.movies.display().to_string()),
+            crate::engine_cli::runtime_settings()
+                .ok()
+                .and_then(|s| s.get_text("disc.movie_folder").ok()),
+            self.studio_settings.get_text("disc.movie_folder").ok(),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_dir() {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+    /// Runs one local media library catalog operation through the product's
+    /// own command path, so the interface, the command line and the request
+    /// surface all take the same route into the catalog.
+    fn library_operation(&mut self, input: DiscPlan) -> R<()> {
+        self.lib.library_json =
+            crate::engine_cli::gui_operation("library_catalog", &input.to_string())?;
+        Ok(())
+    }
+    /// The destination folder the save action writes into, when the field
+    /// holds a folder name.
+    fn library_destination(&self) -> Option<String> {
+        self.lib
+            .disc
+            .get("library-dest")?
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    }
+    /// Saves every file the catalog holds into the destination folder. Each
+    /// copy is staged, verified and committed through the save journal, and
+    /// a copy that fails is counted rather than hidden.
+    fn library_save_all(&mut self, destination: &str) -> R<(usize, usize)> {
+        if self.lib.library_json["titles"].as_array().is_none() {
+            let _ = self.library_operation(serde_json::json!({ "action": "report" }));
+        }
+        let titles = self
+            .lib
+            .library_json["titles"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut saved = 0;
+        let mut failed = 0;
+        for title in &titles {
+            for file in title["files"].as_array().cloned().unwrap_or_default() {
+                let Some(source) = file["path"].as_str() else {
+                    continue;
+                };
+                let input = serde_json::json!({
+                    "action": "save",
+                    "source": source,
+                    "destination": destination,
+                });
+                match crate::engine_cli::gui_operation("library_catalog", &input.to_string()) {
+                    Ok(result) => {
+                        saved += 1;
+                        self.lib.library_json = result;
+                    }
+                    Err(_) => failed += 1,
+                }
+            }
+        }
+        self.library_operation(serde_json::json!({ "action": "status" }))?;
+        Ok((saved, failed))
+    }
+    /// Recovers every save job the journal of the catalog directory holds.
+    fn library_recover(&mut self) -> R<usize> {
+        let result = crate::engine_cli::gui_operation(
+            "library_catalog",
+            &serde_json::json!({ "action": "recover" }).to_string(),
+        )?;
+        let recovered = result["jobs"].as_array().map_or(0, Vec::len);
+        self.lib.library_json = result;
+        Ok(recovered)
+    }
     fn library_action(&mut self, k: &str) -> R<()> {
         if k == "open" {
             if self.cfg != self.edit {
                 return Err("Apply your movie folder first.".into());
+            }
+            if self.cfg.dest.trim().is_empty() {
+                if let Some(folder) = crate::engine_cli::runtime_settings()
+                    .ok()
+                    .and_then(|s| s.get_text("disc.movie_folder").ok())
+                    .or_else(|| self.studio_settings.get_text("disc.movie_folder").ok())
+                {
+                    let trimmed = folder.trim();
+                    if !trimmed.is_empty() {
+                        self.cfg.dest = trimmed.to_owned();
+                        self.edit.dest = trimmed.to_owned();
+                    }
+                }
             }
             self.page = Page::Library;
             if self.lib.waiting.is_some() {
@@ -150,6 +256,104 @@ impl App {
                 ..Default::default()
             };
             return self.library_worker("scan");
+        }
+        if k == "library" || k.starts_with("library-") {
+            match k {
+                "library-back" => {
+                    self.lib.library_view = false;
+                    self.lib.field.clear();
+                    self.lib.pos = 0;
+                    self.lib.note.clear();
+                }
+                "library" | "library-refresh" => {
+                    self.lib.library_view = true;
+                    self.lib.catalog_view = false;
+                    self.lib.formats_view = false;
+                    self.lib.seasons = None;
+                    self.lib.pos = 0;
+                    if let Some(root) = self.library_catalog_root() {
+                        let root_str = root.display().to_string();
+                        let dest_empty = self
+                            .lib
+                            .disc
+                            .get("library-dest")
+                            .and_then(|v| v.as_str())
+                            .is_none_or(|text| text.trim().is_empty());
+                        if dest_empty {
+                            self.lib.disc["library-dest"] = root_str.clone().into();
+                        }
+                        self.library_operation(serde_json::json!({
+                            "action": "scan",
+                            "root": root_str,
+                        }))?;
+                        let catalog = &self.lib.library_json["catalog"];
+                        let missing = catalog["missing"].as_u64().unwrap_or(0);
+                        self.lib.note = if missing > 0 {
+                            format!(
+                                "Catalogued {} file(s): {} movie(s), {} episode(s), {} missing.",
+                                catalog["entries"].as_u64().unwrap_or(0),
+                                catalog["movies"].as_u64().unwrap_or(0),
+                                catalog["episodes"].as_u64().unwrap_or(0),
+                                missing
+                            )
+                        } else {
+                            format!(
+                                "Catalogued {} file(s): {} movie(s), {} episode(s).",
+                                catalog["entries"].as_u64().unwrap_or(0),
+                                catalog["movies"].as_u64().unwrap_or(0),
+                                catalog["episodes"].as_u64().unwrap_or(0)
+                            )
+                        };
+                    } else {
+                        self.library_operation(serde_json::json!({ "action": "report" }))?;
+                        let catalog = &self.lib.library_json["catalog"];
+                        let entries = catalog["entries"].as_u64().unwrap_or(0);
+                        let missing = catalog["missing"].as_u64().unwrap_or(0);
+                        self.lib.note = if entries > 0 || missing > 0 {
+                            format!(
+                                "Loaded {} saved file(s) ({} missing). Connect a movie folder to rescan.",
+                                entries, missing
+                            )
+                        } else {
+                            "Library catalog open. Connect a movie folder or scan from Operations."
+                                .into()
+                        };
+                    }
+                }
+                "library-save" => {
+                    let destination = self
+                        .library_destination()
+                        .ok_or("Name a destination folder first.")?;
+                    let (saved, failed) = self.library_save_all(&destination)?;
+                    self.lib.note = if failed == 0 {
+                        format!("Saved {saved} file(s) to {destination}.")
+                    } else {
+                        format!(
+                            "Saved {saved} file(s); {failed} failed. The journal holds every job."
+                        )
+                    };
+                }
+                "library-recover" => {
+                    let recovered = self.library_recover()?;
+                    self.lib.note = format!(
+                        "Recovered {recovered} save job(s) from the journal."
+                    );
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if self.lib.library_view && matches!(k, "edit:library-dest" | "prev" | "next") {
+            match k {
+                "edit:library-dest" => {
+                    self.lib.field = "library-dest".into();
+                    self.all = true;
+                }
+                "next" => self.lib.pos += self.lib.rows,
+                "prev" => self.lib.pos = self.lib.pos.saturating_sub(self.lib.rows),
+                _ => {}
+            }
+            return Ok(());
         }
         if self.lib.waiting.is_some() || self.lib.queen.is_some() {
             return Err("Check in progress.".into());
@@ -559,6 +763,264 @@ impl App {
             c.txt(x, bottom - 50, span, &self.lib.note, 14, false, AMBER);
             return;
         }
+        if self.lib.library_view {
+            let lib_decl = crate::dazzle_catalog_widgets::library_catalog();
+            let catalog_dir = crate::engine_cli::library_catalog_config().catalog_dir;
+            let catalog = crate::library_catalog::Catalog::open(&catalog_dir)
+                .unwrap_or_else(|_| crate::library_catalog::Catalog::empty(&catalog_dir));
+            let library_view = crate::dazzle_catalog_widgets::library_view(&catalog);
+            let journal_scan = catalog.scan_journal();
+            let library_error = match (&library_view, &journal_scan) {
+                (Ok(_), Ok(_)) => String::new(),
+                (Err(error), _) | (_, Err(error)) => error.clone(),
+            };
+            c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
+            c.txt(
+                x,
+                t + 19,
+                span - 120,
+                lib_decl.root_title("Library"),
+                24,
+                true,
+                WHITE,
+            );
+            self.btn(c, right - 96, t + 17, 96, 34, "lib:library-back", "Back", 0);
+            let actions = crate::dazzle_catalog_widgets::library_actions();
+            self.btn(
+                c,
+                x,
+                t + 64,
+                146,
+                34,
+                "lib:library-refresh",
+                lib_decl.action_label(actions[0], "Refresh catalog"),
+                1,
+            );
+            self.btn(
+                c,
+                x + 156,
+                t + 64,
+                176,
+                34,
+                "lib:library-save",
+                lib_decl.action_label(actions[1], "Save to destination"),
+                0,
+            );
+            self.btn(
+                c,
+                x + 342,
+                t + 64,
+                140,
+                34,
+                "lib:library-recover",
+                lib_decl.action_label(actions[2], "Recover saves"),
+                0,
+            );
+            let destination = self
+                .lib
+                .disc
+                .get("library-dest")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_owned();
+            self.disc_field(
+                c,
+                x + 492,
+                t + 64,
+                span - 492,
+                "library-dest",
+                &destination,
+                "Destination folder",
+            );
+            let (entry_count, exact, probable, journal_count) = if let Ok(view) = &library_view {
+                (
+                    catalog.entries().len(),
+                    view.duplicates_exact.len(),
+                    view.duplicates_probable.len(),
+                    view.journal.len(),
+                )
+            } else {
+                let catalog_state = &self.lib.library_json["catalog"];
+                let duplicates = &self.lib.library_json["duplicates"];
+                (
+                    catalog_state["entries"].as_u64().unwrap_or(0) as usize,
+                    duplicates["exact"].as_array().map_or(0, Vec::len),
+                    duplicates["probable"].as_array().map_or(0, Vec::len),
+                    self.lib.library_json["journal"]
+                        .as_array()
+                        .map_or(0, Vec::len),
+                )
+            };
+            let missing_count = catalog.missing_entries().len();
+            c.txt(
+                x,
+                t + 112,
+                span,
+                &format!(
+                    "{entry_count} CATALOGUED   /   {missing_count} MISSING   /   {exact} IDENTICAL CONTENT   /   {probable} MATCHING STRUCTURE   /   {journal_count} JOURNAL JOB(S)"
+                ),
+                13,
+                true,
+                CYAN,
+            );
+            let mut rows_text: Vec<(String, String, bool)> = Vec::new();
+            if let Ok(scan) = &journal_scan {
+                if !scan.corrupt_lines.is_empty() {
+                    rows_text.push((
+                        "Journal warning".to_owned(),
+                        format!(
+                            "{} mid-file corrupt line(s); press Recover saves to quarantine",
+                            scan.corrupt_lines.len()
+                        ),
+                        true,
+                    ));
+                } else if scan.torn_tail_bytes > 0 {
+                    rows_text.push((
+                        "Journal warning".to_owned(),
+                        format!(
+                            "Torn EOF tail ({} byte(s)); press Recover saves to trim",
+                            scan.torn_tail_bytes
+                        ),
+                        true,
+                    ));
+                }
+            }
+            for missing in catalog.missing_entries().values() {
+                let title = match &missing.title {
+                    crate::library_catalog::Title::Movie { name } => name.clone(),
+                    crate::library_catalog::Title::Episode {
+                        show,
+                        season,
+                        episode,
+                    } => format!("{show} S{season:02}E{episode:02}"),
+                };
+                rows_text.push((
+                    format!("Missing: {title}"),
+                    missing.path.clone(),
+                    true,
+                ));
+            }
+            if let Ok(view) = &library_view {
+                for row in &view.titles {
+                    let detail = if row.episode {
+                        let repeated = if row.repeated > 0 {
+                            format!(", {} held more than once", row.repeated)
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "{} file(s) over {} season(s){repeated}",
+                            row.files, row.seasons
+                        )
+                    } else {
+                        format!("{} file(s)", row.files)
+                    };
+                    rows_text.push((row.title.clone(), detail, row.repeated > 0));
+                }
+                for badge in view
+                    .duplicates_exact
+                    .iter()
+                    .chain(view.duplicates_probable.iter())
+                {
+                    rows_text.push((
+                        badge.label.to_owned(),
+                        format!(
+                            "{} keeps {} file(s)   ·   proven by {}",
+                            badge.keeper,
+                            badge.members.len(),
+                            badge.basis
+                        ),
+                        true,
+                    ));
+                }
+                for row in &view.journal {
+                    let state = match &row.note {
+                        Some(note) => format!("{}   ·   {note}", row.state),
+                        None => row.state.to_owned(),
+                    };
+                    rows_text.push((
+                        row.destination.clone(),
+                        format!("{state}   ·   job {}", row.job),
+                        row.state != "committed",
+                    ));
+                }
+            }
+            if let Some(jobs) = self.lib.library_json["jobs"].as_array() {
+                for job in jobs {
+                    let id = job["job"].as_str().unwrap_or("job");
+                    let action = job["action"].as_str().unwrap_or("");
+                    let detail = job["detail"].as_str().unwrap_or("");
+                    if !action.is_empty() {
+                        rows_text.push((
+                            id.to_owned(),
+                            format!("{action}   ·   {detail}"),
+                            action != "Confirmed",
+                        ));
+                    }
+                }
+            }
+            let rows = ((sh - 200) / 34).max(1) as usize;
+            self.lib.rows = rows;
+            let pos = self.lib.pos.min(rows_text.len().saturating_sub(1));
+            self.lib.pos = pos;
+            if rows_text.is_empty() {
+                c.txt(
+                    x,
+                    t + 150,
+                    span,
+                    "Nothing catalogued yet. Refresh the catalog to read the movie folder.",
+                    17,
+                    true,
+                    WHITE,
+                );
+            }
+            for (idx, (left_t, right_t, flagged)) in
+                rows_text.iter().enumerate().skip(pos).take(rows)
+            {
+                let y = t + 142 + (idx - pos) as i32 * 34;
+                c.txt(x, y + 4, span / 2 - 12, left_t, 14, true, WHITE);
+                c.txt(
+                    x + span / 2,
+                    y + 4,
+                    span / 2,
+                    right_t,
+                    14,
+                    false,
+                    if *flagged { AMBER } else { SOFT },
+                );
+            }
+            self.btn(
+                c,
+                x,
+                bottom - 58,
+                100,
+                36,
+                if pos > 0 { "lib:prev" } else { "" },
+                "Previous",
+                0,
+            );
+            self.btn(
+                c,
+                x + 110,
+                bottom - 58,
+                86,
+                36,
+                if pos + rows < rows_text.len() {
+                    "lib:next"
+                } else {
+                    ""
+                },
+                "Next",
+                0,
+            );
+            let note = if library_error.is_empty() {
+                self.lib.note.clone()
+            } else {
+                library_error
+            };
+            c.txt(x + 210, bottom - 50, span - 210, &note, 14, false, AMBER);
+            return;
+        }
         if self.lib.catalog_view {
             let cat_decl = crate::dazzle_catalog_widgets::organizer_catalog_widget();
             c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
@@ -830,7 +1292,7 @@ impl App {
         c.txt(
             x,
             t + 17,
-            span - if batch { 430 } else { 320 },
+            span - if batch { 430 } else { 624 },
             if batch {
                 "Disc programs"
             } else {
@@ -841,6 +1303,11 @@ impl App {
             WHITE,
         );
         self.btn(c, right - 38, t + 17, 38, 34, "close", "@close", 0);
+        if !batch {
+            // Keep Library catalog cleanly to the left of Professional Mode (right-454)
+            // with 10 px clearance and well clear of the "Library organizer" heading.
+            self.btn(c, right - 614, t + 17, 150, 34, "lib:library", "Library catalog", 0);
+        }
         self.btn(
             c,
             right - if batch { 422 } else { 311 },
@@ -1058,7 +1525,7 @@ impl App {
                 1,
             );
         } else if let Some(s) = self.lib.settings.clone() {
-            // TV seasons spans right-311..right-159; keep Advanced left of it with a 9 px gap.
+            // TV seasons spans right-311..right-159; keep Professional Mode left of it with a 9 px gap.
             self.btn(c, right - 454, t + 17, 134, 34, "adv:open", "Professional Mode", if self.adv_open { 2 } else { 0 });
             self.btn(c, right - 147, t + 17, 98, 34, "lib:scan", "Refresh", 0);
             c.txt(
@@ -1496,4 +1963,112 @@ fn dialog_and_advanced_controls_stay_inside_the_window() {
             }
         }
     }
+}
+
+#[test]
+fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder() {
+    let _env_lock = crate::overrides::test_env_lock();
+    let data = crate::overrides::TestDataDir::new("library-catalog-ui-studio-json");
+    let movies = data.path.join("Movies");
+    fs::create_dir_all(&movies).unwrap();
+    fs::write(movies.join("Arrival.2016.mp4"), b"arrival movie content").unwrap();
+
+    // Configure disc.movie_folder ONLY in studio.json (no legacy settings file).
+    fs::write(
+        data.path.join("studio.json"),
+        serde_json::json!({
+            "overrides": {
+                "disc.movie_folder": movies.display().to_string(),
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut a = App::new(start(true));
+    assert_eq!(a.cfg.dest, movies.display().to_string());
+    a.action("lib:open").unwrap();
+    assert!(a.page == Page::Library);
+
+    // Verify "Library catalog" button never overlaps "Library organizer" heading
+    // and never collides with any other header control across sizes.
+    for (w, h) in [(920, 610), (1200, 750), (1920, 1080)] {
+        let mut c = Canvas::new(w, h);
+        a.draw(&mut c);
+        let lw = (c.w as f32 / c.scale) as i32;
+        let sw = (lw - 44).min(960);
+        let x = (lw - sw) / 2 + 26;
+        let lib_btn = a
+            .hits
+            .iter()
+            .find(|r| r.action == "lib:library")
+            .expect("Library catalog button present");
+        assert!(
+            lib_btn.x >= x + 284,
+            "Library catalog button ({}) overlaps Library organizer heading starting at {x}",
+            lib_btn.x
+        );
+        for (i, r) in a.hits.iter().enumerate() {
+            for b in &a.hits[i + 1..] {
+                assert!(
+                    r.x + r.w <= b.x
+                        || b.x + b.w <= r.x
+                        || r.y + r.h <= b.y
+                        || b.y + b.h <= r.y,
+                    "{} overlaps {}",
+                    r.action,
+                    b.action
+                );
+            }
+        }
+    }
+
+    // Clicking "Library catalog" opens the live Library Catalog view even while
+    // organizer scan may be running, without getting stuck on movie-folder gate.
+    a.action("lib:library").unwrap();
+    assert!(a.lib.library_view, "Library catalog view must open");
+    assert!(
+        !a.lib.note.contains("Connect the movie folder first"),
+        "unexpected organizer gate error: {}",
+        a.lib.note
+    );
+    assert!(
+        a.lib.note.contains("Catalogued 1 file(s)"),
+        "expected scanned catalog note, got: {}",
+        a.lib.note
+    );
+    let mut c = Canvas::new(1200, 750);
+    a.draw(&mut c);
+    for expected in [
+        "lib:library-back",
+        "lib:library-refresh",
+        "lib:library-save",
+        "lib:library-recover",
+        "lib:edit:library-dest",
+    ] {
+        assert!(
+            a.hits.iter().any(|h| h.action == expected),
+            "missing Library catalog view control {expected}"
+        );
+    }
+
+    // Even when NO movie folder is configured anywhere, clicking "Library catalog"
+    // must still open the live Library Catalog view without blocking on TV-shows gate
+    // and without creating missing directories.
+    drop(a);
+    let data2 = crate::overrides::TestDataDir::new("library-catalog-ui-no-folder");
+    let mut a2 = App::new(start(true));
+    assert!(a2.cfg.dest.is_empty());
+    a2.action("lib:open").unwrap();
+    a2.action("lib:library").unwrap();
+    assert!(a2.lib.library_view, "Library catalog opens without movie folder");
+    assert!(
+        !a2.lib.note.contains("Connect the movie folder first"),
+        "must not block on TV-shows movie-folder gate: {}",
+        a2.lib.note
+    );
+    assert!(
+        !data2.path.join("library-catalog").exists(),
+        "opening empty Library catalog must not create missing directory"
+    );
 }

@@ -1006,6 +1006,314 @@ fn format_codec_widgets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    let catalog = &response["catalog"];
+    let entries = catalog["entries"].as_u64().unwrap_or(0);
+    let movies = catalog["movies"].as_u64().unwrap_or(0);
+    let episodes = catalog["episodes"].as_u64().unwrap_or(0);
+    let missing_count = catalog["missing"]
+        .as_u64()
+        .unwrap_or_else(|| response["missing"].as_array().map_or(0, Vec::len) as u64);
+    let catalog_dir = response["catalog_dir"].as_str().unwrap_or("");
+    let integrity = &response["journal_integrity"];
+    let integrity_state = integrity["state"].as_str().unwrap_or("clean");
+
+    let push_integrity_warnings = |out: &mut Vec<String>| {
+        if let Some(qfile) = integrity["quarantined_file"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            push_wrapped(out, format!("Quarantine file: {qfile}"));
+        }
+        if let Some(warnings) = integrity["warnings"].as_array() {
+            for warning in warnings {
+                if let Some(text) = warning.as_str().filter(|s| !s.is_empty()) {
+                    push_wrapped(out, format!("Warning: {text}"));
+                }
+            }
+        }
+    };
+
+    let push_titles_and_duplicates = |out: &mut Vec<String>| {
+        let exact = response["duplicates"]["exact"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let probable = response["duplicates"]["probable"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let quality = response["quality_duplicates"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        push_wrapped(
+            out,
+            format!(
+                "Duplicates: {} exact content  ·  {} matching structure  ·  {} quality group(s)",
+                exact.len(),
+                probable.len(),
+                quality.len()
+            ),
+        );
+        for group in exact {
+            let keeper = group["keeper"].as_str().unwrap_or("unknown");
+            let count = group["files"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                out,
+                format!("Exact duplicate: {count} file(s)  ·  Keeper: {keeper}"),
+            );
+        }
+        for group in probable {
+            let keeper = group["keeper"].as_str().unwrap_or("unknown");
+            let count = group["files"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                out,
+                format!("Probable duplicate: {count} file(s)  ·  Keeper: {keeper}"),
+            );
+        }
+        if let Some(missing_items) = response["missing"].as_array().filter(|m| !m.is_empty()) {
+            for item in missing_items {
+                let title = item["title"].as_str().unwrap_or("Unknown title");
+                let name = item["name"].as_str().unwrap_or("");
+                let path = item["path"].as_str().unwrap_or(name);
+                push_wrapped(out, format!("Missing: {title}  ·  {path}"));
+            }
+        }
+        if let Some(titles) = response["titles"].as_array() {
+            for item in titles {
+                let title = item["title"].as_str().unwrap_or("Untitled");
+                let is_episode = item["episode"].as_bool().unwrap_or(false);
+                let is_missing = item["missing"].as_bool().unwrap_or(false);
+                let file_count = item["files"].as_array().map_or(0, Vec::len);
+                let missing_files = item["missing_files"].as_array().map_or(0, Vec::len);
+                if is_missing {
+                    let names = item["missing_files"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|f| f["name"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    push_wrapped(
+                        out,
+                        format!("Missing title: {title}  ·  file removed ({names})"),
+                    );
+                } else if is_episode {
+                    let seasons = item["seasons"].as_array().map_or(0, Vec::len);
+                    let repeated = item["repeated"].as_array().map_or(0, Vec::len);
+                    let mut detail =
+                        format!("Show: {title}  ·  {file_count} file(s) across {seasons} season(s)");
+                    if repeated > 0 {
+                        detail.push_str(&format!("  ·  {repeated} repeated episode(s)"));
+                    }
+                    if missing_files > 0 {
+                        detail.push_str(&format!("  ·  {missing_files} missing copy"));
+                    }
+                    push_wrapped(out, detail);
+                } else {
+                    let mut detail = format!("Movie: {title}  ·  {file_count} file(s)");
+                    if missing_files > 0 {
+                        detail.push_str(&format!("  ·  {missing_files} missing copy"));
+                    }
+                    push_wrapped(out, detail);
+                }
+            }
+        }
+        if let Some(series_list) = response["series"].as_array() {
+            for show in series_list {
+                let show_name = show["show"].as_str().unwrap_or("Show");
+                for season in show["seasons"].as_array().into_iter().flatten() {
+                    let num = season["season"].as_u64().unwrap_or(0);
+                    let eps = season["episodes"].as_array().map_or(0, Vec::len);
+                    let gaps = season["missing"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(OperationValue::as_u64)
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>();
+                    if !gaps.is_empty() {
+                        push_wrapped(
+                            out,
+                            format!(
+                                "Series {show_name} Season {num:02}: {eps} present  ·  missing episode(s): {}",
+                                gaps.join(", ")
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    };
+
+    match action {
+        "scan" => {
+            let scan = &response["scan"];
+            let added = scan["added"].as_u64().unwrap_or(0);
+            let updated = scan["updated"].as_u64().unwrap_or(0);
+            let unchanged = scan["unchanged"].as_u64().unwrap_or(0);
+            let removed = scan["removed"].as_u64().unwrap_or(0);
+            let digests = scan["digests_taken"].as_u64().unwrap_or(0);
+            let mut header = format!(
+                "Library catalog scan: {entries} present ({movies} movie(s), {episodes} episode(s))"
+            );
+            if missing_count > 0 {
+                header.push_str(&format!("  ·  {missing_count} missing"));
+            }
+            push_wrapped(&mut lines, header);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Changes: +{added} added  ·  {updated} updated  ·  {unchanged} unchanged  ·  {removed} removed  ·  {digests} digest(s) taken"
+                ),
+            );
+            if let Some(root) = response["root"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Library root: {root}"));
+            }
+            if !catalog_dir.is_empty() {
+                push_wrapped(&mut lines, format!("Catalog folder: {catalog_dir}"));
+            }
+            push_titles_and_duplicates(&mut lines);
+            if let Some(errors) = scan["errors"].as_array() {
+                for err in errors {
+                    if let Some(msg) = err.as_str().filter(|s| !s.is_empty()) {
+                        push_wrapped(&mut lines, format!("Error: {msg}"));
+                    }
+                }
+            }
+            push_integrity_warnings(&mut lines);
+        }
+        "report" => {
+            let state_exists = catalog["exists"].as_bool().unwrap_or(entries > 0 || missing_count > 0);
+            if !state_exists && entries == 0 && missing_count == 0 {
+                push_wrapped(
+                    &mut lines,
+                    "Library catalog report: empty catalog (no state saved yet)",
+                );
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Library catalog report: {entries} present ({movies} movie(s), {episodes} episode(s))  ·  {missing_count} missing"
+                    ),
+                );
+            }
+            if !catalog_dir.is_empty() {
+                push_wrapped(&mut lines, format!("Catalog folder: {catalog_dir}"));
+            }
+            push_titles_and_duplicates(&mut lines);
+        }
+        "save" => {
+            let size = response["size"].as_u64().unwrap_or(0);
+            let journal_len = response["journal"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Library catalog save: verified and committed  ·  Size: {}  ·  Journal: {journal_len} record(s)",
+                    format_byte_count(size)
+                ),
+            );
+            if let Some(src) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {src}"));
+            }
+            if let Some(dst) = response["destination"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Destination: {dst}"));
+            }
+            if let Some(digest) = response["digest"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("SHA-256: {digest}"));
+            }
+            if !catalog_dir.is_empty() {
+                push_wrapped(&mut lines, format!("Catalog folder: {catalog_dir}"));
+            }
+            push_integrity_warnings(&mut lines);
+        }
+        "recover" => {
+            let recovered = response["recovered"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Library catalog recovery: {recovered} job(s) processed  ·  Journal: {}",
+                    integrity_state.replace('_', " ")
+                ),
+            );
+            if !catalog_dir.is_empty() {
+                push_wrapped(&mut lines, format!("Catalog folder: {catalog_dir}"));
+            }
+            push_integrity_warnings(&mut lines);
+            let jobs = response["jobs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            if jobs.is_empty() {
+                lines.push("No save jobs found in the journal.".to_owned());
+            } else {
+                for job in jobs {
+                    let id = job["job"].as_str().unwrap_or("job");
+                    let outcome = job["action"].as_str().unwrap_or("Unknown");
+                    let detail = job["detail"].as_str().unwrap_or("");
+                    let dest = job["destination"].as_str().unwrap_or("");
+                    push_wrapped(
+                        &mut lines,
+                        format!("Job {id}: {outcome}  ·  {detail}  ·  {dest}"),
+                    );
+                }
+            }
+        }
+        "status" => {
+            let jobs = response["jobs"].as_u64().unwrap_or(0);
+            let state_exists = catalog["exists"].as_bool().unwrap_or(entries > 0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Library catalog status: {entries} present ({movies} movie(s), {episodes} episode(s), {missing_count} missing)  ·  {jobs} journal record(s)"
+                ),
+            );
+            if !catalog_dir.is_empty() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Catalog folder: {catalog_dir}  ·  State: {}",
+                        if state_exists { "saved" } else { "not created yet" }
+                    ),
+                );
+            }
+            push_wrapped(
+                &mut lines,
+                format!("Journal integrity: {}", integrity_state.replace('_', " ")),
+            );
+            if let Some(states) = response["job_states"].as_object().filter(|m| !m.is_empty()) {
+                let summary = states
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", v.as_u64().unwrap_or(0)))
+                    .collect::<Vec<_>>()
+                    .join("  ·  ");
+                push_wrapped(&mut lines, format!("Job states: {summary}"));
+            }
+            push_integrity_warnings(&mut lines);
+            if let Some(records) = response["journal"].as_array() {
+                for rec in records {
+                    let id = rec["job"].as_str().unwrap_or("job");
+                    let state = rec["state"].as_str().unwrap_or("unknown");
+                    let dest = rec["destination"].as_str().unwrap_or("");
+                    let note = rec["note"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|n| format!("  ·  {n}"))
+                        .unwrap_or_default();
+                    push_wrapped(&mut lines, format!("Record {id}: {state}  ·  {dest}{note}"));
+                }
+            }
+        }
+        other => {
+            push_wrapped(&mut lines, format!("Library catalog ({other}): complete"));
+            if !catalog_dir.is_empty() {
+                push_wrapped(&mut lines, format!("Catalog folder: {catalog_dir}"));
+            }
+        }
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1014,6 +1322,12 @@ fn operation_result_lines(
     if let Some(resp) = response {
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
+        }
+        if kind == "library_catalog" {
+            let lines = format_library_catalog_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
         }
         if kind == "disc_identify" {
             let lines = format_disc_identify_lines(resp);
@@ -1111,6 +1425,7 @@ fn operation_result_lines(
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "codec_widgets"
+                | "library_catalog"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1233,6 +1548,15 @@ impl OperationPanel {
         if self.kind == "dvd_nav" {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
+        } else if self.kind == "library_catalog" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "scan" => matches!(key, "root" | "directory"),
+                    "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
+                    _ => key == "directory",
+                }
+            });
         }
         fields
     }
@@ -1288,7 +1612,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -1332,6 +1656,17 @@ impl OperationPanel {
                     "ceiling" => key == "ceiling_bytes",
                     "load" => matches!(key, "name" | "system_bytes" | "accelerator_bytes"),
                     "unload" | "touch" => key == "name",
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "library_catalog" {
+                let keep = match self.action {
+                    "scan" => matches!(key, "root" | "directory"),
+                    "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
+                    "report" | "recover" | "status" => key == "directory",
                     _ => false,
                 };
                 if !keep {
@@ -1679,10 +2014,14 @@ impl App {
         if let Some(value) = key.strip_prefix("op:kind:") {
             self.operation.menu_frame = None;
             self.operation.menu_open = false;
-            self.operation.kind = operation_names()
+            let operations = operation_names();
+            let (index, selected) = operations
                 .into_iter()
-                .find(|entry| *entry == value)
+                .enumerate()
+                .find(|(_, entry)| *entry == value)
                 .ok_or("Unknown operation")?;
+            self.operation.kind = selected;
+            self.operation.choices_page = index / 4;
             self.operation.action = if value == "transport_srt" {
                 self.operation.role = "caller";
                 "send"
@@ -1690,7 +2029,7 @@ impl App {
                 "play"
             } else if value == "network_delivery" {
                 "deliver"
-            } else if value == "memory_budget" {
+            } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
             } else {
                 "render"
@@ -1747,8 +2086,17 @@ impl App {
             let page = page
                 .parse::<usize>()
                 .map_err(|_| "Invalid operation page")?;
-            let count = operation_names().len();
-            self.operation.choices_page = page.min(count.saturating_sub(1) / 4);
+            let operations = operation_names();
+            let count = operations.len();
+            let clamped = page.min(count.saturating_sub(1) / 4);
+            self.operation.choices_page = clamped;
+            let start = clamped * 4;
+            let end = (start + 4).min(count);
+            if !operations[start..end].contains(&self.operation.kind) {
+                if let Some(&first) = operations.get(start) {
+                    self.operation_action(&format!("op:kind:{first}"))?;
+                }
+            }
             return Ok(());
         }
         if let Some(rest) = key.strip_prefix("op:choice:") {
@@ -1833,6 +2181,9 @@ impl App {
                 "load" => "load",
                 "unload" => "unload",
                 "touch" => "touch",
+                "scan" => "scan",
+                "report" => "report",
+                "save" => "save",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -1881,7 +2232,7 @@ impl App {
             if !is_path {
                 return Err("Unknown path field".into());
             }
-            let folder = matches!(field, "directory" | "source_folder")
+            let folder = matches!(field, "directory" | "source_folder" | "root" | "destination")
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
@@ -2751,6 +3102,9 @@ impl App {
                             || line.starts_with("Condition: unmeasured")
                             || line.starts_with("Fault:")
                             || line.starts_with("Error:")
+                            || line.starts_with("Warning:")
+                            || line.starts_with("Missing:")
+                            || line.starts_with("Missing title:")
                         {
                             AMBER
                         } else if row == 0
@@ -2766,6 +3120,7 @@ impl App {
                                     | "workload_scheduler"
                                     | "accel_kernels"
                                     | "codec_widgets"
+                                    | "library_catalog"
                             )
                         {
                             CYAN
@@ -4017,5 +4372,154 @@ mod operation_tests {
             "{widget_lines:?}"
         );
         assert!(widget_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{widget_lines:?}");
+    }
+
+    #[test]
+    fn library_catalog_operations_tab_formats_human_readable_lines_and_handles_pager_and_save() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("library-catalog-ops-tab");
+        let library = data.path.join("library");
+        let dest = data.path.join("dest");
+        fs::create_dir_all(library.join("Movies")).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let solo = library.join("Movies/Solo.Film.2024.mp4");
+        let kept = library.join("Movies/Kept.Film.2024.mp4");
+        fs::write(&solo, b"solo media bytes").unwrap();
+        fs::write(&kept, b"kept media bytes").unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.kind, "transport_srt");
+
+        // Page to the page containing Local media library via op:page: and verify
+        // transport_srt buttons are no longer visible while Local media library is active.
+        let lib_index = operation_names()
+            .iter()
+            .position(|name| *name == "library_catalog")
+            .expect("library_catalog listed in Operations");
+        let lib_page = lib_index / 4;
+        for step in 1..=lib_page {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:library_catalog").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.kind, "library_catalog");
+        assert_eq!(app.operation.action, "status");
+        for forbidden in ["op:action:send", "op:role:caller", "op:role:listener", "op:role:rendezvous"] {
+            assert!(
+                !app.hits.iter().any(|h| h.action == forbidden),
+                "stale transport/SRT button {forbidden} still visible on library_catalog"
+            );
+        }
+        for expected in [
+            "op:action:scan",
+            "op:action:report",
+            "op:action:save",
+            "op:action:recover",
+            "op:action:status",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == expected),
+                "missing library_catalog action button {expected}"
+            );
+        }
+
+        // 1. Status on a fresh directory: human-readable lines, zero raw JSON, does not create folder.
+        let default_cat = data.path.join("library-catalog");
+        assert!(!default_cat.exists());
+        execute(&mut app, &mut canvas);
+        assert!(!default_cat.exists(), "read-only status must not create library-catalog dir");
+        let (status_lines, _) = operation_result_lines(
+            "library_catalog",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("library_catalog status formats human-readable lines");
+        assert!(status_lines[0].starts_with("Library catalog status:"), "{status_lines:?}");
+        assert!(status_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{status_lines:?}");
+        assert!(status_lines.iter().all(|l| l.chars().count() <= 108), "{status_lines:?}");
+
+        // 2. Scan: switches to scan action, enters root, formats labeled scan summary.
+        app.action("op:action:scan").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:root"));
+        app.action("op:field:root").unwrap();
+        app.input(library.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let (scan_lines, _) = operation_result_lines(
+            "library_catalog",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("library_catalog scan formats human-readable lines");
+        assert!(scan_lines[0].starts_with("Library catalog scan:"), "{scan_lines:?}");
+        assert!(scan_lines.iter().any(|l| l.starts_with("Changes:")), "{scan_lines:?}");
+        assert!(scan_lines.iter().any(|l| l.contains("Solo Film 2024")), "{scan_lines:?}");
+        assert!(scan_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{scan_lines:?}");
+
+        // 3. Save: source:path field is exposed in Operations tab and save succeeds cleanly.
+        app.action("op:action:save").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "save action must expose source field"
+        );
+        assert!(app.hits.iter().any(|h| h.action == "op:field:destination"));
+        app.action("op:field:source").unwrap();
+        app.input(kept.to_str().unwrap());
+        app.action("op:field:destination").unwrap();
+        app.input(dest.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(dest.join("Kept.Film.2024.mp4").is_file(), "saved file landed on destination");
+        let (save_lines, _) = operation_result_lines(
+            "library_catalog",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("library_catalog save formats human-readable lines");
+        assert!(save_lines[0].starts_with("Library catalog save: verified and committed"), "{save_lines:?}");
+        assert!(save_lines.iter().any(|l| l.starts_with("SHA-256:")), "{save_lines:?}");
+        assert!(save_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{save_lines:?}");
+
+        // 4. Delete Solo.Film.2024.mp4, rescan, then report marks it missing cleanly.
+        fs::remove_file(&solo).unwrap();
+        app.action("op:action:scan").unwrap();
+        execute(&mut app, &mut canvas);
+        app.action("op:action:report").unwrap();
+        execute(&mut app, &mut canvas);
+        let (report_lines, _) = operation_result_lines(
+            "library_catalog",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("library_catalog report formats human-readable lines");
+        assert!(report_lines[0].starts_with("Library catalog report:") && report_lines[0].contains("1 missing"), "{report_lines:?}");
+        assert!(report_lines.iter().any(|l| l.starts_with("Missing:") && l.contains("Solo Film 2024")), "{report_lines:?}");
+        assert!(report_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{report_lines:?}");
+
+        // 5. Recover: formats labeled recovery summary.
+        app.action("op:action:recover").unwrap();
+        execute(&mut app, &mut canvas);
+        let (recover_lines, _) = operation_result_lines(
+            "library_catalog",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("library_catalog recover formats human-readable lines");
+        assert!(recover_lines[0].starts_with("Library catalog recovery:"), "{recover_lines:?}");
+        assert!(recover_lines.iter().any(|l| l.contains("Confirmed")), "{recover_lines:?}");
+        assert!(recover_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{recover_lines:?}");
+
+        // 6. Error lines format cleanly with zero raw JSON.
+        let (err_lines, _) = operation_result_lines(
+            "library_catalog",
+            None,
+            "Error: library_catalog: unknown field \"bogus_field\"",
+        )
+        .expect("library_catalog error formats wrapped lines");
+        assert!(err_lines[0].starts_with("Error:") && err_lines[0].contains("bogus_field"), "{err_lines:?}");
+        assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
     }
 }

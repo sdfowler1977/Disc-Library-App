@@ -144,6 +144,15 @@ impl App {
             self.cfg.device = device;
             self.connect();
         }
+        if key == "disc.movie_folder" {
+            if let Ok(folder) = self.studio_settings.get_text("disc.movie_folder") {
+                let trimmed = folder.trim().to_owned();
+                if self.cfg == self.edit {
+                    self.cfg.dest = trimmed.clone();
+                }
+                self.edit.dest = trimmed;
+            }
+        }
         if crate::capture_select::is_capture_setting_key(key) {
             self.load_cap_selection();
         }

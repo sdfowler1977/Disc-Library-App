@@ -4853,6 +4853,17 @@ impl Desktop {
                     "system_bytes": {"type": "integer"},
                     "accelerator_bytes": {"type": "integer"}
                 });
+            } else if name == "library_catalog" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["scan", "report", "save", "recover", "status"]},
+                    "root": {"type": "string"},
+                    "source": {"type": "string"},
+                    "destination": {"type": "string"},
+                    "file_name": {"type": "string"},
+                    "directory": {"type": "string"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -4987,7 +4998,7 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(k, "network_delivery" | "memory_budget") {
+            if matches!(k, "network_delivery" | "memory_budget" | "library_catalog") {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());

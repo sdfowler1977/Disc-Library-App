@@ -162,7 +162,10 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             props["output"] = json!({"type":"string"});
         }
         if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
-        if matches!(name.as_str(), "network_delivery" | "memory_budget") {
+        if matches!(
+            name.as_str(),
+            "network_delivery" | "memory_budget" | "library_catalog"
+        ) {
             continue;
         }
         if props.get("input").is_none() { continue; }
@@ -314,7 +317,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             }
             continue;
         }
-        if matches!(k, "network_delivery" | "memory_budget")
+        if matches!(k, "network_delivery" | "memory_budget" | "library_catalog")
             && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
@@ -482,7 +485,10 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
         method if a.tools_for_command(method, p).iter().any(|tool| {
             tool["name"] == method
                 && (tool["inputSchema"]["additionalProperties"] == true
-                    || matches!(method, "network_delivery" | "memory_budget"))
+                    || matches!(
+                        method,
+                        "network_delivery" | "memory_budget" | "library_catalog"
+                    ))
         }) => match command(a, method, p) {
             Ok(result) => result,
             Err(reason) => return Some(err(-32602, &reason)),

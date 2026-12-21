@@ -1129,6 +1129,33 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "library_catalog" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => {
+                    return Err(
+                        "The catalog operation needs an action: scan, report, save, recover or status."
+                            .into(),
+                    );
+                }
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The catalog action must be text")?
+                    .to_ascii_lowercase(),
+            };
+            let allowed: &[&str] = match action.as_str() {
+                "scan" => &["action", "root", "directory"],
+                "report" | "recover" | "status" => &["action", "directory"],
+                "save" => &["action", "source", "destination", "file_name", "directory"],
+                other => return Err(format!("The catalog operation has no {other} action.")),
+            };
+            reject_unknown_fields(
+                &Value::Object(fields.clone()),
+                "library_catalog",
+                allowed,
+            )?;
+        }
         _ => {}
     }
     Ok(())
@@ -4334,6 +4361,14 @@ fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value
         )?;
         let _ = operation_path(&Value::Object(values.clone()), "path")?;
     }
+    if name == "library_catalog" {
+        reject_unknown_fields(
+            &Value::Object(values.clone()),
+            "library_catalog",
+            &["directory"],
+        )?;
+        let _ = operation_path(&Value::Object(values.clone()), "directory")?;
+    }
     Ok(values)
 }
 
@@ -4411,7 +4446,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if matches!(name, "network_delivery" | "memory_budget") {
+    if matches!(
+        name,
+        "network_delivery" | "memory_budget" | "library_catalog"
+    ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
     let delivery_action = if name == "network_delivery" {
@@ -4441,11 +4479,16 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         let saved_map =
             operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
-        if matches!(name, "network_delivery" | "memory_budget") {
+        if matches!(
+            name,
+            "network_delivery" | "memory_budget" | "library_catalog"
+        ) {
             let allowed_saved: &[&str] = if name == "network_delivery" {
                 &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
-            } else {
+            } else if name == "memory_budget" {
                 &["mode", "ceiling_bytes", "reserve_bytes"]
+            } else {
+                &["directory"]
             };
             for key in saved_map.keys() {
                 if !allowed_saved.contains(&key.as_str()) {
@@ -4548,6 +4591,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer" => {
             edit::operation(name, &x)
         }
+        "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
         // One-shot CLI runs operate on persisted widget configuration only;
@@ -4580,6 +4624,34 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
     }
     result
+}
+
+/// The configuration the local media library catalog runs with: the
+/// directory its state and its journal live in, and what a scan reads.
+///
+/// An empty `library.catalog_dir` is the product's own data directory. The
+/// catalog and its journal belong there: they must survive on one filesystem
+/// as the save destination does, and it is the directory the product already
+/// writes to.
+pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
+    let settings = runtime_settings().unwrap_or_default();
+    let catalog_dir = settings
+        .get_text("library.catalog_dir")
+        .ok()
+        .map(|path| path.trim().to_owned())
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| crate::queue::home().join("library-catalog"));
+    crate::library_catalog::Config {
+        catalog_dir,
+        scan: crate::library_catalog::ScanOptions {
+            extensions: crate::library::configured_extensions(),
+            probe_content: crate::library::configured_probe_content(),
+        },
+        digest_content: settings
+            .get_bool("library.digest_content")
+            .unwrap_or(true),
+    }
 }
 
 /// Write the state a widget operation left behind into the settings store,

@@ -39,17 +39,62 @@ pub const STAGING_DIR: &str = ".catalog-staging";
 const STATE_FILE: &str = "catalog.json";
 /// The name of the save journal inside the catalog directory.
 const JOURNAL_FILE: &str = "journal.jsonl";
+/// The name of the quarantine file holding corrupt journal lines discovered
+/// during recovery.
+const QUARANTINE_FILE: &str = "journal.quarantine.jsonl";
 
 // ---------------------------------------------------------------------------
 // Titles
 // ---------------------------------------------------------------------------
 
-/// The file extensions the catalog recognizes as media, routed through the
-/// configurable `media_organizer` format union and signature prober.
-pub fn is_media(path: &Path) -> bool {
-    let extensions = crate::library::configured_extensions();
-    let probe = crate::library::configured_probe_content();
-    is_media_with(path, &extensions, probe)
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/// What a catalog scan reads from the configuration.
+///
+/// The module holds no setting of its own. Every value arrives from the
+/// caller, which resolves it through the product's own precedence ladder,
+/// so a catalog reads the same files and takes the same digests on the
+/// command line, over the request surface and in the interface.
+#[derive(Clone, Debug)]
+pub struct ScanOptions {
+    /// The file name suffixes a scan catalogues.
+    pub extensions: Vec<String>,
+    /// Whether a scan reads the head of a file to tell a real film from an
+    /// empty container.
+    pub probe_content: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            extensions: crate::media_organizer::DEFAULT_MEDIA_EXTENSIONS
+                .iter()
+                .map(|extension| (*extension).to_owned())
+                .collect(),
+            probe_content: true,
+        }
+    }
+}
+
+/// The configuration a catalog operation runs with: where the catalog keeps
+/// its state and its journal, and what a scan reads.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The directory that holds the catalog state and the save journal.
+    pub catalog_dir: PathBuf,
+    /// What a scan reads from the configuration.
+    pub scan: ScanOptions,
+    /// Whether a scan takes the content digest of every file the catalog
+    /// does not hold one for.
+    pub digest_content: bool,
+}
+
+/// Whether `path` is a media file: it carries one of the configured
+/// suffixes or, when the prober is on, a recognized media signature.
+pub fn is_media(path: &Path, options: &ScanOptions) -> bool {
+    is_media_with(path, &options.extensions, options.probe_content)
 }
 
 /// Whether `path` matches an explicit extension list or, when enabled, a
@@ -610,9 +655,60 @@ pub struct RecoveryOutcome {
     pub detail: String,
 }
 
+/// One corrupt line discovered inside the save journal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorruptJournalLine {
+    /// 1-based line number inside the journal file.
+    pub line: usize,
+    /// Byte offset where the corrupt line begins.
+    pub offset: u64,
+    /// Why the line failed to parse.
+    pub reason: String,
+    /// Bounded printable preview of the corrupt line.
+    pub preview: String,
+}
+
+/// The parsed view of a journal file, distinguishing a torn EOF tail
+/// (incomplete final line with no trailing newline) from complete corrupt
+/// lines in the middle or body of the journal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JournalScan {
+    /// All valid records parsed from the journal in file order, including
+    /// valid records appearing after a mid-file corrupt line.
+    pub records: Vec<JournalRecord>,
+    /// Byte length of the confirmed prefix when there are no mid-file corrupt
+    /// lines (so a pure torn EOF tail can be trimmed to this length).
+    pub clean_eof_len: u64,
+    /// Number of non-newline-terminated trailing bytes at EOF.
+    pub torn_tail_bytes: u64,
+    /// Complete newline-terminated lines that failed to parse as valid records.
+    pub corrupt_lines: Vec<CorruptJournalLine>,
+}
+
+/// Integrity summary for a save journal before or after recovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalIntegrity {
+    /// One of `"clean"`, `"torn_tail"`, `"torn_tail_trimmed"`,
+    /// `"mid_file_corruption"`, or `"quarantined"`.
+    pub state: &'static str,
+    /// Number of torn EOF bytes detected.
+    pub torn_tail_bytes: u64,
+    /// Corrupt newline-terminated lines detected.
+    pub corrupt_lines: Vec<CorruptJournalLine>,
+    /// Path to the quarantine file when corrupt lines were quarantined.
+    pub quarantined_file: Option<String>,
+    /// Explicit human-readable warnings.
+    pub warnings: Vec<String>,
+}
+
 /// Appends one record to a journal file and flushes it, so the record is
 /// on the disk before the step it describes is claimed as done.
 fn append_record(path: &Path, record: &JournalRecord) -> R<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).msg()?;
+        }
+    }
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -625,44 +721,192 @@ fn append_record(path: &Path, record: &JournalRecord) -> R<()> {
     Ok(())
 }
 
-/// Reads a journal, stopping at the first line that is not a complete,
-/// newline-terminated record. A torn last line means a record was
-/// mid-write when the machine stopped; every record before it is intact.
-/// The second value is the byte length of the confirmed prefix.
-fn read_journal(path: &Path) -> R<(Vec<JournalRecord>, u64)> {
+/// Sanitizes a raw corrupt line into a bounded printable preview.
+fn corrupt_preview(slice: &[u8]) -> String {
+    let text = String::from_utf8_lossy(slice);
+    let cleaned: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(120)
+        .collect();
+    cleaned.trim().to_owned()
+}
+
+/// Parses every line of a journal file, preserving valid trailing records
+/// that appear after mid-file corruption and distinguishing a torn EOF tail
+/// (incomplete last line with no trailing newline) from complete corrupt lines.
+fn scan_journal_file(path: &Path) -> R<JournalScan> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(JournalScan::default()),
         Err(e) => return Err(e.to_string()),
     };
-    let mut records = Vec::new();
-    let mut good = 0u64;
+    let mut scan = JournalScan::default();
     let mut start = 0usize;
+    let mut line_no = 0usize;
     while start < bytes.len() {
+        line_no += 1;
         let Some(offset) = bytes[start..].iter().position(|b| *b == b'\n') else {
+            // Remaining bytes at EOF have no trailing newline: a torn EOF tail.
+            scan.torn_tail_bytes = (bytes.len() - start) as u64;
             break;
         };
         let end = start + offset;
-        let record = std::str::from_utf8(&bytes[start..end])
-            .ok()
-            .and_then(|line| serde_json::from_str::<Value>(line).ok())
-            .and_then(|value| JournalRecord::from_value(&value));
-        let Some(record) = record else {
-            break;
+        let line_slice = &bytes[start..end];
+        let trimmed_slice = if line_slice.ends_with(b"\r") {
+            &line_slice[..line_slice.len() - 1]
+        } else {
+            line_slice
         };
-        records.push(record);
-        good = (end + 1) as u64;
+        let parsed = match std::str::from_utf8(trimmed_slice) {
+            Err(e) => Err(format!("invalid UTF-8: {e}")),
+            Ok(line) => match serde_json::from_str::<Value>(line) {
+                Err(e) => Err(format!("invalid JSON: {e}")),
+                Ok(value) => JournalRecord::from_value(&value)
+                    .ok_or_else(|| "missing or invalid journal record fields".to_owned()),
+            },
+        };
+        match parsed {
+            Ok(record) => {
+                scan.records.push(record);
+                if scan.corrupt_lines.is_empty() {
+                    scan.clean_eof_len = (end + 1) as u64;
+                }
+            }
+            Err(reason) => {
+                scan.corrupt_lines.push(CorruptJournalLine {
+                    line: line_no,
+                    offset: start as u64,
+                    reason,
+                    preview: corrupt_preview(trimmed_slice),
+                });
+            }
+        }
         start = end + 1;
     }
-    Ok((records, good))
+    Ok(scan)
 }
 
-/// Cuts a journal back to its confirmed prefix, dropping a torn tail.
+/// Reads a journal, preserving valid records and reporting the confirmed
+/// prefix length when only an EOF torn tail is present.
+#[cfg(test)]
+fn read_journal(path: &Path) -> R<(Vec<JournalRecord>, u64)> {
+    let scan = scan_journal_file(path)?;
+    Ok((scan.records, scan.clean_eof_len))
+}
+
+/// Cuts a journal back to its confirmed prefix, dropping a torn EOF tail.
 fn truncate_journal(path: &Path, length: u64) -> R<()> {
     let file = OpenOptions::new().write(true).open(path).msg()?;
     file.set_len(length).msg()?;
     file.sync_all().msg()?;
     Ok(())
+}
+
+/// Appends quarantined corrupt lines to the journal quarantine file.
+fn quarantine_corrupt_lines(
+    quarantine_path: &Path,
+    corrupt_lines: &[CorruptJournalLine],
+    torn_tail_bytes: u64,
+) -> R<()> {
+    if let Some(parent) = quarantine_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).msg()?;
+        }
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(quarantine_path)
+        .msg()?;
+    let stamp = now_ns();
+    for entry in corrupt_lines {
+        let row = json!({
+            "quarantined_at_ns": stamp,
+            "kind": "corrupt_line",
+            "line": entry.line,
+            "offset": entry.offset,
+            "reason": entry.reason,
+            "preview": entry.preview,
+        });
+        file.write_all(row.to_string().as_bytes()).msg()?;
+        file.write_all(b"\n").msg()?;
+    }
+    if torn_tail_bytes > 0 {
+        let row = json!({
+            "quarantined_at_ns": stamp,
+            "kind": "torn_tail",
+            "bytes": torn_tail_bytes,
+        });
+        file.write_all(row.to_string().as_bytes()).msg()?;
+        file.write_all(b"\n").msg()?;
+    }
+    file.sync_all().msg()?;
+    Ok(())
+}
+
+/// Atomically rewrites the journal with the preserved valid records.
+fn rewrite_journal(path: &Path, records: &[JournalRecord]) -> R<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).msg()?;
+        }
+    }
+    let mut body = String::new();
+    for record in records {
+        body.push_str(&record.to_json().to_string());
+        body.push('\n');
+    }
+    crate::queue::save(path, &body)
+}
+
+/// Builds a read-only integrity report from a journal scan.
+fn read_only_integrity(scan: &JournalScan) -> JournalIntegrity {
+    if !scan.corrupt_lines.is_empty() {
+        let line_nums = scan
+            .corrupt_lines
+            .iter()
+            .map(|c| c.line.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut warnings = vec![format!(
+            "Mid-file journal corruption on {} line(s) ({line_nums}); {} valid record(s) preserved. Run recover to quarantine corrupt lines without truncating trailing records.",
+            scan.corrupt_lines.len(),
+            scan.records.len()
+        )];
+        if scan.torn_tail_bytes > 0 {
+            warnings.push(format!(
+                "Incomplete torn EOF tail ({} byte(s)) also detected.",
+                scan.torn_tail_bytes
+            ));
+        }
+        JournalIntegrity {
+            state: "mid_file_corruption",
+            torn_tail_bytes: scan.torn_tail_bytes,
+            corrupt_lines: scan.corrupt_lines.clone(),
+            quarantined_file: None,
+            warnings,
+        }
+    } else if scan.torn_tail_bytes > 0 {
+        JournalIntegrity {
+            state: "torn_tail",
+            torn_tail_bytes: scan.torn_tail_bytes,
+            corrupt_lines: Vec::new(),
+            quarantined_file: None,
+            warnings: vec![format!(
+                "Torn EOF tail ({} byte(s)) detected; run recover to trim the incomplete last record.",
+                scan.torn_tail_bytes
+            )],
+        }
+    } else {
+        JournalIntegrity {
+            state: "clean",
+            torn_tail_bytes: 0,
+            corrupt_lines: Vec::new(),
+            quarantined_file: None,
+            warnings: Vec::new(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -671,28 +915,54 @@ fn truncate_journal(path: &Path, length: u64) -> R<()> {
 
 /// The local media library catalog: one entry per media file, keyed by
 /// its path, with the save journal beside it. The catalog state lives in
-/// the directory it is opened with; a missing state file is an empty
-/// catalog, a damaged one is an error rather than a silent reset.
+/// the directory it is opened with; a missing directory or state file is an
+/// empty catalog without mutating the filesystem, while a damaged state file
+/// is an error rather than a silent reset.
 pub struct Catalog {
     dir: PathBuf,
     entries: BTreeMap<String, CatalogEntry>,
+    missing: BTreeMap<String, CatalogEntry>,
 }
 
 impl Catalog {
-    /// Opens the catalog in a directory, creating the directory when it
-    /// does not exist yet.
+    /// Opens the catalog in a directory without mutating the filesystem.
+    /// A missing directory or state file opens as an empty catalog; directories
+    /// are created only when state or journal records are actually written.
     pub fn open(dir: &Path) -> R<Self> {
-        fs::create_dir_all(dir).msg()?;
+        match fs::metadata(dir) {
+            Ok(meta) if !meta.is_dir() => {
+                return Err("The catalog directory path is not a folder.".into());
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(Self::empty(dir));
+            }
+            Err(e) => {
+                return Err(format!("The catalog directory cannot be read: {e}"));
+            }
+            Ok(_) => {}
+        }
         let state = dir.join(STATE_FILE);
-        let entries = match fs::read_to_string(&state) {
+        let (entries, missing) = match fs::read_to_string(&state) {
             Ok(text) => parse_catalog(&text)?,
-            Err(e) if e.kind() == ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) if e.kind() == ErrorKind::NotFound => (BTreeMap::new(), BTreeMap::new()),
             Err(e) => return Err(format!("The catalog state cannot be read: {e}")),
         };
         Ok(Self {
             dir: dir.to_path_buf(),
             entries,
+            missing,
         })
+    }
+
+    /// An empty catalog bound to a directory whose state has not been
+    /// written yet, so a reader reports the empty state honestly instead of
+    /// failing on a directory the product has not created.
+    pub fn empty(dir: &Path) -> Catalog {
+        Catalog {
+            dir: dir.to_path_buf(),
+            entries: BTreeMap::new(),
+            missing: BTreeMap::new(),
+        }
     }
 
     /// The directory that holds the catalog state and the journal.
@@ -700,9 +970,15 @@ impl Catalog {
         &self.dir
     }
 
-    /// Every catalogued entry, keyed by path.
+    /// Every present catalogued entry, keyed by path.
     pub fn entries(&self) -> &BTreeMap<String, CatalogEntry> {
         &self.entries
+    }
+
+    /// Entries previously catalogued whose files disappeared on rescan,
+    /// keyed by path.
+    pub fn missing_entries(&self) -> &BTreeMap<String, CatalogEntry> {
+        &self.missing
     }
 
     /// The journal file beside the catalog state.
@@ -710,11 +986,20 @@ impl Catalog {
         self.dir.join(JOURNAL_FILE)
     }
 
+    /// The quarantine file beside the catalog state.
+    pub fn quarantine_path(&self) -> PathBuf {
+        self.dir.join(QUARANTINE_FILE)
+    }
+
     /// Writes the catalog state atomically: a temporary file is written
     /// and flushed beside the state file, then renamed over it, so a
     /// crash mid-write leaves either the old state or the new one.
     pub fn persist(&self) -> R<()> {
-        crate::queue::save(&self.dir.join(STATE_FILE), &catalog_json(&self.entries))
+        fs::create_dir_all(&self.dir).msg()?;
+        crate::queue::save(
+            &self.dir.join(STATE_FILE),
+            &catalog_json(&self.entries, &self.missing),
+        )
     }
 
     /// Scans a library root and reconciles the catalog with it. Hidden
@@ -722,7 +1007,7 @@ impl Catalog {
     /// file that cannot be read is reported in the scan report rather
     /// than stopping the walk. A fingerprint is taken for every file
     /// found; the full content digest is taken by `digest_missing`.
-    pub fn scan(&mut self, root: &Path) -> R<ScanReport> {
+    pub fn scan(&mut self, root: &Path, options: &ScanOptions) -> R<ScanReport> {
         if !root.is_dir() {
             return Err("The library root is not a folder.".into());
         }
@@ -730,26 +1015,38 @@ impl Catalog {
         let mut seen = BTreeSet::new();
         let folder_season = root
             .file_name()
-            .map(|name| season_from_folder(&name.to_string_lossy()))
-            .flatten();
+            .and_then(|name| season_from_folder(&name.to_string_lossy()));
         walk(
             root,
             folder_season,
+            options,
             &mut seen,
             &mut self.entries,
             &mut report,
         );
+        for key in &seen {
+            self.missing.remove(key);
+        }
         let mut prefix = root.display().to_string();
         if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
             prefix.push(std::path::MAIN_SEPARATOR);
         }
-        self.entries.retain(|key, _| {
-            if seen.contains(key) || !key.starts_with(&prefix) {
-                return true;
+        let canon_root = fs::canonicalize(root).ok();
+        let mut removed_keys = Vec::new();
+        for key in self.entries.keys() {
+            if seen.contains(key) {
+                continue;
             }
-            report.removed += 1;
-            false
-        });
+            if path_belongs_to_root(key, root, &prefix, canon_root.as_deref()) {
+                removed_keys.push(key.clone());
+            }
+        }
+        for key in removed_keys {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.missing.insert(key, entry);
+                report.removed += 1;
+            }
+        }
         Ok(report)
     }
 
@@ -843,65 +1140,11 @@ impl Catalog {
     }
 
     /// What the catalog holds for every show: the episodes held per
-    /// season, the numbers missing between the lowest and the highest
-    /// held episode, and the numbers held more than once.
+    /// season, the numbers missing (both gaps between present episodes and
+    /// episodes whose files disappeared on rescan), and the numbers held
+    /// more than once.
     pub fn series_report(&self) -> Vec<SeriesStatus> {
-        let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut held: BTreeMap<String, BTreeMap<u32, BTreeMap<u32, usize>>> = BTreeMap::new();
-        for entry in self.entries.values() {
-            if let Title::Episode {
-                show,
-                season,
-                episode,
-            } = &entry.title
-            {
-                names
-                    .entry(normalize_title(show))
-                    .or_default()
-                    .insert(show.clone());
-                *held.entry(normalize_title(show))
-                    .or_default()
-                    .entry(*season)
-                    .or_default()
-                    .entry(*episode)
-                    .or_insert(0) += 1;
-            }
-        }
-        let mut out = Vec::new();
-        for (key, seasons) in held {
-            let show = names
-                .get(&key)
-                .and_then(|names| names.iter().next().cloned())
-                .unwrap_or_default();
-            let mut report = SeriesStatus {
-                show,
-                seasons: BTreeMap::new(),
-            };
-            for (season, episodes) in seasons {
-                let mut numbers: Vec<u32> = episodes.keys().copied().collect();
-                numbers.sort_unstable();
-                let missing = if let Some(&highest) = numbers.last() {
-                    (1..=highest).filter(|n| !numbers.contains(n)).collect()
-                } else {
-                    Vec::new()
-                };
-                let repeated: Vec<u32> = episodes
-                    .iter()
-                    .filter(|(_, count)| **count > 1)
-                    .map(|(episode, _)| *episode)
-                    .collect();
-                report.seasons.insert(
-                    season,
-                    SeasonStatus {
-                        episodes: numbers,
-                        missing,
-                        repeated,
-                    },
-                );
-            }
-            out.push(report);
-        }
-        out
+        series_report_from(&self.entries, &self.missing)
     }
 
     /// The duplicate sweep. Files with identical content digests are
@@ -1096,29 +1339,103 @@ impl Catalog {
         })
     }
 
-    /// The journal records, as they stand, without recovering anything.
-    pub fn journal_records(&self) -> R<Vec<JournalRecord>> {
-        Ok(read_journal(&self.journal_path())?.0)
+    /// Scans the journal file without mutating it, distinguishing torn EOF
+    /// tails from mid-file corrupt lines while preserving valid trailing
+    /// records.
+    pub fn scan_journal(&self) -> R<JournalScan> {
+        scan_journal_file(&self.journal_path())
     }
 
-    /// Recovers every save job the journal holds. A torn last record is
-    /// cut, and each job is resumed, committed, cleaned or reported lost
-    /// according to what is actually on the destination drive. The
-    /// journal is left consistent: every job that recovers to a new
-    /// state gets its record appended.
+    /// The valid journal records, as they stand, without recovering anything.
+    pub fn journal_records(&self) -> R<Vec<JournalRecord>> {
+        Ok(self.scan_journal()?.records)
+    }
+
+    /// Recovers every save job the journal holds. A pure torn EOF tail is
+    /// trimmed; mid-file corrupt lines are quarantined to a sidecar file and
+    /// all valid trailing records are preserved by an atomic rewrite instead
+    /// of being silently truncated. Each job is then resumed, committed,
+    /// cleaned or reported lost according to what is actually on the
+    /// destination drive.
     pub fn recover_saves(&self) -> R<Vec<RecoveryOutcome>> {
+        self.recover_saves_with_integrity().map(|(outcomes, _)| outcomes)
+    }
+
+    /// Recovers every save job and returns both the per-job outcomes and the
+    /// journal integrity report describing any trimmed EOF tail or quarantined
+    /// mid-file corrupt lines.
+    pub fn recover_saves_with_integrity(&self) -> R<(Vec<RecoveryOutcome>, JournalIntegrity)> {
         let journal = self.journal_path();
         if !journal.is_file() {
-            return Ok(Vec::new());
+            return Ok((
+                Vec::new(),
+                JournalIntegrity {
+                    state: "clean",
+                    torn_tail_bytes: 0,
+                    corrupt_lines: Vec::new(),
+                    quarantined_file: None,
+                    warnings: Vec::new(),
+                },
+            ));
         }
-        let (records, good) = read_journal(&journal)?;
-        let total = fs::metadata(&journal).msg()?.len() as u64;
-        if good < total {
-            truncate_journal(&journal, good)?;
-        }
+        let scan = scan_journal_file(&journal)?;
+        let integrity = if !scan.corrupt_lines.is_empty() {
+            let quarantine_path = self.quarantine_path();
+            quarantine_corrupt_lines(
+                &quarantine_path,
+                &scan.corrupt_lines,
+                scan.torn_tail_bytes,
+            )?;
+            rewrite_journal(&journal, &scan.records)?;
+            let line_nums = scan
+                .corrupt_lines
+                .iter()
+                .map(|c| c.line.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut warnings = vec![format!(
+                "Quarantined {} corrupt journal line(s) ({line_nums}) to {}; preserved {} valid record(s).",
+                scan.corrupt_lines.len(),
+                quarantine_path.display(),
+                scan.records.len()
+            )];
+            if scan.torn_tail_bytes > 0 {
+                warnings.push(format!(
+                    "Removed torn EOF tail ({} byte(s)) alongside quarantined lines.",
+                    scan.torn_tail_bytes
+                ));
+            }
+            JournalIntegrity {
+                state: "quarantined",
+                torn_tail_bytes: scan.torn_tail_bytes,
+                corrupt_lines: scan.corrupt_lines,
+                quarantined_file: Some(quarantine_path.display().to_string()),
+                warnings,
+            }
+        } else if scan.torn_tail_bytes > 0 {
+            truncate_journal(&journal, scan.clean_eof_len)?;
+            JournalIntegrity {
+                state: "torn_tail_trimmed",
+                torn_tail_bytes: scan.torn_tail_bytes,
+                corrupt_lines: Vec::new(),
+                quarantined_file: None,
+                warnings: vec![format!(
+                    "Trimmed incomplete torn EOF tail ({} byte(s)) from journal.",
+                    scan.torn_tail_bytes
+                )],
+            }
+        } else {
+            JournalIntegrity {
+                state: "clean",
+                torn_tail_bytes: 0,
+                corrupt_lines: Vec::new(),
+                quarantined_file: None,
+                warnings: Vec::new(),
+            }
+        };
         let mut order: Vec<String> = Vec::new();
         let mut latest: BTreeMap<String, JournalRecord> = BTreeMap::new();
-        for record in records {
+        for record in scan.records {
             if !latest.contains_key(&record.job) {
                 order.push(record.job.clone());
             }
@@ -1129,7 +1446,7 @@ impl Catalog {
             let record = &latest[&job];
             outcomes.push(self.recover_one(record)?);
         }
-        Ok(outcomes)
+        Ok((outcomes, integrity))
     }
 
     /// Recovers one job against what the destination drive actually
@@ -1254,27 +1571,694 @@ impl Catalog {
     }
 }
 
-/// Parses a catalog state file into entries.
-fn parse_catalog(text: &str) -> R<BTreeMap<String, CatalogEntry>> {
+// ---------------------------------------------------------------------------
+// The product operation
+// ---------------------------------------------------------------------------
+
+/// The one entry point the command line, the request surface and the
+/// interface drive. One action per call, and every claim a result carries
+/// is computed from the files themselves.
+///
+/// * `scan` reads a library root, catalogues its movies and episodes,
+///   groups the duplicates the content signatures prove, and writes the
+///   catalog state into the configured directory.
+/// * `report` reports the catalog a scan wrote without reading the library
+///   root again.
+/// * `save` stages, verifies and commits one copy into a destination root.
+/// * `recover` reads the journal of one directory and resumes, commits,
+///   cleans or reports lost every job a crash left behind.
+/// * `status` reports the catalog state and the save journal of one
+///   directory.
+pub fn operation(input: &Value, config: &Config) -> R<Value> {
+    let map = input
+        .as_object()
+        .ok_or("library_catalog: expected a JSON object")?;
+    let action = match map.get("action") {
+        None | Some(Value::Null) => {
+            return Err(
+                "The catalog operation needs an action: scan, report, save, recover or status."
+                    .into(),
+            );
+        }
+        Some(value) => value
+            .as_str()
+            .map(str::trim)
+            .filter(|action| !action.is_empty())
+            .ok_or("The catalog action must be text.")?
+            .to_ascii_lowercase(),
+    };
+    let allowed: &[&str] = match action.as_str() {
+        "scan" => &["action", "root", "directory"],
+        "report" | "recover" | "status" => &["action", "directory"],
+        "save" => &["action", "source", "destination", "file_name", "directory"],
+        other => return Err(format!("The catalog operation has no {other} action.")),
+    };
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("library_catalog: unknown field {key:?}"));
+        }
+    }
+    match action.as_str() {
+        "scan" => scan(input, config),
+        "report" => report(input, config),
+        "save" => save(input, config),
+        "recover" => recover(input, config),
+        "status" => status(input, config),
+        other => Err(format!("The catalog operation has no {other} action.")),
+    }
+}
+
+/// Reads a library root, reconciles the catalog with it and writes the
+/// catalog state. The content digest of every file the catalog does not
+/// hold one for is taken, so a duplicate group is proved by the bytes and
+/// not by a name.
+fn scan(input: &Value, config: &Config) -> R<Value> {
+    let root = argument_path(input, "root")?;
+    let dir = argument_dir(input, config)?;
+    let mut catalog = Catalog::open(&dir)?;
+    let report = catalog.scan(&root, &config.scan)?;
+    let mut digests = 0;
+    if config.digest_content {
+        digests = catalog.digest_missing()?;
+    }
+    catalog.persist()?;
+    let duplicates = catalog.find_duplicates();
+    let journal_scan = catalog.scan_journal()?;
+    let integrity = read_only_integrity(&journal_scan);
+    Ok(json!({
+        "action": "scan",
+        "root": root.display().to_string(),
+        "catalog_dir": dir.display().to_string(),
+        "scan": {
+            "added": report.added,
+            "updated": report.updated,
+            "unchanged": report.unchanged,
+            "removed": report.removed,
+            "digests_taken": digests,
+            "errors": report.errors,
+        },
+        "catalog": catalog_summary_from(catalog.dir(), catalog.entries(), catalog.missing_entries()),
+        "titles": titles_json_from(catalog.entries(), catalog.missing_entries()),
+        "missing": missing_json_from(catalog.missing_entries()),
+        "series": catalog.series_report().iter().map(series_json).collect::<Vec<_>>(),
+        "duplicates": duplicates_json(&duplicates),
+        "quality_duplicates": quality_duplicates_json(&catalog),
+        "journal": journal_records_json(&journal_scan.records),
+        "journal_integrity": journal_integrity_json(&integrity),
+    }))
+}
+
+/// Reports the catalog a scan wrote: what the machine holds, grouped by
+/// title and by show, with the duplicate groups the signatures prove and
+/// explicit missing-file markers for titles whose files disappeared.
+fn report(input: &Value, config: &Config) -> R<Value> {
+    let dir = argument_dir(input, config)?;
+    let catalog = Catalog::open(&dir)?;
+    let mut present = BTreeMap::new();
+    let mut missing = catalog.missing_entries().clone();
+    for (path, entry) in catalog.entries() {
+        if Path::new(path).is_file() {
+            present.insert(path.clone(), entry.clone());
+        } else {
+            missing.insert(path.clone(), entry.clone());
+        }
+    }
+    let view = Catalog {
+        dir: dir.clone(),
+        entries: present,
+        missing,
+    };
+    let duplicates = view.find_duplicates();
+    Ok(json!({
+        "action": "report",
+        "catalog_dir": dir.display().to_string(),
+        "catalog": catalog_summary_from(view.dir(), view.entries(), view.missing_entries()),
+        "titles": titles_json_from(view.entries(), view.missing_entries()),
+        "missing": missing_json_from(view.missing_entries()),
+        "series": view.series_report().iter().map(series_json).collect::<Vec<_>>(),
+        "duplicates": duplicates_json(&duplicates),
+        "quality_duplicates": quality_duplicates_json(&view),
+    }))
+}
+
+/// Stages, verifies and commits one copy into a destination root, and
+/// reports what the journal now holds.
+fn save(input: &Value, config: &Config) -> R<Value> {
+    let source = argument_path(input, "source")?;
+    let destination = argument_path(input, "destination")?;
+    let dir = argument_dir(input, config)?;
+    let file_name = match input.get("file_name") {
+        None | Some(Value::Null) => source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or("The source names no file.")?,
+        Some(other) => other
+            .as_str()
+            .ok_or("The file name must be text.")?
+            .to_owned(),
+    };
+    let catalog = Catalog::open(&dir)?;
+    let receipt = catalog.save_to(&source, &destination, &file_name)?;
+    let journal_scan = catalog.scan_journal()?;
+    let integrity = read_only_integrity(&journal_scan);
+    Ok(json!({
+        "action": "save",
+        "catalog_dir": dir.display().to_string(),
+        "source": receipt.source,
+        "destination": receipt.destination,
+        "size": receipt.size,
+        "digest": receipt.digest,
+        "journal": journal_records_json(&journal_scan.records),
+        "journal_integrity": journal_integrity_json(&integrity),
+    }))
+}
+
+/// Reads the journal of one directory and recovers every job it holds.
+fn recover(input: &Value, config: &Config) -> R<Value> {
+    let dir = argument_dir(input, config)?;
+    let catalog = Catalog::open(&dir)?;
+    let (outcomes, integrity) = catalog.recover_saves_with_integrity()?;
+    let jobs = outcomes
+        .iter()
+        .map(|outcome| {
+            json!({
+                "job": outcome.job,
+                "destination": outcome.destination,
+                "action": format!("{:?}", outcome.action),
+                "detail": outcome.detail,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "action": "recover",
+        "catalog_dir": dir.display().to_string(),
+        "recovered": jobs.len(),
+        "jobs": jobs,
+        "journal": journal_json(&catalog)?,
+        "journal_integrity": journal_integrity_json(&integrity),
+    }))
+}
+
+/// Reports the catalog state and the save journal of one directory: what
+/// the catalog holds and which save jobs are in flight, committed, failed
+/// or lost.
+fn status(input: &Value, config: &Config) -> R<Value> {
+    let dir = argument_dir(input, config)?;
+    let catalog = Catalog::open(&dir)?;
+    let journal_scan = catalog.scan_journal()?;
+    let integrity = read_only_integrity(&journal_scan);
+    let mut states: BTreeMap<&str, usize> = BTreeMap::new();
+    for record in &journal_scan.records {
+        *states.entry(record.state.label()).or_default() += 1;
+    }
+    Ok(json!({
+        "action": "status",
+        "catalog_dir": dir.display().to_string(),
+        "catalog": catalog_summary_from(catalog.dir(), catalog.entries(), catalog.missing_entries()),
+        "jobs": journal_scan.records.len(),
+        "job_states": states,
+        "journal": journal_records_json(&journal_scan.records),
+        "journal_integrity": journal_integrity_json(&integrity),
+    }))
+}
+
+/// What the catalog holds, as far as its state file says.
+fn catalog_summary_from(
+    dir: &Path,
+    entries: &BTreeMap<String, CatalogEntry>,
+    missing: &BTreeMap<String, CatalogEntry>,
+) -> Value {
+    let movies = entries
+        .values()
+        .filter(|entry| !entry.title.is_episode())
+        .count();
+    let episodes = entries
+        .values()
+        .filter(|entry| entry.title.is_episode())
+        .count();
+    let state_path = dir.join(STATE_FILE);
+    json!({
+        "entries": entries.len(),
+        "movies": movies,
+        "episodes": episodes,
+        "missing": missing.len(),
+        "exists": state_path.is_file(),
+        "directory_exists": dir.is_dir(),
+        "state": state_path.display().to_string(),
+        "journal": dir.join(JOURNAL_FILE).display().to_string(),
+    })
+}
+
+/// The duplicate groups the media organizer ranks by quality: the identity
+/// every copy states, and the copies highest quality first, so the first
+/// one is the copy the organizer keeps.
+fn quality_duplicates_json(catalog: &Catalog) -> Vec<Value> {
+    catalog
+        .organizer_duplicate_groups()
+        .iter()
+        .map(|group| {
+            json!({
+                "identity": group.key,
+                "keeper": group.keeper().file_name,
+                "copies": group
+                    .entries
+                    .iter()
+                    .map(|entry| entry.file_name.clone())
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+/// Builds the series report from present and missing catalog entries.
+fn series_report_from(
+    present: &BTreeMap<String, CatalogEntry>,
+    missing: &BTreeMap<String, CatalogEntry>,
+) -> Vec<SeriesStatus> {
+    let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut held: BTreeMap<String, BTreeMap<u32, BTreeMap<u32, usize>>> = BTreeMap::new();
+    let mut missing_eps: BTreeMap<String, BTreeMap<u32, BTreeSet<u32>>> = BTreeMap::new();
+    for entry in present.values() {
+        if let Title::Episode {
+            show,
+            season,
+            episode,
+        } = &entry.title
+        {
+            let key = normalize_title(show);
+            names.entry(key.clone()).or_default().insert(show.clone());
+            *held
+                .entry(key)
+                .or_default()
+                .entry(*season)
+                .or_default()
+                .entry(*episode)
+                .or_insert(0) += 1;
+        }
+    }
+    for entry in missing.values() {
+        if let Title::Episode {
+            show,
+            season,
+            episode,
+        } = &entry.title
+        {
+            let key = normalize_title(show);
+            names.entry(key.clone()).or_default().insert(show.clone());
+            missing_eps
+                .entry(key)
+                .or_default()
+                .entry(*season)
+                .or_default()
+                .insert(*episode);
+        }
+    }
+    let mut all_shows: BTreeSet<String> = held.keys().cloned().collect();
+    all_shows.extend(missing_eps.keys().cloned());
+    let mut out = Vec::new();
+    for key in all_shows {
+        let show = names
+            .get(&key)
+            .and_then(|names| names.iter().next().cloned())
+            .unwrap_or_default();
+        let mut all_seasons: BTreeSet<u32> = BTreeSet::new();
+        if let Some(s) = held.get(&key) {
+            all_seasons.extend(s.keys().copied());
+        }
+        if let Some(s) = missing_eps.get(&key) {
+            all_seasons.extend(s.keys().copied());
+        }
+        let mut report = SeriesStatus {
+            show,
+            seasons: BTreeMap::new(),
+        };
+        for season in all_seasons {
+            let episodes_map = held.get(&key).and_then(|s| s.get(&season));
+            let mut numbers: Vec<u32> = episodes_map
+                .map(|m| m.keys().copied().collect())
+                .unwrap_or_default();
+            numbers.sort_unstable();
+            let mut missing_set: BTreeSet<u32> = if let Some(&highest) = numbers.last() {
+                (1..=highest).filter(|n| !numbers.contains(n)).collect()
+            } else {
+                BTreeSet::new()
+            };
+            if let Some(gone) = missing_eps.get(&key).and_then(|s| s.get(&season)) {
+                for &ep in gone {
+                    if !numbers.contains(&ep) {
+                        missing_set.insert(ep);
+                    }
+                }
+            }
+            let repeated: Vec<u32> = episodes_map
+                .map(|m| {
+                    m.iter()
+                        .filter(|(_, count)| **count > 1)
+                        .map(|(episode, _)| *episode)
+                        .collect()
+                })
+                .unwrap_or_default();
+            report.seasons.insert(
+                season,
+                SeasonStatus {
+                    episodes: numbers,
+                    missing: missing_set.into_iter().collect(),
+                    repeated,
+                },
+            );
+        }
+        out.push(report);
+    }
+    out
+}
+
+/// The files grouped under one title, as the operation reports them,
+/// marking titles whose files disappeared as missing instead of present.
+fn titles_json_from(
+    present: &BTreeMap<String, CatalogEntry>,
+    missing: &BTreeMap<String, CatalogEntry>,
+) -> Vec<Value> {
+    #[derive(Default)]
+    struct GroupView {
+        title: String,
+        episode: bool,
+        present_paths: Vec<String>,
+        missing_paths: Vec<String>,
+        seasons: BTreeMap<u32, Vec<u32>>,
+    }
+    let mut groups: BTreeMap<String, GroupView> = BTreeMap::new();
+    for entry in present.values() {
+        let (key, name, episode) = match &entry.title {
+            Title::Movie { name } => (normalize_title(name), name.clone(), false),
+            Title::Episode { show, .. } => (normalize_title(show), show.clone(), true),
+        };
+        let group = groups.entry(key).or_insert_with(|| GroupView {
+            title: name.clone(),
+            episode,
+            ..Default::default()
+        });
+        group.episode |= episode;
+        if name < group.title {
+            group.title = name;
+        }
+        group.present_paths.push(entry.path.clone());
+        if let Title::Episode { season, episode, .. } = &entry.title {
+            group.seasons.entry(*season).or_default().push(*episode);
+        }
+    }
+    for entry in missing.values() {
+        let (key, name, episode) = match &entry.title {
+            Title::Movie { name } => (normalize_title(name), name.clone(), false),
+            Title::Episode { show, .. } => (normalize_title(show), show.clone(), true),
+        };
+        let group = groups.entry(key).or_insert_with(|| GroupView {
+            title: name.clone(),
+            episode,
+            ..Default::default()
+        });
+        group.episode |= episode;
+        if name < group.title {
+            group.title = name;
+        }
+        group.missing_paths.push(entry.path.clone());
+    }
+    groups
+        .into_values()
+        .map(|mut group| {
+            group.present_paths.sort();
+            group.missing_paths.sort();
+            for episodes in group.seasons.values_mut() {
+                episodes.sort();
+            }
+            let mut counts: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+            for (season, episodes) in &group.seasons {
+                for episode in episodes {
+                    *counts.entry((*season, *episode)).or_default() += 1;
+                }
+            }
+            let mut repeated: Vec<u32> = counts
+                .iter()
+                .filter(|(_, count)| **count > 1)
+                .map(|((_, episode), _)| *episode)
+                .collect();
+            repeated.sort_unstable();
+            repeated.dedup();
+            let seasons = group
+                .seasons
+                .iter()
+                .map(|(season, episodes)| json!({"season": season, "episodes": episodes}))
+                .collect::<Vec<_>>();
+            let is_present = !group.present_paths.is_empty();
+            let is_missing = group.present_paths.is_empty() && !group.missing_paths.is_empty();
+            let status = if is_missing {
+                "missing"
+            } else if !group.missing_paths.is_empty() {
+                "partial"
+            } else {
+                "present"
+            };
+            json!({
+                "title": group.title,
+                "episode": group.episode,
+                "status": status,
+                "present": is_present,
+                "missing": is_missing,
+                "files": group
+                    .present_paths
+                    .iter()
+                    .map(|path| json!({
+                        "name": file_name(path),
+                        "path": path,
+                        "present": true,
+                        "missing": false,
+                    }))
+                    .collect::<Vec<_>>(),
+                "missing_files": group
+                    .missing_paths
+                    .iter()
+                    .map(|path| json!({
+                        "name": file_name(path),
+                        "path": path,
+                        "present": false,
+                        "missing": true,
+                    }))
+                    .collect::<Vec<_>>(),
+                "seasons": seasons,
+                "repeated": repeated,
+            })
+        })
+        .collect()
+}
+
+/// Top-level list of catalogued files that are missing on disk.
+fn missing_json_from(missing: &BTreeMap<String, CatalogEntry>) -> Vec<Value> {
+    missing
+        .values()
+        .map(|entry| {
+            let (title, episode) = match &entry.title {
+                Title::Movie { name } => (name.clone(), false),
+                Title::Episode { show, .. } => (show.clone(), true),
+            };
+            json!({
+                "title": title,
+                "episode": episode,
+                "name": file_name(&entry.path),
+                "path": entry.path,
+                "size": entry.size,
+                "digest": entry.digest,
+            })
+        })
+        .collect()
+}
+
+/// What the catalog holds for every show, season by season.
+fn series_json(report: &SeriesStatus) -> Value {
+    let seasons = report
+        .seasons
+        .iter()
+        .map(|(season, held)| {
+            json!({
+                "season": season,
+                "episodes": held.episodes,
+                "missing": held.missing,
+                "repeated": held.repeated,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"show": report.show, "seasons": seasons})
+}
+
+/// The duplicate groups the catalog proves: the ones the content digests
+/// call exact, and the ones a fingerprint alone can only call probable.
+fn duplicates_json(report: &DuplicateReport) -> Value {
+    let group = |group: &DuplicateGroup| {
+        json!({
+            "basis": group.basis,
+            "value": group.value,
+            "keeper": group.keeper,
+            "files": group
+                .members
+                .iter()
+                .map(|path| json!(file_name(path)))
+                .collect::<Vec<_>>(),
+        })
+    };
+    json!({
+        "exact": report.exact.iter().map(group).collect::<Vec<_>>(),
+        "probable": report.probable.iter().map(group).collect::<Vec<_>>(),
+    })
+}
+
+/// Serializes journal records for JSON output.
+fn journal_records_json(records: &[JournalRecord]) -> Vec<Value> {
+    records
+        .iter()
+        .map(|record| {
+            json!({
+                "job": record.job,
+                "source": record.source,
+                "destination": record.destination,
+                "state": record.state.label(),
+                "size": record.size,
+                "note": record.note,
+            })
+        })
+        .collect()
+}
+
+/// Serializes journal integrity diagnostics for JSON output.
+fn journal_integrity_json(integrity: &JournalIntegrity) -> Value {
+    let corrupt_lines = integrity
+        .corrupt_lines
+        .iter()
+        .map(|line| {
+            json!({
+                "line": line.line,
+                "offset": line.offset,
+                "reason": line.reason,
+                "preview": line.preview,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "state": integrity.state,
+        "torn_tail_bytes": integrity.torn_tail_bytes,
+        "corrupt_lines": corrupt_lines,
+        "quarantined_file": integrity.quarantined_file,
+        "warnings": integrity.warnings,
+    })
+}
+
+/// The journal records of one catalog, as they stand.
+fn journal_json(catalog: &Catalog) -> R<Vec<Value>> {
+    Ok(journal_records_json(&catalog.journal_records()?))
+}
+
+/// The file name of a path the catalog recorded.
+fn file_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Reads one required path argument.
+fn argument_path(input: &Value, key: &str) -> R<PathBuf> {
+    match input.get(key) {
+        None | Some(Value::Null) => Err(format!("The catalog operation needs a {key}.")),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Err(format!("The catalog operation needs a {key}."))
+            } else {
+                Ok(PathBuf::from(trimmed))
+            }
+        }
+        Some(_) => Err(format!("The catalog {key} must be a text path.")),
+    }
+}
+
+/// Reads the directory an action works in: the argument when it names one,
+/// the configured catalog directory when it does not. Non-string values are
+/// rejected explicitly instead of falling back silently.
+fn argument_dir(input: &Value, config: &Config) -> R<PathBuf> {
+    match input.get("directory") {
+        None | Some(Value::Null) => Ok(config.catalog_dir.clone()),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(config.catalog_dir.clone())
+            } else {
+                Ok(PathBuf::from(trimmed))
+            }
+        }
+        Some(_) => Err("The catalog directory must be a text path.".into()),
+    }
+}
+
+/// Returns true when a stored catalog entry path belongs under the scanned root,
+/// handling trailing separators, relative segments, and symlinked ancestors.
+fn path_belongs_to_root(
+    key: &str,
+    root: &Path,
+    prefix: &str,
+    canon_root: Option<&Path>,
+) -> bool {
+    if key.starts_with(prefix) || Path::new(key).starts_with(root) {
+        return true;
+    }
+    let Some(canon_root) = canon_root else {
+        return false;
+    };
+    let mut probe = Path::new(key).parent();
+    while let Some(ancestor) = probe {
+        if let Ok(canon_ancestor) = fs::canonicalize(ancestor) {
+            return canon_ancestor.starts_with(canon_root);
+        }
+        probe = ancestor.parent();
+    }
+    false
+}
+
+/// Parses a catalog state file into present and missing entry maps.
+fn parse_catalog(
+    text: &str,
+) -> R<(BTreeMap<String, CatalogEntry>, BTreeMap<String, CatalogEntry>)> {
     let value: Value =
         serde_json::from_str(text).map_err(|e| format!("The catalog state is damaged: {e}"))?;
     let entries = value
         .get("entries")
         .and_then(|entries| entries.as_array())
         .ok_or("The catalog state is damaged: no entry list.")?;
-    let mut out = BTreeMap::new();
+    let mut present = BTreeMap::new();
     for item in entries {
         let entry =
             CatalogEntry::from_value(item).ok_or("The catalog state holds a damaged entry.")?;
-        out.insert(entry.path.clone(), entry);
+        present.insert(entry.path.clone(), entry);
     }
-    Ok(out)
+    let mut missing = BTreeMap::new();
+    match value.get("missing") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let entry = CatalogEntry::from_value(item)
+                    .ok_or("The catalog state holds a damaged missing entry.")?;
+                missing.insert(entry.path.clone(), entry);
+            }
+        }
+        Some(_) => return Err("The catalog state is damaged: invalid missing entry list.".into()),
+    }
+    Ok((present, missing))
 }
 
 /// The catalog state as one JSON document.
-fn catalog_json(entries: &BTreeMap<String, CatalogEntry>) -> String {
+fn catalog_json(
+    entries: &BTreeMap<String, CatalogEntry>,
+    missing: &BTreeMap<String, CatalogEntry>,
+) -> String {
     let list: Vec<Value> = entries.values().map(|entry| entry.to_json()).collect();
-    json!({"entries": list}).to_string()
+    let missing_list: Vec<Value> = missing.values().map(|entry| entry.to_json()).collect();
+    json!({"entries": list, "missing": missing_list}).to_string()
 }
 
 /// Walks one folder of a scan. `folder_season` is the season the folder
@@ -1282,6 +2266,7 @@ fn catalog_json(entries: &BTreeMap<String, CatalogEntry>) -> String {
 fn walk(
     dir: &Path,
     folder_season: Option<u32>,
+    options: &ScanOptions,
     seen: &mut BTreeSet<String>,
     entries: &mut BTreeMap<String, CatalogEntry>,
     report: &mut ScanReport,
@@ -1317,11 +2302,12 @@ fn walk(
             walk(
                 &path,
                 season_from_folder(&name),
+                options,
                 seen,
                 entries,
                 report,
             );
-        } else if meta.is_file() && is_media(&path) {
+        } else if meta.is_file() && is_media(&path, options) {
             let key = path.display().to_string();
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let title = parse_title(stem, folder_season);
@@ -1468,10 +2454,16 @@ mod tests {
             "movie.mp4", "show.mkv", "clip.avi", "clip.m4v", "clip.mov", "tape.mpg",
             "tape.mpeg", "clip.ts", "clip.webm", "clip.wmv", "MOVIE.MP4",
         ] {
-            assert!(is_media(Path::new(name)), "{name} must be media");
+            assert!(
+                is_media(Path::new(name), &ScanOptions::default()),
+                "{name} must be media"
+            );
         }
         for name in ["notes.txt", "cover.jpg", "catalog.json", "journal.jsonl", "movie", ""] {
-            assert!(!is_media(Path::new(name)), "{name} must not be media");
+            assert!(
+                !is_media(Path::new(name), &ScanOptions::default()),
+                "{name} must not be media"
+            );
         }
     }
 
@@ -1692,7 +2684,7 @@ mod tests {
         write(&root, ".hidden/Hidden.S01E01.mkv", b"hidden");
 
         let mut catalog = Catalog::open(&dir.join("catalog")).unwrap();
-        let report = catalog.scan(&root).unwrap();
+        let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.added, 6);
         assert_eq!(report.updated, 0);
@@ -1729,21 +2721,21 @@ mod tests {
         let movie = write(&root, "The.Movie.mkv", b"movie");
         write(&root, "Other.mkv", b"other");
         let mut catalog = Catalog::open(&dir.join("catalog")).unwrap();
-        let report = catalog.scan(&root).unwrap();
+        let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
         assert_eq!((report.added, report.updated, report.unchanged, report.removed), (2, 0, 0, 0));
 
         // A second pass over untouched files changes nothing.
-        let report = catalog.scan(&root).unwrap();
+        let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
         assert_eq!((report.added, report.updated, report.unchanged, report.removed), (0, 0, 2, 0));
 
         // The movie grows: the entry is updated and its digest dropped.
         fs::write(&movie, b"a longer movie").unwrap();
-        let report = catalog.scan(&root).unwrap();
+        let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
         assert_eq!((report.added, report.updated, report.unchanged, report.removed), (0, 1, 1, 0));
 
         // A file removed from the folder leaves the catalog.
         fs::remove_file(&movie).unwrap();
-        let report = catalog.scan(&root).unwrap();
+        let report = catalog.scan(&root, &ScanOptions::default()).unwrap();
         assert_eq!((report.added, report.updated, report.unchanged, report.removed), (0, 0, 1, 1));
         assert_eq!(catalog.entries().len(), 1);
     }
@@ -1753,8 +2745,8 @@ mod tests {
         let dir = scratch("badroot");
         let file = write(&dir, "file.txt", b"x");
         let mut catalog = Catalog::open(&dir.join("catalog")).unwrap();
-        assert!(catalog.scan(&file).is_err());
-        assert!(catalog.scan(&dir.join("absent")).is_err());
+        assert!(catalog.scan(&file, &ScanOptions::default()).is_err());
+        assert!(catalog.scan(&dir.join("absent"), &ScanOptions::default()).is_err());
     }
 
     #[test]
@@ -2194,5 +3186,168 @@ mod tests {
         assert!(catalog.save_to(&source, &dest, "CON.mkv").is_err());
         assert!(catalog.save_to(&source, &dest, "a/b.mkv").is_err());
         assert!(catalog.save_to(&source, &dest, "rip.mkv").is_ok());
+    }
+
+    #[test]
+    fn read_only_status_and_report_never_create_missing_directories() {
+        let dir = scratch("readonly-nocreate");
+        let default_cat = dir.join("missing-default-cat");
+        let explicit_cat = dir.join("missing-explicit-cat");
+        let config = Config {
+            catalog_dir: default_cat.clone(),
+            scan: ScanOptions::default(),
+            digest_content: true,
+        };
+        assert!(!default_cat.exists());
+        assert!(!explicit_cat.exists());
+
+        let status = operation(&json!({"action": "status"}), &config).unwrap();
+        assert_eq!(status["catalog"]["entries"], 0);
+        assert_eq!(status["catalog"]["exists"], false);
+        assert_eq!(status["catalog"]["directory_exists"], false);
+        assert!(!default_cat.exists(), "status must not create default catalog_dir");
+
+        let report = operation(
+            &json!({"action": "report", "directory": explicit_cat.display().to_string()}),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(report["catalog"]["entries"], 0);
+        assert_eq!(report["catalog"]["directory_exists"], false);
+        assert!(!explicit_cat.exists(), "report must not create explicit directory");
+    }
+
+    #[test]
+    fn strict_fields_and_wrong_type_directory_are_rejected() {
+        let dir = scratch("strict-fields");
+        let config = Config {
+            catalog_dir: dir.join("catalog"),
+            scan: ScanOptions::default(),
+            digest_content: true,
+        };
+        for bad in [
+            json!({"action": "status", "bogus_field": 1}),
+            json!({"action": "status", "root": "/tmp"}),
+            json!({"action": "scan", "root": dir.display().to_string(), "source": "/tmp/a.mkv"}),
+            json!({"action": "report", "file_name": "a.mkv"}),
+            json!({"action": "status", "directory": 7}),
+            json!({"action": "report", "directory": ["/x"]}),
+            json!({"action": "recover", "directory": true}),
+            json!({"action": "scan", "root": dir.display().to_string(), "directory": 42}),
+        ] {
+            assert!(
+                operation(&bad, &config).is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+        assert!(!dir.join("catalog").exists());
+    }
+
+    #[test]
+    fn mid_file_journal_corruption_preserves_trailing_committed_records() {
+        let dir = scratch("midfile-corrupt");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let file1 = write(&dest, "one.mkv", b"first file");
+        let file2 = write(&dest, "two.mkv", b"second file");
+        let cat_dir = dir.join("catalog");
+        let config = Config {
+            catalog_dir: cat_dir.clone(),
+            scan: ScanOptions::default(),
+            digest_content: true,
+        };
+        let catalog = Catalog::open(&cat_dir).unwrap();
+        let journal = catalog.journal_path();
+        let mut rec1 = record("job-1", JobState::Committed, "s1.part", &file1.display().to_string());
+        rec1.size = 10;
+        rec1.digest = content_digest(&file1).unwrap();
+        let mut rec2 = record("job-2", JobState::Committed, "s2.part", &file2.display().to_string());
+        rec2.size = 11;
+        rec2.digest = content_digest(&file2).unwrap();
+
+        append_record(&journal, &rec1).unwrap();
+        {
+            let mut f = OpenOptions::new().append(true).open(&journal).unwrap();
+            f.write_all(b"CORRUPT MID-FILE LINE NOT JSON\n").unwrap();
+            f.sync_all().unwrap();
+        }
+        append_record(&journal, &rec2).unwrap();
+
+        // Read-only status preserves both valid records and flags mid-file corruption.
+        let before_bytes = fs::read(&journal).unwrap();
+        let st = operation(&json!({"action": "status"}), &config).unwrap();
+        assert_eq!(st["jobs"], 2, "both valid records preserved: {st}");
+        assert_eq!(st["journal_integrity"]["state"], "mid_file_corruption");
+        assert_eq!(st["journal_integrity"]["corrupt_lines"].as_array().unwrap().len(), 1);
+        assert_eq!(st["journal_integrity"]["corrupt_lines"][0]["line"], 2);
+        assert_eq!(fs::read(&journal).unwrap(), before_bytes, "status must not mutate journal");
+
+        // Recover quarantines line 2 and preserves job-2 rather than truncating it.
+        let rec = operation(&json!({"action": "recover"}), &config).unwrap();
+        assert_eq!(rec["journal_integrity"]["state"], "quarantined");
+        let jobs = rec["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 2, "both job-1 and job-2 recovered: {rec}");
+        assert!(jobs.iter().any(|j| j["job"] == "job-1" && j["action"] == "Confirmed"));
+        assert!(jobs.iter().any(|j| j["job"] == "job-2" && j["action"] == "Confirmed"));
+        assert!(catalog.quarantine_path().is_file(), "corrupt line quarantined");
+        let kept = catalog.journal_records().unwrap();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].job, "job-1");
+        assert_eq!(kept[1].job, "job-2");
+    }
+
+    #[test]
+    fn deleted_only_file_is_marked_missing_in_report_after_rescan() {
+        let dir = scratch("missing-marker");
+        let root = dir.join("library");
+        let only = write(&root, "Movies/Solo.Film.2024.mp4", b"solo movie bytes");
+        let kept = write(&root, "Movies/Kept.Film.2024.mp4", b"kept movie bytes");
+        let ep_s2 = write(&root, "Shows/Orbit/Season 02/Orbit.S02E01.mkv", b"season two ep one");
+        write(&root, "Shows/Orbit/Season 01/Orbit.S01E01.mkv", b"season one ep one");
+        let config = Config {
+            catalog_dir: dir.join("catalog"),
+            scan: ScanOptions::default(),
+            digest_content: true,
+        };
+
+        let first = operation(&json!({"action": "scan", "root": root.display().to_string()}), &config).unwrap();
+        assert_eq!(first["catalog"]["entries"], 4);
+        assert_eq!(first["catalog"]["missing"], 0);
+
+        fs::remove_file(&only).unwrap();
+        fs::remove_file(&ep_s2).unwrap();
+        let rescan = operation(&json!({"action": "scan", "root": root.display().to_string()}), &config).unwrap();
+        assert_eq!(rescan["scan"]["removed"], 2);
+        assert_eq!(rescan["catalog"]["entries"], 2);
+        assert_eq!(rescan["catalog"]["missing"], 2);
+
+        let rep = operation(&json!({"action": "report"}), &config).unwrap();
+        assert_eq!(rep["catalog"]["entries"], 2);
+        assert_eq!(rep["catalog"]["missing"], 2);
+        let titles = rep["titles"].as_array().unwrap();
+        let solo = titles.iter().find(|t| t["title"] == "Solo Film 2024").expect("solo title listed as missing");
+        assert_eq!(solo["missing"], true, "deleted title must be marked missing: {solo}");
+        assert_eq!(solo["present"], false);
+        assert_eq!(solo["status"], "missing");
+        assert_eq!(solo["files"].as_array().unwrap().len(), 0);
+        assert_eq!(solo["missing_files"].as_array().unwrap().len(), 1);
+        let kept_title = titles.iter().find(|t| t["title"] == "Kept Film 2024").unwrap();
+        assert_eq!(kept_title["present"], true);
+        assert_eq!(kept_title["missing"], false);
+        assert_eq!(kept_title["status"], "present");
+        let orbit = rep["series"].as_array().unwrap().iter().find(|s| s["show"] == "Orbit").unwrap();
+        let s2 = orbit["seasons"].as_array().unwrap().iter().find(|s| s["season"] == 2).unwrap();
+        assert_eq!(s2["episodes"], json!([]));
+        assert_eq!(s2["missing"], json!([1]));
+        assert!(kept.is_file());
+
+        // Restoring the file and rescanning clears the missing marker.
+        fs::write(&only, b"solo movie bytes").unwrap();
+        operation(&json!({"action": "scan", "root": root.display().to_string()}), &config).unwrap();
+        let rep2 = operation(&json!({"action": "report"}), &config).unwrap();
+        let solo2 = rep2["titles"].as_array().unwrap().iter().find(|t| t["title"] == "Solo Film 2024").unwrap();
+        assert_eq!(solo2["present"], true);
+        assert_eq!(solo2["missing"], false);
+        assert_eq!(solo2["status"], "present");
     }
 }

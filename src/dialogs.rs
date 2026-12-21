@@ -1228,6 +1228,10 @@ impl App {
             }
             return;
         }
+        if self.page == Page::Library && self.lib.library_view && !self.lib.field.is_empty() {
+            self.batch_text(s);
+            return;
+        }
         if self.page == Page::Operations {self.operation.input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Settings {

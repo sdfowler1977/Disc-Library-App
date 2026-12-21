@@ -201,6 +201,14 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
         let studio_settings = crate::engine_cli::runtime_settings()?;
+        if cfg.dest.trim().is_empty() {
+            if let Ok(folder) = studio_settings.get_text("disc.movie_folder") {
+                let trimmed = folder.trim();
+                if !trimmed.is_empty() {
+                    cfg.dest = trimmed.to_owned();
+                }
+            }
+        }
         if cfg.extra.capture_mode.is_empty()
             && studio_settings.mode() == crate::settings_registry::Mode::Professional
         {
@@ -379,7 +387,9 @@ impl App {
     fn is_text_input_focused(&self) -> bool {
         self.page == Page::Operations
             || self.page == Page::Batch
-            || (self.page == Page::Library && self.lib.formats_view && !self.lib.field.is_empty())
+            || (self.page == Page::Library
+                && (self.lib.formats_view || self.lib.library_view)
+                && !self.lib.field.is_empty())
             || (self.page == Page::Settings
                 && (self.accelerator_editing.is_some() || self.settings_editing.is_some()))
             || (self.page == Page::Capture && !self.cap_editing.is_empty())
@@ -854,7 +864,17 @@ impl App {
             .position(|r| a >= r.x && a < r.x + r.w && b >= r.y && b < r.y + r.h)
     }
     fn locked(&self, key: &str) -> bool {
-        if key.starts_with("lib:")&&key!="lib:open"&&(self.lib.waiting.is_some()||self.lib.queen.is_some()){return true}
+        let allow_library_catalog = key == "lib:library"
+            || key.starts_with("lib:library-")
+            || (self.lib.library_view
+                && matches!(key, "lib:edit:library-dest" | "lib:prev" | "lib:next"));
+        if key.starts_with("lib:")
+            && key != "lib:open"
+            && !allow_library_catalog
+            && (self.lib.waiting.is_some() || self.lib.queen.is_some())
+        {
+            return true;
+        }
         let setting = matches!(key, "lib:group"|"lib:tv"|"lib:review"|"lib:apply"|"lib:undo"|"lib:import"| "dest" | "auto" | "eject" | "hw" | "setup" | "apply" | "reset"
             | "quality" | "quality_reset" | "quality_done" | "watch" | "unwatch" | "ai" | "unai"
             | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey"
