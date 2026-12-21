@@ -1848,15 +1848,28 @@ impl Studio {
     fn status(&self, offset: u64) -> R<V> {
         self.sync_capture_switches();
         let st = self.lock();
-        let capture = match &st.capture {
-            Some(running) => json!({
-                "running": true,
-                "name": running.name,
-                "mode": "Studio",
-                "elapsed_ms": running.handle.elapsed().as_millis() as u64,
-                "frames": running.handle.frames(),
-            }),
-            None => json!({"running": false}),
+        let (capture, pause) = match &st.capture {
+            Some(running) => {
+                let pause_status = running.handle.pause_status()?;
+                let pause = crate::recording_pause::status_json(&pause_status, None);
+                (
+                    json!({
+                        "running": true,
+                        "name": running.name,
+                        "mode": "Studio",
+                        "elapsed_ms": running.handle.elapsed().as_millis() as u64,
+                        "frames": running.handle.frames(),
+                        "state": pause_status.state.as_str(),
+                        "paused": pause_status.state == crate::recording_pause::PauseState::Paused,
+                        "pause_count": pause_status.pause_count,
+                        "paused_duration_ms": pause_status.paused_ms(),
+                        "recorded_duration_ms": pause_status.recorded_ms(),
+                        "pause": pause.clone(),
+                    }),
+                    pause,
+                )
+            }
+            None => (json!({"running": false}), V::Null),
         };
         let dir = playbook_dir_for(&st.limits);
         let listing = st.limits.get_int("studio.playbook_listing").unwrap() as usize;
@@ -1978,6 +1991,7 @@ impl Studio {
                 },
             },
             "replay": replay_json(&st),
+            "pause": pause,
             "playbooks": playbooks_json(&dir, listing),
             "hotkeys": hotkeys,
             "metrics": metrics,
@@ -2071,6 +2085,56 @@ impl Studio {
         };
         self.evaluate_event_playbooks(&event);
         Ok(result)
+    }
+
+    fn capture_pause_control(&self, action: crate::recording_pause::PauseAction) -> R<V> {
+        self.refresh_settings()?;
+        let (controller, enabled, name) = {
+            let st = self.lock();
+            let running = st.capture.as_ref().ok_or("No recording is active")?;
+            (
+                running.handle.pause_controller(),
+                st.limits
+                    .get_bool("recording.pause_enabled")
+                    .unwrap_or(true),
+                running.name.clone(),
+            )
+        };
+        let status = crate::recording_pause::perform_action(&controller, action, enabled)?;
+        let mut receipt = crate::recording_pause::status_json(&status, Some(action));
+        receipt["name"] = json!(name);
+        let detail = format!(
+            "name={} action={} state={} pause_count={} paused_ms={} recorded_ms={}",
+            receipt["name"].as_str().unwrap_or_default(),
+            action.as_str(),
+            status.state.as_str(),
+            status.pause_count,
+            status.paused_ms(),
+            status.recorded_ms()
+        );
+        let event = {
+            let mut st = self.lock();
+            let kind = match action {
+                crate::recording_pause::PauseAction::Pause => "capture_paused",
+                crate::recording_pause::PauseAction::Resume => "capture_resumed",
+                _ => "capture_pause_status",
+            };
+            self.log(&mut st, kind, &detail)
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(receipt)
+    }
+
+    fn capture_pause(&self) -> R<V> {
+        self.capture_pause_control(crate::recording_pause::PauseAction::Pause)
+    }
+
+    fn capture_resume(&self) -> R<V> {
+        self.capture_pause_control(crate::recording_pause::PauseAction::Resume)
+    }
+
+    fn capture_pause_toggle(&self) -> R<V> {
+        self.capture_pause_control(crate::recording_pause::PauseAction::Toggle)
     }
 
     fn capture_stop(&self) -> R<V> {
@@ -3347,6 +3411,9 @@ impl Studio {
             let builtin = [
                 ("start_record", st.limits.get_text("hotkeys.start_record").unwrap_or_default()),
                 ("stop_record", st.limits.get_text("hotkeys.stop_record").unwrap_or_default()),
+                ("pause_record", st.limits.get_text("hotkeys.pause_record").unwrap_or_default()),
+                ("resume_record", st.limits.get_text("hotkeys.resume_record").unwrap_or_default()),
+                ("toggle_record_pause", st.limits.get_text("hotkeys.toggle_record_pause").unwrap_or_default()),
                 ("start_stream", st.limits.get_text("hotkeys.start_stream").unwrap_or_default()),
                 ("stop_stream", st.limits.get_text("hotkeys.stop_stream").unwrap_or_default()),
                 ("save_replay", st.limits.get_text("hotkeys.save_replay").unwrap_or_default()),
@@ -3395,6 +3462,9 @@ impl Studio {
                             let res = match *action_id {
                                 "start_record" => self.capture_start(None, None)?,
                                 "stop_record" => self.capture_stop()?,
+                                "pause_record" => self.capture_pause()?,
+                                "resume_record" => self.capture_resume()?,
+                                "toggle_record_pause" => self.capture_pause_toggle()?,
                                 "start_stream" => self.stream_start(None)?,
                                 "stop_stream" => self.stream_stop()?,
                                 "save_replay" => self.replay_save(30, None, None, None, None, None)?,
@@ -4119,6 +4189,8 @@ impl Studio {
         };
         match name {
             "capture_start" => self.capture_start(find("name"), find("scene")),
+            "capture_pause" => self.capture_pause(),
+            "capture_resume" => self.capture_resume(),
             "capture_stop" => self.capture_stop(),
             "stream_start" => self.stream_start(find("endpoint")),
             "stream_stop" => self.stream_stop(),
@@ -4716,6 +4788,8 @@ impl Desktop {
  tool("studio_status","Read the capture studio: the running capture, the scene set, the audio mixer, the encode profile, the replay ring and the event count. Use track_offset to page through mixer tracks.","track_offset?:n"),
  tool("capture_start","Start a studio capture. Optional name for the recording and scene to make live.","name? scene?"),
  tool("capture_stop","Stop the running capture and report what it produced.",""),
+ tool("capture_pause","Pause the running studio recording without stopping capture, preview, streaming, virtual camera or replay.",""),
+ tool("capture_resume","Resume a paused studio recording into the same file with contiguous timestamps.",""),
  tool("scene_switch","Make a scene live by name or by 0-based index, optionally running a transition over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
  tool("studio_transition","Execute a live transition (cut, fade, swipe, or luma_wipe) to the target scene over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
@@ -5022,6 +5096,8 @@ impl App for Desktop {
                 k,
                 "capture_start"
                     | "capture_stop"
+                    | "capture_pause"
+                    | "capture_resume"
                     | "scene_switch"
                     | "studio_transition"
                     | "scene_new"
@@ -5336,6 +5412,23 @@ impl App for Desktop {
                 x["name"].as_str().filter(|v| !v.is_empty()),
                 x["scene"].as_str().filter(|v| !v.is_empty()),
             ),
+            "capture_pause" | "capture_resume" => {
+                if let Some(object) = x.as_object() {
+                    if let Some(key) = object.keys().next() {
+                        return Err(format!(
+                            "Unknown {} field {key:?}",
+                            k
+                        ));
+                    }
+                } else {
+                    return Err("Studio arguments must be an object".into());
+                }
+                if k == "capture_pause" {
+                    self.studio.capture_pause()
+                } else {
+                    self.studio.capture_resume()
+                }
+            }
             "capture_stop" => {
                 if let Some(steps) = x.get("steps") {
                     if crate::planner::media_steps(steps)?.is_empty() { return Err("Choose a media step".into()); }

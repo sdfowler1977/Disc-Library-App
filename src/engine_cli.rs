@@ -1129,6 +1129,24 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "recording_pause" => {
+            for key in fields.keys() {
+                if !matches!(key.as_str(), "action" | "connection") {
+                    return Err(format!("Unknown recording_pause field {key:?}"));
+                }
+            }
+            if let Some(v) = fields.get("action") {
+                let text = v
+                    .as_str()
+                    .ok_or("The recording pause action must be text")?;
+                crate::recording_pause::PauseAction::parse(text)?;
+            }
+            if let Some(v) = fields.get("connection") {
+                if !v.is_string() && !v.is_null() {
+                    return Err("The recording pause connection must be a file path".into());
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -4078,7 +4096,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "recording_pause"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4368,6 +4386,73 @@ pub(crate) fn stream_passphrase() -> R<Option<String>> {
     Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
 }
 
+/// Pause, resume, toggle or inspect a live recording.
+///
+/// Without `connection` the command drives the recording running in this
+/// process. With `connection` it sends the matching live studio RPC to the
+/// server that owns the recording.
+pub fn recording_pause_operation(x: &Value) -> R<Value> {
+    use crate::recording_pause::{self, PauseAction};
+    let action = match x.get("action") {
+        None | Some(Value::Null) => PauseAction::Status,
+        Some(Value::String(text)) => PauseAction::parse(text)?,
+        Some(_) => return Err("The recording pause action must be text".into()),
+    };
+    let connection = match x.get("connection") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if text.trim().is_empty() => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err("The recording pause connection must be a file path".into()),
+    };
+    if let Some(connection) = connection {
+        return remote_recording_pause(&connection, action);
+    }
+    let controller = recording_pause::active_controller()?;
+    let enabled = runtime_settings()?
+        .get_bool("recording.pause_enabled")
+        .unwrap_or(true);
+    let status = recording_pause::perform_action(&controller, action, enabled)?;
+    Ok(recording_pause::status_json(&status, Some(action)))
+}
+
+fn remote_recording_pause(
+    connection: &str,
+    action: crate::recording_pause::PauseAction,
+) -> R<Value> {
+    use crate::recording_pause::PauseAction;
+    match action {
+        PauseAction::Pause => call_studio_connection(connection, "capture_pause", json!({})),
+        PauseAction::Resume => call_studio_connection(connection, "capture_resume", json!({})),
+        PauseAction::Status => {
+            let status = call_studio_connection(connection, "studio_status", json!({}))?;
+            let pause = status.get("pause").cloned().unwrap_or(Value::Null);
+            if pause.is_null() {
+                return Err("No recording is active".into());
+            }
+            let mut pause = pause;
+            pause["action"] = json!("status");
+            Ok(pause)
+        }
+        PauseAction::Toggle => {
+            let status = call_studio_connection(connection, "studio_status", json!({}))?;
+            let paused = status
+                .get("pause")
+                .and_then(|pause| pause.get("paused"))
+                .and_then(Value::as_bool)
+                .ok_or("No recording is active")?;
+            if paused {
+                let mut result = call_studio_connection(connection, "capture_resume", json!({}))?;
+                result["action"] = json!("toggle");
+                Ok(result)
+            } else {
+                let mut result = call_studio_connection(connection, "capture_pause", json!({}))?;
+                result["action"] = json!("toggle");
+                Ok(result)
+            }
+        }
+    }
+}
+
 pub fn operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, false)
 }
@@ -4389,7 +4474,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if matches!(name, "network_delivery" | "memory_budget") {
+    if matches!(name, "network_delivery" | "memory_budget" | "recording_pause") {
         validate_strict_operation_fields(name, &explicit)?;
     }
     let delivery_action = if name == "network_delivery" {
@@ -4537,6 +4622,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "disc_identify" => disc_identify_operation(&x),
         "network_delivery" => network_delivery_operation(&x),
         "memory_budget" => memory_budget_operation(&x),
+        "recording_pause" => recording_pause_operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())

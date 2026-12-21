@@ -246,6 +246,14 @@ fn format_crash_safe_recover_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_recording_pause_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    for line in crate::recording_pause::format_operation_lines(response) {
+        push_wrapped(&mut lines, line);
+    }
+    lines
+}
+
 fn format_studio_status_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = response
@@ -1069,6 +1077,12 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "recording_pause" {
+            let lines = format_recording_pause_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1288,7 +1302,12 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "network_delivery"
+                | "memory_budget"
+                | "recording_pause"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -2351,7 +2370,18 @@ impl App {
                 105,
                 36,
                 &format!("op:action:{a}"),
-                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", _ => a },
+                match *a {
+                    "watch_start" => "Start watch",
+                    "watch_status" => "Watch status",
+                    "watch_stop" => "Stop watch",
+                    "play" => "Play DVD",
+                    "menu_picture" => "DVD menu",
+                    "pause" => "Pause",
+                    "resume" => "Resume",
+                    "toggle" => "Toggle",
+                    "status" => "Status",
+                    _ => a,
+                },
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }
@@ -2761,6 +2791,7 @@ impl App {
                                     | "drive_health"
                                     | "replay_save"
                                     | "crash_safe_recover"
+                                    | "recording_pause"
                                     | "studio_status"
                                     | "hw_encoder_tuning"
                                     | "workload_scheduler"

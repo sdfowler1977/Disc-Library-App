@@ -60,6 +60,7 @@ use disc_os_ffi::encode_settings::{
 };
 use super::frame::{self, channel_delta, Frame, Rect, R};
 use super::upscale;
+use crate::recording_pause::{PauseController, PauseStatus};
 use crate::sr_engine::SrModel;
 
 /// Smallest stationary block that counts as an overlay. A few pixels are
@@ -939,6 +940,7 @@ pub struct BasicHandle {
     stop: Arc<AtomicBool>,
     started: Instant,
     frames: Arc<AtomicU64>,
+    pause: Arc<Mutex<PauseController>>,
     worker: Option<JoinHandle<R<BasicSummary>>>,
 }
 
@@ -949,6 +951,19 @@ impl BasicHandle {
 
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
+    }
+
+    /// The pause controller shared with the recording loop.
+    pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
+        self.pause.clone()
+    }
+
+    /// The current pause state and timing.
+    pub fn pause_status(&self) -> R<PauseStatus> {
+        self.pause
+            .lock()
+            .map_err(|_| "The recording pause lock failed".to_string())
+            .map(|controller| controller.status())
     }
 
     pub fn stop(mut self) -> R<BasicSummary> {
@@ -1095,6 +1110,15 @@ impl CaptureDevice {
 /// from then on the worker thread owns the whole loop.
 #[cfg(windows)]
 pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<BasicHandle> {
+    start_basic_capture_with_pause(settings, out_dir, None)
+}
+
+#[cfg(windows)]
+pub fn start_basic_capture_with_pause(
+    settings: &EngineSettings,
+    out_dir: PathBuf,
+    pause: Option<Arc<Mutex<PauseController>>>,
+) -> R<BasicHandle> {
     settings.validate()?;
     use disc_os_ffi::capture_devices as cd;
     // Per-monitor DPI awareness turns the enumerated monitor bounds into
@@ -1118,8 +1142,10 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
     let encoder = settings.studio.encoder;
     let stop = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
+    let pause = pause.unwrap_or_else(|| Arc::new(Mutex::new(PauseController::new())));
     let stop_c = stop.clone();
     let frames_c = frames.clone();
+    let pause_c = pause.clone();
     // The worker thread owns its settings: a borrowed reference would not be
     // 'static, and the caller may drop the settings as soon as this returns.
     let settings = settings.clone();
@@ -1137,8 +1163,6 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
         let mut last_output: Option<PathBuf> = None;
         let mut last_stop_reason = None;
         let session_started = Arc::new(Instant::now());
-        let freq = win::qpc_freq();
-        let qpc_start = win::qpc_now();
         let frame_interval = Duration::from_nanos(1_000_000_000 / fps as u64);
 
         // The grab runs on its own thread and hands its pictures to the
@@ -1314,35 +1338,53 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
                 )?);
             }
 
+            let (paused, resume_key, recorded_hns) = {
+                let mut controller = pause_c
+                    .lock()
+                    .map_err(|_| "The recording pause lock failed".to_string())?;
+                let paused = controller.is_paused();
+                let resume_key = if paused { false } else { controller.take_resume_keyframe() };
+                (
+                    paused,
+                    resume_key,
+                    (controller.recorded_duration().as_nanos() / 100) as i64,
+                )
+            };
             if let (Some(rec), Some(out)) = (recorder.as_mut(), result.output.as_ref()) {
-                write_basic_video(rec, out, qpc_start, freq)?;
-                // Keep the audio track locked to the QPC wall clock exactly
-                // like the window capture path does.
-                let now_hns = crate::capture::qpc_delta_to_hns(win::qpc_now() - qpc_start, freq);
-                let frame_dur_hns = 10_000_000 / fps as i64;
-                let target_samples =
-                    ((now_hns.max(0) as u64 + frame_dur_hns as u64) * 48000) / 10_000_000;
-                if pcm.is_empty() && rec.audio_samples_written < target_samples {
-                    let missing = (target_samples - rec.audio_samples_written).min(24_000) as usize;
-                    if missing > 0 {
-                        pcm = vec![0u8; missing * 4];
-                    }
-                }
-                if !pcm.is_empty() {
-                    let sample_frames = (pcm.len() / 4) as u64;
-                    match &mut rec.writer {
-                        BasicWriterBackend::Mf(mf) => {
-                            let a_ts = (rec.audio_samples_written * 10_000_000 / 48000) as i64;
-                            let a_dur = (sample_frames * 10_000_000 / 48000) as i64;
-                            mf.write_audio(&pcm, a_ts, a_dur)?;
-                        }
-                        BasicWriterBackend::Container(sink) => {
-                            sink.push_audio_i16_le(&pcm)?;
+                if !paused {
+                    if resume_key {
+                        if let BasicWriterBackend::Container(sink) = &mut rec.writer {
+                            sink.request_keyframe();
                         }
                     }
-                    rec.audio_samples_written += sample_frames;
+                    write_basic_video(rec, out, recorded_hns)?;
+                    let now_hns = recorded_hns;
+                    let frame_dur_hns = 10_000_000 / fps as i64;
+                    let target_samples =
+                        ((now_hns.max(0) as u64 + frame_dur_hns as u64) * 48000) / 10_000_000;
+                    if pcm.is_empty() && rec.audio_samples_written < target_samples {
+                        let missing =
+                            (target_samples - rec.audio_samples_written).min(24_000) as usize;
+                        if missing > 0 {
+                            pcm = vec![0u8; missing * 4];
+                        }
+                    }
+                    if !pcm.is_empty() {
+                        let sample_frames = (pcm.len() / 4) as u64;
+                        match &mut rec.writer {
+                            BasicWriterBackend::Mf(mf) => {
+                                let a_ts = (rec.audio_samples_written * 10_000_000 / 48000) as i64;
+                                let a_dur = (sample_frames * 10_000_000 / 48000) as i64;
+                                mf.write_audio(&pcm, a_ts, a_dur)?;
+                            }
+                            BasicWriterBackend::Container(sink) => {
+                                sink.push_audio_i16_le(&pcm)?;
+                            }
+                        }
+                        rec.audio_samples_written += sample_frames;
+                    }
+                    frames_c.store(rec.v_idx, Ordering::Relaxed);
                 }
-                frames_c.store(rec.v_idx, Ordering::Relaxed);
             }
 
         }
@@ -1355,10 +1397,14 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
         if keep_awake {
             cd::set_keep_awake(false);
         }
+        let duration_ms = pause_c
+            .lock()
+            .map(|controller| controller.recorded_duration().as_millis() as u64)
+            .unwrap_or_else(|_| session_started.elapsed().as_millis() as u64);
         Ok(BasicSummary {
             output: last_output.unwrap_or_else(|| out_dir.clone()),
             frames: frames_c.load(Ordering::Relaxed),
-            duration_ms: session_started.elapsed().as_millis() as u64,
+            duration_ms,
             backend: "Monitor region capture (GDI) + WASAPI loopback + Media Foundation H.264/AAC"
                 .into(),
             last_stop_reason,
@@ -1369,6 +1415,7 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
         stop,
         started: Instant::now(),
         frames,
+        pause,
         worker: Some(inner),
     })
 }
@@ -1486,8 +1533,7 @@ fn tag_captured_mp4(path: &Path) {
 /// stamps it from its index and the frame rate; a variable frame rate
 /// recording stamps it from the wall clock.
 #[cfg(windows)]
-fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, qpc_start: i64, freq: i64) -> R<()> {
-    use disc_os_ffi::capture_win as win;
+fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, now_hns: i64) -> R<()> {
     let fitted_opt = if frame.width == rec.width as u32 && frame.height == rec.height as u32 {
         None
     } else {
@@ -1503,7 +1549,6 @@ fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, qpc_start: i64, fre
                     cfr_frame_duration_hns(rec.v_idx, rec.fps),
                 )
             } else {
-                let now_hns = crate::capture::qpc_delta_to_hns(win::qpc_now() - qpc_start, freq);
                 let ts = if rec.v_idx == 0 {
                     0
                 } else {
@@ -1527,6 +1572,15 @@ fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, qpc_start: i64, fre
 /// (`mp4`, `hybrid_mp4`, `fmp4`, `mkv`, `mov`, `ts`, or `flv`).
 #[cfg(not(windows))]
 pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<BasicHandle> {
+    start_basic_capture_with_pause(settings, out_dir, None)
+}
+
+#[cfg(not(windows))]
+pub fn start_basic_capture_with_pause(
+    settings: &EngineSettings,
+    out_dir: PathBuf,
+    pause: Option<Arc<Mutex<PauseController>>>,
+) -> R<BasicHandle> {
     settings.validate()?;
     use disc_os_ffi::capture_devices as cd;
     #[cfg(target_os = "linux")]
@@ -1568,8 +1622,11 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
     let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
     let stop = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
+    let pause = pause.unwrap_or_else(|| Arc::new(Mutex::new(PauseController::new())));
     let stop_c = stop.clone();
     let frames_c = frames.clone();
+    let pause_finish = pause.clone();
+    let pause_c = pause.clone();
     let settings = settings.clone();
 
     struct ActiveBasicSink {
@@ -1579,19 +1636,25 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
         target_h: usize,
         fps_num: u128,
         fps_den: u128,
-        started: Instant,
+        active_base: Duration,
         sink_frames: u64,
         vfr_pending: Option<(Vec<u8>, u64)>,
     }
 
-    let finish_active_sink = |mut active: ActiveBasicSink,
-                              cfr: bool,
-                              recorded_frames: &mut u64,
-                              frames_c: &AtomicU64| -> R<Option<PathBuf>> {
+    let finish_active_sink = move |mut active: ActiveBasicSink,
+                                   cfr: bool,
+                                   recorded_frames: &mut u64,
+                                   frames_c: &AtomicU64|
+          -> R<Option<PathBuf>> {
+        let recorded_now = pause_finish
+            .lock()
+            .map(|controller| controller.recorded_duration())
+            .unwrap_or_default();
+        let elapsed = recorded_now.saturating_sub(active.active_base);
         if cfr {
             if active.sink_frames > 0 {
                 let denom = 1_000_000_000 * active.fps_den;
-                let final_target = ((active.started.elapsed().as_nanos() * active.fps_num + denom / 2)
+                let final_target = ((elapsed.as_nanos() * active.fps_num + denom / 2)
                     / denom)
                     .max(1) as u64;
                 while active.sink_frames < final_target {
@@ -1605,7 +1668,7 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
             }
         } else if let Some((last_bgra, last_pts_us)) = active.vfr_pending.take() {
             let min_frame_us = ((1_000_000 * active.fps_den) / active.fps_num).max(1_000) as u64;
-            let end_us = active.started.elapsed().as_micros() as u64;
+            let end_us = elapsed.as_micros() as u64;
             let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
             active.sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
             active.sink_frames += 1;
@@ -1655,6 +1718,14 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
             }
 
             let out_frame = step.output.unwrap_or(frame);
+            let (paused, resume_key, recorded_now) = {
+                let mut controller = pause_c
+                    .lock()
+                    .map_err(|_| "The recording pause lock failed".to_string())?;
+                let paused = controller.is_paused();
+                let resume_key = if paused { false } else { controller.take_resume_keyframe() };
+                (paused, resume_key, controller.recorded_duration())
+            };
             if sink_opt.is_none() {
                 let w = (out_frame.width as usize) & !1;
                 let h = (out_frame.height as usize) & !1;
@@ -1690,43 +1761,49 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
                     target_h: h,
                     fps_num,
                     fps_den,
-                    started: Instant::now(),
+                    active_base: recorded_now,
                     sink_frames: 0,
                     vfr_pending: None,
                 });
             }
 
-            if let Some(active) = sink_opt.as_mut() {
-                let fitted = fit_to_encoder(&out_frame, active.target_w as u32, active.target_h as u32)?;
-                if cfr {
-                    if active.sink_frames > 0 {
-                        let slots_before = ((active.started.elapsed().as_nanos() * active.fps_num)
-                            / (1_000_000_000 * active.fps_den)) as u64;
-                        while active.sink_frames < slots_before {
-                            active.sink.push_duplicate_frame()?;
+            if !paused {
+                if let Some(active) = sink_opt.as_mut() {
+                    if resume_key {
+                        active.sink.request_keyframe();
+                    }
+                    let elapsed = recorded_now.saturating_sub(active.active_base);
+                    let fitted = fit_to_encoder(&out_frame, active.target_w as u32, active.target_h as u32)?;
+                    if cfr {
+                        if active.sink_frames > 0 {
+                            let slots_before = ((elapsed.as_nanos() * active.fps_num)
+                                / (1_000_000_000 * active.fps_den)) as u64;
+                            while active.sink_frames < slots_before {
+                                active.sink.push_duplicate_frame()?;
+                                active.sink_frames += 1;
+                                recorded_frames += 1;
+                                frames_c.store(recorded_frames, Ordering::Relaxed);
+                            }
+                        }
+                        active.sink.push_bgra(&fitted.bgra)?;
+                        active.sink_frames += 1;
+                        recorded_frames += 1;
+                        frames_c.store(recorded_frames, Ordering::Relaxed);
+                    } else {
+                        let capture_pts_us = if active.vfr_pending.is_none() {
+                            0
+                        } else {
+                            elapsed.as_micros() as u64
+                        };
+                        if let Some((prev_bgra, prev_pts_us)) =
+                            active.vfr_pending.replace((fitted.bgra, capture_pts_us))
+                        {
+                            let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
+                            active.sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
                             active.sink_frames += 1;
                             recorded_frames += 1;
                             frames_c.store(recorded_frames, Ordering::Relaxed);
                         }
-                    }
-                    active.sink.push_bgra(&fitted.bgra)?;
-                    active.sink_frames += 1;
-                    recorded_frames += 1;
-                    frames_c.store(recorded_frames, Ordering::Relaxed);
-                } else {
-                    let capture_pts_us = if active.vfr_pending.is_none() {
-                        0
-                    } else {
-                        active.started.elapsed().as_micros() as u64
-                    };
-                    if let Some((prev_bgra, prev_pts_us)) =
-                        active.vfr_pending.replace((fitted.bgra, capture_pts_us))
-                    {
-                        let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
-                        active.sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
-                        active.sink_frames += 1;
-                        recorded_frames += 1;
-                        frames_c.store(recorded_frames, Ordering::Relaxed);
                     }
                 }
             }
@@ -1748,10 +1825,14 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
             }
         }
         let backend_label = format!("X11 display capture + owned Rust {}", container.label());
+        let duration_ms = pause_c
+            .lock()
+            .map(|controller| controller.recorded_duration().as_millis() as u64)
+            .unwrap_or_else(|_| started.elapsed().as_millis() as u64);
         Ok(BasicSummary {
             output: last_output.unwrap_or(out_dir),
             frames: recorded_frames,
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms,
             backend: backend_label,
             last_stop_reason,
         })
@@ -1761,6 +1842,7 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
         stop,
         started: Instant::now(),
         frames,
+        pause,
         worker: Some(inner),
     })
 }
