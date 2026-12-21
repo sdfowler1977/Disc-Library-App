@@ -1323,6 +1323,453 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// One destination as a labeled line. The stream key never appears: the
+/// operation redacts it and the line says only whether a key is held.
+fn streaming_target_line(target: &OperationValue) -> String {
+    let name = target["name"].as_str().unwrap_or("?");
+    let id = target["id"].as_str().unwrap_or("?");
+    let protocol = target["protocol"].as_str().unwrap_or("?");
+    let state = target["state_label"]
+        .as_str()
+        .or_else(|| target["state"].as_str())
+        .unwrap_or("?");
+    let enabled = match target["enabled"].as_bool() {
+        Some(true) => "  ·  enabled",
+        Some(false) => "  ·  disabled",
+        None => "",
+    };
+    let key = if target["has_stream_key"].as_bool().unwrap_or(false) {
+        "  ·  stream key held"
+    } else {
+        "  ·  no stream key"
+    };
+    format!("{name} ({id})  ·  {protocol}  ·  {state}{enabled}{key}")
+}
+
+fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let targets = response["targets"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    match response["action"].as_str().unwrap_or("") {
+        "add" => {
+            if let Some(target) = response["target"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Destination held: {}",
+                        streaming_target_line(&OperationValue::Object(target.clone()))
+                    ),
+                );
+            }
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Destinations held: {}",
+                    response["count"].as_u64().unwrap_or(0)
+                ),
+            );
+        }
+        "remove" => {
+            if let Some(removed) = response["removed"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Destination removed: {}",
+                        streaming_target_line(&OperationValue::Object(removed.clone()))
+                    ),
+                );
+            }
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Destinations left: {}",
+                    response["count"].as_u64().unwrap_or(0)
+                ),
+            );
+        }
+        "list" => {
+            if targets.is_empty() {
+                lines.push("No destinations held".into());
+            } else {
+                lines.push(format!("{} destinations held:", targets.len()));
+                for target in targets {
+                    lines.push(format!("  {}", streaming_target_line(target)));
+                }
+            }
+        }
+        "status" => {
+            if let Some(target) = response["target"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Destination: {}",
+                        streaming_target_line(&OperationValue::Object(target.clone()))
+                    ),
+                );
+                if let Some(error) = target["last_error"].as_str().filter(|s| !s.is_empty()) {
+                    push_wrapped(&mut lines, format!("Last error: {error}"));
+                }
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Reconnect attempts: {}  ·  Frames sent: {}  ·  Bytes sent: {}",
+                        target["reconnect_attempts"].as_u64().unwrap_or(0),
+                        target["frames_sent"].as_u64().unwrap_or(0),
+                        format_byte_count(target["bytes_sent"].as_u64().unwrap_or(0))
+                    ),
+                );
+                return lines;
+            }
+            lines.push(format!(
+                "{} destinations held  ·  {} live",
+                response["count"].as_u64().unwrap_or(0),
+                response["live_count"].as_u64().unwrap_or(0)
+            ));
+            for target in targets {
+                lines.push(format!("  {}", streaming_target_line(target)));
+            }
+            let vcam = &response["vcam"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Camera: {}x{} at {} fps  ·  {}  ·  {}  ·  {}",
+                    vcam["width"].as_u64().unwrap_or(0),
+                    vcam["height"].as_u64().unwrap_or(0),
+                    vcam["frame_rate"].as_u64().unwrap_or(0),
+                    vcam["preferred_format"].as_str().unwrap_or("?"),
+                    if vcam["published"].as_bool().unwrap_or(false) {
+                        "running"
+                    } else {
+                        "stopped"
+                    },
+                    if vcam["supported_formats"]
+                        .as_array()
+                        .is_some_and(|formats| formats.is_empty())
+                    {
+                        "no layouts"
+                    } else {
+                        "layouts held"
+                    }
+                ),
+            );
+            let ladder = &response["ladder"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Bitrate ladder: rung {} of {}  ·  {} kbps",
+                    ladder["rung"].as_u64().unwrap_or(0) + 1,
+                    ladder["rungs"]
+                        .as_array()
+                        .map_or(0, |rungs| rungs.len() as u64),
+                    ladder["bitrate_kbps"].as_u64().unwrap_or(0)
+                ),
+            );
+            let reconnect = &response["reconnect"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Reconnect: {} ms initial wait  ·  growth x{}  ·  {}",
+                    reconnect["initial_delay_ms"].as_u64().unwrap_or(0),
+                    reconnect["growth"].as_f64().unwrap_or(0.0),
+                    match reconnect["max_attempts"].as_u64() {
+                        Some(max) => format!("{max} attempts"),
+                        None => "unlimited attempts".to_string(),
+                    }
+                ),
+            );
+            let fanout = &response["fanout"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Fan-out totals: {} pictures  ·  {}",
+                    fanout["frames_published"].as_u64().unwrap_or(0),
+                    format_byte_count(fanout["bytes_published"].as_u64().unwrap_or(0))
+                ),
+            );
+        }
+        "fanout" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Fan-out: {} pictures  ·  {} delivered  ·  {}  ·  coverage {}%",
+                    response["frames"].as_u64().unwrap_or(0),
+                    response["published"].as_u64().unwrap_or(0),
+                    format_byte_count(response["bytes"].as_u64().unwrap_or(0)),
+                    response["coverage_percent"].as_f64().unwrap_or(0.0)
+                ),
+            );
+            for target in targets {
+                lines.push(format!(
+                    "  {}  ·  {}  ·  {} frames  ·  {}",
+                    target["name"].as_str().unwrap_or("?"),
+                    target["state_label"]
+                        .as_str()
+                        .or_else(|| target["state"].as_str())
+                        .unwrap_or("?"),
+                    target["frames_sent"].as_u64().unwrap_or(0),
+                    format_byte_count(target["bytes_sent"].as_u64().unwrap_or(0))
+                ));
+            }
+            let refused = response["refused"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for entry in refused {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Refused {}: {}",
+                        entry["id"].as_str().unwrap_or("?"),
+                        entry["reason"].as_str().unwrap_or("?")
+                    ),
+                );
+            }
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Fan-out totals: {} pictures",
+                    response["frames_published"].as_u64().unwrap_or(0)
+                ),
+            );
+        }
+        "rate_step" => {
+            let decision = &response["decision"];
+            let decision_text = match decision["decision"].as_str().unwrap_or("unchanged") {
+                "stepped_down" => format!(
+                    "stepped down {} -> {} kbps",
+                    decision["from_kbps"].as_u64().unwrap_or(0),
+                    decision["to_kbps"].as_u64().unwrap_or(0)
+                ),
+                "stepped_up" => format!(
+                    "stepped up {} -> {} kbps",
+                    decision["from_kbps"].as_u64().unwrap_or(0),
+                    decision["to_kbps"].as_u64().unwrap_or(0)
+                ),
+                _ => "no step taken".to_string(),
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Bitrate ladder: rung {} -> rung {}  ·  {} -> {} kbps  ·  {decision_text}",
+                    response["previous_rung"].as_u64().unwrap_or(0) + 1,
+                    response["rung"].as_u64().unwrap_or(0) + 1,
+                    response["previous_bitrate_kbps"].as_u64().unwrap_or(0),
+                    response["bitrate_kbps"].as_u64().unwrap_or(0)
+                ),
+            );
+        }
+        "reconnect" => {
+            let mut summary = format!(
+                "Destination {}: {}  ·  {}  ·  attempt {}",
+                response["id"].as_str().unwrap_or("?"),
+                response["outcome"].as_str().unwrap_or("?"),
+                response["state_label"]
+                    .as_str()
+                    .or_else(|| response["state"].as_str())
+                    .unwrap_or("?"),
+                response["attempts"].as_u64().unwrap_or(0)
+            );
+            if let Some(delay) = response["delay_ms"].as_u64() {
+                summary.push_str(&format!("  ·  next try in {delay} ms"));
+            }
+            if response["given_up"].as_bool().unwrap_or(false) {
+                summary.push_str("  ·  given up");
+            }
+            push_wrapped(&mut lines, summary);
+        }
+        "record_template" => {
+            if let Some(rendered) = response["rendered"].as_str() {
+                push_wrapped(&mut lines, format!("Rendered file name: {rendered}"));
+                if let Some(template) = response["template"].as_object() {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "From template {}: {}",
+                            template["name"].as_str().unwrap_or("?"),
+                            template["pattern"].as_str().unwrap_or("?")
+                        ),
+                    );
+                }
+                return lines;
+            }
+            if let Some(removed) = response["removed"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Recording template removed: {} ({})",
+                        removed["name"].as_str().unwrap_or("?"),
+                        removed["pattern"].as_str().unwrap_or("?")
+                    ),
+                );
+            } else if let Some(template) = response["template"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Recording template held: {} ({})",
+                        template["name"].as_str().unwrap_or("?"),
+                        template["pattern"].as_str().unwrap_or("?")
+                    ),
+                );
+            }
+            let templates = response["templates"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if !templates.is_empty() {
+                lines.push(format!("{} recording templates held:", templates.len()));
+                for template in templates {
+                    lines.push(format!(
+                        "  {} ({})",
+                        template["name"].as_str().unwrap_or("?"),
+                        template["pattern"].as_str().unwrap_or("?")
+                    ));
+                }
+            } else if response["removed"].is_null() && response["template"].is_null() {
+                lines.push("No recording templates held".into());
+            }
+            if let Some(count) = response["count"].as_u64() {
+                if response["template"].is_object() || !response["removed"].is_null() {
+                    push_wrapped(&mut lines, format!("Templates held: {count}"));
+                }
+            }
+        }
+        "vcam" => {
+            let vcam = &response["vcam"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Camera: {}x{} at {} fps  ·  ring of {}  ·  preferred {}  ·  {} layouts held  ·  {}",
+                    vcam["width"].as_u64().unwrap_or(0),
+                    vcam["height"].as_u64().unwrap_or(0),
+                    vcam["frame_rate"].as_u64().unwrap_or(0),
+                    vcam["buffer_frames"].as_u64().unwrap_or(0),
+                    vcam["preferred_format"].as_str().unwrap_or("?"),
+                    vcam["supported_formats"]
+                        .as_array()
+                        .map_or(0, |formats| formats.len() as u64),
+                    if response["published"].as_bool().unwrap_or(false) {
+                        "a picture published"
+                    } else {
+                        "configured"
+                    }
+                ),
+            );
+            if response["published"].as_bool().unwrap_or(false) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Publish: accepted {}  ·  overwrote {}  ·  dropped frames {}",
+                        if response["accepted"].as_bool().unwrap_or(false) {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                        if response["overwrote"].as_bool().unwrap_or(false) {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                        response["dropped_frames"].as_u64().unwrap_or(0)
+                    ),
+                );
+            }
+        }
+        "hotkey" => {
+            if let Some(bound) = response["bound"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Key bound: {}  ·  {}  ·  focus {}",
+                        bound["chord"].as_str().unwrap_or("?"),
+                        bound["binding_label"]
+                            .as_str()
+                            .or_else(|| bound["binding"].as_str())
+                            .unwrap_or("?"),
+                        bound["focus_label"]
+                            .as_str()
+                            .or_else(|| bound["focus"].as_str())
+                            .unwrap_or("?")
+                    ),
+                );
+            } else if let Some(removed) = response["removed"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Key unbound: {}",
+                        removed["chord"].as_str().unwrap_or("?")
+                    ),
+                );
+            } else if response["triggered"].as_bool().unwrap_or(false) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Key {}: {}  ·  {}",
+                        if response["acted"].as_bool().unwrap_or(false) {
+                            "triggered"
+                        } else {
+                            "pressed without effect"
+                        },
+                        response["chord"].as_str().unwrap_or("?"),
+                        response["binding_label"]
+                            .as_str()
+                            .or_else(|| response["binding"].as_str())
+                            .unwrap_or("?")
+                    ),
+                );
+            } else {
+                let bindings = response["bindings"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if bindings.is_empty() {
+                    lines.push("No keys bound".into());
+                } else {
+                    lines.push(format!("{} keys bound:", bindings.len()));
+                    for binding in bindings {
+                        lines.push(format!(
+                            "  {}  ·  {}  ·  focus {}",
+                            binding["chord"].as_str().unwrap_or("?"),
+                            binding["binding_label"]
+                                .as_str()
+                                .or_else(|| binding["binding"].as_str())
+                                .unwrap_or("?"),
+                            binding["focus_label"]
+                                .as_str()
+                                .or_else(|| binding["focus"].as_str())
+                                .unwrap_or("?")
+                        ));
+                    }
+                }
+            }
+            let conflicts = response["conflicts"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for conflict in conflicts {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Conflict on {}: {} and {}",
+                        conflict["chord"].as_str().unwrap_or("?"),
+                        conflict["first"].as_str().unwrap_or("?"),
+                        conflict["second"].as_str().unwrap_or("?")
+                    ),
+                );
+            }
+            if let Some(count) = response["count"].as_u64() {
+                if response["bound"].is_object() || !response["removed"].is_null() {
+                    push_wrapped(&mut lines, format!("Keys bound: {count}"));
+                }
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1392,6 +1839,12 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "streaming_outputs" {
+            let lines = format_streaming_outputs_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1435,6 +1888,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "streaming_outputs"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1621,7 +2075,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "streaming_outputs"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -1716,6 +2170,64 @@ impl OperationPanel {
                     "scan" => matches!(key, "root" | "directory"),
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
                     "report" | "recover" | "status" => key == "directory",
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "streaming_outputs" {
+                let keep = match self.action {
+                    "add" => matches!(
+                        key,
+                        "id"
+                            | "name"
+                            | "url"
+                            | "protocol"
+                            | "stream_key"
+                            | "enabled"
+                            | "bitrate_kbps"
+                            | "width"
+                            | "height"
+                            | "frame_rate"
+                    ),
+                    "remove" => matches!(key, "id" | "name"),
+                    "list" => false,
+                    "status" => key == "id",
+                    "fanout" => matches!(key, "targets" | "frames"),
+                    "rate_step" => matches!(
+                        key,
+                        "direction"
+                            | "rung"
+                            | "rtt_ms"
+                            | "packet_loss_percent"
+                            | "send_buffer_percent"
+                    ),
+                    "reconnect" => matches!(key, "id" | "outcome" | "now_ms"),
+                    "record_template" => matches!(
+                        key,
+                        "name"
+                            | "pattern"
+                            | "remove"
+                            | "render"
+                            | "date"
+                            | "time"
+                            | "scene_name"
+                            | "profile"
+                            | "title"
+                            | "ext"
+                    ),
+                    "vcam" => matches!(
+                        key,
+                        "width"
+                            | "height"
+                            | "frame_rate"
+                            | "buffer_frames"
+                            | "preferred_format"
+                            | "supported_formats"
+                            | "publish"
+                    ),
+                    "hotkey" => matches!(key, "chord" | "binding" | "focus" | "remove" | "trigger"),
                     _ => false,
                 };
                 if !keep {
@@ -2054,6 +2566,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
+            } else if value == "streaming_outputs" {
+                "list"
             } else {
                 "render"
             };
@@ -2207,6 +2721,14 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                "add" => "add",
+                "remove" => "remove",
+                "fanout" => "fanout",
+                "rate_step" => "rate_step",
+                "reconnect" => "reconnect",
+                "record_template" => "record_template",
+                "vcam" => "vcam",
+                "hotkey" => "hotkey",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -2340,7 +2862,7 @@ impl App {
             &format!("op:field:{key}"),
             if value.is_empty() {
                 "Click to enter"
-            } else if key == "passphrase" {
+            } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
             } else {
                 &value
