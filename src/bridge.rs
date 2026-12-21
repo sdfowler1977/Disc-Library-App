@@ -3987,6 +3987,8 @@ impl State {
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
         crate::dazzle_studio_shell::validate_shipped_studio_shell()
             .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
+        crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
+            .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
         let c = Config::load();
         if !c.mcp {
             return Err("Enable MCP in Connections first".into());

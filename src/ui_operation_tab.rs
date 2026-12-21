@@ -2348,4 +2348,92 @@ mod operation_tests {
         )
         .unwrap();
     }
+
+    #[test]
+    fn the_encoder_and_scheduler_commands_reach_the_engine_through_the_panel() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("codec-widget-commands");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+
+        // The encoder tuning command is a declared choice field. Selecting it
+        // carries the command to the engine like every other field, and the
+        // operation runs against the real host encoder.
+        app.action("op:kind:hw_encoder_tuning").unwrap();
+        app.action("op:choice:action:renegotiate").unwrap();
+        app.action("op:choice:codec:hevc").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "renegotiate");
+        assert_eq!(payload["codec"], "hevc");
+        execute(&mut app, &mut canvas);
+        let report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(report["operation"], "hw_encoder_tuning");
+        assert_eq!(report["action"], "renegotiate");
+        assert_eq!(report["codec_request"], "HEVC");
+        assert!(report["attempts"].as_array().is_some_and(|a| !a.is_empty()));
+
+        // The scheduler command travels the same way.
+        app.action("op:kind:workload_scheduler").unwrap();
+        app.action("op:choice:action:status").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "status");
+        execute(&mut app, &mut canvas);
+        let report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(report["operation"], "workload_scheduler");
+        assert_eq!(report["action"], "status");
+        assert!(report["devices"]["accelerators"].is_array());
+
+        // The kernel command too.
+        app.action("op:kind:accel_kernels").unwrap();
+        app.action("op:choice:action:scan").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "scan");
+        execute(&mut app, &mut canvas);
+        let report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(report["operation"], "accel_kernels");
+        assert!(report["engines"].as_array().is_some_and(|e| !e.is_empty()));
+    }
+
+    #[test]
+    fn the_codec_widget_commands_reach_the_engine_through_the_panel() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("codec-widget-command-list");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:codec_widgets").unwrap();
+
+        // The widget commands are a declared list; each row names a widget and
+        // the command it runs, and the row reaches the engine as an object.
+        app.action("op:list:commands").unwrap();
+        app.action("op:cell:widget").unwrap();
+        app.input("widget.disc-library.encoder-telemetry");
+        app.action("op:cell:command").unwrap();
+        app.input("renegotiate_encoder");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            payload["commands"][0]["widget"],
+            "widget.disc-library.encoder-telemetry"
+        );
+        assert_eq!(payload["commands"][0]["command"], "renegotiate_encoder");
+        execute(&mut app, &mut canvas);
+        let report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(report["operation"], "codec_widgets");
+        assert_eq!(report["outcomes"][0]["command"], "renegotiate_encoder");
+        assert_eq!(
+            report["state"]["widget.disc-library.encoder-telemetry"]["state"],
+            "measured"
+        );
+    }
 }

@@ -2008,6 +2008,224 @@ fn merge_work_item(out: &mut Frame, work: Vec<PlaneWork>) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The operation surface
+// ---------------------------------------------------------------------------
+
+/// The accelerator kernel operation: the CLI and the serve bridge drive it
+/// to report what this machine's engines can carry, how a compute graph
+/// binds onto each of them, and to run a real reference dispatch and
+/// receipt it.
+///
+/// Every input field is optional:
+/// * `action` — "scan" (the default), "bind" or "dispatch". A scan call
+///   reports the OS devices and the engine capability scan. A bind call
+///   additionally lowers one compute graph onto every engine the scan
+///   exposes and reports the support matrix, including the figures each
+///   engine still has to measure. A dispatch call additionally runs the
+///   reference executor over a real tile-kernel upscale and receipts every
+///   dispatch.
+/// * `width`, `height` — the source picture in pixels; 320 by 240 by
+///   default. The target picture is twice the source on each axis.
+/// * `kernel` — "nearest", "bilinear", "bicubic" or "lanczos3"; "lanczos3"
+///   by default.
+/// * `tile_width`, `tile_height` — the tile geometry the bindings and the
+///   dispatch set use; the saved accelerator tile by default, clamped to
+///   the target picture.
+pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
+    let action = match input.get("action").and_then(serde_json::Value::as_str) {
+        None | Some("scan") => "scan",
+        Some("bind") => "bind",
+        Some("dispatch") => "dispatch",
+        Some(other) => return Err(format!("Unknown action {other:?}")),
+    };
+    let width = input
+        .get("width")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|width| *width > 0 && *width <= MAX_DIM as u64)
+        .and_then(|width| u32::try_from(width).ok())
+        .unwrap_or(320);
+    let height = input
+        .get("height")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|height| *height > 0 && *height <= MAX_DIM as u64)
+        .and_then(|height| u32::try_from(height).ok())
+        .unwrap_or(240);
+    let kernel = match input.get("kernel").and_then(serde_json::Value::as_str) {
+        None | Some("lanczos3") => KernelKind::Lanczos3,
+        Some("nearest") => KernelKind::Nearest,
+        Some("bilinear") => KernelKind::Bilinear,
+        Some("bicubic") => KernelKind::Bicubic,
+        Some(other) => return Err(format!("Unknown kernel {other:?}")),
+    };
+    let target_width = width
+        .checked_mul(2)
+        .filter(|width| *width <= MAX_DIM as u32)
+        .ok_or_else(|| "the target picture exceeds the dimension limit".to_string())?;
+    let target_height = height
+        .checked_mul(2)
+        .filter(|height| *height <= MAX_DIM as u32)
+        .ok_or_else(|| "the target picture exceeds the dimension limit".to_string())?;
+    let saved = crate::overrides::accelerator_options()?;
+    let tile = TileShape::new(
+        input
+            .get("tile_width")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|tile| *tile > 0)
+            .and_then(|tile| u32::try_from(tile).ok())
+            .unwrap_or(saved.1.min(target_width as usize) as u32)
+            .min(target_width),
+        input
+            .get("tile_height")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|tile| *tile > 0)
+            .and_then(|tile| u32::try_from(tile).ok())
+            .unwrap_or(saved.2.min(target_height as usize) as u32)
+            .min(target_height),
+    )?;
+    let devices = disc_os_ffi::accel::probe();
+    let capabilities = capability_scan(&devices);
+    let mut out = serde_json::json!({
+        "operation": "accel_kernels",
+        "action": action,
+        "platform": std::env::consts::OS,
+        "devices": devices
+            .iter()
+            .map(|device| serde_json::json!({
+                "kind": device.kind.label(),
+                "name": device.name,
+                "path": device.path,
+            }))
+            .collect::<Vec<_>>(),
+        "engines": capabilities
+            .iter()
+            .map(|capability| serde_json::json!({
+                "engine": capability.engine.label(),
+                "present": capability.present,
+                "enabled": capability.enabled,
+                "eligible": capability.eligible(),
+                "vector_bytes": capability.vector_bytes,
+                "workgroup": [
+                    capability.workgroup.0,
+                    capability.workgroup.1,
+                    capability.workgroup.2,
+                ],
+                "device_bytes": capability.device_bytes,
+            }))
+            .collect::<Vec<_>>(),
+    });
+    if action == "scan" {
+        return Ok(out);
+    }
+    let graph = ComputeGraph::new(vec![GraphStage::new(kernel, target_width, target_height)?])?;
+    if action == "bind" {
+        let bindings = [Engine::HexagonNpu, Engine::DirectMl, Engine::Vulkan, Engine::Cpu]
+            .iter()
+            .map(|engine| {
+                let Some(capability) = capabilities
+                    .iter()
+                    .find(|capability| capability.engine == *engine)
+                else {
+                    return serde_json::json!({
+                        "engine": engine.label(),
+                        "bound": false,
+                        "error": format!("{} is not exposed by the operating system", engine.label()),
+                    });
+                };
+                match bind(*engine, 0, &graph, capability, tile) {
+                    Ok(binding) => serde_json::json!({
+                        "engine": engine.label(),
+                        "bound": true,
+                        "describe": binding.describe(),
+                        "nodes": binding.node_count(),
+                    }),
+                    Err(error) => serde_json::json!({
+                        "engine": engine.label(),
+                        "bound": false,
+                        "error": error.to_string(),
+                    }),
+                }
+            })
+            .collect::<Vec<_>>();
+        out["tile"] = serde_json::json!({ "width": tile.width, "height": tile.height });
+        out["graph"] = serde_json::json!({
+            "stages": graph
+                .stages()
+                .iter()
+                .map(|stage| serde_json::json!({
+                    "kernel": stage.kernel.label(),
+                    "target_width": stage.target_width,
+                    "target_height": stage.target_height,
+                }))
+                .collect::<Vec<_>>(),
+        });
+        out["bindings"] = serde_json::json!(bindings);
+        return Ok(out);
+    }
+    let source_samples = (0..u64::from(width) * u64::from(height))
+        .map(|index| {
+            let x = index % u64::from(width);
+            let y = index / u64::from(width);
+            ((x * 3 + y * 5) % 256) as u8
+        })
+        .collect();
+    let source = Frame::gray8(width, height, source_samples)?;
+    let target = FrameSpec::new(FrameFormat::Gray8, target_width, target_height)?;
+    let dispatches = TileRect::grid(target_width, target_height, tile)
+        .iter()
+        .enumerate()
+        .map(|(index, region)| {
+            KernelDispatch::new(
+                index as u64,
+                kernel,
+                SlotRef { slot: 0, generation: 0 },
+                SlotRef { slot: 1, generation: 0 },
+                *region,
+            )
+        })
+        .collect::<R<Vec<_>>>()?;
+    let output = ReferenceExecutor::new(0).execute(&source, &dispatches, &target)?;
+    let single_worker = ReferenceExecutor::new(1).execute(&source, &dispatches, &target)?;
+    let receipts = dispatches
+        .iter()
+        .map(|dispatch| {
+            let resident = dispatch.resident_bytes(source.spec(), &target)?;
+            Ok(serde_json::json!({
+                "id": dispatch.id,
+                "kernel": dispatch.kernel.label(),
+                "region": {
+                    "x": dispatch.region.x,
+                    "y": dispatch.region.y,
+                    "width": dispatch.region.width,
+                    "height": dispatch.region.height,
+                },
+                "resident_bytes": resident,
+            }))
+        })
+        .collect::<R<Vec<_>>>()?;
+    out["kernel"] = serde_json::json!(kernel.label());
+    out["source"] = serde_json::json!({
+        "format": source.spec().format().label(),
+        "width": width,
+        "height": height,
+    });
+    out["target"] = serde_json::json!({
+        "format": target.format().label(),
+        "width": target_width,
+        "height": target_height,
+    });
+    out["tile"] = serde_json::json!({ "width": tile.width, "height": tile.height });
+    out["receipt"] = serde_json::json!({
+        "dispatches": receipts,
+        "output": {
+            "planes": output.planes().len(),
+            "bytes": output.spec().planes().iter().map(|layout| layout.bytes()).sum::<u64>(),
+        },
+        "deterministic": output == single_worker,
+    });
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

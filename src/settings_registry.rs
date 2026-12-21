@@ -2483,6 +2483,26 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Disc identity from a mounted disc or an image (path, volume_label)",
         r#"{}"#,
     ),
+    (
+        "hw_encoder_tuning",
+        "Hardware encoder tuning (platform, rate control, picture group, negotiation)",
+        "{}",
+    ),
+    (
+        "workload_scheduler",
+        "NPU/GPU/CPU/DSP workload scheduler (devices, routing, execution plans)",
+        "{}",
+    ),
+    (
+        "accel_kernels",
+        "Accelerator kernel capabilities and dispatch (scan, bindings, receipts)",
+        "{}",
+    ),
+    (
+        "codec_widgets",
+        "Codec telemetry and HDR colour widgets (state, commands)",
+        "{}",
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
