@@ -2744,13 +2744,43 @@ pub struct AttachReport {
     pub duration_ms: u64,
 }
 
+/// Supported output container formats for [`attach`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachContainer {
+    Mp4,
+    M4v,
+    Mov,
+    Mkv,
+}
+
+fn resolve_attach_container(output: &Path) -> R<AttachContainer> {
+    let ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("mp4") => Ok(AttachContainer::Mp4),
+        Some("m4v") => Ok(AttachContainer::M4v),
+        Some("mov") => Ok(AttachContainer::Mov),
+        Some("mkv") => Ok(AttachContainer::Mkv),
+        Some(other) => Err(format!(
+            "Unsupported output container extension '.{other}'; supported containers are .mp4, .m4v, .mov, and .mkv"
+        )),
+        None => Err(
+            "Output path must specify a supported container extension (.mp4, .m4v, .mov, or .mkv)"
+                .into(),
+        ),
+    }
+}
+
 /// Copy a media file into a new file that carries the given subtitle tracks
 /// and chapter markers.
 ///
 /// The picture and the sound of the source are copied sample by sample, so
 /// the new file holds the same picture and the same sound in every language
-/// the source had. The subtitles are written as timed-text tracks, one for
-/// each language, and the chapters are written as the markers of the file.
+/// the source had. The output container format is selected strictly from the
+/// extension of `output` (`.mp4`, `.m4v`, `.mov`, or `.mkv`); any other
+/// extension is refused before any file is created.
 pub fn attach(
     source: &Path,
     output: &Path,
@@ -2758,9 +2788,20 @@ pub fn attach(
     chapters: &[ChapterMarker],
 ) -> R<AttachReport> {
     use crate::media_pipeline::mp4::{
-        read_sample, read_tracks, AudioCodec, AudioTrackSpec, Mp4Track, Mp4Writer, TextTrackSpec,
+        read_sample, read_tracks, AudioCodec, AudioTrackSpec, ContainerBrand, Mp4Track, Mp4Writer,
+        TextTrackSpec,
     };
     use crate::media_pipeline::types::{MarkerKind, MarkerSpan, MediaTags};
+
+    // Validate the target container extension and all subtitle cues before
+    // opening or creating any output or scratch files.
+    let container = resolve_attach_container(output)?;
+    let mut prepared_subtitles: Vec<(&SubtitleTrack, Vec<TextSample>)> =
+        Vec::with_capacity(subtitles.len());
+    for subtitle in subtitles {
+        let samples = cue_samples(&subtitle.cues)?;
+        prepared_subtitles.push((subtitle, samples));
+    }
 
     let tracks = read_tracks(source)?;
     let video = tracks
@@ -2792,6 +2833,25 @@ pub fn attach(
         });
     }
 
+    if container == AttachContainer::Mkv {
+        return attach_mkv(
+            source,
+            output,
+            video,
+            &audio,
+            subtitles,
+            &markers,
+            duration_ms,
+        );
+    }
+
+    let brand = match container {
+        AttachContainer::Mp4 => ContainerBrand::Mp4,
+        AttachContainer::M4v => ContainerBrand::M4v,
+        AttachContainer::Mov => ContainerBrand::Mov,
+        AttachContainer::Mkv => unreachable!(),
+    };
+
     let fps = if video.sample_delta == 0 {
         1
     } else {
@@ -2805,6 +2865,7 @@ pub fn attach(
         &MediaTags::default(),
         &markers,
     )?;
+    writer.set_brand(brand);
     writer.set_video_config(video.avcc_record.clone());
     if video.sample_delta > 0 {
         writer.set_picture_rate(video.timescale, video.sample_delta)?;
@@ -2816,7 +2877,8 @@ pub fn attach(
     // The picture, sample by sample.
     for index in 0..video.sizes.len() {
         let sample = read_sample(&mut handle, video, index)?;
-        let keyframe = video.sync_samples.contains(&((index + 1) as u32));
+        let keyframe = video.sync_samples.is_empty()
+            || video.sync_samples.contains(&((index + 1) as u32));
         writer.write_video_sample_at(&sample, keyframe, video.composition_offset_frames(index))?;
     }
     if !video.sample_durations.is_empty() {
@@ -2844,6 +2906,14 @@ pub fn attach(
             channels: track.channels,
             codec,
         });
+        writer.set_audio_alternate_group(
+            index,
+            if track.alternate_group == 0 {
+                1
+            } else {
+                track.alternate_group
+            },
+        );
         let durations = audio_durations(track);
         if durations.is_empty() {
             let frame = if track.is_ac3 { 1536 } else { 1024 };
@@ -2863,8 +2933,7 @@ pub fn attach(
     // The subtitles, one timed-text track for each language.
     let mut languages = Vec::new();
     let mut cue_count = 0usize;
-    for subtitle in subtitles {
-        let samples = cue_samples(&subtitle.cues)?;
+    for (subtitle, samples) in prepared_subtitles {
         if samples.is_empty() {
             continue;
         }
@@ -2896,6 +2965,695 @@ pub fn attach(
         chapters: markers.len(),
         duration_ms,
     })
+}
+
+fn ebml_write_id(out: &mut Vec<u8>, id: u32) {
+    if id > 0xFF_FFFF {
+        out.extend_from_slice(&id.to_be_bytes());
+    } else if id > 0xFFFF {
+        let b = id.to_be_bytes();
+        out.extend_from_slice(&[b[1], b[2], b[3]]);
+    } else if id > 0xFF {
+        out.extend_from_slice(&(id as u16).to_be_bytes());
+    } else {
+        out.push(id as u8);
+    }
+}
+
+fn ebml_write_vint(out: &mut Vec<u8>, val: usize) {
+    if val < 0x7F {
+        out.push(0x80 | (val as u8));
+    } else if val < 0x3FFF {
+        out.extend_from_slice(&(0x4000u16 | (val as u16)).to_be_bytes());
+    } else if val < 0x1F_FFFF {
+        let v = 0x20_0000u32 | (val as u32);
+        let b = v.to_be_bytes();
+        out.extend_from_slice(&[b[1], b[2], b[3]]);
+    } else if val < 0x0FFF_FFFF {
+        out.extend_from_slice(&(0x1000_0000u32 | (val as u32)).to_be_bytes());
+    } else {
+        let v = 0x0100_0000_0000_0000u64 | (val as u64);
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+fn ebml_elem(id: u32, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + body.len());
+    ebml_write_id(&mut out, id);
+    ebml_write_vint(&mut out, body.len());
+    out.extend_from_slice(body);
+    out
+}
+
+fn ebml_push_bytes(out: &mut Vec<u8>, id: u32, bytes: &[u8]) {
+    ebml_write_id(out, id);
+    ebml_write_vint(out, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
+fn ebml_push_uint(out: &mut Vec<u8>, id: u32, val: u64) {
+    let b = val.to_be_bytes();
+    let first_nz = b.iter().position(|&x| x != 0).unwrap_or(7);
+    ebml_push_bytes(out, id, &b[first_nz..]);
+}
+
+fn ebml_push_f64(out: &mut Vec<u8>, id: u32, val: f64) {
+    ebml_write_id(out, id);
+    out.push(0x88);
+    out.extend_from_slice(&val.to_be_bytes());
+}
+
+fn attach_mkv(
+    source: &Path,
+    output: &Path,
+    video: &crate::media_pipeline::mp4::Mp4Track,
+    audio: &[&crate::media_pipeline::mp4::Mp4Track],
+    subtitles: &[SubtitleTrack],
+    markers: &[crate::media_pipeline::types::MarkerSpan],
+    duration_ms: u64,
+) -> R<AttachReport> {
+    use crate::media_pipeline::h264::{strip_non_playback_sei, verify_avcc_sample_clean};
+    use crate::media_pipeline::metadata::verify_clean_metadata;
+    use crate::media_pipeline::mp4::read_sample;
+    use std::io::{Seek, SeekFrom, Write};
+
+    let mut handle =
+        std::fs::File::open(source).map_err(|e| format!("Cannot open the source file: {e}"))?;
+
+    // Collect non-empty subtitle tracks.
+    let active_subs: Vec<&SubtitleTrack> = subtitles
+        .iter()
+        .filter(|sub| !sub.cues.is_empty())
+        .collect();
+
+    // 1. EBML Header (0x1A45DFA3)
+    let mut ebml_body = Vec::new();
+    ebml_push_uint(&mut ebml_body, 0x4286, 1); // EBMLVersion
+    ebml_push_uint(&mut ebml_body, 0x42F7, 1); // EBMLReadVersion
+    ebml_push_uint(&mut ebml_body, 0x42F2, 4); // EBMLMaxIDLength
+    ebml_push_uint(&mut ebml_body, 0x42F3, 8); // EBMLMaxSizeLength
+    ebml_push_bytes(&mut ebml_body, 0x4282, b"matroska"); // DocType
+    ebml_push_uint(&mut ebml_body, 0x4287, 4); // DocTypeVersion
+    ebml_push_uint(&mut ebml_body, 0x4285, 2); // DocTypeReadVersion
+    let ebml_hdr = ebml_elem(0x1A45_DFA3, &ebml_body);
+
+    // 2. Segment Info (0x1549A966): playback-only fields (TimestampScale + Duration).
+    let mut info_body = Vec::new();
+    ebml_push_uint(&mut info_body, 0x2A_D7B1, 1_000_000); // TimestampScale = 1 ms
+    ebml_push_f64(&mut info_body, 0x4489, (duration_ms.max(1)) as f64);
+    let info_elem = ebml_elem(0x1549_A966, &info_body);
+
+    // 3. Tracks (0x1654AE6B)
+    let mut tracks_body = Vec::new();
+
+    // Track 1: Video
+    let mut v_track = Vec::new();
+    ebml_push_uint(&mut v_track, 0xD7, 1);
+    ebml_push_uint(&mut v_track, 0x73C5, 1);
+    ebml_push_uint(&mut v_track, 0x83, 1); // TrackType = video
+    let default_dur_ns = if video.sample_delta > 0 {
+        (1_000_000_000u64.saturating_mul(u64::from(video.sample_delta)))
+            / u64::from(video.timescale.max(1))
+    } else {
+        40_000_000
+    };
+    ebml_push_uint(&mut v_track, 0x23_E383, default_dur_ns.max(1));
+    ebml_push_bytes(&mut v_track, 0x86, b"V_MPEG4/ISO/AVC");
+    if !video.avcc_record.is_empty() {
+        ebml_push_bytes(&mut v_track, 0x63A2, &video.avcc_record);
+    }
+    let mut v_settings = Vec::new();
+    ebml_push_uint(&mut v_settings, 0xB0, u64::from(video.width));
+    ebml_push_uint(&mut v_settings, 0xBA, u64::from(video.height));
+    v_track.extend_from_slice(&ebml_elem(0xE0, &v_settings));
+    tracks_body.extend_from_slice(&ebml_elem(0xAE, &v_track));
+
+    // Audio tracks (TrackNumber = 2..)
+    for (idx, track) in audio.iter().enumerate() {
+        let track_num = (idx + 2) as u64;
+        let name = if track.name.is_empty() {
+            language_name(&track.language).to_string()
+        } else {
+            track.name.clone()
+        };
+        let mut a_track = Vec::new();
+        ebml_push_uint(&mut a_track, 0xD7, track_num);
+        ebml_push_uint(&mut a_track, 0x73C5, track_num);
+        ebml_push_uint(&mut a_track, 0x83, 2); // TrackType = audio
+        ebml_push_bytes(&mut a_track, 0x22_B59C, &track.language);
+        ebml_push_bytes(&mut a_track, 0x536E, name.as_bytes());
+        if track.is_ac3 {
+            ebml_push_bytes(&mut a_track, 0x86, b"A_AC3");
+        } else {
+            ebml_push_bytes(&mut a_track, 0x86, b"A_AAC");
+            ebml_push_bytes(&mut a_track, 0x63A2, &track.audio_specific_config);
+        }
+        let mut a_settings = Vec::new();
+        ebml_push_f64(&mut a_settings, 0xB5, f64::from(track.sample_rate.max(1)));
+        ebml_push_uint(&mut a_settings, 0x9F, u64::from(track.channels.max(1)));
+        a_track.extend_from_slice(&ebml_elem(0xE1, &a_settings));
+        tracks_body.extend_from_slice(&ebml_elem(0xAE, &a_track));
+    }
+
+    // Subtitle tracks (TrackNumber = 2 + audio.len()..)
+    let sub_track_base = 2 + audio.len();
+    let mut languages = Vec::with_capacity(active_subs.len());
+    let mut cue_count = 0usize;
+    for (idx, subtitle) in active_subs.iter().enumerate() {
+        let track_num = (sub_track_base + idx) as u64;
+        let name = if subtitle.name.is_empty() {
+            language_name(&subtitle.language).to_string()
+        } else {
+            subtitle.name.clone()
+        };
+        let mut s_track = Vec::new();
+        ebml_push_uint(&mut s_track, 0xD7, track_num);
+        ebml_push_uint(&mut s_track, 0x73C5, track_num);
+        ebml_push_uint(&mut s_track, 0x83, 17); // TrackType = subtitle
+        ebml_push_bytes(&mut s_track, 0x22_B59C, &subtitle.language);
+        ebml_push_bytes(&mut s_track, 0x536E, name.as_bytes());
+        ebml_push_bytes(&mut s_track, 0x86, b"S_TEXT/UTF8");
+        tracks_body.extend_from_slice(&ebml_elem(0xAE, &s_track));
+        cue_count += subtitle.cues.len();
+        languages.push(String::from_utf8_lossy(&subtitle.language).to_string());
+    }
+    let tracks_elem = ebml_elem(0x1654_AE6B, &tracks_body);
+
+    // 4. Chapters (0x1043A770)
+    let chapters_elem = if markers.is_empty() {
+        Vec::new()
+    } else {
+        let mut edition = Vec::new();
+        ebml_push_uint(&mut edition, 0x45BC, 1); // EditionUID
+        for (idx, marker) in markers.iter().enumerate() {
+            let mut display = Vec::new();
+            ebml_push_bytes(&mut display, 0x85, marker.label.as_bytes()); // ChapString
+            ebml_push_bytes(&mut display, 0x437C, b"und"); // ChapLanguage
+            let mut atom = Vec::new();
+            ebml_push_uint(&mut atom, 0x73C4, (idx + 1) as u64); // ChapterUID
+            ebml_push_uint(&mut atom, 0x91, marker.start_ms.saturating_mul(1_000_000));
+            ebml_push_uint(&mut atom, 0x92, marker.end_ms.saturating_mul(1_000_000));
+            atom.extend_from_slice(&ebml_elem(0x80, &display));
+            edition.extend_from_slice(&ebml_elem(0xB6, &atom));
+        }
+        ebml_elem(0x1043_A770, &ebml_elem(0x45B9, &edition))
+    };
+
+    // Build interleaved timeline of video, audio, and subtitle packets.
+    #[derive(Clone, Copy)]
+    enum MkvPacketKind {
+        Video { index: usize, keyframe: bool },
+        Audio { track_idx: usize, sample_idx: usize },
+        Subtitle { sub_idx: usize, cue_idx: usize, duration_ms: u64 },
+    }
+    struct MkvPacket {
+        pts_ms: u64,
+        priority: u8,
+        track_num: usize,
+        seq: usize,
+        kind: MkvPacketKind,
+    }
+
+    let mut packets: Vec<MkvPacket> = Vec::new();
+
+    // Video packet schedule.
+    let v_scale = u64::from(video.timescale.max(1));
+    let mut v_dts: u64 = 0;
+    let mut v_pts_raw: Vec<i64> = Vec::with_capacity(video.sizes.len());
+    for i in 0..video.sizes.len() {
+        let cto = i64::from(video.composition_offsets.get(i).copied().unwrap_or(0));
+        v_pts_raw.push(v_dts as i64 + cto);
+        let dur = video
+            .sample_durations
+            .get(i)
+            .copied()
+            .unwrap_or(video.sample_delta.max(1));
+        v_dts = v_dts.saturating_add(u64::from(dur));
+    }
+    let v_min_pts = v_pts_raw.iter().copied().min().unwrap_or(0).min(0);
+    for (i, &pts_ticks) in v_pts_raw.iter().enumerate() {
+        let shifted = (pts_ticks - v_min_pts).max(0) as u64;
+        let pts_ms = shifted.saturating_mul(1000) / v_scale;
+        let keyframe =
+            video.sync_samples.is_empty() || video.sync_samples.contains(&((i + 1) as u32));
+        packets.push(MkvPacket {
+            pts_ms,
+            priority: if keyframe { 0 } else { 1 },
+            track_num: 1,
+            seq: i,
+            kind: MkvPacketKind::Video { index: i, keyframe },
+        });
+    }
+
+    // Audio packet schedule.
+    for (track_idx, track) in audio.iter().enumerate() {
+        let durations = audio_durations(track);
+        let sr = u64::from(track.sample_rate.max(1));
+        let default_frame = if track.is_ac3 { 1536u64 } else { 1024u64 };
+        let mut ticks = 0u64;
+        for sample_idx in 0..track.sizes.len() {
+            let pts_ms = ticks.saturating_mul(1000) / sr;
+            packets.push(MkvPacket {
+                pts_ms,
+                priority: 2,
+                track_num: 2 + track_idx,
+                seq: sample_idx,
+                kind: MkvPacketKind::Audio {
+                    track_idx,
+                    sample_idx,
+                },
+            });
+            let dur = durations
+                .get(sample_idx)
+                .map(|&d| u64::from(d))
+                .unwrap_or(default_frame);
+            ticks = ticks.saturating_add(dur);
+        }
+    }
+
+    // Subtitle cue schedule.
+    for (sub_idx, subtitle) in active_subs.iter().enumerate() {
+        for (cue_idx, cue) in subtitle.cues.iter().enumerate() {
+            packets.push(MkvPacket {
+                pts_ms: cue.start_ms,
+                priority: 3,
+                track_num: sub_track_base + sub_idx,
+                seq: cue_idx,
+                kind: MkvPacketKind::Subtitle {
+                    sub_idx,
+                    cue_idx,
+                    duration_ms: cue.end_ms.saturating_sub(cue.start_ms).max(1),
+                },
+            });
+        }
+    }
+
+    packets.sort_by_key(|p| (p.pts_ms, p.priority, p.track_num, p.seq));
+
+    let write_result = (|| -> R<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(output)
+            .map_err(|e| format!("Cannot create the output file: {e}"))?;
+
+        file.write_all(&ebml_hdr)
+            .map_err(|e| format!("Cannot write the EBML header: {e}"))?;
+
+        // Segment (0x18538067) with 8-byte VINT size placeholder.
+        file.write_all(&0x1853_8067u32.to_be_bytes())
+            .map_err(|e| format!("Cannot write the segment header: {e}"))?;
+        let segment_size_pos = ebml_hdr.len() as u64 + 4;
+        file.write_all(&0x01FF_FFFF_FFFF_FFFFu64.to_be_bytes())
+            .map_err(|e| format!("Cannot write the segment size: {e}"))?;
+        let segment_data_start = segment_size_pos + 8;
+
+        file.write_all(&info_elem)
+            .map_err(|e| format!("Cannot write segment info: {e}"))?;
+        file.write_all(&tracks_elem)
+            .map_err(|e| format!("Cannot write track definitions: {e}"))?;
+        if !chapters_elem.is_empty() {
+            file.write_all(&chapters_elem)
+                .map_err(|e| format!("Cannot write chapter definitions: {e}"))?;
+        }
+
+        let mut cluster_open = false;
+        let mut cluster_start_ms = 0u64;
+        let mut cluster_buf: Vec<u8> = Vec::new();
+        let mut cues_index: Vec<(u64, u64)> = Vec::new();
+
+        let flush_cluster =
+            |file: &mut std::fs::File, open: &mut bool, buf: &mut Vec<u8>| -> R<()> {
+                if !*open || buf.is_empty() {
+                    return Ok(());
+                }
+                let elem = ebml_elem(0x1F43_B675, buf);
+                file.write_all(&elem)
+                    .map_err(|e| format!("Cannot write cluster: {e}"))?;
+                buf.clear();
+                *open = false;
+                Ok(())
+            };
+
+        for pkt in &packets {
+            let is_v_keyframe =
+                matches!(pkt.kind, MkvPacketKind::Video { keyframe: true, .. });
+            let rel = pkt.pts_ms as i64 - cluster_start_ms as i64;
+            if cluster_open && (is_v_keyframe || !(-30_000..=30_000).contains(&rel)) {
+                flush_cluster(&mut file, &mut cluster_open, &mut cluster_buf)?;
+            }
+            if !cluster_open {
+                let pos = file
+                    .stream_position()
+                    .map_err(|e| format!("Cannot track output position: {e}"))?;
+                cluster_start_ms = pkt.pts_ms;
+                cluster_buf.clear();
+                ebml_push_uint(&mut cluster_buf, 0xE7, pkt.pts_ms);
+                cluster_open = true;
+                if is_v_keyframe {
+                    cues_index.push((pkt.pts_ms, pos.saturating_sub(segment_data_start)));
+                }
+            }
+
+            let rel_i16 = (pkt.pts_ms as i64 - cluster_start_ms as i64)
+                .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+
+            match pkt.kind {
+                MkvPacketKind::Video { index, keyframe } => {
+                    let raw = read_sample(&mut handle, video, index)?;
+                    let clean = strip_non_playback_sei(&raw);
+                    verify_avcc_sample_clean(&clean)?;
+                    let mut block = Vec::with_capacity(8 + clean.len());
+                    ebml_write_vint(&mut block, pkt.track_num);
+                    block.extend_from_slice(&rel_i16.to_be_bytes());
+                    block.push(if keyframe { 0x80 } else { 0x00 });
+                    block.extend_from_slice(&clean);
+                    cluster_buf.extend_from_slice(&ebml_elem(0xA3, &block));
+                }
+                MkvPacketKind::Audio {
+                    track_idx,
+                    sample_idx,
+                } => {
+                    let raw = read_sample(&mut handle, audio[track_idx], sample_idx)?;
+                    let mut block = Vec::with_capacity(8 + raw.len());
+                    ebml_write_vint(&mut block, pkt.track_num);
+                    block.extend_from_slice(&rel_i16.to_be_bytes());
+                    block.push(0x80);
+                    block.extend_from_slice(&raw);
+                    cluster_buf.extend_from_slice(&ebml_elem(0xA3, &block));
+                }
+                MkvPacketKind::Subtitle {
+                    sub_idx,
+                    cue_idx,
+                    duration_ms: cue_dur_ms,
+                } => {
+                    let text = active_subs[sub_idx].cues[cue_idx].text.as_bytes();
+                    let mut block = Vec::with_capacity(8 + text.len());
+                    ebml_write_vint(&mut block, pkt.track_num);
+                    block.extend_from_slice(&rel_i16.to_be_bytes());
+                    block.push(0x00);
+                    block.extend_from_slice(text);
+                    let mut group = Vec::new();
+                    group.extend_from_slice(&ebml_elem(0xA1, &block));
+                    ebml_push_uint(&mut group, 0x9B, cue_dur_ms);
+                    cluster_buf.extend_from_slice(&ebml_elem(0xA0, &group));
+                }
+            }
+        }
+        flush_cluster(&mut file, &mut cluster_open, &mut cluster_buf)?;
+
+        // Append Cues (0x1C53BB6B) seek table.
+        if !cues_index.is_empty() {
+            let mut cues_body = Vec::new();
+            for (pts_ms, rel_pos) in &cues_index {
+                let mut track_pos = Vec::new();
+                ebml_push_uint(&mut track_pos, 0xF7, 1);
+                ebml_push_uint(&mut track_pos, 0xF1, *rel_pos);
+                let mut point = Vec::new();
+                ebml_push_uint(&mut point, 0xB3, *pts_ms);
+                point.extend_from_slice(&ebml_elem(0xB7, &track_pos));
+                cues_body.extend_from_slice(&ebml_elem(0xBB, &point));
+            }
+            file.write_all(&ebml_elem(0x1C53_BB6B, &cues_body))
+                .map_err(|e| format!("Cannot write seek cues: {e}"))?;
+        }
+
+        let end_pos = file
+            .stream_position()
+            .map_err(|e| format!("Cannot read end position: {e}"))?;
+        let segment_len = end_pos.saturating_sub(segment_data_start);
+        let vint8 = 0x0100_0000_0000_0000u64 | (segment_len & 0x00FF_FFFF_FFFF_FFFF);
+        file.seek(SeekFrom::Start(segment_size_pos))
+            .map_err(|e| format!("Cannot seek to segment size: {e}"))?;
+        file.write_all(&vint8.to_be_bytes())
+            .map_err(|e| format!("Cannot patch segment size: {e}"))?;
+        file.flush()
+            .map_err(|e| format!("Cannot flush the output file: {e}"))?;
+        drop(file);
+
+        let written =
+            std::fs::read(output).map_err(|e| format!("Cannot read the finished file: {e}"))?;
+        verify_clean_metadata(&written)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(output);
+        return Err(err);
+    }
+
+    Ok(AttachReport {
+        output: output.to_string_lossy().to_string(),
+        video_tracks: 1,
+        audio_tracks: audio.len(),
+        subtitle_tracks: languages.len(),
+        languages,
+        cues: cue_count,
+        chapters: markers.len(),
+        duration_ms,
+    })
+}
+
+fn ebml_read_id(data: &[u8], pos: usize) -> Option<(u32, usize)> {
+    let first = *data.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 4 || pos + len > data.len() {
+        return None;
+    }
+    let mut id = 0u32;
+    for &b in &data[pos..pos + len] {
+        id = (id << 8) | u32::from(b);
+    }
+    Some((id, pos + len))
+}
+
+fn ebml_read_vint(data: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
+    let first = *data.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 8 || pos + len > data.len() {
+        return None;
+    }
+    let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
+    let mut val = u64::from(first & mask);
+    let mut all_ones = (first & mask) == mask;
+    for &b in &data[pos + 1..pos + len] {
+        val = (val << 8) | u64::from(b);
+        if b != 0xFF {
+            all_ones = false;
+        }
+    }
+    Some((if all_ones { None } else { Some(val) }, pos + len))
+}
+
+fn ebml_read_uint(bytes: &[u8]) -> u64 {
+    let mut val = 0u64;
+    for &b in bytes.iter().take(8) {
+        val = (val << 8) | u64::from(b);
+    }
+    val
+}
+
+fn read_mkv_text_tracks(data: &[u8]) -> R<Vec<TextTrackReport>> {
+    struct SubTrackMeta {
+        track_num: u64,
+        language: String,
+        name: String,
+        cues: Vec<Cue>,
+    }
+
+    let mut pos = 0usize;
+    let mut segment_slice: Option<&[u8]> = None;
+    while pos < data.len() {
+        let Some((id, after_id)) = ebml_read_id(data, pos) else {
+            break;
+        };
+        let Some((size, body_start)) = ebml_read_vint(data, after_id) else {
+            break;
+        };
+        let body_end = match size {
+            Some(s) => (body_start as u64).saturating_add(s).min(data.len() as u64) as usize,
+            None => data.len(),
+        };
+        if id == 0x1853_8067 {
+            segment_slice = Some(&data[body_start..body_end]);
+            break;
+        }
+        if body_end <= pos {
+            break;
+        }
+        pos = body_end;
+    }
+
+    let seg = segment_slice.ok_or("The Matroska file has no segment")?;
+    let mut timestamp_scale = 1_000_000u64;
+    let mut tracks: Vec<SubTrackMeta> = Vec::new();
+
+    let mut cursor = 0usize;
+    while cursor < seg.len() {
+        let Some((id, after_id)) = ebml_read_id(seg, cursor) else {
+            break;
+        };
+        let Some((size, body_start)) = ebml_read_vint(seg, after_id) else {
+            break;
+        };
+        let body_end = match size {
+            Some(s) => (body_start as u64).saturating_add(s).min(seg.len() as u64) as usize,
+            None => seg.len(),
+        };
+        let body = &seg[body_start..body_end];
+        match id {
+            0x1549_A966 => {
+                let mut p = 0usize;
+                while p < body.len() {
+                    let Some((cid, a)) = ebml_read_id(body, p) else { break };
+                    let Some((csz, bs)) = ebml_read_vint(body, a) else { break };
+                    let be = match csz {
+                        Some(s) => (bs as u64).saturating_add(s).min(body.len() as u64) as usize,
+                        None => body.len(),
+                    };
+                    if cid == 0x2A_D7B1 {
+                        timestamp_scale = ebml_read_uint(&body[bs..be]).max(1);
+                    }
+                    if be <= p { break }
+                    p = be;
+                }
+            }
+            0x1654_AE6B => {
+                let mut p = 0usize;
+                while p < body.len() {
+                    let Some((cid, a)) = ebml_read_id(body, p) else { break };
+                    let Some((csz, bs)) = ebml_read_vint(body, a) else { break };
+                    let be = match csz {
+                        Some(s) => (bs as u64).saturating_add(s).min(body.len() as u64) as usize,
+                        None => body.len(),
+                    };
+                    if cid == 0xAE {
+                        let entry = &body[bs..be];
+                        let mut ep = 0usize;
+                        let mut track_num = 0u64;
+                        let mut track_type = 0u64;
+                        let mut lang = "und".to_string();
+                        let mut name = String::new();
+                        while ep < entry.len() {
+                            let Some((eid, ea)) = ebml_read_id(entry, ep) else { break };
+                            let Some((esz, ebs)) = ebml_read_vint(entry, ea) else { break };
+                            let ebe = match esz {
+                                Some(s) => (ebs as u64).saturating_add(s).min(entry.len() as u64) as usize,
+                                None => entry.len(),
+                            };
+                            match eid {
+                                0xD7 => track_num = ebml_read_uint(&entry[ebs..ebe]),
+                                0x83 => track_type = ebml_read_uint(&entry[ebs..ebe]),
+                                0x22_B59C => {
+                                    lang = String::from_utf8_lossy(&entry[ebs..ebe])
+                                        .trim_end_matches('\0')
+                                        .to_string();
+                                }
+                                0x536E => {
+                                    name = String::from_utf8_lossy(&entry[ebs..ebe])
+                                        .trim_end_matches('\0')
+                                        .to_string();
+                                }
+                                _ => {}
+                            }
+                            if ebe <= ep { break }
+                            ep = ebe;
+                        }
+                        if track_type == 17 && track_num > 0 {
+                            tracks.push(SubTrackMeta {
+                                track_num,
+                                language: lang,
+                                name,
+                                cues: Vec::new(),
+                            });
+                        }
+                    }
+                    if be <= p { break }
+                    p = be;
+                }
+            }
+            0x1F43_B675 => {
+                let mut cluster_ts = 0u64;
+                let mut p = 0usize;
+                while p < body.len() {
+                    let Some((cid, a)) = ebml_read_id(body, p) else { break };
+                    let Some((csz, bs)) = ebml_read_vint(body, a) else { break };
+                    let be = match csz {
+                        Some(s) => (bs as u64).saturating_add(s).min(body.len() as u64) as usize,
+                        None => body.len(),
+                    };
+                    if cid == 0xE7 {
+                        cluster_ts = ebml_read_uint(&body[bs..be]);
+                    } else if cid == 0xA0 {
+                        let grp = &body[bs..be];
+                        let mut gp = 0usize;
+                        let mut block_bytes: Option<&[u8]> = None;
+                        let mut block_dur = 0u64;
+                        while gp < grp.len() {
+                            let Some((gid, ga)) = ebml_read_id(grp, gp) else { break };
+                            let Some((gsz, gbs)) = ebml_read_vint(grp, ga) else { break };
+                            let gbe = match gsz {
+                                Some(s) => (gbs as u64).saturating_add(s).min(grp.len() as u64) as usize,
+                                None => grp.len(),
+                            };
+                            match gid {
+                                0xA1 => block_bytes = Some(&grp[gbs..gbe]),
+                                0x9B => block_dur = ebml_read_uint(&grp[gbs..gbe]),
+                                _ => {}
+                            }
+                            if gbe <= gp { break }
+                            gp = gbe;
+                        }
+                        if let Some(blk) = block_bytes {
+                            if let Some((Some(tnum), after_tnum)) = ebml_read_vint(blk, 0) {
+                                if after_tnum + 3 <= blk.len() {
+                                    let rel = i16::from_be_bytes([blk[after_tnum], blk[after_tnum + 1]]);
+                                    let text_bytes = &blk[after_tnum + 3..];
+                                    if let Some(sub) = tracks.iter_mut().find(|t| t.track_num == tnum) {
+                                        let ticks = (cluster_ts as i64 + i64::from(rel)).max(0) as u64;
+                                        let start_ms = ticks.saturating_mul(timestamp_scale) / 1_000_000;
+                                        let dur_ms = block_dur.saturating_mul(timestamp_scale) / 1_000_000;
+                                        let text = String::from_utf8_lossy(text_bytes).to_string();
+                                        if !text.is_empty() {
+                                            sub.cues.push(Cue {
+                                                start_ms,
+                                                end_ms: start_ms.saturating_add(dur_ms),
+                                                text,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if be <= p { break }
+                    p = be;
+                }
+            }
+            _ => {}
+        }
+        if body_end <= cursor {
+            break;
+        }
+        cursor = body_end;
+    }
+
+    Ok(tracks
+        .into_iter()
+        .map(|t| TextTrackReport {
+            language: t.language,
+            name: t.name,
+            cues: t.cues,
+        })
+        .collect())
 }
 
 /// The length of every audio sample of a track, in samples of one channel.
@@ -2938,6 +3696,11 @@ pub struct TextTrackReport {
 /// reported is what the file really holds.
 pub fn read_text_tracks(input: &Path) -> R<Vec<TextTrackReport>> {
     use crate::media_pipeline::mp4::{read_sample, read_tracks};
+
+    let raw = std::fs::read(input).map_err(|e| format!("Cannot read the media file: {e}"))?;
+    if raw.len() >= 4 && &raw[0..4] == &[0x1A, 0x45, 0xDF, 0xA3] {
+        return read_mkv_text_tracks(&raw);
+    }
 
     let tracks = read_tracks(input)?;
     let mut source =
