@@ -742,8 +742,27 @@ pub fn convert_picture(
     if samples.len() % 3 != 0 {
         return Err("the picture does not hold whole colour values".to_string());
     }
-    if source.white <= 0.0 || target.white <= 0.0 {
+    if !source.white.is_finite()
+        || source.white <= 0.0
+        || !target.white.is_finite()
+        || target.white <= 0.0
+    {
         return Err("the picture needs a reference white".to_string());
+    }
+    if !source.content_peak.is_finite()
+        || source.content_peak <= 0.0
+        || !source.display_peak.is_finite()
+        || source.display_peak <= 0.0
+        || !target.content_peak.is_finite()
+        || target.content_peak <= 0.0
+        || !target.display_peak.is_finite()
+        || target.display_peak <= 0.0
+        || !(source.content_peak / target.content_peak).is_finite()
+    {
+        return Err("the peaks of the conversion must be finite and above zero".to_string());
+    }
+    if !samples.iter().all(|value| value.is_finite()) {
+        return Err("the picture carries a sample that is not a number".to_string());
     }
     let source_xyz = rgb_to_xyz(&source.space.primaries())?;
     let target_rgb = rgb_to_xyz(&target.space.primaries())?.invert()?;

@@ -1129,6 +1129,9 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "hdr_tone_map" => validate_hdr_tone_map_fields(fields, false)?,
+        "hdr_gainmap" => validate_hdr_gainmap_fields(fields, false)?,
+        "hdr_dynamic_meta" => validate_hdr_dynamic_meta_fields(fields, false)?,
         _ => {}
     }
     Ok(())
@@ -2552,14 +2555,551 @@ fn changed_samples(before: &[u8], after: &[u8]) -> usize {
 /// maximum content light level, the maximum frame average light level, the
 /// light percentiles and the curve of every picture.
 pub fn hdr_dynamic_meta(a: &[String]) -> R<String> {
-    let path = first_path(a, "--hdr-dynamic-meta SOURCE")?;
-    let pictures = picture_engine_frames(path, PICTURE_ENGINE_LIMIT)?;
-    if pictures.is_empty() {
-        return Err(format!("{}: the source carries no pictures", file_name(path)));
+    if a.is_empty() {
+        return Err("--hdr-dynamic-meta SOURCE".to_owned());
     }
-    // A standard dynamic range picture carries its light in eight bits; the
-    // code values of a high dynamic range picture carry the same light in
-    // ten, so the lift is exact.
+    if a.len() > 1 {
+        return Err(
+            "Unexpected extra positional arguments for --hdr-dynamic-meta (expected SOURCE)"
+                .to_owned(),
+        );
+    }
+    operation("hdr_dynamic_meta", &json!({"source": &a[0]}).to_string()).map(|v| v.to_string())
+}
+
+/// The command line entry for the gain map that carries a source into high
+/// dynamic range.
+///
+/// `--hdr-gainmap SOURCE OUTPUT` measures the luma of the first picture of a
+/// source, builds the gain map that says how much light the lift onto a high
+/// dynamic range display adds to every pixel, writes the encoded map to the
+/// output file and answers with the largest gain and the round trip of the
+/// lift and its inverse.
+pub fn hdr_gainmap(a: &[String]) -> R<String> {
+    if a.len() < 2 {
+        return Err("--hdr-gainmap SOURCE OUTPUT".to_owned());
+    }
+    if a.len() > 2 {
+        return Err(
+            "Unexpected extra positional arguments for --hdr-gainmap (expected SOURCE OUTPUT)"
+                .to_owned(),
+        );
+    }
+    operation(
+        "hdr_gainmap",
+        &json!({"source": &a[0], "output": &a[1]}).to_string(),
+    )
+    .map(|v| v.to_string())
+}
+
+/// A luma plane as the interleaved colour values the gain map path carries.
+fn repeat_colour(luma: &[f32], width: usize, height: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(width * height * 3);
+    for y in 0..height {
+        for x in 0..width {
+            let value = luma[y * width + x];
+            out.extend_from_slice(&[value, value, value]);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// high dynamic range operations
+// ---------------------------------------------------------------------------
+
+/// Reject unknown fields on an HDR operation request or saved defaults object.
+fn hdr_reject_unknown_fields(
+    fields: &serde_json::Map<String, Value>,
+    op_name: &str,
+    allowed: &[&str],
+) -> R<()> {
+    if let Some(action) = fields.get("action") {
+        if action.is_null() || action.as_str().is_some_and(|s| s.trim().is_empty()) {
+            return Err(format!(
+                "Invalid {op_name} field \"action\": action is not accepted and cannot be null or blank"
+            ));
+        }
+        return Err(format!("Unknown {op_name} field \"action\""));
+    }
+    let mut unknown = fields
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !allowed.contains(key))
+        .collect::<Vec<_>>();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        return Err(format!(
+            "Unknown {op_name} field {:?}",
+            unknown[0]
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an optional text path field when present (rejects null, blank,
+/// control characters, and non-strings).
+fn hdr_optional_text(fields: &serde_json::Map<String, Value>, key: &str) -> R<Option<String>> {
+    match fields.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Err(format!("the {key} field of the request cannot be null")),
+        Some(Value::String(text)) => {
+            if text.trim().is_empty() {
+                return Err(format!("the {key} field of the request is empty"));
+            }
+            if text.chars().any(char::is_control) {
+                return Err(format!(
+                    "the {key} field of the request contains invalid control characters"
+                ));
+            }
+            Ok(Some(text.clone()))
+        }
+        Some(_) => Err(format!("the {key} field of the request is not text")),
+    }
+}
+
+/// Validate a required text path field.
+fn hdr_required_text(fields: &serde_json::Map<String, Value>, key: &str) -> R<String> {
+    hdr_optional_text(fields, key)?
+        .ok_or_else(|| format!("the request carries no {key} field"))
+}
+
+/// Validate an optional finite JSON number field strictly (rejects null,
+/// strings, booleans, arrays, objects, and non-finite values).
+fn hdr_optional_number(fields: &serde_json::Map<String, Value>, key: &str) -> R<Option<f64>> {
+    match fields.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Err(format!("the {key} field of the request cannot be null")),
+        Some(Value::Number(number)) => {
+            let value = number
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("the {key} field of the request must be a finite number"))?;
+            Ok(Some(value))
+        }
+        Some(_) => Err(format!("the {key} field of the request must be a number")),
+    }
+}
+
+/// Validate an optional enum choice string field strictly (exact match,
+/// rejects null, blanks, non-strings, and unknown values).
+fn hdr_optional_choice(
+    fields: &serde_json::Map<String, Value>,
+    key: &str,
+    allowed: &[&str],
+) -> R<Option<String>> {
+    match fields.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Err(format!("the {key} field of the request cannot be null")),
+        Some(Value::String(text)) => {
+            if text.trim().is_empty() {
+                return Err(format!("the {key} field of the request is empty"));
+            }
+            if allowed.contains(&text.as_str()) {
+                Ok(Some(text.clone()))
+            } else {
+                Err(format!(
+                    "the {key} field of the request is not one of {}",
+                    allowed.join(", ")
+                ))
+            }
+        }
+        Some(_) => Err(format!("the {key} field of the request is not text")),
+    }
+}
+
+fn validate_hdr_tone_map_fields(
+    fields: &serde_json::Map<String, Value>,
+    is_defaults: bool,
+) -> R<()> {
+    const REQUEST_FIELDS: &[&str] = &[
+        "source",
+        "output",
+        "source_peak_nits",
+        "target_peak_nits",
+        "gamut",
+        "transfer",
+    ];
+    const DEFAULT_FIELDS: &[&str] = &[
+        "source_peak_nits",
+        "target_peak_nits",
+        "gamut",
+        "transfer",
+    ];
+    let allowed = if is_defaults {
+        DEFAULT_FIELDS
+    } else {
+        REQUEST_FIELDS
+    };
+    hdr_reject_unknown_fields(fields, "hdr_tone_map", allowed)?;
+    if !is_defaults {
+        let _ = hdr_optional_text(fields, "source")?;
+        let _ = hdr_optional_text(fields, "output")?;
+    }
+    let source_peak = hdr_optional_number(fields, "source_peak_nits")?;
+    if let Some(peak) = source_peak {
+        if peak <= 0.0 {
+            return Err("the peaks of the conversion must stand above zero".to_owned());
+        }
+    }
+    let target_peak = hdr_optional_number(fields, "target_peak_nits")?;
+    if let Some(peak) = target_peak {
+        if peak <= 0.0 {
+            return Err("the peaks of the conversion must stand above zero".to_owned());
+        }
+    }
+    if !(source_peak.unwrap_or(1000.0) / target_peak.unwrap_or(100.0)).is_finite() {
+        return Err("the peaks of the conversion exceed finite range".to_owned());
+    }
+    let _ = hdr_optional_choice(fields, "gamut", &["standard", "wide"])?;
+    let _ = hdr_optional_choice(fields, "transfer", &["auto", "pq", "hlg", "sdr"])?;
+    Ok(())
+}
+
+fn validate_hdr_gainmap_fields(
+    fields: &serde_json::Map<String, Value>,
+    is_defaults: bool,
+) -> R<()> {
+    const REQUEST_FIELDS: &[&str] = &[
+        "source",
+        "output",
+        "source_peak_nits",
+        "target_peak_nits",
+        "intensity",
+    ];
+    const DEFAULT_FIELDS: &[&str] = &["source_peak_nits", "target_peak_nits", "intensity"];
+    let allowed = if is_defaults {
+        DEFAULT_FIELDS
+    } else {
+        REQUEST_FIELDS
+    };
+    hdr_reject_unknown_fields(fields, "hdr_gainmap", allowed)?;
+    if !is_defaults {
+        let _ = hdr_optional_text(fields, "source")?;
+        let _ = hdr_optional_text(fields, "output")?;
+    }
+    let source_peak = hdr_optional_number(fields, "source_peak_nits")?;
+    if let Some(peak) = source_peak {
+        if peak <= 0.0 {
+            return Err("the peaks of the conversion must stand above zero".to_owned());
+        }
+    }
+    let target_peak = hdr_optional_number(fields, "target_peak_nits")?;
+    if let Some(peak) = target_peak {
+        if peak <= 0.0 {
+            return Err("the peaks of the conversion must stand above zero".to_owned());
+        }
+    }
+    if let Some(intensity) = hdr_optional_number(fields, "intensity")? {
+        if !(0.0..=1.0).contains(&intensity) {
+            return Err("the intensity of the map must sit between zero and one".to_owned());
+        }
+    }
+    if is_defaults {
+        let effective_source = source_peak.unwrap_or(SDR_PEAK_NIT);
+        let effective_target = target_peak.unwrap_or(HDR_PEAK_NIT);
+        if effective_target <= effective_source {
+            return Err("the target peak must stand above the source peak".to_owned());
+        }
+    } else if let (Some(sp), Some(tp)) = (source_peak, target_peak) {
+        if tp <= sp {
+            return Err("the target peak must stand above the source peak".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn validate_hdr_dynamic_meta_fields(
+    fields: &serde_json::Map<String, Value>,
+    is_defaults: bool,
+) -> R<()> {
+    const REQUEST_FIELDS: &[&str] = &["source", "display_peak_nits"];
+    const DEFAULT_FIELDS: &[&str] = &["display_peak_nits"];
+    let allowed = if is_defaults {
+        DEFAULT_FIELDS
+    } else {
+        REQUEST_FIELDS
+    };
+    hdr_reject_unknown_fields(fields, "hdr_dynamic_meta", allowed)?;
+    if !is_defaults {
+        let _ = hdr_optional_text(fields, "source")?;
+    }
+    if let Some(peak) = hdr_optional_number(fields, "display_peak_nits")? {
+        let peak_f32 = peak as f32;
+        if peak <= 0.0 || !peak_f32.is_finite() || peak_f32 <= 0.0 {
+            return Err("the peak of the display must stand above zero".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// The largest encoded sample the picture carries, the signal the conversion
+/// starts from.
+fn max_signal(samples: &[f32]) -> f64 {
+    samples
+        .iter()
+        .fold(0.0f64, |peak, &sample| peak.max(sample as f64))
+}
+
+/// The number of pixels whose colour the conversion moved, counted once per
+/// RGB pixel.
+fn changed_pixels(before: &[f32], after: &[f32]) -> usize {
+    before
+        .chunks_exact(3)
+        .zip(after.chunks_exact(3))
+        .filter(|(left, right)| {
+            (left[0] - right[0]).abs() > f32::EPSILON
+                || (left[1] - right[1]).abs() > f32::EPSILON
+                || (left[2] - right[2]).abs() > f32::EPSILON
+        })
+        .count()
+}
+
+/// Decode a decoded YUV 4:2:0 picture into full-range RGB samples in the
+/// stated colour space. Neutral chroma (128, 128) maps identically to grey
+/// luma, while real chroma planes preserve full colour fidelity.
+fn picture_rgb_samples(
+    picture: &crate::scene_qc::Picture,
+    space: crate::hdr_color::ColourSpace,
+) -> R<Vec<f32>> {
+    let width = picture.width as usize;
+    let height = picture.height as usize;
+    let chroma_w = width.div_ceil(2);
+    let chroma_h = height.div_ceil(2);
+    if picture.cb.len() != chroma_w * chroma_h || picture.cr.len() != chroma_w * chroma_h {
+        let luma: Vec<f32> = picture
+            .luma
+            .iter()
+            .map(|&sample| sample as f32 / 255.0)
+            .collect();
+        return Ok(repeat_colour(&luma, width, height));
+    }
+    let matrix =
+        crate::hdr_color::ColorMatrix::for_space(space, crate::hdr_color::SignalRange::Full)?;
+    let mut out = Vec::with_capacity(width * height * 3);
+    for y in 0..height {
+        let cy = (y / 2).min(chroma_h.saturating_sub(1));
+        for x in 0..width {
+            let cx = (x / 2).min(chroma_w.saturating_sub(1));
+            let luma = picture.luma[y * width + x] as f64 / 255.0;
+            let cb = 0.5 + (picture.cb[cy * chroma_w + cx] as f64 - 128.0) / 255.0;
+            let cr = 0.5 + (picture.cr[cy * chroma_w + cx] as f64 - 128.0) / 255.0;
+            let rgb = matrix.luma_chroma_to_rgb([luma, cb, cr]);
+            out.push(rgb[0].clamp(0.0, 1.0) as f32);
+            out.push(rgb[1].clamp(0.0, 1.0) as f32);
+            out.push(rgb[2].clamp(0.0, 1.0) as f32);
+        }
+    }
+    Ok(out)
+}
+
+/// A tone mapped picture written as the PPM frame the product carries.
+fn write_tone_mapped_picture(path: &Path, width: usize, height: usize, samples: &[f32]) -> R<()> {
+    let mut out = Vec::with_capacity(width * height * 3 + 32);
+    out.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
+    for sample in samples {
+        out.push((sample.clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
+    std::fs::write(path, &out).map_err(|fault| format!("{}: {fault}", path.display()))
+}
+
+/// Verify an existing regular source file before decoding.
+fn ensure_readable_source_file(source: &Path) -> R<()> {
+    match std::fs::metadata(source) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(format!(
+            "{}: source path is not a regular file",
+            source.display()
+        )),
+        Err(fault) => Err(format!("{}: {fault}", source.display())),
+    }
+}
+
+/// Verify an output target is not an existing directory.
+fn ensure_writable_output_path(output: &Path) -> R<()> {
+    if output.is_dir() {
+        return Err(format!("{}: output path is a directory", output.display()));
+    }
+    Ok(())
+}
+
+/// The first picture of a source and its luma as encoded values.
+fn first_picture_luma(source: &Path) -> R<(u32, u32, Vec<f32>)> {
+    let pictures = picture_engine_frames(source, 1)?;
+    let picture = pictures
+        .first()
+        .ok_or_else(|| format!("{}: the source carries no pictures", file_name(source)))?;
+    let luma = picture
+        .luma
+        .iter()
+        .map(|&sample| sample as f32 / 255.0)
+        .collect::<Vec<f32>>();
+    Ok((picture.width, picture.height, luma))
+}
+
+/// The HDR tone map operation: bring an HDR picture down to the range of a
+/// display through the BT.2390 tone mapper.
+fn hdr_tone_map_operation(x: &Value) -> R<Value> {
+    let map = x.as_object().ok_or("Expected a JSON object")?;
+    validate_hdr_tone_map_fields(map, false)?;
+    let source = PathBuf::from(hdr_required_text(map, "source")?);
+    let output = PathBuf::from(hdr_required_text(map, "output")?);
+    let source_peak = hdr_optional_number(map, "source_peak_nits")?.unwrap_or(1000.0);
+    let target_peak = hdr_optional_number(map, "target_peak_nits")?.unwrap_or(100.0);
+    let gamut = hdr_optional_choice(map, "gamut", &["standard", "wide"])?
+        .unwrap_or_else(|| "wide".to_owned());
+    let transfer = hdr_optional_choice(map, "transfer", &["auto", "pq", "hlg", "sdr"])?
+        .unwrap_or_else(|| "auto".to_owned());
+
+    ensure_readable_source_file(&source)?;
+    ensure_writable_output_path(&output)?;
+
+    let pictures = picture_engine_frames(&source, 1)?;
+    let picture = pictures
+        .first()
+        .ok_or_else(|| format!("{}: the source carries no pictures", file_name(&source)))?;
+    let width = picture.width as usize;
+    let height = picture.height as usize;
+
+    let source_transfer = match transfer.as_str() {
+        "pq" => crate::hdr_color::TransferFunction::PerceptualQuantiser,
+        "hlg" => crate::hdr_color::TransferFunction::HybridLogarithmic,
+        "sdr" => crate::hdr_color::TransferFunction::StandardDefinition,
+        _ => crate::hdr_color::TransferFunction::PerceptualQuantiser,
+    };
+    let source_space = if gamut == "standard" {
+        crate::hdr_color::ColourSpace::StandardDefinition
+    } else {
+        crate::hdr_color::ColourSpace::WideGamut
+    };
+    let samples = picture_rgb_samples(picture, source_space)?;
+    let source_settings = crate::hdr_color::PictureSettings {
+        space: source_space,
+        transfer: source_transfer,
+        content_peak: source_peak,
+        display_peak: source_peak,
+        white: if source_transfer.carries_absolute_light()
+            || source_transfer == crate::hdr_color::TransferFunction::HybridLogarithmic
+        {
+            203.0
+        } else {
+            100.0
+        },
+    };
+    let target_settings = crate::hdr_color::PictureSettings {
+        space: crate::hdr_color::ColourSpace::StandardDefinition,
+        transfer: crate::hdr_color::TransferFunction::StandardDefinition,
+        content_peak: target_peak,
+        display_peak: target_peak,
+        white: target_peak,
+    };
+
+    let before_max = max_signal(&samples);
+    let converted = crate::hdr_color::convert_picture(
+        &samples,
+        source_settings,
+        target_settings,
+        crate::hdr_color::ToneMapper::Bt2390,
+    )?;
+    let after_max = max_signal(&converted);
+    let moved = changed_pixels(&samples, &converted);
+    write_tone_mapped_picture(&output, width, height, &converted)?;
+
+    Ok(json!({
+        "source": file_name(&source),
+        "output": file_name(&output),
+        "width": width,
+        "height": height,
+        "pixels": width * height,
+        "source_peak_nits": source_peak,
+        "target_peak_nits": target_peak,
+        "gamut": gamut,
+        "transfer": transfer,
+        "source_signal": source_transfer.label().to_owned(),
+        "target_signal": target_settings.transfer.label().to_owned(),
+        "max_source_signal": before_max,
+        "max_target_signal": after_max,
+        "changed_pixels": moved,
+    }))
+}
+
+/// The HDR gain map operation: build the gain map of a picture, encode it,
+/// expand through the map at the requested intensity, and verify collapse.
+fn hdr_gainmap_operation(x: &Value) -> R<Value> {
+    let map = x.as_object().ok_or("Expected a JSON object")?;
+    validate_hdr_gainmap_fields(map, false)?;
+    let source = PathBuf::from(hdr_required_text(map, "source")?);
+    let output = PathBuf::from(hdr_required_text(map, "output")?);
+    let source_peak = hdr_optional_number(map, "source_peak_nits")?.unwrap_or(SDR_PEAK_NIT);
+    let target_peak = hdr_optional_number(map, "target_peak_nits")?.unwrap_or(HDR_PEAK_NIT);
+    let intensity = hdr_optional_number(map, "intensity")?.unwrap_or(1.0);
+    if target_peak <= source_peak {
+        return Err("the target peak must stand above the source peak".to_owned());
+    }
+
+    ensure_readable_source_file(&source)?;
+    ensure_writable_output_path(&output)?;
+
+    let (width, height, luma) = first_picture_luma(&source)?;
+    let width = width as usize;
+    let height = height as usize;
+
+    let gain_map =
+        crate::hdr_gainmap::GainMap::from_luma(&luma, width, height, source_peak, target_peak)?;
+    let encoding_ceiling = if gain_map.max_gain() > 1.0 {
+        gain_map.max_gain()
+    } else {
+        target_peak / source_peak
+    };
+    let encoded = crate::hdr_gainmap::encode_gain_map(gain_map.gains(), encoding_ceiling)?;
+
+    let samples = repeat_colour(&luma, width, height);
+    let expanded = crate::hdr_gainmap::expand_picture_with_gain_map(
+        &samples,
+        width,
+        height,
+        &gain_map,
+        intensity,
+        source_peak,
+        target_peak,
+    )?;
+    let collapsed = crate::hdr_gainmap::collapse_hdr10_to_sdr(&expanded, source_peak, target_peak)?;
+    let mut worst = 0.0f64;
+    for (left, right) in luma.iter().zip(collapsed.chunks_exact(3)) {
+        worst = worst.max((*left as f64 - right[0] as f64).abs());
+    }
+
+    std::fs::write(&output, &encoded).map_err(|fault| format!("{}: {fault}", output.display()))?;
+
+    Ok(json!({
+        "source": file_name(&source),
+        "output": file_name(&output),
+        "width": width,
+        "height": height,
+        "pixels": width * height,
+        "max_gain": gain_map.max_gain(),
+        "encoded_bytes": encoded.len(),
+        "intensity": intensity,
+        "source_peak_nits": source_peak,
+        "target_peak_nits": target_peak,
+        "round_trip_worst_sample_error": worst,
+    }))
+}
+
+/// The HDR dynamic metadata operation: read-only scene luminance analysis and
+/// per-frame tone curves for a display peak.
+fn hdr_dynamic_meta_operation(x: &Value) -> R<Value> {
+    let map = x.as_object().ok_or("Expected a JSON object")?;
+    validate_hdr_dynamic_meta_fields(map, false)?;
+    let source = PathBuf::from(hdr_required_text(map, "source")?);
+    let display_peak = hdr_optional_number(map, "display_peak_nits")?.unwrap_or(HDR_PEAK_NIT);
+
+    ensure_readable_source_file(&source)?;
+
+    let pictures = picture_engine_frames(&source, PICTURE_ENGINE_LIMIT)?;
+    if pictures.is_empty() {
+        return Err(format!("{}: the source carries no pictures", file_name(&source)));
+    }
     let code_values: Vec<Vec<u16>> = pictures
         .iter()
         .map(|picture| picture.luma.iter().map(|&sample| (sample as u16) * 257).collect())
@@ -2575,9 +3115,10 @@ pub fn hdr_dynamic_meta(a: &[String]) -> R<String> {
         })
         .collect();
     let scene = crate::hdr_dynamic_meta::analyse_scene(&samples)?;
-    let payload = crate::hdr_dynamic_meta::build_dynamic_meta(&scene, HDR_PEAK_NIT as f32)?;
+    let payload = crate::hdr_dynamic_meta::build_dynamic_meta(&scene, display_peak as f32)?;
+
     Ok(json!({
-        "source": file_name(path),
+        "source": file_name(&source),
         "pictures": samples.len(),
         "display_peak": payload.display_peak,
         "max_content_light_level": scene.max_content,
@@ -2604,77 +3145,7 @@ pub fn hdr_dynamic_meta(a: &[String]) -> R<String> {
                 "points": curve.points.len(),
             }))
             .collect::<Vec<Value>>(),
-    })
-    .to_string())
-}
-
-/// The command line entry for the gain map that carries a source into high
-/// dynamic range.
-///
-/// `--hdr-gainmap SOURCE OUTPUT` measures the luma of the first picture of a
-/// source, builds the gain map that says how much light the lift onto a high
-/// dynamic range display adds to every pixel, writes the encoded map to the
-/// output file and answers with the largest gain and the round trip of the
-/// lift and its inverse.
-pub fn hdr_gainmap(a: &[String]) -> R<String> {
-    let (source, output) = two_files(a, "--hdr-gainmap SOURCE OUTPUT")?;
-    let pictures = picture_engine_frames(&source, 1)?;
-    let picture = pictures
-        .first()
-        .ok_or_else(|| format!("{}: the source carries no pictures", file_name(&source)))?;
-    let width = picture.width as usize;
-    let height = picture.height as usize;
-    let luma: Vec<f32> = picture
-        .luma
-        .iter()
-        .map(|&sample| sample as f32 / 255.0)
-        .collect();
-    let gain_map = crate::hdr_gainmap::GainMap::from_luma(
-        &luma,
-        width,
-        height,
-        SDR_PEAK_NIT,
-        HDR_PEAK_NIT,
-    )?;
-    let mut gains = Vec::with_capacity(width * height);
-    for y in 0..height {
-        for x in 0..width {
-            gains.push(gain_map.gain_at(x, y)? as f32);
-        }
-    }
-    let encoded = crate::hdr_gainmap::encode_gain_map(&gains, gain_map.max_gain())?;
-    std::fs::write(&output, &encoded).map_err(|fault| format!("{}: {fault}", output.display()))?;
-    let lifted = crate::hdr_gainmap::expand_sdr_to_hdr10(
-        &repeat_colour(&luma, width, height),
-        SDR_PEAK_NIT,
-        HDR_PEAK_NIT,
-    )?;
-    let collapsed = crate::hdr_gainmap::collapse_hdr10_to_sdr(&lifted, SDR_PEAK_NIT, HDR_PEAK_NIT)?;
-    let mut worst = 0.0f32;
-    for (left, right) in luma.iter().zip(collapsed.iter()) {
-        worst = worst.max((left - right).abs());
-    }
-    Ok(json!({
-        "source": file_name(&source),
-        "output": file_name(&output),
-        "pixels": gains.len(),
-        "encoded_bytes": encoded.len(),
-        "max_gain": gain_map.max_gain(),
-        "round_trip_worst_sample_error": worst,
-    })
-    .to_string())
-}
-
-/// A luma plane as the interleaved colour values the gain map path carries.
-fn repeat_colour(luma: &[f32], width: usize, height: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity(width * height * 3);
-    for y in 0..height {
-        for x in 0..width {
-            let value = luma[y * width + x];
-            out.extend_from_slice(&[value, value, value]);
-        }
-    }
-    out
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -4053,7 +4524,7 @@ pub fn help() -> String {
 --render-queue cancel   '{"id":1}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, hdr.tone_map.source_peak_nits, hdr.tone_map.target_peak_nits, hdr.tone_map.gamut, hdr.tone_map.transfer, hdr.gain_map.source_peak_nits, hdr.gain_map.target_peak_nits, hdr.gain_map.intensity, hdr.dynamic_meta.display_peak_nits.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -4297,7 +4768,7 @@ fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, r
     Ok(())
 }
 
-fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
+pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value>> {
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
     for field in ["source", "source_path", "output", "second", "action", "id", "passphrase", "passphrase_file", "packet", "palette"] {
@@ -4333,6 +4804,15 @@ fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<String, Value
             &["path"],
         )?;
         let _ = operation_path(&Value::Object(values.clone()), "path")?;
+    }
+    if name == "hdr_tone_map" {
+        validate_hdr_tone_map_fields(&values, true)?;
+    }
+    if name == "hdr_gainmap" {
+        validate_hdr_gainmap_fields(&values, true)?;
+    }
+    if name == "hdr_dynamic_meta" {
+        validate_hdr_dynamic_meta_fields(&values, true)?;
     }
     Ok(values)
 }
@@ -4411,7 +4891,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if matches!(name, "network_delivery" | "memory_budget") {
+    if matches!(
+        name,
+        "network_delivery" | "memory_budget" | "hdr_tone_map" | "hdr_gainmap" | "hdr_dynamic_meta"
+    ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
     let delivery_action = if name == "network_delivery" {
@@ -4423,7 +4906,12 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         String::new()
     };
-    if gui && name != "dvd_nav" {
+    if gui
+        && !matches!(
+            name,
+            "dvd_nav" | "hdr_tone_map" | "hdr_gainmap" | "hdr_dynamic_meta"
+        )
+    {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else {
@@ -4464,6 +4952,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "hdr_tone_map" => Some("hdr.tone_map."),
+        "hdr_gainmap" => Some("hdr.gain_map."),
+        "hdr_dynamic_meta" => Some("hdr.dynamic_meta."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -4568,6 +5059,9 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
+        "hdr_tone_map" => hdr_tone_map_operation(&x),
+        "hdr_gainmap" => hdr_gainmap_operation(&x),
+        "hdr_dynamic_meta" => hdr_dynamic_meta_operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
@@ -4814,6 +5308,14 @@ pub fn settings_command(args: &[String]) -> R<String> {
             // JSON cannot encode a nonfinite number. Never replace it with null.
             if row.value.as_float().is_some_and(|number| !number.is_finite()) {
                 return Err(format!("{} requires a finite number", row.key));
+            }
+            if row.key == "hdr.dynamic_meta.display_peak_nits" {
+                if let Some(number) = row.value.as_float() {
+                    let peak32 = number as f32;
+                    if !peak32.is_finite() || peak32 <= 0.0 {
+                        return Err("the peak of the display must stand above zero".into());
+                    }
+                }
             }
             if row.key == "denoise_grain.mode" {
                 crate::overrides::save_grain_mode(row.value.as_text().ok_or("Expected grain mode")?)?;

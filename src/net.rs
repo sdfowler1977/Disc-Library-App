@@ -162,7 +162,14 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             props["output"] = json!({"type":"string"});
         }
         if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
-        if matches!(name.as_str(), "network_delivery" | "memory_budget") {
+        if matches!(
+            name.as_str(),
+            "network_delivery"
+                | "memory_budget"
+                | "hdr_tone_map"
+                | "hdr_gainmap"
+                | "hdr_dynamic_meta"
+        ) {
             continue;
         }
         if props.get("input").is_none() { continue; }
@@ -314,8 +321,14 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             }
             continue;
         }
-        if matches!(k, "network_delivery" | "memory_budget")
-            && key == "input"
+        if matches!(
+            k,
+            "network_delivery"
+                | "memory_budget"
+                | "hdr_tone_map"
+                | "hdr_gainmap"
+                | "hdr_dynamic_meta"
+        ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
             return Err("Use either input or direct operation arguments".into());
@@ -332,13 +345,18 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                     v.is_i64() || v.is_u64()
                 }
             }
-            Some("number") => {
-                if d.get("exclusiveMinimum").and_then(V::as_f64) == Some(0.0) {
-                    v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
-                } else {
-                    v.as_f64().is_some_and(f64::is_finite)
-                }
-            }
+            Some("number") => v.as_f64().is_some_and(|n| {
+                n.is_finite()
+                    && d.get("exclusiveMinimum")
+                        .and_then(V::as_f64)
+                        .is_none_or(|min| n > min)
+                    && d.get("minimum")
+                        .and_then(V::as_f64)
+                        .is_none_or(|min| n >= min)
+                    && d.get("maximum")
+                        .and_then(V::as_f64)
+                        .is_none_or(|max| n <= max)
+            }),
             Some("boolean") => v.is_boolean(),
             Some("array") => v.is_array(),
             Some("object") => v.is_object(),
@@ -482,7 +500,14 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
         method if a.tools_for_command(method, p).iter().any(|tool| {
             tool["name"] == method
                 && (tool["inputSchema"]["additionalProperties"] == true
-                    || matches!(method, "network_delivery" | "memory_budget"))
+                    || matches!(
+                        method,
+                        "network_delivery"
+                            | "memory_budget"
+                            | "hdr_tone_map"
+                            | "hdr_gainmap"
+                            | "hdr_dynamic_meta"
+                    ))
         }) => match command(a, method, p) {
             Ok(result) => result,
             Err(reason) => return Some(err(-32602, &reason)),

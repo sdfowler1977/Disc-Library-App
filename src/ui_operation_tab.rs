@@ -1006,6 +1006,132 @@ fn format_codec_widgets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_hdr_tone_map_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let pixels = response["pixels"].as_u64().unwrap_or(0);
+    let changed = response["changed_pixels"].as_u64().unwrap_or(0);
+    let source_peak = response["source_peak_nits"].as_f64().unwrap_or(0.0);
+    let target_peak = response["target_peak_nits"].as_f64().unwrap_or(0.0);
+    let gamut = response["gamut"].as_str().unwrap_or("wide");
+    let transfer = response["transfer"].as_str().unwrap_or("auto");
+    let source_signal = response["source_signal"].as_str().unwrap_or("—");
+    let target_signal = response["target_signal"].as_str().unwrap_or("—");
+    let max_source = response["max_source_signal"].as_f64().unwrap_or(0.0);
+    let max_target = response["max_target_signal"].as_f64().unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "HDR tone map  ·  {width}x{height} ({pixels} pixels)  ·  {changed} pixels changed"
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Peaks: {source_peak:.1} -> {target_peak:.1} nits  ·  Gamut: {gamut}  ·  Transfer: {transfer}"
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Signal: {source_signal} -> {target_signal}  ·  Max {max_source:.4} -> {max_target:.4}"
+        ),
+    );
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
+fn format_hdr_gainmap_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let pixels = response["pixels"].as_u64().unwrap_or(0);
+    let max_gain = response["max_gain"].as_f64().unwrap_or(1.0);
+    let encoded_bytes = response["encoded_bytes"].as_u64().unwrap_or(0);
+    let intensity = response["intensity"].as_f64().unwrap_or(1.0);
+    let source_peak = response["source_peak_nits"].as_f64().unwrap_or(0.0);
+    let target_peak = response["target_peak_nits"].as_f64().unwrap_or(0.0);
+    let worst_err = response["round_trip_worst_sample_error"]
+        .as_f64()
+        .unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "HDR gain map  ·  {width}x{height} ({pixels} pixels)  ·  Max gain: {max_gain:.3}x"
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Peaks: {source_peak:.1} -> {target_peak:.1} nits  ·  Intensity: {intensity:.2}"
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Encoded map: {encoded_bytes} bytes  ·  Round-trip max error: {worst_err:.6}"
+        ),
+    );
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
+fn format_hdr_dynamic_meta_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let pictures = response["pictures"].as_u64().unwrap_or(0);
+    let display_peak = response["display_peak"].as_f64().unwrap_or(0.0);
+    let max_cll = response["max_content_light_level"].as_f64().unwrap_or(0.0);
+    let max_fall = response["max_frame_average_light_level"]
+        .as_f64()
+        .unwrap_or(0.0);
+    let p1 = response["percentiles"]["p1"].as_f64().unwrap_or(0.0);
+    let p10 = response["percentiles"]["p10"].as_f64().unwrap_or(0.0);
+    let p50 = response["percentiles"]["p50"].as_f64().unwrap_or(0.0);
+    let p90 = response["percentiles"]["p90"].as_f64().unwrap_or(0.0);
+    let p99 = response["percentiles"]["p99"].as_f64().unwrap_or(0.0);
+    let frames = response["frames"].as_array().map_or(0, Vec::len);
+    let points = response["frames"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|f| f["points"].as_u64())
+        .unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "HDR dynamic metadata  ·  {pictures} pictures  ·  Display peak: {display_peak:.1} nits"
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!("MaxCLL: {max_cll:.2} nits  ·  MaxFALL: {max_fall:.2} nits"),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Percentiles (nits): p1 {p1:.2}  ·  p10 {p10:.2}  ·  p50 {p50:.2}  ·  p90 {p90:.2}  ·  p99 {p99:.2}"
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!("Tone curves: {frames} frames  ·  {points} control points per frame"),
+    );
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1069,6 +1195,24 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "hdr_tone_map" {
+            let lines = format_hdr_tone_map_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "hdr_gainmap" {
+            let lines = format_hdr_gainmap_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "hdr_dynamic_meta" {
+            let lines = format_hdr_dynamic_meta_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1111,6 +1255,9 @@ fn operation_result_lines(
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "codec_widgets"
+                | "hdr_tone_map"
+                | "hdr_gainmap"
+                | "hdr_dynamic_meta"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1901,6 +2048,11 @@ impl App {
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
+                    self.operation.preview = None;
+                    self.operation.last_response = None;
+                    self.operation.menu_frame = None;
+                    self.operation.menu_open = false;
+                    self.operation.job_page = 0;
                     self.operation.result = format!("Error: {e}");
                     return Ok(());
                 }
@@ -2029,6 +2181,9 @@ impl App {
                         serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                     }
                     Err(e) => {
+                        self.operation.preview = None;
+                        self.operation.last_response = None;
+                        self.operation.job_page = 0;
                         if matches!(self.operation.kind, "network_delivery" | "memory_budget") {
                             if let Ok(parsed) = serde_json::from_str::<OperationValue>(&e) {
                                 if parsed.is_object() {
@@ -2458,7 +2613,8 @@ impl App {
             } else if kind == "choice" {
                 c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
                 let choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
-                if choices.len() > 3 {
+                if choices.len() > 3 && !(self.operation.kind == "hdr_tone_map" && key == "transfer")
+                {
                     let current = self.operation.field(key);
                     let next = choices
                         .iter()
@@ -2766,6 +2922,9 @@ impl App {
                                     | "workload_scheduler"
                                     | "accel_kernels"
                                     | "codec_widgets"
+                                    | "hdr_tone_map"
+                                    | "hdr_gainmap"
+                                    | "hdr_dynamic_meta"
                             )
                         {
                             CYAN
@@ -4017,5 +4176,209 @@ mod operation_tests {
             "{widget_lines:?}"
         );
         assert!(widget_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{widget_lines:?}");
+    }
+
+    #[test]
+    fn hdr_operations_ui_controls_readable_results_and_clears_stale_output() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("hdr-operations-ui");
+        let clip = data.path.join("bright.mp4");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &clip,
+                64,
+                48,
+                25,
+                &crate::media_pipeline::types::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            let mut encoder = crate::media_pipeline::h264::RealH264Encoder::new(64, 48, 25, 1000);
+            writer.set_video_config(encoder.avcc_record());
+            let topology = crate::media_pipeline::compute::ComputeTopology::discover(
+                crate::media_pipeline::types::MemoryPolicy::Standard,
+                false,
+            );
+            let y: Vec<u8> = (0..64 * 48)
+                .map(|index| {
+                    let (col, row) = (index % 64, index / 64);
+                    if (16..48).contains(&col) && (12..36).contains(&row) {
+                        250
+                    } else {
+                        96
+                    }
+                })
+                .collect();
+            let (u, v) = (vec![128u8; 32 * 24], vec![128u8; 32 * 24]);
+            for frame in 0..4u64 {
+                let (video, _) =
+                    encoder.encode_yuv420p(&topology, &y, &u, &v, frame * 40_000, frame == 0);
+                writer
+                    .write_video_sample(&video.avcc_sample, video.keyframe)
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let studio_path = data.path.join("studio.json");
+        let seeded_studio = r#"{"overrides":{"hdr.gain_map.intensity":0.25,"hdr.dynamic_meta.display_peak_nits":500.0,"hdr_tone_map":"{\"gamut\":\"standard\",\"target_peak_nits\":250}"}}"#;
+        fs::write(&studio_path, seeded_studio).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+
+        // 1. hdr_tone_map controls, no Live Config rail, live overrides win, readable output, stale clear.
+        app.action("op:kind:hdr_tone_map").unwrap();
+        app.draw(&mut canvas);
+        for control in [
+            "op:field:source",
+            "op:field:output",
+            "op:field:source_peak_nits",
+            "op:field:target_peak_nits",
+            "op:choice:gamut:standard",
+            "op:choice:gamut:wide",
+            "op:choice:transfer:auto",
+            "op:choice:transfer:pq",
+            "op:choice:transfer:hlg",
+            "op:choice:transfer:sdr",
+            "op:execute",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == control), "missing {control}");
+        }
+        for live_config_control in ["adv:open", "dest", "quality", "apply"] {
+            assert!(
+                !app.hits.iter().any(|h| h.action == live_config_control),
+                "Operations tab must not draw Live Config control {live_config_control}"
+            );
+        }
+
+        let tm_out = data.path.join("gui-tone-map.ppm");
+        app.action("op:field:source").unwrap();
+        app.input(clip.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(tm_out.to_str().unwrap());
+        app.action("op:choice:gamut:wide").unwrap();
+        app.action("op:choice:transfer:hlg").unwrap();
+        app.action("op:field:target_peak_nits").unwrap();
+        app.input("120");
+        execute(&mut app, &mut canvas);
+        assert!(tm_out.is_file(), "tone mapped PPM written");
+        assert!(app.operation.last_response.is_some());
+        let (tm_lines, _) = operation_result_lines(
+            "hdr_tone_map",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("hdr_tone_map formats readable lines");
+        assert!(tm_lines[0].starts_with("HDR tone map"), "{tm_lines:?}");
+        assert!(
+            tm_lines.iter().any(|l| l.contains("120.0 nits") && l.contains("Gamut: wide") && l.contains("Transfer: hlg")),
+            "live GUI values must override studio.json defaults: {tm_lines:?}"
+        );
+        assert!(tm_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{tm_lines:?}");
+
+        // Invalid float input on op:execute MUST clear stale last_response immediately.
+        app.action("op:field:source_peak_nits").unwrap();
+        app.input("not-a-number");
+        app.action("op:execute").unwrap();
+        assert!(
+            app.operation.last_response.is_none(),
+            "stale tone map output must be cleared on invalid payload input"
+        );
+        let (tm_err_lines, _) = operation_result_lines(
+            "hdr_tone_map",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("hdr_tone_map error formats readable lines");
+        assert!(tm_err_lines[0].starts_with("Error:"), "{tm_err_lines:?}");
+        assert!(tm_err_lines.iter().all(|l| !l.contains("HDR tone map")), "{tm_err_lines:?}");
+        assert!(tm_err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{tm_err_lines:?}");
+
+        // 2. hdr_gainmap: live intensity overrides saved 0.25, readable output, clears stale output on out-of-range.
+        let gm_out = data.path.join("gui-gain.map");
+        app.action("op:kind:hdr_gainmap").unwrap();
+        app.draw(&mut canvas);
+        app.operation.source.clear();
+        app.operation.output.clear();
+        app.action("op:field:source").unwrap();
+        app.input(clip.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(gm_out.to_str().unwrap());
+        app.action("op:field:intensity").unwrap();
+        app.input("0.8");
+        execute(&mut app, &mut canvas);
+        assert!(gm_out.is_file(), "encoded gain map written");
+        let (gm_lines, _) = operation_result_lines(
+            "hdr_gainmap",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("hdr_gainmap formats readable lines");
+        assert!(gm_lines[0].starts_with("HDR gain map"), "{gm_lines:?}");
+        assert!(
+            gm_lines.iter().any(|l| l.contains("Intensity: 0.80")),
+            "live GUI intensity 0.8 must override saved 0.25: {gm_lines:?}"
+        );
+        assert!(gm_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{gm_lines:?}");
+
+        // Out-of-range intensity fails engine and clears stale response.
+        app.operation.fields.insert("intensity".into(), "1.5".into());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none(), "stale gain map output must be cleared on error");
+        let (gm_err_lines, _) = operation_result_lines(
+            "hdr_gainmap",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("hdr_gainmap error formats readable lines");
+        assert!(gm_err_lines[0].starts_with("Error:"), "{gm_err_lines:?}");
+        assert!(gm_err_lines.iter().all(|l| !l.contains("HDR gain map")), "{gm_err_lines:?}");
+
+        // 3. hdr_dynamic_meta: live display_peak_nits overrides saved 500, read-only studio.json, clears stale output on error.
+        app.action("op:kind:hdr_dynamic_meta").unwrap();
+        app.draw(&mut canvas);
+        app.operation.source.clear();
+        app.action("op:field:source").unwrap();
+        app.input(clip.to_str().unwrap());
+        app.action("op:field:display_peak_nits").unwrap();
+        app.input("700");
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            fs::read_to_string(&studio_path).unwrap(),
+            seeded_studio,
+            "hdr_dynamic_meta must never mutate studio.json"
+        );
+        let (dm_lines, _) = operation_result_lines(
+            "hdr_dynamic_meta",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("hdr_dynamic_meta formats readable lines");
+        assert!(dm_lines[0].starts_with("HDR dynamic metadata"), "{dm_lines:?}");
+        assert!(
+            dm_lines[0].contains("700.0 nits"),
+            "live GUI display_peak_nits 700 must override saved 500: {dm_lines:?}"
+        );
+        assert!(dm_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{dm_lines:?}");
+
+        // Negative display peak clears stale dynamic metadata output cleanly.
+        app.operation
+            .fields
+            .insert("display_peak_nits".into(), "-50".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_none(),
+            "stale dynamic metadata output must be cleared on error"
+        );
+        let (dm_err_lines, _) = operation_result_lines(
+            "hdr_dynamic_meta",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("hdr_dynamic_meta error formats readable lines");
+        assert!(dm_err_lines[0].starts_with("Error:"), "{dm_err_lines:?}");
+        assert!(dm_err_lines.iter().all(|l| !l.contains("MaxCLL")), "{dm_err_lines:?}");
     }
 }
