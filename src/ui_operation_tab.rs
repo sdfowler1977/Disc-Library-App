@@ -1314,6 +1314,238 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_vhs_calibration_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let w = response["width"].as_u64().unwrap_or(0);
+    let h = response["height"].as_u64().unwrap_or(0);
+    let count = response["pictures"].as_u64().unwrap_or(0);
+    let fmt = response["format"].as_str().unwrap_or("tape");
+    lines.push(format!("Calibrated {w}x{h} · {count} pictures · {fmt}"));
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let border = &response["border"];
+    if border["found"].as_bool().unwrap_or(false) {
+        lines.push(format!(
+            "Head switch: {} top, {} bottom lines (confidence {:.2})",
+            border["top_lines"].as_u64().unwrap_or(0),
+            border["bottom_lines"].as_u64().unwrap_or(0),
+            border["confidence"].as_f64().unwrap_or(0.0),
+        ));
+    } else {
+        lines.push("Head switch: none detected".to_owned());
+    }
+    let levels = &response["levels"];
+    lines.push(format!(
+        "Levels: black {:.1} ({:.1} IRE) · white {:.1} ({:.1} IRE) · setup {:.1} IRE",
+        levels["black_code"].as_f64().unwrap_or(0.0),
+        levels["black_ire"].as_f64().unwrap_or(0.0),
+        levels["white_code"].as_f64().unwrap_or(0.0),
+        levels["white_ire"].as_f64().unwrap_or(0.0),
+        levels["setup_ire"].as_f64().unwrap_or(0.0),
+    ));
+    let chroma = &response["chroma"];
+    lines.push(format!(
+        "Chroma: drift {:+.1}/{:+.1} · delay {:+.2} (limit {}) · phase {:+.1} deg",
+        chroma["cb_drift"].as_f64().unwrap_or(0.0),
+        chroma["cr_drift"].as_f64().unwrap_or(0.0),
+        chroma["delay_samples"].as_f64().unwrap_or(0.0),
+        chroma["delay_limit"].as_u64().unwrap_or(0),
+        chroma["phase_error_deg"].as_f64().unwrap_or(0.0),
+    ));
+    let verify = &response["verify"];
+    lines.push(format!(
+        "Verify residuals: drift {:.2} · phase {:.2} deg · black {:.2} code",
+        verify["residual_drift"].as_f64().unwrap_or(0.0),
+        verify["residual_phase_deg"].as_f64().unwrap_or(0.0),
+        verify["residual_black_code"].as_f64().unwrap_or(0.0),
+    ));
+    if let Some(audio_n) = response["audio_track_count"].as_u64().filter(|&n| n > 0) {
+        lines.push(format!("Audio tracks preserved: {audio_n}"));
+    }
+    lines
+}
+
+fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let w = response["width"].as_u64().unwrap_or(0);
+    let h = response["height"].as_u64().unwrap_or(0);
+    let count = response["frames"].as_u64().unwrap_or(0);
+    let order = response["field_order"].as_str().unwrap_or("unknown");
+    let deint = response["deinterlace"].as_str().unwrap_or("adaptive");
+    lines.push(format!(
+        "Restored {w}x{h} · {count} pictures · {order} · deinterlace {deint}"
+    ));
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let before = &response["before"];
+    let after = &response["after"];
+    lines.push(format!(
+        "Combing: {:.3} -> {:.3} · Luma noise: {:.3} -> {:.3}",
+        before["combing"].as_f64().unwrap_or(0.0),
+        after["combing"].as_f64().unwrap_or(0.0),
+        before["luma_noise"].as_f64().unwrap_or(0.0),
+        after["luma_noise"].as_f64().unwrap_or(0.0),
+    ));
+    lines.push(format!(
+        "Jitter: {:.3} -> {:.3} · Tracking: {:.3} -> {:.3}",
+        before["jitter"].as_f64().unwrap_or(0.0),
+        after["jitter"].as_f64().unwrap_or(0.0),
+        before["tracking_error"].as_f64().unwrap_or(0.0),
+        after["tracking_error"].as_f64().unwrap_or(0.0),
+    ));
+    lines.push(format!(
+        "Audio: hum {:.1} -> {:.1} dB · hiss {:.1} -> {:.1} dB · clicks {} -> {}",
+        before["hum_level"].as_f64().unwrap_or(0.0),
+        after["hum_level"].as_f64().unwrap_or(0.0),
+        before["hiss_level"].as_f64().unwrap_or(0.0),
+        after["hiss_level"].as_f64().unwrap_or(0.0),
+        before["clicks"].as_u64().unwrap_or(0),
+        after["clicks"].as_u64().unwrap_or(0),
+    ));
+    if let Some(audio_n) = response["audio_track_count"].as_u64().filter(|&n| n > 0) {
+        lines.push(format!("Audio tracks preserved: {audio_n}"));
+    }
+    lines
+}
+
+fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let count = response["sources"].as_u64().unwrap_or(0);
+    lines.push(format!(
+        "Legacy intake: {count} source{} surveyed",
+        if count == 1 { "" } else { "s" }
+    ));
+    if let Some(files) = response["files"].as_array() {
+        for file in files {
+            let path = file["path"].as_str().unwrap_or("?");
+            if let Some(err) = file["error"].as_str() {
+                push_wrapped(&mut lines, format!("Error ({path}): {err}"));
+                continue;
+            }
+            let survey = &file["survey"];
+            let family = survey["family"].as_str().unwrap_or("?");
+            let video = &survey["video"];
+            let vdesc = if video.is_object() {
+                format!(
+                    "{} {}x{} {}",
+                    video["codec"].as_str().unwrap_or("?"),
+                    video["width"].as_u64().unwrap_or(0),
+                    video["height"].as_u64().unwrap_or(0),
+                    video["fps"].as_str().unwrap_or(""),
+                )
+            } else {
+                "no video".to_owned()
+            };
+            let audio_n = survey["audio"].as_array().map_or(0, Vec::len);
+            let packets = file["demux"]["packets"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Source ({family}): {vdesc} · {audio_n} audio tracks · {packets} packets"),
+            );
+        }
+    }
+    lines
+}
+
+fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
+    use crate::restore_presets::{FieldPolicy, Resampler, SourceClass};
+    let mut lines = Vec::new();
+    if let Some(error) = response["error"].as_str() {
+        push_wrapped(&mut lines, format!("Error: {error}"));
+        return lines;
+    }
+    if let Some(presets) = response["presets"].as_array() {
+        let class_summary = SourceClass::ALL
+            .iter()
+            .map(|c| c.label())
+            .collect::<Vec<_>>()
+            .join(", ");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Restoration presets: {} available across {} classes ({class_summary})",
+                presets.len(),
+                SourceClass::ALL.len()
+            ),
+        );
+        for preset in presets {
+            let id = preset["id"].as_str().unwrap_or("?");
+            let label = preset["label"].as_str().unwrap_or(id);
+            let class_label = preset["class"]
+                .as_str()
+                .and_then(SourceClass::parse)
+                .map(SourceClass::label)
+                .unwrap_or("General");
+            push_wrapped(&mut lines, format!("{id} — {label} ({class_label})"));
+        }
+        return lines;
+    }
+    if let Some(preset) = response["preset"].as_object() {
+        let id = preset.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+        let label = preset.get("label").and_then(|v| v.as_str()).unwrap_or(id);
+        let class_label = preset
+            .get("class")
+            .and_then(|v| v.as_str())
+            .and_then(SourceClass::parse)
+            .map(SourceClass::label)
+            .unwrap_or("General");
+        lines.push(format!("Preset {id}: {label} ({class_label})"));
+        if let Some(desc) = preset.get("description").and_then(|v| v.as_str()) {
+            push_wrapped(&mut lines, desc.to_owned());
+        }
+        return lines;
+    }
+    if let Some(id) = response["id"].as_str() {
+        let plan = &response["plan"];
+        lines.push(format!(
+            "Plan {id}: {}x{} -> {}x{}",
+            plan["sw"].as_u64().unwrap_or(0),
+            plan["sh"].as_u64().unwrap_or(0),
+            plan["ow"].as_u64().unwrap_or(0),
+            plan["oh"].as_u64().unwrap_or(0),
+        ));
+        if let Some(recipe) = response["recipe"].as_object() {
+            let mut parts = Vec::new();
+            for key in [
+                "block",
+                "denoise_luma",
+                "denoise_chroma",
+                "denoise_temporal",
+                "deband",
+                "sharpen",
+            ] {
+                if let Some(v) = recipe.get(key) {
+                    if let Some(n) = v.as_u64() {
+                        parts.push(format!("{key}: {n}"));
+                    } else if let Some(f) = v.as_f64() {
+                        parts.push(format!("{key}: {f}"));
+                    }
+                }
+            }
+            if let Some(resampler) = recipe
+                .get("resampler")
+                .and_then(|v| v.as_str())
+                .and_then(Resampler::parse)
+            {
+                parts.push(format!("resampler: {}", resampler.label()));
+            }
+            if let Some(policy) = recipe
+                .get("field_policy")
+                .and_then(|v| v.as_str())
+                .and_then(FieldPolicy::parse)
+            {
+                parts.push(format!("fields: {}", policy.label()));
+            }
+            if !parts.is_empty() {
+                push_wrapped(&mut lines, format!("Recipe: {}", parts.join(" · ")));
+            }
+        }
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1383,6 +1615,30 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "vhs_calibration" {
+            let lines = format_vhs_calibration_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "vhs_restore" {
+            let lines = format_vhs_restore_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "legacy_intake" {
+            let lines = format_legacy_intake_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "restore_presets" {
+            let lines = format_restore_presets_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1426,6 +1682,10 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "vhs_calibration"
+                | "vhs_restore"
+                | "legacy_intake"
+                | "restore_presets"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -2062,6 +2322,55 @@ impl App {
                 self.operation.bool_defaults.insert(
                     "hardware".into(),
                     configured["hardware"].as_bool().unwrap_or(true),
+                );
+            }
+            if value == "vhs_calibration" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [("border", true), ("chroma", true), ("crop_border", false)] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+            }
+            if value == "vhs_restore" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [("chroma_alignment", true), ("clicks", true), ("dc", true)] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+            }
+            if value == "restore_presets" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                if origin != crate::settings_registry::Origin::BuiltInDefault
+                    && configured.get("ask").is_some()
+                {
+                    self.operation.configured_bools.insert("ask".into());
+                }
+                self.operation.bool_defaults.insert(
+                    "ask".into(),
+                    configured["ask"].as_bool().unwrap_or(false),
                 );
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
@@ -3121,6 +3430,10 @@ impl App {
                                     | "accel_kernels"
                                     | "codec_widgets"
                                     | "library_catalog"
+                                    | "vhs_calibration"
+                                    | "vhs_restore"
+                                    | "legacy_intake"
+                                    | "restore_presets"
                             )
                         {
                             CYAN
@@ -4521,5 +4834,120 @@ mod operation_tests {
         .expect("library_catalog error formats wrapped lines");
         assert!(err_lines[0].starts_with("Error:") && err_lines[0].contains("bogus_field"), "{err_lines:?}");
         assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+    }
+
+    #[test]
+    fn vhs_calibration_restore_intake_and_presets_format_human_readable_in_operations_tab() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("vhs-ops-panel");
+        let tape_path = data.path.join("sample.disctape");
+        let cal_out = data.path.join("calibrated.raw");
+        let res_out = data.path.join("restored.disctape");
+        let mut tape = crate::vhs_restore::Container::new(
+            64,
+            64,
+            crate::vhs_restore::FieldOrder::TopFieldFirst,
+        );
+        tape.frames.clear();
+        for f in 0..2 {
+            let mut clip = crate::vhs_restore::Clip::new(
+                64,
+                64,
+                crate::vhs_restore::FieldOrder::TopFieldFirst,
+            );
+            for y in 0..64 {
+                for x in 0..64 {
+                    clip.luma[y * 64 + x] = if (x / 16 + f) % 2 == 0 { 190 } else { 40 };
+                }
+            }
+            tape.frames.push(clip);
+        }
+        crate::vhs_restore::write_container(&tape_path, &tape).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+
+        // 1. vhs_calibration with delay_limit > 64
+        app.action("op:kind:vhs_calibration").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(tape_path.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(cal_out.to_str().unwrap());
+        app.action("op:field:delay_limit").unwrap();
+        app.input("80");
+        execute(&mut app, &mut canvas);
+        let report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(report["chroma"]["delay_limit"], 80);
+        let (lines, _) = operation_result_lines(
+            "vhs_calibration",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("vhs_calibration formats human-readable lines");
+        assert!(lines[0].starts_with("Calibrated 64x64"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.contains('{') && !l.contains('}')),
+            "{lines:?}"
+        );
+
+        // 2. vhs_restore (source stays populated across operation switches; replace output)
+        // Also exercise the operations.dzv3 field_order choice `top_field_first`.
+        app.action("op:kind:vhs_restore").unwrap();
+        app.action("op:choice:field_order:top_field_first").unwrap();
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(res_out.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let res_report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(res_report["field_order"], "top field first");
+        let (lines, _) = operation_result_lines(
+            "vhs_restore",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("vhs_restore formats human-readable lines");
+        assert!(lines[0].starts_with("Restored 64x64"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.contains('{') && !l.contains('}')),
+            "{lines:?}"
+        );
+
+        // 3. legacy_intake (reuses populated source)
+        app.action("op:kind:legacy_intake").unwrap();
+        execute(&mut app, &mut canvas);
+        let (lines, _) = operation_result_lines(
+            "legacy_intake",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("legacy_intake formats human-readable lines");
+        assert!(lines[0].starts_with("Legacy intake:"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.contains('{') && !l.contains('}')),
+            "{lines:?}"
+        );
+
+        // 4. restore_presets
+        app.action("op:kind:restore_presets").unwrap();
+        app.action("op:choice:preset:dvd-480-to-1080").unwrap();
+        app.action("op:field:width").unwrap();
+        app.input("720");
+        app.action("op:field:height").unwrap();
+        app.input("480");
+        execute(&mut app, &mut canvas);
+        let (lines, _) = operation_result_lines(
+            "restore_presets",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("restore_presets formats human-readable lines");
+        assert!(lines[0].starts_with("Plan dvd-480-to-1080"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.contains('{') && !l.contains('}')),
+            "{lines:?}"
+        );
     }
 }

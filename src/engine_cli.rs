@@ -4401,6 +4401,17 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
                 return Err("The catalog directory must be a text path.".into());
             }
         }
+    if name == "vhs_calibration" {
+        crate::vhs_calibration::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "vhs_restore" {
+        crate::vhs_restore::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "legacy_intake" {
+        crate::legacy_intake::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "restore_presets" {
+        crate::restore_presets::validate_defaults(&Value::Object(values.clone()))?;
     }
     Ok(values)
 }
@@ -4645,6 +4656,10 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         }
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
+        "vhs_calibration" => crate::vhs_calibration::operation(&x),
+        "vhs_restore" => crate::vhs_restore::operation(&x),
+        "legacy_intake" => crate::legacy_intake::operation(&x),
+        "restore_presets" => crate::restore_presets::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

@@ -281,7 +281,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                             a.lib.note=a.status.clone()
                         } else if a.page == Page::Operations {
                             a.operation.result = format!("Error: {}", a.status);
-                        } else if !matches!(a.page, Page::Main | Page::Settings | Page::Capture) {
+                        } else if !matches!(
+                            a.page,
+                            Page::Main | Page::Settings | Page::Capture | Page::Restore
+                        ) {
                             a.page = Page::Main
                         }
                     }

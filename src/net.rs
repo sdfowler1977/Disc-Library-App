@@ -183,7 +183,8 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 "template_file" => props["template"] = json!({"type":"object"}),
                 "bindings_file" => props["bindings"] = json!({"type":"object"}),
                 "ignore_suffixes" => props[key] = json!({"type":"array","items":{"type":"string"}}),
-                "shortcut" | "scene" | "preset" => continue,
+                "shortcut" | "scene" => continue,
+                "preset" if name != "restore_presets" => continue,
                 _ => props[key] = match kind {
                     "uint" => json!({"type":"integer","minimum":0}),
                     "int" => json!({"type":"integer"}),
@@ -195,6 +196,10 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                     _ => json!({"type":"string"}),
                 },
             }
+        }
+        if name == "vhs_restore" {
+            props["head_switch"] = json!({"type":["number","string"]});
+            props["hum"] = json!({"type":["number","string"]});
         }
     }
     t
