@@ -4,7 +4,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::Sender,
         Arc, Mutex,
     },
@@ -30,13 +30,36 @@ pub fn id() -> String {
         std::process::id()
     )
 }
+static NEXT_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub fn save(path: &Path, data: &str) -> R<()> {
-    let tmp = path.with_extension(format!("{}.tmp", id()));
-    let mut f = File::create_new(&tmp).msg()?;
-    f.write_all(data.as_bytes()).msg()?;
-    f.sync_all().msg()?;
+    let (tmp, mut f) = (|| -> std::io::Result<(PathBuf, File)> {
+        for attempt in 0..1024u32 {
+            let seq = NEXT_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = path.with_extension(format!("{}.{seq}.{attempt}.tmp", id()));
+            match File::create_new(&candidate) {
+                Ok(file) => return Ok((candidate, file)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exhausted temporary save file attempts",
+        ))
+    })()
+    .msg()?;
+    if let Err(err) = f.write_all(data.as_bytes()).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
     drop(f);
-    fs::rename(tmp, path).msg()
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
 }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Config {

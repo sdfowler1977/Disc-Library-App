@@ -7,8 +7,49 @@ use std::{
     env, fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
 };
+
+static SETTINGS_IO: Mutex<()> = Mutex::new(());
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn write_atomic_settings(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let pid = std::process::id();
+    let (tmp, mut file) = (|| -> Result<(PathBuf, fs::File), std::io::Error> {
+        for attempt in 0..1024u32 {
+            let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = path.with_extension(format!("{pid}.{nanos}.{seq}.{attempt}.tmp"));
+            match fs::File::create_new(&candidate) {
+                Ok(file) => return Ok((candidate, file)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exhausted temporary settings file attempts",
+        ))
+    })()
+    .map_err(|e| format!("Could not open temp file for {}: {e}", path.display()))?;
+    if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Could not write {}: {err}", tmp.display()));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Could not move {}: {err}", tmp.display()));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverrideSource {
@@ -888,6 +929,7 @@ pub fn save_encode_device(device: &str) -> Result<(), String> {
     if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
         return Err("Invalid compute device".into());
     }
+    let _io_guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
     let path = unified_data_dir().join("settings");
     fs::create_dir_all(path.parent().ok_or("Missing settings directory")?)
         .map_err(|e| e.to_string())?;
@@ -917,23 +959,12 @@ pub fn save_encode_device(device: &str) -> Result<(), String> {
         );
     }
     lines[12] = trimmed.to_owned();
-    let tmp = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_nanos()
-    ));
-    let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
-    file.write_all(format!("{}\n", lines.join("\n")).as_bytes())
-        .map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    drop(file);
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    let body = format!("{}\n", lines.join("\n"));
+    write_atomic_settings(&path, body.as_bytes())
 }
 
 fn save_setting_lines(changes: &[(&str, String)]) -> Result<(), String> {
+    let _io_guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
     let path = unified_data_dir().join("settings");
     fs::create_dir_all(path.parent().ok_or("Missing settings directory")?).map_err(|e| e.to_string())?;
     let current = match fs::read_to_string(&path) {
@@ -950,12 +981,8 @@ fn save_setting_lines(changes: &[(&str, String)]) -> Result<(), String> {
         lines.splice(base_count..base_count, defaults[base_count..].iter().map(|row| (*row).to_owned()));
     }
     lines.extend(changes.iter().map(|(key, value)| format!("{key}={value}")));
-    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos()));
-    let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
-    file.write_all(format!("{}\n", lines.join("\n")).as_bytes()).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    drop(file);
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    let body = format!("{}\n", lines.join("\n"));
+    write_atomic_settings(&path, body.as_bytes())
 }
 
 /// The data directory that holds the unified settings file, resolved the way
@@ -1021,6 +1048,7 @@ fn default_base_rows() -> [&'static str; 16] {
 /// Fold rows into the unified settings file: its cap.* rows are replaced with these and
 /// every other line is kept verbatim. The legacy capture-settings file is never written.
 pub fn save_capture_rows(rows: &[(String, String)]) -> Result<(), String> {
+    let _io_guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
     let path = unified_data_dir().join("settings");
     let mut out = String::new();
     let mut kept = 0usize;
@@ -1046,22 +1074,7 @@ pub fn save_capture_rows(rows: &[(String, String)]) -> Result<(), String> {
         out.push_str(v);
         out.push('\n');
     }
-    let tmp = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let mut f =
-        fs::File::create_new(&tmp).map_err(|e| format!("Could not open {}: {e}", tmp.display()))?;
-    f.write_all(out.as_bytes())
-        .map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("Could not sync {}: {e}", tmp.display()))?;
-    drop(f);
-    fs::rename(&tmp, &path).map_err(|e| format!("Could not move {}: {e}", tmp.display()))
+    write_atomic_settings(&path, out.as_bytes())
 }
 
 fn read_rows(path: PathBuf) -> Vec<(String, String)> {
@@ -2588,6 +2601,32 @@ mod tests {
         .unwrap();
         let rows = load_capture_rows();
         assert_eq!(rows, vec![("cap.basic.fps".to_owned(), "60".to_owned())]);
+    }
+
+    #[test]
+    fn concurrent_atomic_settings_writes_never_collide() {
+        let _lock = super::test_env_lock();
+        let data = super::TestDataDir::new("concurrent-settings-io");
+        let path = data.path.join("settings");
+        std::thread::scope(|scope| {
+            for worker in 0..8usize {
+                let target = path.clone();
+                scope.spawn(move || {
+                    for iter in 0..16usize {
+                        let payload = format!("worker={worker}\niter={iter}\n");
+                        let _guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
+                        write_atomic_settings(&target, payload.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(path.is_file());
+        let leftovers: Vec<_> = fs::read_dir(&data.path)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
 }
 

@@ -727,6 +727,12 @@ pub struct Server {
     threads: Vec<thread::JoinHandle<()>>,
     mdns: Option<mdns_sd::ServiceDaemon>,
     fullname: String,
+    port: u16,
+}
+impl Server {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -767,6 +773,7 @@ pub fn listen(
         threads: vec![],
         mdns: None,
         fullname: String::new(),
+        port,
     };
     let mut addresses = vec![Ipv4Addr::LOCALHOST];
     if let Some(i) = ip {
@@ -779,8 +786,12 @@ pub fn listen(
     }
     let subs = Arc::new(Subs::default());
     let count = Arc::new(AtomicUsize::new(0));
+    let mut bound_port = port;
     for host in addresses {
-        let sock = TcpListener::bind((host, port)).s()?;
+        let sock = TcpListener::bind((host, bound_port)).s()?;
+        if bound_port == 0 {
+            bound_port = sock.local_addr().s()?.port();
+        }
         sock.set_nonblocking(true).s()?;
         let subs = subs.clone();
         let a = a.clone();
@@ -809,6 +820,7 @@ pub fn listen(
             }
         }));
     }
+    server.port = bound_port;
     if announce {
         let addr = ip
             .ok_or("Enable Tailscale access to advertise")?
@@ -820,7 +832,7 @@ pub fn listen(
             &title,
             &format!("{title}.local."),
             addr.as_str(),
-            port,
+            bound_port,
             &[
                 ("path", "/mcp"),
                 ("role", a.name()),
@@ -1425,6 +1437,22 @@ mod checks {
             .unwrap(),
             data[CHUNK..]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn ephemeral_port_zero_binds_atomically_and_answers_rpc() {
+        let root = std::env::temp_dir().join(format!("net-port0-{}", random()));
+        fs::create_dir(&root).unwrap();
+        let key = random();
+        let server = listen(Arc::new(Test(root.clone())), &key, 0, None, false).unwrap();
+        let bound_port = server.port();
+        assert_ne!(bound_port, 0);
+        let file = root.join("test.peer");
+        fs::write(&file, format!("127.0.0.1:{bound_port}\n{key}")).unwrap();
+        let peer = Client::load(&file).unwrap();
+        let pong = peer.rpc("ping", json!({})).unwrap();
+        assert_eq!(pong, json!({}));
+        drop(server);
         fs::remove_dir_all(root).unwrap();
     }
 }

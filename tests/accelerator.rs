@@ -1,25 +1,73 @@
 //! End-to-end frame processing through the shipped CLI and local RPC server.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
-fn data_dir() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "disc-accelerator-{}-{}",
-        std::process::id(),
-        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&path).unwrap();
-    path
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> Self {
+        let base = std::env::temp_dir();
+        let _ = fs::create_dir_all(&base);
+        let pid = std::process::id();
+        for attempt in 0..1024u32 {
+            let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = base.join(format!("disc-accelerator-{pid}-{nanos}-{seq}-{attempt}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self { path },
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("failed to create unique temp dir {}: {err}", path.display()),
+            }
+        }
+        panic!("exhausted attempts to create unique temp directory");
+    }
+}
+
+impl Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<OsStr> for TempDir {
+    fn as_ref(&self) -> &OsStr {
+        self.path.as_os_str()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn data_dir() -> TempDir {
+    TempDir::new()
 }
 
 fn frame(path: &Path, width: usize, height: usize) -> Vec<u8> {
@@ -242,14 +290,6 @@ fn cli_frame_cpu_fallback_and_configuration() {
     assert!(!bad.status.success());
 }
 
-fn port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn drain_pipe(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut drained = Vec::new();
@@ -260,6 +300,7 @@ fn drain_pipe(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<V
 
 struct Server {
     child: Child,
+    stdout_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
     stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
     port: u16,
     key: String,
@@ -268,6 +309,9 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(drain) = self.stdout_drain.take() {
+            let _ = drain.join();
+        }
         if let Some(drain) = self.stderr_drain.take() {
             let _ = drain.join();
         }
@@ -289,10 +333,8 @@ impl Server {
             )
             .unwrap();
         }
-        let port = port();
         let mut cmd = Command::new(binary());
-        cmd.arg("--serve")
-            .arg(port.to_string())
+        cmd.args(["--serve", "0"])
             .env("DISC_LIBRARY_DATA", data)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -307,11 +349,16 @@ impl Server {
         // pipe buffer can never stall the server even when verbose diagnostics
         // are explicitly enabled.
         let stderr_drain = child.stderr.take().map(drain_pipe);
+        let mut stdout_reader = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        if !line.starts_with("http://127.0.0.1:") {
+        stdout_reader.read_line(&mut line).unwrap();
+        let port = line
+            .trim()
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.strip_suffix("/mcp"))
+            .and_then(|raw| raw.parse::<u16>().ok())
+            .filter(|&p| p != 0);
+        let Some(port) = port else {
             let _ = child.kill();
             let _ = child.wait();
             let err = stderr_drain
@@ -319,13 +366,15 @@ impl Server {
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 .unwrap_or_default();
             panic!("--serve failed to print loopback address: {line:?} stderr={err:?}");
-        }
+        };
+        let stdout_drain = Some(drain_pipe(stdout_reader));
         let key = fs::read_to_string(data.join("harness-v2.key"))
             .unwrap()
             .trim()
             .to_string();
         Self {
             child,
+            stdout_drain,
             stderr_drain,
             port,
             key,
@@ -334,6 +383,9 @@ impl Server {
     fn stop_and_collect_stderr(mut self) -> Vec<u8> {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(drain) = self.stdout_drain.take() {
+            let _ = drain.join();
+        }
         self.stderr_drain
             .take()
             .and_then(|handle| handle.join().ok())
@@ -461,13 +513,21 @@ fn direct_rpc_catalog_color_planes_and_tile_determinism() {
         );
     }
     let probe = server.request(json!({"jsonrpc":"2.0","id":2,"method":"accelerator.probe"}));
-    assert!(probe["error"].is_null(), "{probe}");
+    assert!(
+        probe["error"].is_null(),
+        "unexpected RPC error on accelerator.probe: {} (response: {probe})",
+        probe["error"]
+    );
     assert!(probe["result"]["requested"].is_string());
     let selected = server.request(json!({"jsonrpc":"2.0","id":3,"method":"accelerator.select","params":{"accelerator":"cpu","tile":32,"halo":2,"budget_ms":16.667}}));
     assert_eq!(selected["result"]["selected"], "cpu", "{selected}");
     let first_dir = data.join("first");
     let first = server.request(json!({"jsonrpc":"2.0","id":4,"method":"accelerator.bench","params":{"input":input,"out":first_dir,"scale":2}}));
-    assert!(first["error"].is_null(), "{first}");
+    assert!(
+        first["error"].is_null(),
+        "unexpected RPC error: {} (response: {first})",
+        first["error"]
+    );
     let first_report = &first["result"];
     assert_eq!(first_report["backend"], "cpu");
     assert_eq!(
@@ -516,7 +576,11 @@ fn direct_rpc_catalog_color_planes_and_tile_determinism() {
     assert_eq!(changed["result"]["selected"], "cpu");
     let second_dir = data.join("second");
     let second = server.request(json!({"jsonrpc":"2.0","id":8,"method":"accelerator.bench","params":{"input":input,"out":second_dir,"scale":2}}));
-    assert!(second["error"].is_null(), "{second}");
+    assert!(
+        second["error"].is_null(),
+        "unexpected RPC error on second bench: {} (response: {second})",
+        second["error"]
+    );
     assert_eq!(
         fs::read(second_dir.join("frame.ppm")).unwrap(),
         original,

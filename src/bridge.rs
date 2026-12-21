@@ -4518,18 +4518,17 @@ impl State {
             None
         };
         let host = ip.unwrap_or(std::net::Ipv4Addr::LOCALHOST);
-        let port = if cfg!(test) {
-            match std::net::TcpListener::bind((host, 0)).and_then(|s|s.local_addr()) {
-                Ok(s) => s.port(),
-                Err(e) => return format!("MCP unavailable. {e}"),
-            }
+        let requested_port = if cfg!(test) {
+            0
         } else {
             self.bind_port.unwrap_or(18767)
         };
-        let address = format!("http://{host}:{port}/mcp");
-        let tag = format!("{address} {}", cfg.advertise);
-        if self.server.is_some() && self.bind == tag {
-            return address;
+        if requested_port != 0 {
+            let address = format!("http://{host}:{requested_port}/mcp");
+            let tag = format!("{address} {}", cfg.advertise);
+            if self.server.is_some() && self.bind == tag {
+                return address;
+            }
         }
         self.server = None;
         if let Err(e) = fs::create_dir_all(home()) {
@@ -4540,12 +4539,14 @@ impl State {
             net::listen(
                 self.shared.clone(),
                 &self.key,
-                port,
+                requested_port,
                 ip,
                 cfg.advertise && cfg.share,
             )
         }) {
             Ok(s) => {
+                let address = format!("http://{host}:{}/mcp", s.port());
+                let tag = format!("{address} {}", cfg.advertise);
                 self.server = Some(s);
                 self.bind = tag;
                 address
