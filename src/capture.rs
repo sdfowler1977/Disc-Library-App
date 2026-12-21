@@ -2,11 +2,12 @@
 // + Windows Media Foundation H.264/AAC MP4 SinkWriter with QPC wall-clock A/V sync.
 
 use crate::disc::R;
+use crate::recording_pause::{PauseController, PauseStatus};
 use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -246,6 +247,7 @@ pub struct CaptureHandle {
     stop: Arc<AtomicBool>,
     started: Instant,
     frames: Arc<AtomicU64>,
+    pause: Arc<Mutex<PauseController>>,
     _output: PathBuf,
     worker: Option<JoinHandle<R<CaptureSummary>>>,
 }
@@ -265,7 +267,17 @@ impl CaptureHandle {
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
     }
+    pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
+        self.pause.clone()
+    }
+    pub fn pause_status(&self) -> R<PauseStatus> {
+        self.pause
+            .lock()
+            .map_err(|_| "The recording pause lock failed".to_string())
+            .map(|controller| controller.status())
+    }
     pub fn stop(mut self) -> R<CaptureSummary> {
+        crate::recording_pause::clear_active(&self.pause);
         self.stop.store(true, Ordering::SeqCst);
         match self.worker.take() {
             Some(j) => j.join().map_err(|_| "Capture worker panicked".to_string())?,
@@ -338,6 +350,61 @@ impl ActiveCapture {
             ActiveCapture::Window(handle) => handle.elapsed(),
             ActiveCapture::Engine(handle) => handle.elapsed(),
         }
+    }
+
+    /// The pause controller shared with this capture's recording sink.
+    pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
+        match self {
+            ActiveCapture::Window(handle) => handle.pause_controller(),
+            ActiveCapture::Engine(handle) => handle.pause_controller(),
+        }
+    }
+
+    /// The current pause state and timing.
+    pub fn pause_status(&self) -> R<PauseStatus> {
+        match self {
+            ActiveCapture::Window(handle) => handle.pause_status(),
+            ActiveCapture::Engine(handle) => handle.pause_status(),
+        }
+    }
+}
+
+fn wait_until_active(
+    pause: &Arc<Mutex<PauseController>>,
+    target_ns: u128,
+    stop: &AtomicBool,
+) -> bool {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return true;
+        }
+        let (paused, now_ns) = match pause.lock() {
+            Ok(controller) => (
+                controller.is_paused(),
+                controller.recorded_duration().as_nanos(),
+            ),
+            Err(_) => (false, 0),
+        };
+        if paused {
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        if now_ns >= target_ns {
+            return false;
+        }
+        let wait = (target_ns - now_ns).min(5_000_000).max(200_000) as u64;
+        thread::sleep(Duration::from_nanos(wait));
+    }
+}
+
+fn pause_snapshot(pause: &Arc<Mutex<PauseController>>) -> (bool, bool, Duration) {
+    match pause.lock() {
+        Ok(mut controller) => {
+            let paused = controller.is_paused();
+            let resume_key = if paused { false } else { controller.take_resume_keyframe() };
+            (paused, resume_key, controller.recorded_duration())
+        }
+        Err(_) => (false, false, Duration::ZERO),
     }
 }
 
@@ -444,6 +511,7 @@ pub fn resample_stereo_i16(src: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16
 }
 
 /// Convert QPC tick delta to Media Foundation 100-nanosecond (HNS) units.
+#[cfg(test)]
 pub fn qpc_delta_to_hns(delta_ticks: i64, freq: i64) -> i64 {
     if delta_ticks <= 0 || freq <= 0 {
         return 0;
@@ -476,20 +544,6 @@ pub fn list_sources() -> Vec<CaptureSource> {
         });
     }
     out
-}
-
-fn sleep_until_or_stop(start: Instant, target_ns: u128, stop: &AtomicBool) -> bool {
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return true;
-        }
-        let now_ns = start.elapsed().as_nanos();
-        if now_ns >= target_ns {
-            return false;
-        }
-        let remain_ns = (target_ns - now_ns).min(10_000_000) as u64;
-        thread::sleep(Duration::from_nanos(remain_ns));
-    }
 }
 
 fn cfr_slot_time_ns(slot: u64, fps_num: u128, fps_den: u128) -> u128 {
@@ -625,8 +679,10 @@ pub fn start_capture_with_container(
 
     let stop = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
+    let pause = Arc::new(Mutex::new(PauseController::new()));
     let stop_c = stop.clone();
     let frames_c = frames.clone();
+    let pause_c = pause.clone();
     let out_worker = out_c.clone();
 
     let worker = thread::spawn(move || -> R<CaptureSummary> {
@@ -739,11 +795,19 @@ pub fn start_capture_with_container(
             while !stop_c.load(Ordering::Relaxed) {
                 if count > 0 {
                     let next_ns = cfr_slot_time_ns(count, fps_num, fps_den);
-                    if sleep_until_or_stop(start_time, next_ns, &stop_c) {
+                    if wait_until_active(&pause_c, next_ns, &stop_c) {
                         break;
                     }
                 }
-                let capture_elapsed = start_time.elapsed();
+                let (paused, resume_key, active) = pause_snapshot(&pause_c);
+                if paused {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                if resume_key {
+                    sink.request_keyframe();
+                }
+                let capture_elapsed = active;
                 if count > 0 {
                     let slots_before = cfr_elapsed_slots(capture_elapsed.as_nanos(), fps_num, fps_den);
                     while count < slots_before {
@@ -761,7 +825,10 @@ pub fn start_capture_with_container(
                 emit_audio_to(&mut sink, &mut audio_emitted, target_audio)?;
             }
 
-            let final_elapsed = start_time.elapsed();
+            let final_elapsed = pause_c
+                .lock()
+                .map(|controller| controller.recorded_duration())
+                .unwrap_or_default();
             if count == 0 {
                 let bgra = grab_fitted(0)?;
                 sink.push_bgra(&bgra)?;
@@ -782,11 +849,19 @@ pub fn start_capture_with_container(
 
             while !stop_c.load(Ordering::Relaxed) {
                 if pending.is_some()
-                    && sleep_until_or_stop(start_time, last_capture_ns + min_frame_ns, &stop_c)
+                    && wait_until_active(&pause_c, last_capture_ns + min_frame_ns, &stop_c)
                 {
                     break;
                 }
-                let elapsed = start_time.elapsed();
+                let (paused, resume_key, active) = pause_snapshot(&pause_c);
+                if paused {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                if resume_key {
+                    sink.request_keyframe();
+                }
+                let elapsed = active;
                 let capture_pts_us = if pending.is_none() {
                     0
                 } else {
@@ -805,7 +880,10 @@ pub fn start_capture_with_container(
                 }
             }
 
-            let end_us = start_time.elapsed().as_micros() as u64;
+            let end_us = pause_c
+                .lock()
+                .map(|controller| controller.recorded_duration().as_micros() as u64)
+                .unwrap_or_else(|_| start_time.elapsed().as_micros() as u64);
             if pending.is_none() {
                 let bgra = grab_fitted(0)?;
                 pending = Some((bgra, 0));
@@ -822,10 +900,14 @@ pub fn start_capture_with_container(
         }
 
         sink.finish()?;
+        let duration_ms = pause_c
+            .lock()
+            .map(|controller| controller.recorded_duration().as_millis() as u64)
+            .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
         Ok(CaptureSummary {
             output: out_worker,
             frames: count,
-            duration_ms: start_time.elapsed().as_millis() as u64,
+            duration_ms,
             backend: format!(
                 "X11 Display Capture{} + Owned Rust {}",
                 audio_backend_label,
@@ -834,13 +916,16 @@ pub fn start_capture_with_container(
         })
     });
 
-    Ok(CaptureHandle {
+    let handle = CaptureHandle {
         stop,
         started: Instant::now(),
         frames,
+        pause,
         _output: out_c,
         worker: Some(worker),
-    })
+    };
+    crate::recording_pause::register_active(&handle.pause);
+    Ok(handle)
 }
 
 #[cfg(windows)]
@@ -980,8 +1065,10 @@ pub fn start_capture_with_framing_and_container(
         let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
+        let pause = Arc::new(Mutex::new(PauseController::new()));
         let stop_c = stop.clone();
         let frames_c = frames.clone();
+        let pause_c = pause.clone();
         let out_c = out.clone();
         let worker = thread::spawn(move || -> R<CaptureSummary> {
             let wasapi = ffi::WasapiLoopback::open();
@@ -1037,11 +1124,22 @@ pub fn start_capture_with_framing_and_container(
                 while !stop_c.load(Ordering::Relaxed) {
                     if v_idx > 0 {
                         let next_ns = cfr_slot_time_ns(v_idx, fps_num, fps_den);
-                        if sleep_until_or_stop(start_time, next_ns, &stop_c) {
+                        if wait_until_active(&pause_c, next_ns, &stop_c) {
                             break;
                         }
                     }
-                    let capture_elapsed = start_time.elapsed();
+                    let (paused, resume_key, active) = pause_snapshot(&pause_c);
+                    if paused {
+                        if let Some(ref wa) = wasapi {
+                            let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    if resume_key {
+                        sink.request_keyframe();
+                    }
+                    let capture_elapsed = active;
                     if v_idx > 0 {
                         let slots_before =
                             cfr_elapsed_slots(capture_elapsed.as_nanos(), fps_num, fps_den);
@@ -1062,7 +1160,10 @@ pub fn start_capture_with_framing_and_container(
                     v_idx += 1;
                     frames_c.store(v_idx, Ordering::Relaxed);
                 }
-                let final_elapsed = start_time.elapsed();
+                let final_elapsed = pause_c
+                    .lock()
+                    .map(|controller| controller.recorded_duration())
+                    .unwrap_or_default();
                 if v_idx == 0 {
                     grab_into(&mut bgra, 0)?;
                     sink.push_bgra(&bgra)?;
@@ -1080,11 +1181,22 @@ pub fn start_capture_with_framing_and_container(
                 let mut last_capture_ns: u128 = 0;
                 while !stop_c.load(Ordering::Relaxed) {
                     if pending.is_some()
-                        && sleep_until_or_stop(start_time, last_capture_ns + min_frame_ns, &stop_c)
+                        && wait_until_active(&pause_c, last_capture_ns + min_frame_ns, &stop_c)
                     {
                         break;
                     }
-                    let elapsed = start_time.elapsed();
+                    let (paused, resume_key, active) = pause_snapshot(&pause_c);
+                    if paused {
+                        if let Some(ref wa) = wasapi {
+                            let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    if resume_key {
+                        sink.request_keyframe();
+                    }
+                    let elapsed = active;
                     let capture_pts_us = if pending.is_none() {
                         0
                     } else {
@@ -1107,7 +1219,10 @@ pub fn start_capture_with_framing_and_container(
                         frames_c.store(v_idx, Ordering::Relaxed);
                     }
                 }
-                let end_us = start_time.elapsed().as_micros() as u64;
+                let end_us = pause_c
+                    .lock()
+                    .map(|controller| controller.recorded_duration().as_micros() as u64)
+                    .unwrap_or_else(|_| start_time.elapsed().as_micros() as u64);
                 if pending.is_none() {
                     grab_into(&mut bgra, 0)?;
                     pending = Some((bgra.clone(), 0));
@@ -1120,20 +1235,27 @@ pub fn start_capture_with_framing_and_container(
                 }
             }
             sink.finish()?;
+            let duration_ms = pause_c
+                .lock()
+                .map(|controller| controller.recorded_duration().as_millis() as u64)
+                .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
             Ok(CaptureSummary {
                 output: out_c,
                 frames: v_idx,
-                duration_ms: start_time.elapsed().as_millis() as u64,
+                duration_ms,
                 backend: format!("Win32 Capture + WASAPI + Owned Rust {}", container.label()),
             })
         });
-        return Ok(CaptureHandle {
+        let handle = CaptureHandle {
             stop,
             started: Instant::now(),
             frames,
+            pause,
             _output: out,
             worker: Some(worker),
-        });
+        };
+        crate::recording_pause::register_active(&handle.pause);
+        return Ok(handle);
     }
     let mut video = video;
     video.width = w as u32;
@@ -1142,8 +1264,10 @@ pub fn start_capture_with_framing_and_container(
 
     let stop = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
+    let pause = Arc::new(Mutex::new(PauseController::new()));
     let stop_c = stop.clone();
     let frames_c = frames.clone();
+    let pause_c = pause.clone();
     let out_c = out.clone();
 
     let inner = thread::spawn(move || -> R<ffi::CaptureSummary> {
@@ -1218,8 +1342,6 @@ pub fn start_capture_with_framing_and_container(
         let frame_dur_hns: i64 = video.frame_duration_hns();
         let frame_interval = Duration::from_nanos(1_000_000_000 / fps as u64);
         let timeout_ms = (1000 / fps).clamp(8, 33);
-        let freq = ffi::qpc_freq();
-        let qpc_start = ffi::qpc_now();
         let start_time = Instant::now();
         let mut v_idx: u64 = 0;
         let mut last_v_ts: i64 = -1;
@@ -1237,120 +1359,129 @@ pub fn start_capture_with_framing_and_container(
 
         while !stop_c.load(Ordering::Relaxed) {
             let tick = Instant::now();
-            // Compute timestamps before attempting zero-copy GPU write.
-            let now_hns = qpc_delta_to_hns(ffi::qpc_now() - qpc_start, freq);
-            let (v_ts, v_dur) = if cfr {
-                (
-                    cfr_frame_timestamp_hns(v_idx, fps),
-                    cfr_frame_duration_hns(v_idx, fps),
-                )
-            } else {
-                let ts = if v_idx == 0 {
-                    0
+            let (paused, _resume_key, active) = pause_snapshot(&pause_c);
+            if !paused {
+                // A constant frame rate recording stamps each picture from its
+                // index and the frame rate, so the timeline is deterministic and
+                // a reader can reconstruct the whole recording from the frame
+                // rate alone; a variable frame rate recording stamps each picture
+                // from the active wall clock instead.
+                let now_hns = (active.as_nanos() / 100) as i64;
+                let (v_ts, v_dur) = if cfr {
+                    (
+                        cfr_frame_timestamp_hns(v_idx, fps),
+                        cfr_frame_duration_hns(v_idx, fps),
+                    )
                 } else {
-                    now_hns.max(last_v_ts + 1)
+                    let ts = if v_idx == 0 {
+                        0
+                    } else {
+                        now_hns.max(last_v_ts + 1)
+                    };
+                    last_v_ts = ts;
+                    (ts, frame_dur_hns)
                 };
-                last_v_ts = ts;
-                (ts, frame_dur_hns)
-            };
 
-            let mut wrote_gpu = false;
-            if let Some(ref mut zc) = wgc_zerocopy {
-                match zc.write_next_to_sink_writer(&sink, v_ts, v_dur) {
-                    Ok(true) => {
-                        wrote_gpu = true;
-                        have_frame = true;
-                    }
-                    Ok(false) => {}
-                    Err(_) => {
-                        // Seamless fallback to CPU/GDI path if WGC device resets mid-session.
-                        wgc_zerocopy = None;
-                    }
-                }
-            }
-
-            if !wrote_gpu {
-                let grab_dst = if live_vsr.is_some() { &mut raw_bgra } else { &mut bgra };
-                let (tw, th) = if live_vsr.is_some() { (grab_w, grab_h) } else { (w, h) };
-
-                if let Some(grab) = custom_grab {
-                    let (gw, gh, raw) = cd::capture_region_bgra(grab)?;
-                    let copy_w = tw.min(gw);
-                    let copy_h = th.min(gh);
-                    for row in 0..copy_h {
-                        let src_start = row * gw * 4;
-                        let dst_start = row * tw * 4;
-                        grab_dst[dst_start..dst_start + copy_w * 4]
-                            .copy_from_slice(&raw[src_start..src_start + copy_w * 4]);
-                    }
-                } else if let Some(ref mut d) = dxgi {
-                    match d.acquire_bgra(timeout_ms, tw, th, grab_dst) {
+                let mut wrote_gpu = false;
+                if let Some(ref mut zc) = wgc_zerocopy {
+                    match zc.write_next_to_sink_writer(&sink, v_ts, v_dur) {
                         Ok(true) => {
+                            wrote_gpu = true;
                             have_frame = true;
                         }
-                        Ok(false) => {
-                            if !have_frame {
-                                let _ = ffi::capture_window_bgra(hwnd, tw as i32, th as i32, grab_dst);
+                        Ok(false) => {}
+                        Err(_) => {
+                            // Seamless fallback to CPU/GDI path if WGC device resets mid-session.
+                            wgc_zerocopy = None;
+                        }
+                    }
+                }
+
+                if !wrote_gpu {
+                    let grab_dst = if live_vsr.is_some() { &mut raw_bgra } else { &mut bgra };
+                    let (tw, th) = if live_vsr.is_some() { (grab_w, grab_h) } else { (w, h) };
+
+                    if let Some(grab) = custom_grab {
+                        let (gw, gh, raw) = cd::capture_region_bgra(grab)?;
+                        let copy_w = tw.min(gw);
+                        let copy_h = th.min(gh);
+                        for row in 0..copy_h {
+                            let src_start = row * gw * 4;
+                            let dst_start = row * tw * 4;
+                            grab_dst[dst_start..dst_start + copy_w * 4]
+                                .copy_from_slice(&raw[src_start..src_start + copy_w * 4]);
+                        }
+                    } else if let Some(ref mut d) = dxgi {
+                        match d.acquire_bgra(timeout_ms, tw, th, grab_dst) {
+                            Ok(true) => {
                                 have_frame = true;
                             }
+                            Ok(false) => {
+                                if !have_frame {
+                                    let _ = ffi::capture_window_bgra(hwnd, tw as i32, th as i32, grab_dst);
+                                    have_frame = true;
+                                }
+                            }
+                            Err(e) if e == "DXGI_ACCESS_LOST" => {
+                                dxgi = match dxgi_display_index {
+                                    Some(0) => ffi::DxgiDuplicator::open().ok(),
+                                    Some(idx) => ffi::DxgiDuplicator::open_at(idx).ok(),
+                                    None => None,
+                                };
+                            }
+                            Err(_) => {}
                         }
-                        Err(e) if e == "DXGI_ACCESS_LOST" => {
-                            dxgi = match dxgi_display_index {
-                                Some(0) => ffi::DxgiDuplicator::open().ok(),
-                                Some(idx) => ffi::DxgiDuplicator::open_at(idx).ok(),
-                                None => None,
-                            };
-                        }
-                        Err(_) => {}
-                    }
-                } else {
-                    ffi::capture_window_bgra(hwnd, tw as i32, th as i32, grab_dst)?;
-                }
-
-                if let Some(ref mut vsr) = live_vsr {
-                    let pts_ms = start_time.elapsed().as_millis() as u64;
-                    let frame = crate::screen_capture::frame::Frame::from_bgra(
-                        grab_w as u32,
-                        grab_h as u32,
-                        pts_ms,
-                        raw_bgra.clone(),
-                    )?;
-                    let up = vsr.upscale_frame(&frame, upscale_target)?;
-                    if up.width as usize == w && up.height as usize == h {
-                        bgra = up.bgra;
                     } else {
-                        let fitted = crate::screen_capture::basic::fit_to_encoder(&up, w as u32, h as u32)?;
-                        bgra = fitted.bgra;
+                        ffi::capture_window_bgra(hwnd, tw as i32, th as i32, grab_dst)?;
+                    }
+
+                    if let Some(ref mut vsr) = live_vsr {
+                        let pts_ms = start_time.elapsed().as_millis() as u64;
+                        let frame = crate::screen_capture::frame::Frame::from_bgra(
+                            grab_w as u32,
+                            grab_h as u32,
+                            pts_ms,
+                            raw_bgra.clone(),
+                        )?;
+                        let up = vsr.upscale_frame(&frame, upscale_target)?;
+                        if up.width as usize == w && up.height as usize == h {
+                            bgra = up.bgra;
+                        } else {
+                            let fitted = crate::screen_capture::basic::fit_to_encoder(&up, w as u32, h as u32)?;
+                            bgra = fitted.bgra;
+                        }
+                    }
+
+                    bgra_to_nv12(&bgra, w, h, &mut nv12);
+                    sink.write_video(&nv12, v_ts, v_dur)?;
+                }
+
+                // Drain WASAPI loopback audio (resampled to 48 kHz stereo i16) and keep locked to the active clock.
+                let mut pcm = if let Some(ref wa) = wasapi {
+                    wa.read_stereo_48k_pcm(resample_stereo_i16)
+                } else {
+                    Vec::new()
+                };
+                let target_samples = ((now_hns.max(0) as u64 + frame_dur_hns as u64) * 48000) / 10_000_000;
+                if pcm.is_empty() && audio_samples_written < target_samples {
+                    let missing = (target_samples - audio_samples_written).min(48000 / 2) as usize;
+                    if missing > 0 {
+                        pcm = vec![0u8; missing * 4];
                     }
                 }
-
-                bgra_to_nv12(&bgra, w, h, &mut nv12);
-                sink.write_video(&nv12, v_ts, v_dur)?;
-            }
-
-            // Drain WASAPI loopback audio (resampled to 48 kHz stereo i16) and keep locked to QPC wall-clock
-            let mut pcm = if let Some(ref wa) = wasapi {
-                wa.read_stereo_48k_pcm(resample_stereo_i16)
-            } else {
-                Vec::new()
-            };
-            let target_samples = ((now_hns.max(0) as u64 + frame_dur_hns as u64) * 48000) / 10_000_000;
-            if pcm.is_empty() && audio_samples_written < target_samples {
-                let missing = (target_samples - audio_samples_written).min(48000 / 2) as usize;
-                if missing > 0 {
-                    pcm = vec![0u8; missing * 4];
+                if !pcm.is_empty() {
+                    let sample_frames = (pcm.len() / 4) as u64;
+                    let a_ts = (audio_samples_written * 10_000_000 / 48000) as i64;
+                    let a_dur = (sample_frames * 10_000_000 / 48000) as i64;
+                    sink.write_audio(&pcm, a_ts, a_dur)?;
+                    audio_samples_written += sample_frames;
                 }
-            }
-            if !pcm.is_empty() {
-                let sample_frames = (pcm.len() / 4) as u64;
-                let a_ts = (audio_samples_written * 10_000_000 / 48000) as i64;
-                let a_dur = (sample_frames * 10_000_000 / 48000) as i64;
-                sink.write_audio(&pcm, a_ts, a_dur)?;
-                audio_samples_written += sample_frames;
-            }
 
-            v_idx += 1;
-            frames_c.store(v_idx, Ordering::Relaxed);
+                v_idx += 1;
+                frames_c.store(v_idx, Ordering::Relaxed);
+            } else if let Some(ref wa) = wasapi {
+                let _ = wa.read_stereo_48k_pcm(resample_stereo_i16);
+            }
             let spent = tick.elapsed();
             if spent < frame_interval {
                 thread::sleep(frame_interval - spent);
@@ -1360,10 +1491,14 @@ pub fn start_capture_with_framing_and_container(
         sink.finalize()?;
         // Tag audio track with ISO 639-2 language code via mp4_mux
         tag_captured_mp4(&out_c);
+        let duration_ms = pause_c
+            .lock()
+            .map(|controller| controller.recorded_duration().as_millis() as u64)
+            .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
         Ok(ffi::CaptureSummary {
             output: out_c,
             frames: v_idx,
-            duration_ms: start_time.elapsed().as_millis() as u64,
+            duration_ms,
             backend: backend.into(),
         })
     });
@@ -1376,7 +1511,9 @@ pub fn start_capture_with_framing_and_container(
             backend: res.backend,
         })
     });
-    Ok(CaptureHandle { stop, started: Instant::now(), frames, _output: out, worker: Some(worker) })
+    let handle = CaptureHandle { stop, started: Instant::now(), frames, pause, _output: out, worker: Some(worker) };
+    crate::recording_pause::register_active(&handle.pause);
+    Ok(handle)
 }
 
 

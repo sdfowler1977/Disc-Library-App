@@ -817,7 +817,7 @@ fn engines_value(lines: &[String], key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn read_engines_file(key: &str) -> Option<String> {
+pub fn read_engines_file(key: &str) -> Option<String> {
     let exe = env::current_exe().ok()?;
     let text = fs::read_to_string(exe.with_file_name("DVD engines.txt")).ok()?;
     text.lines()
