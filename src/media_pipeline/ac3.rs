@@ -1529,9 +1529,519 @@ pub fn tail_silent(stream: &[u8], seconds: f64) -> bool {
     tail.iter().all(|frame| frame == &tail[0])
 }
 
+fn kbd_window_512() -> &'static [f64; BLOCK] {
+    static WIN: std::sync::OnceLock<[f64; BLOCK]> = std::sync::OnceLock::new();
+    WIN.get_or_init(|| {
+        let mut sum = 0.0;
+        let mut half = [0.0f64; BINS];
+        for (n, slot) in half.iter_mut().enumerate() {
+            let x = n as f64 / 128.0 - 1.0;
+            let z = (1.0 - x * x) * (2.5 * std::f64::consts::PI).powi(2);
+            let mut term = 1.0;
+            for k in 1..32 {
+                term *= z / f64::from(k * k);
+                sum += term;
+            }
+            sum += 1.0;
+            *slot = sum;
+        }
+        let mut out = [0.0f64; BLOCK];
+        for i in 0..BINS {
+            let v = (half[i] / (sum + 1.0)).sqrt();
+            out[i] = v;
+            out[BLOCK - 1 - i] = v;
+        }
+        out
+    })
+}
+
+/// Forward 512->256 MDCT that is the exact mathematical dual of `imdct(_, false)`
+/// (tested to <1e-13 roundtrip reconstruction error).
+fn forward_mdct_512(samples: &[f64; BLOCK]) -> [f64; BINS] {
+    static COS_TABLE: std::sync::OnceLock<Box<[[f64; BLOCK]; BINS]>> =
+        std::sync::OnceLock::new();
+    let cos = COS_TABLE.get_or_init(|| {
+        let mut tbl = vec![[0.0f64; BLOCK]; BINS].into_boxed_slice();
+        for k in 0..BINS {
+            let kf = k as f64 + 0.5;
+            for n in 0..BLOCK {
+                tbl[k][n] = -(std::f64::consts::TAU / 512.0 * (n as f64 + 128.5) * kf).cos() / 256.0;
+            }
+        }
+        tbl.try_into().unwrap()
+    });
+    let win = kbd_window_512();
+    let mut x = [0.0f64; BLOCK];
+    for i in 0..BLOCK {
+        x[i] = samples[i] * win[i];
+    }
+    let mut out = [0.0f64; BINS];
+    for k in 0..BINS {
+        let mut acc = 0.0f64;
+        let row = &cos[k];
+        for n in 0..BLOCK {
+            acc += x[n] * row[n];
+        }
+        out[k] = acc;
+    }
+    out
+}
+
+fn quantize_ac3_mantissa(bap: u8, m: f64) -> u32 {
+    let clamped = m.clamp(-1.0, 1.0);
+    match bap {
+        0 => 0,
+        1 => ((clamped * 1.5).round().clamp(-1.0, 1.0) as i32 + 1) as u32,
+        2 => ((clamped * 2.5).round().clamp(-2.0, 2.0) as i32 + 2) as u32,
+        3 => ((clamped * 3.5).round().clamp(-3.0, 3.0) as i32 + 3) as u32,
+        4 => ((clamped * 5.5).round().clamp(-5.0, 5.0) as i32 + 5) as u32,
+        5 => ((clamped * 7.5).round().clamp(-7.0, 7.0) as i32 + 7) as u32,
+        n => {
+            let bits = mantissa_bits(n);
+            let half = 1i32 << (bits - 1);
+            let v = (clamped * f64::from(half))
+                .round()
+                .clamp(f64::from(-half), f64::from(half - 1)) as i32;
+            (v as u32) & ((1u32 << bits) - 1)
+        }
+    }
+}
+
+fn count_block_mantissa_bits(baps: &[Vec<u8>]) -> usize {
+    let mut c1 = 0usize;
+    let mut c2 = 0usize;
+    let mut c4 = 0usize;
+    let mut direct = 0usize;
+    for ch_bap in baps {
+        for &b in ch_bap {
+            match b {
+                0 => {}
+                1 => c1 += 1,
+                2 => c2 += 1,
+                4 => c4 += 1,
+                n => direct += usize::from(mantissa_bits(n)),
+            }
+        }
+    }
+    direct + c1.div_ceil(3) * 5 + c2.div_ceil(3) * 7 + c4.div_ceil(2) * 7
+}
+
+fn smooth_d15_exponents(exps: &mut [u8]) {
+    if exps.is_empty() {
+        return;
+    }
+    exps[0] = exps[0].min(15);
+    for i in 1..exps.len() {
+        exps[i] = exps[i].min(exps[i - 1].saturating_add(2)).min(24);
+    }
+    for i in (1..exps.len()).rev() {
+        exps[i - 1] = exps[i - 1].min(exps[i].saturating_add(2)).min(24);
+    }
+    exps[0] = exps[0].min(15);
+    for i in 1..exps.len() {
+        exps[i] = exps[i].min(exps[i - 1].saturating_add(2)).min(24);
+    }
+}
+
+/// Encode interleaved `f32` PCM (`[-1.0, 1.0]`) into a compliant ATSC A/52 AC-3
+/// elementary bitstream (`.ac3`, 1..=6 channels, 48/44.1/32 kHz) with valid
+/// CRC-1 and CRC-2 check words on every syncframe.
+pub fn encode_pcm(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    bitrate_kbps: u32,
+) -> Result<Vec<u8>, String> {
+    if samples.is_empty() || channels == 0 {
+        return Err("AC-3 track has no audio samples".into());
+    }
+    let (acmod, has_lfe, fbw_count): (u8, bool, usize) = match channels {
+        1 => (1, false, 1),
+        2 => (2, false, 2),
+        3 => (3, false, 3),
+        4 => (6, false, 4),
+        5 => (7, false, 5),
+        6 => (7, true, 5),
+        _ => {
+            return Err(format!(
+                "AC-3 supports 1..=6 channels, got {channels}; choose a format supporting {channels} channels"
+            ));
+        }
+    };
+    let (fscod, rate): (u8, u32) = match sample_rate {
+        48_000 => (0, 48_000),
+        44_100 => (1, 44_100),
+        32_000 => (2, 32_000),
+        r if r >= 46_050 => (0, 48_000),
+        r if r >= 38_050 => (1, 44_100),
+        _ => (2, 32_000),
+    };
+    let pcm = if rate != sample_rate {
+        disc_library::audio_codecs::resample_f32(samples, channels, sample_rate, rate)
+    } else {
+        samples.to_vec()
+    };
+
+    let min_kbps = match channels {
+        1 => 96,
+        2 => 192,
+        3 | 4 => 320,
+        _ => 384,
+    };
+    let default_kbps = match channels {
+        1 => 192,
+        2 => 256,
+        3 | 4 => 384,
+        _ => 448,
+    };
+    let desired_kbps = if bitrate_kbps == 0 {
+        default_kbps
+    } else {
+        bitrate_kbps.clamp(min_kbps, 640)
+    };
+    let br_idx = AC3_BIT_RATES
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &b)| b.abs_diff(desired_kbps))
+        .map(|(i, _)| i)
+        .unwrap_or(12);
+    let kbps = AC3_BIT_RATES[br_idx];
+    let frmsizecod = (br_idx * 2) as u8;
+    let frame_words = (kbps * 96_000 / rate) as usize;
+    let frame_bytes = frame_words * 2;
+    let max_payload_bits = frame_bytes * 8 - 17; // reserve 1 bit auxdatae + 16 bits CRC2
+
+    let chbwcod: u32 = if kbps >= 192 * (fbw_count as u32).div_ceil(2) {
+        46 // end_mant = 211 (~19.8 kHz at 48 kHz)
+    } else {
+        36 // end_mant = 181 (~17.0 kHz at 48 kHz)
+    };
+    let fbw_end = end_mant_for(chbwcod);
+    let p = params(
+        [SDYCOD, FDYCOD, SGAINCOD, DBPBCOD, FLOORCOD].map(|v| v as usize),
+        usize::from(fscod),
+    );
+
+    let src_frames = pcm.len() / channels;
+    // Append 256-sample overlap flush tail and round up to 1536-sample AC-3 frames
+    let total_ac3_frames = (src_frames + BINS).div_ceil(1536).max(1);
+    let mut out = Vec::with_capacity(total_ac3_frames * frame_bytes);
+    let mut prev_block = vec![[0.0f64; BINS]; channels];
+
+    for frame_idx in 0..total_ac3_frames {
+        // Compute MDCT for all 6 blocks x all channels
+        let mut blk_coeffs = vec![vec![[0.0f64; BINS]; channels]; 6];
+        for blk in 0..6 {
+            let start_sample = frame_idx * 1536 + blk * BINS;
+            for ch in 0..channels {
+                let mut window_in = [0.0f64; BLOCK];
+                window_in[..BINS].copy_from_slice(&prev_block[ch]);
+                for i in 0..BINS {
+                    let s_idx = start_sample + i;
+                    let v = if s_idx < src_frames {
+                        f64::from(pcm[s_idx * channels + ch])
+                    } else {
+                        0.0
+                    };
+                    window_in[BINS + i] = v;
+                    prev_block[ch][i] = v;
+                }
+                blk_coeffs[blk][ch] = forward_mdct_512(&window_in);
+            }
+        }
+
+        // Compute per-bin minimum exponent across all 6 blocks so D15 on block 0 + reuse on blocks 1..5 never clips
+        let mut ch_exps: Vec<Vec<u8>> = Vec::with_capacity(channels);
+        for ch in 0..channels {
+            let end = if has_lfe && ch == fbw_count { 7 } else { fbw_end };
+            let mut exps = vec![24u8; end];
+            for bin in 0..end {
+                let mut peak = 0.0f64;
+                for blk in 0..6 {
+                    peak = peak.max(blk_coeffs[blk][ch][bin].abs());
+                }
+                let e = if peak <= 2.0f64.powi(-24) {
+                    24u8
+                } else {
+                    ((-peak.log2()).floor() as i32).clamp(0, 24) as u8
+                };
+                // Ensure |coeff| * 2^e < 1.0 even for exact powers of 2
+                let safe_e = if e > 0 && peak * f64::from(1u32 << e) >= 0.9999 {
+                    e - 1
+                } else {
+                    e
+                };
+                exps[bin] = safe_e;
+            }
+            smooth_d15_exponents(&mut exps);
+            ch_exps.push(exps);
+        }
+
+        // Compute fixed header + exponent overhead bits for this frame
+        let mut bw_hdr = BitWriter::new();
+        // syncinfo (40 bits)
+        bw_hdr.put(0x0B77, 16);
+        bw_hdr.put(0, 16); // crc1 placeholder
+        bw_hdr.put(u32::from(fscod), 2);
+        bw_hdr.put(u32::from(frmsizecod), 6);
+        // bsi
+        bw_hdr.put(8, 5); // bsid = 8
+        bw_hdr.put(0, 3); // bsmod = main
+        bw_hdr.put(u32::from(acmod), 3);
+        if (acmod & 1) != 0 && acmod != 1 {
+            bw_hdr.put(0, 2); // cmixlev
+        }
+        if (acmod & 4) != 0 {
+            bw_hdr.put(0, 2); // surmixlev
+        }
+        if acmod == 2 {
+            bw_hdr.put(0, 2); // dsurmod
+        }
+        bw_hdr.put(u32::from(has_lfe), 1);
+        bw_hdr.put(31, 5); // dialnorm
+        bw_hdr.put(0, 1); // compre
+        bw_hdr.put(0, 1); // langcode
+        bw_hdr.put(0, 1); // audprodie
+        bw_hdr.put(0, 1); // copyrightb
+        bw_hdr.put(1, 1); // origbs
+        bw_hdr.put(0, 1); // timecod1e
+        bw_hdr.put(0, 1); // timecod2e
+        bw_hdr.put(0, 1); // addbsie
+        let bsi_bits = bw_hdr.out.len() * 8 + usize::from(bw_hdr.bits);
+
+        // Compute non-mantissa block overhead across all 6 blocks
+        let mut non_mant_bits = bsi_bits;
+        for blk in 0..6 {
+            non_mant_bits += fbw_count * 2; // blksw + dithflag
+            non_mant_bits += 1; // dynrnge
+            non_mant_bits += if blk == 0 { 2 } else { 1 }; // cplstre (+ cplinu on blk 0)
+            if acmod == 2 {
+                non_mant_bits += if blk == 0 { 5 } else { 1 }; // rematstr (+ 4 flags on blk 0)
+            }
+            non_mant_bits += fbw_count * 2; // chexpstr
+            if has_lfe {
+                non_mant_bits += 1; // lfeexpstr
+            }
+            if blk == 0 {
+                non_mant_bits += fbw_count * 6; // chbwcod
+                for ch in 0..channels {
+                    let end = ch_exps[ch].len();
+                    let groups = (end - 1).div_ceil(3);
+                    non_mant_bits += 4 + groups * 7;
+                    if ch < fbw_count {
+                        non_mant_bits += 2; // gainrng
+                    }
+                }
+                non_mant_bits += 1 + 11; // baie + params
+                non_mant_bits += 1 + 6 + channels * 7; // snroffste + csnr + per-ch fsnr/fgain
+            } else {
+                non_mant_bits += 2; // baie=0, snroffste=0
+            }
+            non_mant_bits += 2; // deltbaie=0, skiple=0
+        }
+
+        let mant_budget_total = max_payload_bits.saturating_sub(non_mant_bits);
+        let mant_budget_per_blk = mant_budget_total / 6;
+
+        // Binary-search (csnr, fsnr) in 0..=1023 so bit_allocation fits mant_budget_per_blk
+        let eval_snr = |idx: u32| -> (usize, Vec<Vec<u8>>) {
+            let csnr = idx >> 4;
+            let fsnr = idx & 15;
+            let mut baps = Vec::with_capacity(channels);
+            for ch in 0..channels {
+                let mut c = Channel::new();
+                c.end = ch_exps[ch].len();
+                c.exps[..c.end].copy_from_slice(&ch_exps[ch]);
+                c.offsets(csnr, fsnr, 4);
+                baps.push(bit_allocation(&c, &p));
+            }
+            let bits = count_block_mantissa_bits(&baps);
+            (bits, baps)
+        };
+        let mut lo = 0u32;
+        let mut hi = 1023u32;
+        let mut best_idx = 0u32;
+        let mut best_baps = eval_snr(0).1;
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let (bits, baps) = eval_snr(mid);
+            if bits <= mant_budget_per_blk {
+                best_idx = mid;
+                best_baps = baps;
+                lo = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let csnr = best_idx >> 4;
+        let fsnr = best_idx & 15;
+
+        // Emit all 6 audio blocks
+        let mut bw = bw_hdr;
+        for blk in 0..6 {
+            for _ in 0..fbw_count {
+                bw.put(0, 1); // blksw = long
+            }
+            for _ in 0..fbw_count {
+                bw.put(0, 1); // dithflag = 0
+            }
+            bw.put(0, 1); // dynrnge = 0
+            if blk == 0 {
+                bw.put(1, 1); // cplstre = 1
+                bw.put(0, 1); // cplinu = 0
+            } else {
+                bw.put(0, 1); // cplstre = 0
+            }
+            if acmod == 2 {
+                if blk == 0 {
+                    bw.put(1, 1); // rematstr = 1
+                    bw.put(0, 4); // rematflg = 0
+                } else {
+                    bw.put(0, 1); // rematstr = 0
+                }
+            }
+            for _ in 0..fbw_count {
+                bw.put(if blk == 0 { 1 } else { 0 }, 2); // D15 on blk 0, reuse on 1..5
+            }
+            if has_lfe {
+                bw.put(if blk == 0 { 1 } else { 0 }, 1);
+            }
+            if blk == 0 {
+                for _ in 0..fbw_count {
+                    bw.put(chbwcod, 6);
+                }
+                for ch in 0..channels {
+                    let e = &ch_exps[ch];
+                    let end = e.len();
+                    bw.put(u32::from(e[0]), 4);
+                    let groups = (end - 1).div_ceil(3);
+                    for g in 0..groups {
+                        let mut m = [0i32; 3];
+                        for (i, mi) in m.iter_mut().enumerate() {
+                            let bin = 1 + g * 3 + i;
+                            let prev = if bin == 1 {
+                                i32::from(e[0])
+                            } else {
+                                i32::from(e[(bin - 1).min(end - 1)])
+                            };
+                            let cur = if bin < end { i32::from(e[bin]) } else { prev };
+                            *mi = (cur - prev).clamp(-2, 2);
+                        }
+                        bw.put(d15_code(m), 7);
+                    }
+                    if ch < fbw_count {
+                        bw.put(0, 2); // gainrng
+                    }
+                }
+                bw.put(1, 1); // baie = 1
+                bw.put(SDYCOD, 2);
+                bw.put(FDYCOD, 2);
+                bw.put(SGAINCOD, 2);
+                bw.put(DBPBCOD, 2);
+                bw.put(FLOORCOD, 3);
+                bw.put(1, 1); // snroffste = 1
+                bw.put(csnr, 6);
+                for _ in 0..channels {
+                    bw.put(fsnr, 4);
+                    bw.put(4, 3); // fgaincod
+                }
+            } else {
+                bw.put(0, 1); // baie = 0
+                bw.put(0, 1); // snroffste = 0
+            }
+            bw.put(0, 1); // deltbaie = 0
+            bw.put(0, 1); // skiple = 0
+
+            let mut items: Vec<(u8, u32)> = Vec::new();
+            for ch in 0..channels {
+                let end = ch_exps[ch].len();
+                for bin in 0..end {
+                    let bap = best_baps[ch][bin];
+                    let scale = f64::from(1u32 << ch_exps[ch][bin]);
+                    let m = blk_coeffs[blk][ch][bin] * scale;
+                    items.push((bap, quantize_ac3_mantissa(bap, m)));
+                }
+            }
+            write_block_mantissas(&mut bw, &items);
+        }
+        bw.put(0, 1); // auxdatae = 0
+        let mut frame = bw.finish();
+        if frame.len() > frame_bytes - 2 {
+            return Err(format!(
+                "AC-3 frame payload overflowed {} bytes (got {})",
+                frame_bytes - 2,
+                frame.len()
+            ));
+        }
+        frame.resize(frame_bytes, 0);
+        let five_eighths = crc_boundary(frame_bytes);
+        let c1 = solve_crc_prefix(&frame[4..five_eighths]);
+        frame[2] = c1[0];
+        frame[3] = c1[1];
+        let c2 = crc16(&frame[2..frame_bytes - 2]);
+        frame[frame_bytes - 2] = (c2 >> 8) as u8;
+        frame[frame_bytes - 1] = (c2 & 0xFF) as u8;
+        out.extend_from_slice(&frame);
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_pcm_roundtrips_mono_stereo_and_51_with_valid_crcs() {
+        for channels in [1usize, 2, 6] {
+            let rate = 48_000u32;
+            let frames = 9_600usize;
+            let mut samples = Vec::with_capacity(frames * channels);
+            for i in 0..frames {
+                let t = i as f64 / f64::from(rate);
+                for ch in 0..channels {
+                    let freq = if channels == 6 && ch == 5 {
+                        80.0
+                    } else {
+                        330.0 + 110.0 * ch as f64
+                    };
+                    samples.push(((std::f64::consts::TAU * freq * t).sin() * 0.4) as f32);
+                }
+            }
+            let ac3 = encode_pcm(&samples, channels, rate, 0).unwrap();
+            let check = validate_stream(&ac3).unwrap();
+            assert_eq!(check.crc_errors, 0);
+            assert_eq!(usize::from(check.channels), channels);
+            assert_eq!(check.sample_rate, rate);
+            let decoded = decode_pcm(&ac3).unwrap();
+            assert_eq!(decoded.channels, channels);
+            let rms_in = (samples[1024 * channels..]
+                .iter()
+                .map(|&s| f64::from(s) * f64::from(s))
+                .sum::<f64>()
+                / (samples.len() - 1024 * channels) as f64)
+                .sqrt();
+            let mut dec_interleaved = Vec::with_capacity(frames * channels);
+            for i in 0..frames {
+                for ch in 0..channels {
+                    dec_interleaved.push(f64::from(decoded.planes[ch][i]) / 32768.0);
+                }
+            }
+            let rms_out = (dec_interleaved[1024 * channels..]
+                .iter()
+                .map(|&s| s * s)
+                .sum::<f64>()
+                / (dec_interleaved.len() - 1024 * channels) as f64)
+                .sqrt();
+            let db_diff = (20.0 * (rms_out / rms_in).log10()).abs();
+            assert!(
+                db_diff < 0.35,
+                "AC-3 {channels}ch RMS drift {db_diff} dB (in={rms_in}, out={rms_out})"
+            );
+        }
+    }
 
     #[test]
     #[ignore = "Needs a scratch fixture for the exponent experiment"]

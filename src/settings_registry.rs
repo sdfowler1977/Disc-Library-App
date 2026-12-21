@@ -729,6 +729,13 @@ fn descriptor(
     }
 }
 
+/// All audio and container format choices accepted for `audio.format` and
+/// `audio.stem_format`.
+const AUDIO_FORMAT_CHOICES: &[&str] = &[
+    "auto", "wav", "wave", "flac", "alac", "m4a", "m4b", "mp3", "mp2", "aac", "ac3", "aif",
+    "aiff", "aifc", "ogg", "oga", "opus", "mp4", "m4v", "mkv", "mka", "mov",
+];
+
 /// The bound a rule implies.
 fn bound_for(rule: &Rule) -> UpperBound {
     match rule {
@@ -1239,6 +1246,26 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Milliseconds,
             SettingValue::Float(5.0),
             Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "audio.format",
+            "Output format",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(AUDIO_FORMAT_CHOICES),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "audio.stem_format",
+            "Stem format",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(AUDIO_FORMAT_CHOICES),
             BOTH_MODES,
             2,
         ),
@@ -2534,6 +2561,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_restoration",
         "Per-track audio restoration for video and WAV",
         r#"{}"#,
+    ),
+    (
+        "audio_loudness",
+        "EBU R128 loudness measurement and normalization across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (target_lufs, ceiling_db, dialogue, limit, format, bitrate_kbps)",
+        r#"{"target_lufs":-23,"ceiling_db":-1,"dialogue":true,"limit":true,"format":"auto"}"#,
+    ),
+    (
+        "audio_mastering",
+        "Mastering EQ, loudness normalization, arrangement folding and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (target_lufs, ceiling_db, limit, arrangement, low_frequency, cleanup, format, bitrate_kbps)",
+        r#"{"target_lufs":-16,"ceiling_db":-1,"limit":true,"arrangement":"source","low_frequency":"drop","cleanup":true,"format":"auto"}"#,
+    ),
+    (
+        "audio_route",
+        "Multi-bus routing and stem export across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (sources, buses, format, stem_format, bitrate_kbps)",
+        r#"{"buses":[],"format":"auto","stem_format":"auto"}"#,
     ),
     (
         "render_queue",

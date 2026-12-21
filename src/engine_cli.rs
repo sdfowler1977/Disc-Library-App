@@ -1766,22 +1766,57 @@ fn hdr_json(levels: &crate::hevc_av1::HdrMetadata) -> Value {
 // audio loudness measurement
 // ---------------------------------------------------------------------------
 
-/// Measure the loudness of one audio track.
+/// Measure the loudness of all audio tracks in any supported audio or media
+/// container file.
 ///
-/// `--audio-master-check FILE` reads the wave file and measures it through
-/// the audio mastering engine: the integrated loudness, the loudness range,
-/// the momentary and short-term maxima, the true peak and the sample peak of
-/// the track.
+/// `--audio-master-check FILE` decodes the file through the in-tree decoders
+/// and measures each audio track (ordered English first and default) through
+/// the audio mastering engine: integrated loudness, loudness range, momentary
+/// and short-term maxima, true peak, sample peak, language, and track layout.
 pub fn audio_master_check(a: &[String]) -> R<String> {
     let path = first_path(a, "--audio-master-check FILE")?;
-    let track = crate::audio_mastering::read_wave(path)?;
-    let report = crate::audio_mastering::measure(&track);
+    let program = crate::audio_io::read_media(path)?;
+    let track = program
+        .audio
+        .first()
+        .ok_or_else(|| format!("{}: no audio track found", path.display()))?;
+    let report = crate::audio_mastering::measure(track);
+    let track_reports: Vec<Value> = program
+        .audio
+        .iter()
+        .enumerate()
+        .map(|(idx, tr)| {
+            let r = crate::audio_mastering::measure(tr);
+            let lang = std::str::from_utf8(&tr.language).unwrap_or("und");
+            json!({
+                "index": idx,
+                "default": idx == 0,
+                "language": lang,
+                "name": tr.name,
+                "sample_rate": tr.sample_rate,
+                "channels": tr.channels,
+                "frames": tr.frames(),
+                "seconds": r.seconds,
+                "loudness": {
+                    "integrated": r.integrated,
+                    "range": r.range,
+                    "max_momentary": r.max_momentary,
+                    "max_short_term": r.max_short_term,
+                    "max_true_peak": r.max_true_peak,
+                    "sample_peak": r.sample_peak,
+                    "relative_gate": r.relative_gate,
+                },
+            })
+        })
+        .collect();
     let mut result = json!({
         "path": path.display().to_string(),
         "sample_rate": track.sample_rate,
         "channels": track.channels,
         "frames": track.frames(),
         "seconds": report.seconds,
+        "has_video": program.has_video(),
+        "audio_tracks": track_reports,
         "loudness": {
             "integrated": report.integrated,
             "range": report.range,
@@ -2369,9 +2404,15 @@ fn read_library(path: &Path) -> R<Vec<crate::content_match::StoredRecord>> {
         .collect()
 }
 
-/// The mono sound track of a wave file, mixed down to one channel.
+/// The primary sound track of any supported audio or media file, mixed down to
+/// one mono channel.
 fn read_mono_sound(path: &Path) -> R<crate::content_match::Sound> {
-    let track = crate::audio_mastering::read_wave(path)?;
+    let program = crate::audio_io::read_media(path)?;
+    let track = program
+        .audio
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("{}: no audio track found", path.display()))?;
     let channels = track.channels.max(1);
     let mut samples = Vec::with_capacity(track.samples.len() / channels);
     for block in track.samples.chunks(channels) {
@@ -4052,8 +4093,9 @@ pub fn help() -> String {
 --render-queue status   '{"id":1}'
 --render-queue cancel   '{"id":1}'
 Enter stop to end the watch console.
-Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes.
+Transport roles are caller, listener and rendezvous.
+Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -4326,6 +4368,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        // The sound settings carry the output format, bitrate, delivery
+        // loudness, peak ceiling and limiter timing; they drive loudness,
+        // mastering and routing once the user has configured them.
+        "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -4411,7 +4457,8 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             edit::operation(name, &x)
         }
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
-        | "time_remap" | "multicam_sync" => sound::operation(name, &x),
+        | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
+        | "audio_route" => sound::operation(name, &x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
@@ -4537,6 +4584,93 @@ pub(crate) fn save_capture_studio_widgets(
         }
     });
     persist_capture_studio_result(&result)
+}
+
+/// Save the audio mastering widget's target into the `audio_mastering`
+/// operation's persisted defaults, so the CLI and `--serve` operations master
+/// to the arrangement, low-frequency routing, output format and target
+/// loudness the GUI holds.
+pub(crate) fn save_audio_mastering_target(
+    target_lufs: f64,
+    arrangement: &str,
+    low_frequency: &str,
+    format: &str,
+) -> R<()> {
+    let document = serde_json::json!({
+        "target_lufs": target_lufs,
+        "arrangement": arrangement,
+        "low_frequency": low_frequency,
+        "format": format,
+    });
+    let mut settings = runtime_settings()?;
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(dir.join("studio.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    settings
+        .set_user(
+            "audio_mastering",
+            crate::settings_registry::SettingValue::Text(document.to_string()),
+        )
+        .map_err(|e| e.to_string())?;
+    save_settings_store(&settings, &dir)
+}
+
+/// Read the persisted audio mastering widget target back from `studio.json`,
+/// returning the target loudness, arrangement, low-frequency routing and
+/// output format the GUI left behind. Built-in streaming defaults when nothing
+/// was saved; an explicit failure when a saved document cannot be read.
+pub(crate) fn load_audio_mastering_target() -> R<(f64, String, String, String)> {
+    use crate::settings_registry::Origin;
+    let settings = runtime_settings()?;
+    let (value, origin) = settings
+        .get_with_origin("audio_mastering")
+        .map_err(|e| e.to_string())?;
+    if origin == Origin::BuiltInDefault {
+        let fmt = settings
+            .get_text("audio.format")
+            .unwrap_or_else(|_| "auto".to_owned());
+        return Ok((-16.0, "source".to_owned(), "drop".to_owned(), fmt));
+    }
+    let text = value
+        .as_text()
+        .ok_or_else(|| "studio.json: audio_mastering: expected text".to_owned())?;
+    let document: Value =
+        serde_json::from_str(text).map_err(|e| format!("studio.json: audio_mastering: {e}"))?;
+    let field = |name: &str| {
+        document
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("studio.json: audio_mastering: {name} is missing"))
+    };
+    let format = match document.get("format") {
+        Some(v) => v
+            .as_str()
+            .ok_or("studio.json: audio_mastering: format is not text")?
+            .to_owned(),
+        None => settings
+            .get_text("audio.format")
+            .unwrap_or_else(|_| "auto".to_owned()),
+    };
+    Ok((
+        field("target_lufs")?
+            .as_f64()
+            .ok_or("studio.json: audio_mastering: target_lufs is not a number")?,
+        field("arrangement")?
+            .as_str()
+            .ok_or("studio.json: audio_mastering: arrangement is not text")?
+            .to_owned(),
+        field("low_frequency")?
+            .as_str()
+            .ok_or("studio.json: audio_mastering: low_frequency is not text")?
+            .to_owned(),
+        format,
+    ))
 }
 
 /// Persist a full validated `SettingsRegistry` snapshot to `studio.json`

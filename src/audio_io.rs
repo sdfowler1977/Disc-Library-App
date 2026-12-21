@@ -1,0 +1,999 @@
+//! Unified pure-Rust multi-format audio and media container I/O.
+//!
+//! Reads and writes the full supported audio and container union (WAV, FLAC,
+//! ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG Vorbis, Opus, MP4, MKV, MOV,
+//! plus legacy video/audio containers via `footage::read`), preserves all
+//! audio tracks with English ordered first and default, preserves video streams
+//! intact across MP4/MKV/MOV outputs, and verifies every written output's real
+//! container and codec bytes against its requested format and extension.
+
+use std::fs;
+use std::path::Path;
+
+use disc_library::audio_codecs::{
+    aiff, alac, flac, mpeg_audio, ogg, opus, order_english_first, resample_f32, AudioFormat,
+    PcmTrack,
+};
+use disc_library::media_organizer::{probe_magic, MediaSignature};
+
+use crate::audio_mastering::{read_wave, write_wave, Soundtrack, WaveFormat};
+use crate::media_pipeline::{
+    aac::{encode_adts_aac, AacEncoder},
+    aac_lc, ac3, color,
+    compute::ComputeTopology,
+    containers,
+    h264::{strip_non_playback_sei, RealH264Encoder},
+    metadata,
+    mkv::{self, strip_hevc_non_playback_sei, MkvAudioTrack, MkvPacket, MkvVideoTrack},
+    mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Writer},
+    types::{MediaTags, MemoryPolicy},
+};
+
+/// Compressed H.264 / HEVC video stream extracted from an MP4, MOV, or MKV
+/// source so video can be carried through without re-encoding.
+#[derive(Debug, Clone)]
+pub struct CompressedVideo {
+    pub sample_fourcc: [u8; 4], // b"avc1" or b"hvc1"
+    pub config_fourcc: [u8; 4], // b"avcC" or b"hvcC"
+    pub mkv_codec_id: String,   // "V_MPEG4/ISO/AVC" or "V_MPEGH/ISO/HEVC"
+    pub config_record: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub timescale: u32,
+    pub fps: (u32, u32),
+    pub samples: Vec<Vec<u8>>,
+    pub durations: Vec<u32>,
+    pub keyframes: Vec<bool>,
+    pub composition_offsets: Vec<i32>,
+    pub pts_ms: Option<Vec<u64>>,
+}
+
+/// Decoded RGB24 video frames from a legacy container (AVI, WMV, MPEG-PS, TS,
+/// etc.) so video can be re-encoded into MP4/MKV/MOV when requested.
+#[derive(Debug, Clone)]
+pub struct DecodedVideo {
+    pub width: usize,
+    pub height: usize,
+    pub fps: (u32, u32),
+    pub frames: Vec<Vec<u8>>,
+}
+
+/// One loaded audio or audio+video program ready for processing and export.
+#[derive(Debug, Clone)]
+pub struct MediaProgram {
+    pub video_compressed: Option<CompressedVideo>,
+    pub video_decoded: Option<DecodedVideo>,
+    pub audio: Vec<Soundtrack>,
+}
+
+impl MediaProgram {
+    pub fn audio_only(audio: Vec<Soundtrack>) -> Self {
+        Self {
+            video_compressed: None,
+            video_decoded: None,
+            audio,
+        }
+    }
+
+    pub fn has_video(&self) -> bool {
+        self.video_compressed.is_some() || self.video_decoded.is_some()
+    }
+}
+
+fn pcm_to_soundtrack(tr: PcmTrack) -> Soundtrack {
+    let mut s = Soundtrack::new(tr.sample_rate, tr.channels, tr.samples);
+    s.language = tr.language;
+    s.name = tr.name;
+    s
+}
+
+fn soundtrack_to_pcm(s: &Soundtrack) -> PcmTrack {
+    PcmTrack {
+        sample_rate: s.sample_rate,
+        channels: s.channels,
+        samples: s.samples.clone(),
+        language: s.language,
+        name: clean_track_name(&s.name),
+    }
+}
+
+fn clean_track_name(name: &str) -> String {
+    let filtered: String = name.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = filtered.trim();
+    if trimmed.is_empty()
+        || mp4::is_generic_mp4_handler_name(trimmed)
+        || metadata::looks_like_provenance(trimmed)
+    {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn validate_soundtracks(tracks: &mut Vec<Soundtrack>) -> Result<(), String> {
+    if tracks.is_empty() {
+        return Err("Source carries no decodable audio tracks".into());
+    }
+    for (idx, tr) in tracks.iter_mut().enumerate() {
+        if tr.frames() == 0 || tr.channels == 0 || tr.sample_rate == 0 {
+            return Err(format!("Audio track {} is empty", idx + 1));
+        }
+        if tr.samples.iter().any(|v| !v.is_finite()) {
+            return Err(format!("Audio track {} contains nonfinite samples", idx + 1));
+        }
+        tr.name = clean_track_name(&tr.name);
+    }
+    order_english_first(
+        tracks,
+        |t| t.language,
+        |t| t.channels,
+        |t| t.name.as_str(),
+    );
+    Ok(())
+}
+
+/// Read an MP4/M4A/ALAC/MOV source, extracting compressed video (if any) for
+/// lossless passthrough and decoding every audio track.
+fn read_isobmff(path: &Path) -> Result<MediaProgram, String> {
+    let tracks = mp4::read_tracks(path)?;
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+
+    let video_compressed =
+        if let Some(v) = tracks.iter().find(|t| t.is_video() && !t.sizes.is_empty()) {
+            if matches!(v.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1") {
+                let is_hevc = matches!(v.codec.as_str(), "hvc1" | "hev1");
+                let (sample_fourcc, config_fourcc, mkv_codec_id) = if is_hevc {
+                    (*b"hvc1", *b"hvcC", "V_MPEGH/ISO/HEVC".to_owned())
+                } else {
+                    (*b"avc1", *b"avcC", "V_MPEG4/ISO/AVC".to_owned())
+                };
+                let mut samples = Vec::with_capacity(v.sizes.len());
+                for i in 0..v.sizes.len() {
+                    let raw = mp4::read_sample(&mut file, v, i)?;
+                    let cleaned = if is_hevc {
+                        strip_hevc_non_playback_sei(&raw)
+                    } else {
+                        strip_non_playback_sei(&raw)
+                    };
+                    samples.push(cleaned);
+                }
+                let durations = if v.sample_durations.len() == samples.len() {
+                    v.sample_durations.clone()
+                } else {
+                    vec![v.sample_delta.max(1); samples.len()]
+                };
+                let keyframes: Vec<bool> = if v.sync_samples.is_empty() {
+                    (0..samples.len()).map(|i| i == 0).collect()
+                } else {
+                    (0..samples.len())
+                        .map(|i| v.sync_samples.binary_search(&((i + 1) as u32)).is_ok())
+                        .collect()
+                };
+                let composition_offsets: Vec<i32> = (0..samples.len())
+                    .map(|i| v.composition_offset_frames(i))
+                    .collect();
+                let fps = if v.timescale > 0 && v.sample_delta > 0 {
+                    (v.timescale, v.sample_delta)
+                } else {
+                    (25, 1)
+                };
+                Some(CompressedVideo {
+                    sample_fourcc,
+                    config_fourcc,
+                    mkv_codec_id,
+                    config_record: v.avcc_record.clone(),
+                    width: v.width,
+                    height: v.height,
+                    timescale: v.timescale.max(1),
+                    fps,
+                    samples,
+                    durations,
+                    keyframes,
+                    composition_offsets,
+                    pts_ms: None,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    let mut sound_tracks: Vec<&mp4::Mp4Track> =
+        tracks.iter().filter(|t| &t.handler == b"soun").collect();
+    order_english_first(
+        &mut sound_tracks,
+        |t| t.language,
+        |t| usize::from(t.channels),
+        |t| t.name.as_str(),
+    );
+
+    let mut audio = Vec::with_capacity(sound_tracks.len());
+    for track in sound_tracks {
+        let mut sound = if track.is_ac3 {
+            let mut raw = Vec::new();
+            for i in 0..track.sizes.len() {
+                raw.extend(mp4::read_sample(&mut file, track, i)?);
+            }
+            crate::footage::pcm_from_ac3(&raw)?
+        } else if matches!(track.codec.as_str(), ".mp2" | ".mp3") {
+            let raw = crate::footage::read_mp4_track_contiguous(&mut file, track)?;
+            crate::footage::pcm_from_mp2(&raw)?
+        } else if track.codec == "mp4a" {
+            let (rate, channels) = aac_lc::validate_aac_lc_config(track.aac_config())?;
+            let ch = if channels > 0 {
+                usize::from(channels)
+            } else {
+                usize::from(track.channels.max(1))
+            };
+            let mut pkts = Vec::with_capacity(track.sizes.len());
+            for i in 0..track.sizes.len() {
+                pkts.push(mp4::read_sample(&mut file, track, i)?);
+            }
+            let pcm = aac_lc::decode_audio_with_rate(&pkts, ch, rate)?;
+            Soundtrack::new(rate, ch, pcm)
+        } else if track.codec == "alac" {
+            let mut pkts = Vec::with_capacity(track.sizes.len());
+            for i in 0..track.sizes.len() {
+                pkts.push(mp4::read_sample(&mut file, track, i)?);
+            }
+            pcm_to_soundtrack(alac::decode_alac_packets(&track.alac_cookie, &pkts)?)
+        } else if matches!(
+            track.codec.as_str(),
+            "sowt" | "twos" | "fl32" | "in24" | "in32" | "lpcm"
+        ) {
+            let raw = crate::footage::read_mp4_track_contiguous(&mut file, track)?;
+            let ch = usize::from(track.channels.max(1));
+            let rate = track.sample_rate.max(1);
+            let pcm: Vec<f32> = match track.codec.as_str() {
+                "sowt" => raw
+                    .chunks_exact(2)
+                    .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
+                    .collect(),
+                "twos" | "lpcm" => raw
+                    .chunks_exact(2)
+                    .map(|c| f32::from(i16::from_be_bytes([c[0], c[1]])) / 32768.0)
+                    .collect(),
+                "in24" => raw
+                    .chunks_exact(3)
+                    .map(|c| {
+                        let v = ((i32::from(c[0]) << 24)
+                            | (i32::from(c[1]) << 16)
+                            | (i32::from(c[2]) << 8))
+                            >> 8;
+                        (f64::from(v) / 8_388_608.0) as f32
+                    })
+                    .collect(),
+                "in32" => raw
+                    .chunks_exact(4)
+                    .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
+                    .collect(),
+                _ => raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+            };
+            Soundtrack::new(rate, ch, pcm)
+        } else {
+            return Err(format!("Unsupported MP4 audio codec {}", track.codec));
+        };
+        sound.language = track.language;
+        if !track.name.is_empty() && !metadata::looks_like_provenance(&track.name) {
+            sound.name = track.name.clone();
+        }
+        audio.push(sound);
+    }
+
+    validate_soundtracks(&mut audio)?;
+    Ok(MediaProgram {
+        video_compressed,
+        video_decoded: None,
+        audio,
+    })
+}
+
+/// Read a Matroska source, extracting compressed video (if present) without
+/// re-encoding and decoding every audio track.
+fn read_mkv(path: &Path) -> Result<MediaProgram, String> {
+    let mkv_vid = mkv::extract_mkv_video(path)?;
+    let video_compressed = mkv_vid.map(|v| {
+        let (sample_fourcc, config_fourcc) = if v.codec_id == "V_MPEGH/ISO/HEVC" {
+            (*b"hvc1", *b"hvcC")
+        } else {
+            (*b"avc1", *b"avcC")
+        };
+        let samples: Vec<Vec<u8>> = v.packets.iter().map(|p| p.data.clone()).collect();
+        let durations: Vec<u32> = v
+            .packets
+            .iter()
+            .map(|p| p.duration_ms.max(1).min(u64::from(u32::MAX)) as u32)
+            .collect();
+        let keyframes: Vec<bool> = v.packets.iter().map(|p| p.keyframe).collect();
+        let pts_list: Vec<u64> = v.packets.iter().map(|p| p.timestamp_ms).collect();
+        let step_ms = v
+            .packets
+            .first()
+            .map(|p| p.duration_ms.max(1))
+            .unwrap_or(40) as i64;
+        let mut dts_ms = 0i64;
+        let mut composition_offsets = Vec::with_capacity(samples.len());
+        for p in &v.packets {
+            let delta_frames = ((p.timestamp_ms as i64 - dts_ms) + if p.timestamp_ms as i64 >= dts_ms {
+                step_ms / 2
+            } else {
+                -(step_ms / 2)
+            }) / step_ms;
+            composition_offsets.push(delta_frames as i32);
+            dts_ms += p.duration_ms.max(1) as i64;
+        }
+        CompressedVideo {
+            sample_fourcc,
+            config_fourcc,
+            mkv_codec_id: v.codec_id,
+            config_record: v.codec_private,
+            width: v.width,
+            height: v.height,
+            timescale: 1000,
+            fps: v.fps,
+            samples,
+            durations,
+            keyframes,
+            composition_offsets,
+            pts_ms: Some(pts_list),
+        }
+    });
+
+    let mut audio = crate::legacy_footage::read_matroska_audio_only(path)?;
+    for tr in &mut audio {
+        if metadata::looks_like_provenance(&tr.name) {
+            tr.name.clear();
+        }
+    }
+    validate_soundtracks(&mut audio)?;
+    Ok(MediaProgram {
+        video_compressed,
+        video_decoded: None,
+        audio,
+    })
+}
+
+/// Read any supported audio or container file into a `MediaProgram` with all
+/// audio tracks ordered English-first and video preserved when present.
+pub fn read_media(path: &Path) -> Result<MediaProgram, String> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() < 4 {
+        return Err(format!("{}: file is empty or truncated", path.display()));
+    }
+
+    // 1. WAV (RIFF....WAVE)
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        let mut audio = vec![read_wave(path)?];
+        validate_soundtracks(&mut audio)?;
+        return Ok(MediaProgram::audio_only(audio));
+    }
+
+    // 2. AIFF / AIFF-C (FORM....AIFF / AIFC)
+    if bytes.len() >= 12
+        && &bytes[..4] == b"FORM"
+        && (&bytes[8..12] == b"AIFF" || &bytes[8..12] == b"AIFC")
+    {
+        let mut audio = vec![pcm_to_soundtrack(aiff::decode_aiff(&bytes)?)];
+        validate_soundtracks(&mut audio)?;
+        return Ok(MediaProgram::audio_only(audio));
+    }
+
+    // 3. FLAC (fLaC)
+    if &bytes[..4] == b"fLaC" {
+        let mut audio = vec![pcm_to_soundtrack(flac::decode_flac(&bytes)?)];
+        validate_soundtracks(&mut audio)?;
+        return Ok(MediaProgram::audio_only(audio));
+    }
+
+    // 4. Ogg (Vorbis, Opus, Ogg FLAC — multi-track supported)
+    if &bytes[..4] == b"OggS" {
+        let mut audio: Vec<Soundtrack> = ogg::decode_ogg(&bytes)?
+            .into_iter()
+            .map(pcm_to_soundtrack)
+            .collect();
+        validate_soundtracks(&mut audio)?;
+        return Ok(MediaProgram::audio_only(audio));
+    }
+
+    // 5. ISO Base Media / QuickTime (MP4, M4A, M4B, M4V, ALAC, MOV — with or without leading ftyp)
+    if bytes.len() >= 12
+        && (&bytes[4..8] == b"ftyp"
+            || (matches!(
+                &bytes[4..8],
+                b"moov" | b"mdat" | b"wide" | b"free" | b"skip"
+            ) && mp4::read_tracks(path).is_ok()))
+    {
+        return read_isobmff(path);
+    }
+
+    // 6. Matroska (MKV / MKA)
+    if bytes[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return read_mkv(path);
+    }
+
+    // 7. AC-3 elementary stream (0x0B77)
+    if bytes.len() >= 7 && bytes[0] == 0x0B && bytes[1] == 0x77 {
+        let mut audio = vec![crate::footage::pcm_from_ac3(&bytes)?];
+        validate_soundtracks(&mut audio)?;
+        return Ok(MediaProgram::audio_only(audio));
+    }
+
+    // 8. ID3v2-prefixed ADTS AAC or MPEG Audio Layer I / II / III
+    if bytes.starts_with(b"ID3") {
+        let off = crate::footage::skip_id3v2_prefix(&bytes);
+        if bytes.len() >= off + 7
+            && bytes[off] == 0xFF
+            && (bytes[off + 1] & 0xF0) == 0xF0
+            && (bytes[off + 1] & 0x06) == 0
+        {
+            let mut audio = vec![crate::footage::decode_adts(&bytes)?];
+            validate_soundtracks(&mut audio)?;
+            return Ok(MediaProgram::audio_only(audio));
+        }
+        let mut audio = vec![crate::footage::pcm_from_mp2(&bytes)?];
+        validate_soundtracks(&mut audio)?;
+        return Ok(MediaProgram::audio_only(audio));
+    }
+
+    // 9. Raw ADTS AAC (0xFFFx with layer bits == 0)
+    if bytes.len() >= 7
+        && bytes[0] == 0xFF
+        && (bytes[1] & 0xF0) == 0xF0
+        && (bytes[1] & 0x06) == 0
+    {
+        let mut audio = vec![crate::footage::decode_adts(&bytes)?];
+        validate_soundtracks(&mut audio)?;
+        return Ok(MediaProgram::audio_only(audio));
+    }
+
+    // 10. Raw MPEG Audio Layer I / II / III (MPEG sync with layer != 0)
+    if bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0 && (bytes[1] & 0x06) != 0 {
+        let mut audio = vec![crate::footage::pcm_from_mp2(&bytes)?];
+        validate_soundtracks(&mut audio)?;
+        return Ok(MediaProgram::audio_only(audio));
+    }
+
+    // 11. Legacy video/audio containers (AVI, WMV/ASF, MPEG-PS/VOB, MPEG-TS, FLV, Bink, Smacker, DV, etc.)
+    let clip = crate::footage::read(path)?;
+    let video_decoded = if !clip.frames.is_empty() && clip.width > 0 && clip.height > 0 {
+        Some(DecodedVideo {
+            width: clip.width,
+            height: clip.height,
+            fps: clip.fps,
+            frames: clip.frames,
+        })
+    } else {
+        None
+    };
+    let mut audio = clip.audio;
+    validate_soundtracks(&mut audio)?;
+    Ok(MediaProgram {
+        video_compressed: None,
+        video_decoded,
+        audio,
+    })
+}
+
+/// Encode decoded RGB24 frames into a `CompressedVideo` (H.264 AVCC) for
+/// muxing into MP4, MOV, or MKV.
+fn encode_decoded_video(vid: &DecodedVideo) -> Result<CompressedVideo, String> {
+    let fps_f = (f64::from(vid.fps.0.max(1)) / f64::from(vid.fps.1.max(1)))
+        .round()
+        .clamp(1.0, 120.0) as u32;
+    let mut encoder = RealH264Encoder::new(vid.width, vid.height, fps_f, 4000);
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut samples = Vec::with_capacity(vid.frames.len());
+    let mut keyframes = Vec::with_capacity(vid.frames.len());
+    for (idx, rgb) in vid.frames.iter().enumerate() {
+        let (y, u, v) = color::rgb24_to_yuv420p(rgb, vid.width, vid.height)?;
+        let time_us = (idx as u64).saturating_mul(1_000_000) / u64::from(fps_f.max(1));
+        let (encoded, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, time_us, idx == 0);
+        samples.push(encoded.avcc_sample);
+        keyframes.push(encoded.keyframe);
+    }
+    let timescale = fps_f.saturating_mul(1000);
+    let durations = vec![1000u32; samples.len()];
+    let composition_offsets = vec![0i32; samples.len()];
+    Ok(CompressedVideo {
+        sample_fourcc: *b"avc1",
+        config_fourcc: *b"avcC",
+        mkv_codec_id: "V_MPEG4/ISO/AVC".to_owned(),
+        config_record: encoder.avcc_record(),
+        width: vid.width as u32,
+        height: vid.height as u32,
+        timescale,
+        fps: (fps_f, 1),
+        samples,
+        durations,
+        keyframes,
+        composition_offsets,
+        pts_ms: None,
+    })
+}
+
+fn write_isobmff(
+    path: &Path,
+    brand: Mp4Brand,
+    prefer_alac: bool,
+    video: Option<&CompressedVideo>,
+    tracks: &[Soundtrack],
+    bitrate_kbps: u32,
+) -> Result<(), String> {
+    let (w, h, fps_int) = match video {
+        Some(v) => {
+            let f = (f64::from(v.fps.0.max(1)) / f64::from(v.fps.1.max(1)))
+                .round()
+                .clamp(1.0, 240.0) as u32;
+            (v.width.max(2), v.height.max(2), f)
+        }
+        None => (0, 0, 1),
+    };
+    let mut writer = Mp4Writer::create(path, w, h, fps_int, &MediaTags::default(), &[])?;
+    writer.set_brand(brand);
+
+    if let Some(v) = video {
+        writer.set_video_codec(v.sample_fourcc, v.config_fourcc, v.config_record.clone());
+        let avg_delta = v.durations.first().copied().unwrap_or(1000).max(1);
+        let _ = writer.set_picture_rate(v.timescale.max(1), avg_delta);
+        for (i, sample) in v.samples.iter().enumerate() {
+            let kf = v.keyframes.get(i).copied().unwrap_or(i == 0);
+            let cto = v.composition_offsets.get(i).copied().unwrap_or(0);
+            writer.write_video_sample_at(sample, kf, cto)?;
+        }
+        if !v.durations.is_empty() {
+            writer.set_video_durations(&v.durations)?;
+        }
+    }
+
+    for tr in tracks {
+        let track_name = clean_track_name(&tr.name);
+        let use_alac = prefer_alac || !matches!(tr.channels, 1 | 2 | 3 | 4 | 5 | 6 | 8);
+        if use_alac {
+            let pcm = soundtrack_to_pcm(tr);
+            let (cookie, packets) = alac::encode_alac_packets(&pcm)?;
+            let idx = writer.add_audio(AudioTrackSpec::alac(
+                &track_name,
+                tr.language,
+                tr.sample_rate,
+                tr.channels as u16,
+                cookie,
+            ));
+            for (pkt, frame_samples) in packets {
+                writer.write_audio_sample_with_duration(idx, &pkt, frame_samples.max(1))?;
+            }
+        } else {
+            let rate = AacEncoder::nearest_sample_rate(tr.sample_rate);
+            let pcm = if rate != tr.sample_rate {
+                resample_f32(&tr.samples, tr.channels, tr.sample_rate, rate)
+            } else {
+                tr.samples.clone()
+            };
+            let br = if bitrate_kbps == 0 {
+                (tr.channels as u32 * 96).max(128)
+            } else {
+                bitrate_kbps
+            };
+            let enc = AacEncoder::new(rate, tr.channels as u16, br);
+            let asc = enc.audio_specific_config();
+            let idx = writer.add_audio(AudioTrackSpec::aac(
+                &track_name,
+                tr.language,
+                rate,
+                tr.channels as u16,
+                asc,
+            ));
+            writer.set_audio_frame_samples(idx, 1024);
+            for frame in enc.encode_pcm_f32(&pcm, 0) {
+                writer.write_audio_sample(idx, &frame.data)?;
+            }
+        }
+    }
+
+    writer.finish()
+}
+
+fn write_matroska(
+    path: &Path,
+    video: Option<&CompressedVideo>,
+    tracks: &[Soundtrack],
+) -> Result<(), String> {
+    let mkv_video = video.map(|v| {
+        let mut ts_ticks = 0u64;
+        let ts_scale = u64::from(v.timescale.max(1));
+        let min_cto = v
+            .composition_offsets
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(0)
+            .min(0);
+        let cto_shift = i64::from(-min_cto);
+        let mut packets = Vec::with_capacity(v.samples.len());
+        for (i, data) in v.samples.iter().enumerate() {
+            let dur_ticks = u64::from(v.durations.get(i).copied().unwrap_or(1000).max(1));
+            let ts_ms = if let Some(pts_list) = v.pts_ms.as_ref().and_then(|l| l.get(i)).copied() {
+                pts_list
+            } else {
+                let cto_frames = i64::from(v.composition_offsets.get(i).copied().unwrap_or(0))
+                    + cto_shift;
+                let pts_ticks = (ts_ticks as i128
+                    + i128::from(cto_frames) * i128::from(dur_ticks))
+                .max(0) as u64;
+                (pts_ticks.saturating_mul(1000)) / ts_scale
+            };
+            let dur_ms = ((dur_ticks.saturating_mul(1000)) / ts_scale).max(1);
+            ts_ticks = ts_ticks.saturating_add(dur_ticks);
+            packets.push(MkvPacket {
+                timestamp_ms: ts_ms,
+                duration_ms: dur_ms,
+                keyframe: v.keyframes.get(i).copied().unwrap_or(i == 0),
+                data: data.clone(),
+            });
+        }
+        MkvVideoTrack {
+            codec_id: v.mkv_codec_id.clone(),
+            codec_private: v.config_record.clone(),
+            width: v.width,
+            height: v.height,
+            fps: v.fps,
+            packets,
+        }
+    });
+
+    let mut mkv_audio = Vec::with_capacity(tracks.len());
+    for (idx, tr) in tracks.iter().enumerate() {
+        let pcm = soundtrack_to_pcm(tr);
+        let (codec_private, frames) = flac::encode_flac_packets(&pcm)?;
+        let rate = u64::from(tr.sample_rate.max(1));
+        let mut sample_pos = 0u64;
+        let mut packets = Vec::with_capacity(frames.len());
+        for (frame_bytes, frame_samples) in frames {
+            let ts_ms = (sample_pos.saturating_mul(1000)) / rate;
+            let dur_ms = ((u64::from(frame_samples).saturating_mul(1000)) / rate).max(1);
+            sample_pos = sample_pos.saturating_add(u64::from(frame_samples));
+            packets.push(MkvPacket {
+                timestamp_ms: ts_ms,
+                duration_ms: dur_ms,
+                keyframe: true,
+                data: frame_bytes,
+            });
+        }
+        mkv_audio.push(MkvAudioTrack {
+            codec_id: "A_FLAC".to_owned(),
+            codec_private,
+            sample_rate: tr.sample_rate,
+            channels: tr.channels,
+            bit_depth: 24,
+            language: tr.language,
+            name: clean_track_name(&tr.name),
+            default_track: idx == 0,
+            codec_delay_ns: 0,
+            packets,
+        });
+    }
+
+    mkv::write_mkv(path, mkv_video.as_ref(), &mkv_audio)
+}
+
+/// Strictly verify that the written file on disk carries the genuine container
+/// and codec bytes promised by `format`, refusing any disguised or corrupt
+/// output (R5 anti-spoofing).
+pub fn verify_output_file(
+    path: &Path,
+    format: AudioFormat,
+    expect_video: bool,
+) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|e| format!("Verification cannot read output: {e}"))?;
+    if bytes.is_empty() {
+        return Err("Output verification failed: file is empty".into());
+    }
+    let sig = probe_magic(&bytes);
+    match format {
+        AudioFormat::Wav => {
+            if sig != Some(MediaSignature::Wave) {
+                return Err(format!(
+                    "WAV output verification failed: detected signature {sig:?}"
+                ));
+            }
+            let decoded = read_wave(path)?;
+            if decoded.frames() == 0 {
+                return Err("WAV output verification failed: zero audio frames".into());
+            }
+        }
+        AudioFormat::Aiff | AudioFormat::Aifc => {
+            if sig != Some(MediaSignature::Aiff) {
+                return Err(format!(
+                    "AIFF output verification failed: detected signature {sig:?}"
+                ));
+            }
+            aiff::verify_aiff(&bytes, matches!(format, AudioFormat::Aifc))?;
+        }
+        AudioFormat::Flac => {
+            if sig != Some(MediaSignature::Flac) {
+                return Err(format!(
+                    "FLAC output verification failed: detected signature {sig:?}"
+                ));
+            }
+            flac::verify_flac(&bytes)?;
+        }
+        AudioFormat::Alac => {
+            if sig != Some(MediaSignature::IsoBaseMedia) {
+                return Err(format!(
+                    "ALAC output verification failed: detected signature {sig:?}"
+                ));
+            }
+            let tracks = mp4::read_tracks(path)?;
+            let audio_tracks: Vec<_> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
+            if audio_tracks.is_empty() || audio_tracks.iter().any(|t| t.codec != "alac") {
+                return Err("ALAC output verification failed: missing ALAC sample entry".into());
+            }
+            let receipt = crate::output_audit::audit_file(path)?;
+            if !receipt.clean {
+                return Err(format!(
+                    "ALAC container audit failed: {}",
+                    receipt.findings.join("; ")
+                ));
+            }
+        }
+        AudioFormat::M4a => {
+            if sig != Some(MediaSignature::IsoBaseMedia) {
+                return Err(format!(
+                    "M4A output verification failed: detected signature {sig:?}"
+                ));
+            }
+            let tracks = mp4::read_tracks(path)?;
+            if !tracks.iter().any(|t| &t.handler == b"soun") {
+                return Err("M4A output verification failed: missing audio track".into());
+            }
+            let receipt = crate::output_audit::audit_file(path)?;
+            if !receipt.clean {
+                return Err(format!(
+                    "M4A container audit failed: {}",
+                    receipt.findings.join("; ")
+                ));
+            }
+        }
+        AudioFormat::Mp3 => {
+            if sig != Some(MediaSignature::Mp3) {
+                return Err(format!(
+                    "MP3 output verification failed: detected signature {sig:?}"
+                ));
+            }
+            mpeg_audio::verify_mpeg_audio(&bytes, 3)?;
+        }
+        AudioFormat::Mp2 => {
+            mpeg_audio::verify_mpeg_audio(&bytes, 2)?;
+        }
+        AudioFormat::Aac => {
+            if sig != Some(MediaSignature::AacAdts) {
+                return Err(format!(
+                    "AAC output verification failed: detected signature {sig:?}"
+                ));
+            }
+            let decoded = crate::footage::decode_adts(&bytes)?;
+            if decoded.frames() == 0 {
+                return Err("AAC output verification failed: zero decoded frames".into());
+            }
+        }
+        AudioFormat::Ac3 => {
+            let check = ac3::validate_stream(&bytes)?;
+            if check.frames == 0 || check.crc_errors != 0 {
+                return Err(
+                    "AC-3 output verification failed: invalid syncframes or CRC error".into(),
+                );
+            }
+        }
+        AudioFormat::Ogg => {
+            if sig != Some(MediaSignature::Ogg) {
+                return Err(format!(
+                    "OGG output verification failed: detected signature {sig:?}"
+                ));
+            }
+            ogg::verify_ogg_vorbis(&bytes)?;
+        }
+        AudioFormat::Opus => {
+            if sig != Some(MediaSignature::Ogg) {
+                return Err(format!(
+                    "Opus output verification failed: detected signature {sig:?}"
+                ));
+            }
+            opus::verify_ogg_opus(&bytes)?;
+        }
+        AudioFormat::Mp4 => {
+            if sig != Some(MediaSignature::IsoBaseMedia) {
+                return Err(format!(
+                    "MP4 output verification failed: detected signature {sig:?}"
+                ));
+            }
+            let tracks = mp4::read_tracks(path)?;
+            if !tracks.iter().any(|t| &t.handler == b"soun") {
+                return Err("MP4 output verification failed: missing audio track".into());
+            }
+            if expect_video && !tracks.iter().any(|t| t.is_video()) {
+                return Err(
+                    "MP4 output verification failed: source video track was not preserved".into(),
+                );
+            }
+            let receipt = crate::output_audit::audit_file(path)?;
+            if !receipt.clean {
+                return Err(format!(
+                    "MP4 container audit failed: {}",
+                    receipt.findings.join("; ")
+                ));
+            }
+        }
+        AudioFormat::Mov => {
+            if sig != Some(MediaSignature::QuickTime) {
+                return Err(format!(
+                    "MOV output verification failed: detected signature {sig:?}"
+                ));
+            }
+            let tracks = mp4::read_tracks(path)?;
+            if !tracks.iter().any(|t| &t.handler == b"soun") {
+                return Err("MOV output verification failed: missing audio track".into());
+            }
+            if expect_video && !tracks.iter().any(|t| t.is_video()) {
+                return Err(
+                    "MOV output verification failed: source video track was not preserved".into(),
+                );
+            }
+            let receipt = crate::output_audit::audit_file(path)?;
+            if !receipt.clean {
+                return Err(format!(
+                    "MOV container audit failed: {}",
+                    receipt.findings.join("; ")
+                ));
+            }
+        }
+        AudioFormat::Mkv => {
+            if sig != Some(MediaSignature::Matroska) {
+                return Err(format!(
+                    "MKV output verification failed: detected signature {sig:?}"
+                ));
+            }
+            let info = containers::probe_matroska(path)?;
+            if info.audio == 0 {
+                return Err("MKV output verification failed: missing audio track".into());
+            }
+            if expect_video && info.video == 0 {
+                return Err(
+                    "MKV output verification failed: source video track was not preserved".into(),
+                );
+            }
+            let receipt = crate::output_audit::audit_file(path)?;
+            if !receipt.clean {
+                return Err(format!(
+                    "MKV container audit failed: {}",
+                    receipt.findings.join("; ")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write a `MediaProgram` to `path` in the requested format (validated against
+/// `path`'s extension), preserving all tracks (English first and default) and
+/// video streams where the container supports them, then verifying the written
+/// bytes on disk before returning `Ok`.
+pub fn write_media(
+    path: &Path,
+    program: &MediaProgram,
+    format_opt: Option<&str>,
+    bitrate_kbps: u32,
+) -> Result<AudioFormat, String> {
+    let fmt = AudioFormat::resolve_output(path, format_opt)?;
+    let mut tracks = program.audio.clone();
+    validate_soundtracks(&mut tracks)?;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot create output directory: {e}"))?;
+        }
+    }
+
+    let encoded_video: Option<CompressedVideo> = if fmt.supports_video() {
+        if let Some(ref cv) = program.video_compressed {
+            Some(cv.clone())
+        } else if let Some(ref dv) = program.video_decoded {
+            Some(encode_decoded_video(dv)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let expect_video = encoded_video.is_some();
+
+    let primary = &tracks[0];
+    let write_res: Result<(), String> = match fmt {
+        AudioFormat::Wav => write_wave(path, primary, WaveFormat::Float32),
+        AudioFormat::Aiff => {
+            let bytes = aiff::encode_aiff(&soundtrack_to_pcm(primary), false)?;
+            fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        AudioFormat::Aifc => {
+            let bytes = aiff::encode_aiff(&soundtrack_to_pcm(primary), true)?;
+            fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        AudioFormat::Flac => {
+            let bytes = flac::encode_flac(&soundtrack_to_pcm(primary))?;
+            fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        AudioFormat::Alac => {
+            write_isobmff(path, Mp4Brand::M4a, true, None, &tracks, bitrate_kbps)
+        }
+        AudioFormat::M4a => {
+            write_isobmff(path, Mp4Brand::M4a, false, None, &tracks, bitrate_kbps)
+        }
+        AudioFormat::Mp3 => {
+            let bytes = mpeg_audio::encode_mp3(&soundtrack_to_pcm(primary), bitrate_kbps)?;
+            fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        AudioFormat::Mp2 => {
+            let bytes = mpeg_audio::encode_mp2(&soundtrack_to_pcm(primary), bitrate_kbps)?;
+            fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        AudioFormat::Aac => {
+            let bytes = encode_adts_aac(
+                &primary.samples,
+                primary.channels,
+                primary.sample_rate,
+                bitrate_kbps,
+            )?;
+            fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        AudioFormat::Ac3 => {
+            let bytes = ac3::encode_pcm(
+                &primary.samples,
+                primary.channels,
+                primary.sample_rate,
+                bitrate_kbps,
+            )?;
+            fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        AudioFormat::Ogg => {
+            let pcm_tracks: Vec<PcmTrack> = tracks.iter().map(soundtrack_to_pcm).collect();
+            let bytes = ogg::encode_ogg_vorbis(&pcm_tracks, bitrate_kbps)?;
+            fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        AudioFormat::Opus => {
+            let pcm_tracks: Vec<PcmTrack> = tracks.iter().map(soundtrack_to_pcm).collect();
+            let bytes = opus::encode_ogg_opus(&pcm_tracks, bitrate_kbps)?;
+            fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+        }
+        AudioFormat::Mp4 => write_isobmff(
+            path,
+            Mp4Brand::Isom,
+            false,
+            encoded_video.as_ref(),
+            &tracks,
+            bitrate_kbps,
+        ),
+        AudioFormat::Mov => write_isobmff(
+            path,
+            Mp4Brand::QuickTime,
+            true,
+            encoded_video.as_ref(),
+            &tracks,
+            bitrate_kbps,
+        ),
+        AudioFormat::Mkv => write_matroska(path, encoded_video.as_ref(), &tracks),
+    };
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    if let Err(err) = verify_output_file(path, fmt, expect_video) {
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(fmt)
+}

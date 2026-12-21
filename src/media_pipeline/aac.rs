@@ -106,8 +106,7 @@ impl AacEncoder {
 
     pub fn with_config(cfg: AacEncoderConfig) -> Self {
         let ch = match cfg.channels {
-            1 => 1,
-            6 => 6,
+            1 | 2 | 3 | 4 | 5 | 6 | 8 => cfg.channels,
             _ => 2,
         };
         Self {
@@ -119,25 +118,73 @@ impl AacEncoder {
         }
     }
 
-    /// 2-byte ISO 14496-3 AudioSpecificConfig (AAC-LC, mono/stereo/5.1).
-    pub fn audio_specific_config(&self) -> [u8; 2] {
-        let audio_object_type: u16 = 2; // AAC-LC
-        let freq_index: u16 = match self.sample_rate {
+    /// ISO/IEC 14496-3 sampling frequency index (0..=12).
+    pub fn freq_index(sample_rate: u32) -> u16 {
+        match sample_rate {
             96_000 => 0,
             88_200 => 1,
             64_000 => 2,
             48_000 => 3,
             44_100 => 4,
             32_000 => 5,
+            24_000 => 6,
+            22_050 => 7,
+            16_000 => 8,
+            12_000 => 9,
+            11_025 => 10,
+            8_000 => 11,
+            7_350 => 12,
             _ => 3,
-        };
-        let chan_cfg: u16 = match self.channels {
+        }
+    }
+
+    /// Nearest standard AAC sample rate supported by ISO/IEC 14496-3 ADTS / AudioSpecificConfig.
+    pub fn nearest_sample_rate(sample_rate: u32) -> u32 {
+        const RATES: [u32; 12] = [
+            96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000,
+            11_025, 8_000,
+        ];
+        RATES
+            .into_iter()
+            .min_by_key(|&r| r.abs_diff(sample_rate))
+            .unwrap_or(48_000)
+    }
+
+    /// ISO/IEC 14496-3 channel configuration code (1..=7).
+    pub fn chan_config(channels: u16) -> u16 {
+        match channels {
             1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => 4,
+            5 => 5,
             6 => 6,
+            8 => 7,
             _ => 2,
-        };
+        }
+    }
+
+    /// 2-byte ISO 14496-3 AudioSpecificConfig (AAC-LC, 1..=6 or 8 channels).
+    pub fn audio_specific_config(&self) -> [u8; 2] {
+        let audio_object_type: u16 = 2; // AAC-LC
+        let freq_index = Self::freq_index(self.sample_rate);
+        let chan_cfg = Self::chan_config(self.channels);
         let word = (audio_object_type << 11) | (freq_index << 7) | (chan_cfg << 3);
         word.to_be_bytes()
+    }
+
+    /// Encode interleaved `f32` PCM (`[-1.0, 1.0]`) into AAC-LC access units,
+    /// padding the final block plus one 1024-sample overlap flush frame so
+    /// every input sample is recovered on decode.
+    pub fn encode_pcm_f32(&self, samples: &[f32], start_pts_us: u64) -> Vec<EncodedAudioFrame> {
+        let ch = usize::from(self.channels);
+        let src_frames = samples.len() / ch;
+        let padded_frames = (src_frames + 1024).div_ceil(1024) * 1024;
+        let mut i16_buf = vec![0i16; padded_frames * ch];
+        for (dst, &s) in i16_buf.iter_mut().zip(samples.iter()) {
+            *dst = (f64::from(s.clamp(-1.0, 1.0)) * 32767.0).round() as i16;
+        }
+        self.encode_pcm(&i16_buf, start_pts_us)
     }
 
     /// Encode interleaved PCM samples (chunks of 1024 samples/channel) into real AAC-LC frames.
@@ -209,6 +256,62 @@ impl AacPcmStream {
         self.pending.resize(stride, 0);
         self.push(&[])
     }
+}
+
+/// Encode interleaved `f32` PCM (`[-1.0, 1.0]`) into a standalone ISO/IEC 14496-3
+/// ADTS AAC-LC bitstream (`.aac`) with 7-byte ADTS frame headers.
+pub fn encode_adts_aac(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    bitrate_kbps: u32,
+) -> Result<Vec<u8>, String> {
+    if samples.is_empty() || channels == 0 {
+        return Err("AAC track has no audio samples".into());
+    }
+    if !matches!(channels, 1 | 2 | 3 | 4 | 5 | 6 | 8) {
+        return Err(format!(
+            "AAC-LC supports 1, 2, 3, 4, 5, 6, or 8 channels, got {channels}"
+        ));
+    }
+    let rate = AacEncoder::nearest_sample_rate(sample_rate);
+    let resampled = if rate != sample_rate {
+        disc_library::audio_codecs::resample_f32(samples, channels, sample_rate, rate)
+    } else {
+        samples.to_vec()
+    };
+    let br = if bitrate_kbps == 0 {
+        (channels as u32) * 96
+    } else {
+        bitrate_kbps
+    };
+    let enc = AacEncoder::new(rate, channels as u16, br);
+    let frames = enc.encode_pcm_f32(&resampled, 0);
+    if frames.is_empty() {
+        return Err("AAC encoder produced zero frames".into());
+    }
+    let freq_idx = AacEncoder::freq_index(rate) as u8;
+    let chan_cfg = AacEncoder::chan_config(channels as u16) as u8;
+    let profile: u8 = 1; // AAC-LC (object type 2 - 1)
+    let mut out = Vec::with_capacity(frames.iter().map(|f| f.data.len() + 7).sum());
+    for frame in frames {
+        let total_len = frame.data.len() + 7;
+        if total_len > 0x1FFF {
+            return Err("AAC ADTS frame exceeds 13-bit length limit".into());
+        }
+        let header = [
+            0xFF,
+            0xF1, // MPEG-4, layer 0, no CRC
+            (profile << 6) | ((freq_idx & 0x0F) << 2) | ((chan_cfg >> 2) & 0x01),
+            ((chan_cfg & 0x03) << 6) | (((total_len >> 11) & 0x03) as u8),
+            ((total_len >> 3) & 0xFF) as u8,
+            (((total_len & 0x07) << 5) as u8) | 0x1F,
+            0xFC, // buffer fullness 0x7FF, 0 extra raw data blocks
+        ];
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&frame.data);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -11,12 +11,16 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::profile::Colour;
-use super::source::{AUDIO_AAC, AUDIO_AC3, AUDIO_MP2, Info, VIDEO_H264, VIDEO_MPEG2};
+use super::source::{
+    AUDIO_AAC, AUDIO_AC3, AUDIO_ALAC, AUDIO_FLAC, AUDIO_MP2, AUDIO_MP3, AUDIO_OPUS, AUDIO_PCM,
+    AUDIO_VORBIS, Info, VIDEO_H264, VIDEO_HEVC, VIDEO_MPEG2,
+};
 
 type R<T> = Result<T, String>;
 
 /// The Matroska file name of the video codec of a track.
 const MKV_VIDEO_H264: &[u8] = b"V_MPEG4/ISO/AVC";
+const MKV_VIDEO_HEVC: &[u8] = b"V_MPEGH/ISO/HEVC";
 const MKV_VIDEO_MPEG2: &[u8] = b"V_MPEG2";
 
 /// A file that is read a piece at a time.
@@ -570,6 +574,8 @@ fn read_matroska_track(
             tracks.height = height;
             tracks.video = if codec.starts_with(MKV_VIDEO_H264) {
                 VIDEO_H264
+            } else if codec.starts_with(MKV_VIDEO_HEVC) {
+                VIDEO_HEVC
             } else if codec.starts_with(MKV_VIDEO_MPEG2) {
                 VIDEO_MPEG2
             } else {
@@ -577,18 +583,31 @@ fn read_matroska_track(
             };
         }
         2 => {
-            tracks.audio = if codec == b"A_AC3" {
+            let trimmed = codec.strip_suffix(b"\0").unwrap_or(codec.as_slice());
+            let detected = if trimmed == b"A_AC3" {
                 AUDIO_AC3
-            } else if codec == b"A_AAC"
-                || codec == b"A_AAC/MPEG4/LC"
-                || codec == b"A_AAC/MPEG2/LC"
-            {
+            } else if trimmed == b"A_AAC" || trimmed.starts_with(b"A_AAC/") {
                 AUDIO_AAC
-            } else if codec == b"A_MPEG/L2" || codec == b"A_MPEG/L1" {
+            } else if trimmed == b"A_FLAC" {
+                AUDIO_FLAC
+            } else if trimmed == b"A_OPUS" {
+                AUDIO_OPUS
+            } else if trimmed == b"A_VORBIS" {
+                AUDIO_VORBIS
+            } else if trimmed == b"A_ALAC" {
+                AUDIO_ALAC
+            } else if trimmed == b"A_MPEG/L3" {
+                AUDIO_MP3
+            } else if trimmed == b"A_MPEG/L2" || trimmed == b"A_MPEG/L1" {
                 AUDIO_MP2
+            } else if trimmed.starts_with(b"A_PCM/") {
+                AUDIO_PCM
             } else {
                 0
             };
+            if tracks.audio == 0 && detected != 0 {
+                tracks.audio = detected;
+            }
             if tracks.sample_rate == 0 {
                 tracks.sample_rate = sample_rate;
             }

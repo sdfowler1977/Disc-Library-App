@@ -601,11 +601,14 @@ fn loudness_json(report: &LoudnessReport) -> Value {
     })
 }
 
-/// The audio mastering binding: the soundtrack the widget holds, the target
-/// the user has selected and the reports the engine has produced.
+/// The audio mastering binding: the soundtrack (and optional full multi-track /
+/// video program) the widget holds, the target and output format the user has
+/// selected and the reports the engine has produced.
 pub struct AudioMasteringSurface {
     declaration: &'static Declaration,
     soundtrack: Soundtrack,
+    program: Option<crate::audio_io::MediaProgram>,
+    output_format: String,
     request: MasteringRequest,
     measurement: Option<LoudnessReport>,
     report: Option<MasteringReport>,
@@ -617,6 +620,8 @@ impl AudioMasteringSurface {
         Self {
             declaration: audio_mastering_declaration(),
             soundtrack: Soundtrack::from_channels(sample_rate, channels),
+            program: None,
+            output_format: "auto".to_owned(),
             request: MasteringRequest::default(),
             measurement: None,
             report: None,
@@ -646,6 +651,88 @@ impl AudioMasteringSurface {
     /// The target the next mastering pass follows.
     pub fn target(&self) -> &MasteringRequest {
         &self.request
+    }
+
+    /// The arrangement name the request selects, the name the command and
+    /// the persisted store carry.
+    pub fn arrangement_name(&self) -> &'static str {
+        match self.request.target {
+            DownmixTarget::Source => "source",
+            DownmixTarget::Mono => "mono",
+            DownmixTarget::Stereo => "stereo",
+            DownmixTarget::SurroundFive => "surround_five",
+            DownmixTarget::SurroundSeven => "surround_seven",
+        }
+    }
+
+    /// The low-frequency routing name the request selects.
+    pub fn low_frequency_name(&self) -> &'static str {
+        match self.request.low_frequency {
+            LowFrequencyRouting::Drop => "drop",
+            LowFrequencyRouting::ToSurround => "to_surround",
+            LowFrequencyRouting::ToFront => "to_front",
+        }
+    }
+
+    /// The output format name the widget exports with (`"auto"` infers from
+    /// the destination path or source extension).
+    pub fn output_format(&self) -> &str {
+        &self.output_format
+    }
+
+    /// Select the output format name (`"auto"` or any supported audio or media
+    /// container format).
+    pub fn set_output_format(&mut self, fmt: &str) -> R<()> {
+        let trimmed = fmt.trim().to_ascii_lowercase();
+        let parsed = disc_library::audio_codecs::AudioFormat::parse_option(&trimmed)?;
+        self.output_format = match parsed {
+            None => "auto".to_owned(),
+            Some(f) => f.extension().to_owned(),
+        };
+        Ok(())
+    }
+
+    /// Load any supported audio or media file and replace the program the
+    /// surface holds; the measurement and the report belong to the old program
+    /// and are dropped with it.
+    pub fn load_media(&mut self, path: &std::path::Path) -> R<()> {
+        let program = crate::audio_io::read_media(path)?;
+        let primary = program
+            .audio
+            .first()
+            .cloned()
+            .ok_or_else(|| format!("{}: no audio track found", path.display()))?;
+        self.soundtrack = primary;
+        self.program = Some(program);
+        self.measurement = None;
+        self.report = None;
+        Ok(())
+    }
+
+    /// Load one soundtrack file (any supported format) and replace the
+    /// soundtrack the surface holds.
+    pub fn load_wav(&mut self, path: &std::path::Path) -> R<()> {
+        self.load_media(path)
+    }
+
+    /// Write the mastered soundtrack (and any preserved video and additional
+    /// audio tracks) in the format matching `path` and the selected output
+    /// format. Without a mastered pass there is nothing to write.
+    pub fn save_mastered(&self, path: &std::path::Path) -> R<()> {
+        if self.report.is_none() {
+            return Err("Run the mastering before saving a file.".to_owned());
+        }
+        let program = match &self.program {
+            Some(prog) => prog.clone(),
+            None => crate::audio_io::MediaProgram::audio_only(vec![self.soundtrack.clone()]),
+        };
+        crate::audio_io::write_media(path, &program, Some(&self.output_format), 0)?;
+        Ok(())
+    }
+
+    /// Write the mastered soundtrack into `path`.
+    pub fn save_mastered_wav(&self, path: &std::path::Path) -> R<()> {
+        self.save_mastered(path)
     }
 
     /// The plain lines the loudness panel shows.
@@ -763,10 +850,45 @@ impl AudioMasteringSurface {
                 Ok(None)
             }
             "apply_mastering" => {
-                let (finished, report) =
-                    audio_mastering::master(&self.soundtrack, &self.request)?;
-                self.soundtrack = finished;
-                self.report = Some(report);
+                if let Some(prog) = &mut self.program {
+                    let topology = crate::media_pipeline::compute::ComputeTopology::discover(
+                        crate::media_pipeline::types::MemoryPolicy::Standard,
+                        false,
+                    );
+                    let req = &self.request;
+                    let (results, _receipt) = crate::media_pipeline::compute::parallel_map(
+                        &topology,
+                        "audio_mastering_widget",
+                        &prog.audio,
+                        |track| {
+                            let (mut finished, report) = audio_mastering::master(track, req)?;
+                            finished.language = track.language;
+                            finished.name = track.name.clone();
+                            Ok::<(Soundtrack, MasteringReport), String>((finished, report))
+                        },
+                    );
+                    let mut mastered_tracks = Vec::with_capacity(results.len());
+                    let mut primary_report = None;
+                    for (idx, res) in results.into_iter().enumerate() {
+                        let (tr, rep) = res?;
+                        if idx == 0 {
+                            primary_report = Some(rep);
+                        }
+                        mastered_tracks.push(tr);
+                    }
+                    let primary = mastered_tracks
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "No audio track to master.".to_owned())?;
+                    prog.audio = mastered_tracks;
+                    self.soundtrack = primary;
+                    self.report = primary_report;
+                } else {
+                    let (finished, report) =
+                        audio_mastering::master(&self.soundtrack, &self.request)?;
+                    self.soundtrack = finished;
+                    self.report = Some(report);
+                }
                 Ok(None)
             }
             "export_report" => {

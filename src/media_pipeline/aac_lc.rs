@@ -489,11 +489,39 @@ pub(crate) fn encode_aac_lc_frame(
         1 => {
             write_sce(&mut bw, 0, &qcs[0]);
         }
+        2 => {
+            write_cpe(&mut bw, 0, &qcs[0], &qcs[1]);
+        }
+        3 => {
+            // ISO 14496-3 3.0: C (SCE), L/R (CPE)
+            write_sce(&mut bw, 0, &qcs[2]);
+            write_cpe(&mut bw, 0, &qcs[0], &qcs[1]);
+        }
+        4 => {
+            // ISO 14496-3 4.0: C (SCE 0), L/R (CPE 0), Cs (SCE 1)
+            write_sce(&mut bw, 0, &qcs[2]);
+            write_cpe(&mut bw, 0, &qcs[0], &qcs[1]);
+            write_sce(&mut bw, 1, &qcs[3]);
+        }
+        5 => {
+            // ISO 14496-3 5.0: C (SCE), L/R (CPE 0), Ls/Rs (CPE 1)
+            write_sce(&mut bw, 0, &qcs[2]);
+            write_cpe(&mut bw, 0, &qcs[0], &qcs[1]);
+            write_cpe(&mut bw, 1, &qcs[3], &qcs[4]);
+        }
         6 => {
             // ISO 14496-3 5.1 channel order: C (SCE), L/R (CPE 0), Ls/Rs (CPE 1), LFE
             write_sce(&mut bw, 0, &qcs[2]);
             write_cpe(&mut bw, 0, &qcs[0], &qcs[1]);
             write_cpe(&mut bw, 1, &qcs[4], &qcs[5]);
+            write_lfe(&mut bw, 0, &qcs[3]);
+        }
+        8 => {
+            // ISO 14496-3 7.1 channel order: C (SCE), L/R (CPE 0), Ls/Rs (CPE 1), Lb/Rb (CPE 2), LFE
+            write_sce(&mut bw, 0, &qcs[2]);
+            write_cpe(&mut bw, 0, &qcs[0], &qcs[1]);
+            write_cpe(&mut bw, 1, &qcs[6], &qcs[7]);
+            write_cpe(&mut bw, 2, &qcs[4], &qcs[5]);
             write_lfe(&mut bw, 0, &qcs[3]);
         }
         _ => {
