@@ -1482,6 +1482,17 @@ impl App for Desktop {
             entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             tools.push(entry);
         }
+        for &(name, operation) in crate::compositor::ALIASES {
+            let description = crate::settings_registry::OPERATIONS
+                .iter()
+                .find(|entry| entry.0 == operation)
+                .map(|entry| entry.1)
+                .unwrap_or("Run the compositor.");
+            let mut entry = tool(name, &format!("{description}. Pass input as a JSON object or text."), "input?");
+            entry["inputSchema"]["additionalProperties"] = json!(true);
+            entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            tools.push(entry);
+        }
         tools
     }
     fn output(&self, id: &str) -> R<PathBuf> {
@@ -1541,14 +1552,17 @@ impl App for Desktop {
             })?;
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
-        if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
+        if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k)
+            || crate::compositor::operation_name(k).is_some()
+        {
+            let operation = crate::compositor::operation_name(k).unwrap_or(k);
             let input = match x.get("input") {
                 Some(V::String(text)) => text.clone(),
                 Some(V::Object(_)) => x["input"].to_string(),
                 Some(V::Null) | None => x.to_string(),
                 _ => return Err("Operation input must be a JSON object or JSON text".into()),
             };
-            return crate::engine_cli::operation(k, &input);
+            return crate::engine_cli::operation(operation, &input);
         }
         if k.starts_with("studio_") || matches!(k, "capture_start" | "capture_stop" | "scene_switch" | "scene_new" | "source_switch" | "audio_mute" | "audio_gain" | "encode_profile" | "replay_save" | "playbook_run") {
             self.studio.refresh_settings()?;

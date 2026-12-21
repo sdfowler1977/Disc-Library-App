@@ -325,9 +325,22 @@ fn stream_deck_rpc_harness() {
     let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
-    // Shared, product, studio and picture tools plus registered file operations.
+    // Shared, product, studio and picture tools plus registered file operations
+    // and dotted compositor aliases.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 14 + 13 + 4 + operations.len(), "the catalog carries every tool");
+    let compositor_aliases = [
+        "chroma_key.apply",
+        "matte.composite",
+        "compositor.render",
+        "transition.render",
+        "compositor.describe",
+        "compositor.panel",
+    ];
+    assert_eq!(
+        tools.len(),
+        13 + 14 + 13 + 4 + operations.len() + compositor_aliases.len(),
+        "the catalog carries every tool"
+    );
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
@@ -376,6 +389,17 @@ fn stream_deck_rpc_harness() {
         "playbook_run",
         "studio_events",
         "dvd_nav",
+        "chroma_key",
+        "composite",
+        "transition",
+        "compositor_describe",
+        "compositor_widgets",
+        "chroma_key.apply",
+        "matte.composite",
+        "compositor.render",
+        "transition.render",
+        "compositor.describe",
+        "compositor.panel",
     ] {
         assert!(names.contains(&expected), "the {expected} tool is served");
     }

@@ -79,19 +79,30 @@ pub fn colour_distance(a: [u8; 4], b: [u8; 4]) -> u32 {
 
 /// Drop the keyed pixels: their alpha becomes 0, their colour is kept so a
 /// later un-key restores it. Pixels outside the key keep alpha 255.
+///
+/// The keying itself is the shared implementation the file compositor uses,
+/// so the live picture and the finished file cannot drift apart.
 pub fn apply_chroma_key(frame: &mut Frame, key: &ChromaKey) {
-    let sim = (key.similarity.clamp(0.0, 1.0) * 255.0) as u32;
-    let smooth = (key.smoothing.clamp(0.0, 1.0) * 255.0) as u32;
-    for pixel in frame.bgra.chunks_exact_mut(4) {
-        let colour = [pixel[0], pixel[1], pixel[2], pixel[3]];
-        let distance = colour_distance(colour, key.color);
-        pixel[3] = if distance <= sim {
-            0
-        } else if smooth == 0 || distance >= sim + smooth {
-            255
-        } else {
-            ((distance - sim) * 255 / smooth) as u8
-        };
+    let settings = crate::keying::ChromaKeySettings::chebyshev(
+        [key.color[2], key.color[1], key.color[0]],
+        key.similarity,
+        key.smoothing,
+    );
+    // The frame is blue, green, red, alpha and the shared keying works on
+    // red, green, blue, alpha, so the channels are swapped around it.
+    let mut pixels = vec![0u8; frame.bgra.len()];
+    for (source, target) in frame.bgra.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
+        target[0] = source[2];
+        target[1] = source[1];
+        target[2] = source[0];
+        target[3] = source[3];
+    }
+    crate::keying::key_chroma(&mut pixels, frame.width, frame.height, &settings);
+    for (target, source) in frame.bgra.chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
+        target[0] = source[2];
+        target[1] = source[1];
+        target[2] = source[0];
+        target[3] = source[3];
     }
 }
 

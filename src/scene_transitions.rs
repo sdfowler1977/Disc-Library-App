@@ -634,6 +634,22 @@ pub enum TransitionKind {
         /// The way the old scene travels out.
         direction: Direction,
     },
+    /// The new scene slides in over the old scene, which stays where it is
+    /// and is covered as the new scene comes in.
+    SlideOver {
+        /// The way the new scene travels in.
+        direction: Direction,
+    },
+    /// A circle opens or closes over the picture: the new scene is shown
+    /// inside the circle when the circle opens, and outside it when the
+    /// circle closes.
+    Iris {
+        /// The circle opens rather than closes.
+        open: bool,
+        /// The width of the soft edge of the circle, in pixels. Zero is a
+        /// hard edge.
+        softness_px: u32,
+    },
     /// A map of light decides which part of the new scene is shown.
     LumaWipe {
         /// The map of light.
@@ -665,6 +681,8 @@ impl TransitionKind {
             TransitionKind::CrossFade => "cross_fade",
             TransitionKind::Swipe { .. } => "swipe",
             TransitionKind::Slide { .. } => "slide",
+            TransitionKind::SlideOver { .. } => "slide_over",
+            TransitionKind::Iris { .. } => "iris",
             TransitionKind::LumaWipe { .. } => "luma_wipe",
             TransitionKind::FadeToColor { .. } => "fade_to_color",
             TransitionKind::Stinger { .. } => "stinger",
@@ -776,6 +794,12 @@ impl SceneChange {
             } => render_swipe(&self.from, &self.to, t, *direction, *softness_px),
             TransitionKind::Slide { direction } => {
                 render_slide(&self.from, &self.to, t, *direction)
+            }
+            TransitionKind::SlideOver { direction } => {
+                render_slide_over(&self.from, &self.to, t, *direction)
+            }
+            TransitionKind::Iris { open, softness_px } => {
+                render_iris(&self.from, &self.to, t, *open, *softness_px)
             }
             TransitionKind::LumaWipe { matte, softness_px } => {
                 render_luma_wipe(&self.from, &self.to, t, matte, *softness_px)
@@ -949,6 +973,112 @@ fn render_slide(from: &Picture, to: &Picture, t: f64, direction: Direction) -> P
     Picture {
         width: width as u32,
         height: height as u32,
+        samples: out,
+    }
+}
+
+/// The slide over: the new scene slides in over the old scene, which stays
+/// where it is. The old scene is only covered, never moved, so the two
+/// scenes always cover the whole canvas between them.
+fn render_slide_over(from: &Picture, to: &Picture, t: f64, direction: Direction) -> Picture {
+    let width = from.width() as i64;
+    let height = from.height() as i64;
+    let span = if direction.is_horizontal() { width } else { height };
+    let offset = (t * span as f64).round() as i64;
+    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = match direction {
+                Direction::Right => {
+                    if x < offset {
+                        to.pixel((x - offset + span) as u32, y as u32).unwrap_or([0; 4])
+                    } else {
+                        from.pixel(x as u32, y as u32).unwrap_or([0; 4])
+                    }
+                }
+                Direction::Left => {
+                    if x + offset >= width {
+                        to.pixel((x + offset - span) as u32, y as u32).unwrap_or([0; 4])
+                    } else {
+                        from.pixel(x as u32, y as u32).unwrap_or([0; 4])
+                    }
+                }
+                Direction::Down => {
+                    if y < offset {
+                        to.pixel(x as u32, (y - offset + span) as u32).unwrap_or([0; 4])
+                    } else {
+                        from.pixel(x as u32, y as u32).unwrap_or([0; 4])
+                    }
+                }
+                Direction::Up => {
+                    if y + offset >= height {
+                        to.pixel(x as u32, (y + offset - span) as u32).unwrap_or([0; 4])
+                    } else {
+                        from.pixel(x as u32, y as u32).unwrap_or([0; 4])
+                    }
+                }
+            };
+            out.extend_from_slice(&pixel);
+        }
+    }
+    Picture {
+        width: width as u32,
+        height: height as u32,
+        samples: out,
+    }
+}
+
+/// The iris: a circle opens or closes over the picture. The circle grows
+/// from the middle of the canvas when it opens and shrinks into it when it
+/// closes. The new scene is shown inside the circle when it opens and
+/// outside it when it closes, so the first moment keeps the whole first
+/// scene and the last moment keeps the whole second, soft edge or hard.
+fn render_iris(
+    from: &Picture,
+    to: &Picture,
+    t: f64,
+    open: bool,
+    softness_px: u32,
+) -> Picture {
+    let width = from.width() as f64;
+    let height = from.height() as f64;
+    let softness = softness_px as f64;
+    let centre_x = width / 2.0;
+    let centre_y = height / 2.0;
+    let farthest = (centre_x * centre_x + centre_y * centre_y).sqrt();
+    let radius = if open { t * farthest } else { (1.0 - t) * farthest };
+    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for y in 0..from.height() {
+        for x in 0..from.width() {
+            let delta_x = x as f64 + 0.5 - centre_x;
+            let delta_y = y as f64 + 0.5 - centre_y;
+            let distance = (delta_x * delta_x + delta_y * delta_y).sqrt();
+            // The cover of the circle at this distance: one inside the
+            // circle, none outside it, and a soft edge between the two.
+            let cover = if softness <= 0.0 {
+                if distance <= radius {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                let step = ((radius + softness - distance) / (2.0 * softness)).clamp(0.0, 1.0);
+                step * step * (3.0 - 2.0 * step)
+            };
+            let amount = if open { cover } else { 1.0 - cover };
+            let at = ((y as usize) * (from.width() as usize) + (x as usize)) * 4;
+            for channel in 0..4 {
+                out.push(mix16(
+                    from.samples[at + channel],
+                    to.samples[at + channel],
+                    amount,
+                ));
+            }
+        }
+    }
+    Picture {
+        width: from.width(),
+        height: from.height(),
         samples: out,
     }
 }
