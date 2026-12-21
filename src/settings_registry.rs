@@ -3014,7 +3014,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
 
     let studio_bools: &[(&str, &str, bool)] = &[
         ("studio.studio_mode", "Dual Preview and Program studio mode", false),
-        ("studio.confirm_stream_start", "Confirm before starting stream", true),
+        ("studio.confirm_stream_start", "Confirm before starting stream", false),
         ("studio.confirm_record_stop", "Confirm before stopping recording", false),
         ("studio.auto_record_when_streaming", "Record automatically when streaming", false),
         ("studio.keep_recording_when_stream_stops", "Keep recording when stream stops", true),

@@ -1150,8 +1150,21 @@ impl App {
             }
             "capture_toggle" => {
                 if self.capture.is_some() {
-                    self.stop_real_capture();
+                    if self
+                        .studio_settings
+                        .get_bool("studio.confirm_record_stop")
+                        .unwrap_or(false)
+                        && !self.pro_confirm_stop_record
+                    {
+                        self.pro_confirm_stop_record = true;
+                        self.status =
+                            "Confirm stop recording: click Stop Recording again to finish.".into();
+                    } else {
+                        self.pro_confirm_stop_record = false;
+                        self.stop_real_capture();
+                    }
                 } else {
+                    self.pro_confirm_stop_record = false;
                     let out_dir = self.capture_output_dir();
                     fs::create_dir_all(&out_dir).msg()?;
                     let base_name = self.capture_base_name();
@@ -1338,15 +1351,41 @@ impl App {
             }
             "cs_record" => {
                 if self.capture.is_some() || self.capture_studio.recording() {
-                    self.stop_real_capture();
-                } else if let Err(e) = self.start_real_studio_capture() {
-                    self.status = format!("Capture error: {e}");
+                    if self
+                        .studio_settings
+                        .get_bool("studio.confirm_record_stop")
+                        .unwrap_or(false)
+                        && !self.pro_confirm_stop_record
+                    {
+                        self.pro_confirm_stop_record = true;
+                        self.status =
+                            "Confirm stop recording: click Stop Recording again to finish.".into();
+                    } else {
+                        self.pro_confirm_stop_record = false;
+                        self.stop_real_capture();
+                    }
+                } else {
+                    self.pro_confirm_stop_record = false;
+                    if let Err(e) = self.start_real_studio_capture() {
+                        self.status = format!("Capture error: {e}");
+                    }
                 }
             }
             "cs_stream" => {
                 if self.mcp.studio_streaming() || self.capture_studio.streaming() {
+                    self.pro_confirm_stream = false;
                     self.stop_real_stream();
+                } else if self
+                    .studio_settings
+                    .get_bool("studio.confirm_stream_start")
+                    .unwrap_or(false)
+                    && !self.pro_confirm_stream
+                {
+                    self.pro_confirm_stream = true;
+                    self.status =
+                        "Confirm stream start: click Start Streaming again to go live.".into();
                 } else {
+                    self.pro_confirm_stream = false;
                     self.start_real_stream();
                 }
             }

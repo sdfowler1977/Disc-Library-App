@@ -167,6 +167,8 @@ struct App {
     pro_solo_tracks: HashSet<u64>,
     pro_scene_frame_cache: std::collections::HashMap<(usize, usize), crate::screen_capture::frame::Frame>,
     pro_gui_transition: Option<(usize, usize, String, u64, std::time::Instant)>,
+    pro_confirm_stream: bool,
+    pro_confirm_stop_record: bool,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -308,6 +310,8 @@ impl App {
             pro_solo_tracks: HashSet::new(),
             pro_scene_frame_cache: std::collections::HashMap::new(),
             pro_gui_transition: None,
+            pro_confirm_stream: false,
+            pro_confirm_stop_record: false,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()

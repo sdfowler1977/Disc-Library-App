@@ -470,6 +470,8 @@ fn scenes_json(scenes: &SceneSet) -> Vec<V> {
                     "name": layer.name,
                     "source": layer.source.id,
                     "kind": layer.source.kind.name(),
+                    "x": layer.transform.x,
+                    "y": layer.transform.y,
                     "width": layer.transform.width,
                     "height": layer.transform.height,
                     "visible": layer.visible,
@@ -1624,11 +1626,28 @@ impl Studio {
             let running = st.capture.take().ok_or("No capture is running")?;
             match running.handle.stop() {
                 Ok(summary) => {
+                    let started_at_ms = st
+                        .events
+                        .iter()
+                        .rev()
+                        .find(|e| e.kind == "capture_started")
+                        .map(|e| e.at_ms)
+                        .unwrap_or(0);
+                    let session_events: Vec<(String, u64, String)> = st
+                        .events
+                        .iter()
+                        .filter(|e| e.at_ms >= started_at_ms)
+                        .map(|e| (e.kind.clone(), e.at_ms.saturating_sub(started_at_ms), e.detail.clone()))
+                        .collect();
+                    let active_audio_sources =
+                        1 + crate::screen_capture::studio::recorder::audio_sources(&st.scenes).len();
                     let post = finalize_recording_deliverables(
                         &summary.output,
                         summary.frames,
                         st.settings.studio.fps.max(1),
                         &st.limits,
+                        &session_events,
+                        active_audio_sources.max(1),
                     );
                     let event = self.log(
                         &mut st,
@@ -1991,13 +2010,91 @@ impl Studio {
                 .layers
                 .iter()
                 .map(|layer| {
-                    json!({"name": layer.name, "source": layer.source.id, "kind": layer.source.kind.name()})
+                    json!({
+                        "name": layer.name,
+                        "source": layer.source.id,
+                        "kind": layer.source.kind.name(),
+                        "x": layer.transform.x,
+                        "y": layer.transform.y,
+                        "width": layer.transform.width,
+                        "height": layer.transform.height,
+                    })
                 })
                 .collect();
             (json!({"scene": scene_name, "layers": layers}), event)
         };
         self.evaluate_event_playbooks(&event);
         Ok(result)
+    }
+
+    fn layer_transform(
+        &self,
+        scene: Option<&str>,
+        layer_name: &str,
+        raw_x: i32,
+        raw_y: i32,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> R<V> {
+        let mut st = self.lock();
+        let index = match scene {
+            Some(target) => find_scene(&st.scenes, target)
+                .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
+            None => st.scenes.active,
+        };
+        let canvas_w = st.scenes.scenes[index].width as i32;
+        let canvas_h = st.scenes.scenes[index].height as i32;
+        let snapping = st
+            .limits
+            .get_bool("studio.snapping_enabled")
+            .unwrap_or(true);
+        let snap_px = st
+            .limits
+            .get_int("studio.snap_distance_px")
+            .unwrap_or(10)
+            .max(0) as i32;
+        let layer = st.scenes.scenes[index]
+            .layers
+            .iter_mut()
+            .find(|l| l.name == layer_name)
+            .ok_or_else(|| format!("The layer '{layer_name}' does not exist"))?;
+        let lw = width.unwrap_or(layer.transform.width).max(1);
+        let lh = height.unwrap_or(layer.transform.height).max(1);
+        let snap_coord = |pos: i32, extent: i32, canvas_ext: i32| -> (i32, bool) {
+            if !snapping || snap_px == 0 {
+                return (pos, false);
+            }
+            let candidates = [0, (canvas_ext - extent) / 2, canvas_ext - extent];
+            for guide in candidates {
+                if (pos - guide).abs() <= snap_px {
+                    return (guide, pos != guide);
+                }
+            }
+            (pos, false)
+        };
+        let (sx, snapped_x) = snap_coord(raw_x, lw as i32, canvas_w);
+        let (sy, snapped_y) = snap_coord(raw_y, lh as i32, canvas_h);
+        layer.transform.x = sx;
+        layer.transform.y = sy;
+        layer.transform.width = lw;
+        layer.transform.height = lh;
+        st.scenes.scenes[index].validate()?;
+        let scene_name = st.scenes.scenes[index].name.clone();
+        st.scenes.save()?;
+        if index == st.scenes.active {
+            st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
+        }
+        Ok(json!({
+            "scene": scene_name,
+            "layer": layer_name,
+            "x": sx,
+            "y": sy,
+            "width": lw,
+            "height": lh,
+            "snapped": snapped_x || snapped_y,
+            "snapping_enabled": snapping,
+            "snap_distance_px": snap_px,
+        }))
     }
 
     fn audio_mute(&self, track: u64, mute: Option<bool>) -> R<V> {
@@ -4160,7 +4257,8 @@ impl App for Desktop {
  tool("scene_switch","Make a scene live by name or by 0-based index, optionally running a transition over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
  tool("studio_transition","Execute a live transition (cut, fade, swipe, or luma_wipe) to the target scene over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
- tool("source_switch","Add a full-canvas layer reading one source kind on top of a scene, making it the live picture.","kind:screen|window|camera|microphone|media|srt|sdi|color id? layer? scene?"),
+ tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|camera|microphone|media|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
+ tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
  tool("audio_gain","Set one audio track's gain in finite decibels.","track:n gain_db"),
@@ -4647,11 +4745,52 @@ impl App for Desktop {
                 x["width"].as_u64(),
                 x["height"].as_u64(),
             ),
-            "source_switch" => self.studio.source_switch(
-                field(x, "kind")?,
-                x["id"].as_str().filter(|v| !v.is_empty()),
-                x["layer"].as_str().filter(|v| !v.is_empty()),
+            "source_switch" => {
+                let mut res = self.studio.source_switch(
+                    field(x, "kind")?,
+                    x["id"].as_str().filter(|v| !v.is_empty()),
+                    x["layer"].as_str().filter(|v| !v.is_empty()),
+                    x["scene"].as_str().filter(|v| !v.is_empty()),
+                )?;
+                if x.get("x").and_then(V::as_i64).is_some()
+                    || x.get("y").and_then(V::as_i64).is_some()
+                    || x.get("width").and_then(V::as_u64).is_some()
+                    || x.get("height").and_then(V::as_u64).is_some()
+                {
+                    let lname = x["layer"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| {
+                            res["layers"]
+                                .as_array()
+                                .and_then(|a| a.last())
+                                .and_then(|l| l["name"].as_str())
+                        })
+                        .unwrap_or("layer")
+                        .to_owned();
+                    let tr = self.studio.layer_transform(
+                        x["scene"].as_str().filter(|v| !v.is_empty()),
+                        &lname,
+                        x["x"].as_i64().unwrap_or(0) as i32,
+                        x["y"].as_i64().unwrap_or(0) as i32,
+                        x["width"].as_u64().map(|n| n as u32),
+                        x["height"].as_u64().map(|n| n as u32),
+                    )?;
+                    res["transform"] = tr;
+                }
+                Ok(res)
+            }
+            "layer_transform" | "source_transform" => self.studio.layer_transform(
                 x["scene"].as_str().filter(|v| !v.is_empty()),
+                field(x, "layer")?,
+                x["x"]
+                    .as_i64()
+                    .ok_or("Provide integer x coordinate")? as i32,
+                x["y"]
+                    .as_i64()
+                    .ok_or("Provide integer y coordinate")? as i32,
+                x["width"].as_u64().map(|n| n as u32),
+                x["height"].as_u64().map(|n| n as u32),
             ),
             "audio_mute" => self.studio.audio_mute(number(x, "track")?, x["mute"].as_bool()),
             "audio_solo" => self.studio.audio_solo(number(x, "track")?, x["solo"].as_bool()),
@@ -4924,9 +5063,13 @@ fn finalize_recording_deliverables(
     frames: u64,
     fps: u32,
     reg: &crate::settings_registry::SettingsRegistry,
+    session_events: &[(String, u64, String)],
+    active_audio_sources: usize,
 ) -> RecordingDeliverables {
     use crate::settings_registry::Origin;
-    use disc_library::timeline_edl::{Clip, Marker, MarkerColor, Rational, Timebase, Timecode, Timeline, TrackKind};
+    use disc_library::timeline_edl::{
+        AudioChannel, Clip, Marker, MarkerColor, Rational, Timebase, Timecode, Timeline, TrackKind,
+    };
 
     let mut out = RecordingDeliverables::default();
     if frames == 0 || !output.is_file() {
@@ -4953,9 +5096,21 @@ fn finalize_recording_deliverables(
         let rate = Rational::checked_new(fps_num, fps_den).unwrap_or_else(|| Rational::from_int(30));
         let tb = Timebase::new(rate);
         let drop_frame = reg.get_bool("nle.timecode_drop_frame").unwrap_or(false);
-        let tc_start_text = reg
-            .get_text("nle.timecode_start")
-            .unwrap_or_else(|_| "01:00:00:00".into());
+        let tc_source = reg
+            .get_text("nle.timecode_source")
+            .unwrap_or_else(|_| "record_run".into());
+        let tc_start_text = match tc_source.as_str() {
+            "zero_start" => "00:00:00:00".to_owned(),
+            "free_run" => {
+                let unix_secs = (now_ms() / 1_000) as i64;
+                let (_, _, _, hh, mm, ss) = civil_utc_components(unix_secs);
+                let sep = if drop_frame { ';' } else { ':' };
+                format!("{hh:02}:{mm:02}:{ss:02}{sep}00")
+            }
+            _ => reg
+                .get_text("nle.timecode_start")
+                .unwrap_or_else(|_| "01:00:00:00".into()),
+        };
         let start_index = Timecode::parse(&tc_start_text)
             .ok()
             .and_then(|tc| tb.index_with(tc, drop_frame).ok())
@@ -4969,13 +5124,72 @@ fn finalize_recording_deliverables(
             v_track,
             Clip::new(stem, "AX", Rational::from_int(0), dur_sec, tl_in),
         );
+        let audio_layout = reg
+            .get_text("nle.audio_track_layout")
+            .unwrap_or_else(|_| "split_stems".into());
+        let audio_channels: Vec<AudioChannel> = match audio_layout.as_str() {
+            "single_mix" => vec![AudioChannel::Stereo { group: 1, index: 1 }],
+            "split_stems" => vec![
+                AudioChannel::Mono { group: 1, index: 1 },
+                AudioChannel::Mono { group: 1, index: 2 },
+            ],
+            "six_track_iso" => vec![
+                AudioChannel::Mono { group: 1, index: 1 },
+                AudioChannel::Mono { group: 1, index: 2 },
+                AudioChannel::Mono { group: 1, index: 3 },
+                AudioChannel::Mono { group: 1, index: 4 },
+                AudioChannel::Mono { group: 2, index: 1 },
+                AudioChannel::Mono { group: 2, index: 2 },
+            ],
+            "all_discrete" => (0..active_audio_sources.clamp(1, 8))
+                .map(|i| AudioChannel::Mono {
+                    group: if i < 4 { 1 } else { 2 },
+                    index: ((i % 4) + 1) as u8,
+                })
+                .collect(),
+            _ => vec![AudioChannel::Stereo { group: 1, index: 1 }],
+        };
+        for (a_idx, ch) in audio_channels.into_iter().enumerate() {
+            let a_label = format!("A{}", a_idx + 1);
+            let a_track = timeline.add_track(TrackKind::Audio(ch), &a_label, tb);
+            let _ = timeline.add_clip(
+                a_track,
+                Clip::new(stem, "AX", Rational::from_int(0), dur_sec, tl_in),
+            );
+        }
         if reg.get_bool("nle.chapter_markers").unwrap_or(true) {
+            let chapter_source = reg
+                .get_text("nle.chapter_source")
+                .unwrap_or_else(|_| "all".into());
             timeline.add_marker(Marker::new("Start", tl_in, MarkerColor::Green));
+            let include_scene_cuts = matches!(chapter_source.as_str(), "scene_cuts" | "all");
+            let include_manual = matches!(chapter_source.as_str(), "manual_markers" | "all");
+            for (kind, rel_ms, detail) in session_events {
+                if (include_scene_cuts && kind == "scene_switched")
+                    || (include_manual && kind != "scene_switched" && kind != "capture_started")
+                {
+                    let rel_frames = (((*rel_ms as i128) * i128::from(fps_num))
+                        / (1_000 * i128::from(fps_den)))
+                    .clamp(0, frames.saturating_sub(1) as i128)
+                        as i64;
+                    let at_sec = tb.seconds_of_index(start_index + rel_frames);
+                    let label = if kind == "scene_switched" {
+                        detail
+                            .split_whitespace()
+                            .find_map(|tok| tok.strip_prefix("name="))
+                            .unwrap_or("Scene Cut")
+                    } else {
+                        kind.as_str()
+                    };
+                    timeline.add_marker(Marker::new(label, at_sec, MarkerColor::Blue));
+                }
+            }
         }
 
         let write_edl = matches!(interchange_fmt.as_str(), "edl_cmx3600" | "all");
         let write_xml = matches!(interchange_fmt.as_str(), "fcpxml" | "all");
         let write_aaf = matches!(interchange_fmt.as_str(), "aaf" | "all");
+        let gop_aligned = reg.get_bool("nle.gop_aligned_render").unwrap_or(true);
 
         if write_edl {
             if let Ok(edl_text) = timeline.to_edl_text() {
@@ -4996,7 +5210,7 @@ fn finalize_recording_deliverables(
         if write_aaf {
             if let Ok(xml_text) = timeline.to_xml() {
                 let aaf_doc = format!(
-                    "<AAFInterchange media=\"{}\" fps=\"{}/{}\" frames=\"{frames}\" timecode_start=\"{tc_start_text}\" drop_frame=\"{drop_frame}\">\n{xml_text}\n</AAFInterchange>\n",
+                    "<AAFInterchange media=\"{}\" fps=\"{}/{}\" frames=\"{frames}\" timecode_source=\"{tc_source}\" timecode_start=\"{tc_start_text}\" drop_frame=\"{drop_frame}\" audio_layout=\"{audio_layout}\" gop_aligned=\"{gop_aligned}\">\n{xml_text}\n</AAFInterchange>\n",
                     output.file_name().and_then(|s| s.to_str()).unwrap_or(stem),
                     rate.num(),
                     rate.den(),

@@ -318,10 +318,46 @@ impl ContainerEncodeOptions {
                 self.container = parsed;
             }
         }
-        if is_explicit("video.fps_num") || is_explicit("video.fps_den") {
+        if is_explicit("video.fps_num")
+            || is_explicit("video.fps_den")
+            || is_explicit("video.fps_mode")
+        {
             let num = reg.get_int("video.fps_num").unwrap_or(self.fps.0 as i64).max(1) as u32;
             let den = reg.get_int("video.fps_den").unwrap_or(self.fps.1 as i64).max(1) as u32;
-            self.fps = (num, den);
+            let fps_mode = reg
+                .get_text("video.fps_mode")
+                .unwrap_or_else(|_| "common".to_owned());
+            self.fps = match fps_mode.as_str() {
+                "integer" => {
+                    let rounded =
+                        ((u64::from(num) + u64::from(den) / 2) / u64::from(den.max(1))).max(1)
+                            as u32;
+                    (rounded, 1)
+                }
+                "common" => {
+                    let ratio = f64::from(num) / f64::from(den.max(1));
+                    let common: &[(u32, u32)] = &[
+                        (24_000, 1_001),
+                        (24, 1),
+                        (25, 1),
+                        (30_000, 1_001),
+                        (30, 1),
+                        (50, 1),
+                        (60_000, 1_001),
+                        (60, 1),
+                        (120, 1),
+                    ];
+                    common
+                        .iter()
+                        .copied()
+                        .find(|&(cn, cd)| {
+                            let cr = f64::from(cn) / f64::from(cd);
+                            (cr - ratio).abs() <= cr * 0.004
+                        })
+                        .unwrap_or((num, den))
+                }
+                _ => (num, den),
+            };
         }
         if let Ok(vc) = reg.get_text("output.video_encoder") {
             if is_explicit("output.video_encoder") || !is_explicit("nle.delivery_preset") {
@@ -367,11 +403,42 @@ impl ContainerEncodeOptions {
                 self.keyframe_interval_frames = (kf_sec as u32).saturating_mul(rounded_fps).max(1);
             }
         }
+        if reg.get_bool("nle.gop_aligned_render").unwrap_or(true) {
+            let rounded_fps =
+                ((u64::from(self.fps.0) + u64::from(self.fps.1) / 2) / u64::from(self.fps.1.max(1)))
+                    .max(1) as u32;
+            if self.keyframe_interval_frames > rounded_fps {
+                let gops = self.keyframe_interval_frames.div_ceil(rounded_fps).max(1);
+                self.keyframe_interval_frames = gops.saturating_mul(rounded_fps);
+            }
+        }
         if let Ok(bf) = reg.get_int("output.bframes") {
             self.bframes = bf.clamp(0, 8) as u8;
         }
         if let Ok(prof) = reg.get_text("output.profile") {
             self.profile = prof;
+        }
+        if is_explicit("video.color_format") {
+            if let Ok(cf) = reg.get_text("video.color_format") {
+                match cf.as_str() {
+                    "p010" | "p216" => {
+                        if !is_explicit("output.profile") {
+                            self.profile = "main10".to_owned();
+                        }
+                    }
+                    "i444" | "rgba" | "bgra" => {
+                        if !is_explicit("output.profile") {
+                            self.profile = "high444".to_owned();
+                        }
+                        if matches!(cf.as_str(), "rgba" | "bgra")
+                            && !is_explicit("video.color_range")
+                        {
+                            self.full_range = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         if let Ok(preset) = reg.get_text("output.encoder_preset") {
             self.preset = preset;

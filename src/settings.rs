@@ -248,9 +248,31 @@ pub fn apply_studio(
         let kbps = pixels_or_rate("output.audio_bitrate_kbps", v)?;
         engine.studio.audio_bitrate_kbps = kbps;
     }
-    if let Some(SettingValue::Int(v)) = is_explicit("video.fps_num") {
+    if is_explicit("video.fps_num").is_some()
+        || is_explicit("video.fps_den").is_some()
+        || is_explicit("video.fps_mode").is_some()
+    {
+        let num = registry
+            .get_int("video.fps_num")
+            .unwrap_or(i64::from(engine.studio.fps.max(1)))
+            .max(1);
         let den = registry.get_int("video.fps_den").unwrap_or(1).max(1);
-        let fps = pixels_or_rate("video.fps_num", (v / den).max(1))?;
+        let fps_mode = registry
+            .get_text("video.fps_mode")
+            .unwrap_or_else(|_| "common".to_owned());
+        let resolved_fps = match fps_mode.as_str() {
+            "integer" => ((num + den / 2) / den).max(1),
+            "common" => {
+                let ratio = (num as f64) / (den as f64);
+                let common = [24i64, 25, 30, 48, 50, 60, 120, 144, 240];
+                common
+                    .into_iter()
+                    .find(|&c| ((c as f64) - ratio).abs() <= (c as f64) * 0.015)
+                    .unwrap_or_else(|| ((num + den / 2) / den).max(1))
+            }
+            _ => (num / den).max(1),
+        };
+        let fps = pixels_or_rate("video.fps_num", resolved_fps)?;
         engine.basic.fps = fps;
         engine.studio.fps = fps;
     }
@@ -281,9 +303,35 @@ pub fn apply_studio(
             engine.studio.timing = v;
         }
     }
-    // Synthesize `stream_endpoint` from `stream.protocol` + `stream.server` (+ `stream.key_ref`)
-    // whenever `stream.server` is configured in `studio.json`.
-    if let Some(SettingValue::Text(server_raw)) = is_explicit("stream.server") {
+    if let Some(SettingValue::Text(cf)) = is_explicit("video.color_format") {
+        if matches!(cf.as_str(), "p010" | "p216") && is_explicit("output.video_encoder").is_none() {
+            engine.studio.video_codec = "hevc".to_owned();
+        }
+    }
+    // Synthesize `stream_endpoint` from `stream.protocol` + `stream.server` / `stream.service`
+    // (+ `stream.key_ref`) whenever configured in `studio.json`.
+    let service_preset_url = is_explicit("stream.service")
+        .and_then(|v| match v {
+            SettingValue::Text(s) => Some(s),
+            _ => None,
+        })
+        .and_then(|svc| match svc.trim().to_ascii_lowercase().as_str() {
+            "" | "custom" => None,
+            "twitch" => Some("rtmps://live.twitch.tv/app".to_owned()),
+            "youtube" => Some("rtmps://a.rtmp.youtube.com/live2".to_owned()),
+            "kick" => Some("rtmps://fa723fc1b171.global-contribute.live-video.net/app".to_owned()),
+            "restream" => Some("rtmps://live.restream.io/live".to_owned()),
+            "srt_local" | "srt local" => Some("srt://127.0.0.1:9710".to_owned()),
+            other if other.contains("://") || other.contains('.') || other.contains(':') => {
+                Some(svc.trim().to_owned())
+            }
+            _ => None,
+        });
+    let explicit_server = is_explicit("stream.server").and_then(|v| match v {
+        SettingValue::Text(s) if !s.trim().is_empty() => Some(s),
+        _ => None,
+    });
+    if let Some(server_raw) = explicit_server.or(service_preset_url) {
         let server = server_raw.trim();
         if !server.is_empty() {
             let proto = registry

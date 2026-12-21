@@ -660,6 +660,11 @@ impl RtmpConnection {
             .ok_or(format!("The endpoint {host}:{port} resolved to nothing"))?;
         let mut stream = TcpStream::connect_timeout(&address, timeout)
             .map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+        let low_latency = crate::engine_cli::runtime_settings()
+            .ok()
+            .and_then(|r| r.get_bool("stream.low_latency_network").ok())
+            .unwrap_or(true);
+        let _ = stream.set_nodelay(low_latency);
         stream
             .set_read_timeout(Some(timeout))
             .map_err(|e| format!("Could not set the RTMP read timeout: {e}"))?;
@@ -848,7 +853,21 @@ fn configured_srt_transport() -> R<(crate::transport_srt::TransportConfig, Durat
         let value = settings.get_int(name).map_err(|e| e.to_string())?;
         u64::try_from(value).map_err(|_| format!("{name} must be nonnegative"))
     };
-    let latency = u32::try_from(number("srt.latency_ms")?).map_err(|_| "invalid SRT latency")?;
+    let mut latency = u32::try_from(number("srt.latency_ms")?).map_err(|_| "invalid SRT latency")?;
+    if let Ok((val, origin)) = settings.get_with_origin("stream.low_latency_network") {
+        if matches!(
+            origin,
+            disc_library::settings_registry::Origin::UserOverride
+                | disc_library::settings_registry::Origin::Profile
+                | disc_library::settings_registry::Origin::CliOrServeSession
+        ) && settings.get_with_origin("srt.latency_ms").is_ok_and(|(_, o)| {
+            o == disc_library::settings_registry::Origin::BuiltInDefault
+        }) {
+            if val.as_bool() == Some(false) {
+                latency = latency.saturating_mul(2).max(240);
+            }
+        }
+    }
     let mtu = usize::try_from(number("srt.mtu")?).map_err(|_| "invalid SRT MTU")?;
     let window = usize::try_from(number("srt.window_packets")?).map_err(|_| "invalid SRT window")?;
     let timeout_ms = number("srt.timeout_ms")?;

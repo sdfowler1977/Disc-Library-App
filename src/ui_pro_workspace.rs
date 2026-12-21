@@ -45,10 +45,29 @@ impl App {
             .studio_settings
             .get_text("nle.frame_timing")
             .unwrap_or_else(|_| "cfr".into());
-        let tc_start = self
+        let tc_source = self
             .studio_settings
-            .get_text("nle.timecode_start")
-            .unwrap_or_else(|_| "01:00:00:00".into());
+            .get_text("nle.timecode_source")
+            .unwrap_or_else(|_| "record_run".into());
+        let tc_start = match tc_source.as_str() {
+            "zero_start" => "00:00:00:00".to_owned(),
+            "free_run" => {
+                let sec_of_day = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| (d.as_secs() % 86_400) as u32)
+                    .unwrap_or(0);
+                format!(
+                    "{:02}:{:02}:{:02}:00",
+                    sec_of_day / 3_600,
+                    (sec_of_day % 3_600) / 60,
+                    sec_of_day % 60
+                )
+            }
+            _ => self
+                .studio_settings
+                .get_text("nle.timecode_start")
+                .unwrap_or_else(|_| "01:00:00:00".into()),
+        };
 
         // Pro Studio Workspace Toolbar (y = 50..80): dock layout presets, Studio Mode,
         // Capture Engine Mode, live profile summary, Apply & Reset.
@@ -883,11 +902,22 @@ impl App {
         let pages = tracks.len().div_ceil(visible_rows).max(1);
         self.pro_mixer_page = self.pro_mixer_page.min(pages - 1);
         let start = self.pro_mixer_page * visible_rows;
-        let preview_peak = self
-            .preview_audio
-            .recent_peak
-            .load(std::sync::atomic::Ordering::Relaxed) as f32
-            / 32768.0;
+        let monitoring_dev = self
+            .studio_settings
+            .get_text("audio.monitoring_device")
+            .unwrap_or_else(|_| "Default".into());
+        let monitoring_muted = matches!(
+            monitoring_dev.trim().to_ascii_lowercase().as_str(),
+            "disabled" | "none" | "off"
+        );
+        let preview_peak = if monitoring_muted {
+            0.0
+        } else {
+            self.preview_audio
+                .recent_peak
+                .load(std::sync::atomic::Ordering::Relaxed) as f32
+                / 32768.0
+        };
         let any_solo = !self.pro_solo_tracks.is_empty();
         let any_input_solo = self.pro_solo_tracks.iter().any(|&t| t >= 2);
 

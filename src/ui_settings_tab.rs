@@ -627,7 +627,7 @@ impl App {
             };
 
             if !view.visible {
-                self.btn(c, ctrl_x, ry + 3, 250, 26, "capmode:professional", "Switch mode to edit", 0);
+                self.btn(c, ctrl_x, ry + 3, 250, 26, "capmode:professional", "Professional Mode", 0);
             } else {
                 let rule = self
                     .studio_settings

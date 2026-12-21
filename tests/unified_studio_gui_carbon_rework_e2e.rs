@@ -780,8 +780,14 @@ fn operational_settings_change_real_output_idle_meters_are_zero_and_mixer_is_unc
     work.set_setting("video.output_height", "120");
     work.set_setting("audio.channels", "mono");
     work.set_setting("nle.interchange_format", "all");
+    work.set_setting("nle.timecode_source", "zero_start");
+    work.set_setting("nle.audio_track_layout", "six_track_iso");
     work.set_setting("nle.proxy_enabled", "true");
     work.set_setting("nle.proxy_resolution", "quarter");
+    work.set_setting("vhs.tbc_enabled", "true");
+    work.set_setting("vhs.deinterlace_mode", "bob");
+    work.set_setting("studio.snapping_enabled", "true");
+    work.set_setting("studio.snap_distance_px", "12");
 
     let server = Server::start(&work);
 
@@ -804,10 +810,28 @@ fn operational_settings_change_real_output_idle_meters_are_zero_and_mixer_is_unc
         assert_eq!(tr["peak"].as_f64().unwrap(), 0.0, "idle track peak must be 0.0: {tr}");
     }
 
-    // 2. Record with scaled 160x120 output, mono audio, NLE sidecars (EDL + FCPXML + AAF), and proxy MP4.
+    // 2. Record with scaled 160x120 output, mono audio, VHS TBC/bob deinterlace, NLE sidecars (EDL + FCPXML + AAF), and proxy MP4.
     let src_media = work.media_fixture_with_sound("op_src", 130, 440.0, 880.0);
     server.call("scene_new", json!({"name": "OpScene", "width": 96, "height": 64}));
-    server.call("source_switch", json!({"kind": "media", "id": src_media, "scene": "OpScene"}));
+    server.call("source_switch", json!({"kind": "media", "id": src_media, "layer": "MediaLayer", "scene": "OpScene"}));
+
+    // Verify canvas guide snapping (`studio.snapping_enabled` + `studio.snap_distance_px`).
+    let snapped = server.call(
+        "layer_transform",
+        json!({"scene": "OpScene", "layer": "MediaLayer", "x": 7, "y": 9, "width": 96, "height": 64}),
+    );
+    assert_eq!(snapped["x"], 0, "x=7 within snap_distance_px=12 must snap to 0: {snapped}");
+    assert_eq!(snapped["y"], 0, "y=9 within snap_distance_px=12 must snap to 0: {snapped}");
+    assert_eq!(snapped["snapped"], true);
+    server.call("settings_set", json!({"key": "studio.snapping_enabled", "value": "false"}));
+    let unsnapped = server.call(
+        "layer_transform",
+        json!({"scene": "OpScene", "layer": "MediaLayer", "x": 7, "y": 9, "width": 96, "height": 64}),
+    );
+    assert_eq!((unsnapped["x"].as_i64(), unsnapped["y"].as_i64()), (Some(7), Some(9)));
+    assert_eq!(unsnapped["snapped"], false);
+    server.call("layer_transform", json!({"scene": "OpScene", "layer": "MediaLayer", "x": 0, "y": 0, "width": 96, "height": 64}));
+
     server.call("capture_start", json!({"name": "op_deliverable", "scene": "OpScene"}));
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -836,6 +860,13 @@ fn operational_settings_change_real_output_idle_meters_are_zero_and_mixer_is_unc
     for s in sidecars {
         let p = PathBuf::from(s.as_str().unwrap());
         assert!(p.is_file() && fs::metadata(&p).unwrap().len() > 32, "empty sidecar {}", p.display());
+        if p.extension().and_then(|e| e.to_str()) == Some("aaf") {
+            let aaf = fs::read_to_string(&p).unwrap();
+            assert!(aaf.contains("timecode_source=\"zero_start\""), "{aaf}");
+            assert!(aaf.contains("timecode_start=\"00:00:00:00\""), "{aaf}");
+            assert!(aaf.contains("audio_layout=\"six_track_iso\""), "{aaf}");
+            assert!(aaf.contains("name=\"A6\""), "{aaf}");
+        }
     }
     let proxy_path = PathBuf::from(
         stopped["proxy_output"]
