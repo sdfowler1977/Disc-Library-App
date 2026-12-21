@@ -1557,170 +1557,460 @@ pub fn resolve_capture_auto_record(extra: &ExtraSettings) -> Resolved<bool> {
     )
 }
 
+fn resolve_bool_with_config(
+    cli: Option<(&str, bool)>,
+    env_var: Option<(&str, Option<String>)>,
+    cfg_file: Option<(&str, Option<bool>)>,
+    gui: bool,
+    default_val: bool,
+) -> Resolved<bool> {
+    if let Some((flag, val)) = cli {
+        return Resolved {
+            value: val,
+            source: OverrideSource::Cli(flag.to_owned()),
+        };
+    }
+    if let Some((var, Some(val))) = env_var {
+        return Resolved {
+            value: parse_truthy(&val),
+            source: OverrideSource::Env(var.to_owned()),
+        };
+    }
+    if let Some((name, Some(val))) = cfg_file {
+        return Resolved {
+            value: val,
+            source: OverrideSource::ConfigFile(name.to_owned()),
+        };
+    }
+    if gui != default_val {
+        return Resolved {
+            value: gui,
+            source: OverrideSource::Gui,
+        };
+    }
+    Resolved {
+        value: default_val,
+        source: OverrideSource::Default,
+    }
+}
+
+/// Path of the Studio settings file (`studio.json`) in the unified data directory.
+pub fn studio_settings_path() -> PathBuf {
+    unified_data_dir().join("studio.json")
+}
+
+fn validate_studio_tbc_entry(path: &Path, key: &str, value: &serde_json::Value) -> Result<(), String> {
+    match key {
+        "tbc.crosstalk"
+        | "tbc.chroma_align"
+        | "tbc.head_switch"
+        | "tbc.head_switch_inpaint"
+        | "tbc.dropouts"
+        | "tbc.temporal_reference" => {
+            if value.is_boolean() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{}: {key} must be a boolean, got {value}",
+                    path.display()
+                ))
+            }
+        }
+        "tbc.jitter_strength" => match value.as_f64() {
+            Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => Ok(()),
+            _ => Err(format!(
+                "{}: {key} must be a finite number between 0 and 1, got {value}",
+                path.display()
+            )),
+        },
+        "tbc.jitter_limit"
+        | "tbc.jitter_confidence"
+        | "tbc.dropout_threshold"
+        | "tbc.temporal_motion_limit" => match value.as_f64() {
+            Some(v) if v.is_finite() && v >= 0.0 => Ok(()),
+            _ => Err(format!(
+                "{}: {key} must be a non-negative finite number, got {value}",
+                path.display()
+            )),
+        },
+        "tbc.chroma_delay_limit"
+        | "tbc.head_switch_max_lines"
+        | "tbc.dropout_max_run"
+        | "tbc.workers" => match value.as_i64() {
+            Some(v) if v >= 0 => Ok(()),
+            _ => Err(format!(
+                "{}: {key} must be a non-negative whole number, got {value}",
+                path.display()
+            )),
+        },
+        _ => Err(format!("{}: unknown setting {key:?}", path.display())),
+    }
+}
+
+/// Read persisted Studio overrides from `studio.json` (profile overlaid by overrides).
+/// Returns an empty map when `studio.json` does not exist, and an explicit error naming
+/// `studio.json` when the file is unreadable, malformed JSON, or contains invalid `tbc.*` values.
+pub fn load_studio_overrides() -> Result<BTreeMap<String, serde_json::Value>, String> {
+    let path = studio_settings_path();
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let document: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let object = document
+        .as_object()
+        .ok_or_else(|| format!("{}: expected a JSON object", path.display()))?;
+    for mode_key in ["mode", "capture_mode", "adv.capture_mode"] {
+        if let Some(value) = object.get(mode_key) {
+            if !value.is_string() {
+                return Err(format!("{}: {mode_key} must be a string", path.display()));
+            }
+        }
+    }
+    if let Some(proposals) = object.get("proposals") {
+        if !proposals.is_object() {
+            return Err(format!(
+                "{}: the proposals section must be an object",
+                path.display()
+            ));
+        }
+    }
+    let mut merged = BTreeMap::new();
+    for section in ["profile", "overrides"] {
+        let Some(values) = object.get(section) else {
+            continue;
+        };
+        let values = values.as_object().ok_or_else(|| {
+            format!(
+                "{}: the {section} section must be an object",
+                path.display()
+            )
+        })?;
+        for (key, value) in values {
+            if key.starts_with("tbc.") {
+                validate_studio_tbc_entry(&path, key, value)?;
+            }
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(merged)
+}
+
+/// Persist one or more validated `tbc.*` overrides into `studio.json` atomically,
+/// preserving all other sections and keys. Fails explicitly if existing `studio.json` is corrupt.
+pub fn save_studio_tbc_overrides(pairs: &[(&str, serde_json::Value)]) -> Result<(), String> {
+    let path = studio_settings_path();
+    for (key, value) in pairs {
+        if !key.starts_with("tbc.") {
+            return Err(format!("Expected a tbc.* setting key, got {key:?}"));
+        }
+        validate_studio_tbc_entry(&path, key, value)?;
+    }
+    let mut document: serde_json::Value = match fs::read_to_string(&path) {
+        Ok(text) => {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            if !parsed.is_object() {
+                return Err(format!("{}: expected a JSON object", path.display()));
+            }
+            parsed
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({
+            "mode": "basic",
+            "profile": {},
+            "overrides": {},
+            "proposals": {},
+        }),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let root = document
+        .as_object_mut()
+        .ok_or_else(|| format!("{}: expected a JSON object", path.display()))?;
+    if !root.contains_key("overrides") {
+        root.insert(
+            "overrides".to_owned(),
+            serde_json::Value::Object(serde_json::Map::new()),
+        );
+    }
+    let overrides = root
+        .get_mut("overrides")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| {
+            format!(
+                "{}: the overrides section must be an object",
+                path.display()
+            )
+        })?;
+    for (key, value) in pairs {
+        overrides.insert((*key).to_owned(), value.clone());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut file = fs::File::create_new(&tmp)
+        .map_err(|e| format!("Could not open {}: {e}", tmp.display()))?;
+    file.write_all(document.to_string().as_bytes())
+        .map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("Could not sync {}: {e}", tmp.display()))?;
+    drop(file);
+    fs::rename(&tmp, &path).map_err(|e| format!("Could not move {}: {e}", tmp.display()))
+}
+
 // ---------------------------------------------------------------------------
 // The time-base correction engine
 //
 // Every knob the engine exposes is a runtime setting, resolved through the
-// same chain as every other setting: CLI > env (DISC_TBC_*) > config > GUI >
-// default. None of them carries a ceiling the program invented.
+// same chain as every other setting: CLI > env (DISC_TBC_*) > studio.json >
+// GUI > default. None of them carries a ceiling the program invented.
 // ---------------------------------------------------------------------------
 
-fn tbc_switch(key: &str, var: &str, gui: bool, default: bool) -> Resolved<bool> {
+fn tbc_env(var: &str, studio_key: &str) -> (String, Option<String>) {
+    if let Ok(val) = env::var(var) {
+        if !val.trim().is_empty() {
+            return (var.to_owned(), Some(val));
+        }
+    }
+    if let Ok(Some((studio_var, val))) = studio_environment(studio_key) {
+        if !val.trim().is_empty() {
+            return (studio_var, Some(val));
+        }
+    }
+    (var.to_owned(), None)
+}
+
+fn tbc_switch(
+    key: &str,
+    var: &str,
+    studio_key: &str,
+    gui: bool,
+    default: bool,
+) -> Resolved<bool> {
     let cli = get_cli_override(key).map(|(f, v)| (f, parse_truthy(&v)));
-    let env_val = env::var(var).ok();
-    resolve_bool(
+    let (env_name, env_val) = tbc_env(var, studio_key);
+    let studio_val = load_studio_overrides()
+        .ok()
+        .and_then(|map| map.get(studio_key).and_then(serde_json::Value::as_bool));
+    resolve_bool_with_config(
         cli.as_ref().map(|(f, v)| (f.as_str(), *v)),
-        Some((var, env_val)),
+        Some((env_name.as_str(), env_val)),
+        Some(("studio.json", studio_val)),
         gui,
         default,
     )
 }
 
-fn tbc_number(key: &str, var: &str, gui: &str, default: &str) -> Resolved<String> {
+fn tbc_number(
+    key: &str,
+    var: &str,
+    studio_key: &str,
+    gui: &str,
+    default: &str,
+) -> Resolved<String> {
     let cli = get_cli_override(key);
-    let env_val = env::var(var).ok();
+    let (env_name, env_val) = tbc_env(var, studio_key);
+    let studio_val = load_studio_overrides().ok().and_then(|map| {
+        map.get(studio_key)
+            .and_then(serde_json::Value::as_number)
+            .map(ToString::to_string)
+    });
     resolve_str(
         cli.as_ref().map(|(f, v)| (f.as_str(), v.as_str())),
-        Some((var, env_val)),
-        None,
+        Some((env_name.as_str(), env_val)),
+        Some(("studio.json", studio_val)),
         gui,
         default,
     )
 }
 
 /// Crosstalk comb filter: separates the luma and chroma crosstalk of the tape.
-/// Priority: CLI > env (DISC_TBC_CROSSTALK) > config.
+/// Priority: CLI > env (DISC_TBC_CROSSTALK) > studio.json > config.
 pub fn resolve_tbc_crosstalk(extra: &ExtraSettings) -> Resolved<bool> {
-    tbc_switch("tbc_crosstalk", "DISC_TBC_CROSSTALK", extra.tbc_crosstalk, true)
+    tbc_switch(
+        "tbc_crosstalk",
+        "DISC_TBC_CROSSTALK",
+        "tbc.crosstalk",
+        extra.tbc_crosstalk,
+        true,
+    )
 }
 
 /// Largest horizontal correction the jitter search may apply, in pixels.
-/// Priority: CLI > env (DISC_TBC_JITTER_LIMIT) > config.
+/// Priority: CLI > env (DISC_TBC_JITTER_LIMIT) > studio.json > config.
 pub fn resolve_tbc_jitter_limit(extra: &ExtraSettings) -> Resolved<String> {
-    tbc_number("tbc_jitter_limit", "DISC_TBC_JITTER_LIMIT", &extra.tbc_jitter_limit, "8")
+    tbc_number(
+        "tbc_jitter_limit",
+        "DISC_TBC_JITTER_LIMIT",
+        "tbc.jitter_limit",
+        &extra.tbc_jitter_limit,
+        "8",
+    )
 }
 
 /// Correction strength, a fraction of the measured jitter correction.
-/// Priority: CLI > env (DISC_TBC_JITTER_STRENGTH) > config.
+/// Priority: CLI > env (DISC_TBC_JITTER_STRENGTH) > studio.json > config.
 pub fn resolve_tbc_jitter_strength(extra: &ExtraSettings) -> Resolved<String> {
     tbc_number(
         "tbc_jitter_strength",
         "DISC_TBC_JITTER_STRENGTH",
+        "tbc.jitter_strength",
         &extra.tbc_jitter_strength,
         "1",
     )
 }
 
 /// Confidence margin a jitter match has to beat to be accepted.
-/// Priority: CLI > env (DISC_TBC_JITTER_CONFIDENCE) > config.
+/// Priority: CLI > env (DISC_TBC_JITTER_CONFIDENCE) > studio.json > config.
 pub fn resolve_tbc_jitter_confidence(extra: &ExtraSettings) -> Resolved<String> {
     tbc_number(
         "tbc_jitter_confidence",
         "DISC_TBC_JITTER_CONFIDENCE",
+        "tbc.jitter_confidence",
         &extra.tbc_jitter_confidence,
         "0.05",
     )
 }
 
 /// Chroma delay alignment against the corrected luma.
-/// Priority: CLI > env (DISC_TBC_CHROMA_ALIGN) > config.
+/// Priority: CLI > env (DISC_TBC_CHROMA_ALIGN) > studio.json > config.
 pub fn resolve_tbc_chroma_align(extra: &ExtraSettings) -> Resolved<bool> {
-    tbc_switch("tbc_chroma_align", "DISC_TBC_CHROMA_ALIGN", extra.tbc_chroma_align, true)
+    tbc_switch(
+        "tbc_chroma_align",
+        "DISC_TBC_CHROMA_ALIGN",
+        "tbc.chroma_align",
+        extra.tbc_chroma_align,
+        true,
+    )
 }
 
 /// Chroma delay search limit, in chroma samples.
-/// Priority: CLI > env (DISC_TBC_CHROMA_DELAY_LIMIT) > config.
+/// Priority: CLI > env (DISC_TBC_CHROMA_DELAY_LIMIT) > studio.json > config.
 pub fn resolve_tbc_chroma_delay_limit(extra: &ExtraSettings) -> Resolved<String> {
     tbc_number(
         "tbc_chroma_delay_limit",
         "DISC_TBC_CHROMA_DELAY_LIMIT",
+        "tbc.chroma_delay_limit",
         &extra.tbc_chroma_delay_limit,
         "4",
     )
 }
 
 /// Head-switch band detection at the field edges.
-/// Priority: CLI > env (DISC_TBC_HEAD_SWITCH) > config.
+/// Priority: CLI > env (DISC_TBC_HEAD_SWITCH) > studio.json > config.
 pub fn resolve_tbc_head_switch(extra: &ExtraSettings) -> Resolved<bool> {
-    tbc_switch("tbc_head_switch", "DISC_TBC_HEAD_SWITCH", extra.tbc_head_switch, true)
+    tbc_switch(
+        "tbc_head_switch",
+        "DISC_TBC_HEAD_SWITCH",
+        "tbc.head_switch",
+        extra.tbc_head_switch,
+        true,
+    )
 }
 
 /// Head-switch band inpainting from the lines beside the band.
-/// Priority: CLI > env (DISC_TBC_HEAD_SWITCH_INPAINT) > config.
+/// Priority: CLI > env (DISC_TBC_HEAD_SWITCH_INPAINT) > studio.json > config.
 pub fn resolve_tbc_head_switch_inpaint(extra: &ExtraSettings) -> Resolved<bool> {
     tbc_switch(
         "tbc_head_switch_inpaint",
         "DISC_TBC_HEAD_SWITCH_INPAINT",
+        "tbc.head_switch_inpaint",
         extra.tbc_head_switch_inpaint,
         true,
     )
 }
 
 /// Head-switch band, in rows.
-/// Priority: CLI > env (DISC_TBC_HEAD_SWITCH_MAX_LINES) > config.
+/// Priority: CLI > env (DISC_TBC_HEAD_SWITCH_MAX_LINES) > studio.json > config.
 pub fn resolve_tbc_head_switch_max_lines(extra: &ExtraSettings) -> Resolved<String> {
     tbc_number(
         "tbc_head_switch_max_lines",
         "DISC_TBC_HEAD_SWITCH_MAX_LINES",
+        "tbc.head_switch_max_lines",
         &extra.tbc_head_switch_max_lines,
         "16",
     )
 }
 
 /// Dropout detection and concealment.
-/// Priority: CLI > env (DISC_TBC_DROPOUTS) > config.
+/// Priority: CLI > env (DISC_TBC_DROPOUTS) > studio.json > config.
 pub fn resolve_tbc_dropouts(extra: &ExtraSettings) -> Resolved<bool> {
-    tbc_switch("tbc_dropouts", "DISC_TBC_DROPOUTS", extra.tbc_dropouts, true)
+    tbc_switch(
+        "tbc_dropouts",
+        "DISC_TBC_DROPOUTS",
+        "tbc.dropouts",
+        extra.tbc_dropouts,
+        true,
+    )
 }
 
 /// Deviation from the local median that marks a dropout, in code values.
-/// Priority: CLI > env (DISC_TBC_DROPOUT_THRESHOLD) > config.
+/// Priority: CLI > env (DISC_TBC_DROPOUT_THRESHOLD) > studio.json > config.
 pub fn resolve_tbc_dropout_threshold(extra: &ExtraSettings) -> Resolved<String> {
     tbc_number(
         "tbc_dropout_threshold",
         "DISC_TBC_DROPOUT_THRESHOLD",
+        "tbc.dropout_threshold",
         &extra.tbc_dropout_threshold,
         "48",
     )
 }
 
 /// Longest damaged run replaced, in pixels.
-/// Priority: CLI > env (DISC_TBC_DROPOUT_MAX_RUN) > config.
+/// Priority: CLI > env (DISC_TBC_DROPOUT_MAX_RUN) > studio.json > config.
 pub fn resolve_tbc_dropout_max_run(extra: &ExtraSettings) -> Resolved<String> {
     tbc_number(
         "tbc_dropout_max_run",
         "DISC_TBC_DROPOUT_MAX_RUN",
+        "tbc.dropout_max_run",
         &extra.tbc_dropout_max_run,
         "8",
     )
 }
 
 /// Temporal reference taken from the previous picture.
-/// Priority: CLI > env (DISC_TBC_TEMPORAL_REFERENCE) > config.
+/// Priority: CLI > env (DISC_TBC_TEMPORAL_REFERENCE) > studio.json > config.
 pub fn resolve_tbc_temporal_reference(extra: &ExtraSettings) -> Resolved<bool> {
     tbc_switch(
         "tbc_temporal_reference",
         "DISC_TBC_TEMPORAL_REFERENCE",
+        "tbc.temporal_reference",
         extra.tbc_temporal_reference,
         true,
     )
 }
 
 /// Motion beyond which the temporal reference is dropped, in code values.
-/// Priority: CLI > env (DISC_TBC_TEMPORAL_MOTION_LIMIT) > config.
+/// Priority: CLI > env (DISC_TBC_TEMPORAL_MOTION_LIMIT) > studio.json > config.
 pub fn resolve_tbc_temporal_motion_limit(extra: &ExtraSettings) -> Resolved<String> {
     tbc_number(
         "tbc_temporal_motion_limit",
         "DISC_TBC_TEMPORAL_MOTION_LIMIT",
+        "tbc.temporal_motion_limit",
         &extra.tbc_temporal_motion_limit,
         "24",
     )
 }
 
 /// Worker bands for the correction engine. Zero picks the usable core count.
-/// Priority: CLI > env (DISC_TBC_WORKERS) > config.
+/// Priority: CLI > env (DISC_TBC_WORKERS) > studio.json > config.
 pub fn resolve_tbc_workers(extra: &ExtraSettings) -> Resolved<String> {
-    tbc_number("tbc_workers", "DISC_TBC_WORKERS", &extra.tbc_workers, "0")
+    tbc_number(
+        "tbc_workers",
+        "DISC_TBC_WORKERS",
+        "tbc.workers",
+        &extra.tbc_workers,
+        "0",
+    )
 }
 
 /// Environment variables and the CLI override store are process-wide; every test that
@@ -2780,6 +3070,62 @@ mod tests {
         .unwrap();
         let rows = load_capture_rows();
         assert_eq!(rows, vec![("cap.basic.fps".to_owned(), "60".to_owned())]);
+    }
+
+    #[test]
+    fn studio_json_tbc_overrides_resolve_and_fail_on_corrupt_file() {
+        let _lock = super::test_env_lock();
+        let data = super::TestDataDir::new("studio-tbc");
+        clear_cli_overrides();
+        let _env = EnvGuard::clear(&[
+            "DISC_TBC_JITTER_STRENGTH",
+            "DISC_LIBRARY_TBC_JITTER_STRENGTH",
+            "DISC_TBC_CROSSTALK",
+            "DISC_LIBRARY_TBC_CROSSTALK",
+        ]);
+        let extra = ExtraSettings::default();
+        assert_eq!(resolve_tbc_jitter_strength(&extra).value, "1");
+        assert!(resolve_tbc_crosstalk(&extra).value);
+
+        save_studio_tbc_overrides(&[
+            ("tbc.jitter_strength", serde_json::json!(0.5)),
+            ("tbc.crosstalk", serde_json::json!(false)),
+            ("tbc.workers", serde_json::json!(4)),
+        ])
+        .unwrap();
+
+        let strength = resolve_tbc_jitter_strength(&extra);
+        assert_eq!(strength.value, "0.5");
+        assert_eq!(
+            strength.source,
+            OverrideSource::ConfigFile("studio.json".into())
+        );
+        let crosstalk = resolve_tbc_crosstalk(&extra);
+        assert!(!crosstalk.value);
+        assert_eq!(
+            crosstalk.source,
+            OverrideSource::ConfigFile("studio.json".into())
+        );
+        assert_eq!(resolve_tbc_workers(&extra).value, "4");
+
+        // CLI still beats studio.json.
+        set_cli_override("tbc_jitter_strength", "--tbc-jitter-strength", "0.25");
+        assert_eq!(resolve_tbc_jitter_strength(&extra).value, "0.25");
+        clear_cli_overrides();
+
+        // Corrupt JSON fails explicitly with a studio.json diagnostic.
+        fs::write(data.path.join("studio.json"), "{broken").unwrap();
+        let err = load_studio_overrides().unwrap_err();
+        assert!(err.contains("studio.json"), "{err}");
+
+        // Invalid TBC value type or range fails explicitly.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"tbc.jitter_limit":-3}}"#,
+        )
+        .unwrap();
+        let err = load_studio_overrides().unwrap_err();
+        assert!(err.contains("tbc.jitter_limit"), "{err}");
     }
 }
 

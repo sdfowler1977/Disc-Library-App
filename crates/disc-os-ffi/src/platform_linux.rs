@@ -79,6 +79,7 @@ api!(xlib,
 );
 api!(gtk,
  gtk_init_check(argc:P,argv:P)->i32;gtk_file_chooser_native_new(title:*const i8,parent:P,action:i32,accept:*const i8,cancel:*const i8)->P;
+ gtk_file_chooser_set_current_name(d:P,name:*const i8)->();gtk_file_chooser_set_do_overwrite_confirmation(d:P,confirm:i32)->();
  gtk_native_dialog_run(dialog:P)->i32;gtk_file_chooser_get_filename(d:P)->*mut i8;gtk_native_dialog_destroy(d:P)->();
  gtk_dialog_run(d:P)->i32;gtk_widget_destroy(d:P)->();gtk_events_pending()->i32;gtk_main_iteration_do(block:i32)->i32;
  gtk_clipboard_get(a:P)->P;gdk_atom_intern_static_string(s:*const i8)->P;gtk_clipboard_set_text(c:P,s:*const i8,n:i32)->();gtk_clipboard_store(c:P)->();
@@ -240,6 +241,16 @@ pub fn safe_gtk_init_check(argc:P, argv:P) -> i32 {
 pub fn safe_gtk_file_chooser_native_new(title:*const i8, parent:P, action:i32, accept:*const i8, cancel:*const i8) -> P {
     // SAFETY: arguments are forwarded unchanged from the original gtk_file_chooser_native_new call sites; callers pass handles and buffers valid for the call.
     unsafe { gtk_file_chooser_native_new(title,parent,action,accept,cancel) }
+}
+/// Safe wrapper for gtk_file_chooser_set_current_name (gtk).
+pub fn safe_gtk_file_chooser_set_current_name(d:P, name:*const i8) {
+    // SAFETY: d is a live GtkFileChooserNative pointer and name is a NUL-terminated UTF-8 CString.
+    unsafe { gtk_file_chooser_set_current_name(d, name) }
+}
+/// Safe wrapper for gtk_file_chooser_set_do_overwrite_confirmation (gtk).
+pub fn safe_gtk_file_chooser_set_do_overwrite_confirmation(d:P, confirm:i32) {
+    // SAFETY: d is a live GtkFileChooserNative pointer and confirm is a GTK boolean integer.
+    unsafe { gtk_file_chooser_set_do_overwrite_confirmation(d, confirm) }
 }
 /// Safe wrapper for gtk_native_dialog_run (gtk).
 pub fn safe_gtk_native_dialog_run(dialog:P) -> i32 {

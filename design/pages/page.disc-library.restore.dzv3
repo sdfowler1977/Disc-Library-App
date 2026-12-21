@@ -1,0 +1,46 @@
+{
+  "content_digest": "sha256:9ad8b71717a4bef8fe29144b62b29751661bbd9011caa8fe0e6de9f4f0fa1cb2",
+  "content_widgets": [
+    "widget.disc-library.vhs-restore",
+    "widget.disc-library.restore-presets"
+  ],
+  "declaration_kind": "main_page",
+  "description": "VHS tape restoration, time-base correction, before-after picture preview and preset media restoration.",
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "document_generation": "host_owned",
+    "fallback": "cpu_semantic_baseline",
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "ownership": "caller_owned",
+      "slots": [
+        "title_action",
+        "primary_work",
+        "live_config",
+        "evidence_status",
+        "overlay_stack",
+        "context_support",
+        "breakaway_registry"
+      ],
+      "stable_identity_required": true
+    },
+    "surface_identity": "page.disc-library.restore"
+  },
+  "id": "page.disc-library.restore",
+  "layout": {
+    "controls": "three_column",
+    "output_picker": "file_save",
+    "preview": "before_after_split",
+    "report": "measured_summary"
+  },
+  "stable_id": "6f8a2b41-9c35-4d70-a8e2-4b1c9d3e6f07",
+  "surface_class": "main_page",
+  "title": "VHS restore",
+  "web_policy": {
+    "authorizes_web": false,
+    "html_webview": false
+  }
+}

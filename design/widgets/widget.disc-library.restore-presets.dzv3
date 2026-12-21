@@ -34,6 +34,13 @@
       ],
       "id": "acceptance.widget.restore_presets.export_writes_the_plan",
       "statement": "When the export command runs, the plan is written for the user."
+    },
+    {
+      "expected": [
+        "The selected preset restores the source media and writes a valid output container."
+      ],
+      "id": "acceptance.widget.restore_presets.restore_media_writes_restored_file",
+      "statement": "When the restore media command runs, the selected preset processes the media file end-to-end."
     }
   ],
   "accessibility": {
@@ -66,9 +73,10 @@
   "actions": [],
   "capabilities": [
     "restore.presets",
-    "restore.plan"
+    "restore.plan",
+    "restore.media"
   ],
-  "content_digest": "sha256:fb7495ba5e09b52738444257b0f123199043bd473207c8c4479c8b5adcc06d15",
+  "content_digest": "sha256:904421928d8690af268cc676a087a6952781c27cadb9a93f15a90d204b6edc2c",
   "data_contracts": [
     "restore.presets"
   ],
@@ -725,6 +733,39 @@
         "stable_id": "a3325f7d-7279-4979-8ddd-aef91037c4cf",
         "type": "component.v3.control.button",
         "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "action.disc-library.restore_presets.restore_media",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 30,
+          "minimum_width_dip": 120,
+          "order": 7,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "restore_media",
+          "label": "Restore media"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Run the selected preset restoration over the chosen media file and write the restored output.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Restore media",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "b7c4d192-5e83-4a17-9c26-8f1d4e3a7b05",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
       }
     ],
     "id": "widget.disc-library.restore-presets",
@@ -822,7 +863,7 @@
     "effective_date": "2026-08-26",
     "id": "universal-template-minimum",
     "normative": true,
-    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
+    "reference": "universal-template-minimum",
     "revision": "SOTA Baseline 8.0",
     "runtime_authority": false
   },

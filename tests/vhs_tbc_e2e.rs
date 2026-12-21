@@ -216,11 +216,178 @@ fn container_of(path: &Path) -> &'static str {
     let bytes = std::fs::read(path).expect("the written file exists");
     if bytes.starts_with(b"DISCTAPE1") {
         "tape capture"
-    } else if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
-        "MP4"
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        if &bytes[8..12] == b"qt  " {
+            "MOV"
+        } else {
+            "MP4"
+        }
+    } else if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        "EBML"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"AVI " {
+        "AVI"
+    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0xBA]) {
+        "MPEG-PS"
+    } else if bytes.len() >= 188 && bytes[0] == 0x47 {
+        "MPEG-TS"
+    } else if bytes.len() >= 192 && bytes[4] == 0x47 {
+        "M2TS"
     } else {
-        "neither a tape capture nor an MP4"
+        "unknown"
     }
+}
+
+/// Run external `ffmpeg` to synthesize fixtures or verify strict decoding.
+fn ffmpeg(args: &[&str]) -> std::process::Output {
+    Command::new("ffmpeg")
+        .arg("-hide_banner")
+        .arg("-nostdin")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("external ffmpeg executes")
+}
+
+/// Verify an output media file decodes completely with zero errors via external `ffmpeg -v error`.
+fn assert_ffmpeg_decodes_cleanly(path: &Path) {
+    let out = ffmpeg(&[
+        "-v",
+        "error",
+        "-i",
+        path.to_str().unwrap(),
+        "-f",
+        "null",
+        "-",
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stderr.trim().is_empty(),
+        "external ffmpeg reported decode errors on {}: status={:?} stderr={stderr}",
+        path.display(),
+        out.status.code()
+    );
+}
+
+/// Probe a media file with external `ffprobe` returning parsed JSON streams and format.
+fn ffprobe_json(path: &Path) -> V {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("external ffprobe executes");
+    assert!(
+        out.status.success(),
+        "ffprobe failed on {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("ffprobe output is valid JSON")
+}
+
+/// Compute independent audio RMS energy of stream `0:a:{track_idx}` via external `ffmpeg`.
+fn audio_track_rms(path: &Path, track_idx: usize) -> f64 {
+    let map = format!("0:a:{track_idx}");
+    let out = ffmpeg(&[
+        "-v",
+        "error",
+        "-i",
+        path.to_str().unwrap(),
+        "-map",
+        &map,
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        "pipe:1",
+    ]);
+    assert!(
+        out.status.success(),
+        "ffmpeg audio decode failed on {} ({map}): {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let samples = out.stdout.len() / 2;
+    assert!(samples > 0, "decoded audio stream {map} in {} is empty", path.display());
+    let sum_sq: f64 = out
+        .stdout
+        .chunks_exact(2)
+        .map(|c| {
+            let s = i16::from_le_bytes([c[0], c[1]]) as f64;
+            s * s
+        })
+        .sum();
+    (sum_sq / samples as f64).sqrt()
+}
+
+/// Decode a media file to raw YUV420p bytes via external `ffmpeg` and compute per-plane PSNR.
+fn external_yuv420p_psnr(reference: &Path, candidate: &Path, width: usize, height: usize) -> (f64, f64, f64) {
+    let decode = |p: &Path| -> Vec<u8> {
+        let out = ffmpeg(&[
+            "-v",
+            "error",
+            "-i",
+            p.to_str().unwrap(),
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]);
+        assert!(
+            out.status.success(),
+            "ffmpeg rawvideo decode failed on {}: {}",
+            p.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let a = decode(reference);
+    let b = decode(candidate);
+    let y_len = width * height;
+    let c_len = (width / 2) * (height / 2);
+    let frame_len = y_len + 2 * c_len;
+    assert!(a.len() >= frame_len && b.len() >= frame_len, "raw YUV buffers too small");
+    let frames = (a.len() / frame_len).min(b.len() / frame_len);
+    assert!(frames >= 1);
+    let mut mse_y = 0.0f64;
+    let mut mse_u = 0.0f64;
+    let mut mse_v = 0.0f64;
+    for f in 0..frames {
+        let off = f * frame_len;
+        for i in 0..y_len {
+            let d = a[off + i] as f64 - b[off + i] as f64;
+            mse_y += d * d;
+        }
+        for i in 0..c_len {
+            let du = a[off + y_len + i] as f64 - b[off + y_len + i] as f64;
+            let dv = a[off + y_len + c_len + i] as f64 - b[off + y_len + c_len + i] as f64;
+            mse_u += du * du;
+            mse_v += dv * dv;
+        }
+    }
+    let to_psnr = |sum_sq: f64, count: usize| -> f64 {
+        let mse = sum_sq / count as f64;
+        if mse <= 1e-12 {
+            99.0
+        } else {
+            10.0 * (255.0 * 255.0 / mse).log10()
+        }
+    };
+    (
+        to_psnr(mse_y, frames * y_len),
+        to_psnr(mse_u, frames * c_len),
+        to_psnr(mse_v, frames * c_len),
+    )
 }
 
 /// Read the luma plane back out of a written container.
@@ -823,6 +990,8 @@ fn a_real_video_file_is_restored_and_never_spoofs_its_container() {
 
     // The binary reads the tape capture and writes a real MP4: the owned
     // encoder codes the pictures and the owned muxer writes the file.
+    // Leave the TBC stages off on this initial transcode so `tape.mp4`
+    // retains the degraded tape's jitter for the decode-and-restore check below.
     let movie = dir.join("tape.mp4");
     let result = run_restore(None, &[], &[
         capture.to_str().unwrap(),
@@ -830,6 +999,16 @@ fn a_real_video_file_is_restored_and_never_spoofs_its_container() {
         "--tracking",
         "0",
         "--head-switch",
+        "off",
+        "--tbc-jitter-limit",
+        "0",
+        "--tbc-head-switch",
+        "off",
+        "--tbc-dropouts",
+        "off",
+        "--tbc-chroma-align",
+        "off",
+        "--tbc-crosstalk",
         "off",
     ]);
     assert!(
@@ -918,9 +1097,39 @@ fn a_real_video_file_is_restored_and_never_spoofs_its_container() {
         mae(&round_tripped, &luma)
     );
 
-    // R5 in the refusal: every video container this path does not write is
-    // refused with a clean message and leaves no file behind.
-    for extension in ["mkv", "mov", "avi", "webm"] {
+    // Multi-container outputs: .mkv, .mov, .avi, .webm all write genuine bytes
+    // for their requested container and decode cleanly via external ffprobe/ffmpeg.
+    for (extension, expected_kind) in [
+        ("mkv", "EBML"),
+        ("mov", "MOV"),
+        ("avi", "AVI"),
+        ("webm", "EBML"),
+    ] {
+        let target = dir.join(format!("real.{extension}"));
+        let result = run_restore(None, &[], &[
+            capture.to_str().unwrap(),
+            target.to_str().unwrap(),
+            "--tracking",
+            "0",
+            "--head-switch",
+            "off",
+        ]);
+        assert!(
+            result.status.success(),
+            "the {extension} destination writes genuine {extension} bytes: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            container_of(&target),
+            expected_kind,
+            "the {extension} file carries genuine {expected_kind} header bytes"
+        );
+        assert_ffmpeg_decodes_cleanly(&target);
+    }
+
+    // R5 strict refusal: unsupported / audio-only / raw extensions are refused
+    // cleanly with a non-zero exit and leave NO file behind.
+    for extension in ["wav", "flac", "mp3", "m4a", "aac", "ogg", "yuv", "txt"] {
         let target = dir.join(format!("refuse.{extension}"));
         let result = run_restore(None, &[], &[
             capture.to_str().unwrap(),
@@ -932,11 +1141,11 @@ fn a_real_video_file_is_restored_and_never_spoofs_its_container() {
         ]);
         assert!(
             !result.status.success(),
-            "the {extension} destination is refused, not filled with another container"
+            "the {extension} destination must be refused, not filled with another container"
         );
         let stderr = String::from_utf8_lossy(&result.stderr).to_string();
         assert!(
-            stderr.contains("MP4") && stderr.contains(extension),
+            stderr.contains(extension),
             "the refusal names what was asked for: {stderr}"
         );
         assert!(
@@ -973,37 +1182,583 @@ fn a_real_video_file_is_restored_and_never_spoofs_its_container() {
         "MP4",
         "the served MP4 destination holds an MP4"
     );
+    assert_ffmpeg_decodes_cleanly(&served);
 
-    let refused = dir.join("served.mkv");
-    let answer = server.post(&json!({
-        "jsonrpc": "2.0", "id": 9, "method": "tools/call",
-        "params": {"name": "vhs_tbc", "arguments": {"input": {
-            "source": capture.to_str().unwrap(),
-            "output": refused.to_str().unwrap(),
+    let served_mkv = dir.join("served.mkv");
+    let report_mkv = server.ok(
+        "vhs_tbc",
+        json!({"input": {
+            "source": movie.to_str().unwrap(),
+            "output": served_mkv.to_str().unwrap(),
             "field_order": "progressive",
-        }}}
-    }));
-    let result = &answer["result"];
-    assert_eq!(
-        result["isError"],
-        json!(true),
-        "the served refusal answers as an error: {result}"
+        }}),
+    );
+    assert_eq!(report_mkv["frames"], json!(1));
+    assert_eq!(container_of(&served_mkv), "EBML");
+    assert_ffmpeg_decodes_cleanly(&served_mkv);
+
+    for extension in ["wav", "flac", "mp3", "m4a", "aac", "ogg", "yuv"] {
+        let refused = dir.join(format!("served.{extension}"));
+        let answer = server.post(&json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "vhs_tbc", "arguments": {"input": {
+                "source": capture.to_str().unwrap(),
+                "output": refused.to_str().unwrap(),
+                "field_order": "progressive",
+            }}}
+        }));
+        let result = &answer["result"];
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "the served refusal for .{extension} answers as an error: {result}"
+        );
+        assert!(
+            result.to_string().contains(extension),
+            "the served refusal names .{extension}: {result}"
+        );
+        assert!(
+            !refused.exists(),
+            "a served refusal leaves no .{extension} file behind"
+        );
+    }
+}
+
+/// Real H.264 Main, High, progressive and interlaced (MBAFF TFF) MP4 inputs
+/// decode and restore cleanly through CLI and `--serve` without panicking,
+/// verified by external `ffmpeg -v error` and `ffprobe`.
+#[test]
+fn real_h264_main_high_and_interlaced_mp4_decode_via_cli_and_serve() {
+    let dir = scratch("h264-profiles");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).expect("data dir");
+    std::fs::write(data.join("settings"), base_rows(true)).expect("settings");
+
+    let cases: [(&str, &[&str]); 4] = [
+        ("main_prog", &["-profile:v", "main"]),
+        ("high_prog", &["-profile:v", "high"]),
+        ("main_mbaff", &["-profile:v", "main", "-flags", "+ilme+ildct", "-top", "1"]),
+        ("high_mbaff", &["-profile:v", "high", "-flags", "+ilme+ildct", "-top", "1"]),
+    ];
+
+    let mut high_mbaff_input = PathBuf::new();
+    for (name, extra) in cases {
+        let src = dir.join(format!("{name}.mp4"));
+        let dst = dir.join(format!("{name}_out.mp4"));
+        let mut args = vec![
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=0.20",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        ];
+        args.extend_from_slice(extra);
+        args.push(src.to_str().unwrap());
+        let gen = ffmpeg(&args);
+        assert!(
+            gen.status.success(),
+            "ffmpeg fixture {name} failed: {}",
+            String::from_utf8_lossy(&gen.stderr)
+        );
+        if name == "high_mbaff" {
+            high_mbaff_input = src.clone();
+        }
+        let res = run_restore(Some(&data), &[], &[
+            src.to_str().unwrap(),
+            dst.to_str().unwrap(),
+        ]);
+        assert!(
+            res.status.success(),
+            "CLI --vhs-restore failed on {name}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_ffmpeg_decodes_cleanly(&dst);
+        let probe = ffprobe_json(&dst);
+        let v = probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["codec_type"] == "video")
+            .expect("restored output has video stream");
+        assert_eq!(v["width"], json!(160));
+        assert_eq!(v["height"], json!(120));
+    }
+
+    // Verify interlaced High-profile MP4 through --serve JSON-RPC without panicking.
+    let server = Harness::start(&data);
+    server.initialize();
+    let served_out = dir.join("high_mbaff_served.mp4");
+    let report = server.ok(
+        "vhs_tbc",
+        json!({"input": {
+            "source": high_mbaff_input.to_str().unwrap(),
+            "output": served_out.to_str().unwrap(),
+        }}),
+    );
+    assert!(report["frames"].as_u64().unwrap_or(0) >= 4);
+    assert_ffmpeg_decodes_cleanly(&served_out);
+}
+
+/// Multi-container outputs (.mp4, .m4v, .mov, .mkv, .webm, .ts, .m2ts, .avi, .vob)
+/// preserve 29.97 fps (`30000/1001`) and multi-language audio tracks (`eng` + `fra`),
+/// and unified-union inputs (.mkv, .mov, .ts, .avi, .webm, .vob, .m2v) restore cleanly,
+/// all verified externally by `ffprobe` and `ffmpeg -v error`.
+#[test]
+fn multi_container_io_preserves_multitrack_audio_and_real_fps() {
+    let dir = scratch("multi-container");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).expect("data dir");
+
+    // 29.97 fps High-profile MP4 with 2 distinct audio tracks (eng 440 Hz + fra 880 Hz).
+    let src_mp4 = dir.join("ntsc_dual_audio.mp4");
+    let gen = ffmpeg(&[
+        "-y", "-v", "error",
+        "-f", "lavfi", "-i", "smptebars=s=160x120:r=30000/1001:d=0.20",
+        "-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.20",
+        "-f", "lavfi", "-i", "sine=f=880:r=48000:d=0.20",
+        "-map", "0:v", "-map", "1:a", "-map", "2:a",
+        "-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+        "-metadata:s:a:0", "language=eng",
+        "-metadata:s:a:1", "language=fra",
+        "-shortest",
+        src_mp4.to_str().unwrap(),
+    ]);
+    assert!(gen.status.success(), "{}", String::from_utf8_lossy(&gen.stderr));
+
+    // Restore to every supported output container and verify externally.
+    for (ext, expect_fmt_substr, check_lang) in [
+        ("mp4", "mp4", true),
+        ("m4v", "mp4", true),
+        ("mov", "mov", true),
+        ("mkv", "matroska", true),
+        ("webm", "webm", true),
+        ("ts", "mpegts", true),
+        ("m2ts", "mpegts", true),
+        ("avi", "avi", false),
+        ("vob", "mpeg", false),
+    ] {
+        let out = dir.join(format!("restored.{ext}"));
+        let res = run_restore(Some(&data), &[], &[
+            src_mp4.to_str().unwrap(),
+            out.to_str().unwrap(),
+        ]);
+        assert!(
+            res.status.success(),
+            "output .{ext} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_ffmpeg_decodes_cleanly(&out);
+        let probe = ffprobe_json(&out);
+        let fmt_name = probe["format"]["format_name"].as_str().unwrap_or("");
+        assert!(
+            fmt_name.contains(expect_fmt_substr),
+            ".{ext} format_name={fmt_name:?} expected {expect_fmt_substr:?}"
+        );
+        let streams = probe["streams"].as_array().unwrap();
+        let v = streams.iter().find(|s| s["codec_type"] == "video").expect("video stream");
+        let fps = v["r_frame_rate"].as_str().unwrap_or("");
+        assert_eq!(
+            fps, "30000/1001",
+            ".{ext} lost 29.97 source frame rate (got {fps:?})"
+        );
+        let audio: Vec<&V> = streams.iter().filter(|s| s["codec_type"] == "audio").collect();
+        assert_eq!(
+            audio.len(),
+            2,
+            ".{ext} dropped audio tracks (expected 2, got {})",
+            audio.len()
+        );
+        if check_lang {
+            let l0 = audio[0]["tags"]["language"].as_str().unwrap_or("");
+            let l1 = audio[1]["tags"]["language"].as_str().unwrap_or("");
+            assert_eq!((l0, l1), ("eng", "fra"), ".{ext} audio languages mismatch");
+        }
+        for idx in 0..2 {
+            let rms = audio_track_rms(&out, idx);
+            assert!(rms > 500.0, ".{ext} audio track {idx} is silent (rms={rms})");
+        }
+    }
+
+    // Unified-union inputs: verify real ffmpeg-generated .mkv, .mov, .ts, .avi, .webm, .vob, .m2v
+    // all restore cleanly to .mp4 with external ffmpeg/ffprobe verification.
+    let input_specs: [(&str, &[&str], bool); 7] = [
+        ("in.mkv", &["-c:v", "libx264", "-profile:v", "high", "-c:a", "aac"], true),
+        ("in.mov", &["-c:v", "libx264", "-profile:v", "main", "-c:a", "aac"], true),
+        ("in.ts", &["-c:v", "libx264", "-profile:v", "main", "-c:a", "aac"], true),
+        ("in.avi", &["-c:v", "libx264", "-profile:v", "main", "-c:a", "pcm_s16le"], true),
+        ("in.webm", &["-c:v", "libvpx", "-b:v", "400k", "-c:a", "libvorbis"], true),
+        ("in.vob", &["-f", "vob", "-c:v", "mpeg2video", "-c:a", "pcm_s16be", "-ar", "48000", "-ac", "2"], true),
+        ("in.m2v", &["-an", "-c:v", "mpeg2video", "-f", "mpeg2video"], false),
+    ];
+    for (filename, codec_args, has_audio) in input_specs {
+        let src = dir.join(filename);
+        let dst = dir.join(format!("from_{filename}.mp4"));
+        let mut args = vec![
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", "smptebars=s=160x120:r=25:d=0.16",
+        ];
+        if has_audio {
+            args.extend_from_slice(&["-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.16"]);
+        }
+        args.extend_from_slice(&["-pix_fmt", "yuv420p"]);
+        args.extend_from_slice(codec_args);
+        if has_audio {
+            args.push("-shortest");
+        }
+        args.push(src.to_str().unwrap());
+        let gen = ffmpeg(&args);
+        assert!(
+            gen.status.success(),
+            "generating unified-union input {filename} failed: {}",
+            String::from_utf8_lossy(&gen.stderr)
+        );
+        let res = run_restore(Some(&data), &[], &[
+            src.to_str().unwrap(),
+            dst.to_str().unwrap(),
+        ]);
+        assert!(
+            res.status.success(),
+            "restoring unified-union input {filename} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_ffmpeg_decodes_cleanly(&dst);
+        let probe = ffprobe_json(&dst);
+        let streams = probe["streams"].as_array().unwrap();
+        assert!(streams.iter().any(|s| s["codec_type"] == "video"));
+        if has_audio {
+            assert!(
+                streams.iter().any(|s| s["codec_type"] == "audio"),
+                "restoring {filename} lost audio track"
+            );
+            assert!(
+                audio_track_rms(&dst, 0) > 200.0,
+                "restoring {filename} produced silent audio"
+            );
+        }
+    }
+}
+
+/// Interlaced TFF input restored with `--deinterlace none` preserves both its
+/// 29.97 fps (`30000/1001`) rate and TFF field order (`fiel` atom -> `field_order=tt`)
+/// in MP4 and MOV, verified externally by `ffprobe` and `ffmpeg -v error`.
+#[test]
+fn interlaced_field_order_and_fiel_atom_preserved_when_deinterlace_none() {
+    let dir = scratch("fiel-preserve");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).expect("data dir");
+    std::fs::write(data.join("settings"), base_rows(true)).expect("settings");
+
+    let src = dir.join("ntsc_tff.mp4");
+    let gen = ffmpeg(&[
+        "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc2=s=160x120:r=30000/1001:d=0.20",
+        "-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p",
+        "-flags", "+ilme+ildct", "-top", "1",
+        src.to_str().unwrap(),
+    ]);
+    assert!(gen.status.success(), "{}", String::from_utf8_lossy(&gen.stderr));
+
+    for ext in ["mp4", "mov", "mkv"] {
+        let out = dir.join(format!("tff_out.{ext}"));
+        let res = run_restore(Some(&data), &[], &[
+            src.to_str().unwrap(),
+            out.to_str().unwrap(),
+            "--deinterlace",
+            "none",
+        ]);
+        assert!(
+            res.status.success(),
+            "deinterlace none -> .{ext} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_ffmpeg_decodes_cleanly(&out);
+        let probe = ffprobe_json(&out);
+        let v = probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["codec_type"] == "video")
+            .expect("video stream");
+        assert_eq!(v["field_order"], json!("tt"), ".{ext} lost TFF field order");
+        assert_eq!(v["r_frame_rate"], json!("30000/1001"), ".{ext} lost 29.97 fps");
+        if ext == "mp4" || ext == "mov" {
+            let bytes = std::fs::read(&out).unwrap();
+            assert!(
+                bytes.windows(4).any(|w| w == b"fiel"),
+                ".{ext} is missing the QuickTime/ISO fiel atom"
+            );
+        }
+    }
+
+    // Also verify `--serve` with `"deinterlace": "none"` preserves TFF `fiel` atom.
+    let server = Harness::start(&data);
+    server.initialize();
+    let served_out = dir.join("served_tff.mp4");
+    let _ = server.ok(
+        "vhs_tbc",
+        json!({"input": {
+            "source": src.to_str().unwrap(),
+            "output": served_out.to_str().unwrap(),
+            "deinterlace": "none",
+        }}),
+    );
+    assert_ffmpeg_decodes_cleanly(&served_out);
+    let probe = ffprobe_json(&served_out);
+    let v = probe["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["codec_type"] == "video")
+        .unwrap();
+    assert_eq!(v["field_order"], json!("tt"));
+    assert_eq!(v["r_frame_rate"], json!("30000/1001"));
+}
+
+/// Clean progressive video restored with default settings maintains high Y/U/V PSNR
+/// (measured via independent external `ffmpeg` raw YUV decoding) without chroma
+/// corruption or false dropout concealment.
+#[test]
+fn clean_progressive_video_default_pass_preserves_high_psnr() {
+    let dir = scratch("clean-psnr");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).expect("data dir");
+
+    let bars_in = dir.join("smptebars.mp4");
+    let bars_out = dir.join("smptebars_out.mp4");
+    let bars_rep = dir.join("smptebars_rep.json");
+    let gen = ffmpeg(&[
+        "-y", "-v", "error",
+        "-f", "lavfi", "-i", "smptebars=s=160x120:r=25:d=0.16",
+        "-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p",
+        bars_in.to_str().unwrap(),
+    ]);
+    assert!(gen.status.success(), "{}", String::from_utf8_lossy(&gen.stderr));
+
+    let res = run_restore(Some(&data), &[], &[
+        bars_in.to_str().unwrap(),
+        bars_out.to_str().unwrap(),
+        "--report",
+        bars_rep.to_str().unwrap(),
+    ]);
+    assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+    assert_ffmpeg_decodes_cleanly(&bars_out);
+    let (py, pu, pv) = external_yuv420p_psnr(&bars_in, &bars_out, 160, 120);
+    assert!(py >= 40.0, "smptebars Y PSNR degraded: {py:.2} dB");
+    assert!(pu >= 40.0, "smptebars U PSNR degraded: {pu:.2} dB");
+    assert!(pv >= 40.0, "smptebars V PSNR degraded: {pv:.2} dB");
+    let rep = read_report(&bars_rep);
+    assert_eq!(rep["tbc"]["after"]["dropouts"], json!(0), "false dropouts on clean smptebars: {rep}");
+    assert!(rep["tbc"]["before"]["jitter"].as_f64().unwrap() < 0.1);
+
+    let testsrc_in = dir.join("testsrc2.mp4");
+    let testsrc_out = dir.join("testsrc2_out.mp4");
+    let testsrc_rep = dir.join("testsrc2_rep.json");
+    let gen2 = ffmpeg(&[
+        "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=0.16",
+        "-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p",
+        testsrc_in.to_str().unwrap(),
+    ]);
+    assert!(gen2.status.success(), "{}", String::from_utf8_lossy(&gen2.stderr));
+
+    let res2 = run_restore(Some(&data), &[], &[
+        testsrc_in.to_str().unwrap(),
+        testsrc_out.to_str().unwrap(),
+        "--report",
+        testsrc_rep.to_str().unwrap(),
+    ]);
+    assert!(res2.status.success(), "{}", String::from_utf8_lossy(&res2.stderr));
+    assert_ffmpeg_decodes_cleanly(&testsrc_out);
+    let (py2, pu2, pv2) = external_yuv420p_psnr(&testsrc_in, &testsrc_out, 320, 240);
+    assert!(py2 >= 32.0, "testsrc2 Y PSNR degraded: {py2:.2} dB");
+    assert!(pu2 >= 34.0, "testsrc2 U PSNR degraded: {pu2:.2} dB");
+    assert!(pv2 >= 32.0, "testsrc2 V PSNR degraded: {pv2:.2} dB");
+    let rep2 = read_report(&testsrc_rep);
+    assert!(
+        rep2["tbc"]["before"]["jitter"].as_f64().unwrap() < 0.1,
+        "false jitter on clean testsrc2: {rep2}"
     );
     assert!(
-        result.to_string().contains("mkv"),
-        "the served refusal names the container that was asked for: {result}"
-    );
-    assert!(
-        !refused.exists(),
-        "a served refusal leaves no file behind"
+        rep2["tbc"]["after"]["dropouts"].as_u64().unwrap() < 30,
+        "excessive false dropouts on clean testsrc2: {rep2}"
     );
 }
 
-/// The Dazzle widget declaration carries the time-base contract: the
-/// declaration parses against its catalog, the time-base group holds the
-/// fifteen controls the engine exposes with the commands the surface
-/// dispatches, the report status names the time-base section, and the digest
-/// covers the shipped file.
+/// Persisted `studio.json` settings written via `--settings-set` reach `--vhs-restore`
+/// and `--serve`, while a corrupt `studio.json` fails explicitly with non-zero exit /
+/// `isError: true` and leaves no output file behind.
+#[test]
+fn studio_json_roundtrip_and_corrupt_failure_across_cli_and_serve() {
+    let dir = scratch("studio-json");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).expect("data dir");
+    std::fs::write(data.join("settings"), base_rows(true)).expect("settings");
+
+    let (luma, cb, cr, _) = degraded_planes(96, 64);
+    let capture = dir.join("degraded.rcv");
+    write_container_file(&capture, 96, 64, &luma, &cb, &cr);
+
+    // Write tbc.jitter_strength=0.5 and tbc.workers=3 via --settings-set.
+    for pair in ["tbc.jitter_strength=0.5", "tbc.workers=3"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .args(["--settings-set", pair])
+            .env("DISC_LIBRARY_DATA", &data)
+            .output()
+            .expect("settings-set runs");
+        assert!(
+            out.status.success(),
+            "--settings-set {pair} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // --vhs-restore honors saved studio.json without any TBC CLI flags.
+    let out_half = dir.join("half.rcv");
+    let rep_half = dir.join("half.json");
+    let res = run_restore(Some(&data), &[], &[
+        capture.to_str().unwrap(),
+        out_half.to_str().unwrap(),
+        "--tracking", "0",
+        "--head-switch", "off",
+        "--report", rep_half.to_str().unwrap(),
+    ]);
+    assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+    let r_half = read_report(&rep_half);
+    assert_eq!(r_half["tbc"]["workers"], json!(3), "saved tbc.workers did not reach --vhs-restore");
+    let jitter_before = r_half["tbc"]["before"]["jitter"].as_f64().unwrap();
+    let jitter_half = r_half["tbc"]["after"]["jitter"].as_f64().unwrap();
+
+    // Compare against explicit strength=1.0 on the same capture: strength=0.5 leaves more residual jitter.
+    let out_full = dir.join("full.rcv");
+    let rep_full = dir.join("full.json");
+    let res_full = run_restore(Some(&data), &[], &[
+        capture.to_str().unwrap(),
+        out_full.to_str().unwrap(),
+        "--tracking", "0",
+        "--head-switch", "off",
+        "--tbc-jitter-strength", "1.0",
+        "--report", rep_full.to_str().unwrap(),
+    ]);
+    assert!(res_full.status.success());
+    let jitter_full = read_report(&rep_full)["tbc"]["after"]["jitter"].as_f64().unwrap();
+    assert!(
+        jitter_half < jitter_before && jitter_half > jitter_full,
+        "saved tbc.jitter_strength=0.5 did not take effect: before={jitter_before}, half={jitter_half}, full={jitter_full}"
+    );
+
+    // Corrupt studio.json fails cleanly on CLI --vhs-restore and --serve, leaving no output.
+    std::fs::write(data.join("studio.json"), "{corrupt").expect("write corrupt studio.json");
+    let bad_cli_out = dir.join("bad_cli.mp4");
+    let bad_cli = run_restore(Some(&data), &[], &[
+        capture.to_str().unwrap(),
+        bad_cli_out.to_str().unwrap(),
+    ]);
+    assert!(!bad_cli.status.success(), "corrupt studio.json must fail --vhs-restore");
+    assert!(
+        String::from_utf8_lossy(&bad_cli.stderr).contains("studio.json"),
+        "stderr must name studio.json: {}",
+        String::from_utf8_lossy(&bad_cli.stderr)
+    );
+    assert!(!bad_cli_out.exists(), "corrupt studio.json left output behind");
+
+    let server = Harness::start(&data);
+    server.initialize();
+    let bad_serve_out = dir.join("bad_serve.mp4");
+    let ans = server.post(&json!({
+        "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+        "params": {"name": "vhs_tbc", "arguments": {"input": {
+            "source": capture.to_str().unwrap(),
+            "output": bad_serve_out.to_str().unwrap(),
+        }}}
+    }));
+    assert_eq!(ans["result"]["isError"], json!(true), "corrupt studio.json must fail --serve: {ans}");
+    assert!(ans["result"].to_string().contains("studio.json"), "{ans}");
+    assert!(!bad_serve_out.exists());
+}
+
+/// Unknown RPC keys, negative limits and invalid ranges are rejected on CLI and `--serve`,
+/// and worker counts above 64 are honoured without any invented 64-worker cap.
+#[test]
+fn validation_rejects_unknown_keys_and_negative_limits_without_worker_cap() {
+    let dir = scratch("validation");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).expect("data dir");
+    std::fs::write(data.join("settings"), base_rows(true)).expect("settings");
+
+    let (luma, cb, cr, _) = degraded_planes(96, 64);
+    let capture = dir.join("cap.rcv");
+    write_container_file(&capture, 96, 64, &luma, &cb, &cr);
+
+    // Negative --jitter-limit and --tbc-jitter-limit rejected on CLI.
+    for flag in ["--jitter-limit", "--tbc-jitter-limit"] {
+        let out = dir.join(format!("neg_{}.rcv", flag.trim_start_matches("--")));
+        let res = run_restore(Some(&data), &[], &[
+            capture.to_str().unwrap(),
+            out.to_str().unwrap(),
+            flag,
+            "-4",
+        ]);
+        assert!(!res.status.success(), "{flag} -4 must fail");
+        assert!(!out.exists(), "{flag} -4 left output behind");
+    }
+
+    // Workers > 64 honoured without capping.
+    let high_out = dir.join("workers96.rcv");
+    let high_rep = dir.join("workers96.json");
+    let res = run_restore(Some(&data), &[], &[
+        capture.to_str().unwrap(),
+        high_out.to_str().unwrap(),
+        "--workers", "96",
+        "--tbc-workers", "96",
+        "--report", high_rep.to_str().unwrap(),
+    ]);
+    assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+    let rep = read_report(&high_rep);
+    assert_eq!(rep["workers"], json!(96), "workers > 64 must not be capped");
+    assert_eq!(rep["tbc"]["workers"], json!(96), "tbc.workers > 64 must not be capped");
+
+    // --serve rejects unknown RPC key (`jitter_strenght`) and negative `jitter_limit`,
+    // and honours `workers: 96`.
+    let server = Harness::start(&data);
+    server.initialize();
+
+    let typo_out = dir.join("typo.rcv");
+    let typo_ans = server.post(&json!({
+        "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+        "params": {"name": "vhs_tbc", "arguments": {"input": {
+            "source": capture.to_str().unwrap(),
+            "output": typo_out.to_str().unwrap(),
+            "jitter_strenght": 0.5,
+        }}}
+    }));
+    assert_eq!(typo_ans["result"]["isError"], json!(true), "unknown key must fail: {typo_ans}");
+    assert!(!typo_out.exists());
+
+    let neg_out = dir.join("neg_rpc.rcv");
+    let neg_ans = server.post(&json!({
+        "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+        "params": {"name": "vhs_tbc", "arguments": {"input": {
+            "source": capture.to_str().unwrap(),
+            "output": neg_out.to_str().unwrap(),
+            "jitter_limit": -4,
+        }}}
+    }));
+    assert_eq!(neg_ans["result"]["isError"], json!(true), "negative jitter_limit must fail: {neg_ans}");
+    assert!(!neg_out.exists());
+
+    let rpc_w96 = dir.join("rpc_w96.rcv");
+    let w96 = server.ok(
+        "vhs_tbc",
+        json!({"input": {
+            "source": capture.to_str().unwrap(),
+            "output": rpc_w96.to_str().unwrap(),
+            "workers": 96,
+        }}),
+    );
+    assert_eq!(w96["tbc"]["workers"], json!(96));
+}
+
+/// The Dazzle widget and page declarations carry the time-base, preview,
+/// preset media restoration and operations contracts with valid SHA-256 digests.
 #[test]
 fn the_dazzle_declaration_carries_the_time_base_contract() {
     let source = include_str!("../design/widgets/widget.disc-library.vhs-restore.dzv3");
@@ -1015,9 +1770,15 @@ fn the_dazzle_declaration_carries_the_time_base_contract() {
     )
     .expect("the shipped declaration parses against its catalog");
 
-    // The content slot carries the four groups: the field order, the
-    // deinterlacing, the correction and the time base.
-    assert_eq!(declaration.slot_children("content").len(), 4);
+    // The content slot carries five groups: field order, deinterlacing,
+    // correction, time base, and before/after picture preview.
+    assert_eq!(declaration.slot_children("content").len(), 5);
+    assert!(
+        declaration
+            .node("content.disc-library.vhs_restore.preview")
+            .is_some(),
+        "the VHS restore declaration carries the picture preview group"
+    );
 
     let group = declaration
         .node("content.disc-library.vhs_restore.time_base")
@@ -1058,8 +1819,6 @@ fn the_dazzle_declaration_carries_the_time_base_contract() {
             "the {field} control dispatches {command}"
         );
     }
-    // Six of the controls are switches and nine are text fields, so a host
-    // reads each control as the kind of value the engine takes.
     assert_eq!(
         children
             .iter()
@@ -1077,9 +1836,7 @@ fn the_dazzle_declaration_carries_the_time_base_contract() {
         "nine of the time-base controls are text fields"
     );
 
-    // Every command the declaration carries is one the VHS restore surface
-    // dispatches.
-    const COMMANDS: [&str; 21] = [
+    const COMMANDS: [&str; 23] = [
         "select_field_order",
         "select_deinterlace",
         "set_head_switch",
@@ -1099,11 +1856,11 @@ fn the_dazzle_declaration_carries_the_time_base_contract() {
         "set_tbc_dropout_max_run",
         "set_tbc_temporal_motion_limit",
         "set_tbc_workers",
+        "select_preview_mode",
+        "set_preview_split",
         "restore_capture",
         "export_report",
     ];
-    // The radio options of a group carry the group's command as well, so the
-    // contract is the set of distinct commands, not every occurrence.
     let mut declared: Vec<&str> = Vec::new();
     for node in &declaration.nodes {
         if let Some(command) = node.text("command") {
@@ -1117,7 +1874,6 @@ fn the_dazzle_declaration_carries_the_time_base_contract() {
     expected_commands.sort();
     assert_eq!(declared, expected_commands, "the declaration and the surface carry one contract");
 
-    // The report status names the time-base section the report carries.
     let status = declaration
         .node("status.disc-library.vhs_restore.report")
         .expect("the declaration carries the report status");
@@ -1130,4 +1886,54 @@ fn the_dazzle_declaration_carries_the_time_base_contract() {
         fields.iter().any(|field| field.as_str() == Some("tbc")),
         "the report status names the time-base section: {fields:?}"
     );
+
+    // Restore presets widget declaration parses with matching digest and restore_media action.
+    let presets_decl = design_widgets::parse(
+        include_str!("../design/widgets/widget.disc-library.restore-presets.dzv3"),
+        &design_widgets::WIDGET,
+        design_widgets::WIDGET_CATALOG,
+        "widget",
+    )
+    .expect("restore-presets declaration parses with matching digest");
+    assert!(
+        presets_decl
+            .nodes
+            .iter()
+            .any(|n| n.text("command") == Some("restore_media")),
+        "restore-presets declaration must declare restore_media"
+    );
+
+    // Operations declaration carries vhs_tbc with deinterlace and field_order choices.
+    let ops: V = serde_json::from_str(include_str!(
+        "../design/widgets/widget.disc-library.operations.dzv3"
+    ))
+    .expect("operations declaration parses as JSON");
+    let vhs_fields: Vec<&str> = ops["controls"]["vhs_tbc"]["fields"]
+        .as_array()
+        .expect("vhs_tbc fields")
+        .iter()
+        .filter_map(V::as_str)
+        .collect();
+    assert!(
+        vhs_fields.iter().any(|f| f.starts_with("deinterlace:choice:")),
+        "operations declaration vhs_tbc must include deinterlace choice: {vhs_fields:?}"
+    );
+
+    // Restore page declaration parses cleanly with matching SHA-256 digest.
+    let page_raw = include_str!("../design/pages/page.disc-library.restore.dzv3");
+    let page: V = serde_json::from_str(page_raw).expect("restore page parses as JSON");
+    assert_eq!(page["id"], json!("page.disc-library.restore"));
+    assert_eq!(page["layout"]["output_picker"], json!("file_save"));
+    assert_eq!(page["layout"]["preview"], json!("before_after_split"));
+    let declared_digest = page["content_digest"].as_str().expect("page has content_digest");
+    let mut body = page.clone();
+    body.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&body).unwrap();
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(canonical.as_bytes());
+    let computed = format!(
+        "sha256:{}",
+        digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    assert_eq!(declared_digest, computed, "restore page digest must match");
 }

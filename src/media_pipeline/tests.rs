@@ -288,20 +288,23 @@ fn the_pipeline_never_starts_an_external_media_program() {
 fn the_pipeline_holds_no_way_to_start_a_program() {
     // Every file of the pipeline is read at compile time, so this check
     // cannot be fooled by a program that is added later.
-    let sources: [(&str, &str); 26] = [
+    let sources: [(&str, &str); 30] = [
         ("media_pipeline.rs", include_str!("../media_pipeline.rs")),
         ("aac.rs", include_str!("aac.rs")),
+        ("aac_dec.rs", include_str!("aac_dec.rs")),
         ("aac_lc.rs", include_str!("aac_lc.rs")),
         ("ac3.rs", include_str!("ac3.rs")),
         ("analysis.rs", include_str!("analysis.rs")),
         ("cleanup.rs", include_str!("cleanup.rs")),
         ("color.rs", include_str!("color.rs")),
         ("compute.rs", include_str!("compute.rs")),
+        ("container_mux.rs", include_str!("container_mux.rs")),
         ("containers.rs", include_str!("containers.rs")),
         ("deinterlace.rs", include_str!("deinterlace.rs")),
         ("h264.rs", include_str!("h264.rs")),
         ("h264_cabac.rs", include_str!("h264_cabac.rs")),
         ("h264_deblock.rs", include_str!("h264_deblock.rs")),
+        ("h264_decoder.rs", include_str!("h264_decoder.rs")),
         ("legacy.rs", include_str!("legacy.rs")),
         ("metadata.rs", include_str!("metadata.rs")),
         ("mp4.rs", include_str!("mp4.rs")),
@@ -315,6 +318,7 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
         ("source.rs", include_str!("source.rs")),
         ("transport.rs", include_str!("transport.rs")),
         ("types.rs", include_str!("types.rs")),
+        ("vp8_vorbis.rs", include_str!("vp8_vorbis.rs")),
     ];
     for (name, source) in sources {
         // Naming the process a scratch directory belongs to is not starting a

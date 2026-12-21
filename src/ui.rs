@@ -646,7 +646,7 @@ impl App {
             Page::Capture => design::PAGE_PREVIEW,
             Page::Settings => design::PAGE_SETTINGS,
             Page::Operations => design::PAGE_OPERATIONS,
-            Page::Restore | Page::RestorePresets => design::PAGE_OPERATIONS,
+            Page::Restore | Page::RestorePresets => design::PAGE_RESTORE,
         };
         debug_assert!(page_id.starts_with("page.disc-library."));
         self.hits.clear();

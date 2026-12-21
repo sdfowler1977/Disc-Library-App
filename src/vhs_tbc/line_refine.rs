@@ -160,7 +160,17 @@ pub struct Metrics {
     pub confidence: f64,
 }
 
+/// Outcome of one 16-bit Q8 (`code << 8`) refinement pass.
+#[derive(Clone, Debug)]
+pub struct Refined16 {
+    pub luma: Vec<u16>,
+    pub cb: Vec<u16>,
+    pub cr: Vec<u16>,
+    pub metrics: Metrics,
+}
+
 /// Outcome of one refinement pass.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct Refined {
     /// The time-base corrected luma plane.
@@ -174,13 +184,6 @@ pub struct Refined {
 }
 
 // ---------------------------------------------------------------- resampling
-
-/// One picture sample at Q8 precision, centred on zero, clamped at the
-/// picture ends.
-fn sample_q8(source: &[u8], width: usize, index: i32) -> i32 {
-    let clamped = index.clamp(0, width as i32 - 1) as usize;
-    ((source[clamped] as i32) - 128) << 8
-}
 
 /// The cubic interpolation kernel at Q8, evaluated at a Q15 phase.
 ///
@@ -196,52 +199,61 @@ fn cubic_q8(p0: i32, p1: i32, p2: i32, p3: i32, t: i64) -> i32 {
     ((total + 1) >> 1) as i32
 }
 
-/// Resample one line by a uniform horizontal shift, in 16-bit fixed point.
-///
-/// The output takes the input at `x + shift`, so a positive shift moves the
-/// picture to the left. An integer shift reproduces the input exactly, and
-/// a linear ramp is reproduced within one quantisation unit, so the kernel
-/// adds no bias of its own. This is the resampler the correction path runs
-/// on.
+#[cfg(test)]
 pub fn resample_line(source: &[u8], width: usize, shift_q8: i32, out: &mut [u8]) {
     assert!(
         !source.is_empty() && out.len() >= width,
         "the resampler needs a line and a matching output"
     );
+    let src16: Vec<u16> = source[..width].iter().map(|&v| (v as u16) << 8).collect();
+    let mut dst16 = vec![0u16; width];
+    resample_line_16(&src16, width, shift_q8, &mut dst16);
+    for x in 0..width {
+        out[x] = (((dst16[x] as u32) + 128) >> 8).min(255) as u8;
+    }
+}
+
+fn sample_q8_u16(source: &[u16], width: usize, index: i32) -> i32 {
+    let clamped = index.clamp(0, width as i32 - 1) as usize;
+    (source[clamped] as i32) - (128 << 8)
+}
+
+fn resample_line_16(source: &[u16], width: usize, shift_q8: i32, out: &mut [u16]) {
+    const CENTER_Q8: i32 = 128 << 8;
+    const MAX_Q8: i32 = 255 << 8;
     for x in 0..width {
         let pos_q8 = (x as i32) * 256 + shift_q8;
         let base = pos_q8 >> 8;
         let phase = ((pos_q8 & 255) as i64) * 128;
-        let p0 = sample_q8(source, width, base - 1);
-        let p1 = sample_q8(source, width, base);
-        let p2 = sample_q8(source, width, base + 1);
-        let p3 = sample_q8(source, width, base + 2);
+        let p0 = sample_q8_u16(source, width, base - 1);
+        let p1 = sample_q8_u16(source, width, base);
+        let p2 = sample_q8_u16(source, width, base + 1);
+        let p3 = sample_q8_u16(source, width, base + 2);
         let value = cubic_q8(p0, p1, p2, p3, phase);
-        out[x] = (((value + 128) >> 8) + 128).clamp(0, 255) as u8;
+        out[x] = (value + CENTER_Q8).clamp(0, MAX_Q8) as u16;
     }
 }
 
-/// Resample one line by a per-segment horizontal shift profile, in 16-bit
-/// fixed point. The shift of a sample is the shift of the segment that
-/// contains it, so a line can be straightened segment by segment.
-fn resample_profile(
-    source: &[u8],
+fn resample_profile_16(
+    source: &[u16],
     width: usize,
     profile: &[i32],
     segment: usize,
-    out: &mut [u8],
+    out: &mut [u16],
 ) {
+    const CENTER_Q8: i32 = 128 << 8;
+    const MAX_Q8: i32 = 255 << 8;
     for x in 0..width {
         let index = (x / segment).min(profile.len() - 1);
         let pos_q8 = (x as i32) * 256 + profile[index];
         let base = pos_q8 >> 8;
         let phase = ((pos_q8 & 255) as i64) * 128;
-        let p0 = sample_q8(source, width, base - 1);
-        let p1 = sample_q8(source, width, base);
-        let p2 = sample_q8(source, width, base + 1);
-        let p3 = sample_q8(source, width, base + 2);
+        let p0 = sample_q8_u16(source, width, base - 1);
+        let p1 = sample_q8_u16(source, width, base);
+        let p2 = sample_q8_u16(source, width, base + 1);
+        let p3 = sample_q8_u16(source, width, base + 2);
         let value = cubic_q8(p0, p1, p2, p3, phase);
-        out[x] = (((value + 128) >> 8) + 128).clamp(0, 255) as u8;
+        out[x] = (value + CENTER_Q8).clamp(0, MAX_Q8) as u16;
     }
 }
 
@@ -284,6 +296,18 @@ fn matched_step_core(
     } else {
         (first, last)
     };
+    let count = (to - from).max(1) as f64;
+    let mut line_mad = 0u64;
+    let mut ref_mad = 0u64;
+    for x in from..to {
+        line_mad += line[x].unsigned_abs() as u64;
+        ref_mad += reference[x].unsigned_abs() as u64;
+    }
+    let scale = 0.5 * (line_mad as f64 + ref_mad as f64) / count;
+    if scale < 1e-6 {
+        return (0.0, 0.0);
+    }
+
     let mut cost = vec![f64::INFINITY; span];
     for (index, shift) in (-(limit as i64)..=(limit as i64)).enumerate() {
         let mut total = 0u64;
@@ -291,7 +315,7 @@ fn matched_step_core(
             let source = (x as i64 + shift).clamp(0, (line.len() - 1) as i64) as usize;
             total += (line[x] - reference[source]).unsigned_abs() as u64;
         }
-        cost[index] = total as f64 / (to - from) as f64;
+        cost[index] = total as f64 / count;
     }
     let mut best = limit;
     let mut best_cost = f64::INFINITY;
@@ -304,42 +328,133 @@ fn matched_step_core(
         }
     }
     mean_cost /= span as f64;
+    // Reject mismatched scene/object boundaries where even the best shift
+    // leaves large residual error relative to the row's signal amplitude.
+    if best_cost > 0.45 * scale {
+        return (0.0, 0.0);
+    }
+    // Prefer zero shift when shift 0 already matches within a tiny tolerance
+    // of the minimum cost.
+    let zero_cost = cost[limit];
+    if zero_cost <= best_cost + 0.02 * scale && best != limit {
+        best = limit;
+        best_cost = zero_cost;
+    }
     let (left, middle, right) = (
         cost[best.saturating_sub(1)],
         cost[best],
         cost[(best + 1).min(span - 1)],
     );
     let denominator = left - 2.0 * middle + right;
-    let delta = if denominator.abs() > 1e-9 {
+    let delta = if best == limit && (left - right).abs() <= 0.05 * scale {
+        0.0
+    } else if denominator.abs() > 1e-9 {
         (0.5 * (left - right) / denominator).clamp(-0.5, 0.5)
     } else {
         0.0
     };
     let step = -((best as i64 - limit as i64) as f64 + delta);
-    let confidence = if mean_cost > 1e-9 {
+    let step = if best == limit && step.abs() < 0.05 { 0.0 } else { step };
+    let raw_conf = if mean_cost > 1e-9 {
         ((mean_cost - best_cost) / mean_cost).clamp(0.0, 1.0)
     } else {
         0.0
     };
+    let fit_quality = (1.0 - best_cost / (0.5 * scale)).clamp(0.0, 1.0);
+    let confidence = raw_conf * fit_quality;
     (step, confidence)
 }
 
-/// Match one row of raw samples against a reference row. Both rows are
-/// centred on their own means first, so a brightness ramp does not read as a
-/// shift.
-fn matched_step_rows(row: &[u8], reference: &[u8], limit: usize) -> (f64, f64) {
-    let mut line = vec![0i32; row.len()];
-    let mut reference_row = vec![0i32; reference.len()];
-    let mean = row.iter().map(|&v| v as i32).sum::<i32>() / row.len() as i32;
-    let reference_mean =
-        reference.iter().map(|&v| v as i32).sum::<i32>() / reference.len() as i32;
-    for (slot, &value) in line.iter_mut().zip(row) {
-        *slot = value as i32 - mean;
+/// Correlate horizontal edge magnitudes `|d(row)/dx|` against `|d(ref)/dx|`
+/// via zero-meaned normalized cross-correlation. Edge magnitude alignment is
+/// polarity-invariant (blue/yellow opposite-sign transitions match luma edges
+/// at zero lag) and scale-invariant (subtle chroma saturation matches strong
+/// luma edges accurately).
+fn match_edge_magnitude_row(row: &[f64], reference: &[f64], limit: usize) -> (f64, f64) {
+    let n = row.len().min(reference.len());
+    if n < 4 {
+        return (0.0, 0.0);
     }
-    for (slot, &value) in reference_row.iter_mut().zip(reference) {
-        *slot = value as i32 - reference_mean;
+    let mut er = vec![0f64; n - 1];
+    let mut ey = vec![0f64; n - 1];
+    for x in 0..n - 1 {
+        er[x] = (row[x + 1] - row[x]).abs();
+        ey[x] = (reference[x + 1] - reference[x]).abs();
     }
-    matched_step_core(&line, &reference_row, 0, row.len(), limit)
+    let mean_r = er.iter().sum::<f64>() / er.len() as f64;
+    let mean_y = ey.iter().sum::<f64>() / ey.len() as f64;
+    let mut var_r = 0.0;
+    let mut var_y = 0.0;
+    for x in 0..er.len() {
+        er[x] -= mean_r;
+        ey[x] -= mean_y;
+        var_r += er[x] * er[x];
+        var_y += ey[x] * ey[x];
+    }
+    if var_r < 1e-6 || var_y < 1e-6 {
+        return (0.0, 0.0);
+    }
+    let span = 2 * limit + 1;
+    let (from, to) = if er.len() > 2 * limit + 2 {
+        (limit, er.len() - limit)
+    } else {
+        (0, er.len())
+    };
+    let mut scores = vec![0f64; span];
+    for (index, shift) in (-(limit as i64)..=(limit as i64)).enumerate() {
+        let mut dot = 0.0;
+        let mut na = 0.0;
+        let mut nb = 0.0;
+        for x in from..to {
+            let src = (x as i64 + shift).clamp(0, (ey.len() - 1) as i64) as usize;
+            let a = er[x];
+            let b = ey[src];
+            dot += a * b;
+            na += a * a;
+            nb += b * b;
+        }
+        scores[index] = if na > 1e-9 && nb > 1e-9 {
+            dot / (na * nb).sqrt()
+        } else {
+            0.0
+        };
+    }
+    let mut best = limit;
+    let mut best_score = f64::NEG_INFINITY;
+    for (index, &val) in scores.iter().enumerate() {
+        let dist_cur = index.abs_diff(limit);
+        let dist_best = best.abs_diff(limit);
+        if val > best_score + 0.01
+            || ((val - best_score).abs() <= 0.01 && dist_cur < dist_best)
+        {
+            best_score = val;
+            best = index;
+        }
+    }
+    if best_score < 0.25 {
+        return (0.0, 0.0);
+    }
+    let zero_score = scores[limit];
+    if zero_score >= best_score - 0.02 && best != limit {
+        best = limit;
+        best_score = zero_score;
+    }
+    let (left, middle, right) = if best == 0 {
+        (scores[0], scores[0], scores[1])
+    } else if best == span - 1 {
+        (scores[span - 2], scores[span - 1], scores[span - 1])
+    } else {
+        (scores[best - 1], scores[best], scores[best + 1])
+    };
+    let denom = left - 2.0 * middle + right;
+    let delta = if denom.abs() > 1e-9 {
+        (0.5 * (left - right) / denom).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    let step = -((best as i64 - limit as i64) as f64 + delta);
+    let step = if best == limit && step.abs() < 0.15 { 0.0 } else { step };
+    (step, best_score.clamp(0.0, 1.0))
 }
 
 /// The median of a set of values, in place.
@@ -422,46 +537,62 @@ fn match_band(
     }
 }
 
-/// Measure the time-base error of one luma plane.
-///
-/// Every line is matched against its reference line — the line of its own
-/// field two rows above for an interlaced capture, the line above otherwise
-/// — whole and segment by segment, distrusted measurements are replaced by
-/// the median of the trusted ones around them, and the trusted steps are
-/// integrated into a correction per line and per segment. An interlaced
-/// picture recentres each field on its own mean; a progressive or
-/// unconfirmed picture recentres on the picture mean, the frame treatment
-/// of the earlier engine.
+#[cfg(test)]
 pub fn measure(luma: &[u8], width: usize, height: usize, settings: &Settings) -> Measurement {
     assert!(
         width >= 8 && height >= 3,
         "the time-base measurement needs at least 8 by 3"
     );
+    let l16: Vec<u16> = luma.iter().map(|&v| (v as u16) << 8).collect();
+    measure_16(&l16, width, height, settings)
+}
+
+#[cfg(test)]
+pub fn refine(
+    luma: &[u8],
+    width: usize,
+    height: usize,
+    cb: &[u8],
+    cr: &[u8],
+    chroma_width: usize,
+    chroma_height: usize,
+    settings: &Settings,
+) -> Refined {
+    let l16: Vec<u16> = luma.iter().map(|&v| (v as u16) << 8).collect();
+    let cb16: Vec<u16> = cb.iter().map(|&v| (v as u16) << 8).collect();
+    let cr16: Vec<u16> = cr.iter().map(|&v| (v as u16) << 8).collect();
+    let r = refine_16(&l16, width, height, &cb16, &cr16, chroma_width, chroma_height, settings);
+    let down = |p: &[u16]| p.iter().map(|&v| (((v as u32) + 128) >> 8).min(255) as u8).collect();
+    Refined {
+        luma: down(&r.luma),
+        cb: down(&r.cb),
+        cr: down(&r.cr),
+        metrics: r.metrics,
+    }
+}
+
+fn strip_lines(width: usize, height: usize, budget: usize, interlaced: bool) -> usize {
+    let lines = (budget / width.max(1)).clamp(1, height);
+    if !interlaced {
+        return lines;
+    }
+    let pairs = (lines / 2).max(1);
+    (pairs * 2).min(height)
+}
+
+fn measure_centred(centred: &[i32], width: usize, height: usize, settings: &Settings) -> Measurement {
     let interlaced = settings.field_order.interlaced();
     let limit = settings.search_limit.max(1);
     let segment = settings.segment.max(8);
     let segments = width.div_ceil(segment);
-
-    // Centre the whole picture so a brightness ramp does not read as a shift.
-    let mut centred = vec![0i32; width * height];
-    for (y, row) in centred.chunks_mut(width).enumerate() {
-        let source = &luma[y * width..(y + 1) * width];
-        let mean = source.iter().map(|&v| v as i32).sum::<i32>() / width as i32;
-        for (slot, &value) in row.iter_mut().zip(source) {
-            *slot = value as i32 - mean;
-        }
-    }
-
-    // Whole-line and segment measurements, banded across workers.
     let mut steps = vec![0f64; height];
     let mut confidence = vec![0f64; height];
     let mut segment_steps = vec![0f64; height * segments];
     let mut segment_confidence = vec![0f64; height * segments];
     let bands = worker_bands(settings.workers, height);
-    let centred_ref: &[i32] = &centred;
     if bands <= 1 {
         match_band(
-            centred_ref, width, limit, segment, segments, interlaced,
+            centred, width, limit, segment, segments, interlaced,
             &mut steps, &mut confidence, &mut segment_steps, &mut segment_confidence,
             0, height,
         );
@@ -491,7 +622,7 @@ pub fn measure(luma: &[u8], width: usize, height: usize, settings: &Settings) ->
                 segment_confidence_rest = segment_confidence_tail;
                 scope.spawn(move || {
                     match_band(
-                        centred_ref, width, limit, segment, segments, interlaced,
+                        centred, width, limit, segment, segments, interlaced,
                         steps_head, confidence_head, segment_steps_head,
                         segment_confidence_head, first, last,
                     );
@@ -501,8 +632,6 @@ pub fn measure(luma: &[u8], width: usize, height: usize, settings: &Settings) ->
         });
     }
 
-    // Replace distrusted measurements with the median of the trusted ones
-    // around them, so one untrustworthy match cannot drag the integration.
     let window = 4usize;
     let floor = settings.confidence_floor;
     let mut trusted_steps = steps.clone();
@@ -517,15 +646,26 @@ pub fn measure(luma: &[u8], width: usize, height: usize, settings: &Settings) ->
                 trusted.push(steps[index]);
             }
         }
-        if !trusted.is_empty() {
-            trusted_steps[y] = median(&mut trusted);
-        }
+        trusted_steps[y] = if !trusted.is_empty() {
+            median(&mut trusted)
+        } else {
+            0.0
+        };
     }
+    let seg_floor = floor.max(0.25);
     let mut trusted_segment_steps = segment_steps.clone();
     for y in 1..height {
+        if confidence[y] < floor {
+            // Across an untrusted scene/object boundary or crosstalk row, do
+            // not let individual local segments inject sub-line shear.
+            for s in 0..segments {
+                trusted_segment_steps[y * segments + s] = trusted_steps[y];
+            }
+            continue;
+        }
         for s in 0..segments {
             let index = y * segments + s;
-            if segment_confidence[index] >= floor {
+            if segment_confidence[index] >= seg_floor {
                 continue;
             }
             let mut trusted: Vec<f64> = Vec::new();
@@ -535,19 +675,18 @@ pub fn measure(luma: &[u8], width: usize, height: usize, settings: &Settings) ->
                     continue;
                 }
                 let neighbour = row as usize * segments + s;
-                if segment_confidence[neighbour] >= floor {
+                if segment_confidence[neighbour] >= seg_floor {
                     trusted.push(segment_steps[neighbour]);
                 }
             }
-            if !trusted.is_empty() {
-                trusted_segment_steps[index] = median(&mut trusted);
-            }
+            trusted_segment_steps[index] = if !trusted.is_empty() {
+                median(&mut trusted)
+            } else {
+                trusted_steps[y]
+            };
         }
     }
 
-    // Integrate the line steps within each field. The first line of a field
-    // is the start of the integration; the two fields of an interlaced
-    // capture integrate independently.
     let mut offsets = vec![0f64; height];
     let mut running = [0f64; 2];
     for y in 0..height {
@@ -559,9 +698,6 @@ pub fn measure(luma: &[u8], width: usize, height: usize, settings: &Settings) ->
         running[field] += trusted_steps[y];
         offsets[y] = running[field];
     }
-    // Recentre. A progressive picture recentres on the picture mean; an
-    // interlaced picture recentres each field on its own mean, the field
-    // being the tape reference of a field-corrected capture.
     if interlaced {
         for field in 0..2 {
             let indices: Vec<usize> = (field..height).step_by(2).collect();
@@ -578,29 +714,29 @@ pub fn measure(luma: &[u8], width: usize, height: usize, settings: &Settings) ->
         }
     }
 
-    // The sub-line residuals: the deviation of each segment step from its
-    // line step, integrated within the field and recentred on the picture
-    // mean. A line whose segments move together reads a zero residual and
-    // takes only the line correction.
     let mut segment_offsets = vec![0f64; height * segments];
-    let mut segment_running = vec![vec![0f64; segments]; 2];
-    for y in 0..height {
-        let field = if interlaced { y % 2 } else { 0 };
-        if y == 0 || (interlaced && y == 1) {
-            for s in 0..segments {
-                segment_running[field][s] = 0.0;
+    if std_dev(&offsets) >= 0.25 {
+        let mut segment_running = vec![vec![0f64; segments]; 2];
+        for y in 0..height {
+            let field = if interlaced { y % 2 } else { 0 };
+            if y == 0 || (interlaced && y == 1) {
+                for s in 0..segments {
+                    segment_running[field][s] = 0.0;
+                }
+                continue;
             }
-            continue;
+            let mut row_mean = 0.0f64;
+            for s in 0..segments {
+                let deviation = (trusted_segment_steps[y * segments + s] - trusted_steps[y])
+                    .clamp(-1.5, 1.5);
+                segment_running[field][s] = segment_running[field][s] * 0.5 + deviation;
+                row_mean += segment_running[field][s];
+            }
+            row_mean /= segments.max(1) as f64;
+            for s in 0..segments {
+                segment_offsets[y * segments + s] = segment_running[field][s] - row_mean;
+            }
         }
-        for s in 0..segments {
-            let deviation = trusted_segment_steps[y * segments + s] - trusted_steps[y];
-            segment_running[field][s] += deviation;
-            segment_offsets[y * segments + s] = segment_running[field][s];
-        }
-    }
-    let mean = segment_offsets.iter().sum::<f64>() / segment_offsets.len() as f64;
-    for value in segment_offsets.iter_mut() {
-        *value -= mean;
     }
 
     Measurement {
@@ -611,38 +747,31 @@ pub fn measure(luma: &[u8], width: usize, height: usize, settings: &Settings) ->
     }
 }
 
-// ---------------------------------------------------------------- strips
-
-/// The number of rows one field strip holds, from the byte budget. An
-/// interlaced capture rounds the strip down to whole line pairs, so a strip
-/// never splits the line pair one field carries against the other. At least
-/// one row is always held, and at least a line pair for an interlaced
-/// capture.
-fn strip_lines(width: usize, height: usize, budget: usize, interlaced: bool) -> usize {
-    let lines = (budget / width.max(1)).clamp(1, height);
-    if !interlaced {
-        return lines;
+fn measure_16(luma: &[u16], width: usize, height: usize, settings: &Settings) -> Measurement {
+    let mut centred = vec![0i32; width * height];
+    for (y, row) in centred.chunks_mut(width).enumerate() {
+        let source = &luma[y * width..(y + 1) * width];
+        let mean = source.iter().map(|&v| v as i64).sum::<i64>() / width as i64;
+        for (slot, &value) in row.iter_mut().zip(source) {
+            *slot = (value as i64 - mean) as i32;
+        }
     }
-    let pairs = (lines / 2).max(1);
-    (pairs * 2).min(height)
+    measure_centred(&centred, width, height, settings)
 }
 
-/// Load one strip of rows into the bounded strip buffer and correct every
-/// row of the strip by its segment shift profile, writing the band slice of
-/// the output at `base`.
 #[allow(clippy::too_many_arguments)]
-fn load_and_correct(
-    plane: &[u8],
+fn load_and_correct_16(
+    plane: &[u16],
     width: usize,
     first: usize,
     last: usize,
-    buffer: &mut [u8],
+    buffer: &mut [u16],
     profile: &mut [i32],
     measurement: &Measurement,
     segment: usize,
     limit: f64,
     strength: f64,
-    out: &mut [u8],
+    out: &mut [u16],
     base: usize,
 ) {
     let rows = last - first;
@@ -654,12 +783,9 @@ fn load_and_correct(
             let correction = ((total * strength).clamp(-limit, limit) * 256.0).round() as i32;
             profile[s] = correction;
         }
-        // The buffer holds this strip's own rows, so its offset is strip-local;
-        // the output is the band's slice anchored at `base`. One band can hold
-        // several strips, and from the second strip on the two differ.
         let from = (y - base) * width;
         let local = (y - first) * width;
-        resample_profile(
+        resample_profile_16(
             &buffer[local..local + width],
             width,
             profile,
@@ -669,15 +795,13 @@ fn load_and_correct(
     }
 }
 
-/// Correct the luma plane in bounded field strips. Returns the number of
-/// strips the pass used.
-fn apply_luma_correction(
-    plane: &[u8],
+fn apply_luma_correction_16(
+    plane: &[u16],
     width: usize,
     height: usize,
     measurement: &Measurement,
     settings: &Settings,
-    out: &mut [u8],
+    out: &mut [u16],
 ) -> usize {
     let limit = settings.jitter_limit;
     let strength = settings.jitter_strength;
@@ -690,7 +814,7 @@ fn apply_luma_correction(
     let measurement_ref: &Measurement = measurement;
 
     if bands <= 1 {
-        let mut buffer = vec![0u8; strip * width];
+        let mut buffer = vec![0u16; strip * width];
         let mut profile = vec![0i32; segments];
         let mut rest = out;
         for index in 0..strips {
@@ -699,7 +823,7 @@ fn apply_luma_correction(
             let rows = last - first;
             let (head, tail) = rest.split_at_mut(rows * width);
             rest = tail;
-            load_and_correct(
+            load_and_correct_16(
                 plane, width, first, last, &mut buffer, &mut profile,
                 measurement_ref, segment, limit, strength, head, first,
             );
@@ -722,12 +846,12 @@ fn apply_luma_correction(
             let (head, tail) = rest.split_at_mut(rows * width);
             rest = tail;
             scope.spawn(move || {
-                let mut buffer = vec![0u8; strip * width];
+                let mut buffer = vec![0u16; strip * width];
                 let mut profile = vec![0i32; segments];
                 for index in first_strip..last_strip {
                     let first = index * strip;
                     let last = (first + strip).min(height);
-                    load_and_correct(
+                    load_and_correct_16(
                         plane, width, first, last, &mut buffer, &mut profile,
                         measurement_ref, segment, limit, strength, head, band_first,
                     );
@@ -739,66 +863,59 @@ fn apply_luma_correction(
     strips
 }
 
-// ---------------------------------------------------------------- chroma
-
-/// The 2-by-2 box average of one plane onto half-rate geometry.
-fn downsample(plane: &[u8], width: usize, height: usize) -> Vec<u8> {
+fn downsample_16(plane: &[u16], width: usize, height: usize) -> Vec<f64> {
     let cw = (width + 1) / 2;
     let ch = (height + 1) / 2;
-    let mut out = vec![0u8; cw * ch];
+    let mut out = vec![0f64; cw * ch];
     for r in 0..ch {
         for x in 0..cw {
-            let x0 = 2 * x;
-            let y0 = 2 * r;
-            let a = plane[y0 * width + x0.min(width - 1)];
-            let b = plane[y0 * width + (x0 + 1).min(width - 1)];
-            let c = plane[y0.min(height - 1) * width + x0.min(width - 1)];
-            let d = plane[y0.min(height - 1) * width + (x0 + 1).min(width - 1)];
-            out[r * cw + x] = ((a as i32 + b as i32 + c as i32 + d as i32 + 2) / 4) as u8;
+            let x0 = (2 * x).min(width - 1);
+            let y0 = (2 * r).min(height - 1);
+            let x1 = (2 * x + 1).min(width - 1);
+            let y1 = (2 * r + 1).min(height - 1);
+            let sum = plane[y0 * width + x0] as f64
+                + plane[y0 * width + x1] as f64
+                + plane[y1 * width + x0] as f64
+                + plane[y1 * width + x1] as f64;
+            out[r * cw + x] = sum / (4.0 * 256.0);
         }
     }
     out
 }
 
-/// Measure the per-row edge misalignment of one chroma plane against a luma
-/// reference. Returns the measured misalignment per row and its match
-/// margin.
-fn measure_misalignment(
-    plane: &[u8],
-    reference: &[u8],
+fn measure_misalignment_16(
+    plane: &[u16],
+    reference: &[f64],
     width: usize,
     height: usize,
     limit: usize,
 ) -> (Vec<f64>, Vec<f64>) {
     let mut steps = vec![0f64; height];
     let mut confidence = vec![0f64; height];
+    let mut row_f = vec![0f64; width];
     for r in 0..height {
-        let (step, margin) = matched_step_rows(
-            &plane[r * width..(r + 1) * width],
-            &reference[r * width..(r + 1) * width],
-            limit,
-        );
+        for x in 0..width {
+            row_f[x] = plane[r * width + x] as f64 / 256.0;
+        }
+        let ref_row = &reference[r * width..(r + 1) * width];
+        let (step, margin) = match_edge_magnitude_row(&row_f, ref_row, limit);
         steps[r] = step;
         confidence[r] = margin;
     }
     (steps, confidence)
 }
 
-/// Align one chroma plane with the luma detail it carries: measure the
-/// per-row edge misalignment against the reference, replace distrusted
-/// measurements with the median of the trusted ones around them, and
-/// resample every row by its measured misalignment.
-fn chroma_edge_lock(
-    plane: &mut [u8],
-    reference: &[u8],
+fn chroma_edge_lock_16(
+    plane: &mut [u16],
+    reference: &[f64],
     width: usize,
     height: usize,
     settings: &Settings,
 ) {
     let limit = settings.chroma_limit.max(1);
-    let (misalignment, confidence) = measure_misalignment(plane, reference, width, height, limit);
+    let (misalignment, confidence) = measure_misalignment_16(plane, reference, width, height, limit);
     let window = 4usize;
-    let floor = settings.confidence_floor;
+    let floor = settings.confidence_floor.max(0.30);
     let mut corrected = misalignment.clone();
     for r in 0..height {
         if confidence[r] >= floor {
@@ -811,15 +928,20 @@ fn chroma_edge_lock(
                 trusted.push(misalignment[index]);
             }
         }
-        if !trusted.is_empty() {
-            corrected[r] = median(&mut trusted);
-        }
+        corrected[r] = if !trusted.is_empty() {
+            median(&mut trusted)
+        } else {
+            0.0
+        };
     }
-    let mut scratch = vec![0u8; width];
+    let mut scratch = vec![0u16; width];
     for r in 0..height {
+        if corrected[r].abs() < 0.2 {
+            continue;
+        }
         let shift_q8 = (corrected[r] * 256.0).round() as i32;
         scratch.copy_from_slice(&plane[r * width..(r + 1) * width]);
-        resample_line(
+        resample_line_16(
             &scratch,
             width,
             shift_q8,
@@ -828,11 +950,8 @@ fn chroma_edge_lock(
     }
 }
 
-/// Carry the line correction of the luma along to one chroma plane: every
-/// chroma row takes the mean correction of the two luma rows it covers, the
-/// treatment of the earlier engine.
-fn apply_chroma_rows(
-    plane: &mut [u8],
+fn apply_chroma_rows_16(
+    plane: &mut [u16],
     width: usize,
     height: usize,
     measurement: &Measurement,
@@ -840,7 +959,7 @@ fn apply_chroma_rows(
 ) {
     let limit = settings.jitter_limit;
     let strength = settings.jitter_strength;
-    let mut scratch = vec![0u8; width];
+    let mut scratch = vec![0u16; width];
     for r in 0..height {
         let a = (2 * r).min(measurement.line_offsets.len() - 1);
         let b = (2 * r + 1).min(measurement.line_offsets.len() - 1);
@@ -848,9 +967,12 @@ fn apply_chroma_rows(
             * 0.5
             * strength)
             .clamp(-limit, limit);
+        if correction.abs() < 1e-4 {
+            continue;
+        }
         let shift_q8 = (correction * 256.0).round() as i32;
         scratch.copy_from_slice(&plane[r * width..(r + 1) * width]);
-        resample_line(
+        resample_line_16(
             &scratch,
             width,
             shift_q8,
@@ -859,28 +981,18 @@ fn apply_chroma_rows(
     }
 }
 
-// ---------------------------------------------------------------- entry
-
-/// Refine one 4:2:0 tape picture: sub-line time-base correction of the
-/// luma, the carried-forward chroma correction, and the chroma edge lock.
-///
-/// The measurement always runs and the report is always truthful; the
-/// correction is applied when [`Settings::jitter_limit`] is at least one
-/// and [`Settings::jitter_strength`] is above zero, and the chroma stages
-/// run when [`Settings::chroma_lock`] allows them. The legacy frame
-/// treatment of the earlier engine carries forward unchanged for a
-/// progressive or unconfirmed capture; an interlaced capture is corrected
-/// field by field.
-pub fn refine(
-    luma: &[u8],
+/// Refine one 4:2:0 tape picture directly on 16-bit Q8 (`code << 8`) internal planes
+/// without quantizing to 8-bit between TBC stages.
+pub fn refine_16(
+    luma: &[u16],
     width: usize,
     height: usize,
-    cb: &[u8],
-    cr: &[u8],
+    cb: &[u16],
+    cr: &[u16],
     chroma_width: usize,
     chroma_height: usize,
     settings: &Settings,
-) -> Refined {
+) -> Refined16 {
     assert!(
         width >= 16 && height >= 8,
         "tape pictures must be at least 16 by 8"
@@ -898,70 +1010,95 @@ pub fn refine(
         "the search limit must be at least one pixel"
     );
 
-    let measurement = measure(luma, width, height, settings);
+    let measurement = measure_16(luma, width, height, settings);
     let jitter_before = std_dev(&measurement.line_offsets);
     let peak_before = measurement
         .line_offsets
         .iter()
         .fold(0.0f64, |peak, v| peak.max(v.abs()));
-    // The match margin the pass trusted, the mean over the lines of the
-    // measurement the confidence floor gates on.
-    let confidence = measurement
-        .confidence
-        .iter()
-        .sum::<f64>()
+    let confidence = measurement.confidence.iter().sum::<f64>()
         / measurement.confidence.len().max(1) as f64;
-    let reference_before = downsample(luma, width, height);
+    let mean_active = |steps: &[f64], conf: &[f64]| -> f64 {
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for (&s, &c) in steps.iter().zip(conf.iter()) {
+            if c > 0.0 {
+                sum += s.abs();
+                count += 1;
+            }
+        }
+        if count == 0 {
+            0.0
+        } else {
+            sum / count as f64
+        }
+    };
+    let reference_before = downsample_16(luma, width, height);
     let mis_before = {
-        let (cb_steps, _) =
-            measure_misalignment(cb, &reference_before, chroma_width, chroma_height, settings.chroma_limit.max(1));
-        let (cr_steps, _) =
-            measure_misalignment(cr, &reference_before, chroma_width, chroma_height, settings.chroma_limit.max(1));
-        let mean = |values: &[f64]| values.iter().map(|v| v.abs()).sum::<f64>() / values.len() as f64;
-        (mean(&cb_steps) + mean(&cr_steps)) * 0.5
+        let (cb_steps, cb_conf) = measure_misalignment_16(
+            cb,
+            &reference_before,
+            chroma_width,
+            chroma_height,
+            settings.chroma_limit.max(1),
+        );
+        let (cr_steps, cr_conf) = measure_misalignment_16(
+            cr,
+            &reference_before,
+            chroma_width,
+            chroma_height,
+            settings.chroma_limit.max(1),
+        );
+        (mean_active(&cb_steps, &cb_conf) + mean_active(&cr_steps, &cr_conf)) * 0.5
     };
 
-    // The luma correction runs in bounded field strips.
     let correction_enabled = settings.jitter_limit >= 1.0 && settings.jitter_strength > 0.0;
-    let mut luma_out = vec![0u8; width * height];
+    let mut luma_out = vec![0u16; width * height];
     let strips = if correction_enabled {
-        apply_luma_correction(luma, width, height, &measurement, settings, &mut luma_out)
+        apply_luma_correction_16(luma, width, height, &measurement, settings, &mut luma_out)
     } else {
         luma_out.copy_from_slice(luma);
         0
     };
 
-    // The chroma planes take the line correction and the edge lock.
     let mut cb_out = cb.to_vec();
     let mut cr_out = cr.to_vec();
     if correction_enabled {
-        apply_chroma_rows(&mut cb_out, chroma_width, chroma_height, &measurement, settings);
-        apply_chroma_rows(&mut cr_out, chroma_width, chroma_height, &measurement, settings);
+        apply_chroma_rows_16(&mut cb_out, chroma_width, chroma_height, &measurement, settings);
+        apply_chroma_rows_16(&mut cr_out, chroma_width, chroma_height, &measurement, settings);
     }
     if settings.chroma_lock {
-        let reference = downsample(&luma_out, width, height);
-        chroma_edge_lock(&mut cb_out, &reference, chroma_width, chroma_height, settings);
-        chroma_edge_lock(&mut cr_out, &reference, chroma_width, chroma_height, settings);
+        let reference = downsample_16(&luma_out, width, height);
+        chroma_edge_lock_16(&mut cb_out, &reference, chroma_width, chroma_height, settings);
+        chroma_edge_lock_16(&mut cr_out, &reference, chroma_width, chroma_height, settings);
     }
 
-    // The residual measurement of the refined picture, the same instrument.
-    let residual = measure(&luma_out, width, height, settings);
+    let residual = measure_16(&luma_out, width, height, settings);
     let jitter_after = std_dev(&residual.line_offsets);
     let peak_after = residual
         .line_offsets
         .iter()
         .fold(0.0f64, |peak, v| peak.max(v.abs()));
-    let reference_after = downsample(&luma_out, width, height);
+    let reference_after = downsample_16(&luma_out, width, height);
     let mis_after = {
-        let (cb_steps, _) =
-            measure_misalignment(&cb_out, &reference_after, chroma_width, chroma_height, settings.chroma_limit.max(1));
-        let (cr_steps, _) =
-            measure_misalignment(&cr_out, &reference_after, chroma_width, chroma_height, settings.chroma_limit.max(1));
-        let mean = |values: &[f64]| values.iter().map(|v| v.abs()).sum::<f64>() / values.len() as f64;
-        (mean(&cb_steps) + mean(&cr_steps)) * 0.5
+        let (cb_steps, cb_conf) = measure_misalignment_16(
+            &cb_out,
+            &reference_after,
+            chroma_width,
+            chroma_height,
+            settings.chroma_limit.max(1),
+        );
+        let (cr_steps, cr_conf) = measure_misalignment_16(
+            &cr_out,
+            &reference_after,
+            chroma_width,
+            chroma_height,
+            settings.chroma_limit.max(1),
+        );
+        (mean_active(&cb_steps, &cb_conf) + mean_active(&cr_steps, &cr_conf)) * 0.5
     };
 
-    Refined {
+    Refined16 {
         luma: luma_out,
         cb: cb_out,
         cr: cr_out,

@@ -373,11 +373,16 @@ fn read_transport(path: &Path) -> Result<Clip, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let tracks = transport::demux(&bytes)?;
     let mut video = Vec::new();
+    let mut is_h264 = false;
     let mut audio = Vec::new();
     for track in tracks {
         match track.codec {
             transport::Codec::Video if video.is_empty() => video = track.bytes,
-            transport::Codec::Video => continue,
+            transport::Codec::H264 if video.is_empty() => {
+                video = track.bytes;
+                is_h264 = true;
+            }
+            transport::Codec::Video | transport::Codec::H264 => continue,
             codec => {
                 let mut sound = if codec == transport::Codec::Ac3 {
                     pcm_from_ac3(&track.bytes)?
@@ -391,6 +396,25 @@ fn read_transport(path: &Path) -> Result<Clip, String> {
         }
     }
     audio.sort_by_key(|track| if track.language.eq_ignore_ascii_case(b"eng") { 0 } else { 1 });
+    if is_h264 {
+        let mut decoder = crate::media_pipeline::h264::BaselineH264Decoder::new_annexb();
+        let decoded = decoder.decode_annexb_stream(&video)?;
+        if decoded.is_empty() {
+            return Err("Transport stream contains no decodable H.264 pictures".into());
+        }
+        let (width, height) = (decoded[0].width, decoded[0].height);
+        let mut frames = Vec::with_capacity(decoded.len());
+        for frame in decoded {
+            frames.push(color::yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, frame.width, frame.height)?);
+        }
+        return Ok(Clip {
+            width,
+            height,
+            fps: (25, 1),
+            frames,
+            audio,
+        });
+    }
     let sequence = crate::media_pipeline::mpeg2::find_sequence_header(&video)
         .ok_or("Transport stream has no MPEG-2 sequence header")?;
     decode_mpeg_video(&video, (sequence.frame_rate_num, sequence.frame_rate_den), audio)

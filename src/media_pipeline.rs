@@ -18,6 +18,7 @@ pub mod analysis;
 pub mod cleanup;
 pub mod color;
 pub mod compute;
+pub mod container_mux;
 pub mod containers;
 pub mod deinterlace;
 pub mod h264;
@@ -36,6 +37,7 @@ pub mod scale;
 pub mod source;
 pub mod transport;
 pub mod types;
+pub mod vp8_vorbis;
 
 #[cfg(test)]
 mod tests;

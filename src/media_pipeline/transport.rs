@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
     Video,
+    H264,
     Ac3,
     Aac,
 }
@@ -167,6 +168,7 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
                     }
                     let mut codec = match kind {
                         2 => Some(Codec::Video),
+                        0x1b => Some(Codec::H264),
                         0x81 => Some(Codec::Ac3),
                         0x0f => Some(Codec::Aac),
                         _ => None,
@@ -221,8 +223,11 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
         return Err(format!("No payload for transport stream {}", missing.pid));
     }
     let result: Vec<_> = tracks.into_values().collect();
-    if !result.iter().any(|track| track.codec == Codec::Video) {
-        return Err("Transport stream has no MPEG-2 picture track".into());
+    if !result
+        .iter()
+        .any(|track| matches!(track.codec, Codec::Video | Codec::H264))
+    {
+        return Err("Transport stream has no supported picture track".into());
     }
     Ok(result)
 }

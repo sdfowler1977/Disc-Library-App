@@ -453,6 +453,18 @@ fn match_bands(
         if y == 0 {
             continue;
         }
+        let mut line_mad = 0u64;
+        let mut ref_mad = 0u64;
+        for x in 0..width {
+            line_mad += centred[y * width + x].unsigned_abs() as u64;
+            ref_mad += centred[(y - 1) * width + x].unsigned_abs() as u64;
+        }
+        let scale = 0.5 * (line_mad as f64 + ref_mad as f64) / width as f64;
+        if scale < 1e-6 {
+            steps[y - first] = 0.0;
+            conf[y - first] = 0.0;
+            continue;
+        }
         let mut cost = vec![f64::INFINITY; span];
         for (index, shift) in (-(limit as i64)..=(limit as i64)).enumerate() {
             let mut total = 0u64;
@@ -474,6 +486,18 @@ fn match_bands(
             }
         }
         mean_cost /= span as f64;
+        // Reject mismatched scene/object boundaries where even the best shift
+        // leaves high residual error relative to row signal energy.
+        if best_cost > 0.45 * scale {
+            steps[y - first] = 0.0;
+            conf[y - first] = 0.0;
+            continue;
+        }
+        let zero_cost = cost[limit];
+        if zero_cost <= best_cost + 0.02 * scale && best != limit {
+            best = limit;
+            best_cost = zero_cost;
+        }
         // Parabolic subpixel refinement of the integer match.
         let (left, middle, right) = (
             cost[best.saturating_sub(1)],
@@ -481,22 +505,22 @@ fn match_bands(
             cost[(best + 1).min(span - 1)],
         );
         let denominator = left - 2.0 * middle + right;
-        let delta = if denominator.abs() > 1e-9 {
+        let delta = if best == limit && (left - right).abs() <= 0.05 * scale {
+            0.0
+        } else if denominator.abs() > 1e-9 {
             (0.5 * (left - right) / denominator).clamp(-0.5, 0.5)
         } else {
             0.0
         };
-        // A positive step moves the line content to the right relative to the
-        // line above it.
-        steps[y - first] = -((best as i64 - limit as i64) as f64 + delta);
-        // Match margin: how far the best match stands out from the whole
-        // search field. A flat line carries no timing information and reads
-        // as zero.
-        conf[y - first] = if mean_cost > 1e-9 {
+        let step = -((best as i64 - limit as i64) as f64 + delta);
+        steps[y - first] = if best == limit && step.abs() < 0.05 { 0.0 } else { step };
+        let raw_conf = if mean_cost > 1e-9 {
             ((mean_cost - best_cost) / mean_cost).clamp(0.0, 1.0)
         } else {
             0.0
         };
+        let fit_quality = (1.0 - best_cost / (0.5 * scale)).clamp(0.0, 1.0);
+        conf[y - first] = raw_conf * fit_quality;
     }
 }
 
@@ -595,9 +619,11 @@ pub fn measure_jitter(
                 trusted.push(steps[index]);
             }
         }
-        if !trusted.is_empty() {
-            fixed[y] = median(&mut trusted);
-        }
+        fixed[y] = if !trusted.is_empty() {
+            median(&mut trusted)
+        } else {
+            0.0
+        };
     }
     // Integrate the steps into a per-line offset and recentre it.
     let mut running = 0f64;
@@ -701,13 +727,41 @@ pub struct ChromaDelay {
     pub confidence: f64,
 }
 
-/// Zero-meaned horizontal gradient of one plane.
-fn gradient(plane: &[f64], width: usize, height: usize) -> Vec<f64> {
+/// Combined polarity-invariant and anti-aliasing horizontal chroma-to-luma
+/// delay measurement. Correlates both unsigned edge magnitudes `|dY/dx|` vs
+/// `|dC/dx|` and signed gradients `dY/dx` vs `dC/dx`, taking
+/// `0.5 * ncc_mag + 0.5 * |ncc_signed|`: opposite-polarity color bars (such as
+/// yellow/blue) peak cleanly at zero lag, while periodic textures avoid
+/// half-period aliasing.
+fn gradient_signed(plane: &[f64], width: usize, height: usize) -> Vec<f64> {
     let mut out = vec![0f64; width * height];
     for y in 0..height {
         for x in 0..width.saturating_sub(1) {
             let i = y * width + x;
             out[i] = plane[i + 1] - plane[i];
+        }
+    }
+    let mut total = 0f64;
+    let mut count = 0f64;
+    for y in 1..height.saturating_sub(1) {
+        for x in 1..width.saturating_sub(1) {
+            total += out[y * width + x];
+            count += 1.0;
+        }
+    }
+    let mean = total / count.max(1.0);
+    for v in out.iter_mut() {
+        *v -= mean;
+    }
+    out
+}
+
+fn gradient(plane: &[f64], width: usize, height: usize) -> Vec<f64> {
+    let mut out = vec![0f64; width * height];
+    for y in 0..height {
+        for x in 0..width.saturating_sub(1) {
+            let i = y * width + x;
+            out[i] = (plane[i + 1] - plane[i]).abs();
         }
     }
     let mut total = 0f64;
@@ -763,34 +817,49 @@ pub fn measure_chroma_delay(
             reduced[y * chroma_width + x] = sum / 4.0;
         }
     }
-    let gx = gradient(&reduced, chroma_width, chroma_height);
+    let gx_mag = gradient(&reduced, chroma_width, chroma_height);
+    let gx_sgn = gradient_signed(&reduced, chroma_width, chroma_height);
     let chroma_f64: Vec<f64> = chroma.iter().map(|&v| sample_code(v)).collect();
-    let gc = gradient(&chroma_f64, chroma_width, chroma_height);
-    // Cross-correlate the two gradient fields over candidate delays.
+    let gc_mag = gradient(&chroma_f64, chroma_width, chroma_height);
+    let gc_sgn = gradient_signed(&chroma_f64, chroma_width, chroma_height);
+    // Cross-correlate both edge-magnitude and signed gradient fields over
+    // candidate delays.
     let span = 2 * limit + 1;
     let mut scores = vec![0f64; span];
     for (index, delay) in (-(limit as i64)..=(limit as i64)).enumerate() {
-        let mut sum = 0f64;
-        let mut norm_a = 0f64;
-        let mut norm_b = 0f64;
+        let (mut sum_m, mut nam, mut nbm) = (0f64, 0f64, 0f64);
+        let (mut sum_s, mut nas, mut nbs) = (0f64, 0f64, 0f64);
         for y in 2..chroma_height.saturating_sub(2) {
             for x in 2..chroma_width.saturating_sub(2) {
                 let source = x as i64 + delay;
                 if source < 0 || source as usize >= chroma_width {
                     continue;
                 }
-                let a = gx[y * chroma_width + x];
-                let b = gc[y * chroma_width + source as usize];
-                sum += a * b;
-                norm_a += a * a;
-                norm_b += b * b;
+                let i = y * chroma_width + x;
+                let j = y * chroma_width + source as usize;
+                let am = gx_mag[i];
+                let bm = gc_mag[j];
+                sum_m += am * bm;
+                nam += am * am;
+                nbm += bm * bm;
+                let asg = gx_sgn[i];
+                let bsg = gc_sgn[j];
+                sum_s += asg * bsg;
+                nas += asg * asg;
+                nbs += bsg * bsg;
             }
         }
-        scores[index] = if norm_a > 1e-9 && norm_b > 1e-9 {
-            sum / (norm_a * norm_b).sqrt()
+        let ncc_m = if nam > 1e-9 && nbm > 1e-9 {
+            sum_m / (nam * nbm).sqrt()
         } else {
             0.0
         };
+        let ncc_s = if nas > 1e-9 && nbs > 1e-9 {
+            (sum_s / (nas * nbs).sqrt()).abs()
+        } else {
+            0.0
+        };
+        scores[index] = 0.5 * ncc_m + 0.5 * ncc_s;
     }
     let mut best = 0usize;
     let mut best_value = f64::NEG_INFINITY;
@@ -800,11 +869,15 @@ pub fn measure_chroma_delay(
             best = index;
         }
     }
-    if best_value <= 1e-9 {
+    if best_value <= 0.25 {
         return ChromaDelay {
             delay: 0.0,
             confidence: 0.0,
         };
+    }
+    if scores[limit] >= best_value - 0.02 && best != limit {
+        best = limit;
+        best_value = scores[limit];
     }
     // Parabolic subpixel refinement of the integer peak.
     let (left, middle, right) = if best == 0 {
@@ -820,8 +893,10 @@ pub fn measure_chroma_delay(
     } else {
         0.0
     };
+    let raw_delay = (best as i64 - limit as i64) as f64 + delta;
+    let delay = if best == limit && raw_delay.abs() < 0.15 { 0.0 } else { raw_delay };
     ChromaDelay {
-        delay: (best as i64 - limit as i64) as f64 + delta,
+        delay,
         confidence: best_value,
     }
 }
@@ -961,6 +1036,24 @@ fn edge_band(
 /// within [`HEAD_SWITCH_ANCHOR`] rows of an edge, capped at `max_lines` rows.
 /// A picture whose middle carries no energy at all reads as no band, because
 /// there is no quiet floor to compare against.
+/// Mean absolute vertical difference between row `y` and its adjacent row(s),
+/// in code values. Clean vertical stripes at a picture edge have high
+/// horizontal energy but near-zero vertical difference, whereas analog
+/// head-switching noise spikes strongly in both directions.
+fn vertical_row_noise(plane: &[u16], width: usize, height: usize, y: usize) -> f64 {
+    let other = if y + 1 < height { y + 1 } else { y.saturating_sub(1) };
+    if other == y {
+        return 0.0;
+    }
+    let mut total = 0f64;
+    for x in 0..width {
+        let a = sample_code(plane[y * width + x]);
+        let b = sample_code(plane[other * width + x]);
+        total += (a - b).abs();
+    }
+    total / width.max(1) as f64
+}
+
 pub fn detect_head_switch(
     luma: &[u16],
     width: usize,
@@ -976,12 +1069,25 @@ pub fn detect_head_switch(
         max_lines.clamp(1, height / 2)
     };
     let energies: Vec<f64> = (0..height).map(|y| line_energy(luma, width, y)).collect();
+    let v_energies: Vec<f64> = (0..height)
+        .map(|y| vertical_row_noise(luma, width, height, y))
+        .collect();
     let mut quiet = energies[height / 4..3 * height / 4].to_vec();
     let floor = median(&mut quiet);
+    let mut v_quiet = v_energies[height / 4..3 * height / 4].to_vec();
+    let v_floor = median(&mut v_quiet);
     let threshold = floor * HEAD_SWITCH_RATIO;
+    let v_threshold = (v_floor * HEAD_SWITCH_RATIO).max(12.0);
+    // Gate each row's score by vertical noise confirmation so crisp vertical
+    // bars or graphics at picture edges never read as head-switching noise.
+    let gated: Vec<f64> = energies
+        .iter()
+        .zip(v_energies.iter())
+        .map(|(&e, &v)| if v > v_threshold { e } else { 0.0 })
+        .collect();
     let window = (max_lines * 2).min(height / 2);
-    let top = edge_band(&energies, threshold, window, max_lines, true);
-    let bottom = edge_band(&energies, threshold, window, max_lines, false);
+    let top = edge_band(&gated, threshold, window, max_lines, true);
+    let bottom = edge_band(&gated, threshold, window, max_lines, false);
     (top, bottom)
 }
 
@@ -1093,7 +1199,8 @@ pub fn detect_dropouts(
     let half = DROPOUT_WINDOW / 2;
     for y in 0..height {
         let row = &plane[y * width..(y + 1) * width];
-        let mut marked = 0usize;
+        let mut horiz_marked = 0usize;
+        let mut vert_marked = 0usize;
         let mut run_start: Option<usize> = None;
         let mut window = [0f64; DROPOUT_WINDOW];
         for x in 0..width {
@@ -1103,9 +1210,63 @@ pub fn detect_dropouts(
                 *slot = sample_code(value);
             }
             let med = median(&mut window[..hi - lo]);
-            let flagged = (sample_code(row[x]) - med).abs() > threshold;
+            let cur = sample_code(row[x]);
+            let horiz_flagged = (cur - med).abs() > threshold;
+            let v_thresh = threshold * 0.65;
+            let vert_both = if height >= 3 && y > 0 && y + 1 < height {
+                let above = sample_code(plane[(y - 1) * width + x]);
+                let below = sample_code(plane[(y + 1) * width + x]);
+                (cur - above).abs() > v_thresh && (cur - below).abs() > v_thresh
+            } else if height >= 2 {
+                let neighbour = if y == 0 {
+                    sample_code(plane[width + x])
+                } else {
+                    sample_code(plane[(y - 1) * width + x])
+                };
+                (cur - neighbour).abs() > v_thresh
+            } else {
+                true
+            };
+            // For short dropout runs, confirm the sample is genuinely isolated
+            // from diagonal neighbours too (rejects curved edges, slanted text
+            // strokes, and diagonal patterns in clean digital pictures) and
+            // sits inside a vertically continuous region.
+            let run_vert_isolated = if !vert_both {
+                false
+            } else if height >= 3 && y > 0 && y + 1 < height {
+                let above = sample_code(plane[(y - 1) * width + x]);
+                let below = sample_code(plane[(y + 1) * width + x]);
+                let x_lo = x.saturating_sub(1);
+                let x_hi = (x + 1).min(width - 1);
+                let mut min_above = f64::INFINITY;
+                let mut min_below = f64::INFINITY;
+                for nx in x_lo..=x_hi {
+                    min_above = min_above.min((cur - sample_code(plane[(y - 1) * width + nx])).abs());
+                    min_below = min_below.min((cur - sample_code(plane[(y + 1) * width + nx])).abs());
+                }
+                (above - below).abs() <= v_thresh
+                    && min_above > v_thresh
+                    && min_below > v_thresh
+            } else {
+                true
+            };
+            // Reject alternating 2-row periodic picture textures (checkerboards,
+            // fine horizontal stripes) where `cur` repeats on `y - 2` or `y + 2`.
+            let periodic_texture = if height >= 5 && y >= 2 && y + 2 < height {
+                let up2 = sample_code(plane[(y - 2) * width + x]);
+                let dn2 = sample_code(plane[(y + 2) * width + x]);
+                (cur - up2).abs() <= v_thresh * 0.5 || (cur - dn2).abs() <= v_thresh * 0.5
+            } else {
+                false
+            };
+            if horiz_flagged && !periodic_texture {
+                horiz_marked += 1;
+            }
+            if vert_both && !periodic_texture {
+                vert_marked += 1;
+            }
+            let flagged = horiz_flagged && run_vert_isolated && !periodic_texture;
             if flagged {
-                marked += 1;
                 if run_start.is_none() {
                     run_start = Some(x);
                 }
@@ -1130,8 +1291,12 @@ pub fn detect_dropouts(
                 });
             }
         }
-        let fraction = marked as f64 / width as f64;
-        if energies[y] > row_threshold && fraction >= DROPOUT_ROW_FRACTION {
+        let h_fraction = horiz_marked as f64 / width as f64;
+        let v_fraction = vert_marked as f64 / width as f64;
+        if energies[y] > row_threshold
+            && h_fraction >= 0.30
+            && v_fraction >= DROPOUT_ROW_FRACTION
+        {
             found.rows.push(y);
         }
     }
@@ -1293,6 +1458,29 @@ fn refine_field_order(order: crate::vhs_restore::FieldOrder) -> line_refine::Fie
     }
 }
 
+/// Local 2D high-frequency spatial noise estimate (mean absolute 4-neighbour
+/// Laplacian, scaled by 0.25) in code values. Unlike global MAD from the frame
+/// mean, this measures actual grain and subcarrier crosstalk without mistaking
+/// clean high-contrast bars for noise.
+fn spatial_noise(plane: &[u8], width: usize, height: usize) -> f64 {
+    if width < 3 || height < 3 {
+        return Clip::plane_noise(plane);
+    }
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for y in 1..height - 1 {
+        let row = y * width;
+        for x in 1..width - 1 {
+            let c = plane[row + x] as f64;
+            let h_lap = (2.0 * c - plane[row + x - 1] as f64 - plane[row + x + 1] as f64).abs();
+            let v_lap = (2.0 * c - plane[row - width + x] as f64 - plane[row + width + x] as f64).abs();
+            sum += (h_lap + v_lap) * 0.25;
+            count += 1;
+        }
+    }
+    sum / count.max(1) as f64
+}
+
 /// Correct one capture in place.
 ///
 /// The stages run in the documented order over every picture, on 16-bit
@@ -1334,8 +1522,8 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
         let mut cb = Plane16::from_u8(&clip.cb, cw, ch);
         let mut cr = Plane16::from_u8(&clip.cr, cw, ch);
         let mut pre = Metrics {
-            luma_noise: Clip::plane_noise(&clip.luma),
-            chroma_noise: (Clip::plane_noise(&clip.cb) + Clip::plane_noise(&clip.cr)) * 0.5,
+            luma_noise: spatial_noise(&clip.luma, w, h),
+            chroma_noise: (spatial_noise(&clip.cb, cw, ch) + spatial_noise(&clip.cr, cw, ch)) * 0.5,
             ..Default::default()
         };
         let mut post = pre;
@@ -1457,7 +1645,7 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
         }
 
         // Stage four: the chroma delay is measured against the corrected luma
-        // and removed.
+        // and removed when a real confident delay is present.
         if settings.chroma_align {
             let delay = measure_chroma_delay(
                 &luma.samples,
@@ -1469,19 +1657,20 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
                 settings.chroma_delay_limit,
             );
             pre.chroma_delay = delay.delay.abs();
-            let mut cb_plane = vec![0u16; cw * ch];
-            apply_chroma_delay(&cb.samples, cw, ch, delay.delay, bands, &mut cb_plane);
-            cb.samples = cb_plane;
-            let mut cr_plane = vec![0u16; cw * ch];
-            apply_chroma_delay(&cr.samples, cw, ch, delay.delay, bands, &mut cr_plane);
-            cr.samples = cr_plane;
+            if delay.confidence >= 0.35 && delay.delay.abs() >= 0.2 {
+                let mut cb_plane = vec![0u16; cw * ch];
+                apply_chroma_delay(&cb.samples, cw, ch, delay.delay, bands, &mut cb_plane);
+                cb.samples = cb_plane;
+                let mut cr_plane = vec![0u16; cw * ch];
+                apply_chroma_delay(&cr.samples, cw, ch, delay.delay, bands, &mut cr_plane);
+                cr.samples = cr_plane;
+            }
         }
 
         // Stage five: the sub-line refinement removes the residual transport
-        // error on the aligned picture, carries the correction along to the
-        // chroma planes, and locks the chroma edges onto the luma detail. It
-        // runs whenever either half of it is wanted. The module keeps an 8-bit
-        // code-value boundary; the internal planes convert across it.
+        // error on the aligned picture directly on 16-bit Q8 internal planes,
+        // carries the correction along to the chroma planes, and locks the
+        // chroma edges onto the luma detail without intermediate 8-bit rounding.
         if jitter_enabled || settings.chroma_align {
             let refine_settings = line_refine::Settings {
                 workers: settings.workers,
@@ -1494,22 +1683,19 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
                 field_order: refine_field_order(clip.field_order),
                 ..Default::default()
             };
-            let luma_u8 = luma.to_u8();
-            let cb_u8 = cb.to_u8();
-            let cr_u8 = cr.to_u8();
-            let refined = line_refine::refine(
-                &luma_u8,
+            let refined = line_refine::refine_16(
+                &luma.samples,
                 w,
                 h,
-                &cb_u8,
-                &cr_u8,
+                &cb.samples,
+                &cr.samples,
                 cw,
                 ch,
                 &refine_settings,
             );
-            luma = Plane16::from_u8(&refined.luma, w, h);
-            cb = Plane16::from_u8(&refined.cb, cw, ch);
-            cr = Plane16::from_u8(&refined.cr, cw, ch);
+            luma.samples = refined.luma;
+            cb.samples = refined.cb;
+            cr.samples = refined.cr;
             // The refinement's own measurement of the picture it corrected
             // reaches the report with the pass.
             post.refine_confidence = refined.metrics.confidence;
@@ -1522,37 +1708,32 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
             post.refine_chroma_misalignment_after = refined.metrics.chroma_misalignment_after;
         }
 
-        // Stage six: the comb separates the crosstalk the alignment exposes.
-        // A picture whose consistent crosstalk evidence stays below the
-        // backoff fraction is carried through unchanged. The module keeps an
-        // 8-bit code-value boundary; the internal planes convert across it.
+        // Stage six: the comb separates the crosstalk the alignment exposes
+        // directly on 16-bit Q8 internal planes without 8-bit quantization.
         if settings.crosstalk {
             let comb_settings = comb::Settings {
                 workers: settings.workers,
                 ..Default::default()
             };
-            let luma_u8 = luma.to_u8();
-            let cb_u8 = cb.to_u8();
-            let cr_u8 = cr.to_u8();
-            let separated = comb::separate_planar(
-                &luma_u8,
+            let separated = comb::separate_planar_16(
+                &luma.samples,
                 w,
                 h,
-                &cb_u8,
-                &cr_u8,
+                &cb.samples,
+                &cr.samples,
                 cw,
                 ch,
                 &comb_settings,
             );
-            luma = Plane16::from_u8(&separated.luma, w, h);
-            cb = Plane16::from_u8(&separated.cb, cw, ch);
-            cr = Plane16::from_u8(&separated.cr, cw, ch);
+            luma.samples = separated.luma;
+            cb.samples = separated.cb;
+            cr.samples = separated.cr;
             // The comb's measurement of the crosstalk it found and removed
             // reaches the report with the pass.
             let removed: f64 = separated
                 .luma_crosstalk
                 .iter()
-                .map(|&value| (value as f64 - 128.0).abs())
+                .map(|&value| (sample_code(value) - 128.0).abs())
                 .sum();
             post.crosstalk_removed = removed / separated.luma_crosstalk.len().max(1) as f64;
             post.combed_pixels =
@@ -1598,8 +1779,8 @@ pub fn correct(frames: &mut [Clip], settings: &Settings) -> R<Report> {
         clip.cb = cb.to_u8();
         clip.cr = cr.to_u8();
 
-        post.luma_noise = Clip::plane_noise(&clip.luma);
-        post.chroma_noise = (Clip::plane_noise(&clip.cb) + Clip::plane_noise(&clip.cr)) * 0.5;
+        post.luma_noise = spatial_noise(&clip.luma, w, h);
+        post.chroma_noise = (spatial_noise(&clip.cb, cw, ch) + spatial_noise(&clip.cr, cw, ch)) * 0.5;
         post.head_switch_frames = band_frames;
         post.head_switch_lines = band_rows;
         post.dropouts = runs;

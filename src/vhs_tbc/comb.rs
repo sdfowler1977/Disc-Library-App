@@ -110,7 +110,19 @@ pub struct Metrics {
     pub after: f64,
 }
 
+/// Outcome of separating one 4:2:0 picture on 16-bit Q8 (`code << 8`) planes.
+#[derive(Clone, Debug)]
+pub struct Separated16 {
+    pub luma: Vec<u16>,
+    pub cb: Vec<u16>,
+    pub cr: Vec<u16>,
+    pub luma_crosstalk: Vec<u16>,
+    pub luma_metrics: Metrics,
+    pub chroma_metrics: Metrics,
+}
+
 /// Outcome of separating one 4:2:0 picture.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct Separated {
     /// The separated luma plane.
@@ -218,21 +230,57 @@ fn amplitude_squared(
     in_phase * in_phase + quad * quad
 }
 
-/// Count the pixels whose crosstalk evidence is consistent across two
-/// consecutive line pairs, and sum the amplitudes of every pixel with a
-/// reference. Returns the count and the summed amplitude in the correlation's
-/// units. The first line has no reference and contributes nothing.
-///
-/// A pixel of one line carries crosstalk in the pair above it and in the
-/// pair below it: the crosstalk flips sign line by line, so it crosses the
-/// floor in both pairs of every line of a stained run. A horizontal luma
-/// edge crosses the floor in one pair only — the edge itself, with clean
-/// structure above and below it. Counting only the pixels that cross in both
-/// pairs is what separates the crosstalk from the real luma edges, and it is
-/// the two-dimensional half of the adaptive comb: the last line of the
-/// picture has no pair below it and is never counted.
-fn evidence_pass(
-    plane: &[u8],
+/// The number of worker bands the plane passes use. Zero asks the machine. The
+/// requested count and the core count are the caller's runtime configuration:
+/// neither carries an artificial ceiling, and the only bound is the picture
+/// itself — one band per row at most.
+fn worker_bands(requested: usize, rows: usize) -> usize {
+    if requested != 0 {
+        return requested.max(1);
+    }
+    let cores = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    cores.max(1).min(rows.max(1))
+}
+
+#[cfg(test)]
+pub fn separate_planar(
+    luma: &[u8],
+    width: usize,
+    height: usize,
+    cb: &[u8],
+    cr: &[u8],
+    chroma_width: usize,
+    chroma_height: usize,
+    settings: &Settings,
+) -> Separated {
+    let l16: Vec<u16> = luma.iter().map(|&v| (v as u16) << 8).collect();
+    let cb16: Vec<u16> = cb.iter().map(|&v| (v as u16) << 8).collect();
+    let cr16: Vec<u16> = cr.iter().map(|&v| (v as u16) << 8).collect();
+    let sep = separate_planar_16(&l16, width, height, &cb16, &cr16, chroma_width, chroma_height, settings);
+    let down = |p: &[u16]| p.iter().map(|&v| (v >> 8).min(255) as u8).collect();
+    Separated {
+        luma: down(&sep.luma),
+        cb: down(&sep.cb),
+        cr: down(&sep.cr),
+        luma_crosstalk: down(&sep.luma_crosstalk),
+        luma_metrics: sep.luma_metrics,
+        chroma_metrics: sep.chroma_metrics,
+    }
+}
+
+#[cfg(test)]
+pub fn dot_crawl_energy(plane: &[u8], width: usize, height: usize, period: usize, settings: &Settings) -> f64 {
+    let p16: Vec<u16> = plane.iter().map(|&v| (v as u16) << 8).collect();
+    let prepared = kernel(period, settings);
+    let (_, amplitude_sum) = evidence_pass_16(&p16, width, height, &prepared);
+    let pixels = width * (height - 1);
+    amplitude_sum / (256 * prepared.taps) as f64 / pixels as f64
+}
+
+fn evidence_pass_16(
+    plane: &[u16],
     width: usize,
     height: usize,
     kernel: &Kernel,
@@ -245,8 +293,8 @@ fn evidence_pass(
     for y in 1..height {
         let cur = &plane[y * width..(y + 1) * width];
         let prev = &plane[(y - 1) * width..y * width];
-        for (slot, (c, p)) in diff.iter_mut().zip(cur.iter().zip(prev)) {
-            *slot = ((*c as i32) - (*p as i32)) << 8;
+        for (slot, (&c, &p)) in diff.iter_mut().zip(cur.iter().zip(prev)) {
+            *slot = c as i32 - p as i32;
         }
         for x in 0..width {
             let squared = amplitude_squared(&diff, x, width, kernel);
@@ -265,39 +313,17 @@ fn evidence_pass(
     (count, sum)
 }
 
-/// The number of worker bands the plane passes use. Zero asks the machine. The
-/// requested count and the core count are the caller's runtime configuration:
-/// neither carries an artificial ceiling, and the only bound is the picture
-/// itself — one band per row at most.
-fn worker_bands(requested: usize, rows: usize) -> usize {
-    if requested != 0 {
-        return requested.max(1);
-    }
-    let cores = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2);
-    cores.max(1).min(rows.max(1))
-}
-
-/// Separate the rows `[first, last)` of one plane into the band slice of the
-/// output and return the combed pixel count. The first line has no vertical
-/// reference and is carried through unchanged.
-///
-/// A line takes the separation weight only where the crosstalk evidence is
-/// consistent across two consecutive line pairs: the evidence of the pair
-/// above the line and of the pair below it must both cross the floor. The
-/// crosstalk flips sign line by line and crosses in both pairs; a horizontal
-/// luma edge crosses in one pair only and is left alone. The last line of
-/// the picture has no pair below it and is never combed.
-fn separate_rows(
-    plane: &[u8],
+fn separate_rows_16(
+    plane: &[u16],
     width: usize,
     first: usize,
     last: usize,
-    out: &mut [u8],
-    crosstalk: &mut [u8],
+    out: &mut [u16],
+    crosstalk: &mut [u16],
     kernel: &Kernel,
 ) -> usize {
+    const CENTER_Q8: i32 = 128 << 8;
+    const MAX_Q8: i32 = 255 << 8;
     let mut combed = 0usize;
     let mut diff = vec![0i32; width];
     let mut next_diff = vec![0i32; width];
@@ -306,19 +332,18 @@ fn separate_rows(
         let cross_row = &mut crosstalk[(y - first) * width..(y - first + 1) * width];
         if y == 0 {
             out_row.copy_from_slice(&plane[..width]);
-            cross_row.fill(128);
+            cross_row.fill(CENTER_Q8 as u16);
             continue;
         }
         let cur = &plane[y * width..(y + 1) * width];
         let prev = &plane[(y - 1) * width..y * width];
-        for (slot, (c, p)) in diff.iter_mut().zip(cur.iter().zip(prev)) {
-            *slot = ((*c as i32) - (*p as i32)) << 8;
+        for (slot, (&c, &p)) in diff.iter_mut().zip(cur.iter().zip(prev)) {
+            *slot = c as i32 - p as i32;
         }
-        // The pair below the line, the second half of the consistency check.
         let below = if y + 1 < plane.len() / width {
             let next = &plane[(y + 1) * width..(y + 2) * width];
-            for (slot, (c, n)) in next_diff.iter_mut().zip(cur.iter().zip(next)) {
-                *slot = ((*c as i32) - (*n as i32)) << 8;
+            for (slot, (&c, &n)) in next_diff.iter_mut().zip(cur.iter().zip(next)) {
+                *slot = c as i32 - n as i32;
             }
             true
         } else {
@@ -336,16 +361,13 @@ fn separate_rows(
                 (((squared - kernel.floor_squared) * 32767 + kernel.span / 2) / kernel.span)
                     as i32
             };
-            let current = ((cur[x] as i32) - 128) << 8;
-            let previous = ((prev[x] as i32) - 128) << 8;
-            // The samples are multiples of 256, so the average is exact.
+            let current = cur[x] as i32 - CENTER_Q8;
+            let previous = prev[x] as i32 - CENTER_Q8;
             let average = (current + previous) >> 1;
             let value = current
                 + (((weight as i64) * (average - current) as i64 + 16384) >> 15) as i32;
-            // The value stays within one code value of the input range; the
-            // clamp guards the rounding at the picture extremes.
-            out_row[x] = ((value >> 8) + 128).clamp(0, 255) as u8;
-            cross_row[x] = (((current - value) >> 8) + 128).clamp(0, 255) as u8;
+            out_row[x] = (value + CENTER_Q8).clamp(0, MAX_Q8) as u16;
+            cross_row[x] = ((current - value) + CENTER_Q8).clamp(0, MAX_Q8) as u16;
             if weight > 0 {
                 combed += 1;
             }
@@ -354,18 +376,14 @@ fn separate_rows(
     combed
 }
 
-/// The summed subcarrier-band amplitude of the vertical differences of one
-/// plane, in the correlation's units. This is the measurement the report's
-/// after value carries: the energy of the separated picture, not of the
-/// recorded one.
-fn plane_energy(plane: &[u8], width: usize, height: usize, kernel: &Kernel) -> f64 {
+fn plane_energy_16(plane: &[u16], width: usize, height: usize, kernel: &Kernel) -> f64 {
     let mut sum = 0f64;
     let mut diff = vec![0i32; width];
     for y in 1..height {
         let cur = &plane[y * width..(y + 1) * width];
         let prev = &plane[(y - 1) * width..y * width];
-        for (slot, (c, p)) in diff.iter_mut().zip(cur.iter().zip(prev)) {
-            *slot = ((*c as i32) - (*p as i32)) << 8;
+        for (slot, (&c, &p)) in diff.iter_mut().zip(cur.iter().zip(prev)) {
+            *slot = c as i32 - p as i32;
         }
         for x in 0..width {
             sum += (amplitude_squared(&diff, x, width, kernel) as f64).sqrt();
@@ -374,45 +392,21 @@ fn plane_energy(plane: &[u8], width: usize, height: usize, kernel: &Kernel) -> f
     sum
 }
 
-// ---------------------------------------------------------------- separation
-
-/// Separate one plane of a tape picture.
-///
-/// Every line is matched against the line above it: pixels whose crosstalk
-/// evidence crosses [`Settings::noise_floor`] consistently in the pair above
-/// and the pair below are pulled toward the vertical average by their
-/// adaptive weight, and the removed component is written to `crosstalk`
-/// centred at 128. When fewer than [`Settings::dirty_fraction`] of the
-/// pixels carry consistent evidence the plane is copied to `out` unchanged
-/// and `crosstalk` is filled with the centre value, the no-harm backoff for
-/// clean sources. The first line has no vertical reference and the last line
-/// no pair below it; both are carried through unchanged.
-///
-/// A banded run writes the same bytes as a single-threaded one.
-pub fn separate(
-    plane: &[u8],
+/// Separate one 16-bit Q8 (`code << 8`) plane in place of 8-bit quantization.
+fn separate_16(
+    plane: &[u16],
     width: usize,
     height: usize,
     period: usize,
     settings: &Settings,
-    out: &mut [u8],
-    crosstalk: &mut [u8],
+    out: &mut [u16],
+    crosstalk: &mut [u16],
 ) -> Metrics {
-    assert!(
-        width >= 4 && height >= 2,
-        "the comb needs a picture of at least 4 by 2"
-    );
-    assert!(
-        out.len() >= width * height && crosstalk.len() >= width * height,
-        "the output buffers must hold the plane"
-    );
+    const CENTER_Q8: u16 = 128 << 8;
     let prepared = kernel(period, settings);
     let pixels = width * (height - 1);
-    // The before condition is taken through the one instrument the report
-    // carries, so the measurement the separation is judged by has a single
-    // definition.
-    let before = dot_crawl_energy(plane, width, height, period, settings);
-    let (evidence, _) = evidence_pass(plane, width, height, &prepared);
+    let (evidence, amp_sum) = evidence_pass_16(plane, width, height, &prepared);
+    let before = amp_sum / (256 * prepared.taps) as f64 / pixels as f64;
     let threshold = (settings.dirty_fraction * pixels as f64).ceil() as usize;
     let mut metrics = Metrics {
         backed_off: evidence < threshold,
@@ -420,28 +414,21 @@ pub fn separate(
         ..Default::default()
     };
     if metrics.backed_off {
-        // The plane is carried through byte for byte, so the energy is
-        // unchanged by construction.
         out[..width * height].copy_from_slice(&plane[..width * height]);
-        crosstalk[..width * height].fill(128);
+        crosstalk[..width * height].fill(CENTER_Q8);
         metrics.after = metrics.before;
         return metrics;
     }
 
-    // The separation pass. Bands of rows run in parallel; every band reads
-    // the input plane and writes its own rows of the output, so a banded run
-    // writes the same bytes as a single-threaded one.
     let bands = worker_bands(settings.workers, height);
     let mut band_results: Vec<usize> = vec![0; bands];
     let kernel_ref: &Kernel = &prepared;
     if bands <= 1 {
-        band_results[0] = separate_rows(plane, width, 0, height, out, crosstalk, kernel_ref);
+        band_results[0] = separate_rows_16(plane, width, 0, height, out, crosstalk, kernel_ref);
     } else {
         thread::scope(|scope| {
-            // Reborrow the planes so the parameters stay valid for the
-            // after-energy measurement once the pass joins.
-            let mut out_rest: &mut [u8] = &mut out[..];
-            let mut cross_rest: &mut [u8] = &mut crosstalk[..];
+            let mut out_rest: &mut [u16] = &mut out[..];
+            let mut cross_rest: &mut [u16] = &mut crosstalk[..];
             let mut results_rest = &mut band_results[..];
             let mut first = 0usize;
             for index in 0..bands {
@@ -459,37 +446,30 @@ pub fn separate(
                 results_rest = result_tail;
                 scope.spawn(move || {
                     result_head[0] =
-                        separate_rows(plane, width, first, last, out_head, cross_head, kernel_ref);
+                        separate_rows_16(plane, width, first, last, out_head, cross_head, kernel_ref);
                 });
                 first = last;
             }
         });
     }
     metrics.combed_pixels = band_results.iter().sum();
-    // The after energy is the measurement of the separated picture, taken
-    // over its own planes.
     metrics.after =
-        plane_energy(out, width, height, &prepared) / (256 * prepared.taps) as f64 / pixels as f64;
+        plane_energy_16(out, width, height, &prepared) / (256 * prepared.taps) as f64 / pixels as f64;
     metrics
 }
 
-/// Separate one 4:2:0 tape picture.
-///
-/// The luma plane is separated at the configured subcarrier period and the
-/// two chroma planes at half that period, the period their horizontal
-/// subsampling leaves of the subcarrier. Every plane carries its own no-harm
-/// backoff: a plane whose crosstalk evidence stays below
-/// [`Settings::dirty_fraction`] is returned unchanged.
-pub fn separate_planar(
-    luma: &[u8],
+/// Separate one 4:2:0 picture directly on 16-bit Q8 (`code << 8`) internal planes
+/// without quantizing to 8-bit between TBC stages.
+pub fn separate_planar_16(
+    luma: &[u16],
     width: usize,
     height: usize,
-    cb: &[u8],
-    cr: &[u8],
+    cb: &[u16],
+    cr: &[u16],
     chroma_width: usize,
     chroma_height: usize,
     settings: &Settings,
-) -> Separated {
+) -> Separated16 {
     assert!(
         width >= 8 && height >= 4,
         "tape pictures must be at least 8 by 4"
@@ -500,9 +480,9 @@ pub fn separate_planar(
     );
     let period = settings.subcarrier_period.max(1);
     let chroma_period = (period / 2).max(1);
-    let mut luma_out = vec![0u8; width * height];
-    let mut luma_crosstalk = vec![0u8; width * height];
-    let luma_metrics = separate(
+    let mut luma_out = vec![0u16; width * height];
+    let mut luma_crosstalk = vec![0u16; width * height];
+    let luma_metrics = separate_16(
         luma,
         width,
         height,
@@ -511,9 +491,9 @@ pub fn separate_planar(
         &mut luma_out,
         &mut luma_crosstalk,
     );
-    let mut cb_out = vec![0u8; chroma_width * chroma_height];
-    let mut cb_crosstalk = vec![0u8; chroma_width * chroma_height];
-    let cb_metrics = separate(
+    let mut cb_out = vec![0u16; chroma_width * chroma_height];
+    let mut cb_crosstalk = vec![0u16; chroma_width * chroma_height];
+    let cb_metrics = separate_16(
         cb,
         chroma_width,
         chroma_height,
@@ -522,9 +502,9 @@ pub fn separate_planar(
         &mut cb_out,
         &mut cb_crosstalk,
     );
-    let mut cr_out = vec![0u8; chroma_width * chroma_height];
-    let mut cr_crosstalk = vec![0u8; chroma_width * chroma_height];
-    let cr_metrics = separate(
+    let mut cr_out = vec![0u16; chroma_width * chroma_height];
+    let mut cr_crosstalk = vec![0u16; chroma_width * chroma_height];
+    let cr_metrics = separate_16(
         cr,
         chroma_width,
         chroma_height,
@@ -539,7 +519,7 @@ pub fn separate_planar(
         before: (cb_metrics.before + cr_metrics.before) * 0.5,
         after: (cb_metrics.after + cr_metrics.after) * 0.5,
     };
-    Separated {
+    Separated16 {
         luma: luma_out,
         cb: cb_out,
         cr: cr_out,
@@ -547,18 +527,4 @@ pub fn separate_planar(
         luma_metrics,
         chroma_metrics,
     }
-}
-
-/// The subcarrier-band amplitude of one plane, in code values.
-///
-/// This is the measurement the separation is judged by: the mean over the
-/// picture of the subcarrier-band magnitude of the vertical difference,
-/// normalised to the amplitude of one line's crosstalk component. A plane
-/// without dot crawl reads at or near zero; a plane carrying a crosstalk of
-/// `a` code values on every pixel reads at `a`.
-pub fn dot_crawl_energy(plane: &[u8], width: usize, height: usize, period: usize, settings: &Settings) -> f64 {
-    let prepared = kernel(period, settings);
-    let (_, amplitude_sum) = evidence_pass(plane, width, height, &prepared);
-    let pixels = width * (height - 1);
-    amplitude_sum / (256 * prepared.taps) as f64 / pixels as f64
 }

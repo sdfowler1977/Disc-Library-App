@@ -207,6 +207,81 @@ impl Canvas {
             }
         }
     }
+
+    /// Draw a decoded RGB24 picture with optional before/after split comparison,
+    /// letterboxed to preserve its aspect ratio inside `(x, y, w, h)`.
+    pub fn video_compare(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        before_w: usize,
+        before_h: usize,
+        before_rgb: &[u8],
+        after: Option<(usize, usize, &[u8])>,
+        split_percent: Option<u8>,
+    ) {
+        if w <= 0 || h <= 0 || before_w == 0 || before_h == 0 || before_rgb.len() < before_w * before_h * 3 {
+            return;
+        }
+        let fit_scale = (w as f64 / before_w as f64).min(h as f64 / before_h as f64);
+        let draw_w = ((before_w as f64 * fit_scale).round() as i32).clamp(1, w);
+        let draw_h = ((before_h as f64 * fit_scale).round() as i32).clamp(1, h);
+        let ox = x + (w - draw_w) / 2;
+        let oy = y + (h - draw_h) / 2;
+        let (x0, y0, pw, ph) = (self.px(ox), self.px(oy), self.px(draw_w), self.px(draw_h));
+        if pw <= 0 || ph <= 0 {
+            return;
+        }
+        let split_col = split_percent.map(|p| ((pw as usize * p.min(100) as usize) / 100) as i32);
+        let surface_width = self.w;
+        let surface_height = self.h;
+        let data = self.data();
+        for j in 0..ph {
+            let py = y0 + j;
+            if py < 0 || py >= surface_height {
+                continue;
+            }
+            let by = j as usize * before_h / ph as usize;
+            for i in 0..pw {
+                let px = x0 + i;
+                if px < 0 || px >= surface_width {
+                    continue;
+                }
+                let use_after = match (after, split_col) {
+                    (Some(_), Some(col)) => i >= col,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                let pixel = if let (true, Some((aw, ah, argb))) = (use_after, after) {
+                    if aw > 0 && ah > 0 && argb.len() >= aw * ah * 3 {
+                        let ay = j as usize * ah / ph as usize;
+                        let ax = i as usize * aw / pw as usize;
+                        let at = (ay * aw + ax) * 3;
+                        ((argb[at] as u32) << 16)
+                            | ((argb[at + 1] as u32) << 8)
+                            | (argb[at + 2] as u32)
+                    } else {
+                        0
+                    }
+                } else {
+                    let bx = i as usize * before_w / pw as usize;
+                    let at = (by * before_w + bx) * 3;
+                    ((before_rgb[at] as u32) << 16)
+                        | ((before_rgb[at + 1] as u32) << 8)
+                        | (before_rgb[at + 2] as u32)
+                };
+                data[(py * surface_width + px) as usize] = pixel;
+            }
+        }
+        if let (Some(_), Some(p)) = (after, split_percent) {
+            if p > 0 && p < 100 {
+                let line_x = ox + (draw_w * p as i32) / 100;
+                self.line(line_x, oy, line_x, oy + draw_h, 2.0, CYAN);
+            }
+        }
+    }
     pub fn icon(&mut self, x: i32, y: i32, k: &str, c: u32) {
         let lines: &[(i32, i32, i32, i32)] = match k {
             "plus" => &[(-6, 0, 6, 0), (0, -6, 0, 6)],

@@ -147,6 +147,8 @@ pub struct Mp4Writer {
     height: u32,
     fps: u32,
     picture_rate: Option<(u32, u32)>,
+    field_order: Option<(u8, u8)>,
+    quicktime: bool,
     avcc_record: Vec<u8>,
     video: VideoState,
     audio: Vec<AudioState>,
@@ -183,6 +185,8 @@ impl Mp4Writer {
             height,
             fps: fps.max(1),
             picture_rate: None,
+            field_order: None,
+            quicktime: false,
             avcc_record: Vec::new(),
             video: VideoState {
                 delay_ms: 0,
@@ -209,6 +213,16 @@ impl Mp4Writer {
         }
         self.picture_rate = Some((numerator, denominator));
         Ok(())
+    }
+
+    /// Record the ISO/QuickTime `fiel` field-order box inside the visual sample entry.
+    pub fn set_field_order(&mut self, fields: u8, detail: u8) {
+        self.field_order = Some((fields, detail));
+    }
+
+    /// Emit QuickTime (`qt  `) file type branding instead of ISO MP4 (`isom`).
+    pub fn set_quicktime(&mut self, quicktime: bool) {
+        self.quicktime = quicktime;
     }
 
     /// Declare an audio track. Every track must be declared before the first
@@ -419,7 +433,11 @@ impl Mp4Writer {
             }
         }
 
-        let ftyp = build_ftyp();
+        let ftyp = if self.quicktime {
+            build_qt_ftyp()
+        } else {
+            build_ftyp()
+        };
         let order = self.ordered_audio();
 
         // Relative layout inside the mdat payload: video first, then each audio
@@ -724,6 +742,9 @@ impl Mp4Writer {
         avc1_body.extend_from_slice(&0x0018u16.to_be_bytes());
         avc1_body.extend_from_slice(&(-1i16).to_be_bytes());
         avc1_body.extend_from_slice(&avcc);
+        if let Some((fields, detail)) = self.field_order {
+            avc1_body.extend_from_slice(&box_wrap(b"fiel", &[fields, detail]));
+        }
         let avc1 = box_wrap(b"avc1", &avc1_body);
 
         let mut stsd_body = Vec::with_capacity(4 + avc1.len());
@@ -1070,6 +1091,14 @@ fn build_ftyp() -> Vec<u8> {
     box_wrap(b"ftyp", &body)
 }
 
+fn build_qt_ftyp() -> Vec<u8> {
+    let mut body = Vec::with_capacity(12);
+    body.extend_from_slice(b"qt  ");
+    body.extend_from_slice(&0x2005_0300u32.to_be_bytes());
+    body.extend_from_slice(b"qt  ");
+    box_wrap(b"ftyp", &body)
+}
+
 /// Pack a 3-letter lowercase ASCII ISO 639-2 code into the 15-bit MP4 language field.
 fn pack_iso639_2(code: &[u8; 3]) -> u16 {
     let code = &normalize_iso639_2t(*code);
@@ -1264,6 +1293,7 @@ pub struct Mp4Track {
     pub sample_rate: u32,
     pub channels: u16,
     pub avcc_record: Vec<u8>,
+    pub field_order: Option<(u8, u8)>,
     pub audio_specific_config: [u8; 2],
     pub is_ac3: bool,
     pub timescale: u32,
@@ -1471,7 +1501,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     let minf = find_box(mdia, b"minf")?;
     let stbl = find_box(minf, b"stbl")?;
     let stsd = find_box(stbl, b"stsd")?;
-    let (codec, width, height, avcc_record, audio_specific_config, is_ac3, channels, sample_rate) =
+    let (codec, width, height, avcc_record, field_order, audio_specific_config, is_ac3, channels, sample_rate) =
         read_stsd(stsd)?;
 
     let mut sample_delta = 0u32;
@@ -1634,6 +1664,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         sample_rate,
         channels,
         avcc_record,
+        field_order,
         audio_specific_config,
         is_ac3,
         timescale,
@@ -1688,6 +1719,7 @@ type StsdInfo = (
     u32,
     u32,
     Vec<u8>,
+    Option<(u8, u8)>,
     [u8; 2],
     bool,
     u16,
@@ -1704,6 +1736,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut width = 0u32;
     let mut height = 0u32;
     let mut avcc_record = Vec::new();
+    let mut field_order = None;
     let mut audio_specific_config = [0u8; 2];
     let mut is_ac3 = false;
     let mut channels = 0u16;
@@ -1716,12 +1749,38 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         if let Some(config) = find_child_box(body, 78, config_box) {
             avcc_record = config.to_vec();
         }
+        if let Some(fiel) = find_child_box(body, 78, b"fiel") {
+            if fiel.len() >= 2 {
+                field_order = Some((fiel[0], fiel[1]));
+            }
+        }
     } else if &code == b"mp4a" || &code == b"ac-3" {
         body.get(..28)?;
         is_ac3 = &code == b"ac-3";
+        let version = u16::from_be_bytes([body[8], body[9]]);
         channels = u16::from_be_bytes([body[16], body[17]]);
         sample_rate = u32::from(u16::from_be_bytes([body[24], body[25]]));
-        if let Some(esds) = find_child_box(body, 28, b"esds") {
+        if version == 2 && body.len() >= 64 {
+            let sr_f64 = f64::from_be_bytes([
+                body[32], body[33], body[34], body[35], body[36], body[37], body[38], body[39],
+            ]);
+            if sr_f64.is_finite() && sr_f64 > 0.0 {
+                sample_rate = sr_f64.round() as u32;
+            }
+            let ch_u32 = u32::from_be_bytes([body[40], body[41], body[42], body[43]]);
+            if ch_u32 > 0 && ch_u32 <= 16 {
+                channels = ch_u32 as u16;
+            }
+        }
+        let child_off = match version {
+            1 if body.len() >= 44 => 44,
+            2 if body.len() >= 64 => 64,
+            _ => 28,
+        };
+        let esds_box = find_child_box(body, child_off, b"esds")
+            .or_else(|| find_child_box(body, child_off, b"wave").and_then(|w| find_box(w, b"esds")))
+            .or_else(|| find_child_box(body, 28, b"esds"));
+        if let Some(esds) = esds_box {
             if let Some(asc) = find_audio_specific_config(esds) {
                 audio_specific_config = asc;
                 // MP4 sample entries often say stereo even for a mono AAC stream.
@@ -1740,6 +1799,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         width,
         height,
         avcc_record,
+        field_order,
         audio_specific_config,
         is_ac3,
         channels,

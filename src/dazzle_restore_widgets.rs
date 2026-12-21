@@ -9,13 +9,23 @@
 //! controls from the declarations they carry, so a control the declarations
 //! do not name is never dispatched.
 
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 
 use crate::design_widgets::{self, Declaration};
 use crate::disc::R;
-use crate::restore_presets::{self, CATALOG, Plan, Preset, Recipe, RestorationAdvisor};
+use crate::media_pipeline::{
+    cleanup::{self, TemporalState},
+    color::yuv420p_to_rgb24,
+    compute::ComputeTopology,
+    scale::{self, Resampler as PipelineResampler},
+    types::MemoryPolicy,
+};
+use crate::restore_presets::{
+    self, CATALOG, FieldPolicy, Plan, Preset, Recipe, Resampler, RestorationAdvisor,
+};
 use crate::vhs_restore::{
     self, Clip, DeinterlaceMode, FieldOrder, HeadSwitch, Report, Settings,
 };
@@ -37,10 +47,15 @@ const RECIPE_GROUP_ID: &str = "content.disc-library.restore_presets.recipe";
 const CATALOG_NODE_ID: &str = "content.disc-library.restore_presets.catalog";
 
 /// The commands the restore presets widget dispatches.
-pub const RESTORE_PRESETS_COMMANDS: [&str; 3] = ["apply_preset", "refine_preset", "export_plan"];
+pub const RESTORE_PRESETS_COMMANDS: [&str; 4] = [
+    "apply_preset",
+    "refine_preset",
+    "export_plan",
+    "restore_media",
+];
 
 /// The commands the VHS restore widget dispatches.
-pub const VHS_RESTORE_COMMANDS: [&str; 21] = [
+pub const VHS_RESTORE_COMMANDS: [&str; 23] = [
     "select_field_order",
     "select_deinterlace",
     "set_head_switch",
@@ -60,9 +75,170 @@ pub const VHS_RESTORE_COMMANDS: [&str; 21] = [
     "set_tbc_dropout_max_run",
     "set_tbc_temporal_motion_limit",
     "set_tbc_workers",
+    "select_preview_mode",
+    "set_preview_split",
     "restore_capture",
     "export_report",
 ];
+
+/// Preview comparison mode for the VHS restore workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PreviewMode {
+    Before,
+    After,
+    #[default]
+    Split,
+}
+
+impl PreviewMode {
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "before" => Ok(Self::Before),
+            "after" => Ok(Self::After),
+            "split" => Ok(Self::Split),
+            other => Err(format!(
+                "Use before, after or split for the preview mode, got {other}"
+            )),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Before => "before",
+            Self::After => "after",
+            Self::Split => "split",
+        }
+    }
+}
+
+/// One decoded RGB24 picture held for before/after preview on the Restore page.
+#[derive(Clone, Debug)]
+pub struct PreviewPicture {
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Vec<u8>,
+}
+
+impl PreviewPicture {
+    /// Convert a planar YUV 4:2:0 capture picture into packed RGB24 for display.
+    pub fn from_clip(clip: &Clip) -> R<Self> {
+        let rgb = yuv420p_to_rgb24(&clip.luma, &clip.cb, &clip.cr, clip.width, clip.height)?;
+        Ok(Self {
+            width: clip.width,
+            height: clip.height,
+            rgb,
+        })
+    }
+}
+
+/// Outcome of executing a restoration preset end-to-end on real media.
+#[derive(Clone, Debug)]
+pub struct PresetRestoreOutcome {
+    pub plan: Plan,
+    pub report: Report,
+    pub written: String,
+    pub before_preview: Option<PreviewPicture>,
+    pub after_preview: Option<PreviewPicture>,
+}
+
+/// Map a preset recipe plus persisted `studio.json` TBC configuration into
+/// restoration engine settings.
+pub fn preset_restore_settings(recipe: &Recipe) -> R<Settings> {
+    let extra = crate::overrides::load_extra_settings();
+    let tbc = vhs_restore::tbc_settings(&extra)?;
+    let mut settings = Settings::default();
+    settings.tbc = tbc;
+    settings.picture.deinterlace = match recipe.field_policy {
+        FieldPolicy::Progressive => DeinterlaceMode::None,
+        FieldPolicy::Adaptive => DeinterlaceMode::Adaptive,
+        FieldPolicy::Weave => DeinterlaceMode::Blend,
+    };
+    settings.picture.luma_denoise = (recipe.denoise_luma / 3.0).clamp(0.0, 1.0);
+    settings.picture.chroma_denoise = (recipe.denoise_chroma / 3.0).clamp(0.0, 1.0);
+    settings.picture.temporal_denoise = (recipe.denoise_temporal / 3.0).clamp(0.0, 1.0);
+    Ok(settings)
+}
+
+/// Execute one restoration preset end-to-end on a real media file:
+/// load media -> validate plan -> run VHS/TBC restoration with saved `studio.json`
+/// settings -> apply preset cleanup -> rescale with preset resampler -> write real container.
+pub fn run_preset_restore(
+    preset: &'static Preset,
+    recipe: Recipe,
+    source: &Path,
+    output: &Path,
+    requested_height: Option<u32>,
+) -> R<PresetRestoreOutcome> {
+    let mut tape = vhs_restore::load(&source.display().to_string(), None, FieldOrder::Unknown)?;
+    let plan = restore_presets::plan(
+        preset,
+        (tape.width as u32, tape.height as u32),
+        requested_height,
+    )?;
+    let before_preview = tape.frames.first().and_then(|f| PreviewPicture::from_clip(f).ok());
+    let settings = preset_restore_settings(&recipe)?;
+    let report = vhs_restore::restore_tape(&mut tape, &settings, None)?;
+
+    let cleanup_cfg = recipe.to_cleanup();
+    if !cleanup_cfg.is_empty() {
+        let mut temporal = TemporalState::default();
+        for frame in &mut tape.frames {
+            let cleaned = cleanup::clean(
+                &cleanup_cfg,
+                &frame.luma,
+                &frame.cb,
+                &frame.cr,
+                frame.width,
+                frame.height,
+                &mut temporal,
+            );
+            frame.luma = cleaned.luma;
+            frame.cb = cleaned.cb;
+            frame.cr = cleaned.cr;
+        }
+    }
+
+    let dst_w = plan.ow as usize;
+    let dst_h = plan.oh as usize;
+    if dst_w != tape.width || dst_h != tape.height {
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let kernel = match recipe.resampler {
+            Resampler::Cubic => PipelineResampler::Spline,
+            Resampler::Bicubic => PipelineResampler::Bicubic,
+            Resampler::Lanczos3 => PipelineResampler::Lanczos,
+        };
+        for frame in &mut tape.frames {
+            let (y, u, v) = scale::rescale_yuv420p(
+                &topo,
+                kernel,
+                &frame.luma,
+                &frame.cb,
+                &frame.cr,
+                frame.width,
+                frame.height,
+                dst_w,
+                dst_h,
+            );
+            frame.width = dst_w;
+            frame.height = dst_h;
+            frame.luma = y;
+            frame.cb = u;
+            frame.cr = v;
+        }
+        tape.width = dst_w;
+        tape.height = dst_h;
+    }
+
+    let after_preview = tape.frames.first().and_then(|f| PreviewPicture::from_clip(f).ok());
+    vhs_restore::write_restore_output(output, &tape, vhs_restore::TAPE_PICTURE_RATE)?;
+    Ok(PresetRestoreOutcome {
+        plan,
+        report,
+        written: output.display().to_string(),
+        before_preview,
+        after_preview,
+    })
+}
 
 /// The restore presets declaration.
 ///
@@ -165,6 +341,9 @@ pub struct RestorePresetsSurface {
     plan: Option<Plan>,
     refinement: Option<restore_presets::Refinement>,
     exported: Option<Value>,
+    media_source: Option<PathBuf>,
+    media_output: Option<PathBuf>,
+    last_outcome: Option<PresetRestoreOutcome>,
 }
 
 impl RestorePresetsSurface {
@@ -178,7 +357,57 @@ impl RestorePresetsSurface {
             plan: None,
             refinement: None,
             exported: None,
+            media_source: None,
+            media_output: None,
+            last_outcome: None,
         }
+    }
+
+    /// Set the media source and output file paths used by `restore_media`.
+    pub fn set_media_paths(&mut self, source: PathBuf, output: PathBuf) {
+        self.media_source = Some(source);
+        self.media_output = Some(output);
+    }
+
+    /// Record the outcome of an executed preset restoration pass.
+    pub fn set_outcome(&mut self, outcome: PresetRestoreOutcome) {
+        self.source = (outcome.plan.sw, outcome.plan.sh);
+        self.plan = Some(outcome.plan);
+        self.last_outcome = Some(outcome);
+    }
+
+    /// The outcome of the last preset media restoration pass, if one has run.
+    pub fn last_outcome(&self) -> Option<&PresetRestoreOutcome> {
+        self.last_outcome.as_ref()
+    }
+
+    /// The active recipe (refined if a refinement ran, otherwise the preset's own).
+    pub fn active_recipe(&self) -> Recipe {
+        self.refinement
+            .as_ref()
+            .map(|r| r.recipe)
+            .unwrap_or(self.preset().recipe)
+    }
+
+    /// Run the selected preset restoration over the configured media source and output.
+    pub fn restore_media(&mut self) -> R<PresetRestoreOutcome> {
+        let source = self
+            .media_source
+            .clone()
+            .ok_or("Choose a source media file before restoring with a preset")?;
+        let output = self
+            .media_output
+            .clone()
+            .ok_or("Choose an output file before restoring with a preset")?;
+        let outcome = run_preset_restore(
+            self.preset(),
+            self.active_recipe(),
+            &source,
+            &output,
+            self.requested_height,
+        )?;
+        self.set_outcome(outcome.clone());
+        Ok(outcome)
     }
 
     /// The declaration the surface reads.
@@ -349,6 +578,7 @@ impl RestorePresetsSurface {
                 Ok(())
             }
             "export_plan" => self.export().map(|_| ()),
+            "restore_media" => self.restore_media().map(|_| ()),
             _ => Err(format!("The restore presets widget does not dispatch {command}")),
         }
     }
@@ -365,18 +595,160 @@ pub struct VhsRestoreSurface {
     frames: Vec<Clip>,
     report: Option<Report>,
     exported: Option<Value>,
+    before_preview: Option<PreviewPicture>,
+    after_preview: Option<PreviewPicture>,
+    preview_mode: PreviewMode,
+    preview_split: u8,
 }
 
 impl VhsRestoreSurface {
-    /// A surface over one capture with the engine's default settings.
-    pub fn new(frames: Vec<Clip>) -> Self {
+    /// A surface over one capture initialized from persisted `studio.json`
+    /// and runtime settings, failing explicitly if `studio.json` is corrupt.
+    pub fn from_saved(frames: Vec<Clip>) -> R<Self> {
+        let extra = crate::overrides::load_extra_settings();
+        let tbc = vhs_restore::tbc_settings(&extra)?;
+        let mut settings = Settings::default();
+        settings.tbc = tbc;
+        let before_preview = frames.first().and_then(|f| PreviewPicture::from_clip(f).ok());
+        Ok(Self {
+            declaration: vhs_restore_declaration(),
+            settings,
+            frames,
+            report: None,
+            exported: None,
+            before_preview,
+            after_preview: None,
+            preview_mode: PreviewMode::Split,
+            preview_split: 50,
+        })
+    }
+
+    /// A surface over one capture initialized with pure built-in defaults.
+    pub fn with_defaults(frames: Vec<Clip>) -> Self {
+        let before_preview = frames.first().and_then(|f| PreviewPicture::from_clip(f).ok());
         Self {
             declaration: vhs_restore_declaration(),
             settings: Settings::default(),
             frames,
             report: None,
             exported: None,
+            before_preview,
+            after_preview: None,
+            preview_mode: PreviewMode::Split,
+            preview_split: 50,
         }
+    }
+
+    /// A surface over one capture initialized from saved `studio.json`
+    /// settings when valid, or built-in defaults otherwise.
+    #[cfg(test)]
+    pub fn new(frames: Vec<Clip>) -> Self {
+        Self::from_saved(frames.clone()).unwrap_or_else(|_| Self::with_defaults(frames))
+    }
+
+    /// Persist every time-base setting the surface carries to `studio.json`.
+    #[cfg(test)]
+    pub fn save_tbc_settings(&self) -> R<()> {
+        let tbc = &self.settings.tbc;
+        crate::overrides::save_studio_tbc_overrides(&[
+            ("tbc.crosstalk", json!(tbc.crosstalk)),
+            ("tbc.jitter_limit", json!(tbc.jitter_limit)),
+            ("tbc.jitter_strength", json!(tbc.jitter_strength)),
+            ("tbc.jitter_confidence", json!(tbc.jitter_confidence)),
+            ("tbc.chroma_align", json!(tbc.chroma_align)),
+            ("tbc.chroma_delay_limit", json!(tbc.chroma_delay_limit)),
+            ("tbc.head_switch", json!(tbc.head_switch)),
+            ("tbc.head_switch_inpaint", json!(tbc.head_switch_inpaint)),
+            ("tbc.head_switch_max_lines", json!(tbc.head_switch_max_lines)),
+            ("tbc.dropouts", json!(tbc.dropouts)),
+            ("tbc.dropout_threshold", json!(tbc.dropout_threshold)),
+            ("tbc.dropout_max_run", json!(tbc.dropout_max_run)),
+            ("tbc.temporal_reference", json!(tbc.temporal_reference)),
+            ("tbc.temporal_motion_limit", json!(tbc.temporal_motion_limit)),
+            ("tbc.workers", json!(tbc.workers)),
+        ])
+    }
+
+    /// Persist the single `tbc.*` override for a declared `set_tbc_*` command
+    /// to `studio.json`. Non-TBC commands are a no-op.
+    pub fn save_tbc_command(&self, command: &str) -> R<()> {
+        let tbc = &self.settings.tbc;
+        let pair: (&str, Value) = match command {
+            "set_tbc_crosstalk" => ("tbc.crosstalk", json!(tbc.crosstalk)),
+            "set_tbc_jitter_limit" => ("tbc.jitter_limit", json!(tbc.jitter_limit)),
+            "set_tbc_jitter_strength" => ("tbc.jitter_strength", json!(tbc.jitter_strength)),
+            "set_tbc_jitter_confidence" => ("tbc.jitter_confidence", json!(tbc.jitter_confidence)),
+            "set_tbc_chroma_align" => ("tbc.chroma_align", json!(tbc.chroma_align)),
+            "set_tbc_chroma_delay_limit" => ("tbc.chroma_delay_limit", json!(tbc.chroma_delay_limit)),
+            "set_tbc_head_switch" => ("tbc.head_switch", json!(tbc.head_switch)),
+            "set_tbc_head_switch_inpaint" => ("tbc.head_switch_inpaint", json!(tbc.head_switch_inpaint)),
+            "set_tbc_head_switch_max_lines" => ("tbc.head_switch_max_lines", json!(tbc.head_switch_max_lines)),
+            "set_tbc_dropouts" => ("tbc.dropouts", json!(tbc.dropouts)),
+            "set_tbc_dropout_threshold" => ("tbc.dropout_threshold", json!(tbc.dropout_threshold)),
+            "set_tbc_dropout_max_run" => ("tbc.dropout_max_run", json!(tbc.dropout_max_run)),
+            "set_tbc_temporal_reference" => ("tbc.temporal_reference", json!(tbc.temporal_reference)),
+            "set_tbc_temporal_motion_limit" => ("tbc.temporal_motion_limit", json!(tbc.temporal_motion_limit)),
+            "set_tbc_workers" => ("tbc.workers", json!(tbc.workers)),
+            _ => return Ok(()),
+        };
+        crate::overrides::save_studio_tbc_overrides(&[pair])
+    }
+
+    /// Record the measured report of an out-of-band restoration pass (such as
+    /// the GUI worker thread) so export uses the same measured report.
+    pub fn set_report(&mut self, report: Report) {
+        self.report = Some(report);
+        self.exported = None;
+    }
+
+    /// Update the decoded before/after preview pictures displayed on the page.
+    pub fn set_preview_pictures(
+        &mut self,
+        before: Option<PreviewPicture>,
+        after: Option<PreviewPicture>,
+    ) {
+        if before.is_some() {
+            self.before_preview = before;
+        }
+        self.after_preview = after;
+    }
+
+    /// The decoded before-restoration preview picture, if loaded.
+    pub fn before_preview(&self) -> Option<&PreviewPicture> {
+        self.before_preview.as_ref()
+    }
+
+    /// The decoded after-restoration preview picture, if a pass has completed.
+    pub fn after_preview(&self) -> Option<&PreviewPicture> {
+        self.after_preview.as_ref()
+    }
+
+    /// The active preview comparison mode.
+    pub fn preview_mode(&self) -> PreviewMode {
+        self.preview_mode
+    }
+
+    /// The split comparison position as a percentage in 0..=100.
+    pub fn preview_split(&self) -> u8 {
+        self.preview_split
+    }
+
+    /// Set the preview comparison mode (`before`, `after`, or `split`).
+    pub fn set_preview_mode(&mut self, field: &str) -> R<()> {
+        self.preview_mode = PreviewMode::parse(field)?;
+        Ok(())
+    }
+
+    /// Set the split comparison divider position (`0`..=`100`).
+    pub fn set_preview_split(&mut self, field: &str) -> R<()> {
+        let value = Self::tbc_count_value(field, "preview split")?;
+        if value > 100 {
+            return Err(format!(
+                "The preview split must be between 0 and 100, got {field:?}"
+            ));
+        }
+        self.preview_split = value as u8;
+        Ok(())
     }
 
     /// The declaration the surface reads.
@@ -404,6 +776,8 @@ impl VhsRestoreSurface {
                 }
             }
         }
+        self.before_preview = frames.first().and_then(|f| PreviewPicture::from_clip(f).ok());
+        self.after_preview = None;
         self.frames = frames;
         self.report = None;
         self.exported = None;
@@ -464,10 +838,38 @@ impl VhsRestoreSurface {
 
     /// Read the number one time-base setting is given from the host.
     fn tbc_number_value(field: &str, knob: &str) -> R<f64> {
-        field
+        let value: f64 = field
             .trim()
             .parse()
-            .map_err(|_| format!("The {knob} time-base setting needs a number, got {field:?}"))
+            .map_err(|_| format!("The {knob} time-base setting needs a number, got {field:?}"))?;
+        if !value.is_finite() {
+            return Err(format!(
+                "The {knob} time-base setting needs a finite number, got {field:?}"
+            ));
+        }
+        Ok(value)
+    }
+
+    /// Read a non-negative number one time-base setting is given from the host.
+    fn tbc_non_negative_value(field: &str, knob: &str) -> R<f64> {
+        let value = Self::tbc_number_value(field, knob)?;
+        if value < 0.0 {
+            return Err(format!(
+                "The {knob} time-base setting must be non-negative, got {field:?}"
+            ));
+        }
+        Ok(value)
+    }
+
+    /// Read a unit-interval fraction (0..=1) one time-base setting is given.
+    fn tbc_unit_value(field: &str, knob: &str) -> R<f64> {
+        let value = Self::tbc_number_value(field, knob)?;
+        if !(0.0..=1.0).contains(&value) {
+            return Err(format!(
+                "The {knob} time-base setting must be between 0 and 1, got {field:?}"
+            ));
+        }
+        Ok(value)
     }
 
     /// Read the whole number one time-base setting is given from the host.
@@ -538,21 +940,21 @@ impl VhsRestoreSurface {
 
     /// Set the widest horizontal correction the time-base stage may apply.
     pub fn set_tbc_jitter_limit(&mut self, field: &str) -> R<()> {
-        let value = Self::tbc_number_value(field, "jitter limit")?;
+        let value = Self::tbc_non_negative_value(field, "jitter limit")?;
         self.apply_tbc(|tbc| tbc.jitter_limit = value);
         Ok(())
     }
 
     /// Set the fraction of the measured jitter the stage corrects.
     pub fn set_tbc_jitter_strength(&mut self, field: &str) -> R<()> {
-        let value = Self::tbc_number_value(field, "jitter strength")?;
+        let value = Self::tbc_unit_value(field, "jitter strength")?;
         self.apply_tbc(|tbc| tbc.jitter_strength = value);
         Ok(())
     }
 
     /// Set the confidence a jitter match must carry to be trusted.
     pub fn set_tbc_jitter_confidence(&mut self, field: &str) -> R<()> {
-        let value = Self::tbc_number_value(field, "jitter confidence")?;
+        let value = Self::tbc_non_negative_value(field, "jitter confidence")?;
         self.apply_tbc(|tbc| tbc.jitter_confidence = value);
         Ok(())
     }
@@ -573,7 +975,7 @@ impl VhsRestoreSurface {
 
     /// Set the deviation that marks a dropout sample.
     pub fn set_tbc_dropout_threshold(&mut self, field: &str) -> R<()> {
-        let value = Self::tbc_number_value(field, "dropout threshold")?;
+        let value = Self::tbc_non_negative_value(field, "dropout threshold")?;
         self.apply_tbc(|tbc| tbc.dropout_threshold = value);
         Ok(())
     }
@@ -587,7 +989,7 @@ impl VhsRestoreSurface {
 
     /// Set the motion that still counts as a static scene.
     pub fn set_tbc_temporal_motion_limit(&mut self, field: &str) -> R<()> {
-        let value = Self::tbc_number_value(field, "static-scene motion limit")?;
+        let value = Self::tbc_non_negative_value(field, "static-scene motion limit")?;
         self.apply_tbc(|tbc| tbc.temporal_motion_limit = value);
         Ok(())
     }
@@ -601,7 +1003,15 @@ impl VhsRestoreSurface {
 
     /// Run the restoration pass over the captured pictures.
     pub fn restore(&mut self) -> R<Report> {
+        self.before_preview = self
+            .frames
+            .first()
+            .and_then(|f| PreviewPicture::from_clip(f).ok());
         let report = vhs_restore::restore(&mut self.frames, &self.settings, None)?;
+        self.after_preview = self
+            .frames
+            .first()
+            .and_then(|f| PreviewPicture::from_clip(f).ok());
         self.report = Some(report);
         self.exported = None;
         Ok(self.report.clone().expect("the report was just stored"))
@@ -658,6 +1068,8 @@ impl VhsRestoreSurface {
             "set_tbc_dropout_max_run" => self.set_tbc_dropout_max_run(field),
             "set_tbc_temporal_motion_limit" => self.set_tbc_temporal_motion_limit(field),
             "set_tbc_workers" => self.set_tbc_workers(field),
+            "select_preview_mode" => self.set_preview_mode(field),
+            "set_preview_split" => self.set_preview_split(field),
             "restore_capture" => self.restore().map(|_| ()),
             "export_report" => self.export().map(|_| ()),
             _ => Err(format!("The VHS restore widget does not dispatch {command}")),
@@ -692,7 +1104,7 @@ mod tests {
         assert_eq!(declaration.slot_children("decoration").len(), 1);
         assert_eq!(declaration.slot_children("content").len(), 2);
         assert_eq!(declaration.slot_children("status").len(), 1);
-        assert_eq!(declaration.slot_children("actions").len(), 3);
+        assert_eq!(declaration.slot_children("actions").len(), 4);
         assert!(declaration.slot_children("future_extensions").is_empty());
         assert_eq!(declaration.root().text("title"), Some("Restore presets"));
     }
@@ -706,7 +1118,7 @@ mod tests {
         assert_eq!(declaration.surface_class, "widget");
         assert_eq!(declaration.slots.len(), design_widgets::WIDGET.len());
         assert_eq!(declaration.slot_children("decoration").len(), 1);
-        assert_eq!(declaration.slot_children("content").len(), 4);
+        assert_eq!(declaration.slot_children("content").len(), 5);
         assert_eq!(declaration.slot_children("status").len(), 1);
         assert_eq!(declaration.slot_children("actions").len(), 2);
         assert!(declaration.slot_children("future_extensions").is_empty());
@@ -933,15 +1345,44 @@ mod tests {
 
     #[test]
     fn every_declared_control_dispatches_through_the_surface() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dispatch-restore");
+        let source_path = data.path.join("sample.tape");
+        let output_path = data.path.join("restored.mp4");
+        let mut container = vhs_restore::Container::new(64, 48, FieldOrder::Progressive);
+        container.frames = vec![
+            noisy_clip(64, 48, FieldOrder::Progressive),
+            noisy_clip(64, 48, FieldOrder::Progressive),
+        ];
+        vhs_restore::write_container(&source_path, &container).expect("sample capture writes");
+
         let mut presets = RestorePresetsSurface::new();
-        presets.select_label("Analog tape").expect("the label selects");
+        presets.select_label("Film grain").expect("the label selects");
+        presets.set_media_paths(source_path, output_path.clone());
         for command in RESTORE_PRESETS_COMMANDS {
             presets.run(command).unwrap_or_else(|error| panic!("{command}: {error}"));
         }
+        assert!(output_path.is_file(), "restore_media must write a real output file");
+        let outcome = presets
+            .last_outcome()
+            .expect("restore_media records its outcome");
+        assert_eq!(outcome.report.frames, 2);
+        assert!(outcome.before_preview.is_some());
+        assert!(outcome.after_preview.is_some());
+        let reloaded = vhs_restore::load(
+            &output_path.display().to_string(),
+            None,
+            FieldOrder::Unknown,
+        )
+        .expect("preset restored mp4 reloads cleanly");
+        assert_eq!(reloaded.frames.len(), 2);
+
         let mut vhs = VhsRestoreSurface::new(vec![
             noisy_clip(64, 64, FieldOrder::TopFieldFirst),
             noisy_clip(64, 64, FieldOrder::TopFieldFirst),
         ]);
+        assert!(vhs.before_preview().is_some());
+        assert!(vhs.after_preview().is_none());
         // The mode selections take the mode the declaration names.
         for node in vhs.declaration().nodes.iter() {
             if let (Some("select_field_order"), Some(field)) =
@@ -956,7 +1397,16 @@ mod tests {
                 vhs.run("select_deinterlace", field)
                     .unwrap_or_else(|error| panic!("{field}: {error}"));
             }
+            if let (Some("select_preview_mode"), Some(field)) =
+                (node.text("command"), node.text("field"))
+            {
+                vhs.run("select_preview_mode", field)
+                    .unwrap_or_else(|error| panic!("{field}: {error}"));
+            }
         }
+        vhs.run("set_preview_split", "35").expect("preview split accepts 0..=100");
+        assert_eq!(vhs.preview_split(), 35);
+        assert!(vhs.run("set_preview_split", "150").is_err());
         // The switches take the value the host gives them, not the field the
         // declaration names.
         vhs.run("set_head_switch", "auto")
@@ -1003,6 +1453,7 @@ mod tests {
             .expect_err("a word is not a time-base switch value");
         assert!(error.contains("crosstalk"), "{error}");
         vhs.run("restore_capture", "").expect("the pass runs");
+        assert!(vhs.after_preview().is_some());
         vhs.run("export_report", "").expect("the report exports");
     }
 
@@ -1205,6 +1656,51 @@ mod tests {
         let mut surface = VhsRestoreSurface::new(vec![]);
         let error = surface.restore().expect_err("the capture is empty");
         assert!(error.contains("no pictures"), "{error}");
+    }
+
+    #[test]
+    fn vhs_restore_surface_loads_saves_and_rejects_corrupt_studio_json() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("vhs-surface-studio");
+        crate::overrides::clear_cli_overrides();
+        std::fs::write(
+            data.path.join("studio.json"),
+            r#"{"mode":"basic","profile":{},"overrides":{"tbc.jitter_strength":0.5,"tbc.crosstalk":false,"tbc.workers":5},"proposals":{}}"#,
+        )
+        .unwrap();
+
+        let mut surface = VhsRestoreSurface::from_saved(vec![]).expect("loads valid studio.json");
+        assert_eq!(surface.tbc_settings().jitter_strength, 0.5);
+        assert!(!surface.tbc_settings().crosstalk);
+        assert_eq!(surface.tbc_settings().workers, 5);
+
+        // VhsRestoreSurface::new also honors saved studio.json.
+        let loaded = VhsRestoreSurface::new(vec![]);
+        assert_eq!(loaded.tbc_settings().jitter_strength, 0.5);
+        assert!(!loaded.tbc_settings().crosstalk);
+
+        // Saving a GUI edit persists back to studio.json readable by SettingsRegistry.
+        surface.run("set_tbc_jitter_strength", "0.75").unwrap();
+        surface.save_tbc_command("set_tbc_jitter_strength").unwrap();
+        let reg = crate::settings_registry::SettingsRegistry::load_file(
+            &data.path.join("studio.json"),
+        )
+        .expect("saved studio.json parses in SettingsRegistry");
+        assert_eq!(
+            reg.get("tbc.jitter_strength").unwrap(),
+            crate::settings_registry::SettingValue::Float(0.75)
+        );
+
+        // Negative jitter_limit and out-of-range jitter_strength are rejected.
+        assert!(surface.run("set_tbc_jitter_limit", "-4").is_err());
+        assert!(surface.run("set_tbc_jitter_strength", "1.5").is_err());
+
+        // Corrupt studio.json fails cleanly on from_saved.
+        std::fs::write(data.path.join("studio.json"), "{broken").unwrap();
+        let err = VhsRestoreSurface::from_saved(vec![])
+            .err()
+            .expect("corrupt studio.json must fail");
+        assert!(err.contains("studio.json"), "{err}");
     }
 
     #[test]

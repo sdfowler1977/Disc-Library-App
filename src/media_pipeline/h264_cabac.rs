@@ -521,7 +521,7 @@ impl CabacEncoder {
         self.encode_decision(&mut ctx[68], u8::from(mode == predicted));
         if mode != predicted {
             let rem = if mode < predicted { mode } else { mode - 1 };
-            for shift in (0..3).rev() {
+            for shift in 0..3 {
                 self.encode_decision(&mut ctx[69], (rem >> shift) & 1);
             }
         }
@@ -918,22 +918,6 @@ impl<'a> CabacDecoder<'a> {
         }
     }
 
-    /// Read the type of a macroblock in a B picture and return the reference
-    /// list it is predicted from.
-    ///
-    /// ITU-T H.264 Table 9-37 gives the two macroblock types that take a
-    /// single reference list the bin strings "1 0 0" for the first list and
-    /// "1 0 1" for the second one.
-    pub fn decode_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460], inc: usize) -> Result<u8, String> {
-        if self.decode_decision(&mut ctx[27 + inc]) != 1 {
-            return Err("a direct macroblock in a B picture is not supported".to_string());
-        }
-        if self.decode_decision(&mut ctx[30]) != 0 {
-            return Err("a bi-predicted macroblock in a B picture is not supported".to_string());
-        }
-        Ok(self.decode_decision(&mut ctx[32]))
-    }
-
     pub fn decode_intra_chroma_pred_mode(
         &mut self,
         ctx: &mut [CabacCtx; 460],
@@ -966,8 +950,8 @@ impl<'a> CabacDecoder<'a> {
             return predicted;
         }
         let mut rem = 0u8;
-        for _ in 0..3 {
-            rem = (rem << 1) | self.decode_decision(&mut ctx[69]);
+        for shift in 0..3 {
+            rem |= self.decode_decision(&mut ctx[69]) << shift;
         }
         if rem < predicted { rem } else { rem + 1 }
     }
@@ -1073,9 +1057,24 @@ impl<'a> CabacDecoder<'a> {
         cond_a: u8,
         cond_b: u8,
     ) -> bool {
+        self.decode_residual_block_scan(ctx, cat, out, cond_a, cond_b, false)
+    }
+
+    /// Decode a 4x4/DC residual block with either frame or field CABAC contexts (ITU-T H.264 Table 9-34).
+    pub fn decode_residual_block_scan(
+        &mut self,
+        ctx: &mut [CabacCtx; 460],
+        cat: usize,
+        out: &mut [i32],
+        cond_a: u8,
+        cond_b: u8,
+        is_field: bool,
+    ) -> bool {
         const CBF_OFF: [usize; 5] = [85, 89, 93, 97, 101];
-        const SIG_OFF: [usize; 5] = [105, 120, 134, 149, 152];
-        const LAST_OFF: [usize; 5] = [166, 181, 195, 210, 213];
+        const SIG_OFF_FRAME: [usize; 5] = [105, 120, 134, 149, 152];
+        const LAST_OFF_FRAME: [usize; 5] = [166, 181, 195, 210, 213];
+        const SIG_OFF_FIELD: [usize; 5] = [277, 292, 306, 321, 324];
+        const LAST_OFF_FIELD: [usize; 5] = [338, 353, 367, 382, 385];
         const ABS_OFF: [usize; 5] = [227, 237, 247, 257, 266];
 
         for v in out.iter_mut() {
@@ -1087,8 +1086,8 @@ impl<'a> CabacDecoder<'a> {
         }
 
         let n = out.len();
-        let sig_base = SIG_OFF[cat];
-        let last_base = LAST_OFF[cat];
+        let sig_base = if is_field { SIG_OFF_FIELD[cat] } else { SIG_OFF_FRAME[cat] };
+        let last_base = if is_field { LAST_OFF_FIELD[cat] } else { LAST_OFF_FRAME[cat] };
         let mut sig_positions = [0usize; 16];
         let mut sig_count = 0usize;
         let mut found_last = false;
@@ -1134,7 +1133,139 @@ impl<'a> CabacDecoder<'a> {
         }
         true
     }
+
+    /// ITU-T H.264 §9.3.3.1.1.2: decode `mb_field_decoding_flag` (contexts 70..72).
+    pub fn decode_mb_field_decoding_flag(
+        &mut self,
+        ctx: &mut [CabacCtx; 460],
+        left_field: bool,
+        top_field: bool,
+    ) -> bool {
+        let inc = usize::from(left_field) + usize::from(top_field);
+        self.decode_decision(&mut ctx[70 + inc]) != 0
+    }
+
+    /// ITU-T H.264 Table 9-37: decode full B-slice `mb_type` (0..=48, including Intra 23..=48).
+    pub fn decode_mb_type_b_full(&mut self, ctx: &mut [CabacCtx; 460], inc: usize) -> u32 {
+        if self.decode_decision(&mut ctx[27 + inc]) == 0 {
+            return 0; // B_Direct_16x16
+        }
+        if self.decode_decision(&mut ctx[30]) == 0 {
+            return 1 + u32::from(self.decode_decision(&mut ctx[32])); // B_L0_16x16 / B_L1_16x16
+        }
+        if self.decode_decision(&mut ctx[31]) == 0 {
+            let b3 = u32::from(self.decode_decision(&mut ctx[32]));
+            let b4 = u32::from(self.decode_decision(&mut ctx[32]));
+            let b5 = u32::from(self.decode_decision(&mut ctx[32]));
+            return 3 + ((b3 << 2) | (b4 << 1) | b5);
+        }
+        if self.decode_decision(&mut ctx[32]) == 0 {
+            let b4 = u32::from(self.decode_decision(&mut ctx[32]));
+            let b5 = u32::from(self.decode_decision(&mut ctx[32]));
+            let b6 = u32::from(self.decode_decision(&mut ctx[32]));
+            return 12 + ((b4 << 2) | (b5 << 1) | b6);
+        }
+        if self.decode_decision(&mut ctx[32]) == 0 {
+            if self.decode_decision(&mut ctx[32]) == 0 {
+                return 20 + u32::from(self.decode_decision(&mut ctx[32]));
+            }
+            // Intra in B-slice (prefix 111101, suffix uses contexts 32..35)
+            if self.decode_decision(&mut ctx[32]) == 0 {
+                return 23; // I_NxN
+            }
+            if self.decode_terminate() != 0 {
+                return 48; // I_PCM
+            }
+            let cbp_luma = u32::from(self.decode_decision(&mut ctx[33]));
+            let cbp_chroma = if self.decode_decision(&mut ctx[34]) == 0 {
+                0
+            } else if self.decode_decision(&mut ctx[34]) == 0 {
+                1
+            } else {
+                2
+            };
+            let mode_hi = u32::from(self.decode_decision(&mut ctx[35]));
+            let mode_lo = u32::from(self.decode_decision(&mut ctx[35]));
+            let pred_mode = (mode_hi << 1) | mode_lo;
+            return 23 + 1 + pred_mode + 4 * cbp_chroma + 12 * cbp_luma;
+        }
+        if self.decode_decision(&mut ctx[32]) == 0 {
+            11 // B_L1_L0_8x16
+        } else {
+            22 // B_8x8
+        }
+    }
+
+    /// ITU-T H.264 Table 9-38: decode B-slice `sub_mb_type` (0..=12).
+    pub fn decode_sub_mb_type_b(&mut self, ctx: &mut [CabacCtx; 460]) -> u8 {
+        if self.decode_decision(&mut ctx[36]) == 0 {
+            return 0; // B_Direct_8x8
+        }
+        if self.decode_decision(&mut ctx[37]) == 0 {
+            return 1 + self.decode_decision(&mut ctx[39]); // B_L0_8x8 / B_L1_8x8
+        }
+        if self.decode_decision(&mut ctx[38]) == 0 {
+            let b3 = self.decode_decision(&mut ctx[39]);
+            let b4 = self.decode_decision(&mut ctx[39]);
+            return 3 + ((b3 << 1) | b4);
+        }
+        if self.decode_decision(&mut ctx[39]) == 0 {
+            let b4 = self.decode_decision(&mut ctx[39]);
+            let b5 = self.decode_decision(&mut ctx[39]);
+            return 7 + ((b4 << 1) | b5);
+        }
+        11 + self.decode_decision(&mut ctx[39])
+    }
+
+    /// ITU-T H.264 §9.3.3.1.1.6: decode full unary `ref_idx_l0` / `ref_idx_l1`.
+    /// Note: CABAC uses pure unary (`U`), NOT truncated unary (`TU`), so the
+    /// terminating `0` bin is always present even when `val == max_idx`.
+    pub fn decode_ref_idx_unary(
+        &mut self,
+        ctx: &mut [CabacCtx; 460],
+        left_nz: bool,
+        top_nz: bool,
+        max_idx: u32,
+    ) -> u8 {
+        let inc = usize::from(left_nz) + 2 * usize::from(top_nz);
+        if self.decode_decision(&mut ctx[54 + inc]) == 0 {
+            return 0;
+        }
+        if self.decode_decision(&mut ctx[58]) == 0 {
+            return 1;
+        }
+        let mut val = 2u32;
+        while val < 63 && self.decode_decision(&mut ctx[59]) != 0 {
+            val += 1;
+        }
+        val.min(max_idx) as u8
+    }
+
+    /// Read raw `I_PCM` sample bytes after `decode_terminate() == 1`, then re-init CABAC.
+    pub fn read_pcm_bytes(&mut self, out: &mut [u8]) -> Result<(), String> {
+        let byte_start = (self.bit_pos + 7) / 8;
+        let byte_end = byte_start + out.len();
+        if byte_end > self.data.len() {
+            return Err("I_PCM macroblock truncated".to_string());
+        }
+        out.copy_from_slice(&self.data[byte_start..byte_end]);
+        self.bit_pos = byte_end * 8;
+        self.range = 510;
+        self.offset = 0;
+        for _ in 0..9 {
+            self.offset = (self.offset << 1) | u32::from(self.read_bit());
+        }
+        Ok(())
+    }
 }
+
+/// ITU-T H.264 Table 9-43: ctxIdxInc for significant_coeff_flag (8x8 field scan, indices 0..63).
+pub const SIG_8X8_FIELD_CTX_INC: [usize; 63] = [
+    0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 7, 8, 4, 5,
+    6, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 11, 12, 11,
+    9, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 13, 13, 9,
+    9, 10, 10, 8, 13, 13, 9, 9, 10, 10, 14, 14, 14, 14, 14,
+];
 
 
 /// ITU-T H.264 Table 9-43: ctxIdxInc for significant_coeff_flag (8x8 frame scan, indices 0..63).
@@ -1207,18 +1338,6 @@ impl CabacEncoder {
 }
 
 impl<'a> CabacDecoder<'a> {
-
-    /// ITU-T H.264 §9.3.3.1.1.6: decode ref_idx_l0 (for num_ref_idx_l0_active_minus1 == 1, single bin 0 or 1).
-    pub fn decode_ref_idx_l0(&mut self, ctx: &mut [CabacCtx; 460], left_nz: bool, top_nz: bool) -> u8 {
-        let inc = usize::from(left_nz) + 2 * usize::from(top_nz);
-        if self.decode_decision(&mut ctx[54 + inc]) == 0 {
-            0
-        } else {
-            let _ = self.decode_decision(&mut ctx[58]);
-            1
-        }
-    }
-
     pub fn decode_transform_size_8x8_flag(
         &mut self,
         ctx: &mut [CabacCtx; 460],
@@ -1229,16 +1348,26 @@ impl<'a> CabacDecoder<'a> {
         self.decode_decision(&mut ctx[399 + inc]) != 0
     }
 
-    pub fn decode_residual_block_8x8(&mut self, ctx: &mut [CabacCtx; 460], out: &mut [i32; 64]) {
+    pub fn decode_residual_block_8x8_scan(
+        &mut self,
+        ctx: &mut [CabacCtx; 460],
+        out: &mut [i32; 64],
+        is_field: bool,
+    ) {
         *out = [0i32; 64];
         let mut sig_positions = [0usize; 64];
         let mut sig_count = 0usize;
         let mut found_last = false;
+        let (sig_off, last_off, sig_inc) = if is_field {
+            (436usize, 451usize, &SIG_8X8_FIELD_CTX_INC)
+        } else {
+            (402usize, 417usize, &SIG_8X8_CTX_INC)
+        };
         for i in 0..63 {
-            if self.decode_decision(&mut ctx[402 + SIG_8X8_CTX_INC[i]]) != 0 {
+            if self.decode_decision(&mut ctx[sig_off + sig_inc[i]]) != 0 {
                 sig_positions[sig_count] = i;
                 sig_count += 1;
-                if self.decode_decision(&mut ctx[417 + LAST_8X8_CTX_INC[i]]) != 0 {
+                if self.decode_decision(&mut ctx[last_off + LAST_8X8_CTX_INC[i]]) != 0 {
                     found_last = true;
                     break;
                 }

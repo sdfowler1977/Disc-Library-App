@@ -47,6 +47,8 @@ pub struct EsChunk {
     pub pts: Option<u64>,
     /// Decode time in 90 kHz clock ticks, when supplied by this PES.
     pub dts: Option<u64>,
+    /// Sample rate and channel count parsed from DVD LPCM subheaders (`0xA0..=0xA7`).
+    pub lpcm_format: Option<(u32, usize)>,
 }
 
 enum AudioSync {
@@ -333,6 +335,14 @@ impl PsDemuxer {
                 }
                 _ => continue,
             };
+            let lpcm_format = if matches!(substream, Some(0xA0..=0xA7)) && payload.len() >= 7 {
+                let flags = payload[5];
+                let rate = if ((flags >> 4) & 3) == 1 { 96_000 } else { 48_000 };
+                let channels = usize::from(flags & 7) + 1;
+                Some((rate, channels))
+            } else {
+                None
+            };
             let audio_id = substream.unwrap_or(id);
             if kind == EsKind::Audio && self.audio_filter.is_some_and(|wanted| wanted != audio_id) {
                 continue;
@@ -419,6 +429,7 @@ impl PsDemuxer {
                 substream_id: substream,
                 pts,
                 dts,
+                lpcm_format,
             }));
         }
     }

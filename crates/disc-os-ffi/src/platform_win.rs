@@ -413,7 +413,7 @@ pub fn clipboard_unicode_text() -> Option<String> {
     Some(out)
 }
 
-// Shell file dialog (IFileOpenDialog COM object kept as a raw interface pointer)
+// Shell file dialogs (IFileOpenDialog / IFileSaveDialog COM objects kept as raw interface pointers)
 pub fn create_file_open_dialog() -> Option<H> {
     let class = [
         0x9c, 0x5a, 0x1c, 0xdc, 0x8a, 0xe8, 0xde, 0x4d, 0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae,
@@ -425,6 +425,22 @@ pub fn create_file_open_dialog() -> Option<H> {
     ];
     let mut obj = 0;
     // SAFETY: class and iid are 16-byte GUIDs (CLSID_FileOpenDialog, IID_IFileOpenDialog) and obj is a valid out pointer.
+    if unsafe { CoCreateInstance(class.as_ptr(), 0, 1, iid.as_ptr(), &mut obj) } < 0 {
+        return None;
+    }
+    Some(obj)
+}
+pub fn create_file_save_dialog() -> Option<H> {
+    let class = [
+        0xf3, 0xe2, 0xb4, 0xc0, 0x21, 0xba, 0x73, 0x47, 0x8d, 0xba, 0x33, 0x5e, 0xc9, 0x46, 0xeb,
+        0x8b,
+    ];
+    let iid = [
+        0x23, 0xcd, 0xbc, 0x84, 0xde, 0x5f, 0xdb, 0x4c, 0xae, 0xa4, 0xaf, 0x64, 0xb8, 0x3d, 0x78,
+        0xab,
+    ];
+    let mut obj = 0;
+    // SAFETY: class and iid are 16-byte GUIDs (CLSID_FileSaveDialog, IID_IFileSaveDialog) and obj is a valid out pointer.
     if unsafe { CoCreateInstance(class.as_ptr(), 0, 1, iid.as_ptr(), &mut obj) } < 0 {
         return None;
     }
@@ -486,6 +502,9 @@ pub fn dialog_get_options(obj: H) -> u32 {
 }
 pub fn dialog_set_options(obj: H, opts: u32) {
     com_slot_u32(obj, 9, opts);
+}
+pub fn dialog_set_file_name(obj: H, name: &[u16]) {
+    com_slot_wstr(obj, 15, name);
 }
 pub fn dialog_set_title(obj: H, title: &[u16]) {
     com_slot_wstr(obj, 17, title);

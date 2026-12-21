@@ -102,6 +102,15 @@ mod media_pipeline {
     #[path = "../../src/media_pipeline/cleanup.rs"]
     #[allow(dead_code)]
     pub mod cleanup;
+    #[path = "../../src/media_pipeline/color.rs"]
+    #[allow(dead_code)]
+    pub mod color;
+    #[path = "../../src/media_pipeline/vp8_vorbis.rs"]
+    #[allow(dead_code)]
+    pub mod vp8_vorbis;
+    #[path = "../../src/media_pipeline/container_mux.rs"]
+    #[allow(dead_code)]
+    pub mod container_mux;
 
     /// A scratch directory for a test, emptied before the test uses it. The
     /// production definition, copied from `media_pipeline` so the included

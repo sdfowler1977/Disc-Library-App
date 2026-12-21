@@ -153,19 +153,33 @@ pub fn decode_video(path: &Path) -> R<VideoTrack> {
         .iter()
         .find(|t| t.is_video())
         .ok_or("The file has no picture track")?;
-    if video.codec != "avc1" {
+    if !matches!(video.codec.as_str(), "avc1" | "avc3") {
         return Err("The file does not hold H.264 video".into());
     }
     let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
-    let mut frames = Vec::with_capacity(video.sizes.len());
+    let mut timed = Vec::with_capacity(video.sizes.len());
+    let mut decode_tick = 0i128;
     for index in 0..video.sizes.len() {
         let sample = mp4::read_sample(&mut file, video, index)?;
-        frames.push(decoder.decode_avcc_sample(&sample)?);
+        let decoded = decoder.decode_avcc_sample(&sample)?;
+        let display_tick = decode_tick
+            + i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
+        timed.push((display_tick, index, decoded));
+        let delta = video
+            .sample_durations
+            .get(index)
+            .copied()
+            .unwrap_or(video.sample_delta.max(1));
+        decode_tick += i128::from(delta);
     }
+    timed.sort_by_key(|(tick, index, _)| (*tick, *index));
+    let frames: Vec<_> = timed.into_iter().map(|(_, _, f)| f).collect();
+    let width = frames.first().map(|f| f.width).unwrap_or(video.width as usize);
+    let height = frames.first().map(|f| f.height).unwrap_or(video.height as usize);
     Ok(VideoTrack {
-        width: video.width as usize,
-        height: video.height as usize,
+        width,
+        height,
         frames,
     })
 }

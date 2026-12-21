@@ -212,10 +212,16 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
     let mut audio_bytes = vec![Vec::new(); streams.len()];
     let mut audio_packets = vec![Vec::new(); streams.len()];
     let mut frames = Vec::new();
+    let mut avc_annexb = false;
     let mut avc_decoder = if avc {
         let header_len = u32le(&video.format, 0)? as usize;
-        let config = video.format.get(header_len..).ok_or("AVI AVC configuration offset exceeds stream format")?;
-        Some(crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(config)?)
+        let config = video.format.get(header_len..).unwrap_or(&[]);
+        if config.len() >= 7 && config[0] == 1 {
+            Some(crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(config)?)
+        } else {
+            avc_annexb = true;
+            Some(crate::media_pipeline::h264::BaselineH264Decoder::new_annexb())
+        }
     } else { None };
     let mut compressed_video = Vec::new();
     let movi = movie.ok_or("AVI has no movie data")?;
@@ -226,9 +232,17 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
         if index == Some(video_index) && (if digital_video { &tag[2..] == b"dc" } else { &tag[2..] == b"db" || &tag[2..] == b"dc" }) {
             if mpeg2 || digital_video { compressed_video.extend_from_slice(payload); }
             else if let Some(decoder) = avc_decoder.as_mut() {
-                let picture = decoder.decode_avcc_sample(payload)?;
-                if (picture.width, picture.height) != (width, height) { return Err("AVI AVC picture dimensions change".into()); }
-                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(&picture.y, &picture.u, &picture.v, width, height)?);
+                if avc_annexb {
+                    if !payload.is_empty() {
+                        let picture = decoder.decode_annexb_access_unit(payload)?;
+                        if (picture.width, picture.height) != (width, height) { return Err("AVI AVC picture dimensions change".into()); }
+                        frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(&picture.y, &picture.u, &picture.v, width, height)?);
+                    }
+                } else {
+                    let picture = decoder.decode_avcc_sample(payload)?;
+                    if (picture.width, picture.height) != (width, height) { return Err("AVI AVC picture dimensions change".into()); }
+                    frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(&picture.y, &picture.u, &picture.v, width, height)?);
+                }
             } else { frames.push(frame_rgb(payload, width, height, depth, raw_height < 0)?); }
         }
         if &tag[2..] == b"wb" {
@@ -903,15 +917,22 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
         .iter()
         .find(|t| t.kind == 1)
         .ok_or("Matroska has no video track")?;
-    if !matches!(video.codec.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC") {
+    if !matches!(
+        video.codec.as_str(),
+        "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC" | "V_VP8"
+    ) {
         return Err(format!("Unsupported Matroska video codec {}", video.codec));
     }
-    let mut decoder = if video.codec == "V_MPEG4/ISO/AVC" { Some(crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.private)?) } else { None };
+    let mut decoder = if video.codec == "V_MPEG4/ISO/AVC" {
+        Some(crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.private)?)
+    } else {
+        None
+    };
     let audio: Vec<_> = tracks.iter().filter(|t| t.kind == 2).collect();
     for track in &audio {
         if !matches!(
             track.codec.as_str(),
-            "A_PCM/FLOAT/IEEE" | "A_PCM/INT/LIT" | "A_AAC" | "A_AC3"
+            "A_PCM/FLOAT/IEEE" | "A_PCM/INT/LIT" | "A_AAC" | "A_AC3" | "A_VORBIS"
         ) {
             return Err(format!("Unsupported Matroska audio codec {}", track.codec));
         }
@@ -982,12 +1003,36 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
         })?;
     }
     if decoder.is_none() {
-        let (width, height, decoded) = hevc::decode_hvcc_samples(&video.private, &video_samples)?;
-        shape = Some((width, height));
-        frames = decoded;
+        if video.codec == "V_VP8" {
+            let mut vp8 = crate::media_pipeline::vp8_vorbis::Vp8Decoder::new();
+            for sample in &video_samples {
+                let pic = vp8.decode_frame(sample)?;
+                shape = Some((pic.width, pic.height));
+                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                    &pic.y, &pic.u, &pic.v, pic.width, pic.height,
+                )?);
+            }
+        } else {
+            let (width, height, decoded) = hevc::decode_hvcc_samples(&video.private, &video_samples)?;
+            shape = Some((width, height));
+            frames = decoded;
+        }
     }
     if frames.is_empty() {
         return Err("Matroska contains no decodable pictures".into());
+    }
+    if frames.len() == ticks.len() && ticks.windows(2).any(|w| w[0] > w[1]) {
+        let mut order: Vec<usize> = (0..frames.len()).collect();
+        order.sort_by_key(|&i| (ticks[i], i));
+        let orig_frames = std::mem::take(&mut frames);
+        let orig_ticks = std::mem::take(&mut ticks);
+        let mut opt_frames: Vec<Option<Vec<u8>>> = orig_frames.into_iter().map(Some).collect();
+        for idx in order {
+            if let Some(f) = opt_frames[idx].take() {
+                frames.push(f);
+                ticks.push(orig_ticks[idx]);
+            }
+        }
     }
     let (width, height) = shape.ok_or("Matroska has no picture geometry")?;
     let fps = if ticks.len() > 1 {
@@ -1028,6 +1073,11 @@ fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, Str
             "A_AAC" => {
                 let data = crate::media_pipeline::decode_audio(&samples, track.channels)?;
                 Soundtrack::new(track.rate, track.channels, data)
+            }
+            "A_VORBIS" => {
+                let (rate, channels, pcm) =
+                    crate::media_pipeline::vp8_vorbis::decode_vorbis_matroska(&track.private, &samples)?;
+                Soundtrack::new(rate, channels, pcm)
             }
             "A_AC3" => {
                 let bytes = samples.concat();

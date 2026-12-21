@@ -105,6 +105,26 @@ pub fn pick(w: H, folder: bool, title: &str) -> Option<PathBuf> {
         value
     }
 }
+pub fn pick_save(w: H, title: &str, default_name: &str) -> Option<PathBuf> {
+    let obj = ffi::create_file_save_dialog()?;
+    let opts = ffi::dialog_get_options(obj);
+    ffi::dialog_set_options(obj, opts | 0x2 | 0x800 | 8);
+    ffi::dialog_set_title(obj, &wide(title));
+    if !default_name.is_empty() {
+        ffi::dialog_set_file_name(obj, &wide(default_name));
+    }
+    let mut value = None;
+    if ffi::dialog_show(obj, w) == 0 {
+        if let Some(item) = ffi::dialog_get_result(obj) {
+            if let Some(name) = ffi::shell_item_display_name(item) {
+                value = Some(PathBuf::from(name));
+            }
+            ffi::com_release(item);
+        }
+    }
+    ffi::com_release(obj);
+    value
+}
 pub struct Canvas {
     pub w: i32,
     pub h: i32,

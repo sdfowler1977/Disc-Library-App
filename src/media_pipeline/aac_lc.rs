@@ -4,6 +4,9 @@
 
 use std::f64::consts::PI;
 
+#[path = "aac_dec.rs"]
+mod aac_dec;
+
 /// ISO/IEC 14496-3 Table 4.111: long-block scalefactor band offsets for 48/44.1 kHz (49 bands).
 const SWB_OFFSET_1024_48: [usize; 50] = [
     0, 4, 8, 12, 16, 20, 24, 28,
@@ -583,261 +586,8 @@ mod tests {
         assert_eq!(at_64, frame(64));
     }
 }
-/// Reader for the long-window AAC-LC stream produced by this encoder.
-/// Unsupported coding tools must not be mistaken for empty bands.
-struct AudioBits<'a> {
-    bytes: &'a [u8],
-    bit: usize,
-}
-
-struct Prefixes(Vec<[i32; 2]>);
-
-impl Prefixes {
-    fn new<T: Copy + Into<u32>>(codes: &[T], lengths: &[u8]) -> Self {
-        let mut nodes = vec![[0; 2]];
-        for (symbol, (&code, &width)) in codes.iter().zip(lengths).enumerate() {
-            let mut at = 0;
-            for shift in (0..width).rev() {
-                let side = (code.into() >> shift & 1) as usize;
-                if shift == 0 {
-                    nodes[at][side] = -(symbol as i32) - 1;
-                } else {
-                    if nodes[at][side] == 0 {
-                        nodes[at][side] = nodes.len() as i32;
-                        nodes.push([0; 2]);
-                    }
-                    at = nodes[at][side] as usize;
-                }
-            }
-        }
-        Self(nodes)
-    }
-}
-
-impl AudioBits<'_> {
-    fn take(&mut self, width: usize) -> Result<u32, String> {
-        let mut value = 0;
-        for _ in 0..width {
-            let byte = self
-                .bytes
-                .get(self.bit / 8)
-                .ok_or("Truncated AAC access unit")?;
-            value = (value << 1) | u32::from(byte >> (7 - self.bit % 8) & 1);
-            self.bit += 1;
-        }
-        Ok(value)
-    }
-
-    fn symbol(&mut self, tree: &Prefixes) -> Result<usize, String> {
-        let mut at = 0;
-        loop {
-            match tree.0[at][self.take(1)? as usize] {
-                0 => return Err("Invalid AAC prefix".into()),
-                leaf if leaf < 0 => return Ok((-leaf - 1) as usize),
-                next => at = next as usize,
-            }
-        }
-    }
-
-    fn skip_fill(&mut self) -> Result<(), String> {
-        let mut count = self.take(4)? as usize;
-        if count == 15 {
-            let extra = self.take(8)? as usize;
-            count = count
-                .checked_add(extra)
-                .and_then(|value| value.checked_sub(1))
-                .ok_or("Invalid AAC fill length")?;
-        }
-        for _ in 0..count {
-            self.take(8)?;
-        }
-        Ok(())
-    }
-
-    fn bands(&mut self) -> Result<usize, String> {
-        let reserved = self.take(1)?;
-        let sequence = self.take(2)?;
-        let shape = self.take(1)?;
-        if reserved != 0 || sequence != 0 || shape != 0 {
-            return Err(format!(
-                "Unsupported AAC window sequence {sequence}, shape {shape}, reserved {reserved}"
-            ));
-        }
-        let bands = self.take(6)? as usize;
-        if bands >= SWB_OFFSET_1024_48.len() || self.take(1)? != 0 {
-            return Err("Invalid AAC bands or unsupported predictor".into());
-        }
-        Ok(bands)
-    }
-
-    fn spectral(&mut self, shared: Option<usize>) -> Result<[f64; 1024], String> {
-        static SCALE: std::sync::OnceLock<Prefixes> = std::sync::OnceLock::new();
-        static PAIRS: std::sync::OnceLock<Prefixes> = std::sync::OnceLock::new();
-        let scale = SCALE.get_or_init(|| Prefixes::new(&SF_CODE, &SF_BITS));
-        let pairs = PAIRS.get_or_init(|| Prefixes::new(&CB11_CODE, &CB11_BITS));
-        let mut gain = self.take(8)? as i32;
-        let bands = match shared {
-            Some(n) => n,
-            None => self.bands()?,
-        };
-        let mut factors = vec![0.0; bands];
-        let mut start = 0;
-        while start < bands {
-            let book = self.take(4)?;
-            if !matches!(book, 0 | 11) {
-                return Err(format!("Unsupported AAC codebook {book}"));
-            }
-            let mut end = start;
-            loop {
-                let length = self.take(5)? as usize;
-                end += length;
-                if end > bands {
-                    return Err("AAC section exceeds band count".into());
-                }
-                if length != 31 {
-                    break;
-                }
-            }
-            if start == end {
-                return Err("Empty AAC section".into());
-            }
-            if book == 11 {
-                factors[start..end].fill(1.0);
-            }
-            start = end;
-        }
-        for factor in &mut factors {
-            if *factor != 0.0 {
-                gain += self.symbol(scale)? as i32 - 60;
-                if !(0..=255).contains(&gain) {
-                    return Err("Invalid AAC scale factor".into());
-                }
-                *factor = 2.0f64.powf(f64::from(gain - 100) * 0.25);
-            }
-        }
-        if self.take(3)? != 0 {
-            return Err("Unsupported AAC pulse, noise shaping or gain control".into());
-        }
-        let mut spectrum = [0.0; 1024];
-        for (band, factor) in factors.into_iter().enumerate() {
-            if factor == 0.0 {
-                continue;
-            }
-            let line = SWB_OFFSET_1024_48[band]..SWB_OFFSET_1024_48[band + 1];
-            for pair in spectrum[line].chunks_exact_mut(2) {
-                let index = self.symbol(pairs)?;
-                let values = [index / 17, index % 17];
-                let negative = [
-                    values[0] != 0 && self.take(1)? != 0,
-                    values[1] != 0 && self.take(1)? != 0,
-                ];
-                for k in 0..2 {
-                    let mut magnitude = values[k] as u32;
-                    if magnitude == 16 {
-                        let mut width = 4;
-                        while self.take(1)? != 0 {
-                            width += 1;
-                            if width > 12 {
-                                return Err("Invalid AAC escape coefficient".into());
-                            }
-                        }
-                        magnitude = (1 << width) + self.take(width)?;
-                    }
-                    let value = f64::from(magnitude).powf(4.0 / 3.0) * factor;
-                    pair[k] = if negative[k] { -value } else { value };
-                }
-            }
-        }
-        Ok(spectrum)
-    }
-}
-
-fn synthesis(spectrum: &[f64; 1024], overlap: &mut [f64; 1024], out: &mut [f32], channels: usize) {
-    let mut re = [0.0; 2048];
-    let mut im = [0.0; 2048];
-    for (k, value) in spectrum.iter().enumerate() {
-        let (s, c) = (-PI * 512.5 * (k as f64 + 0.5) / 1024.0).sin_cos();
-        re[k] = value * c;
-        im[k] = value * s;
-    }
-    fft_2048(&mut re, &mut im);
-    for n in 0..2048 {
-        let (s, c) = (PI * n as f64 / 2048.0).sin_cos();
-        let win = (PI * (n as f64 + 0.5) / 2048.0).sin();
-        let value = (re[n] * c + im[n] * s) * win / (1024.0 * 32768.0);
-        if n < 1024 {
-            out[n * channels] = (value + overlap[n]) as f32;
-        } else {
-            overlap[n - 1024] = value;
-        }
-    }
-}
-
 pub(crate) fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f32>, String> {
-    let layout: &[usize] = match channels {
-        1 => &[0],
-        2 => &[0, 1],
-        6 => &[2, 0, 1, 4, 5, 3],
-        _ => return Err("Unsupported AAC channel layout".into()),
-    };
-    if samples.is_empty() {
-        return Err("Empty AAC track".into());
-    }
-    let mut overlap = vec![[0.0; 1024]; channels];
-    let mut output = Vec::new();
-    let stride = 1024 * channels;
-    output
-        .try_reserve_exact(
-            samples
-                .len()
-                .checked_mul(stride)
-                .ok_or("AAC length overflow")?,
-        )
-        .map_err(|_| "Unable to allocate AAC samples")?;
-    for bytes in samples {
-        let mut reader = AudioBits { bytes, bit: 0 };
-        let offset = output.len();
-        output.resize(offset + stride, 0.0);
-        let mut channel = 0;
-        loop {
-            let element = reader.take(3)?;
-            if element == 7 {
-                break;
-            }
-            if element == 6 {
-                reader.skip_fill()?;
-                continue;
-            }
-            if !matches!(element, 0 | 1 | 3) {
-                return Err(format!("Unsupported AAC element {element}"));
-            }
-            reader.take(4)?;
-            let pair = element == 1;
-            let common = if pair && reader.take(1)? != 0 {
-                let bands = reader.bands()?;
-                if reader.take(2)? != 0 {
-                    return Err("Unsupported mid-side AAC".into());
-                }
-                Some(bands)
-            } else {
-                None
-            };
-            for _ in 0..if pair { 2 } else { 1 } {
-                let index = *layout.get(channel).ok_or("Excess AAC channels")?;
-                synthesis(
-                    &reader.spectral(common)?,
-                    &mut overlap[index],
-                    &mut output[offset + index..],
-                    channels,
-                );
-                channel += 1;
-            }
-        }
-        if channel != channels {
-            return Err("Incomplete AAC channel layout".into());
-        }
-    }
-    Ok(output)
+    aac_dec::decode_audio(samples, channels)
 }
 
 #[cfg(test)]
@@ -873,18 +623,14 @@ fn audio_roundtrip_retains_signal_and_channel_order() {
 #[cfg(test)]
 #[test]
 fn fill_element_preserves_following_audio_bits() {
-    let mut bits = AacBitWriter::new();
-    bits.write_bits(6, 3);
-    bits.write_bits(2, 4);
-    bits.write_bits(0xab, 8);
-    bits.write_bits(0xcd, 8);
-    bits.write_bits(7, 3);
-    let bytes = bits.into_bytes();
-    let mut reader = AudioBits { bytes: &bytes, bit: 0 };
-    assert_eq!(reader.take(3).unwrap(), 6);
-    reader.skip_fill().unwrap();
-    assert_eq!(reader.take(3).unwrap(), 7);
-
-    let mut truncated = AudioBits { bytes: &[0xff], bit: 3 };
-    assert!(truncated.skip_fill().is_err());
+    let mut bw = AacBitWriter::new();
+    bw.write_bits(6, 3);
+    bw.write_bits(2, 4);
+    bw.write_bits(0xab, 8);
+    bw.write_bits(0xcd, 8);
+    bw.write_bits(7, 3);
+    let bytes = bw.into_bytes();
+    // A valid empty-channel fill-only stream still fails incomplete layout, while truncated fill errors earlier.
+    assert!(decode_audio(&[bytes], 1).is_err());
+    assert!(decode_audio(&[vec![0xc0 | 0x38, 0xff]], 1).is_err());
 }

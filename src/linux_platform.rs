@@ -337,6 +337,30 @@ pub fn pick(_: H, folder: bool, title: &str) -> Option<PathBuf> {
         p
     }
 }
+pub fn pick_save(_: H, title: &str, default_name: &str) -> Option<PathBuf> {
+    if !desktop() {
+        return None;
+    }
+    let d = ffi::safe_gtk_file_chooser_native_new(
+        cs(title).as_ptr(),
+        null_mut(),
+        1,
+        c"Save".as_ptr(),
+        c"Cancel".as_ptr(),
+    );
+    ffi::safe_gtk_file_chooser_set_do_overwrite_confirmation(d, 1);
+    if !default_name.is_empty() {
+        ffi::safe_gtk_file_chooser_set_current_name(d, cs(default_name).as_ptr());
+    }
+    let p = if ffi::safe_gtk_native_dialog_run(d) == -3 {
+        ffi::take_glib_string(ffi::safe_gtk_file_chooser_get_filename(d)).map(PathBuf::from)
+    } else {
+        None
+    };
+    ffi::safe_gtk_native_dialog_destroy(d);
+    ffi::safe_g_object_unref(d);
+    p
+}
 pub fn confirm(_: H, msg: &str) -> bool {
     {
         if !desktop() {

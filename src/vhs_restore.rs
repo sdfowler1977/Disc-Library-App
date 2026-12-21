@@ -517,13 +517,15 @@ fn parallel_rows(
     });
 }
 
-/// How many worker bands a pass may use. Zero asks the machine.
+/// How many worker bands a pass may use. Zero asks the machine. Neither the
+/// requested count nor the core count carries an artificial ceiling; parallel
+/// loops bound active bands to the actual row/channel count of the work item.
 fn worker_bands(requested: usize, rows: usize) -> usize {
     if requested != 0 {
-        return requested.clamp(1, 64);
+        return requested.max(1);
     }
     let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-    cores.clamp(1, 64).min(rows.max(1))
+    cores.max(1).min(rows.max(1))
 }
 
 // ---------------------------------------------------------------- field layout
@@ -764,6 +766,7 @@ fn deinterlace(clip: &mut Clip, settings: &PictureSettings, bands: usize) {
     let mut cr = vec![0u8; cw * ch];
     deinterlace_plane(&clip.cr, cw, ch, order, mode, threshold, bands, &mut cr);
     clip.cr = cr;
+    clip.field_order = FieldOrder::Progressive;
 }
 
 // ---------------------------------------------------------------- stabilize
@@ -807,15 +810,31 @@ fn head_switch_rows(
         }
         HeadSwitch::Auto => {
             let energy: Vec<f64> = (0..height).map(|y| line_energy(luma, width, y)).collect();
+            let v_energy: Vec<f64> = (0..height)
+                .map(|y| {
+                    let other = if y + 1 < height { y + 1 } else { y.saturating_sub(1) };
+                    if other == y {
+                        return 0.0;
+                    }
+                    let mut total = 0f64;
+                    for x in 0..width {
+                        total += (luma[y * width + x] as f64 - luma[other * width + x] as f64).abs();
+                    }
+                    total / width.max(1) as f64
+                })
+                .collect();
             let mut quiet = energy[height / 4..3 * height / 4].to_vec();
             let floor = median(&mut quiet);
+            let mut v_quiet = v_energy[height / 4..3 * height / 4].to_vec();
+            let v_floor = median(&mut v_quiet);
+            let v_threshold = (v_floor * 1.25).max(8.0);
             if floor > 0.0 {
                 let limit = (height / 8).max(4).min(height / 2);
                 for y in 0..limit {
-                    damaged[y] = energy[y] > floor * 2.5;
+                    damaged[y] = energy[y] > floor * 2.5 && v_energy[y] > v_threshold;
                 }
                 for y in (height - limit)..height {
-                    damaged[y] = energy[y] > floor * 2.5;
+                    damaged[y] = energy[y] > floor * 2.5 && v_energy[y] > v_threshold;
                 }
             }
         }
@@ -889,6 +908,16 @@ fn measure_horizontal(luma: &[u8], width: usize, height: usize, limit: usize) ->
         }
     }
     for y in 1..height - 1 {
+        let mut line_mad = 0u64;
+        let mut ref_mad = 0u64;
+        for x in 0..width {
+            line_mad += centred[y * width + x].unsigned_abs() as u64;
+            ref_mad += centred[(y - 1) * width + x].unsigned_abs() as u64;
+        }
+        let scale = 0.5 * (line_mad as f32 + ref_mad as f32) / width as f32;
+        if scale < 1.0 {
+            continue;
+        }
         let mut cost = vec![f32::INFINITY; span];
         for (index, shift) in (-(limit as i64)..=(limit as i64)).enumerate() {
             let mut total = 0u64;
@@ -904,6 +933,18 @@ fn measure_horizontal(luma: &[u8], width: usize, height: usize, limit: usize) ->
             .min_by(|a, b| a.1.total_cmp(b.1))
             .map(|(i, _)| i)
             .unwrap_or(limit);
+        let best_cost = cost[best];
+        // Ignore scene/object transition rows where even the best shift leaves
+        // high residual error relative to row signal energy.
+        if best_cost > 0.45 * scale {
+            continue;
+        }
+        let zero_cost = cost[limit];
+        let best = if zero_cost <= best_cost + 0.02 * scale && best != limit {
+            limit
+        } else {
+            best
+        };
         // Parabolic refinement of the integer match.
         let (left, middle, right) = (
             cost[best.saturating_sub(1)],
@@ -911,12 +952,15 @@ fn measure_horizontal(luma: &[u8], width: usize, height: usize, limit: usize) ->
             cost[(best + 1).min(span - 1)],
         );
         let denominator = left - 2.0f32 * middle + right;
-        let delta = if denominator.abs() > 1e-6 {
+        let delta = if best == limit && (left - right).abs() <= 0.05 * scale {
+            0.0
+        } else if denominator.abs() > 1e-6 {
             (0.5f32 * (left - right) / denominator).clamp(-0.5, 0.5)
         } else {
             0.0
         };
-        steps[y] = (best as i64 - limit as i64) as f32 + delta;
+        let step = (best as i64 - limit as i64) as f32 + delta;
+        steps[y] = if best == limit && step.abs() < 0.15 { 0.0 } else { step };
     }
     let mut shifts = vec![0f32; height];
     let mut running = 0f32;
@@ -940,6 +984,12 @@ fn measure_horizontal(luma: &[u8], width: usize, height: usize, limit: usize) ->
             count += 1.0;
         }
         smoothed[y] = total / count.max(1.0);
+    }
+    let rms = (smoothed.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>()
+        / height.max(1) as f64)
+        .sqrt();
+    if rms < 0.2 {
+        smoothed.fill(0.0);
     }
     smoothed
 }
@@ -1012,20 +1062,34 @@ fn stabilize(clip: &mut Clip, settings: &PictureSettings, report: &mut Stabiliza
     let (deviation, floor) = measure_vertical(&shifted, w, h);
     let mut vertical = shifted.clone();
     let mut rows = 0usize;
-    if floor > 0.0 {
-        for y in 1..h - 1 {
-            let excess = (deviation[y] / floor - 1.0) / 2.0;
-            let alpha = (strength * excess).clamp(0.0, 1.0);
-            if alpha <= 0.0 {
-                continue;
-            }
-            rows += 1;
-            for x in 0..w {
-                let i = y * w + x;
-                let mid = (shifted[i - w] as f64 + shifted[i + w] as f64) * 0.5;
-                let value = shifted[i] as f64 + alpha * (mid - shifted[i] as f64);
-                vertical[i] = value.round().clamp(0.0, 255.0) as u8;
-            }
+    let glitch_floor = (floor * 3.0).max(16.0);
+    for y in 1..h - 1 {
+        if deviation[y] <= glitch_floor {
+            continue;
+        }
+        // Only treat a row as vertically drifted when the rows above and
+        // below it agree with each other (a true isolated glitch row, not a
+        // horizontal picture edge between two distinct regions).
+        let mut neighbour_diff = 0.0f64;
+        for x in 0..w {
+            let i = y * w + x;
+            neighbour_diff += (shifted[i - w] as f64 - shifted[i + w] as f64).abs();
+        }
+        neighbour_diff /= w as f64;
+        if neighbour_diff >= deviation[y] * 0.5 {
+            continue;
+        }
+        let excess = (deviation[y] / glitch_floor - 1.0) / 2.0;
+        let alpha = (strength * excess).clamp(0.0, 1.0);
+        if alpha <= 0.0 {
+            continue;
+        }
+        rows += 1;
+        for x in 0..w {
+            let i = y * w + x;
+            let mid = (shifted[i - w] as f64 + shifted[i + w] as f64) * 0.5;
+            let value = shifted[i] as f64 + alpha * (mid - shifted[i] as f64);
+            vertical[i] = value.round().clamp(0.0, 255.0) as u8;
         }
     }
     report.jitter_rows = rows;
@@ -1215,13 +1279,28 @@ fn off_picture(plane: &[u8], width: usize, height: usize, x: usize, y: usize) ->
     let value = plane[y * width + x] as f64;
     let top = plane[above * width + x] as f64;
     let bottom = plane[below * width + x] as f64;
-    if above == y {
+    let isolated = if above == y {
         (value - bottom).abs() > DROPOUT_STEP
     } else if below == y {
         (value - top).abs() > DROPOUT_STEP
     } else {
-        (value - top).abs() > DROPOUT_STEP && (value - bottom).abs() > DROPOUT_STEP
+        (value - top).abs() > DROPOUT_STEP
+            && (value - bottom).abs() > DROPOUT_STEP
+            && (top - bottom).abs() <= DROPOUT_JOIN
+    };
+    if !isolated {
+        return false;
     }
+    // Reject periodic 1-px vertical textures (checkerboards, fine horizontal
+    // stripes, test charts) where the same value repeats two rows away.
+    if height >= 5 && y >= 2 && y + 2 < height {
+        let up2 = plane[(y - 2) * width + x] as f64;
+        let dn2 = plane[(y + 2) * width + x] as f64;
+        if (value - up2).abs() <= DROPOUT_STEP * 0.5 || (value - dn2).abs() <= DROPOUT_STEP * 0.5 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether the picture is continuous across a run, so the run interrupts it
@@ -1319,6 +1398,16 @@ fn conceal_dropouts(
 
 // ---------------------------------------------------------------- container
 
+/// Additional audio track carried alongside the primary soundtrack.
+#[derive(Clone, Debug)]
+pub struct AudioTrack {
+    pub name: String,
+    pub language: [u8; 3],
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub samples: Vec<f32>,
+}
+
 /// A whole capture: pictures and interleaved sound.
 #[derive(Clone, Debug)]
 pub struct Container {
@@ -1328,6 +1417,14 @@ pub struct Container {
     pub sample_rate: u32,
     pub frames: Vec<Clip>,
     pub samples: Vec<f32>,
+    /// Exact rational picture rate `(numerator, denominator)` from the source container, if known.
+    pub fps: Option<(u32, u32)>,
+    /// Label of the primary audio track.
+    pub primary_audio_name: String,
+    /// ISO 639-2 language code of the primary audio track.
+    pub primary_audio_language: [u8; 3],
+    /// Additional audio tracks preserved alongside the primary soundtrack.
+    pub extra_audio: Vec<AudioTrack>,
 }
 
 impl Container {
@@ -1339,6 +1436,10 @@ impl Container {
             sample_rate: 0,
             frames: vec![Clip::new(width, height, field_order)],
             samples: Vec::new(),
+            fps: None,
+            primary_audio_name: String::new(),
+            primary_audio_language: *b"und",
+            extra_audio: Vec::new(),
         }
     }
     pub fn sound_frames(&self) -> usize {
@@ -1406,107 +1507,101 @@ pub fn write_container(path: &Path, tape: &Container) -> R<()> {
 /// container is written at this rate.
 pub const TAPE_PICTURE_RATE: u32 = 25;
 
-/// The video containers the product reads and this path cannot write.
-///
-/// A destination naming one of these is refused rather than filled with the
-/// bytes of another container, so a file is never named for a container it
-/// does not hold.
-const UNWRITTEN_VIDEO_CONTAINERS: [&str; 12] = [
-    "mkv", "mov", "avi", "wmv", "ts", "m2ts", "vob", "ogv", "webm", "flv", "3gp", "mpg",
-];
-
 /// Write one restored capture to `path`, in the container its name asks for.
 ///
-/// The bytes always match the name. An MP4 destination holds a real MP4 whose
-/// pictures are encoded with the owned encoder and whose sound is encoded with
-/// the owned audio encoder. A destination naming a video container this path
-/// does not write is refused before anything is created, so a refused run
-/// leaves no file behind. Every other destination holds the capture container
-/// [`write_container`] writes.
+/// The bytes always match the extension. Every supported video container
+/// (`mp4`, `m4v`, `mov`, `mkv`, `webm`, `ts`, `m2ts`, `avi`, `vob`, `mpg`,
+/// `mpeg`) writes genuine container bytes with real picture rate, field order,
+/// and all preserved sound tracks. Only explicit tape capture destinations
+/// (`.bin`, `.rcv`, `.tape`, `.disctape`, or an extensionless capture path)
+/// write `DISCTAPE1`. Any unsupported extension is refused before creating a
+/// file so format spoofing never occurs.
 pub fn write_restore_output(path: &Path, tape: &Container, fps: u32) -> R<()> {
     let requested = path
         .extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if requested == "mp4" {
-        return write_video_container(path, tape, fps);
+    if let Some(format) = crate::media_pipeline::container_mux::OutputFormat::from_extension(&requested) {
+        return write_video_container(path, tape, fps, format);
     }
-    if UNWRITTEN_VIDEO_CONTAINERS.contains(&requested.as_str()) {
-        return Err(format!(
-            "A restored capture is written as a tape capture or as MP4, and {requested} was asked for"
-        ));
+    if matches!(
+        requested.as_str(),
+        "" | "bin" | "rcv" | "tape" | "disctape"
+    ) {
+        return write_container(path, tape);
     }
-    write_container(path, tape)
+    Err(format!(
+        "Unsupported restore output container .{requested}: use mp4, m4v, mov, mkv, webm, ts, m2ts, avi, vob, mpg, or a tape capture (.bin/.rcv)"
+    ))
 }
 
-/// Encode a restored capture into a real MP4.
-fn write_video_container(path: &Path, tape: &Container, fps: u32) -> R<()> {
-    use crate::media_pipeline::{
-        aac::{AacEncoder, AacPcmStream},
-        compute::ComputeTopology,
-        h264::RealH264Encoder,
-        mp4::{AudioTrackSpec, Mp4Writer},
-        types::{MediaTags, MemoryPolicy},
+/// Encode a restored capture into a real video container.
+fn write_video_container(
+    path: &Path,
+    tape: &Container,
+    fps: u32,
+    format: crate::media_pipeline::container_mux::OutputFormat,
+) -> R<()> {
+    use crate::media_pipeline::container_mux::{
+        write_container_format, MuxAudio, MuxFieldOrder, MuxFrame,
     };
     if tape.frames.is_empty() {
         return Err("The capture holds no pictures".into());
     }
-    let width = tape.frames[0].width as u32;
-    let height = tape.frames[0].height as u32;
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-    let mut encoder = RealH264Encoder::new(width as usize, height as usize, fps, 5_000);
-    let mut movie = Mp4Writer::create(
+    let width = tape.frames[0].width;
+    let height = tape.frames[0].height;
+    let (fps_num, fps_den) = tape.fps.unwrap_or((fps.max(1), 1));
+    let field_order = match tape.frames[0].field_order {
+        FieldOrder::Unknown => MuxFieldOrder::Unknown,
+        FieldOrder::Progressive => MuxFieldOrder::Progressive,
+        FieldOrder::TopFieldFirst => MuxFieldOrder::TopFieldFirst,
+        FieldOrder::BottomFieldFirst => MuxFieldOrder::BottomFieldFirst,
+    };
+    let mux_frames: Vec<MuxFrame<'_>> = tape
+        .frames
+        .iter()
+        .map(|f| MuxFrame {
+            y: &f.luma,
+            cb: &f.cb,
+            cr: &f.cr,
+        })
+        .collect();
+    let mut mux_audio: Vec<MuxAudio<'_>> = Vec::new();
+    if tape.channels > 0 && !tape.samples.is_empty() {
+        mux_audio.push(MuxAudio {
+            name: if tape.primary_audio_name.is_empty() {
+                "Sound"
+            } else {
+                &tape.primary_audio_name
+            },
+            language: tape.primary_audio_language,
+            sample_rate: if tape.sample_rate == 0 { 48_000 } else { tape.sample_rate },
+            channels: tape.channels,
+            samples: &tape.samples,
+        });
+    }
+    for extra in &tape.extra_audio {
+        if extra.channels > 0 && !extra.samples.is_empty() {
+            mux_audio.push(MuxAudio {
+                name: if extra.name.is_empty() { "Sound" } else { &extra.name },
+                language: extra.language,
+                sample_rate: if extra.sample_rate == 0 { 48_000 } else { extra.sample_rate },
+                channels: extra.channels,
+                samples: &extra.samples,
+            });
+        }
+    }
+    write_container_format(
         path,
+        format,
         width,
         height,
-        fps.max(1),
-        &MediaTags::default(),
-        &[],
-    )?;
-    movie.set_video_config(encoder.avcc_record());
-    for (index, frame) in tape.frames.iter().enumerate() {
-        let pts = (index as u64 * 1_000_000) / u64::from(fps.max(1));
-        let (picture, _) =
-            encoder.encode_yuv420p(&topology, &frame.luma, &frame.cb, &frame.cr, pts, index == 0);
-        movie.write_video_sample(&picture.avcc_sample, picture.keyframe)?;
-    }
-    for (picture, _) in encoder.flush_pictures(&topology) {
-        movie.write_video_sample(&picture.avcc_sample, picture.keyframe)?;
-    }
-    if tape.channels > 0 && !tape.samples.is_empty() {
-        let rate = if tape.sample_rate == 0 { 48_000 } else { tape.sample_rate };
-        let channels = tape.channels as u16;
-        let sound = AacEncoder::new(rate, channels, 192);
-        let track = movie.add_audio(AudioTrackSpec::aac(
-            "sound",
-            *b"und",
-            rate,
-            channels,
-            sound.audio_specific_config(),
-        ));
-        let mut stream = AacPcmStream::new(sound);
-        for chunk in tape.samples.chunks(tape.channels * 4_096) {
-            for coded in stream.push(&interleave(chunk)) {
-                movie.set_audio_frame_samples(track, coded.samples_per_channel as u32);
-                movie.write_audio_sample(track, &coded.data)?;
-            }
-        }
-        for coded in stream.finish() {
-            movie.set_audio_frame_samples(track, coded.samples_per_channel as u32);
-            movie.write_audio_sample(track, &coded.data)?;
-        }
-    }
-    movie.finish()?;
-    Ok(())
-}
-
-/// Widen the f32 samples of a capture into the signed 16 bit form the audio
-/// encoder takes, keeping every channel of one frame together.
-fn interleave(samples: &[f32]) -> Vec<i16> {
-    samples
-        .iter()
-        .map(|sample| (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
-        .collect()
+        fps_num,
+        fps_den,
+        field_order,
+        &mux_frames,
+        &mux_audio,
+    )
 }
 
 fn take_u32(bytes: &[u8], at: &mut usize) -> R<u32> {
@@ -1593,6 +1688,10 @@ pub fn read_container(path: &Path) -> R<Container> {
         sample_rate: rate,
         frames,
         samples,
+        fps: None,
+        primary_audio_name: String::new(),
+        primary_audio_language: *b"und",
+        extra_audio: Vec::new(),
     })
 }
 
@@ -2190,15 +2289,17 @@ pub fn restore(
         stabilize(frame, &settings.picture, &mut stabilization);
         // The dropouts the tape left are concealed before anything averages
         // them, so no stage can smear a lost line into the pictures around it.
-        let dropouts = find_dropouts(&frame.luma, w, h);
-        if !dropouts.is_empty() {
-            conceal_dropouts(
-                &mut frame.luma,
-                w,
-                h,
-                &dropouts,
-                previous_luma.as_deref(),
-            );
+        if settings.tbc.dropouts {
+            let dropouts = find_dropouts(&frame.luma, w, h);
+            if !dropouts.is_empty() {
+                conceal_dropouts(
+                    &mut frame.luma,
+                    w,
+                    h,
+                    &dropouts,
+                    previous_luma.as_deref(),
+                );
+            }
         }
         previous_luma = Some(frame.luma.clone());
         if settings.picture.luma_denoise > 0.0 {
@@ -2219,7 +2320,7 @@ pub fn restore(
             temporal.apply(&frame.luma, settings.picture.temporal_denoise, &mut plane);
             frame.luma = plane;
         }
-        if settings.picture.chroma_alignment {
+        if settings.picture.chroma_alignment && report.field_order != FieldOrder::Progressive {
             let mut cb = vec![0u8; cw * ch];
             align_chroma(&frame.cb, cw, ch, &mut cb);
             frame.cb = cb;
@@ -2272,27 +2373,83 @@ pub fn restore_tape(
         report.after.clicks = after.clicks;
         report.after.peak = after.peak;
     }
+    for extra in &mut tape.extra_audio {
+        if extra.channels > 0 && !extra.samples.is_empty() {
+            let _ = clean_sound(
+                &mut extra.samples,
+                extra.sample_rate,
+                extra.channels,
+                &settings.sound,
+                settings.workers,
+            )?;
+        }
+    }
     Ok(report)
 }
 
 // ---------------------------------------------------------------- time-base configuration
+
+fn validate_tbc_settings(settings: &vhs_tbc::Settings) -> R<()> {
+    if !settings.jitter_limit.is_finite() || settings.jitter_limit < 0.0 {
+        return Err(format!(
+            "jitter_limit must be a non-negative finite number, got {}",
+            settings.jitter_limit
+        ));
+    }
+    if !settings.jitter_strength.is_finite()
+        || settings.jitter_strength < 0.0
+        || settings.jitter_strength > 1.0
+    {
+        return Err(format!(
+            "jitter_strength must be between 0 and 1, got {}",
+            settings.jitter_strength
+        ));
+    }
+    if !settings.jitter_confidence.is_finite() || settings.jitter_confidence < 0.0 {
+        return Err(format!(
+            "jitter_confidence must be a non-negative finite number, got {}",
+            settings.jitter_confidence
+        ));
+    }
+    if !settings.dropout_threshold.is_finite() || settings.dropout_threshold < 0.0 {
+        return Err(format!(
+            "dropout_threshold must be a non-negative finite number, got {}",
+            settings.dropout_threshold
+        ));
+    }
+    if !settings.temporal_motion_limit.is_finite() || settings.temporal_motion_limit < 0.0 {
+        return Err(format!(
+            "temporal_motion_limit must be a non-negative finite number, got {}",
+            settings.temporal_motion_limit
+        ));
+    }
+    Ok(())
+}
 
 /// The time-base correction settings of one pass, resolved through the
 /// runtime configuration chain: command line, environment, configuration file
 /// and the built-in default, in that order. Every knob is a runtime setting
 /// and no knob carries a ceiling the program invented.
 pub fn tbc_settings(extra: &overrides::ExtraSettings) -> R<vhs_tbc::Settings> {
+    // Fail explicitly when studio.json is unreadable, malformed, or carries
+    // invalid TBC entries instead of silently falling back to defaults.
+    let _ = overrides::load_studio_overrides()?;
     fn number(text: &str, knob: &str) -> R<f64> {
-        text.trim()
+        let v: f64 = text
+            .trim()
             .parse()
-            .map_err(|_| format!("{knob} needs a number, got {text:?}"))
+            .map_err(|_| format!("{knob} needs a number, got {text:?}"))?;
+        if !v.is_finite() {
+            return Err(format!("{knob} needs a finite number, got {text:?}"));
+        }
+        Ok(v)
     }
     fn count(text: &str, knob: &str) -> R<usize> {
         text.trim()
             .parse()
             .map_err(|_| format!("{knob} needs a whole number, got {text:?}"))
     }
-    Ok(vhs_tbc::Settings {
+    let resolved = vhs_tbc::Settings {
         workers: count(&overrides::resolve_tbc_workers(extra).value, "--tbc-workers")?,
         jitter_limit: number(
             &overrides::resolve_tbc_jitter_limit(extra).value,
@@ -2332,13 +2489,50 @@ pub fn tbc_settings(extra: &overrides::ExtraSettings) -> R<vhs_tbc::Settings> {
             "--tbc-temporal-motion-limit",
         )?,
         crosstalk: overrides::resolve_tbc_crosstalk(extra).value,
-    })
+    };
+    validate_tbc_settings(&resolved)?;
+    Ok(resolved)
+}
+
+const KNOWN_RPC_KEYS: &[&str] = &[
+    "source",
+    "output",
+    "field_order",
+    "deinterlace",
+    "workers",
+    "jitter_limit",
+    "jitter_strength",
+    "jitter_confidence",
+    "chroma_align",
+    "chroma_delay_limit",
+    "head_switch",
+    "head_switch_inpaint",
+    "head_switch_max_lines",
+    "dropouts",
+    "dropout_threshold",
+    "dropout_max_run",
+    "temporal_reference",
+    "temporal_motion_limit",
+    "crosstalk",
+];
+
+fn reject_unknown_rpc_keys(input: &Value) -> R<()> {
+    let map = input
+        .as_object()
+        .ok_or("The vhs_tbc operation input must be a JSON object")?;
+    for key in map.keys() {
+        if !KNOWN_RPC_KEYS.contains(&key.as_str()) {
+            return Err(format!("Unknown vhs_tbc parameter {key:?}"));
+        }
+    }
+    Ok(())
 }
 
 /// The time-base correction settings one operation request carries. Every
 /// knob the request names replaces the resolved default; the knobs it omits
 /// keep the value the configuration chain resolved.
 pub fn tbc_settings_from_json(input: &Value) -> R<vhs_tbc::Settings> {
+    reject_unknown_rpc_keys(input)?;
     fn switch(input: &Value, field: &str, current: bool) -> R<bool> {
         match input.get(field) {
             None | Some(Value::Null) => Ok(current),
@@ -2354,7 +2548,8 @@ pub fn tbc_settings_from_json(input: &Value) -> R<vhs_tbc::Settings> {
             None | Some(Value::Null) => Ok(current),
             Some(Value::Number(value)) => value
                 .as_f64()
-                .ok_or_else(|| format!("the {field} time-base setting must be a number")),
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("the {field} time-base setting must be a finite number")),
             Some(other) => Err(format!(
                 "the {field} time-base setting must be a number, got {other}"
             )),
@@ -2376,7 +2571,7 @@ pub fn tbc_settings_from_json(input: &Value) -> R<vhs_tbc::Settings> {
     }
     let extra = overrides::load_extra_settings();
     let base = tbc_settings(&extra)?;
-    Ok(vhs_tbc::Settings {
+    let resolved = vhs_tbc::Settings {
         workers: count(input, "workers", base.workers)?,
         jitter_limit: number(input, "jitter_limit", base.jitter_limit)?,
         jitter_strength: number(input, "jitter_strength", base.jitter_strength)?,
@@ -2392,7 +2587,9 @@ pub fn tbc_settings_from_json(input: &Value) -> R<vhs_tbc::Settings> {
         temporal_reference: switch(input, "temporal_reference", base.temporal_reference)?,
         temporal_motion_limit: number(input, "temporal_motion_limit", base.temporal_motion_limit)?,
         crosstalk: switch(input, "crosstalk", base.crosstalk)?,
-    })
+    };
+    validate_tbc_settings(&resolved)?;
+    Ok(resolved)
 }
 
 /// Run one restoration pass as a served or command line operation. The input
@@ -2401,6 +2598,7 @@ pub fn tbc_settings_from_json(input: &Value) -> R<vhs_tbc::Settings> {
 /// the runtime configuration chain. The returned value is the JSON report of
 /// the whole pass, time-base correction included.
 pub fn operation(input: &Value) -> R<Value> {
+    reject_unknown_rpc_keys(input)?;
     let source = input
         .get("source")
         .and_then(Value::as_str)
@@ -2414,6 +2612,11 @@ pub fn operation(input: &Value) -> R<Value> {
         Some(value) => FieldOrder::parse(value.as_str().ok_or("field_order must be text")?)?,
     };
     let mut settings = Settings::default();
+    if let Some(deint) = input.get("deinterlace").filter(|v| !v.is_null()) {
+        settings.picture.deinterlace = DeinterlaceMode::parse(
+            deint.as_str().ok_or("deinterlace must be text")?,
+        )?;
+    }
     settings.tbc = tbc_settings_from_json(input)?;
     let mut tape = load(source, None, order)?;
     let report = restore_tape(&mut tape, &settings, None)?;
@@ -2497,9 +2700,36 @@ fn option(args: &[String], index: &mut usize, name: &str) -> R<String> {
 }
 
 fn number(args: &[String], index: &mut usize, name: &str) -> R<f64> {
-    option(args, index, name)?
+    let v: f64 = option(args, index, name)?
         .parse()
-        .map_err(|_| format!("{name} needs a number"))
+        .map_err(|_| format!("{name} needs a number"))?;
+    if !v.is_finite() {
+        return Err(format!("{name} needs a finite number"));
+    }
+    Ok(v)
+}
+
+fn non_negative_count(args: &[String], index: &mut usize, name: &str) -> R<usize> {
+    let raw = option(args, index, name)?;
+    raw.trim()
+        .parse::<usize>()
+        .map_err(|_| format!("{name} needs a non-negative whole number, got {raw:?}"))
+}
+
+fn non_negative_number(args: &[String], index: &mut usize, name: &str) -> R<f64> {
+    let v = number(args, index, name)?;
+    if v < 0.0 {
+        return Err(format!("{name} must be non-negative, got {v}"));
+    }
+    Ok(v)
+}
+
+fn unit_number(args: &[String], index: &mut usize, name: &str) -> R<f64> {
+    let v = number(args, index, name)?;
+    if !(0.0..=1.0).contains(&v) {
+        return Err(format!("{name} must be between 0 and 1, got {v}"));
+    }
+    Ok(v)
 }
 
 /// Read an on|off switch value from the command line into the canonical
@@ -2525,10 +2755,17 @@ pub fn load(path: &str, size: Option<(usize, usize)>, order: FieldOrder) -> R<Co
     if bytes.starts_with(&CONTAINER_MAGIC) {
         return read_container(file);
     }
-    if matches!(
-        crate::media_pipeline::source::detect(file),
-        Ok(crate::media_pipeline::source::SourceKind::Mp4)
-    ) {
+    let detected = crate::media_pipeline::source::detect(file);
+    let is_media = matches!(
+        detected,
+        Ok(crate::media_pipeline::source::SourceKind::Mp4
+            | crate::media_pipeline::source::SourceKind::Matroska
+            | crate::media_pipeline::source::SourceKind::Avi
+            | crate::media_pipeline::source::SourceKind::TransportStream
+            | crate::media_pipeline::source::SourceKind::ProgramStream
+            | crate::media_pipeline::source::SourceKind::Mpeg2Elementary)
+    ) || crate::media_pipeline::mp4::read_tracks(file).is_ok();
+    if is_media {
         return read_video(file, order);
     }
     let (w, h) = size.ok_or_else(|| {
@@ -2559,45 +2796,83 @@ pub fn load(path: &str, size: Option<(usize, usize)>, order: FieldOrder) -> R<Co
         sample_rate: 0,
         frames,
         samples: Vec::new(),
+        fps: None,
+        primary_audio_name: String::new(),
+        primary_audio_language: *b"und",
+        extra_audio: Vec::new(),
     })
 }
 
-/// Read the pictures a real video file holds as a capture.
-///
-/// The file is decoded with the owned decoder, so no outside program reads it.
-/// A file that holds no picture track, or whose pictures cannot be decoded, is
-/// reported rather than counted.
+/// Read the pictures, sound tracks, picture rate, and field order a real video
+/// file holds as a capture.
 fn read_video(file: &Path, order: FieldOrder) -> R<Container> {
-    let track = crate::media_pipeline::analysis::decode_video(file)?;
-    if track.frames.is_empty() {
+    use crate::media_pipeline::container_mux::{read_media_file, MuxFieldOrder};
+    let media = read_media_file(file)?;
+    if media.frames.is_empty() {
         return Err(format!("{} holds no pictures", file.display()));
     }
-    let width = track.frames[0].width;
-    let height = track.frames[0].height;
+    let width = media.width;
+    let height = media.height;
     if width % 2 != 0 || height % 2 != 0 || width < 2 || height < 2 {
         return Err("Tape pictures use even 4:2:0 geometry".into());
     }
-    let mut frames = Vec::with_capacity(track.frames.len());
-    for picture in &track.frames {
+    let effective_order = if order != FieldOrder::Unknown {
+        order
+    } else {
+        match media.field_order {
+            MuxFieldOrder::Unknown => FieldOrder::Unknown,
+            MuxFieldOrder::Progressive => FieldOrder::Progressive,
+            MuxFieldOrder::TopFieldFirst => FieldOrder::TopFieldFirst,
+            MuxFieldOrder::BottomFieldFirst => FieldOrder::BottomFieldFirst,
+        }
+    };
+    let mut frames = Vec::with_capacity(media.frames.len());
+    for picture in media.frames {
         if picture.width != width || picture.height != height {
             return Err("Every picture of a file shares one geometry".into());
         }
         frames.push(Clip {
             width,
             height,
-            luma: picture.y.clone(),
-            cb: picture.u.clone(),
-            cr: picture.v.clone(),
-            field_order: order,
+            luma: picture.y,
+            cb: picture.u,
+            cr: picture.v,
+            field_order: effective_order,
         });
     }
+    let mut audio_iter = media.audio_tracks.into_iter();
+    let (channels, sample_rate, samples, primary_audio_name, primary_audio_language) =
+        if let Some(first) = audio_iter.next() {
+            (
+                first.channels,
+                first.sample_rate,
+                first.samples,
+                first.name,
+                first.language,
+            )
+        } else {
+            (0, 0, Vec::new(), String::new(), *b"und")
+        };
+    let extra_audio: Vec<AudioTrack> = audio_iter
+        .map(|t| AudioTrack {
+            name: t.name,
+            language: t.language,
+            sample_rate: t.sample_rate,
+            channels: t.channels,
+            samples: t.samples,
+        })
+        .collect();
     Ok(Container {
         width,
         height,
-        channels: 0,
-        sample_rate: 0,
+        channels,
+        sample_rate,
         frames,
-        samples: Vec::new(),
+        samples,
+        fps: Some(media.fps),
+        primary_audio_name,
+        primary_audio_language,
+        extra_audio,
     })
 }
 
@@ -2640,17 +2915,17 @@ pub fn run(args: &[String]) -> R<String> {
             "--deinterlace" => settings.picture.deinterlace =
                 DeinterlaceMode::parse(&option(args, &mut index, "--deinterlace")?)?,
             "--motion" => settings.picture.motion_threshold =
-                number(args, &mut index, "--motion")?,
-            "--luma" => settings.picture.luma_denoise = number(args, &mut index, "--luma")?,
+                non_negative_number(args, &mut index, "--motion")?,
+            "--luma" => settings.picture.luma_denoise = unit_number(args, &mut index, "--luma")?,
             "--chroma" => settings.picture.chroma_denoise =
-                number(args, &mut index, "--chroma")?,
+                unit_number(args, &mut index, "--chroma")?,
             "--temporal" => {
-                settings.picture.temporal_denoise = number(args, &mut index, "--temporal")?
+                settings.picture.temporal_denoise = unit_number(args, &mut index, "--temporal")?
             }
-            "--tracking" => settings.picture.tracking = number(args, &mut index, "--tracking")?,
+            "--tracking" => settings.picture.tracking = unit_number(args, &mut index, "--tracking")?,
             "--jitter-limit" => {
                 settings.picture.jitter_limit =
-                    number(args, &mut index, "--jitter-limit")?.round() as usize
+                    non_negative_count(args, &mut index, "--jitter-limit")?
             }
             "--head-switch" => {
                 settings.picture.head_switch =
@@ -2664,17 +2939,21 @@ pub fn run(args: &[String]) -> R<String> {
                     "auto" => settings.sound.hum = true,
                     other => {
                         settings.sound.hum = true;
-                        settings.sound.hum_frequency = other
+                        let freq: f64 = other
                             .parse()
                             .map_err(|_| format!("--hum needs auto, off or a frequency, got {other}"))?;
+                        if !freq.is_finite() || freq < 0.0 {
+                            return Err(format!("--hum frequency must be non-negative, got {other}"));
+                        }
+                        settings.sound.hum_frequency = freq;
                     }
                 }
             }
             "--hum-harmonics" => {
                 settings.sound.hum_harmonics =
-                    number(args, &mut index, "--hum-harmonics")?.round() as usize
+                    non_negative_count(args, &mut index, "--hum-harmonics")?
             }
-            "--hiss" => settings.sound.hiss = number(args, &mut index, "--hiss")?,
+            "--hiss" => settings.sound.hiss = unit_number(args, &mut index, "--hiss")?,
             "--clicks" => {
                 let value = option(args, &mut index, "--clicks")?;
                 settings.sound.clicks = match value.to_ascii_lowercase().as_str() {
@@ -2685,7 +2964,7 @@ pub fn run(args: &[String]) -> R<String> {
             }
             "--click-threshold" => {
                 settings.sound.click_threshold =
-                    number(args, &mut index, "--click-threshold")?
+                    non_negative_number(args, &mut index, "--click-threshold")?
             }
             "--dc" => {
                 let value = option(args, &mut index, "--dc")?;
@@ -2695,7 +2974,7 @@ pub fn run(args: &[String]) -> R<String> {
                     other => return Err(format!("--dc needs on or off, got {other}")),
                 };
             }
-            "--workers" => settings.workers = number(args, &mut index, "--workers")?.round() as usize,
+            "--workers" => settings.workers = non_negative_count(args, &mut index, "--workers")?,
             "--size" => {
                 let value = option(args, &mut index, "--size")?;
                 let (w, h) = value
