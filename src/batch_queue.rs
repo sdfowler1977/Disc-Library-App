@@ -700,8 +700,7 @@ fn parse_item(row: &Value) -> R<Item> {
     })
 }
 
-fn empty_queue(path: PathBuf, policy: Policy) -> BatchQueue {
-    let budget_policy = crate::memory_budget::shared_policy();
+fn empty_queue(path: PathBuf, policy: Policy, budget_policy: BudgetPolicy) -> BatchQueue {
     let base_mode = budget_policy.mode;
     BatchQueue {
         path,
@@ -716,11 +715,10 @@ fn empty_queue(path: PathBuf, policy: Policy) -> BatchQueue {
     }
 }
 
-fn from_checkpoint(text: &str, policy: Policy) -> R<BatchQueue> {
+fn from_checkpoint(text: &str, policy: Policy, budget_policy: BudgetPolicy) -> R<BatchQueue> {
     let v: Value = serde_json::from_str(text)
         .map_err(|e| format!("Checkpoint is not valid JSON: {e}"))?;
     let obj = v.as_object().ok_or("Checkpoint is not an object")?;
-    let budget_policy = crate::memory_budget::shared_policy();
     let base_mode = budget_policy.mode;
     let mut queue = BatchQueue {
         path: PathBuf::new(),
@@ -790,7 +788,7 @@ impl BatchQueue {
     }
 
     fn open_inner(path: &Path, policy: Policy, quarantine: bool) -> R<(Self, Option<String>)> {
-        crate::engine_cli::sync_memory_budget_settings()?;
+        let budget_policy = crate::engine_cli::effective_memory_budget_policy()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).msg()?;
         }
@@ -801,9 +799,9 @@ impl BatchQueue {
             Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
         };
         if text.trim().is_empty() {
-            return Ok((empty_queue(path.to_path_buf(), policy), None));
+            return Ok((empty_queue(path.to_path_buf(), policy, budget_policy), None));
         }
-        let mut queue = match from_checkpoint(&text, policy.clone()) {
+        let mut queue = match from_checkpoint(&text, policy.clone(), budget_policy) {
             Ok(queue) => queue,
             Err(e) => {
                 if !quarantine {
@@ -811,7 +809,7 @@ impl BatchQueue {
                 }
                 let moved = quarantine_file(path)?;
                 return Ok((
-                    empty_queue(path.to_path_buf(), policy),
+                    empty_queue(path.to_path_buf(), policy, budget_policy),
                     Some(format!("Quarantined {}: {e}", moved.display())),
                 ));
             }
@@ -1508,10 +1506,18 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct Scratch(PathBuf);
+    struct Scratch(PathBuf, Option<std::sync::RwLockReadGuard<'static, ()>>);
 
     impl Scratch {
         fn new(label: &str) -> Self {
+            Self::build(label, Some(crate::overrides::test_env_read_lock()))
+        }
+
+        fn new_unlocked(label: &str) -> Self {
+            Self::build(label, None)
+        }
+
+        fn build(label: &str, env_read: Option<std::sync::RwLockReadGuard<'static, ()>>) -> Self {
             static SEQ: AtomicUsize = AtomicUsize::new(0);
             let seq = SEQ.fetch_add(1, Ordering::SeqCst);
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1519,8 +1525,9 @@ mod tests {
                 .join("batch-queue-scratch")
                 .join(format!("{label}-{}-{seq}-{}", std::process::id(), now_ms()));
             fs::create_dir_all(&path).unwrap();
-            Scratch(path)
+            Scratch(path, env_read)
         }
+
         fn file(&self, name: &str) -> PathBuf {
             self.0.join(name)
         }
@@ -1538,6 +1545,12 @@ mod tests {
 
     fn fresh(label: &str) -> (Scratch, PathBuf) {
         let scratch = Scratch::new(label);
+        let path = scratch.file(CHECKPOINT_FILE);
+        (scratch, path)
+    }
+
+    fn fresh_unlocked(label: &str) -> (Scratch, PathBuf) {
+        let scratch = Scratch::new_unlocked(label);
         let path = scratch.file(CHECKPOINT_FILE);
         (scratch, path)
     }
@@ -2235,15 +2248,17 @@ mod tests {
         }
         let _restore = Restore(saved_config);
 
-        // A saved ceiling of 1024 bytes governs a newly opened batch queue.
+        // A saved ceiling of 1024 bytes governs a newly opened batch queue
+        // without poisoning the process-wide shared memory budget.
         fs::write(
             data.path.join("studio.json"),
             r#"{"overrides":{"memory_budget.ceiling_bytes":1024}}"#,
         )
         .unwrap();
-        let (_scratch, path) = fresh("shared-ceiling");
+        let (_scratch, path) = fresh_unlocked("shared-ceiling");
         let mut queue = BatchQueue::open(&path).unwrap();
         assert_eq!(queue.budget_state().ceiling_bytes, 1024);
+        assert_eq!(crate::memory_budget::shared_config(), saved_config);
         let big = queue.enqueue("Big", Origin::file("/media/big.mkv")).unwrap();
         queue.set_resident_bytes(&big.id, 4096).unwrap();
         match queue.next(at(1_000)) {
@@ -2258,7 +2273,7 @@ mod tests {
 
         // Clear the saved ceiling and test per-job Standard vs Performance (R16).
         fs::write(data.path.join("studio.json"), r#"{"overrides":{}}"#).unwrap();
-        let (_scratch2, path2) = fresh("per-job-mode");
+        let (_scratch2, path2) = fresh_unlocked("per-job-mode");
         let mut queue = BatchQueue::open(&path2).unwrap();
         let gib = 1u64 << 30;
         queue.set_capacity(MemoryCapacity::new(32 * gib, 24 * gib, 0, 0, false));

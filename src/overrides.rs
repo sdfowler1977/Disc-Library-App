@@ -1469,14 +1469,22 @@ pub fn resolve_capture_auto_record(extra: &ExtraSettings) -> Resolved<bool> {
     )
 }
 
-/// Environment variables and the CLI override store are process-wide; every test that
-/// reads or changes them holds this lock.
+/// Environment variables and the CLI override store are process-wide; tests
+/// that mutate them hold an exclusive write guard via `test_env_lock()`, while
+/// tests that only read environment-backed settings hold a concurrent read
+/// guard via `test_env_read_lock()` so parallel readers never race with
+/// temporary `TestDataDir` / env overrides.
 #[cfg(test)]
-pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static TEST_ENV_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 #[cfg(test)]
-pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
-    TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+pub(crate) fn test_env_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
+    TEST_ENV_LOCK.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn test_env_read_lock() -> std::sync::RwLockReadGuard<'static, ()> {
+    TEST_ENV_LOCK.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Point DISC_LIBRARY_DATA at a fresh temporary folder for one test and restore it afterwards.
@@ -1515,10 +1523,16 @@ impl Drop for TestDataDir {
 
 #[cfg(test)]
 mod tests {
-    fn env_read_lock() -> std::sync::MutexGuard<'static, ()> {
+    fn env_read_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
         super::test_env_lock()
     }
     use super::*;
+
+    #[test]
+    fn env_read_guards_allow_concurrent_readers() {
+        let _first = super::test_env_read_lock();
+        let _second = super::test_env_read_lock();
+    }
 
     #[test]
     fn accelerator_save_keeps_short_existing_settings() {
@@ -2050,7 +2064,7 @@ mod tests {
 
     #[test]
     fn alias_pairs_resolve_the_same_way() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = TEST_ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
         let _env = EnvGuard::clear(ALIAS_ENV);
         let extra = ExtraSettings::default();
         for (neutral, legacy, which) in [
@@ -2084,7 +2098,7 @@ mod tests {
 
     #[test]
     fn neutral_name_beats_legacy_name_when_both_are_set() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = TEST_ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
         let _env = EnvGuard::clear(ALIAS_ENV);
         let extra = ExtraSettings::default();
         env::set_var("DISC_PLANNER", "neutral-runner");

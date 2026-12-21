@@ -780,6 +780,7 @@ pub fn verify_delivery(a: &[String]) -> R<String> {
             "action": row.action,
             "note": row.note,
         })).collect::<Vec<_>>(),
+        "receipts": surface.receipts().len(),
         "recovery_outcomes": surface.recoveries().len(),
         "geometry": {
             "row_height_dip": geometry.row_height_dip,
@@ -1133,13 +1134,34 @@ fn validate_strict_operation_fields(
     Ok(())
 }
 
-/// Applies the saved and environment memory budget preferences to the
-/// running budget when they changed since the last apply. Unchanged
-/// preferences are not re-applied, so a mode configured through the served
-/// operation stays in force until the saved settings themselves change.
-pub(crate) fn sync_memory_budget_settings() -> R<()> {
+static LAST_MEMORY_BUDGET_SYNC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+struct ParsedMemoryBudgetSettings {
+    entries_sig: String,
+    signature: String,
+    mode: Option<crate::memory_budget::ResourceMode>,
+    ceiling: Option<crate::memory_budget::Ceiling>,
+    reserve: Option<u64>,
+}
+
+impl ParsedMemoryBudgetSettings {
+    fn to_config(&self) -> crate::memory_budget::BudgetConfig {
+        let mut config = crate::memory_budget::BudgetConfig::default();
+        if let Some(mode) = self.mode {
+            config.mode = mode;
+        }
+        if let Some(ceiling) = self.ceiling {
+            config.ceiling = ceiling;
+        }
+        if let Some(reserve) = self.reserve {
+            config.reserve = Some(reserve);
+        }
+        config
+    }
+}
+
+fn read_memory_budget_settings() -> R<ParsedMemoryBudgetSettings> {
     use crate::settings_registry::{parse_text_value, Origin};
-    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let settings = runtime_settings()?;
     let mut entries_sig = String::new();
     let mut mode = None;
@@ -1213,29 +1235,59 @@ pub(crate) fn sync_memory_budget_settings() -> R<()> {
         }
     }
     let signature = format!("{};{entries_sig}", crate::queue::home().display());
-    let mut last = LAST
+    Ok(ParsedMemoryBudgetSettings {
+        entries_sig,
+        signature,
+        mode,
+        ceiling,
+        reserve,
+    })
+}
+
+/// Applies the saved and environment memory budget preferences to the
+/// running budget when they changed since the last apply. Unchanged
+/// preferences are not re-applied, so a mode configured through the served
+/// operation stays in force until the saved settings themselves change.
+pub(crate) fn sync_memory_budget_settings() -> R<()> {
+    let parsed = read_memory_budget_settings()?;
+    let mut last = LAST_MEMORY_BUDGET_SYNC
         .lock()
         .map_err(|_| "The memory budget settings lock is poisoned".to_owned())?;
-    if last.as_deref() == Some(signature.as_str()) {
+    if last.as_deref() == Some(parsed.signature.as_str()) {
         return Ok(());
     }
     let first_call = last.is_none();
-    *last = Some(signature);
-    if first_call && entries_sig.is_empty() {
+    *last = Some(parsed.signature.clone());
+    if first_call && parsed.entries_sig.is_empty() {
         return Ok(());
     }
-    let mut config = crate::memory_budget::BudgetConfig::default();
-    if let Some(mode) = mode {
-        config.mode = mode;
-    }
-    if let Some(ceiling) = ceiling {
-        config.ceiling = ceiling;
-    }
-    if let Some(reserve) = reserve {
-        config.reserve = Some(reserve);
-    }
-    crate::memory_budget::apply_shared_config(config);
+    crate::memory_budget::apply_shared_config(parsed.to_config());
     Ok(())
+}
+
+/// Resolves the effective memory budget policy for a single consumer (such as
+/// a `BatchQueue` instance) without mutating the process-wide shared budget.
+///
+/// Honors `DISC_LIBRARY_MEMORY_BUDGET_*` environment variables and saved
+/// `studio.json` overrides, while keeping any live in-process overrides
+/// configured through `memory_budget` RPC/operations when the saved settings
+/// have not changed since the last sync.
+pub(crate) fn effective_memory_budget_policy() -> R<crate::memory_budget::BudgetPolicy> {
+    let parsed = read_memory_budget_settings()?;
+    let use_shared = {
+        let last = LAST_MEMORY_BUDGET_SYNC
+            .lock()
+            .map_err(|_| "The memory budget settings lock is poisoned".to_owned())?;
+        match last.as_deref() {
+            Some(previous) => previous == parsed.signature.as_str(),
+            None => parsed.entries_sig.is_empty(),
+        }
+    };
+    if use_shared {
+        Ok(crate::memory_budget::shared_policy())
+    } else {
+        Ok(parsed.to_config().to_policy(crate::memory_budget::measure()))
+    }
 }
 
 /// The memory budget operation: report the budget in force, configure the
@@ -3153,6 +3205,7 @@ mod tests {
 
     #[test]
     fn the_verify_delivery_command_delivers_and_proves_the_copy() {
+        let _env_read = crate::overrides::test_env_read_lock();
         let dir = scratch("verify-delivery");
         let bytes: Vec<u8> = (0..5_000u32).map(|i| (i % 251) as u8).collect();
         let source = dir.join("clip.bin");
@@ -3443,6 +3496,7 @@ mod tests {
 
     #[test]
     fn the_batch_queue_status_command_reads_an_empty_checkpoint() {
+        let _env_read = crate::overrides::test_env_read_lock();
         let dir = scratch("batch-queue-status");
         let checkpoint = dir.join("queue.json");
 
@@ -3465,6 +3519,7 @@ mod tests {
 
     #[test]
     fn the_batch_queue_status_command_reports_enqueued_items() {
+        let _env_read = crate::overrides::test_env_read_lock();
         let dir = scratch("batch-queue-status-items");
         let checkpoint = dir.join("queue.json");
         let mut queue = BatchQueue::open(&checkpoint).expect("the queue opens");

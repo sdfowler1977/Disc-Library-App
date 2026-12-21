@@ -3004,7 +3004,7 @@ impl Studio {
                                 "stop_record" => self.capture_stop()?,
                                 "start_stream" => self.stream_start(None)?,
                                 "stop_stream" => self.stream_stop()?,
-                                "save_replay" => self.replay_save(30, None, None, None, None)?,
+                                "save_replay" => self.replay_save(30, None, None, None, None, None)?,
                                 "studio_transition" => {
                                     let active = self.lock().scenes.active;
                                     let count = self.lock().scenes.scenes.len().max(1);

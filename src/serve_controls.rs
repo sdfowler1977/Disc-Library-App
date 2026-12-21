@@ -965,7 +965,7 @@ mod tests {
     /// every test in the process, so the test holds the environment lock for
     /// its whole body and the folder guard restores it afterwards.
     fn isolated(tag: &str) -> (
-        std::sync::MutexGuard<'static, ()>,
+        std::sync::RwLockWriteGuard<'static, ()>,
         crate::overrides::TestDataDir,
     ) {
         let lock = crate::overrides::test_env_lock();

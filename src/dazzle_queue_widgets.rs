@@ -731,6 +731,7 @@ mod tests {
     /// A scratch queue under the shared scratch root, keyed by the process and
     /// the test name so concurrent runs never share a checkpoint.
     fn scratch_queue(name: &str) -> BatchQueue {
+        let _env_read = crate::overrides::test_env_read_lock();
         let root = std::env::temp_dir().join(format!(
             "disc-queue-widgets-{}-{name}",
             std::process::id()
