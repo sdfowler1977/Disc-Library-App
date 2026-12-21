@@ -4,6 +4,7 @@ pub mod transport_srt;
 pub mod hotkey_macros;
 pub mod settings_registry;
 pub mod denoise_grain;
+pub mod delivery_presets;
 pub mod streaming_outputs;
 pub mod dazzle_capture_studio_widgets;
 pub mod dazzle_hdr_replay_widgets;

@@ -1129,6 +1129,27 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "delivery_presets" => {
+            let action = match fields.get("action") {
+                None => "list",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The delivery preset action must be text")?,
+            };
+            let mut allowed: Vec<&str> = vec!["action", "catalog", "overrides"];
+            match action {
+                "list" | "catalog" | "export" => {}
+                "plan" => allowed.extend(["preset", "duration_seconds"]),
+                "add" | "replace" => allowed.push("preset"),
+                "import" => allowed.push("file"),
+                other => return Err(format!("Unknown delivery preset action {other}")),
+            }
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown delivery_presets field {key:?}"));
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -4071,6 +4092,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+            | "delivery_presets"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4265,7 +4287,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if matches!(name, "network_delivery" | "memory_budget") {
+    if matches!(name, "network_delivery" | "memory_budget" | "delivery_presets") {
         validate_strict_operation_fields(name, &explicit)?;
     }
     let delivery_action = if name == "network_delivery" {
@@ -4295,11 +4317,13 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         let saved_map =
             operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
-        if matches!(name, "network_delivery" | "memory_budget") {
+        if matches!(name, "network_delivery" | "memory_budget" | "delivery_presets") {
             let allowed_saved: &[&str] = if name == "network_delivery" {
                 &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
-            } else {
+            } else if name == "memory_budget" {
                 &["mode", "ceiling_bytes", "reserve_bytes"]
+            } else {
+                &["overrides", "catalog", "duration_seconds"]
             };
             for key in saved_map.keys() {
                 if !allowed_saved.contains(&key.as_str()) {
@@ -4318,6 +4342,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "delivery_presets" => Some("delivery_presets."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -4391,6 +4416,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "network_delivery" => network_delivery_operation(&x),
         "memory_budget" => memory_budget_operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
+        "delivery_presets" => Ok(crate::delivery_presets::request(&x)?),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
@@ -4400,6 +4426,21 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         if let Ok(out) = result.as_ref() {
             let mut settings = runtime_settings()?;
             persist_widget_state(&mut settings, out)?;
+        }
+    }
+    // The delivery preset operation extends the catalog at runtime. Persist
+    // the catalog an add, a replace or an import produced, so the extension
+    // survives the request and every later entry point loads it.
+    if name == "delivery_presets" {
+        if let Ok(out) = result.as_ref() {
+            if matches!(
+                x.get("action").and_then(Value::as_str),
+                Some("add") | Some("replace") | Some("import")
+            ) {
+                if let Some(catalog) = out.get("catalog").and_then(Value::as_str) {
+                    persist_delivery_catalog(catalog)?;
+                }
+            }
         }
     }
     result
@@ -4458,6 +4499,20 @@ fn persist_widget_state(
 pub(crate) fn persist_capture_studio_result(result: &Value) -> R<()> {
     let mut settings = runtime_settings()?;
     persist_widget_state(&mut settings, result)
+}
+
+/// Persist the delivery preset catalog an add, a replace or an import
+/// produced, so the runtime extension survives the request and every later
+/// entry point - command line, server and GUI - loads the same catalog.
+fn persist_delivery_catalog(catalog: &str) -> R<()> {
+    let mut settings = runtime_settings()?;
+    settings
+        .set_user(
+            "delivery_presets.catalog",
+            crate::settings_registry::SettingValue::Text(catalog.to_owned()),
+        )
+        .map_err(|e| e.to_string())?;
+    save_runtime_settings(&settings)
 }
 
 /// Load persisted Capture Studio and Macro Pad states from `studio.json`,

@@ -10,7 +10,9 @@
 //! names the work and nothing that made it. The size estimate is proved
 //! exact against hand-computed byte counts, including the rounding rule,
 //! and the compatibility estimator is proved to report every published
-//! limit in both directions.
+//! limit in both directions. The request surface - the one entry point the
+//! command line and the served RPC both reach - is proved over its whole
+//! action list: list, plan, add, replace, import and export.
 
 #[path = "../src/delivery_presets.rs"]
 mod delivery_presets;
@@ -31,6 +33,7 @@ use delivery_presets::{
 };
 use metadata::{looks_like_provenance, verify_clean_metadata};
 use serde_json::{json, Value};
+use std::{fs, path::Path};
 
 /// The seven published presets, in catalog order: one per delivery
 /// category, with the optical category carrying one preset per disc format.
@@ -68,6 +71,31 @@ fn custom_preset(id: &str, video_bitrate_bps: u64) -> DeliveryPreset {
             bitrate_bps: 192_000,
         },
     }
+}
+
+/// Build one valid preset of the JSON shape the request surface carries,
+/// with the given identifier and video rate.
+fn custom_preset_json(id: &str, video_bitrate_bps: u64) -> Value {
+    json!({
+        "id": id,
+        "label": format!("{id} fixture"),
+        "target": "file",
+        "container": "mp4",
+        "video": {
+            "width": 1_920,
+            "height": 1_080,
+            "frame_rate": "30/1",
+            "codec": "h264",
+            "bitrate_bps": video_bitrate_bps,
+            "gop_seconds": 1.0,
+        },
+        "audio": {
+            "codec": "aac",
+            "channels": 2,
+            "sample_rate_hz": 48_000,
+            "bitrate_bps": 192_000,
+        },
+    })
 }
 
 /// Find one check of a compatibility report.
@@ -524,4 +552,137 @@ fn a_preset_that_carries_no_shape_is_refused() {
     big.video.gop_seconds = 3_600.0;
     big.audio.channels = u32::MAX;
     catalog.upsert(big).expect("nothing in the catalog caps a count");
+}
+
+#[test]
+fn the_request_surface_serves_the_catalog_plan_and_extension() {
+    // The list action answers the published catalog, and the bare request
+    // lists it the same way.
+    let listed = delivery_presets::request(&json!({"action": "list"})).expect("the list");
+    assert_eq!(listed["format"], json!(FORMAT_MARKER));
+    assert_eq!(listed["count"], json!(PUBLISHED.len()));
+    assert_eq!(
+        listed["ids"],
+        json!(PUBLISHED.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+    );
+    let bare = delivery_presets::request(&json!({})).expect("the bare request");
+    assert_eq!(bare, listed);
+
+    // The plan action estimates the published catalog and reports the
+    // compatibility of the estimate: a one-hour Blu-ray is exact.
+    let plan = delivery_presets::request(&json!({
+        "action": "plan",
+        "preset": "optical-bluray",
+        "duration_seconds": 3600,
+    }))
+    .expect("the plan");
+    assert_eq!(plan["action"], json!("plan"));
+    assert_eq!(plan["preset"]["id"], json!("optical-bluray"));
+    assert_eq!(plan["estimate"]["video_bytes"], json!(13_500_000_000u64));
+    assert_eq!(plan["estimate"]["audio_bytes"], json!(2_592_000_000u64));
+    assert_eq!(plan["estimate"]["total_bytes"], json!(16_092_000_000u64));
+    assert_eq!(plan["estimate"]["gop_frames"], json!(24));
+    assert_eq!(plan["compatibility"]["compatible"], json!(true));
+
+    // The override tokens reshape the working catalog without any cap.
+    let reshaped = delivery_presets::request(&json!({
+        "action": "list",
+        "overrides": [
+            "optical-dvd.video.bitrate_bps=99800000",
+            "optical-dvd.video.width=7680"
+        ],
+    }))
+    .expect("the reshaped list");
+    let dvd = reshaped["presets"]
+        .as_array()
+        .expect("the presets")
+        .iter()
+        .find(|entry| entry["id"] == "optical-dvd")
+        .expect("the dvd preset");
+    assert_eq!(dvd["video"]["bitrate_bps"], json!(99_800_000));
+    assert_eq!(dvd["video"]["width"], json!(7_680));
+
+    // The add action extends the catalog and returns it, and the saved
+    // catalog field carries the extension into the next request.
+    let added = delivery_presets::request(&json!({
+        "action": "add",
+        "preset": custom_preset_json("mezzanine", 90_000_000),
+    }))
+    .expect("the add");
+    assert_eq!(added["action"], json!("add"));
+    assert_eq!(added["count"], json!(PUBLISHED.len() + 1));
+    let saved = added["catalog"].as_str().expect("the catalog").to_owned();
+    let extended = delivery_presets::request(&json!({
+        "action": "list",
+        "catalog": saved,
+    }))
+    .expect("the extended list");
+    assert_eq!(extended["count"], json!(PUBLISHED.len() + 1));
+    assert!(
+        extended["ids"]
+            .as_array()
+            .expect("the ids")
+            .iter()
+            .any(|id| id == "mezzanine"),
+        "the saved catalog carries the extension: {extended}"
+    );
+
+    // An add refuses an identifier the saved catalog already carries, and a
+    // replace updates one in place.
+    let err = delivery_presets::request(&json!({
+        "action": "add",
+        "catalog": saved,
+        "preset": custom_preset_json("mezzanine", 90_000_000),
+    }))
+    .expect_err("the add refuses an existing identifier");
+    assert!(err.contains("already carries"), "{err}");
+    let replaced = delivery_presets::request(&json!({
+        "action": "replace",
+        "catalog": saved,
+        "preset": custom_preset_json("mezzanine", 120_000_000),
+    }))
+    .expect("the replace");
+    assert_eq!(replaced["action"], json!("replace"));
+    assert_eq!(replaced["count"], json!(PUBLISHED.len() + 1));
+
+    // A replace of an identifier the catalog does not carry, an unknown
+    // action, and a plan without a program length are all refused.
+    let err = delivery_presets::request(&json!({
+        "action": "replace",
+        "preset": custom_preset_json("no-such-preset", 1_000_000),
+    }))
+    .expect_err("the replace refuses a missing identifier");
+    assert!(err.contains("carries no preset"), "{err}");
+    let err = delivery_presets::request(&json!({"action": "deliver"}))
+        .expect_err("the unknown action is refused");
+    assert!(err.contains("is not carried"), "{err}");
+    let err = delivery_presets::request(&json!({
+        "action": "plan",
+        "preset": "web-streaming",
+    }))
+    .expect_err("the plan without a length is refused");
+    assert!(err.contains("program length"), "{err}");
+
+    // The export action carries the catalog text, and the import action
+    // reads a catalog file back into the working catalog.
+    let exported = delivery_presets::request(&json!({"action": "export"})).expect("the export");
+    assert_eq!(exported["count"], json!(PUBLISHED.len()));
+    let text = exported["catalog"].as_str().expect("the catalog");
+    let document: Value = serde_json::from_str(text).expect("the export parses");
+    assert_eq!(document["format"], json!(FORMAT_MARKER));
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("delivery-presets-whitebox");
+    fs::create_dir_all(&dir).expect("the scratch folder is created");
+    let file = dir.join("import-catalog.json");
+    fs::write(&file, document.to_string()).expect("the catalog file writes");
+    let imported = delivery_presets::request(&json!({
+        "action": "import",
+        "file": file.to_str().expect("the path"),
+    }))
+    .expect("the import");
+    assert_eq!(imported["action"], json!("import"));
+    assert_eq!(imported["count_before"], json!(PUBLISHED.len()));
+    assert_eq!(imported["count"], json!(PUBLISHED.len()));
+    let _ = fs::remove_file(&file);
 }

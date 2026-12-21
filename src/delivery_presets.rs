@@ -1060,3 +1060,219 @@ fn builtins() -> Vec<DeliveryPreset> {
         },
     ]
 }
+
+/// The JSON surface of the delivery presets operation.
+///
+/// Every entry point - the command line, the JSON-RPC surface and the
+/// operations panel - carries this one request shape:
+///
+/// * `action`, optional and defaulting to `list`: `list` and `catalog` list
+///   the catalog, `plan` estimates one preset over a program length, `add`
+///   and `replace` extend or update the catalog by identifier, `import`
+///   reads a catalog file into the catalog and `export` carries the catalog
+///   in the shape `import` reads.
+/// * `overrides`, optional: the override tokens `<preset>.<field>=<value>`
+///   applied to the working catalog, carried as a list of strings or as a
+///   JSON text holding one.
+/// * `preset`, required by `plan` and by `add` and `replace`: the identifier
+///   a plan estimates, or the preset an add or a replace inserts, carried as
+///   an object or as a JSON text.
+/// * `duration_seconds`, required by `plan`: the program length the estimate
+///   covers.
+/// * `file`, required by `import`: the path of the catalog file to read.
+/// * `catalog`, optional: a saved catalog carried by the settings, imported
+///   over the built-in presets before the request runs. This is how the
+///   runtime extension survives the request: an `add`, a `replace` or an
+///   `import` returns the catalog it produced under `catalog`, and the
+///   caller persists it so every later request loads it.
+///
+/// An `add` refuses an identifier the catalog already carries and a `replace`
+/// refuses one it does not. Nothing here caps a bitrate, a frame rate or a
+/// picture size: an override above a disc's published limits is carried in
+/// the catalog and reported by the compatibility estimator rather than
+/// refused.
+pub fn request(value: &Value) -> R<Value> {
+    let action = value.get("action").and_then(Value::as_str).unwrap_or("list");
+    if !matches!(
+        action,
+        "list" | "catalog" | "plan" | "add" | "replace" | "import" | "export"
+    ) {
+        return Err(format!(
+            "The delivery preset action {action:?} is not carried; the operation carries list, catalog, plan, add, replace, import and export."
+        ));
+    }
+    // The working catalog is the published catalog plus every preset the
+    // runtime has added, and the request overrides reshape it before the
+    // action runs.
+    let mut catalog = PresetCatalog::with_builtins();
+    if let Some(saved) = value.get("catalog") {
+        let text = match saved {
+            Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
+            Value::String(_) => None,
+            Value::Object(_) => Some(
+                serde_json::to_string(saved)
+                    .map_err(|e| format!("The saved catalog cannot be encoded: {e}"))?,
+            ),
+            _ => return Err("The saved catalog carries neither text nor an object".into()),
+        };
+        if let Some(text) = text {
+            catalog.import_json(&text)?;
+        }
+    }
+    if let Some(tokens) = value.get("overrides") {
+        for token in override_tokens(tokens)? {
+            catalog.apply_override(&token)?;
+        }
+    }
+    match action {
+        "list" | "catalog" => Ok(json!({
+            "format": FORMAT_MARKER,
+            "count": catalog.ids().len(),
+            "ids": catalog.ids(),
+            "presets": catalog.presets().iter().map(DeliveryPreset::to_json).collect::<Vec<_>>(),
+        })),
+        "export" => {
+            let text = catalog.export_json()?;
+            Ok(json!({
+                "format": FORMAT_MARKER,
+                "count": catalog.ids().len(),
+                "catalog": text,
+            }))
+        }
+        "plan" => {
+            let id = value
+                .get("preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or("A plan names the preset it estimates")?;
+            let preset = catalog
+                .get(id)
+                .cloned()
+                .ok_or_else(|| format!("The catalog carries no preset {id:?}"))?;
+            let duration = value
+                .get("duration_seconds")
+                .and_then(Value::as_f64)
+                .ok_or("A plan names the program length it estimates in duration seconds")?;
+            let estimate = estimate(&preset, duration)?;
+            let report = compatibility(&preset, &estimate);
+            Ok(json!({
+                "format": FORMAT_MARKER,
+                "action": "plan",
+                "preset": preset.to_json(),
+                "estimate": {
+                    "video_bytes": estimate.video_bytes,
+                    "audio_bytes": estimate.audio_bytes,
+                    "total_bytes": estimate.total_bytes,
+                    "gop_frames": estimate.gop_frames,
+                    "duration_seconds": estimate.duration_seconds,
+                },
+                "compatibility": {
+                    "preset": report.preset,
+                    "compatible": report.compatible,
+                    "checks": report
+                        .checks
+                        .iter()
+                        .map(|check| json!({
+                            "field": check.field,
+                            "compatible": check.compatible,
+                            "detail": check.detail,
+                        }))
+                        .collect::<Vec<_>>(),
+                },
+            }))
+        }
+        "add" | "replace" => {
+            let document = preset_document(
+                value.get("preset").ok_or(if action == "add" {
+                    "An add carries the preset it inserts"
+                } else {
+                    "A replace carries the preset it updates"
+                })?,
+            )?;
+            let preset = DeliveryPreset::from_json(&document)?;
+            let carried = catalog.get(&preset.id).is_some();
+            if action == "add" && carried {
+                return Err(format!(
+                    "The catalog already carries the preset {:?}; replace it to update it.",
+                    preset.id
+                ));
+            }
+            if action == "replace" && !carried {
+                return Err(format!(
+                    "The catalog carries no preset {:?}; add it to insert it.",
+                    preset.id
+                ));
+            }
+            catalog.upsert(preset.clone())?;
+            Ok(json!({
+                "format": FORMAT_MARKER,
+                "action": action,
+                "preset": preset.to_json(),
+                "count": catalog.ids().len(),
+                "catalog": catalog.export_json()?,
+            }))
+        }
+        "import" => {
+            let path = value
+                .get("file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .ok_or("An import names the catalog file it reads")?;
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("The catalog file {path:?} cannot be read: {e}"))?;
+            let before = catalog.ids().len();
+            catalog.import_json(&text)?;
+            Ok(json!({
+                "format": FORMAT_MARKER,
+                "action": "import",
+                "file": path,
+                "count_before": before,
+                "count": catalog.ids().len(),
+                "catalog": catalog.export_json()?,
+            }))
+        }
+        _ => Err(format!("The delivery preset action {action:?} is not carried.")),
+    }
+}
+
+/// The override tokens a request carries, as a list of strings or as a JSON
+/// text holding one.
+fn override_tokens(value: &Value) -> R<Vec<String>> {
+    let items = match value {
+        Value::Array(items) => items.clone(),
+        Value::String(text) => match serde_json::from_str::<Value>(text)
+            .map_err(|e| format!("The override list is not JSON: {e}"))?
+        {
+            Value::Array(items) => items,
+            _ => return Err("The override list carries no array of tokens".into()),
+        },
+        _ => return Err("The overrides carry a list of preset override tokens".into()),
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "An override token carries no text".to_owned())
+        })
+        .collect()
+}
+
+/// The preset a request carries, as an object or as a JSON text holding one.
+fn preset_document(value: &Value) -> R<Value> {
+    match value {
+        Value::Object(_) => Ok(value.clone()),
+        Value::String(text) => {
+            let parsed: Value = serde_json::from_str(text)
+                .map_err(|e| format!("The preset is not JSON: {e}"))?;
+            if parsed.is_object() {
+                Ok(parsed)
+            } else {
+                Err("The preset text carries no object".into())
+            }
+        }
+        _ => Err("The preset carries a JSON object or a JSON text".into()),
+    }
+}

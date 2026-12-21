@@ -745,6 +745,7 @@ impl OperationPanel {
         if matches!(
             self.kind,
             "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget"
+                | "delivery_presets"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -788,6 +789,50 @@ impl OperationPanel {
                     "ceiling" => key == "ceiling_bytes",
                     "load" => matches!(key, "name" | "system_bytes" | "accelerator_bytes"),
                     "unload" | "touch" => key == "name",
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "delivery_presets" {
+                let keep = match self.action {
+                    "plan" => matches!(
+                        key,
+                        "preset"
+                            | "duration_seconds"
+                            | "label"
+                            | "target"
+                            | "container"
+                            | "video.width"
+                            | "video.height"
+                            | "video.frame_rate"
+                            | "video.codec"
+                            | "video.bitrate_bps"
+                            | "video.gop_seconds"
+                            | "audio.codec"
+                            | "audio.channels"
+                            | "audio.sample_rate_hz"
+                            | "audio.bitrate_bps"
+                    ),
+                    "add" | "replace" => matches!(
+                        key,
+                        "id"
+                            | "label"
+                            | "target"
+                            | "container"
+                            | "video.width"
+                            | "video.height"
+                            | "video.frame_rate"
+                            | "video.codec"
+                            | "video.bitrate_bps"
+                            | "video.gop_seconds"
+                            | "audio.codec"
+                            | "audio.channels"
+                            | "audio.sample_rate_hz"
+                            | "audio.bitrate_bps"
+                    ),
+                    "import" => key == "file",
                     _ => false,
                 };
                 if !keep {
@@ -892,6 +937,97 @@ impl OperationPanel {
         if self.kind == "source_switch" {
             if let Some(id) = values.remove("source_id") {
                 values.insert("id".into(), id);
+            }
+        }
+        if self.kind == "delivery_presets" {
+            match self.action {
+                // A plan names the preset it estimates and the length it
+                // covers; every other field the operator filled in becomes an
+                // override token on that preset.
+                "plan" => {
+                    let preset = values
+                        .remove("preset")
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or("Enter the preset the plan estimates")?;
+                    let duration = values
+                        .remove("duration_seconds")
+                        .ok_or("Enter the program length the plan estimates")?;
+                    let mut overrides = Vec::new();
+                    for field in [
+                        "label",
+                        "target",
+                        "container",
+                        "video.width",
+                        "video.height",
+                        "video.frame_rate",
+                        "video.codec",
+                        "video.bitrate_bps",
+                        "video.gop_seconds",
+                        "audio.codec",
+                        "audio.channels",
+                        "audio.sample_rate_hz",
+                        "audio.bitrate_bps",
+                    ] {
+                        if let Some(value) = values.remove(field) {
+                            let rendered = match value.as_str() {
+                                Some(text) => text.to_owned(),
+                                None => value.to_string(),
+                            };
+                            overrides.push(OperationValue::from(format!(
+                                "{preset}.{field}={rendered}"
+                            )));
+                        }
+                    }
+                    values.clear();
+                    values.insert(
+                        "action".into(),
+                        OperationValue::String("plan".to_owned()),
+                    );
+                    values.insert("preset".into(), OperationValue::String(preset));
+                    values.insert("duration_seconds".into(), duration);
+                    if !overrides.is_empty() {
+                        values.insert("overrides".into(), OperationValue::Array(overrides));
+                    }
+                }
+                // An add or a replace carries the whole preset: the identity
+                // fields at the top and the picture and sound fields nested
+                // under video and audio, the shape the catalog reads.
+                "add" | "replace" => {
+                    let mut preset = serde_json::Map::new();
+                    for field in ["id", "label", "target", "container"] {
+                        if let Some(value) = values.remove(field) {
+                            preset.insert(field.to_owned(), value);
+                        }
+                    }
+                    let blocks: [(&str, &[&str]); 2] = [
+                        (
+                            "video",
+                            &["width", "height", "frame_rate", "codec", "bitrate_bps", "gop_seconds"],
+                        ),
+                        ("audio", &["codec", "channels", "sample_rate_hz", "bitrate_bps"]),
+                    ];
+                    for (block, fields) in blocks {
+                        let mut nested = serde_json::Map::new();
+                        for field in fields {
+                            if let Some(value) = values.remove(&format!("{block}.{field}")) {
+                                nested.insert((*field).to_owned(), value);
+                            }
+                        }
+                        if !nested.is_empty() {
+                            preset.insert(block.to_owned(), OperationValue::Object(nested));
+                        }
+                    }
+                    values.clear();
+                    values.insert(
+                        "action".into(),
+                        OperationValue::String(self.action.to_owned()),
+                    );
+                    values.insert("preset".into(), OperationValue::Object(preset));
+                }
+                // A list and an export carry no fields; an import carries
+                // only the file the loop kept.
+                _ => {}
             }
         }
         if self.kind == "hotkey_macros" {
@@ -1148,6 +1284,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" {
                 "status"
+            } else if value == "delivery_presets" {
+                "list"
             } else {
                 "render"
             };
@@ -1257,6 +1395,11 @@ impl App {
                 "status" => "status",
                 "cancel" => "cancel",
                 "list" => "list",
+                "plan" => "plan",
+                "add" => "add",
+                "replace" => "replace",
+                "import" => "import",
+                "export" => "export",
                 "watch" => "watch",
                 "watch_start" => "watch_start",
                 "watch_status" => "watch_status",
