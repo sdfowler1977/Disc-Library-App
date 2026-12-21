@@ -2070,7 +2070,7 @@ fn rms_of(samples: &[f64]) -> f64 {
 use crate::audio_mastering::{read_wave, write_wave, Soundtrack, WaveFormat};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Allowed fields on a `tape_audio_repair` operation request.
 pub const ALLOWED_FIELDS: &[&str] = &[
@@ -2109,6 +2109,23 @@ fn validate_non_blank_path(field: &str, value: &Value) -> R<String> {
         return Err(format!("The {field} path contains control characters"));
     }
     Ok(trimmed.to_owned())
+}
+
+fn reject_output_path_traversal(output: &str) -> R<()> {
+    if Path::new(output)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+        || output.split(['/', '\\']).any(|segment| segment == "..")
+    {
+        return Err(
+            "The output path must not contain parent directory traversal ('..')".into(),
+        );
+    }
+    Ok(())
+}
+
+fn output_entry_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok() || path.exists()
 }
 
 fn parse_measure(value: &Value) -> R<bool> {
@@ -2263,7 +2280,8 @@ pub fn validate_request_fields(fields: &serde_json::Map<String, Value>) -> R<()>
         if measure_only {
             return Err("Do not provide output when measure is true".into());
         }
-        let _ = validate_non_blank_path("output", value)?;
+        let out = validate_non_blank_path("output", value)?;
+        reject_output_path_traversal(&out)?;
     }
     if let Some(value) = fields.get("track") {
         let _ = parse_track(value)?;
@@ -2333,7 +2351,11 @@ fn write_and_verify(
     samples: &[f64],
     format: WaveFormat,
 ) -> Result<usize, String> {
+    reject_output_path_traversal(output)?;
     let path = Path::new(output);
+    if output_entry_exists(path) {
+        return Err("The output must be a new path that does not exist yet".into());
+    }
     let track = Soundtrack::new(
         sample_rate,
         channels,
@@ -2403,6 +2425,7 @@ pub fn operation(x: &Value) -> R<Value> {
             Some(value) => validate_non_blank_path("output", value)?,
             None => return Err("Provide the output to repair to".into()),
         };
+        reject_output_path_traversal(&out)?;
         if !out.to_ascii_lowercase().ends_with(".wav") {
             return Err(
                 "The repaired audio is written as a wave file; name the output with a .wav extension"
@@ -2412,7 +2435,7 @@ pub fn operation(x: &Value) -> R<Value> {
         if out == source {
             return Err("The output must be distinct from the source".into());
         }
-        if Path::new(&out).exists() {
+        if output_entry_exists(Path::new(&out)) {
             return Err("The output must be a new path that does not exist yet".into());
         }
         Some(out)
@@ -3650,6 +3673,10 @@ mod tests {
             json!({"measure": 1}),
             json!({"measure": null}),
             json!({"measure": true, "output": "/tmp/nope.wav"}),
+            json!({"output": "../../evil.wav"}),
+            json!({"output": "/tmp/reloc/../../evil2.wav"}),
+            json!({"output": "../out/../evil5.wav"}),
+            json!({"output": "..\\..\\evil.wav"}),
             json!({"source": ""}),
             json!({"source": "   "}),
             json!({"source": null}),

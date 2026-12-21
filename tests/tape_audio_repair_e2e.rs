@@ -309,7 +309,12 @@ impl Scratch {
     }
 
     fn run_cli_raw(&self, args: &[&str]) -> std::process::Output {
+        self.run_cli_raw_in(&self.dir, args)
+    }
+
+    fn run_cli_raw_in(&self, cwd: &Path, args: &[&str]) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .current_dir(cwd)
             .env("DISC_LIBRARY_DATA", &self.dir)
             .args(args)
             .output()
@@ -335,7 +340,12 @@ impl Scratch {
 
     /// Run the engine binary and assert that it refuses the request cleanly.
     fn cli_err(&self, args: &[&str]) -> String {
-        let out = self.run_cli_raw(args);
+        self.cli_err_in(&self.dir, args)
+    }
+
+    /// Run the engine binary in `cwd` and assert that it refuses cleanly.
+    fn cli_err_in(&self, cwd: &Path, args: &[&str]) -> String {
+        let out = self.run_cli_raw_in(cwd, args);
         assert!(
             !out.status.success(),
             "CLI {args:?} unexpectedly succeeded:\nstdout: {}",
@@ -363,6 +373,10 @@ struct LiveServer {
 
 impl LiveServer {
     fn start(data: &Path) -> Self {
+        Self::start_in(data, data)
+    }
+
+    fn start_in(data: &Path, cwd: &Path) -> Self {
         let mut rows = [""; 11];
         rows[9] = "true";
         fs::write(data.join("settings"), rows.join("\n")).unwrap();
@@ -372,6 +386,7 @@ impl LiveServer {
             .unwrap()
             .port();
         let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .current_dir(cwd)
             .env("DISC_LIBRARY_DATA", data)
             .args(["--serve", &port.to_string()])
             .stdout(Stdio::piped())
@@ -1235,4 +1250,222 @@ fn e2e_impulsive_clicks_on_stereo_high_frequency_programme_are_detected_and_repa
     );
     assert_eq!(rpc_report["clicks_removed"], json!(8));
     assert_eq!(fs::read(&cli_out).unwrap(), fs::read(&rpc_out).unwrap());
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                collect_files_recursive(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+}
+
+/// Output path traversal (`..` / `Component::ParentDir`) is rejected before
+/// creating or writing any bytes across CLI and `--serve` RPC, while
+/// `symlink_metadata` / no-overwrite protection stays intact.
+#[test]
+fn e2e_output_path_traversal_and_overwrite_guards_reject_and_write_zero_bytes() {
+    let scratch = Scratch::new("path-traversal");
+    let sandbox = scratch.dir.join("sandbox");
+    let work = sandbox.join("nested").join("work");
+    let out_sibling = sandbox.join("nested").join("out");
+    let reloc = sandbox.join("escape_probe").join("deep").join("reloc");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&out_sibling).unwrap();
+    fs::create_dir_all(&reloc).unwrap();
+
+    let source = work.join("tape.wav");
+    write_wav(&source, 1, &tape_samples(60.0, &[10_000]));
+    let source_str = source.to_str().unwrap();
+
+    let abs_traversal_cli = format!("{}/../../evil2.wav", reloc.display());
+    let abs_traversal_rpc = format!("{}/../../evil4.wav", reloc.display());
+
+    let cli_cases: [(&str, PathBuf); 4] = [
+        ("../../evil.wav", sandbox.join("evil.wav")),
+        (
+            abs_traversal_cli.as_str(),
+            sandbox.join("escape_probe").join("evil2.wav"),
+        ),
+        ("../out/../evil5.wav", sandbox.join("nested").join("evil5.wav")),
+        ("..\\..\\evil.wav", work.join("..\\..\\evil.wav")),
+    ];
+
+    for (bad_output, resolved_target) in &cli_cases {
+        let pos_err =
+            scratch.cli_err_in(&work, &["--tape-audio-repair", source_str, bad_output]);
+        assert!(
+            pos_err.contains(".."),
+            "CLI positional error must explain '..' rejection for {bad_output:?}, got: {pos_err}"
+        );
+        assert!(
+            fs::symlink_metadata(resolved_target).is_err(),
+            "CLI positional wrote bytes for {bad_output:?} at {}",
+            resolved_target.display()
+        );
+
+        let req = json!({"source": source_str, "output": bad_output});
+        let json_err =
+            scratch.cli_err_in(&work, &["--tape-audio-repair", &req.to_string()]);
+        assert!(
+            json_err.contains(".."),
+            "CLI JSON error must explain '..' rejection for {bad_output:?}, got: {json_err}"
+        );
+        let op_err = scratch.cli_err_in(
+            &work,
+            &["--operation", "tape_audio_repair", &req.to_string()],
+        );
+        assert!(
+            op_err.contains(".."),
+            "CLI --operation error must explain '..' rejection for {bad_output:?}, got: {op_err}"
+        );
+        assert!(
+            fs::symlink_metadata(resolved_target).is_err(),
+            "CLI JSON/--operation wrote bytes for {bad_output:?} at {}",
+            resolved_target.display()
+        );
+    }
+
+    let server = LiveServer::start_in(&scratch.dir, &work);
+    let rpc_cases: [(&str, PathBuf); 5] = [
+        ("../../evil.wav", sandbox.join("evil.wav")),
+        (
+            abs_traversal_cli.as_str(),
+            sandbox.join("escape_probe").join("evil2.wav"),
+        ),
+        ("../../evil3.wav", sandbox.join("evil3.wav")),
+        (
+            abs_traversal_rpc.as_str(),
+            sandbox.join("escape_probe").join("evil4.wav"),
+        ),
+        ("../out/../evil5.wav", sandbox.join("nested").join("evil5.wav")),
+    ];
+
+    for (bad_output, resolved_target) in &rpc_cases {
+        let req = json!({"source": source_str, "output": bad_output});
+
+        let direct_call = server.call("tape_audio_repair", req.clone());
+        assert_eq!(
+            direct_call["isError"],
+            json!(true),
+            "MCP tools/call direct must reject {bad_output:?}: {direct_call}"
+        );
+        assert!(
+            direct_call["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains(".."),
+            "MCP tools/call error text must report '..' traversal: {direct_call}"
+        );
+
+        let wrapped_obj = server.call("tape_audio_repair", json!({"input": req.clone()}));
+        assert_eq!(
+            wrapped_obj["isError"],
+            json!(true),
+            "MCP tools/call wrapped object must reject {bad_output:?}: {wrapped_obj}"
+        );
+
+        let wrapped_str = server.call("tape_audio_repair", json!({"input": req.to_string()}));
+        assert_eq!(
+            wrapped_str["isError"],
+            json!(true),
+            "MCP tools/call wrapped string must reject {bad_output:?}: {wrapped_str}"
+        );
+
+        let rpc_method = server.raw_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "tape_audio_repair",
+            "params": req
+        }));
+        assert!(
+            rpc_method.get("error").is_some(),
+            "Direct JSON-RPC method must reject {bad_output:?}: {rpc_method}"
+        );
+
+        assert!(
+            fs::symlink_metadata(resolved_target).is_err(),
+            "Served RPC wrote bytes for {bad_output:?} at {}",
+            resolved_target.display()
+        );
+    }
+
+    // Confirm zero unexpected files exist anywhere under sandbox (only source tape.wav).
+    let mut sandbox_files = Vec::new();
+    collect_files_recursive(&sandbox, &mut sandbox_files);
+    assert_eq!(
+        sandbox_files,
+        vec![source.clone()],
+        "traversal attempts must write 0 bytes anywhere in or outside work folder"
+    );
+
+    // Verify no-overwrite and symlink_metadata guards stay intact on existing files
+    // and both valid and dangling symlinks across CLI and --serve RPC.
+    let existing = work.join("existing.wav");
+    let sentinel = b"KEEP-EXISTING-BYTES";
+    fs::write(&existing, sentinel).unwrap();
+    scratch.cli_err_in(
+        &work,
+        &["--tape-audio-repair", source_str, existing.to_str().unwrap()],
+    );
+    let rpc_existing = server.call(
+        "tape_audio_repair",
+        json!({"source": source_str, "output": existing.to_str().unwrap()}),
+    );
+    assert_eq!(rpc_existing["isError"], json!(true), "{rpc_existing}");
+    assert_eq!(
+        fs::read(&existing).unwrap(),
+        sentinel,
+        "existing file bytes must remain untouched"
+    );
+
+    #[cfg(unix)]
+    {
+        let valid_link = work.join("valid-link.wav");
+        std::os::unix::fs::symlink(&existing, &valid_link).unwrap();
+        scratch.cli_err_in(
+            &work,
+            &["--tape-audio-repair", source_str, valid_link.to_str().unwrap()],
+        );
+        let rpc_valid_link = server.call(
+            "tape_audio_repair",
+            json!({"source": source_str, "output": valid_link.to_str().unwrap()}),
+        );
+        assert_eq!(rpc_valid_link["isError"], json!(true), "{rpc_valid_link}");
+        assert_eq!(fs::read(&existing).unwrap(), sentinel);
+
+        let dangling_target = sandbox.join("dangling-target.wav");
+        let dangling_link = work.join("dangling-link.wav");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_link).unwrap();
+        assert!(
+            fs::symlink_metadata(&dangling_link).is_ok() && !dangling_link.exists(),
+            "fixture must be a broken symlink"
+        );
+
+        scratch.cli_err_in(
+            &work,
+            &[
+                "--tape-audio-repair",
+                source_str,
+                dangling_link.to_str().unwrap(),
+            ],
+        );
+        let rpc_dangling = server.call(
+            "tape_audio_repair",
+            json!({"source": source_str, "output": dangling_link.to_str().unwrap()}),
+        );
+        assert_eq!(rpc_dangling["isError"], json!(true), "{rpc_dangling}");
+        assert!(
+            fs::symlink_metadata(&dangling_target).is_err(),
+            "dangling symlink target must never be created"
+        );
+    }
 }

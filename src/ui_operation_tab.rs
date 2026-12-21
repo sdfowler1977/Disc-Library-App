@@ -5138,5 +5138,26 @@ mod operation_tests {
             err_lines.iter().all(|l| !l.contains('{')),
             "error output must contain zero raw JSON: {err_lines:?}"
         );
+
+        // 4. Parent-directory traversal ('..') in output path is rejected on op:execute with 0 bytes written.
+        app.operation.fields.remove("hum_harmonics");
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input("../../evil.wav");
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_none(),
+            "path traversal rejection must leave last_response empty"
+        );
+        let (trav_lines, _) = operation_result_lines(
+            "tape_audio_repair",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("tape_audio_repair traversal error formats wrapped lines");
+        assert!(
+            trav_lines[0].starts_with("Error:") && trav_lines.iter().any(|l| l.contains("..")),
+            "{trav_lines:?}"
+        );
     }
 }
