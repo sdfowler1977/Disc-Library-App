@@ -91,6 +91,12 @@ pub fn cli(a: &[String]) -> R<String> {
             .map(String::as_str)
             .ok_or("Missing argument".to_string())
     };
+    if a
+        .get(1)
+        .is_some_and(|s| s == "--tape-audio-repair" || s == "--tape-audio-measure")
+    {
+        return crate::tape_audio::cli(a);
+    }
     if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| name != "dvd_nav" || a.get(2).is_some_and(|arg| arg.trim_start().starts_with('{'))) {
         let input = crate::engine_cli::operation_arguments(name, &a[2..])?;
         let watch_start = name == "render_queue"
