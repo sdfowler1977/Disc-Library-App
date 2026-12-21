@@ -916,7 +916,7 @@ include!("preserve.rs");
 #[path="library_tests.rs"]
 mod library_tests;
 #[path="chapter_rescue.rs"]
-mod chapter_rescue;
+pub mod chapter_rescue;
 pub use chapter_rescue::resume_chapters;
 include!("job_status.rs");
 fn read_job(dir: &Path) -> Option<Job> {

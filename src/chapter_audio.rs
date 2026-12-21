@@ -86,6 +86,108 @@ fn first_pts(path: &Path, stream: u8) -> R<Option<i64>> {
     }
     Ok(None)
 }
+// The sound of one chapter, taken out of the sound of a ripped title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChapterAudio {
+    /// The file that was written.
+    pub output: String,
+    /// The time the chapter starts at.
+    pub start_ms: u64,
+    /// The time the chapter ends at.
+    pub end_ms: u64,
+    /// The length of the sound that was taken out.
+    pub audio_ms: u64,
+    /// The number of bytes that were written.
+    pub bytes: u64,
+    /// The digest of the file that was written.
+    pub sha256: String,
+}
+
+// A Dolby frame holds 1536 samples of 48 kHz sound, which is 32 ms.
+const FRAME_MS: u64 = 32;
+
+/// Take the sound of one chapter out of the sound of a ripped title.
+///
+/// The sound of a title is a run of Dolby frames. A chapter begins and ends
+/// inside a frame, so the frames that carry the chapter are kept whole and
+/// the parts of the frames that belong to the neighbouring chapters are left
+/// out. The sound that is written is therefore the sound of the chapter
+/// rounded out to whole frames.
+pub fn extract_chapter_audio(
+    program: &Path,
+    output: &Path,
+    start_ms: u64,
+    end_ms: u64,
+) -> R<ChapterAudio> {
+    use std::io::{Seek, SeekFrom};
+    if end_ms <= start_ms {
+        return Err("The chapter ends before it begins".into());
+    }
+    let (begin, end) = complete_ac3(program)?;
+    let mut header = [0u8; 5];
+    let mut file = File::open(program).msg()?;
+    file.seek(SeekFrom::Start(begin)).msg()?;
+    file.read_exact(&mut header).msg()?;
+    let size = frame_size(&header).ok_or("No Dolby frame")? as u64;
+    // The first whole frame at or after the start of the chapter, and the
+    // first whole frame at or after the end of it.
+    let first = start_ms / FRAME_MS * size;
+    let last = end_ms / FRAME_MS * size;
+    let from = begin + first;
+    let to = (begin + last).min(end);
+    if from >= to {
+        return Err("The chapter holds no whole sound frame".into());
+    }
+    file.seek(SeekFrom::Start(from)).msg()?;
+    let mut target = File::create(output).msg()?;
+    let copied = std::io::copy(&mut file.take(to - from), &mut target).msg()?;
+    drop(target);
+    if copied != to - from {
+        return Err("Incomplete chapter sound".into());
+    }
+    let frames = (to - from) / size;
+    Ok(ChapterAudio {
+        output: output.to_string_lossy().to_string(),
+        start_ms,
+        end_ms,
+        audio_ms: frames * FRAME_MS,
+        bytes: copied,
+        sha256: crate::net::digest(output)?,
+    })
+}
+
+/// Run one chapter audio operation.
+///
+/// The action `extract` takes the sound of one chapter out of the sound of a
+/// ripped title.
+pub fn chapter_audio_operation(input: &V) -> R<V> {
+    let program = input
+        .get("program")
+        .and_then(V::as_str)
+        .ok_or("The chapter audio needs the sound of the title")?;
+    let output = input
+        .get("output")
+        .and_then(V::as_str)
+        .ok_or("The chapter audio needs the file to write")?;
+    let start_ms = input
+        .get("start_ms")
+        .and_then(V::as_u64)
+        .ok_or("The chapter audio needs the time the chapter starts at")?;
+    let end_ms = input
+        .get("end_ms")
+        .and_then(V::as_u64)
+        .ok_or("The chapter audio needs the time the chapter ends at")?;
+    let report = extract_chapter_audio(Path::new(program), Path::new(output), start_ms, end_ms)?;
+    Ok(json!({
+        "output": report.output,
+        "start_ms": report.start_ms,
+        "end_ms": report.end_ms,
+        "audio_ms": report.audio_ms,
+        "bytes": report.bytes,
+        "sha256": report.sha256,
+    }))
+}
+
 fn chapter_audio(dir: &Path, idx: &V) -> R<()> {
     use std::io::{Seek, SeekFrom};
     let raw = dir.join("program-raw.ac3");

@@ -785,6 +785,84 @@ impl Job {
         Ok(out)
     }
 }
+/// Recover the chapter times of a DVD title from the navigation data of the
+/// disc.
+///
+/// The chapters of a title are held in its program chain, where every
+/// program names the cell the chapter starts at. The time of a chapter is
+/// the sum of the times of the cells before it, which is the clock the disc
+/// itself keeps.
+pub fn rescue_chapters(source: &Path, title: u8) -> R<Vec<crate::subtitles_chapters::ChapterMarker>> {
+    let structure = crate::disc_optical::ifo::read_dvd_structure(source)?;
+    let summary = structure
+        .titles
+        .iter()
+        .find(|item| item.title_number == u16::from(title))
+        .ok_or(format!("The disc holds no title {title}"))?;
+    let video_ts = if source.join("VIDEO_TS").is_dir() {
+        source.join("VIDEO_TS")
+    } else {
+        source.to_path_buf()
+    };
+    let ifo_path = video_ts.join(format!("VTS_{:02}_0.IFO", summary.vts_number));
+    let bytes = fs::read(&ifo_path).map_err(|e| format!("Cannot read {}: {e}", ifo_path.display()))?;
+    let pgc = crate::dvd_reader::parse_vts_pgc(
+        &bytes,
+        summary.vts_number,
+        usize::from(summary.vts_title_number.max(1)),
+    )?;
+    // The time of every cell of the title, and the end of the title itself.
+    let mut cell_times: Vec<u64> = Vec::with_capacity(pgc.cells.len() + 1);
+    let mut at = 0u64;
+    for cell in &pgc.cells {
+        cell_times.push(at);
+        at = at.saturating_add(cell.duration_ms);
+    }
+    cell_times.push(at);
+    // A program names the cell its chapter starts at, counted from one.
+    let starts: Vec<usize> = if pgc.program_cells.is_empty() {
+        (1..=pgc.cells.len()).collect()
+    } else {
+        pgc.program_cells.clone()
+    };
+    let mut markers = Vec::with_capacity(starts.len());
+    for (index, cell) in starts.iter().enumerate() {
+        let start_ms = cell_times
+            .get(cell.saturating_sub(1))
+            .copied()
+            .unwrap_or(0);
+        markers.push(crate::subtitles_chapters::ChapterMarker {
+            start_ms,
+            title: format!("Chapter {}", index + 1),
+        });
+    }
+    Ok(markers)
+}
+
+/// Run one chapter rescue operation.
+///
+/// The action `rescue` reads the navigation data of a disc and reports the
+/// chapters of one of its titles.
+pub fn operation(input: &Value) -> R<Value> {
+    let source = input
+        .get("source")
+        .and_then(Value::as_str)
+        .ok_or("The chapter rescue needs the disc it reads")?;
+    let title = input
+        .get("title")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let title = u8::try_from(title).map_err(|_| "The chapter rescue needs a title number")?;
+    let markers = rescue_chapters(Path::new(source), title)?;
+    Ok(json!({
+        "chapters": markers.iter().map(|marker| json!({
+            "start_ms": marker.start_ms,
+            "label": marker.title,
+        })).collect::<Vec<_>>(),
+        "count": markers.len(),
+    }))
+}
+
 pub fn resume_chapters(id: &str) -> R<String> {
     let mut job = history()
         .into_iter()
