@@ -164,7 +164,12 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
         if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
         if matches!(
             name.as_str(),
-            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+            "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "workload_scheduler"
+                | "accel_kernels"
+                | "scene_collections"
         ) {
             continue;
         }
@@ -324,11 +329,19 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         }
         if matches!(
             k,
-            "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+            "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "workload_scheduler"
+                | "accel_kernels"
+                | "scene_collections"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
             return Err("Use either input or direct operation arguments".into());
+        }
+        if d.is_null() {
+            return Err(format!("Unknown {k} field '{key}'"));
         }
         let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
         let ok = match d["type"].as_str() {
@@ -505,9 +518,11 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                     || matches!(
                         method,
                         "network_delivery"
-                            | "memory_budget" | "library_catalog"
+                            | "memory_budget"
+                            | "library_catalog"
                             | "workload_scheduler"
                             | "accel_kernels"
+                            | "scene_collections"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,
