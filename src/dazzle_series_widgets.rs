@@ -21,10 +21,9 @@ use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 
-use crate::delivery_profiles::{DeliveryPlan, PlaybackProfile, SizeEstimate, SpaceVerdict};
+use crate::delivery_profiles::{DeliveryPlan, PlaybackProfile, SizeEstimate, SourceProfile, SpaceVerdict};
 use crate::design_widgets::{Declaration, WIDGET, WIDGET_CATALOG};
 use crate::disc::R;
-use crate::media_pipeline::profile::{Colour, Profile};
 use crate::series;
 
 // ---------------------------------------------------------------------------
@@ -788,39 +787,25 @@ impl DeliveryRecord {
 /// The reference source the delivery profile catalog is published against:
 /// a wide-screen high-definition picture, so every profile's ceiling and
 /// floor are visible in the catalog at once.
-fn catalog_probe() -> Profile {
-    Profile {
+fn catalog_probe() -> SourceProfile {
+    SourceProfile {
         width: 3_840,
         height: 2_160,
-        video: "H.264".to_owned(),
-        audio: "aac".to_owned(),
-        audio_tracks: 1,
-        subtitles: 0,
-        duration: Some(3_600.0),
-        colour: Colour::default(),
-        format: "yuv420p".to_owned(),
-        frame_rate: None,
         pixel_aspect: None,
-        interlaced: false,
+        frame_rate: None,
+        duration: Some(3_600.0),
     }
 }
 
 /// The source picture one delivery is estimated from: the picture the
 /// author typed, with the engine's own frame rate fallback.
-fn estimate_probe(width: u32, height: u32, seconds: f64) -> Profile {
-    Profile {
+fn estimate_probe(width: u32, height: u32, seconds: f64) -> SourceProfile {
+    SourceProfile {
         width,
         height,
-        video: "H.264".to_owned(),
-        audio: "aac".to_owned(),
-        audio_tracks: 1,
-        subtitles: 0,
-        duration: Some(seconds),
-        colour: Colour::default(),
-        format: "yuv420p".to_owned(),
-        frame_rate: None,
         pixel_aspect: None,
-        interlaced: false,
+        frame_rate: None,
+        duration: Some(seconds),
     }
 }
 

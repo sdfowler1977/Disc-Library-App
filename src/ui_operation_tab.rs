@@ -215,7 +215,11 @@ impl OperationPanel {
     }
     fn payload(&self) -> Result<String, String> {
         let mut values = serde_json::Map::new();
-        if matches!(self.kind, "transport_srt" | "render_queue" | "dvd_nav") {
+        if matches!(
+            self.kind,
+            "transport_srt" | "render_queue" | "dvd_nav" | "file_intake" | "legacy_intake"
+                | "delivery_profiles"
+        ) {
             values.insert("action".into(), self.action.into());
         }
         if self.kind == "transport_srt" {
@@ -582,6 +586,12 @@ impl App {
                 "send"
             } else if value == "dvd_nav" {
                 "play"
+            } else if value == "file_intake" {
+                "scan"
+            } else if value == "legacy_intake" {
+                "survey"
+            } else if value == "delivery_profiles" {
+                "list"
             } else {
                 "render"
             };
@@ -698,6 +708,16 @@ impl App {
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
                 "summary" => "summary",
+                "probe" => "probe",
+                "scan" => "scan",
+                "fingerprint" => "fingerprint",
+                "report" => "report",
+                "survey" => "survey",
+                "demux" => "demux",
+                "plan" => "plan",
+                "estimate" => "estimate",
+                "space_check" => "space_check",
+                "deliver" => "deliver",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -748,6 +768,9 @@ impl App {
             }
             let folder = matches!(field, "directory" | "source_folder")
                 || (self.operation.kind == "dvd_nav" && field == "source")
+                || (self.operation.kind == "file_intake"
+                    && field == "source"
+                    && matches!(self.operation.action, "scan" | "report"))
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
             if let Some(path) = pick(self.win, folder, &format!("Choose {field}")) {
                 if let Some(target) = self.operation.field_mut(field) {
