@@ -1284,6 +1284,43 @@ fn validate_strict_operation_fields(
                 allowed,
             )?;
         }
+        "per_app_audio" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => {
+                    return Err(
+                        "The per-app audio operation needs an action: list_sessions, start, stop or status."
+                            .into(),
+                    );
+                }
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The per-app audio action must be text")?
+                    .to_ascii_lowercase(),
+            };
+            let allowed: &[&str] = match action.as_str() {
+                "list_sessions" | "stop" | "status" => &["action"],
+                "start" => &[
+                    "action",
+                    "pid",
+                    "format",
+                    "output",
+                    "mute_speakers",
+                    "duration_ms",
+                ],
+                other => {
+                    return Err(format!(
+                        "The per-app audio operation has no {other} action."
+                    ))
+                }
+            };
+            reject_unknown_fields(
+                &Value::Object(fields.clone()),
+                "per_app_audio",
+                allowed,
+            )?;
+        }
         _ => {}
     }
     Ok(())
@@ -4358,7 +4395,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "per_app_audio"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4739,7 +4776,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let mut explicit = object(input)?;
     if matches!(
         name,
-        "network_delivery" | "memory_budget" | "library_catalog"
+        "network_delivery" | "memory_budget" | "library_catalog" | "per_app_audio"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -4772,12 +4809,14 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         if matches!(
             name,
-            "network_delivery" | "memory_budget" | "library_catalog"
+            "network_delivery" | "memory_budget" | "library_catalog" | "per_app_audio"
         ) {
             let allowed_saved: &[&str] = if name == "network_delivery" {
                 &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
             } else if name == "memory_budget" {
                 &["mode", "ceiling_bytes", "reserve_bytes"]
+            } else if name == "per_app_audio" {
+                &[]
             } else {
                 &["directory"]
             };
@@ -4886,6 +4925,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             edit::operation(name, &x)
         }
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
+        "per_app_audio" => per_app_audio::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
         // One-shot CLI runs operate on persisted widget configuration only;

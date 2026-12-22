@@ -1323,6 +1323,71 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_per_app_audio_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["status"].as_str().unwrap_or("") {
+        "ok" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("{count} audio-producing process{} reported", if count == 1 { "" } else { "es" }),
+            );
+            for session in response["sessions"].as_array().into_iter().flatten() {
+                let pid = session["pid"].as_u64().unwrap_or(0);
+                let name = session["name"].as_str().unwrap_or("unknown");
+                let node = session["node_id"].as_u64().unwrap_or(0);
+                let mut line = format!("PID {pid}  ·  {name}  ·  node {node}");
+                if let Some(detail) = session["detail"].as_str().filter(|d| !d.is_empty()) {
+                    line.push_str(&format!("  ·  {detail}"));
+                }
+                push_wrapped(&mut lines, line);
+            }
+        }
+        "recording" => {
+            let pid = response["pid"].as_u64().unwrap_or(0);
+            let output = response["output"].as_str().unwrap_or("");
+            let format = response["format"].as_str().unwrap_or("");
+            let mut line = format!("Recording PID {pid}  ·  {format}  ·  {output}");
+            if let Some(frames) = response["frames_captured"].as_u64() {
+                line.push_str(&format!("  ·  {frames} frame(s) captured"));
+            }
+            if let Some(elapsed) = response["elapsed_ms"].as_u64() {
+                line.push_str(&format!("  ·  {:.1}s elapsed", elapsed as f64 / 1000.0));
+            }
+            if response["muted_speakers"].as_bool().unwrap_or(false) {
+                line.push_str("  ·  speakers muted");
+            }
+            push_wrapped(&mut lines, line);
+        }
+        "stopped" => {
+            let pid = response["pid"].as_u64().unwrap_or(0);
+            let output = response["output"].as_str().unwrap_or("");
+            let format = response["format"].as_str().unwrap_or("");
+            let frames = response["frames"].as_u64().unwrap_or(0);
+            let duration = response["duration_seconds"].as_f64().unwrap_or(0.0);
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Recording stopped  ·  PID {pid}  ·  {format}"));
+            push_wrapped(&mut lines, output);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{frames} frame(s)  ·  {duration:.3}s  ·  {}",
+                    format_bytes_human(bytes)
+                ),
+            );
+            if response["muted_speakers"].as_bool().unwrap_or(false) {
+                push_wrapped(
+                    &mut lines,
+                    "Speakers restored to their previous mute state.".to_owned(),
+                );
+            }
+        }
+        "idle" => push_wrapped(&mut lines, "No per-app audio recording is active."),
+        _ => {}
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1334,6 +1399,12 @@ fn operation_result_lines(
         }
         if kind == "library_catalog" {
             let lines = format_library_catalog_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "per_app_audio" {
+            let lines = format_per_app_audio_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -1435,6 +1506,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "per_app_audio"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1566,6 +1638,12 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "per_app_audio" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                self.action == "start"
+                    && matches!(key, "pid" | "format" | "output" | "mute_speakers" | "duration_ms")
+            });
         }
         fields
     }
@@ -1621,7 +1699,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "per_app_audio"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -1716,6 +1794,18 @@ impl OperationPanel {
                     "scan" => matches!(key, "root" | "directory"),
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
                     "report" | "recover" | "status" => key == "directory",
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "per_app_audio" {
+                let keep = match self.action {
+                    "start" => matches!(
+                        key,
+                        "pid" | "format" | "output" | "mute_speakers" | "duration_ms"
+                    ),
                     _ => false,
                 };
                 if !keep {
@@ -2054,6 +2144,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
+            } else if value == "per_app_audio" {
+                "status"
             } else {
                 "render"
             };
@@ -2086,6 +2178,14 @@ impl App {
                     "hardware".into(),
                     configured["hardware"].as_bool().unwrap_or(true),
                 );
+            }
+            if value == "per_app_audio" {
+                // The engine mutes the speakers by default and no setting
+                // persists this operation, so the toggle must show the state
+                // a run that never touches it would actually use.
+                self.operation
+                    .bool_defaults
+                    .insert("mute_speakers".into(), true);
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             self.operation.rows.clear();
@@ -2191,6 +2291,9 @@ impl App {
                 "watch_start" => "watch_start",
                 "watch_status" => "watch_status",
                 "watch_stop" => "watch_stop",
+                "list_sessions" => "list_sessions",
+                "start" => "start",
+                "stop" => "stop",
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
                 "summary" => "summary",
@@ -3170,6 +3273,7 @@ impl App {
                                     | "accel_kernels"
                                     | "codec_widgets"
                                     | "library_catalog"
+                                    | "per_app_audio"
                             )
                         {
                             CYAN

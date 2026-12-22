@@ -3138,6 +3138,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "per_app_audio",
+        "Capture one application's audio per-node and mute the speakers while recording (action list_sessions, start, stop or status; pid, format, output, mute_speakers, duration_ms)",
+        "{}",
+    ),
+    (
         "scene_transitions",
         "Scene transition (second, shape, duration_seconds)",
         r#"{"shape":"equal_power"}"#,

@@ -1176,6 +1176,33 @@ enum MuxBackend {
     Flv(FlvWriter),
 }
 
+/// Encode interleaved 32-bit float samples into a native `.flac` file: the
+/// `"fLaC"` stream, a STREAMINFO metadata block carrying the final sample
+/// count, and the FLAC frames produced by [`FlacStreamEncoder`].
+pub fn write_flac_file(
+    path: &Path,
+    sample_rate: u32,
+    channels: usize,
+    bits_per_sample: u16,
+    samples: &[f32],
+) -> R<()> {
+    let mut encoder = FlacStreamEncoder::new(sample_rate, channels, bits_per_sample);
+    let mut frames: Vec<u8> = Vec::new();
+    for (frame, _sample_count) in encoder.push_f32(samples) {
+        frames.extend_from_slice(&frame);
+    }
+    if let Some((frame, _sample_count)) = encoder.flush() {
+        frames.extend_from_slice(&frame);
+    }
+    // The STREAMINFO block is built after every frame so its total-sample
+    // count is the final one; the "fLaC" magic and the metadata block header
+    // come first, exactly as a native FLAC file stores them.
+    let mut document = encoder.mkv_codec_private();
+    document.extend_from_slice(&frames);
+    std::fs::write(path, document)
+        .map_err(|error| format!("The FLAC recording could not be written: {error}"))
+}
+
 pub struct ContainerMediaSink {
     base_path: PathBuf,
     segment_index: u32,

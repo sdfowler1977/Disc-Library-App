@@ -45,6 +45,7 @@ mod dvd_reader;
 #[allow(dead_code)] mod layout_scaling;
 mod library;
 mod library_catalog;
+mod per_app_audio;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
 mod scene_chapters;

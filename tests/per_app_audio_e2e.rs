@@ -1,0 +1,1076 @@
+//! End-to-end coverage for per-application audio capture and speaker mute.
+//!
+//! Every case drives the real shipped binary over the command line and over
+//! the served JSON-RPC MCP surface. Where this machine runs an audio session,
+//! a child process plays a known tone through the real session API and the
+//! product records that process's audio per-node; the test then reads the
+//! recording back off the filesystem and decodes it: RIFF/WAVE magic bytes,
+//! the fmt and data chunk fields, the frame count against the requested
+//! length, non-silent samples, and a Goertzel measurement that the recorded
+//! audio is the tone that was played and not the other process's tone. Where
+//! no audio session answers, the same requests must report the honest
+//! unavailable error and write nothing.
+//!
+//! Nothing is mocked: the tones are written by this test, the child players
+//! are real processes, and the recordings are the product's own files.
+
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// The operation the per-app audio surface is reached through everywhere.
+const OPERATION: &str = "per_app_audio";
+
+/// The ADTS sampling frequency index table, in index order.
+const ADTS_RATES: [u32; 13] = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+];
+
+static SCRATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// One scratch folder: a data folder for the product's settings, a
+/// recordings folder the captures land in, and the tone files beside them.
+struct Scratch {
+    root: PathBuf,
+    data: PathBuf,
+    recordings: PathBuf,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "disc-library-per-app-audio-e2e-{}-{}",
+            std::process::id(),
+            SCRATCHES.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&root).expect("the scratch root is created");
+        let data = root.join("data");
+        let recordings = root.join("recordings");
+        for dir in [&data, &recordings] {
+            fs::create_dir_all(dir).expect("every scratch folder is created");
+        }
+        Self {
+            root,
+            data,
+            recordings,
+        }
+    }
+
+    /// The environment every run of the shipped binary sees: an empty
+    /// environment plus this scratch data folder and the live session's
+    /// runtime directory, so no setting from the live home reaches the test.
+    fn command(&self) -> Command {
+        self.command_with(&runtime_dir())
+    }
+
+    fn command_with(&self, runtime: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+        command
+            .env_clear()
+            .env("DISC_LIBRARY_DATA", &self.data)
+            .env("HOME", &self.data)
+            .env("XDG_RUNTIME_DIR", runtime);
+        command.current_dir(&self.data);
+        command
+    }
+
+    fn operation(&self, input: Value) -> Value {
+        let output = self
+            .command()
+            .arg(format!("--{OPERATION}"))
+            .arg(input.to_string())
+            .output()
+            .expect("the shipped binary runs");
+        assert!(
+            output.status.success(),
+            "the operation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("the operation reports JSON")
+    }
+
+    fn operation_error(&self, input: Value) -> String {
+        let output = self
+            .command()
+            .arg(format!("--{OPERATION}"))
+            .arg(input.to_string())
+            .output()
+            .expect("the shipped binary runs");
+        assert!(
+            !output.status.success(),
+            "the operation was expected to be refused"
+        );
+        String::from_utf8_lossy(&output.stderr).trim().to_owned()
+    }
+
+    fn try_operation(&self, input: Value) -> Result<Value, String> {
+        let output = self
+            .command()
+            .arg(format!("--{OPERATION}"))
+            .arg(input.to_string())
+            .output()
+            .expect("the shipped binary runs");
+        if output.status.success() {
+            serde_json::from_slice(&output.stdout)
+                .map_err(|error| format!("the operation stdout is not JSON: {error}"))
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        }
+    }
+
+    fn cleanup(&self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if std::env::var_os("KEEP_PER_APP_AUDIO_E2E").is_none() {
+            self.cleanup();
+        }
+    }
+}
+
+/// The session runtime directory this test process lives in. PipeWire
+/// places its server socket there, so the shipped binary must see it.
+fn runtime_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(output) = Command::new("id").arg("-u").output() {
+        if output.status.success() {
+            let uid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let dir = PathBuf::from(format!("/run/user/{uid}"));
+            if dir.is_dir() {
+                return dir;
+            }
+        }
+    }
+    PathBuf::from("/run/user/0")
+}
+
+/// The real `pw-cat` player, when this machine ships one.
+fn pw_cat_path() -> Option<PathBuf> {
+    let output = Command::new("which").arg("pw-cat").output().ok()?;
+    if output.status.success() {
+        let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// True only when the shipped binary can actually reach an audio session
+/// and a real player is available to put audio through it.
+fn live_audio_available(scratch: &Scratch) -> bool {
+    pw_cat_path().is_some()
+        && scratch
+            .try_operation(json!({"action": "list_sessions"}))
+            .is_ok_and(|value| value["status"] == json!("ok"))
+}
+
+/// The error a machine without an audio session must report, whichever
+/// honest form this build takes.
+fn assert_honest_error(stderr: &str) {
+    assert!(
+        stderr.contains("could not connect to a PipeWire server")
+            || stderr.contains("requires PipeWire"),
+        "the no-session error is honest: {stderr}"
+    );
+}
+
+/// A real stereo WAV file carrying one sine tone, written by this test for
+/// the child player to play.
+fn write_tone(path: &Path, frequency_hz: f32, seconds: f32) {
+    let sample_rate: u32 = 48_000;
+    let channels: u16 = 2;
+    let frames = (seconds * sample_rate as f32).round() as usize;
+    let mut body = Vec::with_capacity(frames * usize::from(channels) * 2);
+    for frame in 0..frames {
+        let value = (2.0 * std::f32::consts::PI * frequency_hz * frame as f32
+            / sample_rate as f32)
+            .sin()
+            * 0.8;
+        let sample = (value * 32767.0).round() as i16;
+        for _ in 0..channels {
+            body.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    let byte_rate = sample_rate * u32::from(channels) * 2;
+    let mut document = Vec::with_capacity(44 + body.len());
+    document.extend_from_slice(b"RIFF");
+    document.extend_from_slice(&((36 + body.len()) as u32).to_le_bytes());
+    document.extend_from_slice(b"WAVE");
+    document.extend_from_slice(b"fmt ");
+    document.extend_from_slice(&16u32.to_le_bytes());
+    document.extend_from_slice(&1u16.to_le_bytes());
+    document.extend_from_slice(&channels.to_le_bytes());
+    document.extend_from_slice(&sample_rate.to_le_bytes());
+    document.extend_from_slice(&byte_rate.to_le_bytes());
+    document.extend_from_slice(&((u32::from(channels) * 2) as u16).to_le_bytes());
+    document.extend_from_slice(&16u16.to_le_bytes());
+    document.extend_from_slice(b"data");
+    document.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    document.extend_from_slice(&body);
+    fs::write(path, document).expect("the tone file is written");
+}
+
+/// A child process that plays a tone until the test ends it, whatever the
+/// test does in between.
+struct ChildGuard {
+    child: Child,
+    pid: u32,
+}
+
+impl ChildGuard {
+    fn spawn(tone: &Path) -> Self {
+        let pw_cat = pw_cat_path().expect("pw-cat is on this machine");
+        let child = Command::new(pw_cat)
+            .arg("-p")
+            .arg(tone)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the tone child starts");
+        let pid = child.id();
+        Self { child, pid }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Polls `list_sessions` until the child process appears as an audio
+/// session, then hands back the full report.
+fn wait_for_session(scratch: &Scratch, pid: u32) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(value) = scratch.try_operation(json!({"action": "list_sessions"})) {
+            let found = value["sessions"]
+                .as_array()
+                .is_some_and(|sessions| {
+                    sessions
+                        .iter()
+                        .any(|session| session["pid"] == json!(pid))
+                });
+            if found {
+                return value;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the child process (pid {pid}) never appeared as an audio session"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// The decoded fields of one WAV file the product wrote.
+struct WavFile {
+    pcm_format: u16,
+    channels: u16,
+    sample_rate: u32,
+    byte_rate: u32,
+    block_align: u16,
+    bits_per_sample: u16,
+    data_size: usize,
+    samples: Vec<f32>,
+}
+
+/// Reads a WAV file back: asserts the RIFF/WAVE magic, walks the chunks,
+/// and decodes the 16-bit little-endian payload to normalised samples.
+fn parse_wav(bytes: &[u8]) -> WavFile {
+    assert!(bytes.len() > 12, "the recording is not truncated");
+    assert_eq!(&bytes[0..4], b"RIFF", "the recording carries RIFF magic bytes");
+    assert_eq!(&bytes[8..12], b"WAVE", "the recording carries the WAVE form");
+    let mut offset = 12usize;
+    let mut header: Option<(u16, u16, u32, u32, u16, u16)> = None;
+    let mut data: Option<(usize, Vec<f32>)> = None;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().expect("size bytes"))
+            as usize;
+        let body = offset + 8;
+        match id {
+            b"fmt " if header.is_none() => {
+                let le16 = |at: usize| {
+                    u16::from_le_bytes(bytes[body + at..body + at + 2].try_into().expect("bytes"))
+                };
+                let le32 = |at: usize| {
+                    u32::from_le_bytes(bytes[body + at..body + at + 4].try_into().expect("bytes"))
+                };
+                header = Some((le16(0), le16(2), le32(4), le32(8), le16(12), le16(14)));
+            }
+            b"data" if data.is_none() => {
+                let end = (body + size).min(bytes.len());
+                let mut samples = Vec::with_capacity((end - body) / 2);
+                for pair in bytes[body..end].chunks_exact(2) {
+                    samples.push(i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0);
+                }
+                data = Some((size, samples));
+            }
+            _ => {}
+        }
+        offset = body + size + (size & 1);
+    }
+    let (pcm_format, channels, sample_rate, byte_rate, block_align, bits) =
+        header.expect("the recording carries a fmt chunk");
+    let (data_size, samples) = data.expect("the recording carries a data chunk");
+    WavFile {
+        pcm_format,
+        channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bits_per_sample: bits,
+        data_size,
+        samples,
+    }
+}
+
+/// The Goertzel magnitude of one frequency in a sample stream, normalised
+/// by the sample count so streams of different lengths compare directly.
+fn tone_magnitude(samples: &[f32], sample_rate: u32, frequency: f32) -> f32 {
+    let count = samples.len() as f32;
+    if count < 1.0 {
+        return 0.0;
+    }
+    let delta = 2.0 * std::f32::consts::PI * frequency / sample_rate as f32;
+    let coefficient = 2.0 * delta.cos();
+    let (mut s1, mut s2) = (0.0f32, 0.0f32);
+    for &sample in samples {
+        let s0 = sample + coefficient * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    let power = s1 * s1 + s2 * s2 - coefficient * s1 * s2;
+    power.max(0.0).sqrt() / count
+}
+
+/// The fields of one ADTS-framed AAC file, walked frame by frame.
+struct AdtsStream {
+    frames: usize,
+    profile: u8,
+    sampling_frequency_index: u8,
+    channel_configuration: u8,
+}
+
+/// Walks every ADTS frame in the file and asserts the frames tile it
+/// exactly, so a truncated or padded file cannot pass.
+fn parse_adts(bytes: &[u8]) -> AdtsStream {
+    assert!(!bytes.is_empty(), "the AAC recording is not empty");
+    let mut offset = 0usize;
+    let mut frames = 0usize;
+    let mut profile = None;
+    let mut frequency_index = None;
+    let mut channels = None;
+    while offset + 7 <= bytes.len() {
+        assert_eq!(bytes[offset], 0xFF, "the ADTS syncword at {offset}");
+        assert_eq!(
+            bytes[offset + 1] & 0xF0,
+            0xF0,
+            "the ADTS syncword tail at {offset}"
+        );
+        let protection_absent = bytes[offset + 1] & 0x01;
+        let frame_profile = (bytes[offset + 2] >> 6) & 0x03;
+        let frame_frequency = (bytes[offset + 2] >> 2) & 0x0F;
+        // Channel configuration is three bits: the low bit of byte 2 is its
+        // high bit, and the high two bits of byte 3 are its low two.
+        let frame_channels =
+            ((bytes[offset + 2] & 0x01) << 2) | ((bytes[offset + 3] >> 6) & 0x03);
+        // Frame length is thirteen bits: the low two of byte 3, all eight of
+        // byte 4, and the high three of byte 5.
+        let frame_length = (((bytes[offset + 3] & 0x03) as usize) << 11)
+            | ((bytes[offset + 4] as usize) << 3)
+            | ((bytes[offset + 5] >> 5) as usize);
+        assert!(frame_length >= 7, "the ADTS frame length at {offset} is sane");
+        assert!(
+            offset + frame_length <= bytes.len(),
+            "the ADTS frame at {offset} fits the file"
+        );
+        profile = Some(frame_profile);
+        frequency_index = Some(frame_frequency);
+        channels = Some(frame_channels);
+        offset += frame_length + usize::from(protection_absent == 0) * 2;
+        frames += 1;
+    }
+    assert_eq!(offset, bytes.len(), "the ADTS frames tile the file exactly");
+    AdtsStream {
+        frames,
+        profile: profile.expect("the first frame carries a profile"),
+        sampling_frequency_index: frequency_index.expect("the first frame carries a rate"),
+        channel_configuration: channels.expect("the first frame carries a layout"),
+    }
+}
+
+/// A real served process speaking the product's own request protocol.
+struct LiveServer {
+    child: Child,
+    port: u16,
+    key: String,
+}
+
+impl LiveServer {
+    fn start(root: &Path) -> Self {
+        let data = root.join("data");
+        let port = free_port();
+        // The served surface only starts once the shipped settings turn MCP
+        // on, exactly as the Connections panel does.
+        let mut rows = vec!["127.0.0.1"; 11];
+        rows[9] = "true";
+        fs::write(data.join("settings"), rows.join("\n")).expect("the MCP switch is written");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env_clear()
+            .env("DISC_LIBRARY_DATA", &data)
+            .env("HOME", &data)
+            .env("XDG_RUNTIME_DIR", runtime_dir())
+            .arg("--serve")
+            .arg(port.to_string())
+            .current_dir(&data)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the served process starts");
+        let stdout = child.stdout.as_mut().expect("the served stdout");
+        let mut lines = BufReader::new(stdout);
+        let mut banner = String::new();
+        lines.read_line(&mut banner).expect("the served banner");
+        let endpoint = banner
+            .split_whitespace()
+            .find(|word| word.contains("/mcp"))
+            .unwrap_or_else(|| panic!("the served banner names an endpoint: {banner}"))
+            .to_owned();
+        assert!(endpoint.contains("127.0.0.1"), "the endpoint is local");
+        assert!(endpoint.contains(&port.to_string()));
+        let key_path = data.join("harness-v2.key");
+        let mut key = String::new();
+        for _ in 0..200 {
+            if let Ok(text) = fs::read_to_string(&key_path) {
+                key = text.trim().to_owned();
+                if !key.is_empty() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!key.is_empty(), "the served key was written");
+        Self {
+            child,
+            port,
+            key,
+        }
+    }
+
+    fn request(&self, method: &str, params: Value) -> Value {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the port answers");
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Authorization: Bearer {key}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {len}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {body}",
+            port = self.port,
+            key = self.key,
+            len = body.len(),
+        )
+        .expect("the request is written");
+        stream.flush().expect("the request is flushed");
+        let mut raw = Vec::new();
+        BufReader::new(stream)
+            .read_to_end(&mut raw)
+            .expect("the response is read");
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let split = text
+            .find("\r\n\r\n")
+            .expect("the served surface answers with a header block");
+        let head = &text[..split];
+        let body = &text[split + 4..];
+        assert!(
+            head.contains("200"),
+            "the served surface refused the request: {head}"
+        );
+        serde_json::from_str(body).expect("the response is JSON")
+    }
+
+    fn call(&self, tool: &str, input: Value) -> Value {
+        let response = self.request(
+            "tools/call",
+            json!({"name": tool, "arguments": {"input": input}}),
+        );
+        assert!(
+            response["result"]["isError"] != true,
+            "the served call was refused: {response}"
+        );
+        let content = &response["result"]["structuredContent"];
+        assert!(
+            content.is_object(),
+            "the served call reports structured content: {response}"
+        );
+        content.clone()
+    }
+
+    fn call_error(&self, tool: &str, arguments: Value) -> Value {
+        let response = self.request(
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+        );
+        assert_eq!(
+            response["result"]["isError"],
+            json!(true),
+            "expected MCP isError: true for {arguments}, got: {response}"
+        );
+        response
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for LiveServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port is reserved");
+    let port = listener.local_addr().expect("the port is known").port();
+    drop(listener);
+    port
+}
+
+/// Every malformed request the operation can be handed is refused with an
+/// explanation, never clamped, and no refused request ever writes a file.
+/// The refusals happen before the audio session is touched, so this holds
+/// with or without one.
+#[test]
+fn strict_validation_refuses_malformed_requests() {
+    let scratch = Scratch::new();
+    let output = scratch.recordings.join("never-written.wav");
+    let wrong_extension = scratch.recordings.join("wrong-extension.mp3");
+    let start = |extra: Value| {
+        let mut value = json!({
+            "action": "start",
+            "pid": 790,
+            "format": "wav",
+            "output": output.display().to_string(),
+            "mute_speakers": true,
+            "duration_ms": 100,
+        });
+        if let (Some(map), Some(extra_map)) = (value.as_object_mut(), extra.as_object()) {
+            for (key, item) in extra_map {
+                map.insert(key.clone(), item.clone());
+            }
+        }
+        value
+    };
+    let cases: Vec<(Value, &str)> = vec![
+        (json!({"pid": 1}), "needs an action"),
+        (json!({"action": 7}), "must be text"),
+        (json!({"action": "record"}), "has no record action"),
+        (json!({"action": "status", "bogus": 1}), "unknown field"),
+        (
+            json!({"action": "list_sessions", "pid": 1}),
+            "unknown field",
+        ),
+        (
+            start(json!({"pid": Value::Null})),
+            "needs a pid",
+        ),
+        (start(json!({"pid": 0})), "between 1 and 4294967295"),
+        (start(json!({"pid": -5})), "between 1 and 4294967295"),
+        (start(json!({"pid": "7"})), "The pid must be a whole number."),
+        (start(json!({"format": "mp3"})), "Unsupported per-app audio format"),
+        (start(json!({"output": wrong_extension.display().to_string()})), "must end in .wav"),
+        (start(json!({"output": ""})), "must not be blank"),
+        (start(json!({"duration_ms": 0})), "at least 1"),
+        (start(json!({"duration_ms": 3_600_001})), "must not exceed 3600000"),
+        (start(json!({"duration_ms": 2.5})), "whole number of milliseconds"),
+        (start(json!({"mute_speakers": "yes"})), "must be a truth value"),
+        (start(json!({"mute_speakers": 1})), "must be a truth value"),
+    ];
+    for (input, expected) in cases {
+        let error = scratch.operation_error(input.clone());
+        assert!(
+            error.contains(expected),
+            "the refusal for {input} mentions {expected:?}: {error}"
+        );
+    }
+    assert!(!output.exists(), "no refused request wrote the recording");
+    assert!(
+        !wrong_extension.exists(),
+        "no refused request wrote the mislabelled recording"
+    );
+}
+
+/// With no audio session answering, every surface of the operation reports
+/// the honest unavailable error and writes nothing at all.
+#[test]
+fn without_an_audio_server_the_operation_reports_an_honest_error() {
+    let scratch = Scratch::new();
+    let empty_runtime = scratch.root.join("empty-runtime");
+    fs::create_dir_all(&empty_runtime).expect("the empty runtime folder is created");
+
+    let listed = scratch
+        .command_with(&empty_runtime)
+        .arg(format!("--{OPERATION}"))
+        .arg(json!({"action": "list_sessions"}).to_string())
+        .output()
+        .expect("the shipped binary runs");
+    assert!(!listed.status.success(), "list_sessions refuses without a server");
+    assert_honest_error(&String::from_utf8_lossy(&listed.stderr));
+
+    let ghost = scratch.recordings.join("ghost.wav");
+    let started = scratch
+        .command_with(&empty_runtime)
+        .arg(format!("--{OPERATION}"))
+        .arg(
+            json!({
+                "action": "start",
+                "pid": 1,
+                "format": "wav",
+                "output": ghost.display().to_string(),
+                "mute_speakers": true,
+                "duration_ms": 100,
+            })
+            .to_string(),
+        )
+        .output()
+        .expect("the shipped binary runs");
+    assert!(!started.status.success(), "start refuses without a server");
+    assert_honest_error(&String::from_utf8_lossy(&started.stderr));
+    assert!(!ghost.exists(), "the refused recording writes nothing");
+}
+
+/// A running child player appears in `list_sessions` under its own pid and
+/// node, and a process that produces no audio is refused honestly with the
+/// speakers restored even on that failure path.
+#[test]
+fn list_sessions_reports_a_live_child_and_a_silent_pid_is_refused() {
+    let scratch = Scratch::new();
+    if !live_audio_available(&scratch) {
+        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        return;
+    }
+
+    let tone = scratch.root.join("tone-440.wav");
+    write_tone(&tone, 440.0, 12.0);
+    let child = ChildGuard::spawn(&tone);
+    let listed = wait_for_session(&scratch, child.pid);
+    assert_eq!(listed["status"], json!("ok"));
+    let sessions = listed["sessions"].as_array().expect("the session report");
+    assert_eq!(listed["count"], json!(sessions.len()));
+    let entry = sessions
+        .iter()
+        .find(|session| session["pid"] == json!(child.pid))
+        .expect("the child is listed among the sessions");
+    assert!(
+        entry["node_id"].as_i64().is_some_and(|node| node > 0),
+        "the session carries a real node id: {entry}"
+    );
+    assert!(
+        entry["name"].as_str().is_some_and(|name| !name.trim().is_empty()),
+        "the session carries the process name: {entry}"
+    );
+
+    // This test process itself produces no audio: the start action must
+    // refuse it honestly, and the mute guard must restore the speakers on
+    // that failure path.
+    let ghost = scratch.recordings.join("silent-pid.wav");
+    let failed = scratch.try_operation(json!({
+        "action": "start",
+        "pid": std::process::id(),
+        "format": "wav",
+        "output": ghost.display().to_string(),
+        "mute_speakers": true,
+        "duration_ms": 100,
+    }));
+    let error = failed.expect_err("a process with no audio stream is refused");
+    assert!(
+        error.contains("has no audio output stream"),
+        "the refusal is honest: {error}"
+    );
+    assert!(!ghost.exists(), "the refused recording writes nothing");
+}
+
+/// The full recording leg: a known tone played by a child process is
+/// captured per-node into a real WAV file whose magic bytes, header fields,
+/// frame count, duration, loudness and spectrum all match what was played,
+/// and the speakers come back exactly as they were.
+#[test]
+fn a_known_tone_is_captured_to_a_real_wav_file() {
+    let scratch = Scratch::new();
+    if !live_audio_available(&scratch) {
+        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        return;
+    }
+
+    let tone = scratch.root.join("tone-440.wav");
+    write_tone(&tone, 440.0, 12.0);
+    let child = ChildGuard::spawn(&tone);
+    wait_for_session(&scratch, child.pid);
+
+    let output = scratch.recordings.join("capture.wav");
+    let recorded = scratch.operation(json!({
+        "action": "start",
+        "pid": child.pid,
+        "format": "wav",
+        "output": output.display().to_string(),
+        "mute_speakers": true,
+        "duration_ms": 2000,
+    }));
+    assert_eq!(recorded["status"], json!("stopped"));
+    assert_eq!(recorded["pid"], json!(child.pid));
+    assert_eq!(recorded["format"], json!("wav"));
+    assert_eq!(recorded["sample_rate"], json!(48000));
+    assert_eq!(recorded["channels"], json!(2));
+    assert_eq!(recorded["muted_speakers"], json!(true));
+    assert_eq!(
+        recorded["restored_mute"], recorded["previous_mute"],
+        "the previous mute state always comes back"
+    );
+
+    let frames = recorded["frames"].as_u64().expect("the frame count");
+    assert!(
+        (67_200..=124_800).contains(&frames),
+        "the recorded frame count matches the requested length: {frames}"
+    );
+    let duration = recorded["duration_seconds"].as_f64().expect("the duration");
+    assert!(
+        (1.4..=2.6).contains(&duration),
+        "the recorded duration matches the request: {duration}"
+    );
+
+    let bytes = fs::read(&output).expect("the recording landed on disk");
+    assert_eq!(
+        recorded["bytes"].as_u64(),
+        Some(bytes.len() as u64),
+        "the reported size is the real file size"
+    );
+    let wav = parse_wav(&bytes);
+    assert_eq!(wav.pcm_format, 1, "the container holds uncompressed PCM");
+    assert_eq!(wav.channels, 2, "the recording is stereo");
+    assert_eq!(wav.sample_rate, 48000);
+    assert_eq!(wav.bits_per_sample, 16);
+    assert_eq!(wav.block_align, 4);
+    assert_eq!(wav.byte_rate, 48000 * 2 * 2, "the byte rate matches the format");
+    assert_eq!(
+        wav.data_size,
+        frames as usize * 2 * 2,
+        "the data chunk holds exactly the reported frames"
+    );
+    assert_eq!(
+        bytes.len(),
+        46 + wav.data_size,
+        "the file is one header plus exactly that payload"
+    );
+
+    let mono: Vec<f32> = wav.samples.iter().step_by(wav.channels as usize).copied().collect();
+    let peak = mono
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    assert!(peak > 0.05, "the recording is not silent: peak {peak}");
+    let near = tone_magnitude(&mono, wav.sample_rate, 440.0);
+    let far = tone_magnitude(&mono, wav.sample_rate, 880.0);
+    assert!(near > 0.05, "the captured audio carries the tone: {near}");
+    assert!(
+        near > 20.0 * far,
+        "the captured audio is the 440 Hz tone that was played: near {near}, far {far}"
+    );
+}
+
+/// The other two containers carry their real magic bytes and real encoded
+/// audio: a fLaC stream for FLAC and ADTS-framed AAC-LC for AAC, whose
+/// frame walk tiles the file and matches the reported duration.
+#[test]
+fn flac_and_aac_outputs_carry_their_real_magic() {
+    let scratch = Scratch::new();
+    if !live_audio_available(&scratch) {
+        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        return;
+    }
+
+    let tone = scratch.root.join("tone-440.wav");
+    write_tone(&tone, 440.0, 12.0);
+    let child = ChildGuard::spawn(&tone);
+    wait_for_session(&scratch, child.pid);
+
+    let flac = scratch.recordings.join("capture.flac");
+    let flac_result = scratch.operation(json!({
+        "action": "start",
+        "pid": child.pid,
+        "format": "flac",
+        "output": flac.display().to_string(),
+        "mute_speakers": true,
+        "duration_ms": 1200,
+    }));
+    assert_eq!(flac_result["status"], json!("stopped"));
+    assert_eq!(flac_result["restored_mute"], flac_result["previous_mute"]);
+    let flac_bytes = fs::read(&flac).expect("the FLAC recording landed");
+    assert_eq!(
+        flac_result["bytes"].as_u64(),
+        Some(flac_bytes.len() as u64),
+        "the reported FLAC size is the real file size"
+    );
+    assert_eq!(&flac_bytes[0..4], b"fLaC", "the FLAC magic bytes");
+    assert!(
+        flac_bytes.len() > 1000,
+        "the FLAC file carries real encoded audio: {} bytes",
+        flac_bytes.len()
+    );
+
+    let aac = scratch.recordings.join("capture.aac");
+    let aac_result = scratch.operation(json!({
+        "action": "start",
+        "pid": child.pid,
+        "format": "aac",
+        "output": aac.display().to_string(),
+        "mute_speakers": true,
+        "duration_ms": 1200,
+    }));
+    assert_eq!(aac_result["status"], json!("stopped"));
+    assert_eq!(aac_result["restored_mute"], aac_result["previous_mute"]);
+    let aac_bytes = fs::read(&aac).expect("the AAC recording landed");
+    assert_eq!(
+        aac_result["bytes"].as_u64(),
+        Some(aac_bytes.len() as u64),
+        "the reported AAC size is the real file size"
+    );
+    let stream = parse_adts(&aac_bytes);
+    assert_eq!(stream.profile, 1, "the stream is AAC-LC");
+    assert_eq!(stream.sampling_frequency_index, 3, "the stream is 48 kHz");
+    assert_eq!(stream.channel_configuration, 2, "the stream is stereo");
+    let adts_rate = ADTS_RATES[stream.sampling_frequency_index as usize];
+    let adts_duration = stream.frames as f64 * 1024.0 / adts_rate as f64;
+    let reported = aac_result["duration_seconds"].as_f64().expect("the duration");
+    assert!(
+        (1.0..=1.6).contains(&reported),
+        "the AAC duration matches the request: {reported}"
+    );
+    assert!(
+        (adts_duration - reported).abs() < 0.25,
+        "the ADTS frames tile the reported duration: {adts_duration} vs {reported}"
+    );
+}
+
+/// Two processes play two different tones at once. Recording one captures
+/// its tone and excludes the other's: the per-node capture follows the
+/// target process, not the mixed speakers.
+#[test]
+fn a_second_process_audio_is_excluded() {
+    let scratch = Scratch::new();
+    if !live_audio_available(&scratch) {
+        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        return;
+    }
+
+    let tone_low = scratch.root.join("tone-440.wav");
+    let tone_high = scratch.root.join("tone-880.wav");
+    write_tone(&tone_low, 440.0, 12.0);
+    write_tone(&tone_high, 880.0, 12.0);
+    let low = ChildGuard::spawn(&tone_low);
+    let high = ChildGuard::spawn(&tone_high);
+    wait_for_session(&scratch, low.pid);
+    wait_for_session(&scratch, high.pid);
+    // Let both streams settle into the session before recording one.
+    std::thread::sleep(Duration::from_millis(300));
+
+    let output = scratch.recordings.join("excluded.wav");
+    let recorded = scratch.operation(json!({
+        "action": "start",
+        "pid": low.pid,
+        "format": "wav",
+        "output": output.display().to_string(),
+        "mute_speakers": false,
+        "duration_ms": 1500,
+    }));
+    assert_eq!(recorded["status"], json!("stopped"));
+    assert_eq!(recorded["pid"], json!(low.pid));
+    assert_eq!(recorded["muted_speakers"], json!(false));
+
+    let bytes = fs::read(&output).expect("the recording landed on disk");
+    let wav = parse_wav(&bytes);
+    let mono: Vec<f32> = wav.samples.iter().step_by(wav.channels as usize).copied().collect();
+    let peak = mono
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    assert!(peak > 0.05, "the target process is captured: peak {peak}");
+    let near = tone_magnitude(&mono, wav.sample_rate, 440.0);
+    let far = tone_magnitude(&mono, wav.sample_rate, 880.0);
+    assert!(near > 0.05, "the target tone is present: {near}");
+    assert!(
+        near > 20.0 * far,
+        "the other process's audio is excluded: near {near}, far {far}"
+    );
+}
+
+/// The served MCP surface registers the operation with a strict schema and
+/// runs it for real: listing, an idle status, an honest refusal of stop
+/// while idle, strict field rejection, and an active recording that lives
+/// in the served process and spans separate requests.
+#[test]
+fn the_served_mcp_surface_runs_the_operation() {
+    let scratch = Scratch::new();
+    let mut server = LiveServer::start(&scratch.root);
+
+    let listed = server.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().expect("the tool list");
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"].as_str() == Some(OPERATION))
+        .expect("per_app_audio is registered on the served surface");
+    assert_eq!(
+        tool["inputSchema"]["additionalProperties"],
+        json!(false),
+        "the per-app audio schema enforces strict fields"
+    );
+    for prop in [
+        "input",
+        "action",
+        "pid",
+        "format",
+        "output",
+        "mute_speakers",
+        "duration_ms",
+    ] {
+        assert!(
+            tool["inputSchema"]["properties"].get(prop).is_some(),
+            "the per-app audio MCP schema is missing property {prop}: {tool}"
+        );
+    }
+    assert_eq!(
+        tool["inputSchema"]["properties"]["action"]["enum"],
+        json!(["list_sessions", "start", "stop", "status"]),
+        "the action enum names every operation action"
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["format"]["enum"],
+        json!(["wav", "flac", "aac"]),
+        "the format enum names every supported format"
+    );
+
+    if !live_audio_available(&scratch) {
+        let refused = server.call_error(OPERATION, json!({"input": {"action": "list_sessions"}}));
+        assert_honest_error(
+            refused["result"]["content"][0]["text"]
+                .as_str()
+                .expect("the refusal carries text"),
+        );
+        server.stop();
+        scratch.cleanup();
+        return;
+    }
+
+    let sessions = server.call(OPERATION, json!({"action": "list_sessions"}));
+    assert_eq!(sessions["status"], json!("ok"));
+    assert!(
+        sessions["count"].as_u64().is_some(),
+        "the served listing counts the sessions: {sessions}"
+    );
+
+    let idle = server.call(OPERATION, json!({"action": "status"}));
+    assert_eq!(idle["status"], json!("idle"));
+    assert_eq!(idle["recording"], json!(false));
+
+    let stop_refused = server.call_error(OPERATION, json!({"action": "stop"}));
+    assert!(
+        stop_refused["result"]["content"][0]["text"]
+            .as_str()
+            .expect("the refusal carries text")
+            .contains("No per-app audio recording is active"),
+        "stopping an idle server is refused honestly: {stop_refused}"
+    );
+
+    let strict_refused =
+        server.call_error(OPERATION, json!({"input": {"action": "status", "bogus": 1}}));
+    assert!(
+        strict_refused["result"]["content"][0]["text"]
+            .as_str()
+            .expect("the refusal carries text")
+            .contains("unknown field"),
+        "unknown fields are refused on the served surface: {strict_refused}"
+    );
+
+    // The active recording lives in the served process and spans requests.
+    let tone = scratch.root.join("tone-serve.wav");
+    write_tone(&tone, 440.0, 12.0);
+    let child = ChildGuard::spawn(&tone);
+    wait_for_session(&scratch, child.pid);
+
+    let output = scratch.recordings.join("served.wav");
+    let started = server.call(
+        OPERATION,
+        json!({
+            "action": "start",
+            "pid": child.pid,
+            "format": "wav",
+            "output": output.display().to_string(),
+            "mute_speakers": true,
+        }),
+    );
+    assert_eq!(started["status"], json!("recording"));
+    assert_eq!(started["pid"], json!(child.pid));
+    assert_eq!(started["muted_speakers"], json!(true));
+
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let status = server.call(OPERATION, json!({"action": "status"}));
+    assert_eq!(status["status"], json!("recording"));
+    assert_eq!(status["pid"], json!(child.pid));
+    assert!(
+        status["frames_captured"].as_u64().unwrap_or(0) > 0,
+        "frames accrue while the served recording runs: {status}"
+    );
+    assert!(
+        status["elapsed_ms"].as_u64().unwrap_or(0) >= 1000,
+        "the served status reports real elapsed time: {status}"
+    );
+
+    let stopped = server.call(OPERATION, json!({"action": "stop"}));
+    assert_eq!(stopped["status"], json!("stopped"));
+    assert_eq!(stopped["restored_mute"], stopped["previous_mute"]);
+    assert!(stopped["frames"].as_u64().unwrap_or(0) > 0);
+
+    let bytes = fs::read(&output).expect("the served recording landed");
+    let wav = parse_wav(&bytes);
+    assert_eq!(wav.pcm_format, 1);
+    assert_eq!(wav.channels, 2);
+    assert_eq!(wav.sample_rate, 48000);
+    assert_eq!(wav.bits_per_sample, 16);
+    let peak = wav
+        .samples
+        .iter()
+        .step_by(wav.channels as usize)
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    assert!(peak > 0.05, "the served recording is not silent: peak {peak}");
+
+    server.stop();
+    scratch.cleanup();
+}

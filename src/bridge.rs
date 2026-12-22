@@ -4919,6 +4919,17 @@ impl Desktop {
                     "tile_width": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
+            } else if name == "per_app_audio" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["list_sessions", "start", "stop", "status"]},
+                    "pid": {"type": "integer"},
+                    "format": {"type": "string", "enum": ["wav", "flac", "aac"]},
+                    "output": {"type": "string"},
+                    "mute_speakers": {"type": "boolean"},
+                    "duration_ms": {"type": "integer"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5055,7 +5066,7 @@ impl App for Desktop {
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
             if matches!(
                 k,
-                "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
+                "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels" | "per_app_audio"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
