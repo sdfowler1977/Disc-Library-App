@@ -96,6 +96,22 @@ fn pes_payload(bytes: &[u8]) -> Result<&[u8], String> {
         .ok_or_else(|| "Truncated transport PES packet".into())
 }
 
+/// Classify the payload of a private stream: ADTS frames carry AAC, the
+/// syncword names AC-3, and a strict MPEG audio scan names MP2. A payload
+/// none of the built-in decoders recognises carries no classification.
+fn private_payload(bytes: &[u8]) -> Option<Codec> {
+    if bytes.len() >= 7 && bytes[0] == 0xff && bytes[1] & 0xf0 == 0xf0 && bytes[1] & 0x06 == 0 {
+        return Some(Codec::Aac);
+    }
+    if bytes.len() >= 4 && bytes[0] == 0x0b && bytes[1] == 0x77 {
+        return Some(Codec::Ac3);
+    }
+    if super::mp2::looks_like_mpeg_audio(bytes) {
+        return Some(Codec::MpegAudio);
+    }
+    None
+}
+
 pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
     demux_inner(bytes, false)
 }
@@ -281,20 +297,7 @@ fn demux_inner(bytes: &[u8], prefix_only: bool) -> Result<Vec<Track>, String> {
         if bytes.is_empty() || tracks.contains_key(&pid) {
             continue;
         }
-        let detected = if bytes.len() >= 2 && bytes[0] == 0x0B && bytes[1] == 0x77 {
-            Some(Codec::Ac3)
-        } else if bytes.len() >= 7 && bytes[0] == 0xFF && (bytes[1] & 0xF6) == 0xF0 {
-            Some(Codec::Aac)
-        } else if bytes.len() >= 4
-            && bytes[0] == 0xFF
-            && (bytes[1] & 0xE0) == 0xE0
-            && (bytes[1] & 0x06) != 0
-        {
-            Some(Codec::MpegAudio)
-        } else {
-            None
-        };
-        if let Some(codec) = detected {
+        if let Some(codec) = private_payload(&bytes) {
             tracks.insert(
                 pid,
                 Track {
@@ -307,7 +310,9 @@ fn demux_inner(bytes: &[u8], prefix_only: bool) -> Result<Vec<Track>, String> {
         }
     }
     if !prefix_only {
-        if let Some(missing) = tracks.values().find(|track| track.bytes.is_empty() && track.codec != Codec::Pgs) {
+        if let Some(missing) =
+            tracks.values().find(|track| track.bytes.is_empty() && track.codec != Codec::Pgs)
+        {
             return Err(format!("No payload for transport stream {}", missing.pid));
         }
     }
@@ -391,6 +396,44 @@ mod tests {
             demux(&prefixed).expect("prefixed transport")[1].bytes,
             b"english"
         );
+    }
+
+    #[test]
+    fn private_streams_yield_a_track_the_payload_classifies() {
+        let pat = [0, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0];
+        // Three private sections carry what the program table does not name:
+        // ADTS frames, an AC-3 syncword, and bytes no decoder knows.
+        let pmt = [
+            0, 2, 0xb0, 33, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0x06, 0xe1,
+            2, 0xf0, 0, 0x06, 0xe1, 3, 0xf0, 0, 0x06, 0xe1, 4, 0xf0, 0, 0, 0, 0, 0,
+        ];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&packet(0, true, 0, &pat[..7]));
+        bytes.extend_from_slice(&packet(0, false, 1, &pat[7..]));
+        bytes.extend_from_slice(&packet(256, true, 0, &pmt));
+        let mut pes = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0];
+        pes.extend_from_slice(&[1, 2, 3, 4]);
+        bytes.extend_from_slice(&packet(257, true, 0, &pes));
+        let adts = [
+            0xffu8, 0xf1, 0x50, 0x80, 0x01, 0x27, 0xff, 1, 2, 0xff, 0xf1, 0x50, 0x80, 0x01, 0x27,
+            0xff, 3, 4,
+        ];
+        let mut pes = vec![0, 0, 1, 0xbd, 0, 0, 0x80, 0, 0];
+        pes.extend_from_slice(&adts);
+        bytes.extend_from_slice(&packet(258, true, 0, &pes));
+        let mut pes = vec![0, 0, 1, 0xbd, 0, 0, 0x80, 0, 0];
+        pes.extend_from_slice(&[0x0b, 0x77, 0x2f, 0x60]);
+        bytes.extend_from_slice(&packet(259, true, 0, &pes));
+        let mut pes = vec![0, 0, 1, 0xbd, 0, 0, 0x80, 0, 0];
+        pes.extend_from_slice(&[0x7f, 0xfe, 0x80, 0x01, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&packet(260, true, 0, &pes));
+        let tracks = demux(&bytes).expect("private streams");
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].codec, Codec::H264);
+        assert_eq!(tracks[1].codec, Codec::Aac);
+        assert_eq!(tracks[1].bytes, adts);
+        assert_eq!(tracks[2].codec, Codec::Ac3);
+        assert_eq!(tracks[2].bytes, [0x0b, 0x77, 0x2f, 0x60]);
     }
 
     #[test]

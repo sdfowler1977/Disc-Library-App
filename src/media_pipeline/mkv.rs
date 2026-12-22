@@ -162,8 +162,39 @@ pub struct MkvWriter {
 
 impl MkvWriter {
     pub fn create(output: &Path, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
-        let file = File::create(output)
-            .map_err(|e| format!("Cannot create Matroska file {}: {e}", output.display()))?;
+        Self::create_inner(output, "matroska", title, tracks, false)
+    }
+
+    /// Create a fresh Matroska (`.mkv`) or WebM (`.webm`) container with
+    /// playback-only metadata (`MuxingApp`/`WritingApp = "media"`, no digital
+    /// trail) and exclusive creation (`create_new`) so existing files and
+    /// symlinks are never overwritten.
+    pub fn create_clean(
+        output: &Path,
+        doc_type: &str,
+        title: &str,
+        tracks: &[MkvTrackSpec],
+    ) -> R<Self> {
+        Self::create_inner(output, doc_type, title, tracks, true)
+    }
+
+    fn create_inner(
+        output: &Path,
+        doc_type: &str,
+        title: &str,
+        tracks: &[MkvTrackSpec],
+        clean_exclusive: bool,
+    ) -> R<Self> {
+        let file = if clean_exclusive {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(output)
+                .map_err(|e| format!("Cannot create {doc_type} file {}: {e}", output.display()))?
+        } else {
+            File::create(output)
+                .map_err(|e| format!("Cannot create Matroska file {}: {e}", output.display()))?
+        };
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
 
         // 1. EBML Header (0x1A45DFA3)
@@ -172,7 +203,7 @@ impl MkvWriter {
         ebml_body.extend_from_slice(&elem_uint(0x42F7, 1)); // EBMLReadVersion
         ebml_body.extend_from_slice(&elem_uint(0x42F2, 4)); // EBMLMaxIDLength
         ebml_body.extend_from_slice(&elem_uint(0x42F3, 8)); // EBMLMaxSizeLength
-        ebml_body.extend_from_slice(&elem_str(0x4282, "matroska")); // DocType
+        ebml_body.extend_from_slice(&elem_str(0x4282, doc_type)); // DocType
         ebml_body.extend_from_slice(&elem_uint(0x4287, 4)); // DocTypeVersion
         ebml_body.extend_from_slice(&elem_uint(0x4285, 2)); // DocTypeReadVersion
         let ebml_elem = elem_bytes(0x1A45_DFA3, &ebml_body);
@@ -193,8 +224,13 @@ impl MkvWriter {
         // 3. Info (0x1549A966) with fixed 8-byte Duration f64 placeholder
         let mut info_body = Vec::new();
         info_body.extend_from_slice(&elem_uint(0x2AD7B1, 1_000_000)); // TimestampScale = 1ms
-        info_body.extend_from_slice(&elem_str(0x4D80, "Disc Library"));
-        info_body.extend_from_slice(&elem_str(0x5741, "Disc Library Pure-Rust MKV Muxer"));
+        if clean_exclusive {
+            info_body.extend_from_slice(&elem_str(0x4D80, "media"));
+            info_body.extend_from_slice(&elem_str(0x5741, "media"));
+        } else {
+            info_body.extend_from_slice(&elem_str(0x4D80, "Disc Library"));
+            info_body.extend_from_slice(&elem_str(0x5741, "Disc Library Pure-Rust MKV Muxer"));
+        }
         if !title.is_empty() {
             info_body.extend_from_slice(&elem_str(0x7BA9, title));
         }
@@ -230,6 +266,21 @@ impl MkvWriter {
             entry.extend_from_slice(&elem_str(0x86, &tr.codec_id)); // CodecID
             if !tr.codec_private.is_empty() {
                 entry.extend_from_slice(&elem_bytes(0x63A2, &tr.codec_private));
+            }
+            if tr.codec_id == "A_OPUS" {
+                let pre_skip = if tr.codec_private.len() >= 12
+                    && tr.codec_private.starts_with(b"OpusHead")
+                {
+                    u64::from(u16::from_le_bytes([
+                        tr.codec_private[10],
+                        tr.codec_private[11],
+                    ]))
+                } else {
+                    120
+                };
+                let codec_delay_ns = pre_skip.saturating_mul(1_000_000_000) / 48_000;
+                entry.extend_from_slice(&elem_uint(0x56AA, codec_delay_ns)); // CodecDelay
+                entry.extend_from_slice(&elem_uint(0x56BB, 80_000_000)); // SeekPreRoll = 80ms
             }
             match &tr.kind {
                 MkvTrackKind::Video {

@@ -1145,8 +1145,8 @@ fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions
     Ok(options)
 }
 
-/// Validate that every key in an explicit `network_delivery` or
-/// `memory_budget` request belongs to the chosen action.
+/// Validate that every key in an explicit `network_delivery`, `memory_budget`
+/// or `video_filters` request belongs to the chosen action or effect.
 fn validate_strict_operation_fields(
     name: &str,
     fields: &serde_json::Map<String, Value>,
@@ -1310,9 +1310,345 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "video_filters" => {
+            validate_video_filters_fields(fields)?;
+        }
         _ => {}
     }
     Ok(())
+}
+
+/// The request fields every `video_filters` call may carry: the two paths,
+/// the output container, the filter chain, the per-filter and per-call
+/// switches, and the output bitrate the picture writer reads.
+const VIDEO_FILTER_CONTROL_FIELDS: &[&str] = &[
+    "source",
+    "output",
+    "container",
+    "effects",
+    "enabled",
+    "effect",
+    "bitrate_kbps",
+];
+
+/// The top-level fields permitted when a request supplies an `effects` chain.
+const VIDEO_FILTER_CHAIN_CONTROL_FIELDS: &[&str] = &[
+    "source",
+    "output",
+    "container",
+    "effects",
+    "bitrate_kbps",
+];
+
+/// The JSON-schema type of every `video_filters` parameter field, in the
+/// order the served tool catalog lists them.
+pub const VIDEO_FILTER_SCHEMA_FIELDS: &[(&str, &str)] = &[
+    ("amount", "number"),
+    ("radius", "integer"),
+    ("threshold", "number"),
+    ("key_color", "string"),
+    ("similarity", "number"),
+    ("smoothness", "number"),
+    ("spill", "number"),
+    ("low", "number"),
+    ("high", "number"),
+    ("tolerance", "number"),
+    ("softness", "number"),
+    ("gamma", "number"),
+    ("contrast", "number"),
+    ("brightness", "number"),
+    ("saturation", "number"),
+    ("hue", "number"),
+    ("opacity", "number"),
+    ("crop_x", "integer"),
+    ("crop_y", "integer"),
+    ("crop_width", "integer"),
+    ("crop_height", "integer"),
+    ("pad_left", "integer"),
+    ("pad_top", "integer"),
+    ("pad_right", "integer"),
+    ("pad_bottom", "integer"),
+    ("fill_color", "string"),
+    ("mask_source", "string"),
+    ("mask_mode", "string"),
+    ("floor", "number"),
+    ("ceiling", "number"),
+    ("inverted", "boolean"),
+    ("blend", "string"),
+    ("offset_x", "integer"),
+    ("offset_y", "integer"),
+    ("wrap", "boolean"),
+];
+
+/// The keys a saved `video_filters` default may carry: the request fields a
+/// saved default keeps, plus every parameter of every effect, so a saved
+/// chain or a saved single effect both survive a restart.
+const VIDEO_FILTER_SAVED_FIELDS: &[&str] = &[
+    "container",
+    "effect",
+    "enabled",
+    "effects",
+    "bitrate_kbps",
+    "amount",
+    "radius",
+    "threshold",
+    "key_color",
+    "similarity",
+    "smoothness",
+    "spill",
+    "low",
+    "high",
+    "tolerance",
+    "softness",
+    "gamma",
+    "contrast",
+    "brightness",
+    "saturation",
+    "hue",
+    "opacity",
+    "crop_x",
+    "crop_y",
+    "crop_width",
+    "crop_height",
+    "pad_left",
+    "pad_top",
+    "pad_right",
+    "pad_bottom",
+    "fill_color",
+    "mask_source",
+    "mask_mode",
+    "floor",
+    "ceiling",
+    "inverted",
+    "blend",
+    "offset_x",
+    "offset_y",
+    "wrap",
+];
+
+/// The parameters one `video_filters` effect accepts, mirroring the keys
+/// `picture::filter_effect` reads for each effect name.
+pub(crate) fn video_filter_effect_fields(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "sharpen" => &[
+            "effect",
+            "enabled",
+            "amount",
+            "radius",
+            "threshold",
+        ],
+        "chroma_key" => &[
+            "effect",
+            "enabled",
+            "key_color",
+            "similarity",
+            "smoothness",
+            "spill",
+        ],
+        "luma_key" => &["effect", "enabled", "low", "high"],
+        "color_key" => &["effect", "enabled", "key_color", "tolerance", "softness"],
+        "color_correction" => &[
+            "effect",
+            "enabled",
+            "gamma",
+            "contrast",
+            "brightness",
+            "saturation",
+            "hue",
+            "opacity",
+        ],
+        "crop_pad" => &[
+            "effect",
+            "enabled",
+            "crop_x",
+            "crop_y",
+            "crop_width",
+            "crop_height",
+            "pad_left",
+            "pad_top",
+            "pad_right",
+            "pad_bottom",
+            "fill_color",
+        ],
+        "image_mask" => &[
+            "effect",
+            "enabled",
+            "mask_source",
+            "mask_mode",
+            "opacity",
+            "floor",
+            "ceiling",
+            "inverted",
+            "blend",
+        ],
+        "scroll" => &[
+            "effect",
+            "enabled",
+            "offset_x",
+            "offset_y",
+            "wrap",
+            "fill_color",
+        ],
+        _ => return None,
+    })
+}
+
+/// Validate one `video_filters` effect object: closed field set, boolean
+/// `enabled`, valid effect name, and valid parameter types and ranges without
+/// touching the filesystem.
+pub(crate) fn validate_video_filters_effect_row(
+    entry: &serde_json::Map<String, Value>,
+) -> R<()> {
+    let name = match entry.get("effect") {
+        None => "sharpen",
+        Some(v) => v.as_str().ok_or("effect must be a string")?,
+    };
+    let allowed = video_filter_effect_fields(name)
+        .ok_or_else(|| format!("Unknown filter effect: {name}"))?;
+    for key in entry.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("Unknown {name} field {key:?}"));
+        }
+    }
+    if let Some(enabled) = entry.get("enabled") {
+        if !enabled.is_boolean() {
+            return Err("enabled must be a boolean".into());
+        }
+    }
+    if name == "image_mask" {
+        if let Some(src) = entry.get("mask_source") {
+            let text = src.as_str().ok_or("Invalid mask_source")?;
+            if text.is_empty() {
+                return Err("Missing mask_source".into());
+            }
+        }
+        let mode = match entry.get("mask_mode") {
+            None => "mask",
+            Some(v) => v.as_str().ok_or("Invalid mask_mode")?,
+        };
+        if !matches!(mode, "mask" | "blend") {
+            return Err("Invalid mask_mode".into());
+        }
+        let blend = match entry.get("blend") {
+            None => "normal",
+            Some(v) => v.as_str().ok_or("Invalid blend mode")?,
+        };
+        if crate::video_filters::BlendMode::parse(blend).is_none() {
+            return Err("Invalid blend mode".into());
+        }
+        if let Some(inv) = entry.get("inverted") {
+            if !inv.is_boolean() {
+                return Err("inverted must be a boolean".into());
+            }
+        }
+        let read_f32 = |key: &str, default: f32| -> R<f32> {
+            match entry.get(key) {
+                None => Ok(default),
+                Some(v) => {
+                    let n = v.as_f64().ok_or_else(|| format!("Invalid {key}"))?;
+                    if !n.is_finite() {
+                        return Err(format!("Invalid {key}"));
+                    }
+                    Ok(n as f32)
+                }
+            }
+        };
+        let dummy = crate::video_filters::Frame16::new(1, 1)?;
+        let mut settings = crate::video_filters::ImageMaskSettings::new(
+            if mode == "mask" {
+                crate::video_filters::MaskMode::Mask
+            } else {
+                crate::video_filters::MaskMode::Blend
+            },
+            dummy,
+            read_f32("opacity", 1.0)?,
+        )?;
+        settings.floor = read_f32("floor", 0.0)?;
+        settings.ceiling = read_f32("ceiling", 1.0)?;
+        settings.validate()?;
+    } else {
+        crate::picture::filter_effect(&Value::Object(entry.clone()))?;
+    }
+    Ok(())
+}
+
+/// Reject every key of an explicit `video_filters` request that the operation
+/// does not read, in both the `effects` array spelling and the single-effect
+/// spelling that carries one effect's parameters at the top level.
+fn validate_video_filters_fields(fields: &serde_json::Map<String, Value>) -> R<()> {
+    if let Some(container) = fields.get("container") {
+        let raw = container.as_str().ok_or("container must be a string")?;
+        if crate::picture::VideoContainer::parse(raw).is_none() {
+            return Err(format!("Unsupported output container: {raw}"));
+        }
+    }
+    if let Some(bitrate) = fields.get("bitrate_kbps") {
+        let value = bitrate
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or("Invalid bitrate_kbps")?;
+        if value == 0 {
+            return Err("bitrate_kbps must be greater than zero".into());
+        }
+    }
+    if let Some(effects) = fields.get("effects") {
+        let list = effects
+            .as_array()
+            .ok_or_else(|| "effects must be an array".to_string())?;
+        if list.is_empty() {
+            return Err("effects must not be empty".to_string());
+        }
+        for key in fields.keys() {
+            if !VIDEO_FILTER_CHAIN_CONTROL_FIELDS.contains(&key.as_str()) {
+                return Err(format!("Unknown video_filters field {key:?}"));
+            }
+        }
+        for effect in list {
+            let entry = effect
+                .as_object()
+                .ok_or_else(|| "Each filter effect must be an object".to_string())?;
+            validate_video_filters_effect_row(entry)?;
+        }
+        return Ok(());
+    }
+    // The single-effect spelling carries its parameters at the top level;
+    // they belong to the effect the request names, sharpen when it names none.
+    let name = match fields.get("effect") {
+        None => "sharpen",
+        Some(v) => v.as_str().ok_or("effect must be a string")?,
+    };
+    let allowed = video_filter_effect_fields(name)
+        .ok_or_else(|| format!("Unknown filter effect: {name}"))?;
+    for key in fields.keys() {
+        if VIDEO_FILTER_CONTROL_FIELDS.contains(&key.as_str()) || allowed.contains(&key.as_str())
+        {
+            continue;
+        }
+        return Err(format!("Unknown video_filters field {key:?}"));
+    }
+    let mut single_entry = serde_json::Map::new();
+    for (key, value) in fields {
+        if allowed.contains(&key.as_str()) {
+            single_entry.insert(key.clone(), value.clone());
+        }
+    }
+    if !single_entry.is_empty() {
+        validate_video_filters_effect_row(&single_entry)?;
+    }
+    Ok(())
+}
+
+/// Validate saved `video_filters` defaults in `studio.json` or `--settings-set`.
+fn validate_video_filters_defaults(values: &serde_json::Map<String, Value>) -> R<()> {
+    for key in values.keys() {
+        if !VIDEO_FILTER_SAVED_FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown video_filters field {key:?}"));
+        }
+    }
+    if values.is_empty() {
+        return Ok(());
+    }
+    validate_video_filters_fields(values)
 }
 
 static LAST_MEMORY_BUDGET_SYNC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -4686,6 +5022,9 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
             }
         }
     }
+    if name == "video_filters" {
+        validate_video_filters_defaults(&values)?;
+    }
     if name == "layout_scaling" {
         crate::dazzle_scaling_widgets::validate_layout_scaling_input(
             &Value::Object(values.clone()),
@@ -4855,9 +5194,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
+    let explicit_has_effects = explicit.contains_key("effects");
+    let explicit_has_effect = explicit.contains_key("effect");
     if matches!(
         name,
-        "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause"
+        "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause" | "video_filters"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -4899,14 +5240,18 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 })?;
         if matches!(
             name,
-            "network_delivery" | "memory_budget" | "library_catalog"
+            "network_delivery" | "memory_budget" | "library_catalog" | "video_filters"
         ) {
-            let allowed_saved: &[&str] = if name == "network_delivery" {
-                &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
-            } else if name == "memory_budget" {
-                &["mode", "ceiling_bytes", "reserve_bytes"]
-            } else {
-                &["directory"]
+            let allowed_saved: &[&str] = match name {
+                "network_delivery" => &[
+                    "chunk_bytes",
+                    "max_attempts",
+                    "retry_backoff_ms",
+                    "reserve_bytes",
+                ],
+                "memory_budget" => &["mode", "ceiling_bytes", "reserve_bytes"],
+                "library_catalog" => &["directory"],
+                _ => VIDEO_FILTER_SAVED_FIELDS,
             };
             for key in saved_map.keys() {
                 if !allowed_saved.contains(&key.as_str()) {
@@ -4963,6 +5308,13 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         merge_widget_state_layer(&mut fields, explicit);
     } else {
         fields.append(&mut explicit);
+    }
+    if name == "video_filters" {
+        if explicit_has_effects {
+            fields.retain(|key, _| VIDEO_FILTER_CHAIN_CONTROL_FIELDS.contains(&key.as_str()));
+        } else if explicit_has_effect {
+            fields.remove("effects");
+        }
     }
     if name == "transport_srt" && !fields.contains_key("passphrase") {
         if let Some(secret) = stream_passphrase()? {

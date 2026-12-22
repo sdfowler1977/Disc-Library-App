@@ -14,7 +14,7 @@ use crate::media_pipeline::{
 use std::path::Path;
 use crate::media_pipeline::transport;
 
-fn active_topology() -> ComputeTopology {
+pub(crate) fn active_topology() -> ComputeTopology {
     let policy = match crate::memory_budget::shared_policy().mode {
         crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
         crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,

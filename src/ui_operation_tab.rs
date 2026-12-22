@@ -2107,6 +2107,19 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "video_filters" {
+            let effect = match self.field("effect") {
+                "" => "sharpen",
+                other => other,
+            };
+            let allowed = crate::engine_cli::video_filter_effect_fields(effect).unwrap_or(&[]);
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                matches!(
+                    key,
+                    "source" | "output" | "container" | "bitrate_kbps" | "effect" | "enabled" | "effects"
+                ) || allowed.contains(&key)
+            });
         }
         fields
     }
@@ -2306,6 +2319,14 @@ impl OperationPanel {
                     values.insert(key.clone(), OperationValue::Object(map));
                 } else { values.insert(key.clone(), OperationValue::Array(rows.clone())); }
             }
+        }
+        if self.kind == "video_filters" && values.contains_key("effects") {
+            values.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "source" | "output" | "container" | "bitrate_kbps" | "effects"
+                )
+            });
         }
         if self.kind == "interchange_atoms" {
             if let Some(rate) = values.remove("timecode_rate") {
@@ -2616,6 +2637,9 @@ impl App {
                 if row.is_empty() {
                     return Err("Enter a row before adding it".into());
                 }
+                if self.operation.kind == "video_filters" && field == "effects" {
+                    crate::engine_cli::validate_video_filters_effect_row(&row)?;
+                }
                 self.operation
                     .rows
                     .entry(field)
@@ -2738,7 +2762,39 @@ impl App {
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             if value == "layout_scaling" { self.operation.fields.insert("action".into(), "profile".into()); }
+            let mut saved_filter_rows: Option<Vec<OperationValue>> = None;
+            if value == "video_filters" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                let initial_effect = configured["effect"].as_str().unwrap_or("sharpen");
+                self.operation
+                    .fields
+                    .insert("effect".into(), initial_effect.to_owned());
+                if origin != crate::settings_registry::Origin::BuiltInDefault
+                    && configured.get("enabled").is_some()
+                {
+                    self.operation.configured_bools.insert("enabled".into());
+                }
+                self.operation.bool_defaults.insert(
+                    "enabled".into(),
+                    configured["enabled"].as_bool().unwrap_or(true),
+                );
+                if let Some(container) = configured["container"].as_str() {
+                    self.operation
+                        .fields
+                        .insert("container".into(), container.to_owned());
+                }
+                if let Some(list) = configured["effects"].as_array() {
+                    saved_filter_rows = Some(list.clone());
+                }
+            }
             self.operation.rows.clear();
+            if let Some(rows) = saved_filter_rows {
+                self.operation.rows.insert("effects".into(), rows);
+            }
             self.operation.job_page = 0;
             self.operation.queue_updates = None;
             self.operation.refreshing = false;
@@ -2790,6 +2846,9 @@ impl App {
             self.operation
                 .fields
                 .insert(field.to_owned(), choice.to_owned());
+            if self.operation.kind == "video_filters" && field == "effect" {
+                self.operation.field_page = 0;
+            }
             return Ok(());
         }
         if let Some(field) = key.strip_prefix("op:toggle:") {
@@ -6112,5 +6171,72 @@ mod operation_tests {
             "op:row invalid numeric input must clear last_response"
         );
         assert_eq!(app.operation.result, "Error: Invalid at_seconds");
+    }
+
+    #[test]
+    fn video_filters_panel_filters_visible_fields_and_builds_chain_payload() {
+        let mut app = App::new(start(true));
+        app.page = Page::Operations;
+        app.action("op:kind:video_filters").unwrap();
+        assert_eq!(app.operation.kind, "video_filters");
+        assert!(
+            app.operation.effective_bool("enabled"),
+            "video_filters enabled toggle must default to true"
+        );
+        let sharpen_fields = app.operation.visible_fields();
+        assert!(sharpen_fields.iter().any(|f| f.starts_with("amount:")));
+        assert!(sharpen_fields.iter().any(|f| f.starts_with("container:")));
+        assert!(sharpen_fields.iter().any(|f| f.starts_with("effects:list:")));
+        assert!(
+            !sharpen_fields.iter().any(|f| f.starts_with("offset_x:")),
+            "unrelated scroll fields must stay hidden when sharpen is selected"
+        );
+
+        // Switching effect updates visible fields and prevents cross-effect leaks.
+        app.action("op:choice:effect:color_correction").unwrap();
+        app.action("op:choice:container:mkv").unwrap();
+        let cc_fields = app.operation.visible_fields();
+        assert!(cc_fields.iter().any(|f| f.starts_with("brightness:")));
+        assert!(!cc_fields.iter().any(|f| f.starts_with("amount:")));
+        app.operation.source = "in.mp4".into();
+        app.operation.output = "out.mkv".into();
+        app.operation.fields.insert("brightness".into(), "0.1".into());
+        let single: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(single["effect"], "color_correction");
+        assert_eq!(single["container"], "mkv");
+        assert_eq!(single["brightness"], 0.1);
+        assert!(single.get("amount").is_none());
+
+        // Multi-filter chain via the effects list editor validates rows and strips top-level effect keys.
+        app.action("op:list:effects").unwrap();
+        app.action("op:cell:effect").unwrap();
+        app.input("wobble");
+        assert!(
+            app.action("op:row").is_err(),
+            "unknown effect in list editor must be rejected"
+        );
+        app.operation.fields.retain(|k, _| !k.starts_with("cell."));
+        app.action("op:cell:effect").unwrap();
+        app.input("sharpen");
+        app.action("op:cell:amount").unwrap();
+        app.input("0.4");
+        app.action("op:row").unwrap();
+
+        app.action("op:cell:effect").unwrap();
+        app.input("color_correction");
+        app.action("op:cell:brightness").unwrap();
+        app.input("0.05");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+
+        let multi: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(multi["effects"].as_array().unwrap().len(), 2);
+        assert_eq!(multi["container"], "mkv");
+        assert!(
+            multi.get("effect").is_none() && multi.get("brightness").is_none(),
+            "chain payload must not carry stray top-level single-effect keys: {multi}"
+        );
     }
 }

@@ -146,7 +146,9 @@ impl Frame16 {
         if width == 0 || height == 0 {
             return Err("video_filters: a picture must carry at least one pixel".into());
         }
-        let count = width as usize * height as usize;
+        let count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "video_filters: the picture dimensions exceed memory range".to_string())?;
         Ok(Self {
             width,
             height,
@@ -170,14 +172,19 @@ impl Frame16 {
         if width == 0 || height == 0 {
             return Err("video_filters: a picture must carry at least one pixel".into());
         }
-        let count = width as usize * height as usize;
-        if bytes.len() != count * 4 {
+        let count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "video_filters: the picture dimensions exceed memory range".to_string())?;
+        let needed = count
+            .checked_mul(4)
+            .ok_or_else(|| "video_filters: the picture dimensions exceed memory range".to_string())?;
+        if bytes.len() != needed {
             return Err(format!(
                 "video_filters: the picture carries {} bytes, the {}x{} geometry needs {}",
                 bytes.len(),
                 width,
                 height,
-                count * 4
+                needed
             ));
         }
         let mut pixels = Vec::with_capacity(count);
@@ -202,6 +209,29 @@ impl Frame16 {
         let mut bytes = Vec::with_capacity(self.pixels.len() * 4);
         for pixel in &self.pixels {
             bytes.extend_from_slice(&pixel.to_rgba8());
+        }
+        bytes
+    }
+
+    /// The picture as 8-bit RGB samples, three bytes per pixel, composited at
+    /// 16-bit precision over opaque black so keying, masking, and opacity
+    /// filters remain visible in opaque RGB video and PPM outputs.
+    pub fn to_rgb8_over_black(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.pixels.len() * 3);
+        for pixel in &self.pixels {
+            if pixel.a == 65535 {
+                bytes.push(narrow(pixel.r));
+                bytes.push(narrow(pixel.g));
+                bytes.push(narrow(pixel.b));
+            } else {
+                let a = u32::from(pixel.a);
+                let premul = |ch: u16| -> u8 {
+                    narrow(((u32::from(ch) * a + 32767) / 65535) as u16)
+                };
+                bytes.push(premul(pixel.r));
+                bytes.push(premul(pixel.g));
+                bytes.push(premul(pixel.b));
+            }
         }
         bytes
     }
@@ -1230,33 +1260,39 @@ impl Effect {
         }
     }
 
-    /// Runs the filter over the picture.
+    /// Runs the filter over the picture using bounded multicore CPU workers.
     pub fn apply(&self, frame: &mut Frame16) -> R<()> {
+        self.apply_with_threads(frame, default_cpu_workers())
+    }
+
+    /// Runs the filter over the picture using at most `max_threads` CPU workers.
+    pub fn apply_with_threads(&self, frame: &mut Frame16, max_threads: usize) -> R<()> {
+        let threads = max_threads.max(1);
         match self {
             Effect::ChromaKey(settings) => {
-                chroma_key(frame, settings);
+                chroma_key(frame, settings, threads);
                 Ok(())
             }
             Effect::LumaKey(settings) => {
-                luma_key(frame, settings);
+                luma_key(frame, settings, threads);
                 Ok(())
             }
             Effect::ColorKey(settings) => {
-                color_key(frame, settings);
+                color_key(frame, settings, threads);
                 Ok(())
             }
             Effect::CropPad(settings) => crop_pad(frame, settings),
             Effect::Sharpen(settings) => {
-                sharpen(frame, settings);
+                sharpen(frame, settings, threads);
                 Ok(())
             }
             Effect::ColorCorrection(settings) => {
-                color_correction(frame, settings);
+                color_correction(frame, settings, threads);
                 Ok(())
             }
-            Effect::ImageMask(settings) => image_mask(frame, settings),
+            Effect::ImageMask(settings) => image_mask(frame, settings, threads),
             Effect::Scroll(settings) => {
-                scroll(frame, settings);
+                scroll(frame, settings, threads);
                 Ok(())
             }
         }
@@ -1343,13 +1379,20 @@ impl FilterChain {
         self.effect_mut(index)?.set(parameter, value)
     }
 
-    /// Runs every filter that is enabled over the picture, in order.
+    /// Runs every filter that is enabled over the picture, in order, using the
+    /// bounded multicore CPU baseline.
     pub fn apply(&self, frame: &mut Frame16) -> R<()> {
+        self.apply_with_threads(frame, default_cpu_workers())
+    }
+
+    /// Runs every filter that is enabled over the picture, in order, capped at
+    /// `max_threads` CPU workers so frame-parallel callers avoid oversubscription.
+    pub fn apply_with_threads(&self, frame: &mut Frame16, max_threads: usize) -> R<()> {
         for effect in &self.effects {
             if !effect.enabled() {
                 continue;
             }
-            effect.apply(frame)?;
+            effect.apply_with_threads(frame, max_threads)?;
         }
         Ok(())
     }
@@ -1360,6 +1403,43 @@ impl FilterChain {
         self.apply(&mut copy)?;
         Ok(copy)
     }
+}
+
+/// Discovered usable CPU workers for intra-frame pixel operations.
+fn default_cpu_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Bounded worker count for splitting `items` across CPU cores while keeping
+/// small frames inline to avoid thread-spawn overhead.
+fn worker_count(items: usize, min_per_worker: usize, max_threads: usize) -> usize {
+    let max_threads = max_threads.max(1);
+    if max_threads <= 1 || items < min_per_worker.saturating_mul(2) {
+        return 1;
+    }
+    (items / min_per_worker.max(1)).clamp(1, max_threads)
+}
+
+/// Runs `op` across disjoint mutable pixel chunks using bounded CPU workers
+/// with deterministic in-place result assembly.
+fn for_each_pixel_chunk<F>(pixels: &mut [Sample16], max_threads: usize, op: F)
+where
+    F: Fn(&mut [Sample16]) + Sync,
+{
+    let workers = worker_count(pixels.len(), 32_768, max_threads);
+    if workers <= 1 {
+        op(pixels);
+        return;
+    }
+    let chunk_len = pixels.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for chunk in pixels.chunks_mut(chunk_len) {
+            scope.spawn(|| op(chunk));
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1501,7 +1581,7 @@ fn missing(filter: &str, parameter: Parameter) -> String {
 }
 
 /// Drops the colours that sit on the key colour.
-fn chroma_key(frame: &mut Frame16, settings: &ChromaKeySettings) {
+fn chroma_key(frame: &mut Frame16, settings: &ChromaKeySettings, max_threads: usize) {
     let key_r = unit(settings.key.r);
     let key_g = unit(settings.key.g);
     let key_b = unit(settings.key.b);
@@ -1515,21 +1595,23 @@ fn chroma_key(frame: &mut Frame16, settings: &ChromaKeySettings) {
     let dominant = settings.key.dominant_channel();
     let spill = f64::from(settings.spill);
 
-    for pixel in frame.pixels.iter_mut() {
-        let (cb, cr) = chroma(unit(pixel.r), unit(pixel.g), unit(pixel.b));
-        let distance = ((cb - key_cb).powi(2) + (cr - key_cr).powi(2)).sqrt();
-        let kept = if distance <= inner {
-            0.0
-        } else if distance >= outer {
-            1.0
-        } else {
-            smoothstep((distance - inner) / (outer - inner))
-        };
-        pixel.a = widen(unit(pixel.a) * kept);
-        if spill > 0.0 {
-            take_spill_back(pixel, dominant, spill * (1.0 - kept));
+    for_each_pixel_chunk(&mut frame.pixels, max_threads, |chunk| {
+        for pixel in chunk.iter_mut() {
+            let (cb, cr) = chroma(unit(pixel.r), unit(pixel.g), unit(pixel.b));
+            let distance = ((cb - key_cb).powi(2) + (cr - key_cr).powi(2)).sqrt();
+            let kept = if distance <= inner {
+                0.0
+            } else if distance >= outer {
+                1.0
+            } else {
+                smoothstep((distance - inner) / (outer - inner))
+            };
+            pixel.a = widen(unit(pixel.a) * kept);
+            if spill > 0.0 {
+                take_spill_back(pixel, dominant, spill * (1.0 - kept));
+            }
         }
-    }
+    });
 }
 
 /// Takes back the colour that spilled into the keyed channel of a pixel.
@@ -1560,45 +1642,49 @@ fn take_spill_back(pixel: &mut Sample16, dominant: usize, amount: f64) {
 }
 
 /// Drops the picture whose brightness falls below the lower bound.
-fn luma_key(frame: &mut Frame16, settings: &LumaKeySettings) {
+fn luma_key(frame: &mut Frame16, settings: &LumaKeySettings, max_threads: usize) {
     let low = f64::from(settings.low);
     let high = f64::from(settings.high);
-    for pixel in frame.pixels.iter_mut() {
-        let brightness = luma(unit(pixel.r), unit(pixel.g), unit(pixel.b));
-        let kept = if brightness <= low {
-            0.0
-        } else if brightness >= high {
-            1.0
-        } else if high > low {
-            smoothstep((brightness - low) / (high - low))
-        } else {
-            1.0
-        };
-        pixel.a = widen(unit(pixel.a) * kept);
-    }
+    for_each_pixel_chunk(&mut frame.pixels, max_threads, |chunk| {
+        for pixel in chunk.iter_mut() {
+            let brightness = luma(unit(pixel.r), unit(pixel.g), unit(pixel.b));
+            let kept = if brightness <= low {
+                0.0
+            } else if brightness >= high {
+                1.0
+            } else if high > low {
+                smoothstep((brightness - low) / (high - low))
+            } else {
+                1.0
+            };
+            pixel.a = widen(unit(pixel.a) * kept);
+        }
+    });
 }
 
 /// Drops the picture that sits on one colour.
-fn color_key(frame: &mut Frame16, settings: &ColorKeySettings) {
+fn color_key(frame: &mut Frame16, settings: &ColorKeySettings, max_threads: usize) {
     let key_r = unit(settings.key.r);
     let key_g = unit(settings.key.g);
     let key_b = unit(settings.key.b);
     let tolerance = f64::from(settings.tolerance);
     let outer = tolerance + f64::from(settings.softness);
-    for pixel in frame.pixels.iter_mut() {
-        let dr = unit(pixel.r) - key_r;
-        let dg = unit(pixel.g) - key_g;
-        let db = unit(pixel.b) - key_b;
-        let distance = ((dr * dr + dg * dg + db * db) / 3.0).sqrt();
-        let kept = if distance <= tolerance {
-            0.0
-        } else if distance >= outer {
-            1.0
-        } else {
-            smoothstep((distance - tolerance) / (outer - tolerance))
-        };
-        pixel.a = widen(unit(pixel.a) * kept);
-    }
+    for_each_pixel_chunk(&mut frame.pixels, max_threads, |chunk| {
+        for pixel in chunk.iter_mut() {
+            let dr = unit(pixel.r) - key_r;
+            let dg = unit(pixel.g) - key_g;
+            let db = unit(pixel.b) - key_b;
+            let distance = ((dr * dr + dg * dg + db * db) / 3.0).sqrt();
+            let kept = if distance <= tolerance {
+                0.0
+            } else if distance >= outer {
+                1.0
+            } else {
+                smoothstep((distance - tolerance) / (outer - tolerance))
+            };
+            pixel.a = widen(unit(pixel.a) * kept);
+        }
+    });
 }
 
 /// Cuts a rectangle out of the picture and surrounds it with a border.
@@ -1624,8 +1710,11 @@ fn crop_pad(frame: &mut Frame16, settings: &CropPadSettings) -> R<()> {
     }
     let out_width = out_width as u32;
     let out_height = out_height as u32;
+    let out_count = (out_width as usize)
+        .checked_mul(out_height as usize)
+        .ok_or_else(|| "video_filters: the padded picture dimensions exceed memory range".to_string())?;
     let fill = Sample16::opaque(settings.fill);
-    let mut out = vec![fill; out_width as usize * out_height as usize];
+    let mut out = vec![fill; out_count];
 
     for y in 0..height {
         for x in 0..width {
@@ -1641,102 +1730,204 @@ fn crop_pad(frame: &mut Frame16, settings: &CropPadSettings) -> R<()> {
 }
 
 /// Lifts the edges of the picture with an unsharp mask.
-fn sharpen(frame: &mut Frame16, settings: &SharpenSettings) {
+fn sharpen(frame: &mut Frame16, settings: &SharpenSettings, max_threads: usize) {
     if settings.radius == 0 || settings.amount == 0.0 {
         return;
     }
-    let blurred = box_blur(&frame.pixels, frame.width, frame.height, settings.radius);
+    let blurred = box_blur(
+        &frame.pixels,
+        frame.width,
+        frame.height,
+        settings.radius,
+        max_threads,
+    );
     let amount = f64::from(settings.amount);
     let threshold = f64::from(settings.threshold);
-    for (pixel, mask) in frame.pixels.iter_mut().zip(blurred.iter()) {
-        let dr = unit(pixel.r) - unit(mask.r);
-        let dg = unit(pixel.g) - unit(mask.g);
-        let db = unit(pixel.b) - unit(mask.b);
-        let size = dr.abs().max(dg.abs()).max(db.abs());
-        if size < threshold {
-            continue;
+    let workers = worker_count(frame.pixels.len(), 32_768, max_threads);
+    let apply_slice = |pixels: &mut [Sample16], mask_slice: &[Sample16]| {
+        for (pixel, mask) in pixels.iter_mut().zip(mask_slice.iter()) {
+            let dr = unit(pixel.r) - unit(mask.r);
+            let dg = unit(pixel.g) - unit(mask.g);
+            let db = unit(pixel.b) - unit(mask.b);
+            let size = dr.abs().max(dg.abs()).max(db.abs());
+            if size < threshold {
+                continue;
+            }
+            pixel.r = widen(unit(pixel.r) + amount * dr);
+            pixel.g = widen(unit(pixel.g) + amount * dg);
+            pixel.b = widen(unit(pixel.b) + amount * db);
         }
-        pixel.r = widen(unit(pixel.r) + amount * dr);
-        pixel.g = widen(unit(pixel.g) + amount * dg);
-        pixel.b = widen(unit(pixel.b) + amount * db);
+    };
+    if workers <= 1 {
+        apply_slice(&mut frame.pixels, &blurred);
+    } else {
+        let chunk_len = frame.pixels.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (pixels, mask_slice) in frame
+                .pixels
+                .chunks_mut(chunk_len)
+                .zip(blurred.chunks(chunk_len))
+            {
+                scope.spawn(move || apply_slice(pixels, mask_slice));
+            }
+        });
     }
 }
 
-/// The picture blurred by a box of the given radius, whose sums are taken
-/// over whole samples so that the blur is exact.
-fn box_blur(pixels: &[Sample16], width: u32, height: u32, radius: u32) -> Vec<Sample16> {
+/// Exact O(1)-per-pixel sliding-window box blur whose sums are taken over whole
+/// 16-bit samples with nearest-integer rounding, producing bit-identical output
+/// for every radius while scaling cleanly to high resolutions.
+fn box_blur(
+    pixels: &[Sample16],
+    width: u32,
+    height: u32,
+    radius: u32,
+    max_threads: usize,
+) -> Vec<Sample16> {
     let w = width as usize;
     let h = height as usize;
+    let r = radius as usize;
     let count = pixels.len();
     let mut horizontal = vec![Sample16::default(); count];
     let mut vertical = vec![Sample16::default(); count];
 
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let (r, g, b, a) = window_sum(pixels, row, x, 1, w, radius);
-            horizontal[row + x] = Sample16 {
-                r: r as u16,
-                g: g as u16,
-                b: b as u16,
-                a: a as u16,
-            };
+    let blur_rows = |src_rows: &[Sample16], dst_rows: &mut [Sample16]| {
+        for (src_row, dst_row) in src_rows.chunks_exact(w).zip(dst_rows.chunks_exact_mut(w)) {
+            let mut first = 0usize;
+            let mut last = r.min(w - 1);
+            let (mut sr, mut sg, mut sb, mut sa) = (0u64, 0u64, 0u64, 0u64);
+            for sample in &src_row[0..=last] {
+                sr += u64::from(sample.r);
+                sg += u64::from(sample.g);
+                sb += u64::from(sample.b);
+                sa += u64::from(sample.a);
+            }
+            let mut n = (last - first + 1) as u64;
+            for x in 0..w {
+                if x > 0 {
+                    let next_first = x.saturating_sub(r);
+                    if next_first > first {
+                        let out = src_row[first];
+                        sr -= u64::from(out.r);
+                        sg -= u64::from(out.g);
+                        sb -= u64::from(out.b);
+                        sa -= u64::from(out.a);
+                        first = next_first;
+                        n -= 1;
+                    }
+                    let next_last = x.saturating_add(r).min(w - 1);
+                    if next_last > last {
+                        let inc = src_row[next_last];
+                        sr += u64::from(inc.r);
+                        sg += u64::from(inc.g);
+                        sb += u64::from(inc.b);
+                        sa += u64::from(inc.a);
+                        last = next_last;
+                        n += 1;
+                    }
+                }
+                let half = n / 2;
+                dst_row[x] = Sample16 {
+                    r: ((sr + half) / n) as u16,
+                    g: ((sg + half) / n) as u16,
+                    b: ((sb + half) / n) as u16,
+                    a: ((sa + half) / n) as u16,
+                };
+            }
         }
+    };
+
+    let h_workers = worker_count(h, 32, max_threads).min(worker_count(count, 32_768, max_threads));
+    if h_workers <= 1 {
+        blur_rows(pixels, &mut horizontal);
+    } else {
+        let rows_per = h.div_ceil(h_workers);
+        let elems_per = rows_per * w;
+        std::thread::scope(|scope| {
+            for (src_chunk, dst_chunk) in pixels
+                .chunks(elems_per)
+                .zip(horizontal.chunks_mut(elems_per))
+            {
+                scope.spawn(move || blur_rows(src_chunk, dst_chunk));
+            }
+        });
     }
-    for y in 0..h {
-        for x in 0..w {
-            let (r, g, b, a) = window_sum(&horizontal, x, y, w, h, radius);
-            vertical[y * w + x] = Sample16 {
-                r: r as u16,
-                g: g as u16,
-                b: b as u16,
-                a: a as u16,
-            };
+
+    let v_workers = worker_count(h, 32, max_threads).min(worker_count(count, 32_768, max_threads));
+    let blur_vertical_band = |y_start: usize, dst_band: &mut [Sample16]| {
+        let band_rows = dst_band.len() / w;
+        let mut first = y_start.saturating_sub(r);
+        let mut last = y_start.saturating_add(r).min(h - 1);
+        let mut sums = vec![[0u64; 4]; w];
+        for row_idx in first..=last {
+            let row = &horizontal[row_idx * w..(row_idx + 1) * w];
+            for (acc, sample) in sums.iter_mut().zip(row.iter()) {
+                acc[0] += u64::from(sample.r);
+                acc[1] += u64::from(sample.g);
+                acc[2] += u64::from(sample.b);
+                acc[3] += u64::from(sample.a);
+            }
         }
+        let mut n = (last - first + 1) as u64;
+        for local_y in 0..band_rows {
+            let y = y_start + local_y;
+            if local_y > 0 {
+                let next_first = y.saturating_sub(r);
+                if next_first > first {
+                    let row = &horizontal[first * w..(first + 1) * w];
+                    for (acc, sample) in sums.iter_mut().zip(row.iter()) {
+                        acc[0] -= u64::from(sample.r);
+                        acc[1] -= u64::from(sample.g);
+                        acc[2] -= u64::from(sample.b);
+                        acc[3] -= u64::from(sample.a);
+                    }
+                    first = next_first;
+                    n -= 1;
+                }
+                let next_last = y.saturating_add(r).min(h - 1);
+                if next_last > last {
+                    let row = &horizontal[next_last * w..(next_last + 1) * w];
+                    for (acc, sample) in sums.iter_mut().zip(row.iter()) {
+                        acc[0] += u64::from(sample.r);
+                        acc[1] += u64::from(sample.g);
+                        acc[2] += u64::from(sample.b);
+                        acc[3] += u64::from(sample.a);
+                    }
+                    last = next_last;
+                    n += 1;
+                }
+            }
+            let half = n / 2;
+            let dst_row = &mut dst_band[local_y * w..(local_y + 1) * w];
+            for (dst, acc) in dst_row.iter_mut().zip(sums.iter()) {
+                *dst = Sample16 {
+                    r: ((acc[0] + half) / n) as u16,
+                    g: ((acc[1] + half) / n) as u16,
+                    b: ((acc[2] + half) / n) as u16,
+                    a: ((acc[3] + half) / n) as u16,
+                };
+            }
+        }
+    };
+
+    if v_workers <= 1 {
+        blur_vertical_band(0, &mut vertical);
+    } else {
+        let rows_per = h.div_ceil(v_workers);
+        let elems_per = rows_per * w;
+        std::thread::scope(|scope| {
+            for (band_idx, dst_band) in vertical.chunks_mut(elems_per).enumerate() {
+                let y_start = band_idx * rows_per;
+                scope.spawn(move || blur_vertical_band(y_start, dst_band));
+            }
+        });
     }
     vertical
 }
 
-/// The sum of the samples of a window that runs from the place out to the
-/// radius on either side, held inside the picture.
-fn window_sum(
-    pixels: &[Sample16],
-    base: usize,
-    place: usize,
-    stride: usize,
-    length: usize,
-    radius: u32,
-) -> (u64, u64, u64, u64) {
-    let radius = radius as usize;
-    let first = place.saturating_sub(radius);
-    let last = (place + radius).min(length - 1);
-    let mut r = 0u64;
-    let mut g = 0u64;
-    let mut b = 0u64;
-    let mut a = 0u64;
-    let mut samples = 0u64;
-    let mut index = first;
-    while index <= last {
-        let sample = pixels[base + index * stride];
-        r += u64::from(sample.r);
-        g += u64::from(sample.g);
-        b += u64::from(sample.b);
-        a += u64::from(sample.a);
-        samples += 1;
-        index += 1;
-    }
-    let count = samples.max(1);
-    (
-        (r + count / 2) / count,
-        (g + count / 2) / count,
-        (b + count / 2) / count,
-        (a + count / 2) / count,
-    )
-}
-
 /// Moves the brightness, the contrast, the tone curve, the colourfulness,
 /// the hue and the opacity of the picture.
-fn color_correction(frame: &mut Frame16, settings: &ColorCorrectionSettings) {
+fn color_correction(frame: &mut Frame16, settings: &ColorCorrectionSettings, max_threads: usize) {
     let gamma = f64::from(settings.gamma);
     let contrast = f64::from(settings.contrast);
     let brightness = f64::from(settings.brightness);
@@ -1744,52 +1935,54 @@ fn color_correction(frame: &mut Frame16, settings: &ColorCorrectionSettings) {
     let hue = f64::from(settings.hue);
     let opacity = f64::from(settings.opacity);
 
-    for pixel in frame.pixels.iter_mut() {
-        let mut r = unit(pixel.r);
-        let mut g = unit(pixel.g);
-        let mut b = unit(pixel.b);
+    for_each_pixel_chunk(&mut frame.pixels, max_threads, |chunk| {
+        for pixel in chunk.iter_mut() {
+            let mut r = unit(pixel.r);
+            let mut g = unit(pixel.g);
+            let mut b = unit(pixel.b);
 
-        if brightness != 0.0 {
-            r += brightness;
-            g += brightness;
-            b += brightness;
-        }
-        if contrast != 1.0 {
-            r = (r - 0.5) * contrast + 0.5;
-            g = (g - 0.5) * contrast + 0.5;
-            b = (b - 0.5) * contrast + 0.5;
-        }
-        if gamma != 1.0 {
-            r = r.clamp(0.0, 1.0).powf(gamma);
-            g = g.clamp(0.0, 1.0).powf(gamma);
-            b = b.clamp(0.0, 1.0).powf(gamma);
-        }
-        if saturation != 1.0 {
-            let grey = luma(r, g, b);
-            r = grey + (r - grey) * saturation;
-            g = grey + (g - grey) * saturation;
-            b = grey + (b - grey) * saturation;
-        }
-        if hue != 0.0 {
-            let (h, s, l) = rgb_to_hsl(r, g, b);
-            let (nr, ng, nb) = hsl_to_rgb(h + hue / 360.0, s, l);
-            r = nr;
-            g = ng;
-            b = nb;
-        }
+            if brightness != 0.0 {
+                r += brightness;
+                g += brightness;
+                b += brightness;
+            }
+            if contrast != 1.0 {
+                r = (r - 0.5) * contrast + 0.5;
+                g = (g - 0.5) * contrast + 0.5;
+                b = (b - 0.5) * contrast + 0.5;
+            }
+            if gamma != 1.0 {
+                r = r.clamp(0.0, 1.0).powf(gamma);
+                g = g.clamp(0.0, 1.0).powf(gamma);
+                b = b.clamp(0.0, 1.0).powf(gamma);
+            }
+            if saturation != 1.0 {
+                let grey = luma(r, g, b);
+                r = grey + (r - grey) * saturation;
+                g = grey + (g - grey) * saturation;
+                b = grey + (b - grey) * saturation;
+            }
+            if hue != 0.0 {
+                let (h, s, l) = rgb_to_hsl(r, g, b);
+                let (nr, ng, nb) = hsl_to_rgb(h + hue / 360.0, s, l);
+                r = nr;
+                g = ng;
+                b = nb;
+            }
 
-        pixel.r = widen(r);
-        pixel.g = widen(g);
-        pixel.b = widen(b);
-        if opacity != 1.0 {
-            pixel.a = widen(unit(pixel.a) * opacity);
+            pixel.r = widen(r);
+            pixel.g = widen(g);
+            pixel.b = widen(b);
+            if opacity != 1.0 {
+                pixel.a = widen(unit(pixel.a) * opacity);
+            }
         }
-    }
+    });
 }
 
 /// Lets a second picture drive the transparency of the frame, or blends that
 /// picture over it.
-fn image_mask(frame: &mut Frame16, settings: &ImageMaskSettings) -> R<()> {
+fn image_mask(frame: &mut Frame16, settings: &ImageMaskSettings, max_threads: usize) -> R<()> {
     settings.validate()?;
     if settings.picture.width != frame.width || settings.picture.height != frame.height {
         return Err(format!(
@@ -1800,36 +1993,56 @@ fn image_mask(frame: &mut Frame16, settings: &ImageMaskSettings) -> R<()> {
     let opacity = f64::from(settings.opacity);
     let floor = f64::from(settings.floor);
     let ceiling = f64::from(settings.ceiling);
+    let mode = settings.mode;
+    let inverted = settings.inverted;
+    let blend = settings.blend;
 
-    for (pixel, mask) in frame.pixels.iter_mut().zip(settings.picture.pixels.iter()) {
-        match settings.mode {
-            MaskMode::Mask => {
-                let mut value = luma(unit(mask.r), unit(mask.g), unit(mask.b));
-                if settings.inverted {
-                    value = 1.0 - value;
+    let apply_slice = |pixels: &mut [Sample16], mask_slice: &[Sample16]| {
+        for (pixel, mask) in pixels.iter_mut().zip(mask_slice.iter()) {
+            match mode {
+                MaskMode::Mask => {
+                    let mut value = luma(unit(mask.r), unit(mask.g), unit(mask.b));
+                    if inverted {
+                        value = 1.0 - value;
+                    }
+                    let shaped = if ceiling > floor {
+                        smoothstep(((value - floor) / (ceiling - floor)).clamp(0.0, 1.0))
+                    } else if value >= ceiling {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    pixel.a = widen(unit(pixel.a) * (1.0 - opacity + opacity * shaped));
                 }
-                let shaped = if ceiling > floor {
-                    smoothstep(((value - floor) / (ceiling - floor)).clamp(0.0, 1.0))
-                } else if value >= ceiling {
-                    1.0
-                } else {
-                    0.0
-                };
-                pixel.a = widen(unit(pixel.a) * (1.0 - opacity + opacity * shaped));
-            }
-            MaskMode::Blend => {
-                let r = unit(pixel.r);
-                let g = unit(pixel.g);
-                let b = unit(pixel.b);
-                let over_r = unit(mask.r);
-                let over_g = unit(mask.g);
-                let over_b = unit(mask.b);
-                pixel.r = widen(r + (blend_channel(settings.blend, r, over_r) - r) * opacity);
-                pixel.g = widen(g + (blend_channel(settings.blend, g, over_g) - g) * opacity);
-                pixel.b = widen(b + (blend_channel(settings.blend, b, over_b) - b) * opacity);
-                pixel.a = widen(unit(pixel.a) + (unit(mask.a) - unit(pixel.a)) * opacity);
+                MaskMode::Blend => {
+                    let r = unit(pixel.r);
+                    let g = unit(pixel.g);
+                    let b = unit(pixel.b);
+                    let over_r = unit(mask.r);
+                    let over_g = unit(mask.g);
+                    let over_b = unit(mask.b);
+                    pixel.r = widen(r + (blend_channel(blend, r, over_r) - r) * opacity);
+                    pixel.g = widen(g + (blend_channel(blend, g, over_g) - g) * opacity);
+                    pixel.b = widen(b + (blend_channel(blend, b, over_b) - b) * opacity);
+                    pixel.a = widen(unit(pixel.a) + (unit(mask.a) - unit(pixel.a)) * opacity);
+                }
             }
         }
+    };
+    let workers = worker_count(frame.pixels.len(), 32_768, max_threads);
+    if workers <= 1 {
+        apply_slice(&mut frame.pixels, &settings.picture.pixels);
+    } else {
+        let chunk_len = frame.pixels.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (pixels, mask_slice) in frame
+                .pixels
+                .chunks_mut(chunk_len)
+                .zip(settings.picture.pixels.chunks(chunk_len))
+            {
+                scope.spawn(move || apply_slice(pixels, mask_slice));
+            }
+        });
     }
     Ok(())
 }
@@ -1855,31 +2068,62 @@ fn blend_channel(mode: BlendMode, below: f64, above: f64) -> f64 {
 }
 
 /// Moves the picture across the frame.
-fn scroll(frame: &mut Frame16, settings: &ScrollSettings) {
+fn scroll(frame: &mut Frame16, settings: &ScrollSettings, max_threads: usize) {
     if settings.offset_x == 0 && settings.offset_y == 0 {
         return;
     }
     let w = frame.width as i64;
     let h = frame.height as i64;
+    let w_usize = frame.width as usize;
+    let h_usize = frame.height as usize;
     let fill = Sample16::opaque(settings.fill);
     let mut out = vec![fill; frame.pixels.len()];
+    let src = &frame.pixels;
+    let offset_x = i64::from(settings.offset_x);
+    let offset_y = i64::from(settings.offset_y);
+    let wrap = settings.wrap;
 
-    for y in 0..h {
-        for x in 0..w {
-            let source_x = x - i64::from(settings.offset_x);
-            let source_y = y - i64::from(settings.offset_y);
-            let (source_x, source_y) = if settings.wrap {
-                (source_x.rem_euclid(w), source_y.rem_euclid(h))
+    let scroll_band = |y_start: usize, dst_band: &mut [Sample16]| {
+        let band_rows = dst_band.len() / w_usize;
+        for local_y in 0..band_rows {
+            let y = (y_start + local_y) as i64;
+            let raw_sy = y - offset_y;
+            let sy = if wrap {
+                raw_sy.rem_euclid(h)
+            } else if raw_sy < 0 || raw_sy >= h {
+                continue;
             } else {
-                if source_x < 0 || source_x >= w || source_y < 0 || source_y >= h {
-                    continue;
-                }
-                (source_x, source_y)
+                raw_sy
             };
-            let source = (source_y as usize) * (w as usize) + (source_x as usize);
-            let target = (y as usize) * (w as usize) + (x as usize);
-            out[target] = frame.pixels[source];
+            let src_row = &src[(sy as usize) * w_usize..(sy as usize + 1) * w_usize];
+            let dst_row = &mut dst_band[local_y * w_usize..(local_y + 1) * w_usize];
+            for x in 0..w {
+                let raw_sx = x - offset_x;
+                let sx = if wrap {
+                    raw_sx.rem_euclid(w)
+                } else if raw_sx < 0 || raw_sx >= w {
+                    continue;
+                } else {
+                    raw_sx
+                };
+                dst_row[x as usize] = src_row[sx as usize];
+            }
         }
+    };
+
+    let workers =
+        worker_count(h_usize, 32, max_threads).min(worker_count(frame.pixels.len(), 32_768, max_threads));
+    if workers <= 1 {
+        scroll_band(0, &mut out);
+    } else {
+        let rows_per = h_usize.div_ceil(workers);
+        let elems_per = rows_per * w_usize;
+        std::thread::scope(|scope| {
+            for (band_idx, dst_band) in out.chunks_mut(elems_per).enumerate() {
+                let y_start = band_idx * rows_per;
+                scope.spawn(move || scroll_band(y_start, dst_band));
+            }
+        });
     }
     frame.pixels = out;
 }

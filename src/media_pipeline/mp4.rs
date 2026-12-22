@@ -1590,6 +1590,9 @@ fn identity_matrix() -> [u8; 36] {
 /// One track of an existing MP4 file, read back from its sample tables.
 #[derive(Debug, Clone)]
 pub struct Mp4Track {
+    /// The track number the movie header assigns. The fragment headers of a
+    /// fragmented recording name their samples with this number.
+    pub track_id: u32,
     pub handler: [u8; 4],
     pub language: [u8; 3],
     pub name: String,
@@ -1730,16 +1733,20 @@ fn find_child_box<'a>(body: &'a [u8], offset: usize, fourcc: &[u8; 4]) -> Option
         .map(|(_, (start, end))| &rest[start..end])
 }
 
-/// Read one top-level box without loading the rest of the file.
+/// Read every top-level box of one kind without loading the rest of the
+/// file, pairing each box's absolute position with its body.
 ///
-/// The movie header carries the track tables, so a feature-length payload
-/// never has to be read into memory just to inspect what the file holds.
-fn top_level_box(path: &Path, wanted: &[u8; 4]) -> R<Vec<u8>> {
+/// The movie header carries the track tables and a fragmented recording
+/// carries its sample tables in the movie fragments, so a feature-length
+/// payload never has to be read into memory just to inspect what the file
+/// holds.
+fn top_level_bodies(path: &Path, wanted: &[u8; 4]) -> R<Vec<(u64, Vec<u8>)>> {
     let mut file = File::open(path).map_err(|e| format!("Cannot read the source: {e}"))?;
     let len = file
         .metadata()
         .map_err(|e| format!("Cannot read the source: {e}"))?
         .len();
+    let mut out = Vec::new();
     let mut position = 0u64;
     while position.saturating_add(8) <= len {
         file.seek(SeekFrom::Start(position))
@@ -1775,11 +1782,20 @@ fn top_level_box(path: &Path, wanted: &[u8; 4]) -> R<Vec<u8>> {
             let mut data = vec![0u8; body];
             file.read_exact(&mut data)
                 .map_err(|e| format!("Cannot read the source: {e}"))?;
-            return Ok(data);
+            out.push((position, data));
         }
         position = end;
     }
-    Err("Not an MP4 file".into())
+    Ok(out)
+}
+
+/// Read one top-level box without loading the rest of the file.
+fn top_level_box(path: &Path, wanted: &[u8; 4]) -> R<Vec<u8>> {
+    top_level_bodies(path, wanted)?
+        .into_iter()
+        .next()
+        .map(|(_, body)| body)
+        .ok_or_else(|| "Not an MP4 file".to_string())
 }
 
 /// Read the Nero chapter markers (`moov/udta/chpl`) of an existing MP4 file.
@@ -2248,31 +2264,41 @@ pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
         Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?))
     });
     let mut tracks = Vec::new();
+    let mut edits = Vec::new();
     for (code, (start, end)) in boxes(moov) {
         if &code != b"trak" {
             continue;
         }
         let trak = &moov[start..end];
-        if let Some(mut track) = read_track(trak) {
-            if track.is_video() && track.timescale != 0 && track.media_start == 0 {
-                let offset = track.composition_offsets.iter().copied().min().unwrap_or(0);
-                if offset > 0 {
-                    let scale = u64::from(track.timescale);
-                    track.start_delay_ms = (offset as u64 * 1000 + scale / 2) / scale;
-                }
-            }
-            if let Some(clock) = movie_clock.filter(|n| *n > 0) {
-                if let Some((_, delay)) = edit_start(trak) {
-                    track.start_delay_ms = u64::try_from(
-                        (u128::from(delay) * 1000 + u128::from(clock / 2)) / u128::from(clock)
-                    ).map_err(|_| "Movie start delay overflow")?;
-                }
-            }
+        if let Some(track) = read_track(trak) {
+            edits.push(edit_start(trak));
             tracks.push(track);
         }
     }
     if tracks.is_empty() {
         return Err("The MP4 file has no tracks".into());
+    }
+    // A fragmented recording carries its sample tables in the fragments,
+    // and a track's start delay reads the composition offsets those
+    // fragments place, so the fragments are merged before the delays are
+    // worked out.
+    let fragments = top_level_bodies(path, b"moof")?;
+    merge_fragment_samples(&fragments, moov, &mut tracks);
+    for (track, edit) in tracks.iter_mut().zip(edits) {
+        if track.is_video() && track.timescale != 0 && track.media_start == 0 {
+            let offset = track.composition_offsets.iter().copied().min().unwrap_or(0);
+            if offset > 0 {
+                let scale = u64::from(track.timescale);
+                track.start_delay_ms = (offset as u64 * 1000 + scale / 2) / scale;
+            }
+        }
+        if let Some(clock) = movie_clock.filter(|n| *n > 0) {
+            if let Some((_, delay)) = edit {
+                track.start_delay_ms = u64::try_from(
+                    (u128::from(delay) * 1000 + u128::from(clock / 2)) / u128::from(clock)
+                ).map_err(|_| "Movie start delay overflow")?;
+            }
+        }
     }
     Ok(tracks)
 }
@@ -2300,6 +2326,249 @@ fn edit_start(trak: &[u8]) -> Option<(u64, u64)> {
     None
 }
 
+/// The sample flag fields that mark a sample a decoder cannot start from.
+///
+/// ISO/IEC 14496-12 places a sixteen bit degradation priority first, then
+/// the non-sync field at bit sixteen and the depends-on field at bits
+/// twenty-five and twenty-four, where the value one says the sample depends
+/// on other frames. The writer of this product marks the same samples with
+/// the two bit field at bits twenty-seven and twenty-six. A sample counts
+/// as a sync sample only when no field of either convention is set.
+const FRAGMENT_NOT_SYNC: u32 = 0x0C00_0000 | 0x0001_0000 | 0x0100_0000;
+
+/// One sample a track fragment run points at, with everything the run
+/// resolves for it: where the sample sits, how long it lasts, how large it
+/// is, the marks that decide whether a decoder can start from it, and the
+/// offset at which it is shown relative to its decode.
+struct FragmentSample {
+    /// The absolute position of the sample in the file.
+    offset: i64,
+    /// The length of the sample in bytes.
+    size: u32,
+    /// The length of the sample in the units of the track clock.
+    duration: u32,
+    /// The sample flags the recording carries for the sample.
+    flags: u32,
+    /// The offset at which the sample is shown, in the units of the track
+    /// clock, relative to the moment it is decoded.
+    composition_offset: i32,
+}
+
+/// A cursor over a box payload that yields whole numbered fields and reports
+/// None when the payload runs out, so a short box cannot read past its end.
+struct FragmentReader<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> FragmentReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, at: 0 }
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let bytes: [u8; 4] = self.data.get(self.at..self.at + 4)?.try_into().ok()?;
+        self.at += 4;
+        Some(u32::from_be_bytes(bytes))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        let bytes: [u8; 8] = self.data.get(self.at..self.at + 8)?.try_into().ok()?;
+        self.at += 8;
+        Some(u64::from_be_bytes(bytes))
+    }
+
+    /// A signed thirty-two bit field, read as a word and reinterpreted.
+    fn i32(&mut self) -> Option<i32> {
+        self.u32().map(|word| word as i32)
+    }
+}
+
+/// Fill the tracks a fragmented recording left empty from its moof boxes.
+///
+/// A fragmented file names every track in its movie header but carries the
+/// sample tables in the fragments: each moof holds track fragments whose
+/// tfhd boxes name the track and place its runs, and whose trun boxes carry
+/// the runs. The trex defaults of the movie header fill whatever a run does
+/// not carry, in the order a track fragment header gives, then a track
+/// extension entry gives, then zero. A track the movie header already gave
+/// sample tables keeps them.
+fn merge_fragment_samples(
+    fragments: &[(u64, Vec<u8>)],
+    moov: &[u8],
+    tracks: &mut [Mp4Track],
+) {
+    // The track extension entries carry the defaults a run without them
+    // falls back to: the track number, the duration, the size and the flags.
+    let mut defaults: Vec<(u32, u32, u32, u32)> = Vec::new();
+    if let Some(mvex) = find_box(moov, b"mvex") {
+        for (code, (start, end)) in boxes(mvex) {
+            if &code != b"trex" {
+                continue;
+            }
+            let mut reader = FragmentReader::new(&mvex[start..end]);
+            let _ = reader.u32();
+            if let (Some(track_id), Some(_), Some(duration), Some(size), Some(flags)) = (
+                reader.u32(),
+                reader.u32(),
+                reader.u32(),
+                reader.u32(),
+                reader.u32(),
+            ) {
+                defaults.push((track_id, duration, size, flags));
+            }
+        }
+    }
+    // A track is hungry when the movie header left its whole sample table
+    // empty: sizes, offsets and durations together.
+    let hungry: Vec<usize> = (0..tracks.len())
+        .filter(|index| {
+            let track = &tracks[*index];
+            track.sizes.is_empty() && track.offsets.is_empty() && track.sample_durations.is_empty()
+        })
+        .collect();
+    if hungry.is_empty() {
+        return;
+    }
+    for (moof_start, body) in fragments {
+        let moof = body.as_slice();
+        let moof_base = i64::try_from(*moof_start).unwrap_or(i64::MAX);
+        for (code, (start, end)) in boxes(moof) {
+            if &code != b"traf" {
+                continue;
+            }
+            let traf = &moof[start..end];
+            // The context a track fragment header leaves for the runs that
+            // follow it: the track the runs belong to, where they sit and
+            // the defaults they fall back to.
+            let mut track_id: Option<u32> = None;
+            let mut reference: Option<i64> = None;
+            let mut def_duration: Option<u32> = None;
+            let mut def_size: Option<u32> = None;
+            let mut def_flags: Option<u32> = None;
+            for (child, (child_start, child_end)) in boxes(traf) {
+                if &child == b"tfhd" {
+                    let mut reader = FragmentReader::new(&traf[child_start..child_end]);
+                    let Some(header) = reader.u32() else { continue };
+                    let flags = header & 0x00ff_ffff;
+                    let Some(id) = reader.u32() else { continue };
+                    track_id = Some(id);
+                    reference = None;
+                    def_duration = None;
+                    def_size = None;
+                    def_flags = None;
+                    if flags & 0x01 != 0 {
+                        reference = reader.u64().map(|base| base as i64);
+                    }
+                    if flags & 0x02 != 0 {
+                        let _ = reader.u32();
+                    }
+                    if flags & 0x08 != 0 {
+                        def_duration = reader.u32();
+                    }
+                    if flags & 0x10 != 0 {
+                        def_size = reader.u32();
+                    }
+                    if flags & 0x20 != 0 {
+                        def_flags = reader.u32();
+                    }
+                } else if &child == b"trun" {
+                    let Some(id) = track_id else { continue };
+                    let Some(&index) = hungry.iter().find(|i| tracks[**i].track_id == id) else {
+                        continue;
+                    };
+                    let run = &traf[child_start..child_end];
+                    let mut reader = FragmentReader::new(run);
+                    let Some(header) = reader.u32() else { continue };
+                    let run_flags = header & 0x00ff_ffff;
+                    let Some(count) = reader.u32() else { continue };
+                    let data_offset = if run_flags & 0x01 != 0 {
+                        reader.i32()
+                    } else {
+                        Some(0)
+                    };
+                    let first_flags = if run_flags & 0x04 != 0 {
+                        reader.u32()
+                    } else {
+                        None
+                    };
+                    let Some(data_offset) = data_offset else { continue };
+                    let trex = defaults.iter().find(|entry| entry.0 == id);
+                    let run_duration =
+                        def_duration.or_else(|| trex.map(|entry| entry.1)).unwrap_or(0);
+                    let run_size = def_size.or_else(|| trex.map(|entry| entry.2)).unwrap_or(0);
+                    let run_flags_word =
+                        def_flags.or_else(|| trex.map(|entry| entry.3)).unwrap_or(0);
+                    let has_composition = run_flags & 0x800 != 0;
+                    // Without an explicit base the runs resolve against the
+                    // start of their own fragment, which is the base both the
+                    // moof-relative and the implicit layouts name.
+                    let mut position =
+                        reference.unwrap_or(moof_base).saturating_add(i64::from(data_offset));
+                    // The payload holds only as many runs as its remaining
+                    // bytes carry at the width the flags name, so a count
+                    // that outruns the payload cannot read past its end.
+                    let per_sample = ((run_flags >> 8) & 0xF).count_ones() as usize;
+                    let room = if per_sample > 0 {
+                        let width = per_sample * 4;
+                        (run.len() - reader.at) / width
+                    } else {
+                        count as usize
+                    };
+                    let count = count.min(u32::try_from(room).unwrap_or(u32::MAX));
+                    for sample_index in 0..count as usize {
+                        let duration = if run_flags & 0x100 != 0 {
+                            reader.u32()
+                        } else {
+                            None
+                        };
+                        let size = if run_flags & 0x200 != 0 { reader.u32() } else { None };
+                        let flags_word = if run_flags & 0x400 != 0 {
+                            reader.u32()
+                        } else {
+                            None
+                        };
+                        let composition = if has_composition {
+                            reader.i32()
+                        } else {
+                            None
+                        };
+                        let sample = FragmentSample {
+                            offset: position,
+                            size: size.unwrap_or(run_size),
+                            duration: duration.unwrap_or(run_duration),
+                            flags: match flags_word {
+                                Some(word) => word,
+                                None if sample_index == 0 => {
+                                    first_flags.unwrap_or(run_flags_word)
+                                }
+                                None => run_flags_word,
+                            },
+                            composition_offset: composition.unwrap_or(0),
+                        };
+                        let Ok(offset) = u64::try_from(sample.offset) else { break };
+                        let track = &mut tracks[index];
+                        track.sizes.push(sample.size);
+                        track.offsets.push(offset);
+                        track.sample_durations.push(sample.duration);
+                        track.duration_ticks += u64::from(sample.duration);
+                        if track.sample_delta == 0 {
+                            track.sample_delta = sample.duration;
+                        }
+                        if has_composition {
+                            track.composition_offsets.push(sample.composition_offset);
+                        }
+                        if sample.flags & FRAGMENT_NOT_SYNC == 0 {
+                            track.sync_samples.push(track.sizes.len() as u32);
+                        }
+                        position = position.saturating_add(i64::from(sample.size));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     let tkhd = find_box(trak, b"tkhd")?;
     let mdia = find_box(trak, b"mdia")?;
@@ -2321,6 +2590,15 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         language = *b"und";
     }
     let flags = u32::from_be_bytes([0, *tkhd.get(1)?, *tkhd.get(2)?, *tkhd.get(3)?]);
+    // A version one track header widens its time fields, which moves the
+    // track number from offset twelve to offset twenty.
+    let id_at = if tkhd[0] == 1 { 20 } else { 12 };
+    let track_id = u32::from_be_bytes([
+        *tkhd.get(id_at)?,
+        *tkhd.get(id_at + 1)?,
+        *tkhd.get(id_at + 2)?,
+        *tkhd.get(id_at + 3)?,
+    ]);
     let alternate_at = if tkhd[0] == 1 { 46 } else { 34 };
     let alternate_group = u16::from_be_bytes([*tkhd.get(alternate_at)?, *tkhd.get(alternate_at + 1)?]);
     let (timescale, _duration) = if mdhd_version == 1 {
@@ -2501,6 +2779,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         }
     }
     Some(Mp4Track {
+        track_id,
         handler,
         language,
         name,
@@ -3316,5 +3595,364 @@ mod tests {
             assert_eq!(&bytes[4..12], expected_brand);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whole 32-bit fields, in the order a box carries them.
+    fn words(values: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(values.len() * 4);
+        for value in values {
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+        out
+    }
+
+    /// An `stsd` carrying one H.264 sample entry of the given size.
+    fn avc1_stsd(width: u16, height: u16) -> Vec<u8> {
+        let mut entry = vec![0u8; 78];
+        entry[6..8].copy_from_slice(&1u16.to_be_bytes());
+        entry[24..26].copy_from_slice(&width.to_be_bytes());
+        entry[26..28].copy_from_slice(&height.to_be_bytes());
+        let mut body = words(&[1]);
+        body.extend_from_slice(&box_wrap(b"avc1", &entry));
+        full_box(b"stsd", 0, 0, &body)
+    }
+
+    /// A movie header with one video track whose sample table the caller
+    /// supplies, the shape a fragmented recording leaves behind. The tail
+    /// carries the children a movie header names after its tracks, such as
+    /// the movie extension entry a fragmented recording appends.
+    fn moov_with(track_id: u32, duration_ticks: u64, table: &[u8], tail: &[u8]) -> Vec<u8> {
+        let mut mvhd = words(&[0, 0, 90_000, duration_ticks as u32, 0x0001_0000]);
+        mvhd.extend_from_slice(&0x0100u16.to_be_bytes());
+        mvhd.extend_from_slice(&0u16.to_be_bytes());
+        mvhd.extend_from_slice(&words(&[0, 0]));
+        mvhd.extend_from_slice(&words(&[
+            0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000,
+        ]));
+        mvhd.extend_from_slice(&words(&[0u32; 6]));
+        mvhd.extend_from_slice(&words(&[track_id + 1]));
+        let mut tkhd = words(&[0, 0, track_id, 0, duration_ticks as u32, 0, 0]);
+        tkhd.extend_from_slice(&0i16.to_be_bytes());
+        tkhd.extend_from_slice(&0i16.to_be_bytes());
+        tkhd.extend_from_slice(&0x0100u16.to_be_bytes());
+        tkhd.extend_from_slice(&0u16.to_be_bytes());
+        tkhd.extend_from_slice(&words(&[
+            0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000,
+        ]));
+        tkhd.extend_from_slice(&words(&[640 << 16, 480 << 16]));
+        let mut hdlr = words(&[0]);
+        hdlr.extend_from_slice(b"vide");
+        hdlr.extend_from_slice(&words(&[0, 0, 0]));
+        hdlr.extend_from_slice(b"VideoHandler\0");
+        let mut mdhd = words(&[0, 0, 90_000, duration_ticks as u32]);
+        mdhd.extend_from_slice(&0x55C4u16.to_be_bytes());
+        mdhd.extend_from_slice(&0u16.to_be_bytes());
+        let mdia = box_wrap(
+            b"mdia",
+            &[
+                full_box(b"hdlr", 0, 0, &hdlr),
+                full_box(b"mdhd", 0, 0, &mdhd),
+                box_wrap(b"minf", &box_wrap(b"stbl", table)),
+            ]
+            .concat(),
+        );
+        box_wrap(
+            b"moov",
+            &[
+                full_box(b"mvhd", 0, 0, &mvhd),
+                box_wrap(b"trak", &[full_box(b"tkhd", 0, 3, &tkhd), mdia].concat()),
+                tail.to_vec(),
+            ]
+            .concat(),
+        )
+    }
+
+    /// A movie header whose track carries an empty sample table, the shape a
+    /// fragmented recording leaves behind.
+    fn empty_moov(track_id: u32, duration_ticks: u64) -> Vec<u8> {
+        let mut table = avc1_stsd(640, 480);
+        table.extend_from_slice(&full_box(b"stts", 0, 0, &words(&[0])));
+        table.extend_from_slice(&full_box(b"stsz", 0, 0, &words(&[0, 0])));
+        moov_with(track_id, duration_ticks, &table, &[])
+    }
+
+    /// A track expansion entry carrying the defaults a run falls back to.
+    fn trex(track_id: u32, duration: u32, size: u32, flags: u32) -> Vec<u8> {
+        full_box(b"trex", 0, 0, &words(&[track_id, 1, duration, size, flags]))
+    }
+
+    /// A track fragment header naming the track and the fields its flags
+    /// mark present, which the caller supplies in order.
+    fn tfhd(track_id: u32, flags: u32, extra: &[u8]) -> Vec<u8> {
+        let mut body = words(&[track_id]);
+        body.extend_from_slice(extra);
+        full_box(b"tfhd", 0, flags, &body)
+    }
+
+    /// A track fragment run carrying a data offset and a first-sample flag
+    /// word, with no per-sample entries.
+    fn trun_first(count: u32, data_offset: i32, first_flags: u32) -> Vec<u8> {
+        let body = [
+            words(&[count]),
+            data_offset.to_be_bytes().to_vec(),
+            first_flags.to_be_bytes().to_vec(),
+        ]
+        .concat();
+        full_box(b"trun", 0, 0x0000_0005, &body)
+    }
+
+    /// A track fragment run carrying a data offset only, so every sample
+    /// falls back to the defaults the track header or the track extension
+    /// names.
+    fn trun_bare(count: u32, data_offset: i32) -> Vec<u8> {
+        let body = [words(&[count]), data_offset.to_be_bytes().to_vec()].concat();
+        full_box(b"trun", 0, 0x0000_0001, &body)
+    }
+
+    /// Write a fragmented file: a file type box, the movie header, the
+    /// fragment boxes and one media payload, then hand back the path.
+    fn fragment_file(tag: &str, moov: &[u8], fragments: &[Vec<u8>], mdat: &[u8]) -> PathBuf {
+        let dir = scratch_dir(tag);
+        let target = dir.join("fragmented.mp4");
+        let mut bytes = build_ftyp(false);
+        bytes.extend_from_slice(moov);
+        for fragment in fragments {
+            bytes.extend_from_slice(fragment);
+        }
+        bytes.extend_from_slice(&box_wrap(b"mdat", mdat));
+        std::fs::write(&target, &bytes).expect("fragmented file");
+        target
+    }
+
+    #[test]
+    fn fragment_samples_land_in_the_track_moov_left_empty() {
+        let moov = empty_moov(1, 1536);
+        // The track header names the defaults its runs fall back to: a
+        // duration of 512 ticks, a size of 17 bytes and non-sync marks.
+        let header = tfhd(1, 0x0002_0038, &words(&[512, 17, 0x0101_0000]));
+        let probe = trun_first(3, 0, 0x0200_0000);
+        // The first sample sits at the start of the media payload, which
+        // follows the fragment and the media header, so the run counts its
+        // offset from the start of the fragment itself.
+        let run = trun_first(3, (header.len() + probe.len() + 24) as i32, 0x0200_0000);
+        let fragment = box_wrap(b"moof", &box_wrap(b"traf", &[header, run].concat()));
+        let mdat: Vec<u8> = (0..51u32).map(|byte| (byte * 7) as u8).collect();
+        let fragment_len = fragment.len();
+        let file = fragment_file("landed", &moov, &[fragment], &mdat);
+        let tracks = read_tracks(&file).expect("tracks");
+        let video = &tracks[0];
+        assert_eq!(video.track_id, 1);
+        assert_eq!(video.codec, "avc1");
+        assert_eq!(video.sizes, vec![17; 3]);
+        assert_eq!(video.sample_durations, vec![512; 3]);
+        // Only the first sample carries a sync mark: the rest fall back to
+        // the non-sync default the track header names.
+        assert_eq!(video.sync_samples, vec![1]);
+        let base = (build_ftyp(false).len() + moov.len() + fragment_len + 8) as u64;
+        assert_eq!(video.offsets, vec![base, base + 17, base + 34]);
+        let mut open = std::fs::File::open(&file).expect("open");
+        assert_eq!(read_sample(&mut open, video, 0).expect("sample"), &mdat[..17]);
+        assert_eq!(read_sample(&mut open, video, 2).expect("sample"), &mdat[34..51]);
+    }
+
+    #[test]
+    fn track_expansion_defaults_fill_a_run_without_defaults() {
+        // The movie extension entry sits among the children of the movie
+        // header, where the fragment reader looks for it.
+        let expansion = box_wrap(b"mvex", &trex(2, 640, 23, 0x0C00_0000));
+        let mut table = avc1_stsd(640, 480);
+        table.extend_from_slice(&full_box(b"stts", 0, 0, &words(&[0])));
+        table.extend_from_slice(&full_box(b"stsz", 0, 0, &words(&[0, 0])));
+        let moov = moov_with(2, 1280, &table, &expansion);
+        let header = tfhd(2, 0x0002_0000, &[]);
+        let probe = trun_bare(2, 0);
+        let run = trun_bare(2, (header.len() + probe.len() + 24) as i32);
+        let fragment = box_wrap(b"moof", &box_wrap(b"traf", &[header, run].concat()));
+        let mdat = vec![9u8; 46];
+        let fragment_len = fragment.len();
+        let file = fragment_file("expansion", &moov, &[fragment], &mdat);
+        let tracks = read_tracks(&file).expect("tracks");
+        let video = &tracks[0];
+        assert_eq!(video.track_id, 2);
+        // Every sample falls back to the track expansion entry: a duration
+        // of 640 ticks and a size of 23 bytes.
+        assert_eq!(video.sizes, vec![23; 2]);
+        assert_eq!(video.sample_durations, vec![640; 2]);
+        // The expansion entry marks every sample non-sync, so the track
+        // carries no sync sample at all.
+        assert!(video.sync_samples.is_empty());
+        let base = (build_ftyp(false).len() + moov.len() + fragment_len + 8) as u64;
+        assert_eq!(video.offsets, vec![base, base + 23]);
+    }
+
+    #[test]
+    fn explicit_base_and_per_sample_runs_place_samples_where_the_run_points() {
+        let moov = empty_moov(1, 200);
+        // An explicit base of 4096 and per-sample sizes and composition
+        // offsets: the run places its two samples wherever it points.
+        let header = tfhd(
+            1,
+            0x0039,
+            &[4096u64.to_be_bytes().to_vec(), words(&[100, 99, 0x0101_0000])].concat(),
+        );
+        let run_body = [
+            words(&[2]),
+            8i32.to_be_bytes().to_vec(),
+            0x0200_0000u32.to_be_bytes().to_vec(),
+            words(&[10, 5, 20, 0]),
+        ]
+        .concat();
+        let run = full_box(b"trun", 0, 0x0A05, &run_body);
+        let fragment = box_wrap(b"moof", &box_wrap(b"traf", &[header, run].concat()));
+        let mdat = vec![4u8; 30];
+        let file = fragment_file("explicit", &moov, &[fragment], &mdat);
+        let tracks = read_tracks(&file).expect("tracks");
+        let video = &tracks[0];
+        assert_eq!(video.sizes, vec![10, 20]);
+        assert_eq!(video.sample_durations, vec![100; 2]);
+        assert_eq!(video.composition_offsets, vec![5, 0]);
+        assert_eq!(video.sync_samples, vec![1]);
+        assert_eq!(video.offsets, vec![4104, 4114]);
+    }
+
+    #[test]
+    fn a_non_sync_fragment_only_marks_its_own_samples() {
+        let moov = empty_moov(1, 1024);
+        // The track header marks every sample sync by default.
+        let header = tfhd(1, 0x0002_0038, &words(&[512, 17, 0x0200_0000]));
+        let build_first = |offset: i32| {
+            box_wrap(
+                b"moof",
+                &box_wrap(b"traf", &[header.clone(), trun_bare(2, offset)].concat()),
+            )
+        };
+        let build_second = |offset: i32| {
+            let body = [
+                words(&[2]),
+                offset.to_be_bytes().to_vec(),
+                words(&[0x0101_0000, 0x0101_0000]),
+            ]
+            .concat();
+            box_wrap(
+                b"moof",
+                &box_wrap(
+                    b"traf",
+                    &[header.clone(), full_box(b"trun", 0, 0x0401, &body)].concat(),
+                ),
+            )
+        };
+        // The first fragment omits its marks and keeps the sync default; the
+        // second marks both of its samples non-sync itself.
+        let first = build_first(0);
+        let second = build_second(0);
+        let first_len = first.len();
+        let second_len = second.len();
+        // The first fragment's two samples occupy the first thirty-four
+        // bytes of the payload, so the second fragment's run points past
+        // them: its offset counts its own fragment, the media header and
+        // the samples the first fragment already placed.
+        let first = build_first((first_len + second_len + 8) as i32);
+        let second = build_second((second_len + 8 + 34) as i32);
+        let mdat = vec![3u8; 68];
+        let file = fragment_file("own-marks", &moov, &[first, second], &mdat);
+        let tracks = read_tracks(&file).expect("tracks");
+        let video = &tracks[0];
+        assert_eq!(video.sizes, vec![17; 4]);
+        assert_eq!(video.sample_durations, vec![512; 4]);
+        // The second fragment's non-sync marks apply only to its own two
+        // samples; the first fragment's samples stay sync.
+        assert_eq!(video.sync_samples, vec![1, 2]);
+        let base = (build_ftyp(false).len() + moov.len() + first_len + second_len + 8) as u64;
+        assert_eq!(video.offsets, vec![base, base + 17, base + 34, base + 51]);
+    }
+
+    #[test]
+    fn an_aligned_sample_still_starts_at_the_beginning_of_its_mdat_payload() {
+        let moov = empty_moov(1, 1024);
+        let header = tfhd(1, 0x0002_0038, &words(&[512, 17, 0x0101_0000]));
+        let probe = trun_first(2, 0, 0x0200_0000);
+        let run = trun_first(2, (header.len() + probe.len() + 24) as i32, 0x0200_0000);
+        let fragment = box_wrap(b"moof", &box_wrap(b"traf", &[header, run].concat()));
+        let mdat: Vec<u8> = (0..34u32)
+            .map(|byte| byte.wrapping_mul(13).wrapping_add(5) as u8)
+            .collect();
+        let fragment_len = fragment.len();
+        let file = fragment_file("aligned", &moov, &[fragment], &mdat);
+        let tracks = read_tracks(&file).expect("tracks");
+        let video = &tracks[0];
+        // The media payload starts right after the media header, and the
+        // first sample starts at its first byte: the file type box and the
+        // movie header precede the fragment, so the fragment does not sit
+        // at the start of the file, and the sample still lands exactly on
+        // the payload boundary.
+        let base = (build_ftyp(false).len() + moov.len() + fragment_len + 8) as u64;
+        assert_eq!(video.offsets, vec![base, base + 17]);
+        let mut open = std::fs::File::open(&file).expect("open");
+        assert_eq!(read_sample(&mut open, video, 0).expect("sample"), &mdat[..17]);
+        assert_eq!(read_sample(&mut open, video, 1).expect("sample"), &mdat[17..34]);
+    }
+
+    #[test]
+    fn fragment_offset_measured_from_earlier_in_the_file_is_followed() {
+        let moov = empty_moov(1, 512);
+        // An explicit base of zero sits at the start of the file, earlier
+        // than the fragment that carries the run, and the run measures its
+        // offset from it: an explicit zero base is a base, not an absence.
+        let header = tfhd(
+            1,
+            0x0039,
+            &[0u64.to_be_bytes().to_vec(), words(&[512, 17, 0x0200_0000])].concat(),
+        );
+        let probe = trun_first(1, 0, 0x0200_0000);
+        let span = build_ftyp(false).len() + moov.len() + 16 + header.len() + probe.len() + 8;
+        let run = trun_first(1, span as i32, 0x0200_0000);
+        let fragment = box_wrap(b"moof", &box_wrap(b"traf", &[header, run].concat()));
+        let mdat = vec![6u8; 17];
+        let fragment_len = fragment.len();
+        let file = fragment_file("earlier-base", &moov, &[fragment], &mdat);
+        let tracks = read_tracks(&file).expect("tracks");
+        let video = &tracks[0];
+        let base = (build_ftyp(false).len() + moov.len() + fragment_len + 8) as u64;
+        assert_eq!(video.offsets, vec![base]);
+        let mut open = std::fs::File::open(&file).expect("open");
+        assert_eq!(read_sample(&mut open, video, 0).expect("sample"), &mdat[..17]);
+    }
+
+    #[test]
+    fn a_track_that_already_holds_samples_keeps_them() {
+        // A movie header that already fills its sample tables: two samples
+        // of seven bytes each in one chunk, and a fragment for the same
+        // track that the reader must leave alone.
+        let build = |offset: u32| {
+            let mut table = avc1_stsd(640, 480);
+            table.extend_from_slice(&full_box(b"stts", 0, 0, &words(&[1, 2, 512])));
+            table.extend_from_slice(&full_box(b"stsz", 0, 0, &words(&[7, 2])));
+            table.extend_from_slice(&full_box(b"stsc", 0, 0, &words(&[1, 1, 2, 1])));
+            table.extend_from_slice(&full_box(b"stco", 0, 0, &words(&[1, offset])));
+            moov_with(1, 1024, &table, &[])
+        };
+        let moov = build(0);
+        let header = tfhd(1, 0x0002_0038, &words(&[512, 17, 0x0101_0000]));
+        let probe = trun_first(3, 0, 0x0200_0000);
+        let run = trun_first(3, (header.len() + probe.len() + 24) as i32, 0x0200_0000);
+        let fragment = box_wrap(b"moof", &box_wrap(b"traf", &[header, run].concat()));
+        // The chunk offset points five bytes into the media payload.
+        let payload = build_ftyp(false).len() + moov.len() + fragment.len() + 8;
+        let moov = build((payload + 5) as u32);
+        let mdat: Vec<u8> = (0..32u32).map(|byte| byte as u8).collect();
+        let file = fragment_file("keeps", &moov, &[fragment], &mdat);
+        let tracks = read_tracks(&file).expect("tracks");
+        let video = &tracks[0];
+        // The track keeps the tables its movie header gave it: the fragment
+        // lands nowhere. No sync sample table means every sample is a sync
+        // sample, so the track carries no explicit sync list.
+        assert_eq!(video.sizes, vec![7; 2]);
+        assert_eq!(video.sample_durations, vec![512; 2]);
+        let base = (payload + 5) as u64;
+        assert_eq!(video.offsets, vec![base, base + 7]);
+        assert!(video.sync_samples.is_empty());
+        let mut open = std::fs::File::open(&file).expect("open");
+        assert_eq!(read_sample(&mut open, video, 0).expect("sample"), &mdat[5..12]);
+        assert_eq!(read_sample(&mut open, video, 1).expect("sample"), &mdat[12..19]);
     }
 }

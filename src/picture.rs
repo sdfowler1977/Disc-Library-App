@@ -1,6 +1,10 @@
 //! File-backed picture operations exposed by the command bridge.
 use serde_json::{json, Value};
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::{Seek, SeekFrom, Write},
+    path::Path,
+};
 
 type R<T> = Result<T, String>;
 fn field<'a>(x: &'a Value, key: &str) -> R<&'a str> {
@@ -417,20 +421,32 @@ fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
         .flat_map(|p| [p[0], p[1], p[2], 255])
         .collect()
 }
-fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
-    rgba.chunks_exact(4)
-        .flat_map(|p| [p[0], p[1], p[2]])
-        .collect()
-}
 fn ppm_result(output: &Path, w: u32, h: u32) -> Value {
     json!({"output":output,"width":w,"height":h,"format":"ppm","frames":1})
 }
+fn filter_bool(x: &Value, key: &str, default: bool) -> R<bool> {
+    match x.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_bool().ok_or_else(|| format!("{key} must be a boolean")),
+    }
+}
+fn filter_i32(x: &Value, key: &str, default: i32) -> R<i32> {
+    match x.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| format!("Invalid {key}")),
+    }
+}
+fn filter_str<'a>(x: &'a Value, key: &str, default: &'a str) -> R<&'a str> {
+    match x.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_str().ok_or_else(|| format!("Invalid {key}")),
+    }
+}
 fn filter_color(x: &Value, key: &str, default: &str) -> R<crate::video_filters::Rgb16> {
-    let value = x
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or(default)
-        .trim_start_matches('#');
+    let value = filter_str(x, key, default)?.trim_start_matches('#');
     if value.len() != 6 || !value.is_ascii() {
         return Err(format!("Invalid {key}"));
     }
@@ -443,13 +459,16 @@ fn filter_color(x: &Value, key: &str, default: &str) -> R<crate::video_filters::
         bytes[0], bytes[1], bytes[2],
     ]))
 }
-fn filter_effect(x: &Value) -> R<crate::video_filters::Effect> {
+pub(crate) fn filter_effect(x: &Value) -> R<crate::video_filters::Effect> {
     use crate::video_filters::{
         ChromaKeySettings, ColorCorrectionSettings, ColorKeySettings, CropPadSettings, Effect,
         Frame16, ImageMaskSettings, LumaKeySettings, MaskMode, Pad, Rect, ScrollSettings,
         SharpenSettings,
     };
-    let name = x.get("effect").and_then(Value::as_str).unwrap_or("sharpen");
+    let name = match x.get("effect") {
+        None => "sharpen",
+        Some(v) => v.as_str().ok_or("effect must be a string")?,
+    };
     let f = |key, default| number(x, key, default).map(|n| n as f32);
     let effect = match name {
         "sharpen" => Effect::Sharpen(SharpenSettings::new(
@@ -478,7 +497,12 @@ fn filter_effect(x: &Value) -> R<crate::video_filters::Effect> {
             f("opacity", 1.0)?,
         )?),
         "crop_pad" => {
-            let crop = if x.get("crop_width").is_some() || x.get("crop_height").is_some() {
+            let has_crop_size = x.get("crop_width").is_some() || x.get("crop_height").is_some();
+            let has_crop_origin = x.get("crop_x").is_some() || x.get("crop_y").is_some();
+            if has_crop_origin && !has_crop_size {
+                return Err("crop_pad requires crop_width and crop_height when crop_x or crop_y is set".into());
+            }
+            let crop = if has_crop_size {
                 Some(Rect::new(
                     integer(x, "crop_x", 0)?,
                     integer(x, "crop_y", 0)?,
@@ -510,7 +534,7 @@ fn filter_effect(x: &Value) -> R<crate::video_filters::Effect> {
         "image_mask" => {
             let path = Path::new(field(x, "mask_source")?);
             let (w, h, rgb) = read_ppm(path)?;
-            let mode = match x.get("mask_mode").and_then(Value::as_str).unwrap_or("mask") {
+            let mode = match filter_str(x, "mask_mode", "mask")? {
                 "mask" => MaskMode::Mask,
                 "blend" => MaskMode::Blend,
                 _ => return Err("Invalid mask_mode".into()),
@@ -522,39 +546,24 @@ fn filter_effect(x: &Value) -> R<crate::video_filters::Effect> {
             )?;
             settings.floor = f("floor", 0.0)?;
             settings.ceiling = f("ceiling", 1.0)?;
-            settings.inverted = x.get("inverted").and_then(Value::as_bool).unwrap_or(false);
-            settings.blend = crate::video_filters::BlendMode::parse(
-                x.get("blend").and_then(Value::as_str).unwrap_or("normal"),
-            )
-            .ok_or("Invalid blend mode")?;
+            settings.inverted = filter_bool(x, "inverted", false)?;
+            settings.blend =
+                crate::video_filters::BlendMode::parse(filter_str(x, "blend", "normal")?)
+                    .ok_or("Invalid blend mode")?;
             settings.validate()?;
             Effect::ImageMask(settings)
         }
-        "scroll" => {
-            let offset_x = x
-                .get("offset_x")
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                .try_into()
-                .map_err(|_| "Invalid offset_x")?;
-            let offset_y = x
-                .get("offset_y")
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                .try_into()
-                .map_err(|_| "Invalid offset_y")?;
-            Effect::Scroll(ScrollSettings::new(
-                offset_x,
-                offset_y,
-                x.get("wrap").and_then(Value::as_bool).unwrap_or(false),
-                filter_color(x, "fill_color", "000000")?,
-            )?)
-        }
+        "scroll" => Effect::Scroll(ScrollSettings::new(
+            filter_i32(x, "offset_x", 0)?,
+            filter_i32(x, "offset_y", 0)?,
+            filter_bool(x, "wrap", false)?,
+            filter_color(x, "fill_color", "000000")?,
+        )?),
         _ => return Err(format!("Unknown filter effect: {name}")),
     };
     Ok(effect)
 }
-fn filter_chain(x: &Value) -> R<crate::video_filters::FilterChain> {
+pub(crate) fn filter_chain(x: &Value) -> R<crate::video_filters::FilterChain> {
     let mut chain = crate::video_filters::FilterChain::new();
     if let Some(effects) = x.get("effects") {
         let list = effects.as_array().ok_or("effects must be an array")?;
@@ -563,9 +572,19 @@ fn filter_chain(x: &Value) -> R<crate::video_filters::FilterChain> {
         }
         for effect in list {
             chain.push(filter_effect(effect)?);
+            let index = chain.len() - 1;
+            if let Some(enabled) = effect.get("enabled") {
+                chain.set_enabled(
+                    index,
+                    enabled.as_bool().ok_or("enabled must be a boolean")?,
+                )?;
+            }
         }
     } else {
         chain.push(filter_effect(x)?);
+        if let Some(enabled) = x.get("enabled") {
+            chain.set_enabled(0, enabled.as_bool().ok_or("enabled must be a boolean")?)?;
+        }
     }
     Ok(chain)
 }
@@ -604,12 +623,15 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
     if name != "interchange_atoms" && output.extension().is_none_or(|e| e != "ppm") {
         return Err("Picture output must be a PPM file".into());
     }
+    if name == "video_filters" && x.get("container").is_some() {
+        return Err("container selection only applies to video outputs".into());
+    }
     match name {
         "video_filters" => {
             let (w, h, rgb) = read_ppm(source)?;
             let mut f = crate::video_filters::Frame16::from_rgba8(w, h, &rgb_to_rgba(&rgb))?;
             filter_chain(x)?.apply(&mut f)?;
-            write_ppm(output, f.width(), f.height(), &rgba_to_rgb(&f.to_rgba8()))?;
+            write_ppm(output, f.width(), f.height(), &f.to_rgb8_over_black())?;
             Ok(ppm_result(output, f.width(), f.height()))
         }
         "keyframe_motion" => {
@@ -701,14 +723,29 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
 }
 fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Value> {
     use crate::media_pipeline::source::{detect, SourceKind};
-    let compressed_audio = match detect(source) {
-        Ok(SourceKind::Mp4) => crate::footage::mp4_compressed_audio(source)?,
-        Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
-        _ => None,
+    let explicit_container = match x.get("container") {
+        None => None,
+        Some(v) => Some(v.as_str().ok_or("container must be a string")?),
+    };
+    let container = VideoContainer::resolve(output, explicit_container)?;
+    let bitrate_kbps = integer(x, "bitrate_kbps", 8000)?;
+    if bitrate_kbps == 0 {
+        return Err("bitrate_kbps must be greater than zero".into());
+    }
+    let compressed_audio = if container.supports_compressed_aac() {
+        match detect(source) {
+            Ok(SourceKind::Mp4) => crate::footage::mp4_compressed_audio(source)?,
+            Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
+            _ => None,
+        }
+    } else {
+        None
     };
     let mut clip = if compressed_audio.is_some() {
         crate::footage::read_picture_only(source)?
-    } else { crate::footage::read(source)? };
+    } else {
+        crate::footage::read(source)?
+    };
     if clip.width == 0 || clip.height == 0 || clip.frames.is_empty() {
         return Err("Source has no video frames".into());
     }
@@ -721,16 +758,57 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
             let chain = filter_chain(x)?;
             let source_width = width;
             let source_height = height;
-            for frame in &mut clip.frames {
-                let mut image = crate::video_filters::Frame16::from_rgba8(
-                    source_width,
-                    source_height,
-                    &rgb_to_rgba(frame),
-                )?;
-                chain.apply(&mut image)?;
-                width = image.width();
-                height = image.height();
-                *frame = rgba_to_rgb(&image.to_rgba8());
+            let cpu_cores = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+                .max(1);
+            let workers = cpu_cores.min(clip.frames.len().max(1));
+            if workers <= 1 {
+                for frame in &mut clip.frames {
+                    let mut image = crate::video_filters::Frame16::from_rgba8(
+                        source_width,
+                        source_height,
+                        &rgb_to_rgba(frame),
+                    )?;
+                    chain.apply(&mut image)?;
+                    width = image.width();
+                    height = image.height();
+                    *frame = image.to_rgb8_over_black();
+                }
+            } else {
+                let chunk_len = clip.frames.len().div_ceil(workers);
+                let results: Vec<R<(u32, u32)>> = std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for chunk in clip.frames.chunks_mut(chunk_len) {
+                        let chain_ref = &chain;
+                        handles.push(scope.spawn(move || -> R<(u32, u32)> {
+                            let mut out_dims = (source_width, source_height);
+                            for frame in chunk.iter_mut() {
+                                let mut image = crate::video_filters::Frame16::from_rgba8(
+                                    source_width,
+                                    source_height,
+                                    &rgb_to_rgba(frame),
+                                )?;
+                                chain_ref.apply_with_threads(&mut image, 1)?;
+                                out_dims = (image.width(), image.height());
+                                *frame = image.to_rgb8_over_black();
+                            }
+                            Ok(out_dims)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .unwrap_or_else(|_| Err("Video filter worker panicked".into()))
+                        })
+                        .collect()
+                });
+                for outcome in results {
+                    let (out_w, out_h) = outcome?;
+                    width = out_w;
+                    height = out_h;
+                }
             }
             clip.width = width as usize;
             clip.height = height as usize;
@@ -932,11 +1010,1439 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
         }
         _ => return Err(format!("Unknown picture operation: {name}")),
     }
-    crate::footage::write_with_audio(output, &clip, integer(x, "bitrate_kbps", 8000)?,
-        &crate::media_pipeline::types::MediaTags::default(), compressed_audio.as_deref())?;
-    Ok(
-        json!({"output":output,"width":width,"height":height,"frames":count,"format":"video","audio_preserved":compressed_audio.as_ref().is_some_and(|tracks| !tracks.is_empty()) || !clip.audio.is_empty()}),
-    )
+    let written_audio_tracks = write_video_container(
+        output,
+        &clip,
+        bitrate_kbps,
+        &crate::media_pipeline::types::MediaTags::default(),
+        compressed_audio.as_deref(),
+        container,
+    )?;
+    Ok(json!({
+        "output": output,
+        "width": width,
+        "height": height,
+        "frames": count,
+        "format": "video",
+        "container": container.key(),
+        "audio_tracks": written_audio_tracks,
+        "audio_preserved": written_audio_tracks > 0
+    }))
+}
+
+/// Supported video output containers across the unified container set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VideoContainer {
+    Mp4,
+    HybridMp4,
+    FragmentedMp4,
+    QuickTimeMov,
+    Matroska,
+    Webm,
+    MpegTs,
+    M2ts,
+    Flv,
+    Avi,
+}
+
+impl VideoContainer {
+    pub(crate) const ALLOWED_NAMES: &'static [&'static str] = &[
+        "mp4",
+        "hybrid_mp4",
+        "fmp4",
+        "fragmented_mp4",
+        "mov",
+        "mkv",
+        "webm",
+        "ts",
+        "m2ts",
+        "flv",
+        "avi",
+    ];
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mp4" => Some(Self::Mp4),
+            "hybrid_mp4" | "hybrid-mp4" => Some(Self::HybridMp4),
+            "fmp4" | "fragmented_mp4" | "fragmented-mp4" => Some(Self::FragmentedMp4),
+            "mov" | "qt" | "quicktime" => Some(Self::QuickTimeMov),
+            "mkv" | "matroska" => Some(Self::Matroska),
+            "webm" => Some(Self::Webm),
+            "ts" | "mpegts" | "mpeg-ts" => Some(Self::MpegTs),
+            "m2ts" | "mts" => Some(Self::M2ts),
+            "flv" => Some(Self::Flv),
+            "avi" => Some(Self::Avi),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::HybridMp4 => "hybrid_mp4",
+            Self::FragmentedMp4 => "fmp4",
+            Self::QuickTimeMov => "mov",
+            Self::Matroska => "mkv",
+            Self::Webm => "webm",
+            Self::MpegTs => "ts",
+            Self::M2ts => "m2ts",
+            Self::Flv => "flv",
+            Self::Avi => "avi",
+        }
+    }
+
+    fn supports_compressed_aac(self) -> bool {
+        !matches!(self, Self::Webm | Self::Avi)
+    }
+
+    fn matches_extension(self, ext: &str) -> bool {
+        match self {
+            Self::Mp4 | Self::HybridMp4 => matches!(ext, "mp4" | "m4v"),
+            Self::FragmentedMp4 => matches!(ext, "mp4" | "fmp4" | "m4s"),
+            Self::QuickTimeMov => ext == "mov",
+            Self::Matroska => ext == "mkv",
+            Self::Webm => ext == "webm",
+            Self::MpegTs => ext == "ts",
+            Self::M2ts => matches!(ext, "m2ts" | "mts"),
+            Self::Flv => ext == "flv",
+            Self::Avi => ext == "avi",
+        }
+    }
+
+    fn resolve(output: &Path, explicit: Option<&str>) -> R<Self> {
+        let text = output
+            .to_str()
+            .ok_or("Output path must be valid UTF-8")?;
+        if text.trim().is_empty() || text.chars().any(char::is_control) {
+            return Err("Output path contains invalid characters".into());
+        }
+        if output
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("Output path must not contain parent directory traversal".into());
+        }
+        match fs::symlink_metadata(output) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("Refusing to write through a symbolic link output path".into());
+                }
+                return Err("The output already exists".into());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cannot inspect output path: {e}")),
+        }
+        let ext = output
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .ok_or("Video output must carry a supported container extension (mp4, fmp4, mov, mkv, webm, ts, m2ts, flv, avi)")?;
+        if let Some(raw) = explicit {
+            let requested = Self::parse(raw)
+                .ok_or_else(|| format!("Unsupported output container: {raw}"))?;
+            if !requested.matches_extension(&ext) {
+                return Err(format!(
+                    "Output extension '.{ext}' does not match requested container '{}'",
+                    requested.key()
+                ));
+            }
+            return Ok(requested);
+        }
+        match ext.as_str() {
+            "mp4" | "m4v" => Ok(Self::Mp4),
+            "fmp4" | "m4s" => Ok(Self::FragmentedMp4),
+            "mov" => Ok(Self::QuickTimeMov),
+            "mkv" => Ok(Self::Matroska),
+            "webm" => Ok(Self::Webm),
+            "ts" => Ok(Self::MpegTs),
+            "m2ts" | "mts" => Ok(Self::M2ts),
+            "flv" => Ok(Self::Flv),
+            "avi" => Ok(Self::Avi),
+            other => Err(format!(
+                "Unsupported video output extension '.{other}'; supported containers are mp4, hybrid_mp4, fmp4, mov, mkv, webm, ts, m2ts, flv, avi"
+            )),
+        }
+    }
+}
+
+struct PreparedAacTrack {
+    name: String,
+    language: [u8; 3],
+    sample_rate: u32,
+    channels: u16,
+    asc: [u8; 2],
+    media_start: u64,
+    video_delay_ms: u64,
+    frames: Vec<(Vec<u8>, u32)>,
+}
+
+fn prepare_aac_tracks(
+    clip: &crate::footage::Clip,
+    bitrate_kbps: u32,
+    compressed: Option<&[crate::footage::CompressedAudioTrack]>,
+) -> R<Vec<PreparedAacTrack>> {
+    use crate::media_pipeline::{aac::AacEncoder, mp4};
+    if let Some(tracks) = compressed {
+        let mut out = Vec::with_capacity(tracks.len());
+        for track in tracks {
+            let mut frames = Vec::with_capacity(track.samples.len());
+            for (sample, &duration) in track.samples.iter().zip(&track.durations) {
+                let mut clean = sample.clone();
+                mp4::clean_aac_sample(&mut clean)?;
+                frames.push((clean, duration));
+            }
+            let asc = match track.spec.codec {
+                mp4::AudioCodec::Aac {
+                    audio_specific_config,
+                } => audio_specific_config,
+                mp4::AudioCodec::Ac3 => {
+                    return Err("Compressed AC-3 passthrough requires decoded PCM path".into());
+                }
+            };
+            out.push(PreparedAacTrack {
+                name: track.spec.name.clone(),
+                language: track.spec.language_iso639_2,
+                sample_rate: track.spec.sample_rate,
+                channels: track.spec.channels,
+                asc,
+                media_start: track.media_start,
+                video_delay_ms: track.video_delay_ms,
+                frames,
+            });
+        }
+        return Ok(out);
+    }
+    let mut out = Vec::with_capacity(clip.audio.len());
+    for sound in &clip.audio {
+        if !matches!(sound.channels, 1 | 2 | 6)
+            || sound.sample_rate == 0
+            || sound.samples.len() % sound.channels != 0
+        {
+            return Err("The soundtrack format is unsupported by the AAC encoder".into());
+        }
+        if sound.samples.iter().any(|s| !s.is_finite()) {
+            return Err("The soundtrack contains a nonfinite sample".into());
+        }
+        let rate = if matches!(
+            sound.sample_rate,
+            32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+        ) {
+            sound.sample_rate
+        } else {
+            48_000
+        };
+        let audio_kbps = (bitrate_kbps / 8).clamp(64, 320);
+        let enc = AacEncoder::new(rate, sound.channels as u16, audio_kbps);
+        let mut pcm: Vec<i16> = sound
+            .samples
+            .iter()
+            .map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+            .collect();
+        if enc.sample_rate != sound.sample_rate {
+            pcm = crate::media_pipeline::aac::resample_pcm_i16(
+                &pcm,
+                sound.channels,
+                sound.sample_rate,
+                enc.sample_rate,
+            );
+        }
+        let frame_len = 1024 * sound.channels;
+        if pcm.len() % frame_len != 0 {
+            pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
+        }
+        let frames = enc
+            .encode_pcm(&pcm, 0)
+            .into_iter()
+            .map(|s| (s.data, s.samples_per_channel as u32))
+            .collect();
+        out.push(PreparedAacTrack {
+            name: sound.name.clone(),
+            language: sound.language,
+            sample_rate: enc.sample_rate,
+            channels: enc.channels,
+            asc: enc.audio_specific_config(),
+            media_start: 0,
+            video_delay_ms: 0,
+            frames,
+        });
+    }
+    Ok(out)
+}
+
+fn validate_video_clip(clip: &crate::footage::Clip) -> R<u32> {
+    if clip.frames.is_empty() {
+        return Err("Video has no pictures".into());
+    }
+    if clip.width < 16
+        || clip.height < 16
+        || clip.width % 2 != 0
+        || clip.height % 2 != 0
+        || clip.width > u32::MAX as usize
+        || clip.height > u32::MAX as usize
+    {
+        return Err("Video encoding requires even picture dimensions of at least 16 pixels".into());
+    }
+    if clip.fps.0 == 0 || clip.fps.1 == 0 {
+        return Err("The picture rate is invalid".into());
+    }
+    let expected = clip
+        .width
+        .checked_mul(clip.height)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or("Picture dimensions overflow")?;
+    if clip.frames.iter().any(|frame| frame.len() != expected) {
+        return Err("A picture has invalid RGB24 length".into());
+    }
+    let fps = (u64::from(clip.fps.0) + u64::from(clip.fps.1) / 2) / u64::from(clip.fps.1);
+    u32::try_from(fps.max(1)).map_err(|_| "Picture rate exceeds encoder range".into())
+}
+
+fn encode_h264_clip(
+    clip: &crate::footage::Clip,
+    fps: u32,
+    bitrate_kbps: u32,
+    gop: usize,
+) -> R<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<(Vec<u8>, bool, u64)>)> {
+    use crate::media_pipeline::{color, h264::RealH264Encoder};
+    let topology = crate::footage::active_topology();
+    let mut encoder = RealH264Encoder::new(clip.width, clip.height, fps, bitrate_kbps);
+    let avcc = encoder.avcc_record();
+    let sps = encoder.sps_nal().to_vec();
+    let pps = encoder.pps_nal().to_vec();
+    let mut frames = Vec::with_capacity(clip.frames.len());
+    for (index, rgb) in clip.frames.iter().enumerate() {
+        let (y, u, v) = color::rgb24_to_yuv420p(rgb, clip.width, clip.height)?;
+        let pts_us =
+            (index as u128 * 1_000_000 * u128::from(clip.fps.1) / u128::from(clip.fps.0)) as u64;
+        let force_key = index == 0 || (gop > 0 && index % gop == 0);
+        let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, force_key);
+        frames.push((sample.avcc_sample, sample.keyframe, pts_us));
+    }
+    Ok((avcc, sps, pps, frames))
+}
+
+fn write_video_container(
+    path: &Path,
+    clip: &crate::footage::Clip,
+    bitrate_kbps: u32,
+    tags: &crate::media_pipeline::types::MediaTags,
+    compressed: Option<&[crate::footage::CompressedAudioTrack]>,
+    container: VideoContainer,
+) -> R<usize> {
+    let fps = validate_video_clip(clip)?;
+    match container {
+        VideoContainer::Mp4 | VideoContainer::QuickTimeMov => {
+            write_mp4_or_mov_container(path, clip, fps, bitrate_kbps, tags, compressed)
+        }
+        VideoContainer::HybridMp4 => {
+            write_fragmented_or_hybrid_mp4(path, clip, fps, bitrate_kbps, compressed, true)
+        }
+        VideoContainer::FragmentedMp4 => {
+            write_fragmented_or_hybrid_mp4(path, clip, fps, bitrate_kbps, compressed, false)
+        }
+        VideoContainer::Matroska => {
+            write_mkv_container(path, clip, fps, bitrate_kbps, tags, compressed)
+        }
+        VideoContainer::Webm => write_webm_container(path, clip, fps, bitrate_kbps, tags),
+        VideoContainer::MpegTs => {
+            write_ts_container(path, clip, fps, bitrate_kbps, compressed, false)
+        }
+        VideoContainer::M2ts => {
+            write_ts_container(path, clip, fps, bitrate_kbps, compressed, true)
+        }
+        VideoContainer::Flv => write_flv_container(path, clip, fps, bitrate_kbps, compressed),
+        VideoContainer::Avi => write_avi_container(path, clip, fps, bitrate_kbps),
+    }
+}
+
+fn write_mp4_or_mov_container(
+    path: &Path,
+    clip: &crate::footage::Clip,
+    fps: u32,
+    bitrate_kbps: u32,
+    tags: &crate::media_pipeline::types::MediaTags,
+    compressed: Option<&[crate::footage::CompressedAudioTrack]>,
+) -> R<usize> {
+    use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
+    let aac_tracks = prepare_aac_tracks(clip, bitrate_kbps, compressed)?;
+    let (avcc, _, _, video_frames) = encode_h264_clip(clip, fps, bitrate_kbps, 0)?;
+    let mut writer = Mp4Writer::create_exclusive(
+        path,
+        clip.width as u32,
+        clip.height as u32,
+        fps,
+        tags,
+        &[],
+    )?;
+    writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
+    writer.set_video_config(avcc);
+    if let Some(first) = aac_tracks.first() {
+        if first.video_delay_ms > 0 {
+            writer.set_video_delay_ms(first.video_delay_ms)?;
+        }
+    }
+    let mut track_ids = Vec::with_capacity(aac_tracks.len());
+    for tr in &aac_tracks {
+        let id = writer.add_audio(AudioTrackSpec::aac(
+            if tr.name.is_empty() { "Sound" } else { &tr.name },
+            tr.language,
+            tr.sample_rate,
+            tr.channels,
+            tr.asc,
+        ));
+        if tr.media_start > 0 {
+            writer.set_audio_media_start(id, tr.media_start)?;
+        }
+        track_ids.push(id);
+    }
+    for (sample, keyframe, _) in &video_frames {
+        writer.write_video_sample(sample, *keyframe)?;
+    }
+    for (id, tr) in track_ids.into_iter().zip(&aac_tracks) {
+        for (sample, duration) in &tr.frames {
+            writer.write_audio_sample_with_duration(id, sample, *duration)?;
+        }
+    }
+    writer.finish()?;
+    Ok(aac_tracks.len())
+}
+
+fn build_esds_for_aac(asc: &[u8], bitrate_bps: u32) -> Vec<u8> {
+    let dec_specific_total = 2 + asc.len();
+    let dec_config_len = 13 + dec_specific_total;
+    let es_len = 3 + (2 + dec_config_len) + 3;
+    let mut payload = Vec::with_capacity(es_len + 4);
+    payload.extend_from_slice(&[0u8; 4]); // FullBox version + flags
+    payload.push(0x03);
+    payload.push(es_len as u8);
+    payload.extend_from_slice(&1u16.to_be_bytes());
+    payload.push(0x00);
+    payload.push(0x04);
+    payload.push(dec_config_len as u8);
+    payload.push(0x40);
+    payload.push(0x15);
+    payload.extend_from_slice(&[0x00, 0x06, 0x00]);
+    payload.extend_from_slice(&bitrate_bps.to_be_bytes());
+    payload.extend_from_slice(&bitrate_bps.to_be_bytes());
+    payload.push(0x05);
+    payload.push(asc.len() as u8);
+    payload.extend_from_slice(asc);
+    payload.push(0x06);
+    payload.push(0x01);
+    payload.push(0x02);
+    let total = (8 + payload.len()) as u32;
+    let mut boxed = Vec::with_capacity(total as usize);
+    boxed.extend_from_slice(&total.to_be_bytes());
+    boxed.extend_from_slice(b"esds");
+    boxed.extend_from_slice(&payload);
+    boxed
+}
+
+fn write_fragmented_or_hybrid_mp4(
+    path: &Path,
+    clip: &crate::footage::Clip,
+    fps: u32,
+    bitrate_kbps: u32,
+    compressed: Option<&[crate::footage::CompressedAudioTrack]>,
+    finalize_to_mp4: bool,
+) -> R<usize> {
+    use crate::crash_safe_mp4::{Recorder, Sample as FragSample, Track as FragTrack};
+    let aac_tracks = prepare_aac_tracks(clip, bitrate_kbps, compressed)?;
+    let gop = usize::try_from(fps).unwrap_or(25).clamp(10, 30);
+    let (avcc, _, _, video_frames) = encode_h264_clip(clip, fps, bitrate_kbps, gop)?;
+    let mut tracks = Vec::with_capacity(1 + aac_tracks.len());
+    let mut v_track = FragTrack::picture(
+        clip.width as u32,
+        clip.height as u32,
+        clip.fps.0,
+        *b"eng",
+        &avcc,
+    );
+    if let Some(first) = aac_tracks.first() {
+        v_track.start_delay_ms = first.video_delay_ms;
+    }
+    tracks.push(v_track);
+    let audio_bps = (bitrate_kbps / 8).clamp(64, 320).saturating_mul(1_000);
+    for tr in &aac_tracks {
+        let esds = build_esds_for_aac(&tr.asc, audio_bps);
+        let mut s_track = FragTrack::sound(*b"mp4a", tr.sample_rate, tr.channels, tr.language, &esds);
+        if !tr.name.is_empty() {
+            s_track.name = tr.name.clone();
+        }
+        s_track.media_start = tr.media_start;
+        tracks.push(s_track);
+    }
+    let mut recorder = Recorder::create(path, &tracks)?;
+    let mut audio_cursors = vec![(0usize, 0u64); aac_tracks.len()];
+    for (idx, (sample, keyframe, _)) in video_frames.iter().enumerate() {
+        if idx > 0 && *keyframe {
+            recorder.flush_fragment()?;
+        }
+        recorder.add_sample(
+            0,
+            &FragSample {
+                data: sample,
+                duration: clip.fps.1,
+                is_key: *keyframe,
+                composition_offset: 0,
+            },
+        )?;
+        let next_video_us = ((idx as u128 + 1) * 1_000_000 * u128::from(clip.fps.1)
+            / u128::from(clip.fps.0)) as u64;
+        for (t_idx, tr) in aac_tracks.iter().enumerate() {
+            let (cursor, emitted_ticks) = &mut audio_cursors[t_idx];
+            while *cursor < tr.frames.len() {
+                let sample_us = (*emitted_ticks as u128 * 1_000_000
+                    / u128::from(tr.sample_rate.max(1))) as u64;
+                if idx + 1 < video_frames.len() && sample_us >= next_video_us {
+                    break;
+                }
+                let (ref data, dur) = tr.frames[*cursor];
+                recorder.add_sample(
+                    1 + t_idx,
+                    &FragSample {
+                        data,
+                        duration: dur,
+                        is_key: true,
+                        composition_offset: 0,
+                    },
+                )?;
+                *emitted_ticks += u64::from(dur);
+                *cursor += 1;
+            }
+        }
+    }
+    if finalize_to_mp4 {
+        recorder.finish()?;
+    } else {
+        recorder.finish_fragmented()?;
+    }
+    Ok(aac_tracks.len())
+}
+
+fn write_mkv_container(
+    path: &Path,
+    clip: &crate::footage::Clip,
+    fps: u32,
+    bitrate_kbps: u32,
+    tags: &crate::media_pipeline::types::MediaTags,
+    compressed: Option<&[crate::footage::CompressedAudioTrack]>,
+) -> R<usize> {
+    use crate::media_pipeline::{
+        mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter},
+        profile::Colour,
+    };
+    let aac_tracks = prepare_aac_tracks(clip, bitrate_kbps, compressed)?;
+    let (avcc, _, _, video_frames) = encode_h264_clip(clip, fps, bitrate_kbps, 25)?;
+    let default_duration_ns =
+        (1_000_000_000u128 * u128::from(clip.fps.1) / u128::from(clip.fps.0)) as u64;
+    let mut specs = Vec::with_capacity(1 + aac_tracks.len());
+    specs.push(MkvTrackSpec {
+        track_number: 1,
+        codec_id: "V_MPEG4/ISO/AVC".into(),
+        codec_private: avcc,
+        language: *b"und",
+        name: "Video".into(),
+        default_track: true,
+        kind: MkvTrackKind::Video {
+            width: clip.width as u32,
+            height: clip.height as u32,
+            default_duration_ns,
+            colour: Colour::default(),
+            bits_per_channel: 8,
+        },
+    });
+    for (idx, tr) in aac_tracks.iter().enumerate() {
+        specs.push(MkvTrackSpec {
+            track_number: (idx + 2) as u64,
+            codec_id: "A_AAC".into(),
+            codec_private: tr.asc.to_vec(),
+            language: tr.language,
+            name: if tr.name.is_empty() {
+                format!("Sound {}", idx + 1)
+            } else {
+                tr.name.clone()
+            },
+            default_track: idx == 0,
+            kind: MkvTrackKind::Audio {
+                sample_rate: tr.sample_rate,
+                channels: tr.channels,
+            },
+        });
+    }
+    let mut events: Vec<(u64, u64, bool, &[u8])> = Vec::new();
+    for (sample, keyframe, pts_us) in &video_frames {
+        events.push((*pts_us / 1_000, 1, *keyframe, sample.as_slice()));
+    }
+    for (idx, tr) in aac_tracks.iter().enumerate() {
+        let mut ticks = 0u64;
+        for (sample, dur) in &tr.frames {
+            let pts_ms = (ticks as u128 * 1_000 / u128::from(tr.sample_rate.max(1))) as u64;
+            events.push((pts_ms, (idx + 2) as u64, true, sample.as_slice()));
+            ticks += u64::from(*dur);
+        }
+    }
+    events.sort_by_key(|&(pts_ms, track, _, _)| (pts_ms, track));
+    let mut writer = MkvWriter::create_clean(path, "matroska", &tags.title, &specs)?;
+    for (pts_ms, track, keyframe, payload) in events {
+        writer.write_block(track, pts_ms, keyframe, payload)?;
+    }
+    let total_ms = (clip.frames.len() as u128 * 1_000 * u128::from(clip.fps.1)
+        / u128::from(clip.fps.0)) as u64;
+    writer.finish(Some(total_ms))?;
+    Ok(aac_tracks.len())
+}
+
+fn soundtrack_to_48k_stereo_i16(sound: &crate::audio_mastering::Soundtrack) -> R<Vec<i16>> {
+    if !matches!(sound.channels, 1 | 2 | 6)
+        || sound.sample_rate == 0
+        || sound.samples.len() % sound.channels != 0
+    {
+        return Err("Unsupported soundtrack layout for Opus encoding".into());
+    }
+    if sound.samples.iter().any(|s| !s.is_finite()) {
+        return Err("The soundtrack contains a nonfinite sample".into());
+    }
+    let frames = sound.samples.len() / sound.channels;
+    let mut stereo = Vec::with_capacity(frames * 2);
+    let to_i16 = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    match sound.channels {
+        1 => {
+            for &s in &sound.samples {
+                let v = to_i16(s);
+                stereo.push(v);
+                stereo.push(v);
+            }
+        }
+        2 => {
+            for &s in &sound.samples {
+                stereo.push(to_i16(s));
+            }
+        }
+        6 => {
+            for ch in sound.samples.chunks_exact(6) {
+                let l = ch[0] + 0.707_106_77 * ch[2] + 0.707_106_77 * ch[4];
+                let r = ch[1] + 0.707_106_77 * ch[2] + 0.707_106_77 * ch[5];
+                stereo.push(to_i16(l));
+                stereo.push(to_i16(r));
+            }
+        }
+        _ => unreachable!(),
+    }
+    if sound.sample_rate != 48_000 {
+        stereo = crate::media_pipeline::aac::resample_pcm_i16(&stereo, 2, sound.sample_rate, 48_000);
+    }
+    Ok(stereo)
+}
+
+fn opus_head_packet(channels: u8, pre_skip: u16, input_rate: u32) -> Vec<u8> {
+    let mut head = Vec::with_capacity(19);
+    head.extend_from_slice(b"OpusHead");
+    head.push(1); // Version
+    head.push(channels);
+    head.extend_from_slice(&pre_skip.to_le_bytes());
+    head.extend_from_slice(&input_rate.to_le_bytes());
+    head.extend_from_slice(&0i16.to_le_bytes()); // Output gain
+    head.push(0); // Channel mapping family 0
+    head
+}
+
+fn write_webm_container(
+    path: &Path,
+    clip: &crate::footage::Clip,
+    fps: u32,
+    bitrate_kbps: u32,
+    tags: &crate::media_pipeline::types::MediaTags,
+) -> R<usize> {
+    use crate::media_pipeline::{
+        color,
+        mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter},
+        opus_celt::{OpusCeltEncoder, OPUS_FRAME_SAMPLES},
+        profile::Colour,
+        vp8,
+    };
+    let qindex = vp8::quantizer_for_bitrate(clip.width, clip.height, fps, bitrate_kbps);
+    let cpu_cores = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .max(1)
+        .min(clip.frames.len().max(1));
+    let vp8_frames: Vec<(Vec<u8>, u64)> = if cpu_cores <= 1 {
+        let mut out = Vec::with_capacity(clip.frames.len());
+        for (idx, rgb) in clip.frames.iter().enumerate() {
+            let (y, u, v) = color::rgb24_to_yuv420p(rgb, clip.width, clip.height)?;
+            let encoded = vp8::encode_keyframe(&y, &u, &v, clip.width, clip.height, qindex)?;
+            let pts_ms =
+                (idx as u128 * 1_000 * u128::from(clip.fps.1) / u128::from(clip.fps.0)) as u64;
+            out.push((encoded, pts_ms));
+        }
+        out
+    } else {
+        let chunk_len = clip.frames.len().div_ceil(cpu_cores);
+        let parts: Vec<R<Vec<(Vec<u8>, u64)>>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (chunk_idx, chunk) in clip.frames.chunks(chunk_len).enumerate() {
+                let start_idx = chunk_idx * chunk_len;
+                let w = clip.width;
+                let h = clip.height;
+                let fps_pair = clip.fps;
+                handles.push(scope.spawn(move || -> R<Vec<(Vec<u8>, u64)>> {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for (rel, rgb) in chunk.iter().enumerate() {
+                        let idx = start_idx + rel;
+                        let (y, u, v) = color::rgb24_to_yuv420p(rgb, w, h)?;
+                        let encoded = vp8::encode_keyframe(&y, &u, &v, w, h, qindex)?;
+                        let pts_ms = (idx as u128 * 1_000 * u128::from(fps_pair.1)
+                            / u128::from(fps_pair.0)) as u64;
+                        local.push((encoded, pts_ms));
+                    }
+                    Ok(local)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("WebM VP8 encoder worker panicked".into()))
+                })
+                .collect()
+        });
+        let mut merged = Vec::with_capacity(clip.frames.len());
+        for part in parts {
+            merged.extend(part?);
+        }
+        merged
+    };
+
+    let audio_kbps = (bitrate_kbps / 8).clamp(64, 192);
+    let mut opus_tracks: Vec<(&crate::audio_mastering::Soundtrack, Vec<(Vec<u8>, u64)>)> =
+        Vec::with_capacity(clip.audio.len());
+    for sound in &clip.audio {
+        let mut pcm = soundtrack_to_48k_stereo_i16(sound)?;
+        let frame_samples = OPUS_FRAME_SAMPLES * 2;
+        if pcm.len() % frame_samples != 0 {
+            pcm.resize(pcm.len().div_ceil(frame_samples) * frame_samples, 0);
+        }
+        // Flush the 120-sample CELT MDCT overlap tail cleanly.
+        pcm.resize(pcm.len() + frame_samples, 0);
+        let mut enc = OpusCeltEncoder::new(audio_kbps);
+        let mut packets = Vec::with_capacity(pcm.len() / frame_samples);
+        for (frame_idx, chunk) in pcm.chunks_exact(frame_samples).enumerate() {
+            let pkt = enc.encode_frame(chunk)?;
+            packets.push((pkt, (frame_idx as u64) * 20));
+        }
+        opus_tracks.push((sound, packets));
+    }
+
+    let default_duration_ns =
+        (1_000_000_000u128 * u128::from(clip.fps.1) / u128::from(clip.fps.0)) as u64;
+    let mut specs = Vec::with_capacity(1 + opus_tracks.len());
+    specs.push(MkvTrackSpec {
+        track_number: 1,
+        codec_id: "V_VP8".into(),
+        codec_private: Vec::new(),
+        language: *b"und",
+        name: "Video".into(),
+        default_track: true,
+        kind: MkvTrackKind::Video {
+            width: clip.width as u32,
+            height: clip.height as u32,
+            default_duration_ns,
+            colour: Colour::default(),
+            bits_per_channel: 8,
+        },
+    });
+    for (idx, (sound, _)) in opus_tracks.iter().enumerate() {
+        specs.push(MkvTrackSpec {
+            track_number: (idx + 2) as u64,
+            codec_id: "A_OPUS".into(),
+            codec_private: opus_head_packet(2, 120, 48_000),
+            language: sound.language,
+            name: if sound.name.is_empty() {
+                format!("Sound {}", idx + 1)
+            } else {
+                sound.name.clone()
+            },
+            default_track: idx == 0,
+            kind: MkvTrackKind::Audio {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+        });
+    }
+
+    let mut events: Vec<(u64, u64, bool, &[u8])> = Vec::new();
+    for (frame, pts_ms) in &vp8_frames {
+        events.push((*pts_ms, 1, true, frame.as_slice()));
+    }
+    for (idx, (_, packets)) in opus_tracks.iter().enumerate() {
+        for (pkt, pts_ms) in packets {
+            events.push((*pts_ms, (idx + 2) as u64, true, pkt.as_slice()));
+        }
+    }
+    events.sort_by_key(|&(pts_ms, track, _, _)| (pts_ms, track));
+
+    let mut writer = MkvWriter::create_clean(path, "webm", &tags.title, &specs)?;
+    for (pts_ms, track, keyframe, payload) in events {
+        writer.write_block(track, pts_ms, keyframe, payload)?;
+    }
+    let total_ms = (clip.frames.len() as u128 * 1_000 * u128::from(clip.fps.1)
+        / u128::from(clip.fps.0)) as u64;
+    writer.finish(Some(total_ms))?;
+    Ok(opus_tracks.len())
+}
+
+fn adts_rate_index(rate: u32) -> u8 {
+    match rate {
+        96_000 => 0,
+        88_200 => 1,
+        64_000 => 2,
+        48_000 => 3,
+        44_100 => 4,
+        32_000 => 5,
+        24_000 => 6,
+        22_050 => 7,
+        16_000 => 8,
+        12_000 => 9,
+        11_025 => 10,
+        8_000 => 11,
+        _ => 3,
+    }
+}
+
+fn mpeg2_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            crc = if (crc & 0x8000_0000) != 0 {
+                (crc << 1) ^ 0x04C1_1DB7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn build_ts_pes(stream_id: u8, pts_90k: u64, payload: &[u8], unbounded_video: bool) -> Vec<u8> {
+    let pts = pts_90k & 0x1_FFFF_FFFF;
+    let pts_bytes = [
+        0x21 | (((pts >> 30) as u8 & 0x07) << 1),
+        ((pts >> 22) & 0xFF) as u8,
+        0x01 | (((pts >> 15) as u8 & 0x7F) << 1),
+        ((pts >> 7) & 0xFF) as u8,
+        0x01 | (((pts & 0x7F) as u8) << 1),
+    ];
+    let after_len = 3 + 5 + payload.len();
+    let pes_len: u16 = if unbounded_video || after_len > usize::from(u16::MAX) {
+        0
+    } else {
+        after_len as u16
+    };
+    let mut pes = Vec::with_capacity(14 + payload.len());
+    pes.extend_from_slice(&[0x00, 0x00, 0x01, stream_id]);
+    pes.extend_from_slice(&pes_len.to_be_bytes());
+    pes.extend_from_slice(&[0x84, 0x80, 0x05]);
+    pes.extend_from_slice(&pts_bytes);
+    pes.extend_from_slice(payload);
+    pes
+}
+
+fn write_ts_container(
+    path: &Path,
+    clip: &crate::footage::Clip,
+    fps: u32,
+    bitrate_kbps: u32,
+    compressed: Option<&[crate::footage::CompressedAudioTrack]>,
+    m2ts: bool,
+) -> R<usize> {
+    const PID_PAT: u16 = 0x0000;
+    const PID_PMT: u16 = 0x1000;
+    const PID_VIDEO: u16 = 0x0100;
+    const PID_AUDIO_BASE: u16 = 0x0101;
+
+    let aac_tracks = prepare_aac_tracks(clip, bitrate_kbps, compressed)?;
+    let (_, sps, pps, video_frames) = encode_h264_clip(clip, fps, bitrate_kbps, 25)?;
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut cc_pat = 0u8;
+    let mut cc_pmt = 0u8;
+    let mut cc_video = 0u8;
+    let mut cc_audio = vec![0u8; aac_tracks.len()];
+    let mut packet_index = 0u64;
+
+    let mut emit_raw_packet = |pkt: &[u8; 188]| -> R<()> {
+        if m2ts {
+            let ats = ((packet_index.saturating_mul(2_048)) & 0x3FFF_FFFF) as u32;
+            file.write_all(&ats.to_be_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        file.write_all(pkt).map_err(|e| e.to_string())?;
+        packet_index += 1;
+        Ok(())
+    };
+
+    let emit_psi = |emit: &mut dyn FnMut(&[u8; 188]) -> R<()>,
+                    cc_pat: &mut u8,
+                    cc_pmt: &mut u8|
+     -> R<()> {
+        let mut pat = vec![
+            0x00, 0xB0, 13, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01,
+            0xE0 | ((PID_PMT >> 8) as u8 & 0x1F),
+            (PID_PMT & 0xFF) as u8,
+        ];
+        pat.extend_from_slice(&mpeg2_crc32(&pat).to_be_bytes());
+        let mut pkt = [0xFFu8; 188];
+        pkt[0] = 0x47;
+        pkt[1] = 0x40 | ((PID_PAT >> 8) as u8 & 0x1F);
+        pkt[2] = (PID_PAT & 0xFF) as u8;
+        pkt[3] = 0x10 | (*cc_pat & 0x0F);
+        *cc_pat = (*cc_pat + 1) & 0x0F;
+        pkt[4] = 0x00;
+        pkt[5..5 + pat.len()].copy_from_slice(&pat);
+        emit(&pkt)?;
+
+        let mut es_info = Vec::with_capacity(5 + aac_tracks.len() * 11);
+        es_info.push(0x1B); // H.264
+        es_info.push(0xE0 | ((PID_VIDEO >> 8) as u8 & 0x1F));
+        es_info.push((PID_VIDEO & 0xFF) as u8);
+        es_info.extend_from_slice(&[0xF0, 0x00]);
+        for (idx, tr) in aac_tracks.iter().enumerate() {
+            let pid = PID_AUDIO_BASE + idx as u16;
+            es_info.push(0x0F); // ADTS AAC
+            es_info.push(0xE0 | ((pid >> 8) as u8 & 0x1F));
+            es_info.push((pid & 0xFF) as u8);
+            es_info.extend_from_slice(&[
+                0xF0,
+                0x06,
+                0x0A,
+                0x04,
+                tr.language[0],
+                tr.language[1],
+                tr.language[2],
+                0x00,
+            ]);
+        }
+        let section_len = (9 + es_info.len() + 4) as u16;
+        let mut pmt = vec![
+            0x02,
+            0xB0 | ((section_len >> 8) as u8 & 0x0F),
+            (section_len & 0xFF) as u8,
+            0x00,
+            0x01,
+            0xC1,
+            0x00,
+            0x00,
+            0xE0 | ((PID_VIDEO >> 8) as u8 & 0x1F),
+            (PID_VIDEO & 0xFF) as u8,
+            0xF0,
+            0x00,
+        ];
+        pmt.extend_from_slice(&es_info);
+        pmt.extend_from_slice(&mpeg2_crc32(&pmt).to_be_bytes());
+        if pmt.len() > 183 {
+            return Err("Transport PMT exceeds single section payload".into());
+        }
+        let mut pmt_pkt = [0xFFu8; 188];
+        pmt_pkt[0] = 0x47;
+        pmt_pkt[1] = 0x40 | ((PID_PMT >> 8) as u8 & 0x1F);
+        pmt_pkt[2] = (PID_PMT & 0xFF) as u8;
+        pmt_pkt[3] = 0x10 | (*cc_pmt & 0x0F);
+        *cc_pmt = (*cc_pmt + 1) & 0x0F;
+        pmt_pkt[4] = 0x00;
+        pmt_pkt[5..5 + pmt.len()].copy_from_slice(&pmt);
+        emit(&pmt_pkt)
+    };
+
+    let packetize = |emit: &mut dyn FnMut(&[u8; 188]) -> R<()>,
+                     pid: u16,
+                     cc: &mut u8,
+                     random_access: bool,
+                     pcr_90k: Option<u64>,
+                     pes: &[u8]|
+     -> R<()> {
+        let mut cursor = 0usize;
+        let mut first = true;
+        while cursor < pes.len() {
+            let mut pkt = [0xFFu8; 188];
+            pkt[0] = 0x47;
+            pkt[1] = (if first { 0x40 } else { 0x00 }) | ((pid >> 8) as u8 & 0x1F);
+            pkt[2] = (pid & 0xFF) as u8;
+            let min_adapt = if first && pcr_90k.is_some() {
+                8
+            } else if first && random_access {
+                2
+            } else {
+                0
+            };
+            let remain = pes.len() - cursor;
+            let max_payload = 184 - min_adapt;
+            let (adapt_total, take) = if remain >= max_payload {
+                (min_adapt, max_payload)
+            } else {
+                ((184 - remain).max(min_adapt), remain)
+            };
+            pkt[3] = (if adapt_total > 0 { 0x30 } else { 0x10 }) | (*cc & 0x0F);
+            *cc = (*cc + 1) & 0x0F;
+            if adapt_total > 0 {
+                let adapt_len = (adapt_total - 1) as u8;
+                pkt[4] = adapt_len;
+                if adapt_len >= 1 {
+                    let mut flags = 0u8;
+                    if first && random_access {
+                        flags |= 0x40;
+                    }
+                    if first && pcr_90k.is_some() && adapt_len >= 7 {
+                        flags |= 0x10;
+                    }
+                    pkt[5] = flags;
+                    if (flags & 0x10) != 0 {
+                        let base = pcr_90k.unwrap_or(0) & 0x1_FFFF_FFFF;
+                        pkt[6] = ((base >> 25) & 0xFF) as u8;
+                        pkt[7] = ((base >> 17) & 0xFF) as u8;
+                        pkt[8] = ((base >> 9) & 0xFF) as u8;
+                        pkt[9] = ((base >> 1) & 0xFF) as u8;
+                        pkt[10] = (((base & 1) as u8) << 7) | 0x7E;
+                        pkt[11] = 0x00;
+                    }
+                }
+            }
+            let start = 4 + adapt_total;
+            pkt[start..start + take].copy_from_slice(&pes[cursor..cursor + take]);
+            emit(&pkt)?;
+            cursor += take;
+            first = false;
+        }
+        Ok(())
+    };
+
+    enum TsEvent<'a> {
+        Video {
+            pts_90k: u64,
+            keyframe: bool,
+            avcc_sample: &'a [u8],
+        },
+        Audio {
+            pts_90k: u64,
+            track_idx: usize,
+            raw_aac: &'a [u8],
+        },
+    }
+    let mut events = Vec::new();
+    for (sample, keyframe, pts_us) in &video_frames {
+        events.push((
+            (*pts_us).saturating_mul(90) / 1_000,
+            0usize,
+            TsEvent::Video {
+                pts_90k: (*pts_us).saturating_mul(90) / 1_000,
+                keyframe: *keyframe,
+                avcc_sample: sample.as_slice(),
+            },
+        ));
+    }
+    for (t_idx, tr) in aac_tracks.iter().enumerate() {
+        let mut ticks = 0u64;
+        for (sample, dur) in &tr.frames {
+            let pts_90k =
+                (ticks as u128 * 90_000 / u128::from(tr.sample_rate.max(1))) as u64;
+            events.push((
+                pts_90k,
+                1 + t_idx,
+                TsEvent::Audio {
+                    pts_90k,
+                    track_idx: t_idx,
+                    raw_aac: sample.as_slice(),
+                },
+            ));
+            ticks += u64::from(*dur);
+        }
+    }
+    events.sort_by_key(|&(pts, order, _)| (pts, order));
+
+    emit_psi(&mut emit_raw_packet, &mut cc_pat, &mut cc_pmt)?;
+    for (_, _, event) in events {
+        match event {
+            TsEvent::Video {
+                pts_90k,
+                keyframe,
+                avcc_sample,
+            } => {
+                if keyframe {
+                    emit_psi(&mut emit_raw_packet, &mut cc_pat, &mut cc_pmt)?;
+                }
+                let mut annex_b = Vec::with_capacity(avcc_sample.len() + 128);
+                annex_b.extend_from_slice(&[0, 0, 0, 1, 0x09, 0xF0]);
+                if keyframe {
+                    annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                    annex_b.extend_from_slice(&sps);
+                    annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                    annex_b.extend_from_slice(&pps);
+                }
+                let mut pos = 0usize;
+                while pos + 4 <= avcc_sample.len() {
+                    let nalu_len = u32::from_be_bytes([
+                        avcc_sample[pos],
+                        avcc_sample[pos + 1],
+                        avcc_sample[pos + 2],
+                        avcc_sample[pos + 3],
+                    ]) as usize;
+                    pos += 4;
+                    if pos + nalu_len > avcc_sample.len() {
+                        break;
+                    }
+                    annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                    annex_b.extend_from_slice(&avcc_sample[pos..pos + nalu_len]);
+                    pos += nalu_len;
+                }
+                let pes = build_ts_pes(0xE0, pts_90k, &annex_b, true);
+                packetize(
+                    &mut emit_raw_packet,
+                    PID_VIDEO,
+                    &mut cc_video,
+                    keyframe,
+                    Some(pts_90k),
+                    &pes,
+                )?;
+            }
+            TsEvent::Audio {
+                pts_90k,
+                track_idx,
+                raw_aac,
+            } => {
+                let tr = &aac_tracks[track_idx];
+                let sr_idx = adts_rate_index(tr.sample_rate);
+                let ch = tr.channels.clamp(1, 7) as u8;
+                let frame_len = (7 + raw_aac.len()) as u16;
+                let mut adts = Vec::with_capacity(7 + raw_aac.len());
+                adts.push(0xFF);
+                adts.push(0xF1);
+                adts.push((1u8 << 6) | ((sr_idx & 0x0F) << 2) | ((ch >> 2) & 0x01));
+                adts.push(((ch & 0x03) << 6) | ((frame_len >> 11) as u8 & 0x03));
+                adts.push(((frame_len >> 3) & 0xFF) as u8);
+                adts.push((((frame_len & 0x07) as u8) << 5) | 0x1F);
+                adts.push(0xFC);
+                adts.extend_from_slice(raw_aac);
+                let stream_id = 0xC0u8.saturating_add((track_idx as u8).min(31));
+                let pes = build_ts_pes(stream_id, pts_90k, &adts, false);
+                packetize(
+                    &mut emit_raw_packet,
+                    PID_AUDIO_BASE + track_idx as u16,
+                    &mut cc_audio[track_idx],
+                    true,
+                    None,
+                    &pes,
+                )?;
+            }
+        }
+    }
+    file.sync_data().map_err(|e| e.to_string())?;
+    Ok(aac_tracks.len())
+}
+
+fn write_flv_tag(file: &mut fs::File, tag_type: u8, ts_ms: u32, payload: &[u8]) -> R<()> {
+    let size = u32::try_from(payload.len()).map_err(|_| "FLV tag exceeds 32-bit size")?;
+    let mut hdr = [0u8; 11];
+    hdr[0] = tag_type;
+    hdr[1] = ((size >> 16) & 0xFF) as u8;
+    hdr[2] = ((size >> 8) & 0xFF) as u8;
+    hdr[3] = (size & 0xFF) as u8;
+    hdr[4] = ((ts_ms >> 16) & 0xFF) as u8;
+    hdr[5] = ((ts_ms >> 8) & 0xFF) as u8;
+    hdr[6] = (ts_ms & 0xFF) as u8;
+    hdr[7] = ((ts_ms >> 24) & 0xFF) as u8;
+    file.write_all(&hdr).map_err(|e| e.to_string())?;
+    file.write_all(payload).map_err(|e| e.to_string())?;
+    file.write_all(&(11 + size).to_be_bytes())
+        .map_err(|e| e.to_string())
+}
+
+fn amf0_key(out: &mut Vec<u8>, key: &str) {
+    out.extend_from_slice(&(key.len() as u16).to_be_bytes());
+    out.extend_from_slice(key.as_bytes());
+}
+
+fn amf0_num_prop(out: &mut Vec<u8>, key: &str, v: f64) {
+    amf0_key(out, key);
+    out.push(0x00);
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn write_flv_container(
+    path: &Path,
+    clip: &crate::footage::Clip,
+    fps: u32,
+    bitrate_kbps: u32,
+    compressed: Option<&[crate::footage::CompressedAudioTrack]>,
+) -> R<usize> {
+    let aac_tracks = prepare_aac_tracks(clip, bitrate_kbps, compressed)?;
+    let (avcc, _, _, video_frames) = encode_h264_clip(clip, fps, bitrate_kbps, 25)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+
+    let primary_audio = aac_tracks.first();
+    let has_audio = primary_audio.is_some();
+    let flags: u8 = 0x01 | if has_audio { 0x04 } else { 0x00 };
+    file.write_all(&[b'F', b'L', b'V', 0x01, flags, 0, 0, 0, 9])
+        .map_err(|e| e.to_string())?;
+    file.write_all(&0u32.to_be_bytes())
+        .map_err(|e| e.to_string())?;
+
+    let mut meta = Vec::new();
+    meta.push(0x02);
+    amf0_key(&mut meta, "onMetaData");
+    meta.push(0x08);
+    let prop_count: u32 = if has_audio { 8 } else { 5 };
+    meta.extend_from_slice(&prop_count.to_be_bytes());
+    amf0_key(&mut meta, "duration");
+    meta.push(0x00);
+    let duration_rel = meta.len();
+    meta.extend_from_slice(&0.0f64.to_be_bytes());
+    amf0_num_prop(&mut meta, "width", clip.width as f64);
+    amf0_num_prop(&mut meta, "height", clip.height as f64);
+    amf0_num_prop(
+        &mut meta,
+        "framerate",
+        f64::from(clip.fps.0) / f64::from(clip.fps.1.max(1)),
+    );
+    amf0_num_prop(&mut meta, "videocodecid", 7.0);
+    if let Some(tr) = primary_audio {
+        amf0_num_prop(&mut meta, "audiocodecid", 10.0);
+        amf0_num_prop(&mut meta, "audiosamplerate", f64::from(tr.sample_rate));
+        amf0_key(&mut meta, "stereo");
+        meta.push(0x01);
+        meta.push(u8::from(tr.channels >= 2));
+    }
+    meta.extend_from_slice(&[0x00, 0x00, 0x09]);
+    let duration_pos = 13 + 11 + duration_rel as u64;
+    write_flv_tag(&mut file, 0x12, 0, &meta)?;
+
+    let mut v_seq = Vec::with_capacity(5 + avcc.len());
+    v_seq.extend_from_slice(&[0x17, 0x00, 0x00, 0x00, 0x00]);
+    v_seq.extend_from_slice(&avcc);
+    write_flv_tag(&mut file, 0x09, 0, &v_seq)?;
+
+    if let Some(tr) = primary_audio {
+        let mut a_seq = vec![0xAF, 0x00];
+        a_seq.extend_from_slice(&tr.asc);
+        write_flv_tag(&mut file, 0x08, 0, &a_seq)?;
+    }
+
+    let mut events: Vec<(u32, u8, bool, &[u8])> = Vec::new();
+    for (sample, keyframe, pts_us) in &video_frames {
+        events.push(((*pts_us / 1_000) as u32, 0x09, *keyframe, sample.as_slice()));
+    }
+    if let Some(tr) = primary_audio {
+        let mut ticks = 0u64;
+        for (sample, dur) in &tr.frames {
+            let pts_ms = (ticks as u128 * 1_000 / u128::from(tr.sample_rate.max(1))) as u32;
+            events.push((pts_ms, 0x08, true, sample.as_slice()));
+            ticks += u64::from(*dur);
+        }
+    }
+    events.sort_by_key(|&(pts_ms, tag, _, _)| (pts_ms, if tag == 0x09 { 0 } else { 1 }));
+
+    for (pts_ms, tag, keyframe, payload) in events {
+        if tag == 0x09 {
+            let mut body = Vec::with_capacity(5 + payload.len());
+            body.push(if keyframe { 0x17 } else { 0x27 });
+            body.push(0x01);
+            body.extend_from_slice(&[0x00, 0x00, 0x00]);
+            body.extend_from_slice(payload);
+            write_flv_tag(&mut file, 0x09, pts_ms, &body)?;
+        } else {
+            let mut body = Vec::with_capacity(2 + payload.len());
+            body.extend_from_slice(&[0xAF, 0x01]);
+            body.extend_from_slice(payload);
+            write_flv_tag(&mut file, 0x08, pts_ms, &body)?;
+        }
+    }
+
+    let duration_sec =
+        clip.frames.len() as f64 * f64::from(clip.fps.1) / f64::from(clip.fps.0.max(1));
+    file.seek(SeekFrom::Start(duration_pos))
+        .map_err(|e| e.to_string())?;
+    file.write_all(&duration_sec.max(0.001).to_be_bytes())
+        .map_err(|e| e.to_string())?;
+    file.sync_data().map_err(|e| e.to_string())?;
+    Ok(usize::from(has_audio))
+}
+
+fn avi_chunk(tag: &[u8; 4], body: &[u8]) -> R<Vec<u8>> {
+    let size = u32::try_from(body.len()).map_err(|_| "AVI chunk exceeds 32-bit size")?;
+    let mut out = Vec::with_capacity(8 + body.len() + (body.len() & 1));
+    out.extend_from_slice(tag);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(body);
+    if (body.len() & 1) != 0 {
+        out.push(0);
+    }
+    Ok(out)
+}
+
+fn avi_list(kind: &[u8; 4], body: &[u8]) -> R<Vec<u8>> {
+    let mut full = Vec::with_capacity(4 + body.len());
+    full.extend_from_slice(kind);
+    full.extend_from_slice(body);
+    avi_chunk(b"LIST", &full)
+}
+
+fn write_avi_container(
+    path: &Path,
+    clip: &crate::footage::Clip,
+    fps: u32,
+    bitrate_kbps: u32,
+) -> R<usize> {
+    let (avcc, _, _, video_frames) = encode_h264_clip(clip, fps, bitrate_kbps, 25)?;
+    for sound in &clip.audio {
+        if sound.channels == 0
+            || sound.sample_rate == 0
+            || sound.samples.len() % sound.channels != 0
+            || sound.samples.iter().any(|s| !s.is_finite())
+        {
+            return Err("Invalid PCM soundtrack for AVI container".into());
+        }
+    }
+    let audio_pcm_bytes: Vec<Vec<u8>> = clip
+        .audio
+        .iter()
+        .map(|sound| {
+            let mut bytes = Vec::with_capacity(sound.samples.len() * 2);
+            for &s in &sound.samples {
+                let sample = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            bytes
+        })
+        .collect();
+
+    let total_streams = 1 + clip.audio.len();
+    let us_per_frame =
+        (1_000_000u64 * u64::from(clip.fps.1) / u64::from(clip.fps.0.max(1))) as u32;
+    let mut avih = vec![0u8; 56];
+    avih[0..4].copy_from_slice(&us_per_frame.to_le_bytes());
+    avih[12..16].copy_from_slice(&0x0000_0110u32.to_le_bytes()); // AVIF_HASINDEX | AVIF_ISINTERLEAVED
+    avih[16..20].copy_from_slice(&(video_frames.len() as u32).to_le_bytes());
+    avih[24..28].copy_from_slice(&(total_streams as u32).to_le_bytes());
+    avih[32..36].copy_from_slice(&(clip.width as u32).to_le_bytes());
+    avih[36..40].copy_from_slice(&(clip.height as u32).to_le_bytes());
+
+    let mut hdrl_body = avi_chunk(b"avih", &avih)?;
+
+    // Video stream list (stream 0, AVCC H.264)
+    let mut v_strh = vec![0u8; 56];
+    v_strh[0..4].copy_from_slice(b"vids");
+    v_strh[4..8].copy_from_slice(b"avc1");
+    v_strh[20..24].copy_from_slice(&clip.fps.1.to_le_bytes());
+    v_strh[24..28].copy_from_slice(&clip.fps.0.to_le_bytes());
+    v_strh[32..36].copy_from_slice(&(video_frames.len() as u32).to_le_bytes());
+    let mut v_strf = vec![0u8; 40 + avcc.len()];
+    v_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    v_strf[4..8].copy_from_slice(&(clip.width as u32).to_le_bytes());
+    v_strf[8..12].copy_from_slice(&(clip.height as u32).to_le_bytes());
+    v_strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    v_strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+    v_strf[16..20].copy_from_slice(b"avc1");
+    v_strf[40..].copy_from_slice(&avcc);
+    let mut v_strl = avi_chunk(b"strh", &v_strh)?;
+    v_strl.extend_from_slice(&avi_chunk(b"strf", &v_strf)?);
+    hdrl_body.extend_from_slice(&avi_list(b"strl", &v_strl)?);
+
+    // Audio stream lists (streams 1..=N, 16-bit LE PCM)
+    for (sound, pcm) in clip.audio.iter().zip(&audio_pcm_bytes) {
+        let block_align = (sound.channels * 2) as u16;
+        let sample_frames = (pcm.len() / usize::from(block_align)) as u32;
+        let mut a_strh = vec![0u8; 56];
+        a_strh[0..4].copy_from_slice(b"auds");
+        a_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+        a_strh[24..28].copy_from_slice(&sound.sample_rate.to_le_bytes());
+        a_strh[32..36].copy_from_slice(&sample_frames.to_le_bytes());
+        a_strh[44..48].copy_from_slice(&u32::from(block_align).to_le_bytes());
+        let mut a_strf = vec![0u8; 18];
+        a_strf[0..2].copy_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+        a_strf[2..4].copy_from_slice(&(sound.channels as u16).to_le_bytes());
+        a_strf[4..8].copy_from_slice(&sound.sample_rate.to_le_bytes());
+        let avg_bps = sound.sample_rate.saturating_mul(u32::from(block_align));
+        a_strf[8..12].copy_from_slice(&avg_bps.to_le_bytes());
+        a_strf[12..14].copy_from_slice(&block_align.to_le_bytes());
+        a_strf[14..16].copy_from_slice(&16u16.to_le_bytes());
+        let mut a_strl = avi_chunk(b"strh", &a_strh)?;
+        a_strl.extend_from_slice(&avi_chunk(b"strf", &a_strf)?);
+        hdrl_body.extend_from_slice(&avi_list(b"strl", &a_strl)?);
+    }
+
+    let hdrl = avi_list(b"hdrl", &hdrl_body)?;
+    let mut movi_body = Vec::new();
+    let mut idx1_body = Vec::new();
+    let mut audio_offsets = vec![0usize; clip.audio.len()];
+
+    for (frame_idx, (sample, keyframe, _)) in video_frames.iter().enumerate() {
+        let rel_offset = (4 + movi_body.len()) as u32;
+        let chunk = avi_chunk(b"00dc", sample)?;
+        movi_body.extend_from_slice(&chunk);
+        idx1_body.extend_from_slice(b"00dc");
+        idx1_body.extend_from_slice(&(if *keyframe { 0x10u32 } else { 0u32 }).to_le_bytes());
+        idx1_body.extend_from_slice(&rel_offset.to_le_bytes());
+        idx1_body.extend_from_slice(&(sample.len() as u32).to_le_bytes());
+
+        for (a_idx, (sound, pcm)) in clip.audio.iter().zip(&audio_pcm_bytes).enumerate() {
+            let block_align = sound.channels * 2;
+            let end_byte = if frame_idx + 1 == video_frames.len() {
+                pcm.len()
+            } else {
+                let target_frames = ((frame_idx as u128 + 1)
+                    * u128::from(sound.sample_rate)
+                    * u128::from(clip.fps.1)
+                    / u128::from(clip.fps.0.max(1))) as usize;
+                (target_frames * block_align).min(pcm.len())
+            };
+            if end_byte > audio_offsets[a_idx] {
+                let slice = &pcm[audio_offsets[a_idx]..end_byte];
+                audio_offsets[a_idx] = end_byte;
+                let stream_num = a_idx + 1;
+                let tag = [
+                    b'0' + ((stream_num / 10) % 10) as u8,
+                    b'0' + (stream_num % 10) as u8,
+                    b'w',
+                    b'b',
+                ];
+                let rel_offset = (4 + movi_body.len()) as u32;
+                let chunk = avi_chunk(&tag, slice)?;
+                movi_body.extend_from_slice(&chunk);
+                idx1_body.extend_from_slice(&tag);
+                idx1_body.extend_from_slice(&0x10u32.to_le_bytes());
+                idx1_body.extend_from_slice(&rel_offset.to_le_bytes());
+                idx1_body.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+            }
+        }
+    }
+
+    let movi = avi_list(b"movi", &movi_body)?;
+    let idx1 = avi_chunk(b"idx1", &idx1_body)?;
+    let riff_payload_len = u32::try_from(4 + hdrl.len() + movi.len() + idx1.len())
+        .map_err(|_| "AVI file exceeds 4 GiB RIFF limit")?;
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(b"RIFF").map_err(|e| e.to_string())?;
+    file.write_all(&riff_payload_len.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    file.write_all(b"AVI ").map_err(|e| e.to_string())?;
+    file.write_all(&hdrl).map_err(|e| e.to_string())?;
+    file.write_all(&movi).map_err(|e| e.to_string())?;
+    file.write_all(&idx1).map_err(|e| e.to_string())?;
+    file.sync_data().map_err(|e| e.to_string())?;
+    Ok(clip.audio.len())
 }
 fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
     let original = crate::media_pipeline::mp4::read_tracks(source)?;

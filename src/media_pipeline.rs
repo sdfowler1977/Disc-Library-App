@@ -38,6 +38,7 @@ pub mod scale;
 pub mod source;
 pub mod transport;
 pub mod types;
+pub mod vp8;
 
 #[cfg(test)]
 mod tests;

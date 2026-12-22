@@ -128,6 +128,8 @@ mod media_pipeline {
     pub mod source;
     #[path = "../../src/media_pipeline/types.rs"]
     pub mod types;
+    #[path = "../../src/media_pipeline/vp8.rs"]
+    pub mod vp8;
     #[cfg(test)]
     #[path = "../../src/media_pipeline/tests.rs"]
     mod tests;

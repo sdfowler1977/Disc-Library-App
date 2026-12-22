@@ -4959,6 +4959,77 @@ impl Desktop {
                     "system_bytes": {"type": "integer"},
                     "accelerator_bytes": {"type": "integer"}
                 });
+            } else if name == "video_filters" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut item_properties = serde_json::Map::new();
+                item_properties.insert(
+                    "effect".into(),
+                    json!({
+                        "type": "string",
+                        "enum": [
+                            "sharpen",
+                            "chroma_key",
+                            "luma_key",
+                            "color_key",
+                            "color_correction",
+                            "crop_pad",
+                            "image_mask",
+                            "scroll"
+                        ]
+                    }),
+                );
+                item_properties.insert("enabled".into(), json!({"type": "boolean"}));
+                for (field, kind) in crate::engine_cli::VIDEO_FILTER_SCHEMA_FIELDS {
+                    item_properties.insert((*field).into(), json!({"type": kind}));
+                }
+                let mut properties = serde_json::Map::new();
+                properties.insert(
+                    "input".into(),
+                    json!({"type": ["object", "string"]}),
+                );
+                properties.insert("source".into(), json!({"type": "string"}));
+                properties.insert("output".into(), json!({"type": "string"}));
+                properties.insert(
+                    "container".into(),
+                    json!({
+                        "type": "string",
+                        "enum": crate::picture::VideoContainer::ALLOWED_NAMES
+                    }),
+                );
+                properties.insert(
+                    "effects".into(),
+                    json!({
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": serde_json::Value::Object(item_properties),
+                            "additionalProperties": false
+                        }
+                    }),
+                );
+                properties.insert("enabled".into(), json!({"type": "boolean"}));
+                properties.insert(
+                    "effect".into(),
+                    json!({
+                        "type": "string",
+                        "enum": [
+                            "sharpen",
+                            "chroma_key",
+                            "luma_key",
+                            "color_key",
+                            "color_correction",
+                            "crop_pad",
+                            "image_mask",
+                            "scroll"
+                        ]
+                    }),
+                );
+                properties.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 1}));
+                for (field, kind) in crate::engine_cli::VIDEO_FILTER_SCHEMA_FIELDS {
+                    properties.insert((*field).into(), json!({"type": kind}));
+                }
+                entry["inputSchema"]["properties"] = serde_json::Value::Object(properties);
             } else if name == "library_catalog" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -5193,6 +5264,7 @@ impl App for Desktop {
                     | "legacy_intake"
                     | "restore_presets"
                     | "recording_pause"
+                    | "video_filters"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
@@ -5203,11 +5275,15 @@ impl App for Desktop {
             let input = match x.get("input") {
                 Some(V::String(text)) => text.clone(),
                 Some(V::Object(_)) => x["input"].to_string(),
-                Some(V::Null) if matches!(k, "network_delivery" | "memory_budget" | "layout_scaling") => {
+                Some(V::Null)
+                    if matches!(
+                        k,
+                        "network_delivery" | "memory_budget" | "layout_scaling" | "video_filters"
+                    ) =>
+                {
                     return Err("Operation input must be a JSON object or JSON text".into());
                 }
                 Some(V::Null) | None => x.to_string(),
-                None => x.to_string(),
                 _ => return Err("Operation input must be a JSON object or JSON text".into()),
             };
             if k == "capture_studio_widgets" {

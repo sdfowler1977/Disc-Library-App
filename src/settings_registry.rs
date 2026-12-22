@@ -3153,7 +3153,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "video_filters",
-        "Picture sharpening (amount, radius, threshold)",
+        "Picture filter chain: an effects array or a single effect (sharpen, chroma_key, luma_key, color_key, color_correction, crop_pad, image_mask, scroll)",
         r#"{"amount":1,"radius":1,"threshold":0}"#,
     ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),

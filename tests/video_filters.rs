@@ -977,3 +977,65 @@ fn the_samples_of_a_picture_can_be_read_and_written() {
         "the sample holds the new value"
     );
 }
+
+/// Premultiplying over black preserves opaque pixels and darkens keyed pixels.
+#[test]
+fn alpha_compositing_over_black_preserves_keyed_transparency_in_rgb8() {
+    let mut frame = green_screen();
+    FilterChain::with(chroma_key(0.0))
+        .apply(&mut frame)
+        .expect("chroma key runs");
+    let rgb = frame.to_rgb8_over_black();
+    assert_eq!(&rgb[0..3], &[0, 0, 0], "keyed green pixel composites to black");
+    assert_eq!(&rgb[3..6], &[200, 30, 30], "opaque subject keeps its exact RGB");
+}
+
+/// Multicore and single-threaded execution produce bit-identical 16-bit output
+/// across a large frame running all eight filter kinds.
+#[test]
+fn multicore_filter_chain_matches_single_threaded_bit_for_bit() {
+    let (w, h) = (320u32, 240u32);
+    let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+    let mut mask_bytes = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            bytes.extend_from_slice(&[
+                ((x * 3 + y) % 256) as u8,
+                ((x + y * 5) % 256) as u8,
+                ((x * 7 + y * 2) % 256) as u8,
+                255,
+            ]);
+            let level = ((x * 255) / w) as u8;
+            mask_bytes.extend_from_slice(&[level, level, level, 255]);
+        }
+    }
+    let source = picture(w, h, &bytes);
+    let mask = picture(w, h, &mask_bytes);
+    let mut chain = FilterChain::new();
+    chain.push(Effect::Sharpen(SharpenSettings::new(1.2, 5, 0.02).unwrap()));
+    chain.push(Effect::ChromaKey(
+        ChromaKeySettings::new(green(), 0.25, 0.1, 0.2).unwrap(),
+    ));
+    chain.push(Effect::LumaKey(LumaKeySettings::new(0.1, 0.9).unwrap()));
+    chain.push(Effect::ColorKey(
+        ColorKeySettings::new(Rgb16::from_rgb8([255, 0, 255]), 0.15, 0.05).unwrap(),
+    ));
+    chain.push(Effect::ColorCorrection(
+        ColorCorrectionSettings::new(1.1, 1.05, 0.04, 0.9, 12.0, 0.95).unwrap(),
+    ));
+    chain.push(Effect::ImageMask(
+        ImageMaskSettings::new(MaskMode::Blend, mask, 0.4).unwrap(),
+    ));
+    chain.push(Effect::Scroll(
+        ScrollSettings::new(17, -11, true, Rgb16::from_rgb8([0, 0, 0])).unwrap(),
+    ));
+    let mut single = source.clone();
+    let mut multi = source.clone();
+    chain
+        .apply_with_threads(&mut single, 1)
+        .expect("single-threaded chain");
+    chain
+        .apply_with_threads(&mut multi, 4)
+        .expect("multicore chain");
+    assert_eq!(single, multi, "multicore output must match single-threaded bit-for-bit");
+}

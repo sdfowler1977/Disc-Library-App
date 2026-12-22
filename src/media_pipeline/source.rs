@@ -209,16 +209,25 @@ pub(super) fn probe_transport_detail(path: &Path) -> R<(Info, u64, u64)> {
         head(path, 16 * 1024 * 1024)?
     };
     let tracks = demux_prefix(&probe_bytes)?;
-    let is_video = |codec: Codec| matches!(codec, Codec::Video | Codec::H264 | Codec::Hevc | Codec::Vc1);
-    let is_sub = |codec: Codec| matches!(codec, Codec::Pgs);
-    let audio_count = tracks
-        .iter()
-        .filter(|t| !is_video(t.codec) && !is_sub(t.codec))
-        .count();
-    let sub_count = tracks.iter().filter(|t| is_sub(t.codec)).count();
+    // A private stream no built-in decoder claims carries no audio the probe
+    // can report, so only the codecs a built-in decoder serves count.
+    let is_audio = |codec: Codec| {
+        matches!(
+            codec,
+            Codec::Ac3
+                | Codec::Eac3
+                | Codec::Dts
+                | Codec::TrueHd
+                | Codec::Lpcm
+                | Codec::Aac
+                | Codec::MpegAudio
+        )
+    };
+    let audio_count = tracks.iter().filter(|t| is_audio(t.codec)).count();
+    let sub_count = tracks.iter().filter(|t| t.codec == Codec::Pgs).count();
     let audio = tracks
         .iter()
-        .filter(|t| !is_video(t.codec) && !is_sub(t.codec))
+        .filter(|t| is_audio(t.codec))
         .min_by_key(|t| !t.language.eq_ignore_ascii_case(b"eng"));
     let audio_code = match audio.map(|track| track.codec) {
         Some(Codec::Ac3) => AUDIO_AC3,

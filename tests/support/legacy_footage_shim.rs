@@ -726,17 +726,18 @@ pub(crate) fn matroska_compressed_audio(
         if rate != track.rate || usize::from(channels) != track.channels {
             return Err("Matroska AAC configuration differs from its track format".into());
         }
+        // A multiplexer may write the codec delay rounded to a coarser unit
+        // than a single sample, so the delay counts the nearest whole sample
+        // rather than refusing a file the exact division cannot serve.
         let delay = u128::from(track.codec_delay) * u128::from(rate);
-        if delay % 1_000_000_000 != 0 {
-            return Err("Matroska AAC codec delay is not sample aligned".into());
-        }
+        let media_start = (delay + 500_000_000) / 1_000_000_000;
         output.push(crate::footage::CompressedAudioTrack {
             spec: crate::media_pipeline::mp4::AudioTrackSpec::aac(
                 if track.name.is_empty() { "Sound" } else { &track.name },
                 track.language, rate, channels, config),
             samples: Vec::new(),
             durations: Vec::new(),
-            media_start: u64::try_from(delay / 1_000_000_000)
+            media_start: u64::try_from(media_start)
                 .map_err(|_| "Matroska AAC codec delay exceeds track precision")?,
             video_delay_ms: 0,
         });
