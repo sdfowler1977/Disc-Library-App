@@ -4925,6 +4925,8 @@ impl Desktop {
                     "input": {"type": ["object", "string"]},
                     "action": {"type": "string", "enum": ["list_sessions", "start", "stop", "status"]},
                     "pid": {"type": "integer"},
+                    "mode": {"type": "string", "enum": ["include_tree", "exclude_tree"]},
+                    "audio_source": {"type": "string", "enum": ["system_loopback", "per_application"]},
                     "format": {"type": "string", "enum": ["wav", "flac", "aac"]},
                     "output": {"type": "string"},
                     "mute_speakers": {"type": "boolean"},

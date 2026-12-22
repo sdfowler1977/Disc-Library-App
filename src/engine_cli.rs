@@ -1304,6 +1304,8 @@ fn validate_strict_operation_fields(
                 "start" => &[
                     "action",
                     "pid",
+                    "mode",
+                    "audio_source",
                     "format",
                     "output",
                     "mute_speakers",
@@ -4779,6 +4781,27 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "network_delivery" | "memory_budget" | "library_catalog" | "per_app_audio"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
+    }
+    if name == "per_app_audio" {
+        // The saved capture preferences fill the request fields the caller
+        // omits; a field the request names itself is left alone. This runs
+        // before the GUI merge drains the request, so the check holds on
+        // both the CLI and the served paths.
+        for (field, key) in [
+            ("mode", "capture.per_app_audio_mode"),
+            ("format", "capture.per_app_audio_format"),
+            ("mute_speakers", "capture.mute_speakers_while_recording"),
+            ("audio_source", "capture.audio_source"),
+        ] {
+            if explicit.contains_key(field) {
+                continue;
+            }
+            let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
+            if origin == Origin::BuiltInDefault {
+                continue;
+            }
+            fields.insert(field.into(), saved.to_json());
+        }
     }
     let delivery_action = if name == "network_delivery" {
         explicit

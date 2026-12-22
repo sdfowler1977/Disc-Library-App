@@ -14,12 +14,22 @@
 //! # Actions
 //!
 //! - `list_sessions` enumerates the audio-producing processes.
-//! - `start` begins recording one process. When `duration_ms` is given the
+//! - `start` begins recording one process. The `mode` field chooses whether
+//!   the recording covers that process alone (`exclude_tree`) or its whole
+//!   process tree (`include_tree`). When `duration_ms` is given the
 //!   recording is self-contained: it blocks for that long, then writes the
 //!   file and restores the speakers. Otherwise the recording stays active
 //!   until `stop` ends it.
 //! - `stop` ends the active recording and writes its file.
 //! - `status` reports the active recording, or that none is running.
+//!
+//! # Capture audio source
+//!
+//! The saved `capture.audio_source` preference - filled into the request
+//! when the request omits it - names where recorded audio comes from. Only
+//! `per_application` records here; the standing `system_loopback` default
+//! belongs to the product's system-mix recording and is refused with an
+//! explanation so it stays untouched.
 //!
 //! # Strict input
 //!
@@ -67,6 +77,44 @@ impl AudioFormat {
     }
 }
 
+/// Whether a recording covers the target process alone or its whole process
+/// tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessTreeMode {
+    Include,
+    Exclude,
+}
+
+impl ProcessTreeMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Include => "include_tree",
+            Self::Exclude => "exclude_tree",
+        }
+    }
+}
+
+/// Where the recorded audio comes from: the whole system mix - the product's
+/// standing default - or one application's output nodes. Per-app recording
+/// proceeds only under [`AudioSource::PerApplication`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioSource {
+    SystemLoopback,
+    PerApplication,
+}
+
+impl AudioSource {
+    fn parse(raw: &str) -> R<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "system_loopback" => Ok(Self::SystemLoopback),
+            "per_application" => Ok(Self::PerApplication),
+            other => Err(format!(
+                "Unsupported capture audio source {other:?}; expected system_loopback or per_application."
+            )),
+        }
+    }
+}
+
 /// A recording left active by `start` without a `duration_ms`, waiting for
 /// `stop` to finalize it.
 struct ActiveRecording {
@@ -78,6 +126,7 @@ struct ActiveRecording {
     format: AudioFormat,
     output: PathBuf,
     pid: u32,
+    mode: ProcessTreeMode,
     muted: bool,
     started: Instant,
 }
@@ -141,13 +190,39 @@ fn list_sessions() -> R<Value> {
 /// a later `stop`.
 fn start(input: &Value) -> R<Value> {
     let pid = require_pid(input)?;
+    let audio_source = optional_audio_source(input)?;
+    let mode = optional_mode(input)?;
     let format = optional_format(input)?;
     let output = require_output(input, format)?;
     let mute_speakers = optional_mute_speakers(input)?;
     let duration_ms = optional_duration_ms(input)?;
 
+    // Only the per_application source records here: the standing system
+    // loopback default belongs to the product's system-mix recording and
+    // stays untouched, so this operation names its source explicitly.
+    if audio_source == AudioSource::SystemLoopback {
+        return Err(
+            "The capture audio source is system loopback. Per-app audio recording needs the \
+             per_application source: set capture.audio_source to per_application or pass \
+             audio_source per_application in this request."
+                .into(),
+        );
+    }
+
+    // include_tree follows the process tree down from the target; the tree
+    // is read from the kernel's process table, never from an external program.
+    let targets = match mode {
+        ProcessTreeMode::Include => process_tree(pid),
+        ProcessTreeMode::Exclude => vec![pid],
+    };
+
     let (mute_guard, previous_mute) = begin_mute(mute_speakers)?;
-    let (capture, sample_rate, channels) = match PerAppCapture::start(pid) {
+    let started = if targets.len() == 1 {
+        PerAppCapture::start(targets[0])
+    } else {
+        PerAppCapture::start_multi(&targets)
+    };
+    let (capture, sample_rate, channels) = match started {
         Ok(started) => started,
         Err(error) => {
             // Dropping the guard restores the speakers even on failure.
@@ -166,6 +241,7 @@ fn start(input: &Value) -> R<Value> {
             format,
             sample_rate,
             channels,
+            mode,
             mute_speakers,
             previous_mute,
         );
@@ -190,12 +266,14 @@ fn start(input: &Value) -> R<Value> {
         format,
         output,
         pid,
+        mode,
         muted: mute_speakers,
         started: Instant::now(),
     });
     Ok(json!({
         "status": "recording",
         "pid": pid,
+        "mode": mode.name(),
         "output": output_display,
         "format": format.name(),
         "sample_rate": sample_rate,
@@ -221,6 +299,7 @@ fn stop() -> R<Value> {
         format,
         output,
         pid,
+        mode,
         muted,
         started: _,
     } = recording;
@@ -232,6 +311,7 @@ fn stop() -> R<Value> {
         format,
         sample_rate,
         channels,
+        mode,
         muted,
         previous_mute,
     );
@@ -252,6 +332,7 @@ fn status() -> R<Value> {
             "status": "recording",
             "recording": true,
             "pid": recording.pid,
+            "mode": recording.mode.name(),
             "output": recording.output.display().to_string(),
             "format": recording.format.name(),
             "sample_rate": recording.sample_rate,
@@ -285,6 +366,7 @@ fn finalize(
     format: AudioFormat,
     sample_rate: u32,
     channels: u16,
+    mode: ProcessTreeMode,
     muted: bool,
     previous_mute: bool,
 ) -> R<Value> {
@@ -303,6 +385,7 @@ fn finalize(
     Ok(json!({
         "status": "stopped",
         "pid": pid,
+        "mode": mode.name(),
         "output": output.display().to_string(),
         "format": format.name(),
         "sample_rate": sample_rate,
@@ -429,6 +512,33 @@ fn optional_format(input: &Value) -> R<AudioFormat> {
     }
 }
 
+/// The capture audio source, defaulting to the standing `system_loopback`
+/// when the request omits it. Only `per_application` lets the recording run.
+fn optional_audio_source(input: &Value) -> R<AudioSource> {
+    match input.get("audio_source") {
+        None | Some(Value::Null) => Ok(AudioSource::SystemLoopback),
+        Some(Value::String(text)) => AudioSource::parse(text),
+        Some(_) => Err("The audio source must be text.".into()),
+    }
+}
+
+/// The process-tree mode, defaulting to `exclude_tree` when the request
+/// omits it: the recording covers the target process alone unless the
+/// caller - or the saved capture preferences - asks for the whole tree.
+fn optional_mode(input: &Value) -> R<ProcessTreeMode> {
+    match input.get("mode") {
+        None | Some(Value::Null) => Ok(ProcessTreeMode::Exclude),
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "include_tree" => Ok(ProcessTreeMode::Include),
+            "exclude_tree" => Ok(ProcessTreeMode::Exclude),
+            other => Err(format!(
+                "Unsupported per-app audio mode {other:?}; expected include_tree or exclude_tree."
+            )),
+        },
+        Some(_) => Err("The mode must be text.".into()),
+    }
+}
+
 /// Whether to mute the speakers while recording, defaulting to yes.
 fn optional_mute_speakers(input: &Value) -> R<bool> {
     match input.get("mute_speakers") {
@@ -459,6 +569,62 @@ fn optional_duration_ms(input: &Value) -> R<Option<u64>> {
         }
         Some(_) => Err("duration_ms must be a whole number of milliseconds.".into()),
     }
+}
+
+/// Every process id in the target's process tree, the target first.
+///
+/// The tree is read straight from the kernel's process table - each entry's
+/// parent id lives in `/proc/<pid>/stat` - and no external program runs. A
+/// target with no children is its own tree.
+#[cfg(target_os = "linux")]
+fn process_tree(root: u32) -> Vec<u32> {
+    let mut children: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return vec![root];
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let stat_path = std::path::Path::new("/proc").join(&name).join("stat");
+        let Ok(stat) = std::fs::read_to_string(stat_path) else {
+            continue;
+        };
+        // The stat line is `pid (comm) state ppid ...`; the command name may
+        // itself contain spaces and parentheses, so the last ')' anchors the
+        // fields that follow it.
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut words = fields.split_whitespace();
+        let _state = words.next();
+        let Some(ppid) = words.next().and_then(|word| word.parse::<u32>().ok()) else {
+            continue;
+        };
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut tree = vec![root];
+    let mut frontier = vec![root];
+    let mut seen = std::collections::BTreeSet::from([root]);
+    while let Some(parent) = frontier.pop() {
+        if let Some(kids) = children.get(&parent) {
+            for &kid in kids {
+                if seen.insert(kid) {
+                    tree.push(kid);
+                    frontier.push(kid);
+                }
+            }
+        }
+    }
+    tree
+}
+
+/// The target's process tree outside Linux: without the kernel's process
+/// table the tree cannot be walked, so only the target itself is named.
+#[cfg(not(target_os = "linux"))]
+fn process_tree(root: u32) -> Vec<u32> {
+    vec![root]
 }
 
 /// The output file path, which must carry the extension the format writes.

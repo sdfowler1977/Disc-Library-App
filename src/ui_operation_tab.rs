@@ -1347,7 +1347,11 @@ fn format_per_app_audio_lines(response: &OperationValue) -> Vec<String> {
             let pid = response["pid"].as_u64().unwrap_or(0);
             let output = response["output"].as_str().unwrap_or("");
             let format = response["format"].as_str().unwrap_or("");
-            let mut line = format!("Recording PID {pid}  ·  {format}  ·  {output}");
+            let mode = response["mode"].as_str().filter(|mode| !mode.is_empty());
+            let mut line = match mode {
+                Some(mode) => format!("Recording PID {pid}  ·  {mode}  ·  {format}  ·  {output}"),
+                None => format!("Recording PID {pid}  ·  {format}  ·  {output}"),
+            };
             if let Some(frames) = response["frames_captured"].as_u64() {
                 line.push_str(&format!("  ·  {frames} frame(s) captured"));
             }
@@ -1366,7 +1370,17 @@ fn format_per_app_audio_lines(response: &OperationValue) -> Vec<String> {
             let frames = response["frames"].as_u64().unwrap_or(0);
             let duration = response["duration_seconds"].as_f64().unwrap_or(0.0);
             let bytes = response["bytes"].as_u64().unwrap_or(0);
-            push_wrapped(&mut lines, format!("Recording stopped  ·  PID {pid}  ·  {format}"));
+            let mode = response["mode"].as_str().filter(|mode| !mode.is_empty());
+            match mode {
+                Some(mode) => push_wrapped(
+                    &mut lines,
+                    format!("Recording stopped  ·  PID {pid}  ·  {mode}  ·  {format}"),
+                ),
+                None => push_wrapped(
+                    &mut lines,
+                    format!("Recording stopped  ·  PID {pid}  ·  {format}"),
+                ),
+            }
             push_wrapped(&mut lines, output);
             push_wrapped(
                 &mut lines,
@@ -1642,7 +1656,11 @@ impl OperationPanel {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
                 self.action == "start"
-                    && matches!(key, "pid" | "format" | "output" | "mute_speakers" | "duration_ms")
+                    && matches!(
+                        key,
+                        "pid" | "mode" | "audio_source" | "format" | "output" | "mute_speakers"
+                            | "duration_ms"
+                    )
             });
         }
         fields
@@ -1804,7 +1822,8 @@ impl OperationPanel {
                 let keep = match self.action {
                     "start" => matches!(
                         key,
-                        "pid" | "format" | "output" | "mute_speakers" | "duration_ms"
+                        "pid" | "mode" | "audio_source" | "format" | "output" | "mute_speakers"
+                            | "duration_ms"
                     ),
                     _ => false,
                 };
@@ -2180,12 +2199,24 @@ impl App {
                 );
             }
             if value == "per_app_audio" {
-                // The engine mutes the speakers by default and no setting
-                // persists this operation, so the toggle must show the state
-                // a run that never touches it would actually use.
-                self.operation
-                    .bool_defaults
-                    .insert("mute_speakers".into(), true);
+                // The engine mutes the speakers by default, and the saved
+                // capture preference changes what a run that never touches
+                // the toggle would actually use, so the toggle shows that
+                // saved state.
+                let settings = crate::engine_cli::runtime_settings()?;
+                let (_, origin) = settings
+                    .get_with_origin("capture.mute_speakers_while_recording")
+                    .map_err(|e| e.to_string())?;
+                let default = if origin == crate::settings_registry::Origin::BuiltInDefault {
+                    true
+                } else {
+                    settings
+                        .get("capture.mute_speakers_while_recording")
+                        .ok()
+                        .and_then(|saved| saved.as_bool())
+                        .unwrap_or(true)
+                };
+                self.operation.bool_defaults.insert("mute_speakers".into(), default);
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             self.operation.rows.clear();

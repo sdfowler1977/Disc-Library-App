@@ -1929,6 +1929,46 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             2,
         ),
+        descriptor(
+            "capture.audio_source",
+            "Capture audio source",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("system_loopback".to_owned()),
+            Rule::Choice(&["system_loopback", "per_application"]),
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.per_app_audio_mode",
+            "Per-app audio process mode",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("exclude_tree".to_owned()),
+            Rule::Choice(&["include_tree", "exclude_tree"]),
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.mute_speakers_while_recording",
+            "Mute speakers while recording",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "capture.per_app_audio_format",
+            "Per-app audio output format",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("wav".to_owned()),
+            Rule::Choice(&["wav", "flac", "aac"]),
+            BOTH_MODES,
+            1,
+        ),
     ];
     studio_entries(&mut entries);
     entries
@@ -3139,7 +3179,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "per_app_audio",
-        "Capture one application's audio per-node and mute the speakers while recording (action list_sessions, start, stop or status; pid, format, output, mute_speakers, duration_ms)",
+        "Capture one application's audio per-node and mute the speakers while recording (action list_sessions, start, stop or status; pid, mode, audio_source, format, output, mute_speakers, duration_ms)",
         "{}",
     ),
     (

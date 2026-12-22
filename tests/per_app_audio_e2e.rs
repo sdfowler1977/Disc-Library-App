@@ -579,6 +579,7 @@ fn strict_validation_refuses_malformed_requests() {
         let mut value = json!({
             "action": "start",
             "pid": 790,
+            "audio_source": "per_application",
             "format": "wav",
             "output": output.display().to_string(),
             "mute_speakers": true,
@@ -615,6 +616,17 @@ fn strict_validation_refuses_malformed_requests() {
         (start(json!({"duration_ms": 2.5})), "whole number of milliseconds"),
         (start(json!({"mute_speakers": "yes"})), "must be a truth value"),
         (start(json!({"mute_speakers": 1})), "must be a truth value"),
+        // The mode and audio source fields are refused like every other field.
+        (
+            start(json!({"mode": "whole_tree"})),
+            "Unsupported per-app audio mode",
+        ),
+        (start(json!({"mode": 7})), "The mode must be text."),
+        (
+            start(json!({"audio_source": "monitor"})),
+            "Unsupported capture audio source",
+        ),
+        (start(json!({"audio_source": 7})), "The audio source must be text."),
     ];
     for (input, expected) in cases {
         let error = scratch.operation_error(input.clone());
@@ -655,6 +667,7 @@ fn without_an_audio_server_the_operation_reports_an_honest_error() {
             json!({
                 "action": "start",
                 "pid": 1,
+                "audio_source": "per_application",
                 "format": "wav",
                 "output": ghost.display().to_string(),
                 "mute_speakers": true,
@@ -707,6 +720,7 @@ fn list_sessions_reports_a_live_child_and_a_silent_pid_is_refused() {
     let failed = scratch.try_operation(json!({
         "action": "start",
         "pid": std::process::id(),
+        "audio_source": "per_application",
         "format": "wav",
         "output": ghost.display().to_string(),
         "mute_speakers": true,
@@ -741,6 +755,7 @@ fn a_known_tone_is_captured_to_a_real_wav_file() {
     let recorded = scratch.operation(json!({
         "action": "start",
         "pid": child.pid,
+        "audio_source": "per_application",
         "format": "wav",
         "output": output.display().to_string(),
         "mute_speakers": true,
@@ -748,6 +763,7 @@ fn a_known_tone_is_captured_to_a_real_wav_file() {
     }));
     assert_eq!(recorded["status"], json!("stopped"));
     assert_eq!(recorded["pid"], json!(child.pid));
+    assert_eq!(recorded["mode"], json!("exclude_tree"));
     assert_eq!(recorded["format"], json!("wav"));
     assert_eq!(recorded["sample_rate"], json!(48000));
     assert_eq!(recorded["channels"], json!(2));
@@ -826,6 +842,7 @@ fn flac_and_aac_outputs_carry_their_real_magic() {
     let flac_result = scratch.operation(json!({
         "action": "start",
         "pid": child.pid,
+        "audio_source": "per_application",
         "format": "flac",
         "output": flac.display().to_string(),
         "mute_speakers": true,
@@ -850,6 +867,7 @@ fn flac_and_aac_outputs_carry_their_real_magic() {
     let aac_result = scratch.operation(json!({
         "action": "start",
         "pid": child.pid,
+        "audio_source": "per_application",
         "format": "aac",
         "output": aac.display().to_string(),
         "mute_speakers": true,
@@ -906,6 +924,7 @@ fn a_second_process_audio_is_excluded() {
     let recorded = scratch.operation(json!({
         "action": "start",
         "pid": low.pid,
+        "audio_source": "per_application",
         "format": "wav",
         "output": output.display().to_string(),
         "mute_speakers": false,
@@ -955,6 +974,8 @@ fn the_served_mcp_surface_runs_the_operation() {
         "input",
         "action",
         "pid",
+        "mode",
+        "audio_source",
         "format",
         "output",
         "mute_speakers",
@@ -974,6 +995,16 @@ fn the_served_mcp_surface_runs_the_operation() {
         tool["inputSchema"]["properties"]["format"]["enum"],
         json!(["wav", "flac", "aac"]),
         "the format enum names every supported format"
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["mode"]["enum"],
+        json!(["include_tree", "exclude_tree"]),
+        "the mode enum names both process-tree modes"
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["audio_source"]["enum"],
+        json!(["system_loopback", "per_application"]),
+        "the audio source enum names both sources"
     );
 
     if !live_audio_available(&scratch) {
@@ -1030,6 +1061,7 @@ fn the_served_mcp_surface_runs_the_operation() {
         json!({
             "action": "start",
             "pid": child.pid,
+            "audio_source": "per_application",
             "format": "wav",
             "output": output.display().to_string(),
             "mute_speakers": true,
@@ -1037,6 +1069,7 @@ fn the_served_mcp_surface_runs_the_operation() {
     );
     assert_eq!(started["status"], json!("recording"));
     assert_eq!(started["pid"], json!(child.pid));
+    assert_eq!(started["mode"], json!("exclude_tree"));
     assert_eq!(started["muted_speakers"], json!(true));
 
     std::thread::sleep(Duration::from_millis(1500));
@@ -1044,6 +1077,7 @@ fn the_served_mcp_surface_runs_the_operation() {
     let status = server.call(OPERATION, json!({"action": "status"}));
     assert_eq!(status["status"], json!("recording"));
     assert_eq!(status["pid"], json!(child.pid));
+    assert_eq!(status["mode"], json!("exclude_tree"));
     assert!(
         status["frames_captured"].as_u64().unwrap_or(0) > 0,
         "frames accrue while the served recording runs: {status}"
@@ -1073,4 +1107,248 @@ fn the_served_mcp_surface_runs_the_operation() {
 
     server.stop();
     scratch.cleanup();
+}
+
+/// The capture audio source gate: a valid start that does not name the
+/// per_application source - and one that names the standing system
+/// loopback source explicitly - is refused with an explanation, while an
+/// unknown source is refused by name. The gate runs before any capture, so
+/// this holds with or without an audio session, and nothing is written.
+#[test]
+fn the_audio_source_gate_is_honest() {
+    let scratch = Scratch::new();
+    let output = scratch.recordings.join("gate.wav");
+    let base = |audio_source: Value| {
+        json!({
+            "action": "start",
+            "pid": 4242,
+            "audio_source": audio_source,
+            "format": "wav",
+            "output": output.display().to_string(),
+            "duration_ms": 100,
+        })
+    };
+
+    let implicit = scratch
+        .try_operation(json!({
+            "action": "start",
+            "pid": 4242,
+            "format": "wav",
+            "output": output.display().to_string(),
+            "duration_ms": 100,
+        }))
+        .expect_err("a start without the per_application source is refused");
+    assert!(
+        implicit.contains("system loopback"),
+        "the refusal names the standing source: {implicit}"
+    );
+    assert!(
+        implicit.contains("per_application"),
+        "the refusal names the source that records: {implicit}"
+    );
+
+    let explicit = scratch
+        .try_operation(base(json!("system_loopback")))
+        .expect_err("the explicit system_loopback source is refused too");
+    assert!(
+        explicit.contains("system loopback"),
+        "the explicit refusal is honest: {explicit}"
+    );
+
+    let bogus = scratch
+        .try_operation(base(json!("monitor")))
+        .expect_err("an unknown audio source is refused");
+    assert!(
+        bogus.contains("Unsupported capture audio source"),
+        "the unknown source is refused by name: {bogus}"
+    );
+
+    assert!(!output.exists(), "the refused recordings write nothing");
+}
+
+/// The saved capture preferences fill the request fields the caller omits:
+/// with `capture.audio_source`, `capture.per_app_audio_mode`,
+/// `capture.mute_speakers_while_recording` and
+/// `capture.per_app_audio_format` saved, a start that names none of them
+/// still records - in the saved format, mode and mute state - and writes a
+/// real file in that format.
+#[test]
+fn saved_capture_preferences_fill_omitted_request_fields() {
+    let scratch = Scratch::new();
+    if !live_audio_available(&scratch) {
+        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        return;
+    }
+
+    for pair in [
+        "capture.audio_source=per_application",
+        "capture.per_app_audio_mode=include_tree",
+        "capture.mute_speakers_while_recording=false",
+        "capture.per_app_audio_format=flac",
+    ] {
+        let (key, value) = pair.split_once('=').expect("the pair carries a key and a value");
+        let output = scratch
+            .command()
+            .arg("--settings-set")
+            .arg(pair)
+            .output()
+            .expect("the shipped binary runs");
+        assert!(
+            output.status.success(),
+            "--settings-set {pair} succeeds: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            report.contains(key) && report.contains(value),
+            "--settings-set {pair} reports the saved row: {report}"
+        );
+    }
+
+    let tone = scratch.root.join("tone-440.wav");
+    write_tone(&tone, 440.0, 12.0);
+    let child = ChildGuard::spawn(&tone);
+    wait_for_session(&scratch, child.pid);
+
+    let output = scratch.recordings.join("filled.flac");
+    let recorded = scratch.operation(json!({
+        "action": "start",
+        "pid": child.pid,
+        "output": output.display().to_string(),
+        "duration_ms": 1500,
+    }));
+    assert_eq!(recorded["status"], json!("stopped"));
+    assert_eq!(
+        recorded["format"],
+        json!("flac"),
+        "the saved format fills the omitted request field"
+    );
+    assert_eq!(
+        recorded["mode"],
+        json!("include_tree"),
+        "the saved mode fills the omitted request field"
+    );
+    assert_eq!(
+        recorded["muted_speakers"],
+        json!(false),
+        "the saved mute preference fills the omitted request field"
+    );
+    assert!(
+        recorded["frames"].as_u64().unwrap_or(0) > 0,
+        "the filled request still records: {recorded}"
+    );
+    let bytes = fs::read(&output).expect("the recording landed");
+    assert_eq!(
+        &bytes[0..4], b"fLaC",
+        "the filled format wrote a real FLAC file"
+    );
+}
+
+/// `include_tree` captures the whole process tree: a shell that plays no
+/// audio itself but owns a playing child records the child's tone, which
+/// the same target under `exclude_tree` cannot reach - the shell has no
+/// output stream of its own.
+#[test]
+fn include_tree_captures_a_child_processes_audio() {
+    let scratch = Scratch::new();
+    if !live_audio_available(&scratch) {
+        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        return;
+    }
+
+    let pw_cat = pw_cat_path().expect("pw-cat is on this machine");
+    let tone = scratch.root.join("tone-440.wav");
+    write_tone(&tone, 440.0, 12.0);
+    let pid_file = scratch.root.join("player.pid");
+    // The shell plays nothing itself; the tone player is its child.
+    let mut shell = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "{} -p {} & echo $! > {}; wait",
+            pw_cat.display(),
+            tone.display(),
+            pid_file.display()
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the shell child starts");
+    let shell_pid = shell.id();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let player_pid = loop {
+        if let Ok(text) = fs::read_to_string(&pid_file) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                if pid > 0 {
+                    break pid;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the shell child wrote its player pid"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    wait_for_session(&scratch, player_pid);
+
+    // The same target under exclude_tree has no output stream of its own.
+    let alone = scratch.try_operation(json!({
+        "action": "start",
+        "pid": shell_pid,
+        "audio_source": "per_application",
+        "mode": "exclude_tree",
+        "format": "wav",
+        "output": scratch.recordings.join("shell-alone.wav").display().to_string(),
+        "mute_speakers": false,
+        "duration_ms": 300,
+    }));
+    let error = alone.expect_err("the shell alone produces no audio");
+    assert!(
+        error.contains("has no audio output stream"),
+        "the exclude_tree refusal is honest: {error}"
+    );
+    assert!(
+        !scratch.recordings.join("shell-alone.wav").exists(),
+        "the refused recording writes nothing"
+    );
+
+    let output = scratch.recordings.join("tree.wav");
+    let recorded = scratch.operation(json!({
+        "action": "start",
+        "pid": shell_pid,
+        "audio_source": "per_application",
+        "mode": "include_tree",
+        "format": "wav",
+        "output": output.display().to_string(),
+        "mute_speakers": false,
+        "duration_ms": 1500,
+    }));
+    assert_eq!(recorded["status"], json!("stopped"));
+    assert_eq!(recorded["mode"], json!("include_tree"));
+    assert!(
+        recorded["frames"].as_u64().unwrap_or(0) > 0,
+        "the tree recording carries frames: {recorded}"
+    );
+
+    let bytes = fs::read(&output).expect("the tree recording landed");
+    let wav = parse_wav(&bytes);
+    let mono: Vec<f32> = wav.samples.iter().step_by(wav.channels as usize).copied().collect();
+    let peak = mono
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    assert!(
+        peak > 0.05,
+        "the child's tone is captured through the tree: peak {peak}"
+    );
+    let near = tone_magnitude(&mono, wav.sample_rate, 440.0);
+    assert!(
+        near > 0.05,
+        "the captured audio is the child's 440 Hz tone: {near}"
+    );
+
+    // Best effort: the player also ends on its own when its tone does.
+    let _ = Command::new("kill").arg(player_pid.to_string()).output();
+    let _ = shell.kill();
+    let _ = shell.wait();
 }

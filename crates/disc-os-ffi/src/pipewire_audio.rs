@@ -1429,6 +1429,182 @@ mod live {
             ))
         }
 
+        /// Connects one input stream to the audio output of every process in
+        /// `pids` and begins capturing. The server mixes the links it is
+        /// given, so a process tree is recorded as one stream. Returns the
+        /// capture together with the negotiated sample rate and channel
+        /// count.
+        pub fn start_multi(pids: &[u32]) -> Result<(Self, u32, u16), String> {
+            if pids.is_empty() {
+                return Err(
+                    "per-app audio capture needs at least one process id".to_string(),
+                );
+            }
+            // Leaked so the registry listener's state pointer outlives the
+            // capture, matching the single-process path above.
+            let state: &'static mut EnumState = Box::leak(Box::new(EnumState::default()));
+            let conn = scan_registry(&mut *state)?;
+
+            // Collect every output node whose owning client reports one of
+            // the requested pids.
+            let targets: Vec<u32> = state
+                .node_infos
+                .iter()
+                .filter(|node| {
+                    let is_output = state
+                        .node_globals
+                        .iter()
+                        .any(|(id, class)| *id == node.id && class == "Stream/Output/Audio");
+                    is_output
+                        && state
+                            .client_infos
+                            .iter()
+                            .any(|c| c.id == node.client_id && pids.contains(&c.pid))
+                })
+                .map(|node| node.id)
+                .collect();
+            if targets.is_empty() {
+                return Err(if pids.len() == 1 {
+                    format!(
+                        "process {} has no audio output stream on the PipeWire server",
+                        pids[0]
+                    )
+                } else {
+                    "none of the per-app audio processes has an audio output stream on the PipeWire server".to_string()
+                });
+            }
+
+            // Create the capture stream.
+            let shared = Arc::new(CaptureShared {
+                samples: Mutex::new(Vec::new()),
+                negotiated: Mutex::new(None),
+                got_format: AtomicBool::new(false),
+                stream: AtomicUsize::new(0),
+                running: AtomicBool::new(true),
+                captured: AtomicU64::new(0),
+            });
+            let k1 = CString::new("media.class").unwrap_or_default();
+            let v1 = CString::new("Stream/Input/Audio").unwrap_or_default();
+            // SAFETY: pw_properties_new takes a NULL-terminated key/value list.
+            let props =
+                unsafe { pw_properties_new(k1.as_ptr(), v1.as_ptr(), core::ptr::null::<c_char>()) };
+            let name = CString::new("disc-library-per-app-capture").unwrap_or_default();
+            // The stream, listener and every connect call check the loop
+            // context, so they run under the lock like the single-process
+            // path; all of them are local work that only queues.
+            conn.lock();
+            // SAFETY: the core is alive; the stream name and props are valid.
+            let stream = unsafe { pw_stream_new(conn.core, name.as_ptr(), props) };
+            if stream.is_null() {
+                conn.unlock();
+                return Err("pw_stream_new failed".to_string());
+            }
+            shared.stream.store(stream as usize, Ordering::SeqCst);
+
+            let events: &'static PwStreamEvents = Box::leak(Box::new(PwStreamEvents {
+                version: PW_VERSION_STREAM_EVENTS,
+                destroy: None,
+                state_changed: None,
+                control_info: None,
+                io_changed: None,
+                param_changed: Some(on_stream_param_changed),
+                add_buffer: None,
+                remove_buffer: None,
+                process: Some(on_stream_process),
+                drained: None,
+                command: None,
+                trigger_done: None,
+            }));
+            let listener: &'static mut [u8; 128] = Box::leak(Box::new([0u8; 128]));
+            // SAFETY: the stream is alive; the hook and events buffers are
+            // leaked so they outlive the listener, and the shared pointer is
+            // the callback data.
+            unsafe {
+                pw_stream_add_listener(
+                    stream,
+                    listener.as_mut_ptr().cast(),
+                    events,
+                    Arc::as_ptr(&shared).cast_mut().cast(),
+                );
+            }
+
+            // Offer the three common PCM layouts at 48 kHz stereo so the
+            // server can match whatever the target nodes output.
+            let pod_s16 = build_audio_enum_format_pod(SPA_AUDIO_FORMAT_S16_LE, 48000, 2);
+            let pod_s32 = build_audio_enum_format_pod(SPA_AUDIO_FORMAT_S32_LE, 48000, 2);
+            let pod_f32 = build_audio_enum_format_pod(SPA_AUDIO_FORMAT_F32_LE, 48000, 2);
+            let params: [*const u8; 3] = [pod_s16.as_ptr(), pod_s32.as_ptr(), pod_f32.as_ptr()];
+            let flags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS;
+            let mut last_failure = 0;
+            for target_node in &targets {
+                // SAFETY: the params array and pod bytes outlive the call;
+                // each target node id is a valid global.
+                let rc = unsafe {
+                    pw_stream_connect(
+                        stream,
+                        PW_DIRECTION_INPUT,
+                        *target_node,
+                        flags,
+                        params.as_ptr(),
+                        3,
+                    )
+                };
+                if rc < 0 {
+                    last_failure = rc;
+                    break;
+                }
+            }
+            if last_failure >= 0 {
+                // Idempotent: the stream is already active without the
+                // INACTIVE flag, but activating explicitly is harmless and
+                // robust.
+                unsafe { pw_stream_set_active(stream, 1) };
+            }
+            conn.unlock();
+            if last_failure < 0 {
+                return Err(format!(
+                    "pw_stream_connect to a target node failed: {last_failure}"
+                ));
+            }
+
+            // Wait for the negotiated format, exactly as the single-process
+            // path does.
+            let mut waited = std::time::Duration::ZERO;
+            let budget = std::time::Duration::from_secs(5);
+            while !shared.got_format.load(Ordering::SeqCst) {
+                if waited >= budget {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                waited += std::time::Duration::from_millis(20);
+            }
+            let negotiated = shared.negotiated.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let (fmt, rate, channels) = match negotiated {
+                Some(v) => v,
+                None => {
+                    return Err("the capture stream never negotiated a format".to_string());
+                }
+            };
+            if fmt != SPA_AUDIO_FORMAT_S16_LE && fmt != SPA_AUDIO_FORMAT_S32_LE && fmt != SPA_AUDIO_FORMAT_F32_LE {
+                return Err(format!("PipeWire negotiated unsupported audio format {fmt}"));
+            }
+            if channels == 0 || channels > 64 {
+                return Err(format!("PipeWire negotiated an implausible channel count {channels}"));
+            }
+
+            Ok((
+                PerAppCapture {
+                    conn: Some(conn),
+                    shared,
+                    stream,
+                    sample_rate: rate,
+                    channels: channels as u16,
+                },
+                rate,
+                channels as u16,
+            ))
+        }
+
         /// The negotiated sample rate in hertz.
         pub fn sample_rate(&self) -> u32 {
             self.sample_rate
@@ -1668,6 +1844,10 @@ pub struct PerAppCapture;
 #[cfg(not(has_pipewire))]
 impl PerAppCapture {
     pub fn start(_pid: u32) -> Result<(Self, u32, u16), String> {
+        Err(unavailable_message())
+    }
+
+    pub fn start_multi(_pids: &[u32]) -> Result<(Self, u32, u16), String> {
         Err(unavailable_message())
     }
 
