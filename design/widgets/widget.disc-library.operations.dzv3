@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:027f5ed5ea782102d530c7ae5d9be4b78a4fb25d3cd6f6dea99871899ca3d103",
+  "content_digest": "sha256:b6dd9031c89fe7479671bcd849e2ece2dff51e7f56d3b7a9676b7244920b60ce",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -30,6 +30,7 @@
     "dvd_nav": {"label":"Disc navigation","actions":["play"],"fields":["source:path","output:path","title:uint","chapter:uint","angle:uint","audio:uint","subtitle:uint"]},
     "replay_save": {"label":"Replay clip","fields":["duration_seconds:uint","width:uint","height:uint","name:text","source_wav:path"]},
     "crash_safe_recover": {"label":"Crash-safe recover","fields":["path:path"]},
+    "recording_recovery_prompt": {"label":"Crash recovery prompt","actions":["list","recover","keep_partial","discard","restore"],"fields":["path:path"]},
     "capture_start": {"label":"Recording start","fields":["name:text","scene:text"]},
     "capture_stop": {"label":"Recording stop","fields":["output:path"]},
     "scene_new": {"label":"Scene","fields":["name:text","width:uint","height:uint"]},

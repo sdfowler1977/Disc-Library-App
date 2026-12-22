@@ -622,6 +622,9 @@ pub fn start_capture_with_container(
 
     let out_c = crate::container_recording::with_container_extension(&out, container);
     let mut sink = crate::container_recording::ContainerMediaSink::create(&out_c, opts)?;
+    // The crash journal names this recording from the moment its container
+    // is open, so a kill at any later point leaves it offered for recovery.
+    crate::recording_recovery_prompt::note_recording_start(&out_c, container.key())?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
@@ -822,6 +825,8 @@ pub fn start_capture_with_container(
         }
 
         sink.finish()?;
+        // The recording stopped cleanly; the journal no longer names it.
+        crate::recording_recovery_prompt::note_recording_stop(&out_worker)?;
         Ok(CaptureSummary {
             output: out_worker,
             frames: count,
@@ -978,6 +983,9 @@ pub fn start_capture_with_framing_and_container(
         opts.cfr = cfr;
         let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
         let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
+        // The crash journal names this recording from the moment its container
+        // is open, so a kill at any later point leaves it offered for recovery.
+        crate::recording_recovery_prompt::note_recording_start(&out, container.key())?;
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
         let stop_c = stop.clone();
@@ -1120,6 +1128,8 @@ pub fn start_capture_with_framing_and_container(
                 }
             }
             sink.finish()?;
+            // The recording stopped cleanly; the journal no longer names it.
+            crate::recording_recovery_prompt::note_recording_stop(&out_c)?;
             Ok(CaptureSummary {
                 output: out_c,
                 frames: v_idx,
@@ -1208,6 +1218,9 @@ pub fn start_capture_with_framing_and_container(
         sink.configure_video(&video)?;
         sink.configure_audio_tracks(&audio)?;
         sink.begin_writing()?;
+        // The crash journal names this recording from the moment its container
+        // is open, so a kill at any later point leaves it offered for recovery.
+        crate::recording_recovery_prompt::note_recording_start(&out_c, container.key())?;
 
         let mut raw_bgra = vec![0u8; grab_w * grab_h * 4];
         let mut bgra = vec![0u8; w * h * 4];
@@ -1360,6 +1373,8 @@ pub fn start_capture_with_framing_and_container(
         sink.finalize()?;
         // Tag audio track with ISO 639-2 language code via mp4_mux
         tag_captured_mp4(&out_c);
+        // The recording stopped cleanly; the journal no longer names it.
+        crate::recording_recovery_prompt::note_recording_stop(&out_c)?;
         Ok(ffi::CaptureSummary {
             output: out_c,
             frames: v_idx,

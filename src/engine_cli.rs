@@ -4619,6 +4619,15 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
         )?;
         let _ = operation_path(&Value::Object(values.clone()), "path")?;
     }
+    if name == "recording_recovery_prompt" {
+        // The action and the path are request-specific; a saved default may
+        // only name the recording the decision applies to.
+        reject_unknown_fields(
+            &Value::Object(values.clone()),
+            "recording_recovery_prompt",
+            &["path"],
+        )?;
+    }
     if name == "network_delivery" {
         for key in values.keys() {
             if !matches!(
@@ -4898,6 +4907,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "network_delivery" => network_delivery_operation(&x),
         "memory_budget" => memory_budget_operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
+        "recording_recovery_prompt" => recording_recovery_prompt::operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }

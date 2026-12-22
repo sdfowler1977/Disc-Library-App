@@ -1904,6 +1904,21 @@ impl ContainerMediaSink {
             self.output_rate,
             self.audio_channels,
         )?);
+        // The crash journal follows the recording into its newest segment.
+        let previous_segment = if self.segment_index == 1 {
+            self.base_path.clone()
+        } else {
+            let previous_name = format!("{stem}_part{}.{ext}", self.segment_index - 1);
+            self.base_path
+                .parent()
+                .map(|p| p.join(&previous_name))
+                .unwrap_or_else(|| PathBuf::from(&previous_name))
+        };
+        crate::recording_recovery_prompt::note_recording_rotate(
+            &previous_segment,
+            &next_path,
+            self.options.container.key(),
+        )?;
         Ok(())
     }
 

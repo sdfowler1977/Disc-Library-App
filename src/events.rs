@@ -146,6 +146,34 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         c.save_snapshot(p, screen);
         return Ok(());
     }
+    // The crash recovery prompt offers unfinished recordings at launch: when
+    // the journal or a scanned folder still names a recording that never
+    // stopped cleanly, the app opens on the Operations page with the list
+    // already in hand and the decision controls one press away.
+    if crate::recording_recovery_prompt::prompt_enabled() {
+        if let Ok(recordings) = crate::recording_recovery_prompt::scan() {
+            if !recordings.is_empty() {
+                a.page = Page::Operations;
+                let _ = a.operation_action("op:kind:recording_recovery_prompt");
+                if let Some(index) =
+                    operation_names().iter().position(|name| *name == "recording_recovery_prompt")
+                {
+                    a.operation.choices_page = index / 4;
+                }
+                match crate::recording_recovery_prompt::operation(&serde_json::json!({"action": "list"})) {
+                    Ok(value) => {
+                        a.operation.last_response = Some(value.clone());
+                        a.operation.result = value.to_string();
+                    }
+                    Err(error) => a.operation.result = format!("Error: {error}"),
+                }
+                a.status = format!(
+                    "{} unfinished recording(s) from the last crash await a decision.",
+                    recordings.len()
+                );
+            }
+        }
+    }
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {

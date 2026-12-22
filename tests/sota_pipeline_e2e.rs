@@ -1448,7 +1448,6 @@ mod native;
 #[cfg(windows)]
 #[path = "../src/capture.rs"]
 mod capture;
-#[cfg(windows)]
 #[path = "../src/mp4_mux.rs"]
 mod mp4_mux;
 #[cfg(windows)]
@@ -1485,6 +1484,8 @@ mod hevc_av1;
 mod crash_safe_mp4;
 #[path = "../src/container_recording.rs"]
 mod container_recording;
+#[path = "../src/recording_recovery_prompt.rs"]
+mod recording_recovery_prompt;
 
 #[cfg(windows)]
 mod playback {

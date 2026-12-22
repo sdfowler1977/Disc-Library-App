@@ -3198,6 +3198,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "recording_recovery_prompt",
+        "Crash recovery prompt and unfinished-recording list (action list, recover, keep_partial, discard or restore; path)",
+        "{}",
+    ),
+    (
         "hw_encoder_tuning",
         "Hardware encoder tuning (platform, rate control, picture group, negotiation)",
         "{}",
@@ -3395,6 +3400,39 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // The crash recovery prompt: whether the unfinished-recording prompt
+    // offers its decisions, which folders the scan looks in beyond the
+    // journal, and where discarded recordings are reviewed.
+    entries.push(descriptor(
+        "recording.recovery_prompt_enabled",
+        "Offer unfinished recordings for recovery",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "recording.recovery_scan_dirs",
+        "Folders the recovery scan looks in, ';' separated (empty scans the product recordings folder)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "recording.recovery_review_dir",
+        "Review area discarded recordings move into (empty uses the product state folder)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
     for (key, label, value) in [
         (
             "studio.audio_tracks",

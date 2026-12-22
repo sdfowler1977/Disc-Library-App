@@ -246,6 +246,137 @@ fn format_crash_safe_recover_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_recording_recovery_prompt_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let audio_summary = |value: u64| {
+        if value == 1 {
+            "  ·  1 audio track".to_owned()
+        } else {
+            format!("  ·  {value} audio tracks")
+        }
+    };
+    match response["action"].as_str().unwrap_or("list") {
+        "list" => {
+            let recordings = response["recordings"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if recordings.is_empty() {
+                push_wrapped(&mut lines, "No unfinished recordings found");
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    format!("{} unfinished recording(s):", recordings.len()),
+                );
+            }
+            for recording in recordings {
+                let path = recording["path"].as_str().unwrap_or("(recording)");
+                let container = recording["container"].as_str().unwrap_or("?");
+                let state = recording["state"].as_str().unwrap_or("?");
+                let size = recording["size_bytes"].as_u64().unwrap_or(0);
+                let duration = recording["duration_ms"].as_u64().unwrap_or(0);
+                let audio = recording["audio_tracks"].as_u64().unwrap_or(0);
+                let state_label = match state {
+                    "partial" => "Partial",
+                    "uncertain_completion" => "Completion uncertain",
+                    other => other,
+                };
+                let journal_note = if recording["orphan"].as_bool().unwrap_or(false) {
+                    "  ·  not journaled"
+                } else {
+                    ""
+                };
+                push_wrapped(&mut lines, format!("File: {path}"));
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "State: {state_label}  ·  Container: {container}  ·  Size: {}  ·  Duration: {} ({duration} ms){}{journal_note}",
+                        format_byte_count(size),
+                        format_duration_ms(duration),
+                        audio_summary(audio),
+                    ),
+                );
+                if let Some(tracks) = recording["tracks"].as_array() {
+                    for (idx, track) in tracks.iter().enumerate() {
+                        let kind = track["kind"].as_str().unwrap_or("?");
+                        let codec = track["codec"].as_str().unwrap_or("?");
+                        let language = track["language"].as_str().unwrap_or("");
+                        let samples = track["samples"].as_u64().unwrap_or(0);
+                        let language_note = if language.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  ·  language {language}")
+                        };
+                        push_wrapped(
+                            &mut lines,
+                            format!("Track {}: {kind} {codec}  ·  {samples} sample(s){language_note}", idx + 1),
+                        );
+                    }
+                }
+            }
+        }
+        "recover" => {
+            let path = response["path"].as_str().unwrap_or("(recording)");
+            let recovered = response["recovered"].as_bool().unwrap_or(false);
+            let verified = response["verified"].as_bool().unwrap_or(false);
+            let container = response["container"].as_str().unwrap_or("?");
+            let state = response["state"].as_str().unwrap_or("?");
+            let size = response["size_bytes"].as_u64().unwrap_or(0);
+            let duration = response["duration_ms"].as_u64().unwrap_or(0);
+            let audio = response["audio_tracks"].as_u64().unwrap_or(0);
+            let dropped = response["dropped_bytes"].as_u64().unwrap_or(0);
+            let dropped_note = if dropped > 0 {
+                format!("  ·  Dropped: {}", format_byte_count(dropped))
+            } else {
+                String::new()
+            };
+            push_wrapped(&mut lines, format!("File: {path}"));
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Recovery: {}  ·  Verified: {verified}  ·  Container: {container}  ·  State: {state}  ·  Size: {}  ·  Duration: {} ({duration} ms){}{}",
+                    if recovered {
+                        "Recovered"
+                    } else {
+                        "Already in a playable layout"
+                    },
+                    format_byte_count(size),
+                    format_duration_ms(duration),
+                    audio_summary(audio),
+                    dropped_note,
+                ),
+            );
+            if let Some(note) = response["container_note"].as_str() {
+                push_wrapped(&mut lines, note);
+            }
+        }
+        "keep_partial" => {
+            let path = response["path"].as_str().unwrap_or("(recording)");
+            let size = response["size_bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("File: {path}  ·  Kept exactly as it is  ·  Size: {}", format_byte_count(size)),
+            );
+        }
+        "discard" => {
+            let path = response["path"].as_str().unwrap_or("(recording)");
+            let review = response["review_path"].as_str().unwrap_or("(review area)");
+            push_wrapped(&mut lines, format!("File: {path}"));
+            push_wrapped(&mut lines, format!("Moved to the review area: {review}"));
+        }
+        "restore" => {
+            let review = response["path"].as_str().unwrap_or("(review area)");
+            let restored_to = response["restored_to"].as_str().unwrap_or("(original path)");
+            push_wrapped(
+                &mut lines,
+                format!("Restored {review} back to {restored_to}"),
+            );
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn format_studio_status_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = response
@@ -1368,6 +1499,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "recording_recovery_prompt" {
+            let lines = format_recording_recovery_prompt_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "workload_scheduler" {
             let lines = format_workload_scheduler_lines(resp);
             if !lines.is_empty() {
@@ -1429,6 +1566,7 @@ fn operation_result_lines(
                 | "drive_watch"
                 | "replay_save"
                 | "crash_safe_recover"
+                | "recording_recovery_prompt"
                 | "studio_status"
                 | "hw_encoder_tuning"
                 | "workload_scheduler"
@@ -1566,6 +1704,10 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "recording_recovery_prompt" {
+            // The list action scans everything; the decision actions name one
+            // recording.
+            fields.retain(|field| *field == "path:path" && self.action != "list");
         }
         fields
     }
@@ -1621,7 +1763,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "recording_recovery_prompt"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -2054,6 +2196,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
+            } else if value == "recording_recovery_prompt" {
+                "list"
             } else {
                 "render"
             };
@@ -2207,6 +2351,9 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                "keep_partial" => "keep_partial",
+                "discard" => "discard",
+                "restore" => "restore",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -2726,7 +2873,7 @@ impl App {
                 105,
                 36,
                 &format!("op:action:{a}"),
-                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", _ => a },
+                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", "keep_partial" => "Keep partial", "discard" => "Discard", "restore" => "Restore", _ => a },
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }
