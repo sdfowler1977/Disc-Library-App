@@ -606,17 +606,20 @@ pub fn blend_transition_frames(
     }
     let to_pic = Picture::from_rgba8(w, h, &bgra_to_rgba_bytes(&incoming.bgra))?;
     let soft = (w / 16).max(2);
-    let tr_kind = match kind.to_ascii_lowercase().as_str() {
-        "cut" => TransitionKind::Cut,
-        "swipe" => TransitionKind::Swipe {
+    // The kind the name names, with the soft edge the live canvas gives
+    // the wipe-family kinds; a name that names no kind cross-fades, as it
+    // always has.
+    let tr_kind = match TransitionKind::parse(kind) {
+        Some(TransitionKind::Swipe { .. }) => TransitionKind::Swipe {
             direction: Direction::Right,
             softness_px: soft,
         },
-        "luma_wipe" => TransitionKind::LumaWipe {
+        Some(TransitionKind::LumaWipe { .. }) => TransitionKind::LumaWipe {
             matte: LumaMatte::Ramp(Direction::Right),
             softness_px: soft * 2,
         },
-        _ => TransitionKind::CrossFade,
+        Some(kind) => kind,
+        None => TransitionKind::CrossFade,
     };
     let change = SceneChange::new(from_pic, to_pic, Transition::new(tr_kind, duration_ms))?;
     let blended = change.render(elapsed_ms);

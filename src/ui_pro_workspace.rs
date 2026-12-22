@@ -1034,7 +1034,11 @@ impl App {
                 ("cs_transition:cut", "Cut", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Cut),
                 ("cs_transition:fade", "Fade", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Fade),
                 ("cs_transition:swipe", "Swipe", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Swipe),
+                ("cs_transition:slide", "Slide", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Slide),
                 ("cs_transition:luma_wipe", "Luma wipe", tr == crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe),
+                ("cs_transition:fade_to_color", "To color", tr == crate::dazzle_capture_studio_widgets::SceneTransition::FadeToColor),
+                ("cs_transition:dip_to_white", "Dip white", tr == crate::dazzle_capture_studio_widgets::SceneTransition::DipToWhite),
+                ("cs_transition:morph", "Morph", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Morph),
             ],
         );
 

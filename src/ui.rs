@@ -2188,16 +2188,26 @@ mod ui_tests {
         app.action("cs_codec:h264").unwrap();
         app.action("cs_cfr").unwrap();
         app.action("cs_multi").unwrap();
-        app.action("cs_transition:swipe").unwrap();
         assert_eq!(app.capture_studio.frame_rate(), 30);
         assert_eq!(app.capture_studio.bitrate_kbps(), 9500);
         assert_eq!(app.capture_studio.codec(), crate::dazzle_capture_studio_widgets::VideoCodec::H264);
         assert!(app.capture_studio.constant_frame_rate());
         assert!(app.capture_studio.multi_track_audio());
-        assert_eq!(
-            app.capture_studio.transition(),
-            crate::dazzle_capture_studio_widgets::SceneTransition::Swipe
-        );
+        // Every transition button on the Scene Transitions row must select
+        // its own kind, so all eight are wired to the engine's set.
+        for (button, expected) in [
+            ("cs_transition:cut", crate::dazzle_capture_studio_widgets::SceneTransition::Cut),
+            ("cs_transition:fade", crate::dazzle_capture_studio_widgets::SceneTransition::Fade),
+            ("cs_transition:swipe", crate::dazzle_capture_studio_widgets::SceneTransition::Swipe),
+            ("cs_transition:slide", crate::dazzle_capture_studio_widgets::SceneTransition::Slide),
+            ("cs_transition:luma_wipe", crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe),
+            ("cs_transition:fade_to_color", crate::dazzle_capture_studio_widgets::SceneTransition::FadeToColor),
+            ("cs_transition:dip_to_white", crate::dazzle_capture_studio_widgets::SceneTransition::DipToWhite),
+            ("cs_transition:morph", crate::dazzle_capture_studio_widgets::SceneTransition::Morph),
+        ] {
+            app.action(button).unwrap();
+            assert_eq!(app.capture_studio.transition(), expected, "{button} must select its kind");
+        }
 
         // Test pad mode toggle (Basic -> Professional) and clip window below 30s & above 86,400s.
         app.action("pad_mode").unwrap();
@@ -2268,9 +2278,12 @@ mod ui_tests {
         );
         assert!(relaunched.capture_studio.constant_frame_rate());
         assert!(relaunched.capture_studio.multi_track_audio());
+        // The transition the Scene Transitions row last selected is what
+        // the relaunch must restore: the eight-button loop above ends on
+        // morph, and that is the kind persisted to studio.json.
         assert_eq!(
             relaunched.capture_studio.transition(),
-            crate::dazzle_capture_studio_widgets::SceneTransition::Swipe
+            crate::dazzle_capture_studio_widgets::SceneTransition::Morph
         );
         assert_eq!(relaunched.stream_deck.grid_size(), (5, 5));
         assert_eq!(

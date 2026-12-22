@@ -1064,13 +1064,39 @@ fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions
     Ok(options)
 }
 
-/// Validate that every key in an explicit `network_delivery` or
-/// `memory_budget` request belongs to the chosen action.
+/// Validate that every key in an explicit `network_delivery`,
+/// `memory_budget` or `scene_transitions` request belongs to the chosen
+/// action or to the operation itself.
 fn validate_strict_operation_fields(
     name: &str,
     fields: &serde_json::Map<String, Value>,
 ) -> R<()> {
     match name {
+        "scene_transitions" => {
+            let allowed: &[&str] = &[
+                "source",
+                "second",
+                "output",
+                "style",
+                "direction",
+                "softness_px",
+                "color",
+                "easing",
+                "matte",
+                "shape",
+                "duration_seconds",
+                "bitrate_kbps",
+                "stinger",
+                "stinger_point_ms",
+                "stinger_fade_in_ms",
+                "stinger_fade_out_ms",
+            ];
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown scene_transitions field {key:?}"));
+                }
+            }
+        }
         "network_delivery" => {
             let action = match fields.get("action") {
                 None => "deliver",
@@ -4411,7 +4437,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if matches!(name, "network_delivery" | "memory_budget") {
+    if matches!(
+        name,
+        "network_delivery" | "memory_budget" | "scene_transitions"
+    ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
     let delivery_action = if name == "network_delivery" {

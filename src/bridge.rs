@@ -812,7 +812,7 @@ fn validate_studio_action_schema(action: &Action) -> R<()> {
             check_allowed_keys(&["transition"])?;
             let tr = require_non_empty("transition")?;
             if !has_template_placeholder(tr)
-                && !matches!(tr, "cut" | "fade" | "swipe" | "luma_wipe")
+                && crate::scene_transitions::TransitionKind::parse(tr).is_none()
             {
                 return Err(format!(
                     "line {}: unknown transition '{tr}'",
@@ -2291,9 +2291,9 @@ impl Studio {
             let tr_kind = match transition_override {
                 Some(tr) => {
                     let lower = tr.to_ascii_lowercase();
-                    if !matches!(lower.as_str(), "cut" | "fade" | "swipe" | "luma_wipe") {
+                    if crate::scene_transitions::TransitionKind::parse(&lower).is_none() {
                         return Err(format!(
-                            "The transition '{tr}' is not one of cut, fade, swipe or luma_wipe"
+                            "The transition '{tr}' is not one of the transitions the engine names: cut, cross_fade, fade, dissolve, swipe, wipe, slide, luma_wipe, fade_to_color, dip_to_black, dip_to_white or morph"
                         ));
                     }
                     st.transition = lower.clone();
@@ -3802,9 +3802,9 @@ impl Studio {
     }
 
     fn select_transition(&self, transition: &str) -> R<V> {
-        if !matches!(transition, "cut" | "fade" | "swipe" | "luma_wipe") {
+        if crate::scene_transitions::TransitionKind::parse(transition).is_none() {
             return Err(format!(
-                "The transition '{transition}' is not one of cut, fade, swipe or luma_wipe"
+                "The transition '{transition}' is not one of the transitions the engine names: cut, cross_fade, fade, dissolve, swipe, wipe, slide, luma_wipe, fade_to_color, dip_to_black, dip_to_white or morph"
             ));
         }
         let mut st = self.lock();

@@ -1266,8 +1266,16 @@ pub enum SceneTransition {
     Fade,
     /// A swipe between the two scenes.
     Swipe,
+    /// A slide between the two scenes.
+    Slide,
     /// A luma wipe between the two scenes.
     LumaWipe,
+    /// A fade into a color between the two scenes.
+    FadeToColor,
+    /// A dip into white between the two scenes.
+    DipToWhite,
+    /// A morph dissolve between the two scenes.
+    Morph,
 }
 
 impl SceneTransition {
@@ -1277,7 +1285,11 @@ impl SceneTransition {
             SceneTransition::Cut => "cut",
             SceneTransition::Fade => "fade",
             SceneTransition::Swipe => "swipe",
+            SceneTransition::Slide => "slide",
             SceneTransition::LumaWipe => "luma_wipe",
+            SceneTransition::FadeToColor => "fade_to_color",
+            SceneTransition::DipToWhite => "dip_to_white",
+            SceneTransition::Morph => "morph",
         }
     }
 
@@ -1287,7 +1299,11 @@ impl SceneTransition {
             "cut" => Some(SceneTransition::Cut),
             "fade" => Some(SceneTransition::Fade),
             "swipe" => Some(SceneTransition::Swipe),
+            "slide" => Some(SceneTransition::Slide),
             "luma_wipe" => Some(SceneTransition::LumaWipe),
+            "fade_to_color" => Some(SceneTransition::FadeToColor),
+            "dip_to_white" => Some(SceneTransition::DipToWhite),
+            "morph" => Some(SceneTransition::Morph),
             _ => None,
         }
     }

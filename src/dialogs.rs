@@ -3176,9 +3176,21 @@ impl App {
                         "cs_transition:swipe"
                     }
                     crate::dazzle_capture_studio_widgets::SceneTransition::Swipe => {
+                        "cs_transition:slide"
+                    }
+                    crate::dazzle_capture_studio_widgets::SceneTransition::Slide => {
                         "cs_transition:luma_wipe"
                     }
                     crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe => {
+                        "cs_transition:fade_to_color"
+                    }
+                    crate::dazzle_capture_studio_widgets::SceneTransition::FadeToColor => {
+                        "cs_transition:dip_to_white"
+                    }
+                    crate::dazzle_capture_studio_widgets::SceneTransition::DipToWhite => {
+                        "cs_transition:morph"
+                    }
+                    crate::dazzle_capture_studio_widgets::SceneTransition::Morph => {
                         "cs_transition:cut"
                     }
                 };

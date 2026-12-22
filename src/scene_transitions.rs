@@ -10,12 +10,13 @@
 //!    sampling a luma matte of another size needs.
 //! 2. *Changes of scene* — the kinds a program can hold: the cut, the
 //!    cross-fade, the directional swipe and slide, the luma matte wipe with
-//!    its configurable soft edge, the fade into a color, and the stinger
-//!    with its clip, the moment the scene changes under the clip, the
-//!    envelope of the clip and the plan for the sound.
-//! 3. *The engine* — the change of scene itself: how long it lasts, its
-//!    progress at any moment, its picture at any moment and the gains of
-//!    the two sounds at that moment.
+//!    its configurable soft edge, the fade into a color, the morph dissolve
+//!    under a zoom, and the stinger with its clip, the moment the scene
+//!    changes under the clip, the envelope of the clip, the plan for the
+//!    sound and the track matte the clip is revealed through.
+//! 3. *The engine* — the change of scene itself: how long it lasts, the
+//!    easing its progress follows, its progress at any moment, its picture
+//!    at any moment and the gains of the two sounds at that moment.
 //! 4. *Presets* — the library of named changes of scene, which holds as
 //!    many presets as the program defines.
 //!
@@ -24,9 +25,11 @@
 //! Every change is exact at its ends: at the first moment the picture is
 //! the first scene and at the last moment it is the second, for the
 //! cross-fade, every wipe, the luma wipe soft or hard, the fade into a
-//! color and the stinger whose envelope opens and closes inside the
-//! change. The middle of every change blends the two scenes, and a cut is
-//! the second scene at once.
+//! color, the morph and the stinger whose envelope opens and closes inside
+//! the change. The middle of every change blends the two scenes, and a cut
+//! is the second scene at once. The easing of a change moves its pace, not
+//! its ends: every easing stands at zero at the first moment and at one at
+//! the last.
 //!
 //! # Numbers
 //!
@@ -550,6 +553,12 @@ pub struct StingerSettings {
     pub media_fade_out_ms: u64,
     /// The plan for the sound during the change.
     pub audio: AudioPlan,
+    /// The track matte the clip is revealed through, when the change
+    /// carries one. The clip appears where the matte has been passed, and
+    /// the front of the reveal travels with the coverage of the clip's own
+    /// envelope, so a clip at rest on either side of the transition is
+    /// either wholly covered or wholly hidden.
+    pub matte: Option<TrackMatte>,
 }
 
 impl StingerSettings {
@@ -575,7 +584,16 @@ impl StingerSettings {
             media_fade_in_ms,
             media_fade_out_ms,
             audio,
+            matte: None,
         })
+    }
+
+    /// The stinger with a track matte the clip is revealed through. The
+    /// softness of the matte is the width of the reveal front, in pixels of
+    /// the matte's travel; zero is a hard front.
+    pub fn with_track_matte(mut self, matte: TrackMatte) -> StingerSettings {
+        self.matte = Some(matte);
+        self
     }
 
     /// The coverage of the clip at the given moment of the clip, on the
@@ -614,6 +632,93 @@ pub enum LumaMatte {
     Pattern(Picture),
 }
 
+/// The track matte a stinger clip is revealed through. The clip is shown
+/// where the matte has been passed, and the front of the reveal travels
+/// with the coverage of the clip's own envelope: a clip that has not begun
+/// stands hidden everywhere, and a clip at full coverage stands shown
+/// everywhere the matte does not hold it back forever.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrackMatte {
+    /// A ramp of reveal that travels across the canvas along the given
+    /// direction. The softness is the width of the reveal front, in pixels
+    /// of the canvas along the travel; zero is a hard front.
+    Ramp {
+        /// The way the reveal travels.
+        direction: Direction,
+        /// The width of the soft front, in pixels of the canvas along the
+        /// travel. Zero is a hard front.
+        softness_px: u32,
+    },
+    /// A picture whose light decides the reveal: the clip is shown where
+    /// the picture is dark. A picture of another size is sampled onto the
+    /// canvas one step at a time. The softness is the width of the reveal
+    /// front, in pixels of the longer side of the canvas; zero is a hard
+    /// front.
+    Pattern {
+        /// The picture whose light decides the reveal.
+        picture: Picture,
+        /// The width of the soft front, in pixels of the longer side of
+        /// the canvas. Zero is a hard front.
+        softness_px: u32,
+    },
+}
+
+impl TrackMatte {
+    /// The map of the matte over a canvas of the given size: the value at
+    /// every pixel, from zero where the reveal starts to one where it
+    /// ends, and the width of the soft front normalized against the span
+    /// the soft front is measured against. A ramp measures its softness
+    /// against the canvas along its travel, and a picture matte against
+    /// the longer side of the canvas, exactly as a luma wipe measures its
+    /// soft edge.
+    fn value_plane(&self, width: u32, height: u32) -> (Vec<f64>, f64) {
+        let pixels = (width as usize) * (height as usize);
+        match self {
+            TrackMatte::Ramp {
+                direction,
+                softness_px,
+            } => {
+                let span = if direction.is_horizontal() { width } else { height };
+                let travel = if span > 0 { span as f64 } else { 1.0 };
+                let soft = *softness_px as f64 / travel;
+                let mut values = Vec::with_capacity(pixels);
+                for y in 0..height {
+                    for x in 0..width {
+                        let distance = direction.edge_distance(x, y, width, height);
+                        values.push(if span > 1 {
+                            distance as f64 / (span - 1) as f64
+                        } else {
+                            0.0
+                        });
+                    }
+                }
+                (values, soft)
+            }
+            TrackMatte::Pattern {
+                picture,
+                softness_px,
+            } => {
+                let sampled = if picture.width() == width && picture.height() == height {
+                    picture.clone()
+                } else {
+                    picture.resize_nearest(width, height)
+                };
+                let longer = width.max(height);
+                let travel = if longer > 0 { longer as f64 } else { 1.0 };
+                let soft = *softness_px as f64 / travel;
+                let mut values = Vec::with_capacity(pixels);
+                for y in 0..height {
+                    for x in 0..width {
+                        let pixel = sampled.pixel(x, y).unwrap_or([0; 4]);
+                        values.push(luma_of(pixel) as f64 / FULL_SCALE as f64);
+                    }
+                }
+                (values, soft)
+            }
+        }
+    }
+}
+
 /// The kind of change of scene a program can hold.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransitionKind {
@@ -650,6 +755,17 @@ pub enum TransitionKind {
         /// how far the picture dips; an opaque color dips all the way.
         color: Color,
     },
+    /// The two scenes dissolve into each other under a zoom: both scenes
+    /// are sampled through a zoom that reaches its peak at the middle of
+    /// the change and stands at one at both ends, so the morph is exact at
+    /// its ends whatever the peak.
+    Morph {
+        /// The zoom the morph reaches at the middle of the change, on the
+        /// one-to-many scale. One holds the scenes still; a larger number
+        /// zooms in at the middle of the dissolve, and a number between
+        /// zero and one zooms out.
+        peak_zoom: f64,
+    },
     /// A clip is played over the change of scene.
     Stinger {
         /// The stinger carried by the change.
@@ -667,12 +783,112 @@ impl TransitionKind {
             TransitionKind::Slide { .. } => "slide",
             TransitionKind::LumaWipe { .. } => "luma_wipe",
             TransitionKind::FadeToColor { .. } => "fade_to_color",
+            TransitionKind::Morph { .. } => "morph",
             TransitionKind::Stinger { .. } => "stinger",
+        }
+    }
+
+    /// The kind a stored name names, if it names one. A name carries the
+    /// defaults the program gives the parameters a name alone cannot
+    /// carry: the swipe and the slide travel to the right with a hard
+    /// edge, the luma wipe follows a ramp to the right with a hard edge,
+    /// the fade into a color dips into black, the dips into black and
+    /// white dip into black and white, and the morph dissolves under the
+    /// zoom [`MORPH_DEFAULT_PEAK_ZOOM`] stands at. The stinger carries a
+    /// clip and so is not named by a name alone.
+    pub fn parse(name: &str) -> Option<TransitionKind> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "cut" => TransitionKind::Cut,
+            "cross_fade" | "crossfade" | "fade" | "dissolve" => TransitionKind::CrossFade,
+            "swipe" | "wipe" => TransitionKind::Swipe {
+                direction: Direction::Right,
+                softness_px: 0,
+            },
+            "slide" => TransitionKind::Slide {
+                direction: Direction::Right,
+            },
+            "luma_wipe" | "lumawipe" => TransitionKind::LumaWipe {
+                matte: LumaMatte::Ramp(Direction::Right),
+                softness_px: 0,
+            },
+            "fade_to_color" | "fade-to-color" | "fadetocolor" => TransitionKind::FadeToColor {
+                color: Color::from_rgb8(0, 0, 0),
+            },
+            "dip_to_black" | "dip-to-black" | "dipblack" => TransitionKind::FadeToColor {
+                color: Color::from_rgb8(0, 0, 0),
+            },
+            "dip_to_white" | "dip-to-white" | "dipwhite" => TransitionKind::FadeToColor {
+                color: Color::from_rgb8(255, 255, 255),
+            },
+            "morph" | "cross_dissolve" | "crossdissolve" | "morph_dissolve" => {
+                TransitionKind::Morph {
+                    peak_zoom: MORPH_DEFAULT_PEAK_ZOOM,
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// The zoom the morph dissolve reaches at the middle of the change when
+/// the program does not give it one: the scenes are sampled one quarter
+/// larger at the middle of the dissolve.
+pub const MORPH_DEFAULT_PEAK_ZOOM: f64 = 1.25;
+
+/// The pace the progress of a change follows. Every easing stands at zero
+/// at the first moment and at one at the last: the easing moves the pace
+/// of the change between its ends, never the ends themselves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Easing {
+    /// The progress moves at a constant rate.
+    #[default]
+    Linear,
+    /// The progress starts slowly and accelerates into the end.
+    EaseIn,
+    /// The progress starts fast and decelerates into the end.
+    EaseOut,
+    /// The progress eases into and out of the change.
+    EaseInOut,
+}
+
+impl Easing {
+    /// The name the program stores the easing under.
+    pub fn name(self) -> &'static str {
+        match self {
+            Easing::Linear => "linear",
+            Easing::EaseIn => "ease_in",
+            Easing::EaseOut => "ease_out",
+            Easing::EaseInOut => "ease_in_out",
+        }
+    }
+
+    /// The easing a stored name names, if it names one.
+    pub fn parse(name: &str) -> Option<Easing> {
+        Some(match name {
+            "linear" => Easing::Linear,
+            "ease_in" => Easing::EaseIn,
+            "ease_out" => Easing::EaseOut,
+            "ease_in_out" => Easing::EaseInOut,
+            _ => return None,
+        })
+    }
+
+    /// The progress the easing makes of the raw progress, which runs from
+    /// zero to one. A moment before the start stands at zero and a moment
+    /// after the end stands at one.
+    pub fn apply(self, progress: f64) -> f64 {
+        let t = progress.clamp(0.0, 1.0);
+        match self {
+            Easing::Linear => t,
+            Easing::EaseIn => t * t,
+            Easing::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
+            Easing::EaseInOut => t * t * (3.0 - 2.0 * t),
         }
     }
 }
 
-/// A change of scene: its kind and how long it takes.
+/// A change of scene: its kind, how long it takes, and the pace its
+/// progress follows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Transition {
     /// The kind of change.
@@ -680,12 +896,27 @@ pub struct Transition {
     /// How long the change takes, in milliseconds. A cut takes no time
     /// whatever this field holds, and a stinger lasts as long as its clip.
     pub duration_ms: u64,
+    /// The pace the progress of the change follows.
+    pub easing: Easing,
 }
 
 impl Transition {
-    /// A change of scene of the given kind and length.
+    /// A change of scene of the given kind and length, at a constant pace.
     pub fn new(kind: TransitionKind, duration_ms: u64) -> Transition {
-        Transition { kind, duration_ms }
+        Transition {
+            kind,
+            duration_ms,
+            easing: Easing::Linear,
+        }
+    }
+
+    /// A change of scene of the given kind, length and easing.
+    pub fn with_easing(kind: TransitionKind, duration_ms: u64, easing: Easing) -> Transition {
+        Transition {
+            kind,
+            duration_ms,
+            easing,
+        }
     }
 
     /// How long the change takes, in milliseconds. A cut takes no time; a
@@ -723,6 +954,13 @@ impl SceneChange {
                 to.height()
             ));
         }
+        if let TransitionKind::Morph { peak_zoom } = &transition.kind {
+            if !peak_zoom.is_finite() || *peak_zoom <= 0.0 {
+                return Err(format!(
+                    "the morph dissolves under a zoom of {peak_zoom}, which is not a zoom"
+                ));
+            }
+        }
         Ok(SceneChange {
             from,
             to,
@@ -736,14 +974,17 @@ impl SceneChange {
     }
 
     /// The progress of the change at the given moment, on the zero-to-one
-    /// scale. A moment before the start stands at zero and a moment after
-    /// the end stands at one. A change that carries no time stands at one.
+    /// scale, after the easing of the change. A moment before the start
+    /// stands at zero and a moment after the end stands at one. A change
+    /// that carries no time stands at one.
     pub fn progress(&self, elapsed_ms: u64) -> f64 {
         let duration = self.duration_ms();
         if duration == 0 {
             return 1.0;
         }
-        (elapsed_ms as f64 / duration as f64).clamp(0.0, 1.0)
+        self.transition
+            .easing
+            .apply((elapsed_ms as f64 / duration as f64).clamp(0.0, 1.0))
     }
 
     /// True when the change has run its course.
@@ -782,6 +1023,9 @@ impl SceneChange {
             }
             TransitionKind::FadeToColor { color } => {
                 render_fade_to_color(&self.from, &self.to, t, *color)
+            }
+            TransitionKind::Morph { peak_zoom } => {
+                render_morph(&self.from, &self.to, t, *peak_zoom)
             }
             TransitionKind::Stinger { stinger } => {
                 render_stinger(&self.from, &self.to, stinger, elapsed_ms)
@@ -842,6 +1086,48 @@ fn render_cross_fade(from: &Picture, to: &Picture, t: f64) -> Picture {
                     to.samples[at + channel],
                     t,
                 ));
+            }
+        }
+    }
+    Picture {
+        width,
+        height,
+        samples: out,
+    }
+}
+
+/// One pixel of a picture sampled at a fractional position, one step at a
+/// time: the sample nearest the position is taken, and a position outside
+/// the picture holds the edge pixel nearest it.
+fn sample_nearest(picture: &Picture, x: f64, y: f64) -> [u16; 4] {
+    let sx = x.round().clamp(0.0, (picture.width() - 1) as f64) as u32;
+    let sy = y.round().clamp(0.0, (picture.height() - 1) as f64) as u32;
+    picture.pixel(sx, sy).unwrap_or([0; 4])
+}
+
+/// The morph dissolve: both scenes are sampled through a zoom that reaches
+/// its peak at the middle of the change and stands at one at both ends, and
+/// the two samples are mixed into each other. At the first moment the zoom
+/// stands at one and the mix keeps the first scene whole; at the last
+/// moment it keeps the second, whatever the peak.
+fn render_morph(from: &Picture, to: &Picture, t: f64, peak_zoom: f64) -> Picture {
+    let width = from.width();
+    let height = from.height();
+    // The zoom peaks at the middle of the change and stands at one at both
+    // ends, so the morph is exact at its ends whatever the peak.
+    let zoom = 1.0 + (peak_zoom - 1.0) * (std::f64::consts::PI * t).sin();
+    let center_x = (width as f64 - 1.0) / 2.0;
+    let center_y = (height as f64 - 1.0) / 2.0;
+    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for y in 0..height {
+        for x in 0..width {
+            // The canvas pixel maps back through the zoom to the scenes.
+            let source_x = center_x + (x as f64 - center_x) / zoom;
+            let source_y = center_y + (y as f64 - center_y) / zoom;
+            let first = sample_nearest(from, source_x, source_y);
+            let second = sample_nearest(to, source_x, source_y);
+            for channel in 0..4 {
+                out.push(mix16(first[channel], second[channel], t));
             }
         }
     }
@@ -1103,8 +1389,9 @@ fn render_fade_to_color(from: &Picture, to: &Picture, t: f64, color: Color) -> P
 /// The stinger: the clip is played over the change, and the scene under the
 /// clip changes from the first scene to the second at the transition point.
 /// The clip is composited by its own alpha under the coverage of its
-/// envelope, so the first and the last moment of the change show the scene
-/// alone whenever the envelope opens and closes inside the change.
+/// envelope, gated by the track matte it is revealed through when the
+/// change carries one, so the first and the last moment of the change show
+/// the scene alone whenever the envelope opens and closes inside the change.
 fn render_stinger(
     from: &Picture,
     to: &Picture,
@@ -1120,6 +1407,13 @@ fn render_stinger(
     if coverage <= 0.0 {
         return canvas;
     }
+    // The map of the track matte over the canvas, when the change carries
+    // one: the clip is shown where the matte has been passed, and the front
+    // of the reveal travels with the coverage of the clip's own envelope.
+    let matte_plane = stinger
+        .matte
+        .as_ref()
+        .map(|matte| matte.value_plane(canvas.width(), canvas.height()));
     let clip = &stinger.media.frames()[stinger.media.frame_index_at(elapsed_ms)];
     let canvas_width = canvas.width() as i64;
     let canvas_height = canvas.height() as i64;
@@ -1139,7 +1433,26 @@ fn render_stinger(
                 .pixel(canvas_x as u32, canvas_y as u32)
                 .unwrap_or([0; 4]);
             let clip_pixel = clip.pixel(x as u32, y as u32).unwrap_or([0; 4]);
-            let mixed = composite_over(scene, clip_pixel, coverage);
+            let gate = match &matte_plane {
+                None => 1.0,
+                Some((values, soft)) => {
+                    let value = values[(canvas_y as usize) * (canvas.width() as usize)
+                        + (canvas_x as usize)];
+                    let threshold = coverage * (1.0 + *soft) - 0.5 * *soft;
+                    if *soft <= 0.0 {
+                        if coverage >= 1.0 {
+                            1.0
+                        } else if value < threshold {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        ((threshold - value) / *soft + 0.5).clamp(0.0, 1.0)
+                    }
+                }
+            };
+            let mixed = composite_over(scene, clip_pixel, coverage * gate);
             let _ = canvas.put_pixel(canvas_x as u32, canvas_y as u32, mixed);
         }
     }

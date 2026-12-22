@@ -7,8 +7,9 @@
 mod scene_transitions;
 
 use scene_transitions::{
-    AudioPlan, AudioShape, Color, Direction, FULL_SCALE, LumaMatte, Picture, PresetLibrary,
-    SceneChange, StingerClip, StingerSettings, Transition, TransitionKind,
+    AudioPlan, AudioShape, Color, Direction, Easing, FULL_SCALE, LumaMatte, MORPH_DEFAULT_PEAK_ZOOM,
+    Picture, PresetLibrary, SceneChange, StingerClip, StingerSettings, TrackMatte, Transition,
+    TransitionKind,
 };
 
 // ---------------------------------------------------------------------------
@@ -958,4 +959,319 @@ fn the_module_refuses_scenes_it_cannot_blend() {
     // A preset is named.
     let mut library = PresetLibrary::new();
     assert!(library.define("", Transition::new(TransitionKind::Cut, 0)).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// The names, the pace and the extra kinds of the program
+// ---------------------------------------------------------------------------
+
+/// Every name the program stores a kind under names it, and every alias
+/// the program answers to names it; a name that names no kind is refused.
+/// The stinger names nothing, because a stinger carries a clip and a name
+/// does not hold one.
+#[test]
+fn the_stored_names_of_kinds_round_trip() {
+    assert_eq!(TransitionKind::parse("cut"), Some(TransitionKind::Cut));
+    assert_eq!(
+        TransitionKind::parse("cross_fade"),
+        Some(TransitionKind::CrossFade)
+    );
+    assert_eq!(TransitionKind::parse("fade"), Some(TransitionKind::CrossFade));
+    assert_eq!(
+        TransitionKind::parse("dissolve"),
+        Some(TransitionKind::CrossFade)
+    );
+    assert_eq!(
+        TransitionKind::parse("swipe"),
+        Some(TransitionKind::Swipe {
+            direction: Direction::Right,
+            softness_px: 0
+        })
+    );
+    assert_eq!(
+        TransitionKind::parse("slide"),
+        Some(TransitionKind::Slide {
+            direction: Direction::Right
+        })
+    );
+    assert_eq!(
+        TransitionKind::parse("luma_wipe"),
+        Some(TransitionKind::LumaWipe {
+            matte: LumaMatte::Ramp(Direction::Right),
+            softness_px: 0
+        })
+    );
+    assert_eq!(
+        TransitionKind::parse("fade_to_color"),
+        Some(TransitionKind::FadeToColor {
+            color: Color::from_rgb8(0, 0, 0)
+        })
+    );
+    assert_eq!(
+        TransitionKind::parse("morph"),
+        Some(TransitionKind::Morph {
+            peak_zoom: MORPH_DEFAULT_PEAK_ZOOM
+        })
+    );
+    assert_eq!(
+        TransitionKind::parse("cross_dissolve"),
+        Some(TransitionKind::Morph {
+            peak_zoom: MORPH_DEFAULT_PEAK_ZOOM
+        })
+    );
+    assert_eq!(
+        TransitionKind::parse("stinger"),
+        None,
+        "a stinger carries a clip, which a name does not hold"
+    );
+    assert_eq!(TransitionKind::parse("dip to black"), None);
+    assert_eq!(TransitionKind::parse(""), None);
+
+    // Every kind the program holds answers its own name.
+    let held = [
+        TransitionKind::Cut,
+        TransitionKind::CrossFade,
+        TransitionKind::Swipe {
+            direction: Direction::Right,
+            softness_px: 0,
+        },
+        TransitionKind::Slide {
+            direction: Direction::Right,
+        },
+        TransitionKind::LumaWipe {
+            matte: LumaMatte::Ramp(Direction::Right),
+            softness_px: 0,
+        },
+        TransitionKind::FadeToColor {
+            color: Color::from_rgb8(0, 0, 0),
+        },
+        TransitionKind::Morph {
+            peak_zoom: MORPH_DEFAULT_PEAK_ZOOM,
+        },
+    ];
+    for kind in held {
+        assert_eq!(TransitionKind::parse(kind.name()), Some(kind));
+    }
+}
+
+/// Every easing name names an easing, and every easing stands at its ends:
+/// the easing moves the pace of the change between its ends, never the ends
+/// themselves. Each pace moves forwards and never backwards.
+#[test]
+fn the_easings_move_the_pace_and_never_the_ends() {
+    let easings = [
+        Easing::Linear,
+        Easing::EaseIn,
+        Easing::EaseOut,
+        Easing::EaseInOut,
+    ];
+    for easing in easings {
+        assert_eq!(Easing::parse(easing.name()), Some(easing));
+        assert_eq!(easing.apply(0.0), 0.0, "{} stands at zero", easing.name());
+        assert_eq!(easing.apply(1.0), 1.0, "{} stands at one", easing.name());
+        assert_eq!(
+            easing.apply(-0.5),
+            0.0,
+            "{} holds zero before the start",
+            easing.name()
+        );
+        assert_eq!(
+            easing.apply(1.5),
+            1.0,
+            "{} holds one after the end",
+            easing.name()
+        );
+        let mut previous = 0.0;
+        for index in 1..=100u32 {
+            let next = easing.apply(index as f64 / 100.0);
+            assert!(
+                next >= previous,
+                "{} never moves backwards",
+                easing.name()
+            );
+            previous = next;
+        }
+    }
+    assert_eq!(Easing::parse("ease-in"), None);
+    assert_eq!(Easing::parse("smooth"), None);
+
+    // The pace of each curve: the accelerating one lags at the middle, the
+    // decelerating one leads at it, and the in-and-out one stands on it.
+    assert!(Easing::EaseIn.apply(0.5) < 0.5);
+    assert!(Easing::EaseOut.apply(0.5) > 0.5);
+    assert_eq!(Easing::EaseInOut.apply(0.5), 0.5);
+
+    // The in-and-out curve is symmetric about the middle of the change, and
+    // the accelerating curve mirrors the decelerating one.
+    for index in 1..100u32 {
+        let t = index as f64 / 100.0;
+        assert!(
+            (Easing::EaseInOut.apply(t) + Easing::EaseInOut.apply(1.0 - t) - 1.0).abs() < 1e-9,
+            "the in-and-out curve mirrors itself about the middle"
+        );
+        assert!(
+            (Easing::EaseIn.apply(t) - (1.0 - Easing::EaseOut.apply(1.0 - t))).abs() < 1e-9,
+            "the accelerating curve mirrors the decelerating one"
+        );
+    }
+}
+
+/// The easing moves the progress of the change between its ends: the change
+/// with an easing stands at the same ends as the constant-pace one, and the
+/// middle of the change moves with the pace.
+#[test]
+fn the_easing_moves_the_progress_between_the_ends() {
+    let constant = change_of(TransitionKind::CrossFade, 1000);
+    let eased = SceneChange::new(
+        first_scene(),
+        second_scene(),
+        Transition::with_easing(TransitionKind::CrossFade, 1000, Easing::EaseIn),
+    )
+    .expect("the two scenes match");
+    assert_eq!(eased.duration_ms(), constant.duration_ms());
+    assert_eq!(eased.progress(0), constant.progress(0));
+    assert_eq!(eased.progress(1000), constant.progress(1000));
+    assert!(
+        eased.progress(500) < constant.progress(500),
+        "the accelerating change lags at the middle"
+    );
+
+    // The rendering follows the eased progress: at the middle of the
+    // accelerated change the first scene still carries the pixel, and the
+    // pixel sits between the two scenes.
+    let plain = pixel(&constant.render(500), 0, 0);
+    let slow = pixel(&eased.render(500), 0, 0);
+    let first = pixel(&first_scene(), 0, 0);
+    let second = pixel(&second_scene(), 0, 0);
+    assert_eq!(first[0], 1000);
+    assert_eq!(second[0], 60000);
+    assert_eq!(plain[0], 30500, "the constant pace meets at the middle");
+    assert_eq!(slow[0], 15750, "the accelerated pace lags behind");
+    assert!(slow[0] > first[0] && slow[0] < second[0]);
+}
+
+/// The morph dissolve stands exact at its ends whatever the peak it
+/// carries, and the middle of the change is sampled through the zoom the
+/// peak stands at. A zoom that is not a zoom is refused.
+#[test]
+fn the_morph_stands_exact_at_its_ends_and_peaks_at_the_middle() {
+    let gentle = change_of(
+        TransitionKind::Morph {
+            peak_zoom: MORPH_DEFAULT_PEAK_ZOOM,
+        },
+        1000,
+    );
+    assert_eq!(
+        gentle.render(0),
+        first_scene(),
+        "the first moment keeps the first scene"
+    );
+    assert_eq!(
+        gentle.render(1000),
+        second_scene(),
+        "the last moment keeps the second scene"
+    );
+    assert_eq!(gentle.duration_ms(), 1000);
+
+    // A steeper peak stands at the same ends, and the change refuses a
+    // zoom that is not a zoom.
+    let steep = change_of(TransitionKind::Morph { peak_zoom: 3.0 }, 1000);
+    assert_eq!(steep.render(0), first_scene());
+    assert_eq!(steep.render(1000), second_scene());
+    for peak in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(
+            SceneChange::new(
+                first_scene(),
+                second_scene(),
+                Transition::new(TransitionKind::Morph { peak_zoom: peak }, 1000)
+            )
+            .is_err(),
+            "a peak of {peak} is not a zoom"
+        );
+    }
+
+    // The zoom moves the sampling: at a quarter of the change the far edge
+    // of the steep morph samples nearer the centre than the flat one does.
+    let flat = pixel(&change_of(TransitionKind::Morph { peak_zoom: 1.0 }, 1000).render(250), 3, 0);
+    let zoomed = pixel(&steep.render(250), 3, 0);
+    assert_ne!(
+        flat[0], zoomed[0],
+        "the zoom moves the sample of the far edge"
+    );
+    // Both frames sit between the two scenes at the sampled pixel.
+    assert!(zoomed[0] > pixel(&first_scene(), 3, 0)[0]);
+    assert!(zoomed[0] < pixel(&second_scene(), 3, 0)[0]);
+}
+
+/// The stinger carries a track matte: the builder holds it on the settings,
+/// and the clip is revealed through the matte instead of standing whole
+/// over the change. The ramp shows the clip at the edge the travel starts
+/// at and holds it back at the far edge; a matte of light holds the clip
+/// back everywhere.
+#[test]
+fn the_stinger_carries_a_track_matte() {
+    let clip = StingerClip::new(
+        vec![Picture::solid(
+            4,
+            2,
+            Color::new(60000, 60000, 60000, FULL_SCALE),
+        )],
+        1000,
+    )
+    .expect("the clip is whole");
+    let plain = StingerSettings::new(clip.clone(), 500, 250, 250, AudioPlan::Hold)
+        .expect("the transition point stands inside the clip");
+    let ramped = plain
+        .clone()
+        .with_track_matte(TrackMatte::Ramp {
+            direction: Direction::Right,
+            softness_px: 0,
+        });
+    assert!(matches!(ramped.matte, Some(TrackMatte::Ramp { .. })));
+    let patterned = plain.clone().with_track_matte(TrackMatte::Pattern {
+        picture: Picture::solid(
+            4,
+            2,
+            Color::new(FULL_SCALE, FULL_SCALE, FULL_SCALE, FULL_SCALE),
+        ),
+        softness_px: 0,
+    });
+    assert!(matches!(patterned.matte, Some(TrackMatte::Pattern { .. })));
+
+    // At a quarter of the fade-in the clip stands at half coverage over the
+    // first scene. Without a matte the clip covers the whole canvas; under
+    // the ramp the far edge still shows the scene alone, and under the
+    // matte of light the whole canvas does.
+    let of = |settings: StingerSettings| {
+        SceneChange::new(
+            first_scene(),
+            second_scene(),
+            Transition::new(TransitionKind::Stinger { stinger: settings }, 0),
+        )
+        .expect("the two scenes match")
+        .render(125)
+    };
+    let covered = of(plain);
+    let ramp_gated = of(ramped);
+    let light_gated = of(patterned);
+    let scene = first_scene();
+    assert_ne!(
+        pixel(&covered, 3, 0),
+        pixel(&scene, 3, 0),
+        "the clip stands whole over the change without a matte"
+    );
+    assert_eq!(
+        pixel(&ramp_gated, 3, 0),
+        pixel(&scene, 3, 0),
+        "the ramp holds the clip back at the far edge"
+    );
+    assert_ne!(
+        pixel(&ramp_gated, 0, 0),
+        pixel(&scene, 0, 0),
+        "the ramp lets the clip through at the edge the travel starts at"
+    );
+    assert_eq!(
+        light_gated, scene,
+        "a matte of light holds the clip back everywhere"
+    );
 }

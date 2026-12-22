@@ -2882,7 +2882,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ("media_organizer", "Recording title and track metadata, or source folder batch", "{}"),
     (
         "scene_transitions",
-        "Scene transition (second, shape, duration_seconds)",
+        "Scene transition (source, second, output, style, direction, softness_px, color, easing, matte, shape, duration_seconds, stinger, stinger_point_ms, stinger_fade_in_ms, stinger_fade_out_ms, bitrate_kbps)",
         r#"{"shape":"equal_power"}"#,
     ),
     (
@@ -3412,7 +3412,20 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "video.transition_kind",
             "Default scene transition",
             "fade",
-            &["cut", "fade", "swipe", "luma_wipe"],
+            &[
+                "cut",
+                "cross_fade",
+                "fade",
+                "dissolve",
+                "swipe",
+                "wipe",
+                "slide",
+                "luma_wipe",
+                "fade_to_color",
+                "dip_to_black",
+                "dip_to_white",
+                "morph",
+            ],
         ),
         (
             "hotkeys.focus_behavior",
