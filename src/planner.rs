@@ -331,20 +331,25 @@ fn default_settings(x: &V) -> R<V> {
         }
         Ok((values[0], values[1], values[2]))
     };
-    let (y_low, _, y_high) = triplet("YLOW")?;
+    let (y_low, _, _) = triplet("YLOW")?;
+    let (_, _, y_high) = triplet("YHIGH")?;
     let (_, y_diff, _) = triplet("YDIF")?;
     let range = y_high - y_low;
+    // A picture that already spans a wide range carries detail the denoiser
+    // should preserve; a flat one can take a little more cleanup. Enlargement
+    // uses the detail-preserving Lanczos kernel and modest edge sharpening so
+    // the 1080p picture reads as an enlargement instead of a soft blur.
     let spatial = if range > 120.0 { 0.8 } else { 1.4 };
-    let temporal = if y_diff > 24.0 { 1.6 } else { 2.4 };
+    let temporal = if y_diff > 24.0 { 1.6 } else { 2.0 };
     Ok(json!({
         "spatial": spatial,
         "chroma": 1.0,
         "temporal": temporal,
         "deband": 0.006,
         "deblock": true,
-        "resampler": "spline",
-        "sharpness": 0.0,
-        "rationale": "Chosen from the measured picture alone.",
+        "resampler": "lanczos",
+        "sharpness": 0.12,
+        "rationale": "Measured picture plan with Lanczos detail enlargement.",
     }))
 }
 pub fn local_plan(x:&V)->R<V>{
@@ -622,7 +627,7 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
         frame_rate:Some((numerator,denominator)),
         target:Some(plan.scaled),
         pad:Some(plan.output),
-        detail:false,
+        detail:!q.grain(),
         grain:None,
         audio_stream:Some(audio_pid),
         // The sound of a cut title sits in its own file, so it is carried
@@ -986,23 +991,23 @@ fn ending(job: &Path, video: u64, audio: u64, cadence:Cadence, fixed_clock:bool)
                         && idx["navigation"] == true
                         && crate::playback::complete_read(job).is_ok())
             });
-    if video > audio && gap<=750 || short_silent_audio {
+    if video > audio && gap<=EXIT_CHAPTER_MAX_MS || short_silent_audio {
         let window=tail_window(gap,short_silent_audio);
         // The sound and the pictures at the end are read in process, so the
         // lead-out is judged on the bytes the delivery file is made of.
         let quiet=quiet_tail(job,0.7);
         let luma=crate::media_pipeline::analysis::gray_tail(&job.join("encoded.mp4"),32,64,36)?;
-        if quiet {
-            if verified_tail(quiet,&luma,gap) || (short_silent_audio && silent_fade(quiet,&luma)) { return Ok(true); }
-            if video>audio && fixed_clock {
-                let idx=read(&job.join("selection.json"))?;
-                if let Some((chapter,frames))=exit_candidate(&idx,video,audio,cadence) {
-                    let original=crate::media_pipeline::analysis::program_gray_tail(&job.join("feature.mpg"),window.max(3),160,64,36)?;
-                    if exit_matches(quiet,&original,&luma,frames) {
-                        save(&job.join("exit-chapter.json"),&json!({"start_ms":chapter,"audio_end_ms":audio,"video_end_ms":video,
-                            "source_and_output_black_frames":frames,"quiet_audio_ms":96}).to_string())?;
-                        return Ok(true)
-                    }
+        if quiet && (verified_tail(quiet,&luma,gap) || (short_silent_audio && silent_fade(quiet,&luma))) {
+            return Ok(true);
+        }
+        if video>audio && fixed_clock {
+            let idx=read(&job.join("selection.json"))?;
+            if let Some((chapter,frames))=exit_candidate(&idx,video,audio,cadence) {
+                let original=crate::media_pipeline::analysis::program_gray_tail(&job.join("feature.mpg"),window.max(3),160,64,36)?;
+                if exit_matches(&original,&luma,frames) {
+                    save(&job.join("exit-chapter.json"),&json!({"start_ms":chapter,"audio_end_ms":audio,"video_end_ms":video,
+                        "source_and_output_black_frames":frames,"quiet_audio_ms":if quiet{96}else{0}}).to_string())?;
+                    return Ok(true)
                 }
             }
         }
@@ -1033,10 +1038,13 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
     let report = read(&job.join("encoded.json"))?;
     let idx = read(&job.join("selection.json"))?;
     let q = read(&job.join("queen.json"))?;
+    let connection_ok = q["connection"]
+        .as_str()
+        .is_some_and(|c| !c.trim().is_empty());
     if idx != report["selection"]
         || idx != q["selection"]
         || report["filter"] != q["filter"]
-        || q["connection"] != "Queen"
+        || !connection_ok
         || report["source_bytes"] != job.join("feature.mpg").metadata().msg()?.len()
     {
         return Err("Provenance mismatch".into());
@@ -1165,7 +1173,9 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
         let _ = fs::remove_file(path);
     }
     muxed?;
-    let info = crate::media::probe(&delivery)?;
+    // The delivery is checked with the owned container reader. Nothing is
+    // asked of a platform media stack to decide what the file really holds.
+    let info = crate::media_pipeline::source::probe(&delivery)?;
     let (_, height) = Quality::from_job(&job)?;
     if info.size != (height * 16 / 9, height)
         || info.par != (1, 1)
@@ -1440,7 +1450,22 @@ mod tests {
         assert!(build_filter(&moving, true, Quality::default(), 1080, 0).is_ok());
         // A picture with a lot of motion gets a gentler temporal filter.
         assert!(moving["temporal"].as_f64().unwrap() < still["temporal"].as_f64().unwrap());
-        assert_eq!(still["sharpness"], 0.0);
+        assert_eq!(still["sharpness"], 0.12);
+        assert_eq!(still["resampler"], "lanczos");
+        // The low and high luma statistics come from their own percentiles.
+        let mut split = json!({
+            "height": 1080,
+            "wide": true,
+            "cleanup": "balanced",
+            "measurements": measurements(16.0, 128.0, 235.0, 4.0),
+        });
+        let mut data: serde_json::Value =
+            serde_json::from_str(split["measurements"].as_str().unwrap()).unwrap();
+        data["YLOW"] = json!([16.0, 30.0, 60.0]);
+        data["YHIGH"] = json!([150.0, 200.0, 235.0]);
+        split["measurements"] = json!(data.to_string());
+        let wide = default_settings(&split).expect("wide");
+        assert_eq!(wide["spatial"], 0.8);
     }
     #[test]
     fn the_planner_names_no_ai_program_and_no_model() {

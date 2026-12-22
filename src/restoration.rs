@@ -141,7 +141,7 @@ impl Quality {
         if self.grain() {
             Resampler::Bicubic
         } else {
-            Resampler::Spline
+            Resampler::Lanczos
         }
     }
     /// The encoder the pipeline uses.

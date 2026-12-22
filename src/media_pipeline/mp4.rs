@@ -11,7 +11,7 @@
 //! Nero `chpl` box that players understand.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use super::h264::{strip_non_playback_sei, verify_avcc_sample_clean};
@@ -496,9 +496,13 @@ impl Mp4Writer {
             let _ = std::fs::remove_file(scratch);
         }
 
-        let written =
-            std::fs::read(&self.target).map_err(|e| format!("Cannot read the finished file: {e}"))?;
-        verify_clean_metadata(&written)?;
+        // A movie's metadata is its file type and movie header. The media
+        // data box is picture and sound, where any four-byte sequence can
+        // occur by chance, so the header is proved and the payload is not
+        // mistaken for metadata.
+        let mut header = ftyp;
+        header.extend_from_slice(&moov);
+        verify_clean_metadata(&header)?;
         Ok(())
     }
 
@@ -1382,10 +1386,62 @@ fn find_child_box<'a>(body: &'a [u8], offset: usize, fourcc: &[u8; 4]) -> Option
         .map(|(_, (start, end))| &rest[start..end])
 }
 
+/// Read one top-level box without loading the rest of the file.
+///
+/// The movie header carries the track tables, so a feature-length payload
+/// never has to be read into memory just to inspect what the file holds.
+fn top_level_box(path: &Path, wanted: &[u8; 4]) -> R<Vec<u8>> {
+    let mut file = File::open(path).map_err(|e| format!("Cannot read the source: {e}"))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("Cannot read the source: {e}"))?
+        .len();
+    let mut position = 0u64;
+    while position.saturating_add(8) <= len {
+        file.seek(SeekFrom::Start(position))
+            .map_err(|e| format!("Cannot read the source: {e}"))?;
+        let mut header = [0u8; 16];
+        file.read_exact(&mut header[..8])
+            .map_err(|e| format!("Cannot read the source: {e}"))?;
+        let mut size = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let code = [header[4], header[5], header[6], header[7]];
+        let mut header_len = 8u64;
+        if size == 1 {
+            file.read_exact(&mut header[8..16])
+                .map_err(|e| format!("Cannot read the source: {e}"))?;
+            size = u64::from_be_bytes([
+                header[8], header[9], header[10], header[11], header[12], header[13],
+                header[14], header[15],
+            ]);
+            header_len = 16;
+        } else if size == 0 {
+            size = len - position;
+        }
+        let Some(end) = position.checked_add(size) else {
+            break;
+        };
+        if size < header_len || end > len {
+            break;
+        }
+        if &code == wanted {
+            let body = usize::try_from(size - header_len)
+                .map_err(|_| "The MP4 header is too large to read".to_string())?;
+            let mut data = vec![0u8; body];
+            file.read_exact(&mut data)
+                .map_err(|e| format!("Cannot read the source: {e}"))?;
+            return Ok(data);
+        }
+        position = end;
+    }
+    Err("Not an MP4 file".into())
+}
+
 /// Read the track tables of an existing MP4 file.
 pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
-    let data = std::fs::read(path).map_err(|e| format!("Cannot read the source: {e}"))?;
-    let moov = find_box(&data, b"moov").ok_or_else(|| "Not an MP4 file".to_string())?;
+    let moov_data = top_level_box(path, b"moov")?;
+    let moov = moov_data.as_slice();
     let movie_clock = find_box(moov, b"mvhd").and_then(|header| {
         let at = if *header.first()? == 1 { 20 } else { 12 };
         Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?))

@@ -161,6 +161,9 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
         &request.chapters,
     )?;
     writer.set_video_config(video.avcc_record.clone());
+    if video.timescale != 0 && video.sample_delta != 0 {
+        writer.set_picture_rate(video.timescale, video.sample_delta)?;
+    }
 
     // A sound track already inside the encoded file keeps its place at the
     // front, so a stereo track stays the track a player picks first. A file
@@ -194,7 +197,7 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
         let sample = mp4::read_sample(&mut file, video, index)?;
         let keyframe = video.sync_samples.is_empty()
             || video.sync_samples.contains(&((index + 1) as u32));
-        writer.write_video_sample(&sample, keyframe)?;
+        writer.write_video_sample_at(&sample, keyframe, video.composition_offset_frames(index))?;
     }
     // A title whose clock changes while it runs is written with the times
     // the disc was recorded at, so it plays at the right speed.
@@ -433,6 +436,17 @@ mod tests {
         assert!(tracks[0].is_video());
         assert!(tracks[1].is_ac3 || !tracks[1].is_video());
         assert!(tracks[2].is_ac3);
+        let probed = crate::media_pipeline::source::probe(&output).expect("owned playback probe");
+        assert_eq!(probed.video, crate::media_pipeline::source::VIDEO_H264);
+        assert_eq!(
+            probed.audio,
+            if tracks[1].is_ac3 {
+                crate::media_pipeline::source::AUDIO_AC3
+            } else {
+                crate::media_pipeline::source::AUDIO_AAC
+            }
+        );
+        assert_eq!(probed.size, tracks.iter().find(|t| t.is_video()).map(|t| (t.width, t.height)).unwrap());
         assert_eq!(tracks[2].sizes.len(), 3);
         // The AC-3 frames arrive in the file exactly as they left the disc.
         let mut file = std::fs::File::open(&output).expect("open");
@@ -521,6 +535,9 @@ mod tests {
         assert_eq!(tracks.len(), 2);
         assert!(tracks[0].is_video());
         assert!(tracks[1].is_ac3);
+        let probed = crate::media_pipeline::source::probe(&output).expect("owned playback probe");
+        assert_eq!(probed.video, crate::media_pipeline::source::VIDEO_H264);
+        assert_eq!(probed.audio, crate::media_pipeline::source::AUDIO_AC3);
         let mut file = std::fs::File::open(&output).expect("open");
         for index in 0..tracks[1].sizes.len() {
             let sample = mp4::read_sample(&mut file, &tracks[1], index).expect("sample");

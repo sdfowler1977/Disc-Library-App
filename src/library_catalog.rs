@@ -1608,7 +1608,7 @@ pub fn operation(input: &Value, config: &Config) -> R<Value> {
             .to_ascii_lowercase(),
     };
     let allowed: &[&str] = match action.as_str() {
-        "scan" => &["action", "root", "directory"],
+        "scan" => &["action", "root", "directory", "digest"],
         "report" | "recover" | "status" => &["action", "directory"],
         "save" => &["action", "source", "destination", "file_name", "directory"],
         other => return Err(format!("The catalog operation has no {other} action.")),
@@ -1638,7 +1638,11 @@ fn scan(input: &Value, config: &Config) -> R<Value> {
     let mut catalog = Catalog::open(&dir)?;
     let report = catalog.scan(&root, &config.scan)?;
     let mut digests = 0;
-    if config.digest_content {
+    let digest_content = input
+        .get("digest")
+        .and_then(Value::as_bool)
+        .unwrap_or(config.digest_content);
+    if digest_content {
         digests = catalog.digest_missing()?;
     }
     catalog.persist()?;

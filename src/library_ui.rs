@@ -374,9 +374,13 @@ impl App {
                         if dest_empty {
                             self.lib.disc["library-dest"] = root_str.clone().into();
                         }
+                        // The interface refresh catalogs names, sizes and fingerprints only.
+                        // Hashing every byte of a large network library on the window
+                        // thread froze the app for the whole transfer.
                         self.library_operation(serde_json::json!({
                             "action": "scan",
                             "root": root_str,
+                            "digest": false,
                         }))?;
                         let catalog = &self.lib.library_json["catalog"];
                         let missing = catalog["missing"].as_u64().unwrap_or(0);

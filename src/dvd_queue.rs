@@ -94,6 +94,44 @@ fn timing_retry(error: &str) -> bool {
     error.starts_with("Title duration mismatch,") || error == "Frame cadence changed"
         || error.starts_with("Picture count mismatch:")
 }
+/// Clear an unusable cached encode so the retry renders from the source.
+///
+/// A legacy or interrupted render may leave an output that cannot be
+/// rechecked. Removing its receipts, output and scratch parts makes the next
+/// pass take the ordinary fresh-render path instead of trusting stale state.
+fn clear_recheck_cache(job: &Path) -> R<()> {
+    for name in [
+        "encoded.json",
+        "audio-check.json",
+        "audio-check.txt",
+        "audio-check.log",
+        "encoded.mp4",
+        "original.ac3",
+        "convert.txt",
+    ] {
+        match fs::remove_file(job.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cannot clear the stale encode: {e}")),
+        }
+    }
+    if let Ok(entries) = fs::read_dir(job) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("encoded.mp4.part.")
+            {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("Cannot clear the stale encode: {e}")),
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 include!("automatic.rs");
 #[cfg(test)]
@@ -504,7 +542,7 @@ impl Job {
                     if recheck && !crate::planner::damaged_source(job) {
                         crate::reliability::step(self,"cached_encode_retry",&error);
                         // A stale or incomplete cache may never skip the fresh render.
-                        fs::remove_file(job.join("convert.txt")).msg()?;
+                        clear_recheck_cache(job)?;
                     } else if !timing && timing_retry(&error) && !crate::planner::damaged_source(job) {
                         crate::reliability::step(self,"timing_retry",&error);
                         timing = true;
