@@ -1,0 +1,638 @@
+//! The playback tags and every tag form this operation writes.
+//!
+//! One [`TrackTags`] record feeds all three writers: an ID3v2.4 tag for MP3,
+//! a Vorbis comment block for FLAC and Ogg, and the MP4 item list for M4A.
+//! An absent tag writes nothing in any container, so an untagged output is
+//! byte-identical to the same audio written without tags. The parse side
+//! reads the tags back out of an input file so a split can carry them over.
+
+use serde::{Deserialize, Serialize};
+
+/// The playback metadata of one track. These are the only facts the tag
+/// writers carry: nothing here records how a file was made, so an output can
+/// be handed to someone else as it is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackTags {
+    /// The title of the track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The artist of the track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    /// The artist credited on the album.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
+    /// The album the track belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    /// The position of the track on its album.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_number: Option<u16>,
+    /// How many tracks the album holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_total: Option<u16>,
+    /// The disc the track sits on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc_number: Option<u16>,
+    /// How many discs the album holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc_total: Option<u16>,
+    /// The year the track was released.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u16>,
+    /// The genre of the track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    /// A short comment about the track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+impl TrackTags {
+    /// True when no field carries a value; the writers then write no tag at
+    /// all and the audio bytes are untouched.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The Vorbis comment fields this record carries, in the order the FLAC
+    /// and Ogg writers emit them. An absent or empty tag writes no field.
+    pub fn vorbis_comments(&self) -> Vec<(String, String)> {
+        let mut fields: Vec<(String, String)> = Vec::new();
+        let push = |fields: &mut Vec<(String, String)>, key: &str, value: Option<&str>| {
+            if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
+                fields.push((key.to_owned(), value.to_owned()));
+            }
+        };
+        push(&mut fields, "TITLE", self.title.as_deref());
+        push(&mut fields, "ARTIST", self.artist.as_deref());
+        push(&mut fields, "ALBUMARTIST", self.album_artist.as_deref());
+        push(&mut fields, "ALBUM", self.album.as_deref());
+        if let Some(number) = self.track_number {
+            fields.push(("TRACKNUMBER".to_owned(), number.to_string()));
+        }
+        if let Some(total) = self.track_total {
+            fields.push(("TRACKTOTAL".to_owned(), total.to_string()));
+        }
+        if let Some(number) = self.disc_number {
+            fields.push(("DISCNUMBER".to_owned(), number.to_string()));
+        }
+        if let Some(total) = self.disc_total {
+            fields.push(("DISCTOTAL".to_owned(), total.to_string()));
+        }
+        if let Some(year) = self.year {
+            fields.push(("DATE".to_owned(), format!("{year:04}")));
+        }
+        push(&mut fields, "GENRE", self.genre.as_deref());
+        push(&mut fields, "COMMENT", self.comment.as_deref());
+        fields
+    }
+
+    /// Fold the tags read from an input file into this record; a field the
+    /// record already carries keeps its value, so an explicit request wins.
+    pub fn overlay(&mut self, source: &TrackTags) {
+        let take = |slot: &mut Option<String>, value: &Option<String>| {
+            if slot.is_none() {
+                *slot = value.clone();
+            }
+        };
+        take(&mut self.title, &source.title);
+        take(&mut self.artist, &source.artist);
+        take(&mut self.album_artist, &source.album_artist);
+        take(&mut self.album, &source.album);
+        take(&mut self.genre, &source.genre);
+        take(&mut self.comment, &source.comment);
+        let take_u16 = |slot: &mut Option<u16>, value: &Option<u16>| {
+            if slot.is_none() {
+                *slot = *value;
+            }
+        };
+        take_u16(&mut self.track_number, &source.track_number);
+        take_u16(&mut self.track_total, &source.track_total);
+        take_u16(&mut self.disc_number, &source.disc_number);
+        take_u16(&mut self.disc_total, &source.disc_total);
+        take_u16(&mut self.year, &source.year);
+    }
+}
+
+/// Write a synchsafe integer, the four-byte size encoding ID3 uses.
+fn synchsafe(value: u32) -> [u8; 4] {
+    [
+        ((value >> 21) & 0x7f) as u8,
+        ((value >> 14) & 0x7f) as u8,
+        ((value >> 7) & 0x7f) as u8,
+        (value & 0x7f) as u8,
+    ]
+}
+
+/// Read a synchsafe integer.
+fn read_synchsafe(bytes: &[u8]) -> u32 {
+    (((bytes[0] as u32) & 0x7f) << 21)
+        | (((bytes[1] as u32) & 0x7f) << 14)
+        | (((bytes[2] as u32) & 0x7f) << 7)
+        | ((bytes[3] as u32) & 0x7f)
+}
+
+/// Apply the unsynchronisation scheme: every null after a full byte gains an
+/// extra null so the pair cannot be mistaken for an MPEG sync pattern.
+fn unsynchronise_encode(frames: &[u8]) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(frames.len() + 1);
+    let mut changed = false;
+    let mut index = 0usize;
+    while index < frames.len() {
+        out.push(frames[index]);
+        if frames[index] == 0xff && index + 1 < frames.len() && frames[index + 1] == 0x00 {
+            out.push(0x00);
+            changed = true;
+        }
+        index += 1;
+    }
+    (out, changed)
+}
+
+/// Undo the unsynchronisation scheme: every escaped null after a full byte is
+/// dropped again.
+fn unsynchronise_decode(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == 0xff && index + 1 < bytes.len() && bytes[index + 1] == 0x00 {
+            out.push(0xff);
+            index += 2;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
+/// Append one frame: the identifier, the synchsafe payload size, the flags and
+/// the payload.
+fn push_frame(out: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(id);
+    out.extend_from_slice(&synchsafe(payload.len() as u32));
+    out.push(0x00);
+    out.push(0x00);
+    out.extend_from_slice(payload);
+}
+
+/// Append one text frame in UTF-8, skipping an absent or empty value.
+fn push_text_frame(out: &mut Vec<u8>, id: &[u8; 4], text: Option<&str>) {
+    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
+        return;
+    };
+    let mut payload = Vec::with_capacity(1 + text.len());
+    payload.push(0x01);
+    payload.extend_from_slice(text.as_bytes());
+    push_frame(out, id, &payload);
+}
+
+/// Prepend an ID3v2.4 tag to the MPEG frames of one MP3 output.
+///
+/// When the record carries no tag the frames are returned untouched, so a
+/// tags-off split is byte-identical to the untagged encode.
+pub fn prepend_id3v2(mpeg: Vec<u8>, tags: &TrackTags) -> Vec<u8> {
+    let mut frames: Vec<u8> = Vec::new();
+    push_text_frame(&mut frames, b"TIT2", tags.title.as_deref());
+    push_text_frame(&mut frames, b"TPE1", tags.artist.as_deref());
+    push_text_frame(&mut frames, b"TPE2", tags.album_artist.as_deref());
+    push_text_frame(&mut frames, b"TALB", tags.album.as_deref());
+    if let Some(number) = tags.track_number {
+        let mut value = number.to_string();
+        if let Some(total) = tags.track_total {
+            value.push('/');
+            value.push_str(&total.to_string());
+        }
+        push_text_frame(&mut frames, b"TRCK", Some(&value));
+    }
+    if let Some(number) = tags.disc_number {
+        let mut value = number.to_string();
+        if let Some(total) = tags.disc_total {
+            value.push('/');
+            value.push_str(&total.to_string());
+        }
+        push_text_frame(&mut frames, b"TPOS", Some(&value));
+    }
+    if let Some(year) = tags.year {
+        push_text_frame(&mut frames, b"TDRC", Some(&format!("{year:04}")));
+    }
+    push_text_frame(&mut frames, b"TCON", tags.genre.as_deref());
+    if let Some(comment) = tags.comment.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        let mut payload = Vec::with_capacity(5 + comment.len());
+        payload.push(0x01);
+        payload.extend_from_slice(b"eng");
+        payload.push(0x00);
+        payload.extend_from_slice(comment.as_bytes());
+        push_frame(&mut frames, b"COMM", &payload);
+    }
+    if frames.is_empty() {
+        return mpeg;
+    }
+    let (body, unsynchronised) = unsynchronise_encode(&frames);
+    let mut out = Vec::with_capacity(10 + body.len() + mpeg.len());
+    out.extend_from_slice(b"ID3");
+    out.push(0x04);
+    out.push(0x00);
+    out.push(if unsynchronised { 0x80 } else { 0x00 });
+    out.extend_from_slice(&synchsafe(body.len() as u32));
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&mpeg);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Reading tags back out of an input file
+// ---------------------------------------------------------------------------
+
+/// Read the ID3 tag at the head of an MP3 input, if one is there.
+pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
+    if bytes.len() < 10 || &bytes[0..3] != b"ID3" {
+        return None;
+    }
+    let major = bytes[3];
+    let flags = bytes[5];
+    let size = if major == 2 {
+        ((bytes[6] as u32 & 0x7f) << 14)
+            | ((bytes[7] as u32 & 0x7f) << 7)
+            | (bytes[8] as u32 & 0x7f)
+    } else {
+        read_synchsafe(&bytes[6..10])
+    } as usize;
+    if bytes.len() < 10 + size {
+        return None;
+    }
+    let mut body = &bytes[10..10 + size];
+    if flags & 0x40 != 0 {
+        // An extended header follows the tag header; skip past it.
+        if major == 2 {
+            body = &body.get(4..)?;
+        } else {
+            let ext = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+            if ext >= 4 {
+                body = body.get(ext..)?;
+            }
+        }
+    }
+    let unsynchronised;
+    let body = if flags & 0x80 != 0 {
+        unsynchronised = unsynchronise_decode(body);
+        &unsynchronised[..]
+    } else {
+        body
+    };
+    let mut tags = TrackTags::default();
+    let mut pos = 0usize;
+    while pos + (if major == 2 { 6 } else { 10 }) <= body.len() {
+        let (id_len, size_len) = if major == 2 { (3, 3) } else { (4, 4) };
+        let id = String::from_utf8_lossy(&body[pos..pos + id_len]).into_owned();
+        let frame_size = if major == 4 {
+            read_synchsafe(&body[pos + 4..pos + 8]) as usize
+        } else {
+            let mut value = 0usize;
+            for i in 0..size_len {
+                value = (value << 8) | usize::from(body[pos + 4 + i]);
+            }
+            value
+        };
+        let payload_start = pos + id_len + size_len + 2;
+        if payload_start > body.len() || payload_start + frame_size > body.len() {
+            break;
+        }
+        let payload = &body[payload_start..payload_start + frame_size];
+        let mapped = map_text_id(major, &id);
+        if let Some(key) = mapped {
+            if let Some(text) = decode_text_frame(&key, payload) {
+                apply_text_field(&mut tags, &key, &text);
+            }
+        }
+        pos = payload_start + frame_size;
+    }
+    Some(tags)
+}
+
+/// Map a frame identifier from any revision onto the identifier this module
+/// reads, or refuse an identifier it does not carry.
+fn map_text_id(major: u8, id: &str) -> Option<String> {
+    let normalized = if major == 2 {
+        match id {
+            "TT2" => "TIT2",
+            "TP1" => "TPE1",
+            "TP2" => "TPE2",
+            "TAL" => "TALB",
+            "TRK" => "TRCK",
+            "TPA" => "TPOS",
+            "TYE" => "TDRC",
+            "TCO" => "TCON",
+            "COM" => "COMM",
+            _ => return None,
+        }
+    } else {
+        id
+    };
+    match normalized {
+        "TIT2" | "TPE1" | "TPE2" | "TALB" | "TRCK" | "TPOS" | "TDRC" | "TYER" | "TCON"
+        | "COMM" => Some(normalized.to_owned()),
+        _ => None,
+    }
+}
+
+/// Decode one text frame payload under its declared encoding.
+fn decode_text_frame(id: &str, payload: &[u8]) -> Option<String> {
+    if payload.is_empty() {
+        return None;
+    }
+    let encoding = payload[0];
+    let mut body = &payload[1..];
+    if id == "COMM" && body.len() >= 4 {
+        body = &body[3..];
+        let wide = encoding == 0x02 || encoding == 0x03;
+        if wide {
+            if body.len() >= 2 && body[0] == 0 && body[1] == 0 {
+                body = &body[2..];
+            }
+        } else if body.first() == Some(&0) {
+            body = &body[1..];
+        }
+    }
+    let decoded = decode_encoding(encoding, body)?;
+    let first = decoded.split('\0').next().unwrap_or("").trim();
+    if first.is_empty() {
+        None
+    } else {
+        Some(first.to_owned())
+    }
+}
+
+/// Decode bytes under one of the four text encodings ID3 defines.
+fn decode_encoding(encoding: u8, bytes: &[u8]) -> Option<String> {
+    match encoding {
+        0x00 => {
+            let mut out = String::with_capacity(bytes.len());
+            for &byte in bytes {
+                out.push(byte as char);
+            }
+            Some(out)
+        }
+        0x01 => Some(String::from_utf8_lossy(bytes).into_owned()),
+        0x02 | 0x03 => {
+            let little_endian = encoding == 0x03;
+            let body = if bytes.len() >= 2
+                && ((bytes[0] == 0xff && bytes[1] == 0xfe)
+                    || (bytes[0] == 0xfe && bytes[1] == 0xff))
+            {
+                &bytes[2..]
+            } else {
+                bytes
+            };
+            let units: Vec<u16> = body
+                .chunks_exact(2)
+                .map(|pair| {
+                    if little_endian {
+                        u16::from_le_bytes([pair[0], pair[1]])
+                    } else {
+                        u16::from_be_bytes([pair[0], pair[1]])
+                    }
+                })
+                .collect();
+            Some(String::from_utf16_lossy(&units))
+        }
+        _ => None,
+    }
+}
+
+/// Store one decoded ID3 text field into the playback tags.
+fn apply_text_field(tags: &mut TrackTags, key: &str, value: &str) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    match key {
+        "TIT2" => tags.title = Some(value.to_owned()),
+        "TPE1" => tags.artist = Some(value.to_owned()),
+        "TPE2" => tags.album_artist = Some(value.to_owned()),
+        "TALB" => tags.album = Some(value.to_owned()),
+        "TRCK" => apply_position(tags, true, value),
+        "TPOS" => apply_position(tags, false, value),
+        "TDRC" | "TYER" => tags.year = extract_year(value),
+        "TCON" => tags.genre = Some(value.to_owned()),
+        _ => {}
+    }
+}
+
+/// Read a position field written as `number` or `number/total` into the track
+/// or the disc slot.
+fn apply_position(tags: &mut TrackTags, track: bool, value: &str) {
+    let (number, total) = match value.split_once('/') {
+        Some((n, t)) => (n.trim(), t.trim()),
+        None => (value.trim(), ""),
+    };
+    let number = number.parse::<u16>().ok();
+    let total = if total.is_empty() {
+        None
+    } else {
+        total.parse::<u16>().ok()
+    };
+    if track {
+        if number.is_some() || total.is_some() {
+            tags.track_number = number;
+            tags.track_total = total;
+        }
+    } else if number.is_some() || total.is_some() {
+        tags.disc_number = number;
+        tags.disc_total = total;
+    }
+}
+
+/// The first four-digit year a text carries, if any.
+pub fn extract_year(text: &str) -> Option<u16> {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while start + 4 <= bytes.len() {
+        if bytes[start..start + 4].iter().all(u8::is_ascii_digit) {
+            if let Ok(year) = text[start..start + 4].parse() {
+                return Some(year);
+            }
+        }
+        start += 1;
+    }
+    None
+}
+
+/// Read the Vorbis comment block of a FLAC input.
+pub fn parse_flac_tags(bytes: &[u8]) -> Option<TrackTags> {
+    if bytes.len() < 4 || &bytes[0..4] != b"fLaC" {
+        return None;
+    }
+    let mut pos = 4usize;
+    while pos + 4 <= bytes.len() {
+        let block_type = bytes[pos];
+        let last = block_type & 0x80 != 0;
+        let kind = block_type & 0x7f;
+        let length = ((bytes[pos + 1] as usize) << 16)
+            | ((bytes[pos + 2] as usize) << 8)
+            | bytes[pos + 3] as usize;
+        pos += 4;
+        if pos + length > bytes.len() {
+            return None;
+        }
+        if kind == 4 {
+            return parse_vorbis_comment(&bytes[pos..pos + length]);
+        }
+        if last {
+            break;
+        }
+        pos += length;
+    }
+    None
+}
+
+/// Read the Vorbis comment packet of an Ogg input by walking the pages of the
+/// first stream: packet one is the identification header, packet two the
+/// comment.
+pub fn parse_ogg_tags(bytes: &[u8]) -> Option<TrackTags> {
+    let packets = first_stream_packets(bytes, 2)?;
+    if packets.len() < 2 {
+        return None;
+    }
+    parse_vorbis_comment(&packets[1])
+}
+
+/// Collect the first `count` packets of the first Ogg stream.
+fn first_stream_packets(bytes: &[u8], count: usize) -> Option<Vec<Vec<u8>>> {
+    let mut pos = 0usize;
+    let mut serial: Option<u32> = None;
+    let mut payload: Vec<u8> = Vec::new();
+    let mut packets: Vec<Vec<u8>> = Vec::new();
+    while pos + 27 <= bytes.len() {
+        if &bytes[pos..pos + 4] != b"OggS" {
+            break;
+        }
+        let page_serial = u32::from_le_bytes([bytes[pos + 14], bytes[pos + 15], bytes[pos + 16], bytes[pos + 17]]);
+        let segment_count = usize::from(bytes[pos + 26]);
+        if pos + 27 + segment_count > bytes.len() {
+            break;
+        }
+        match serial {
+            None => serial = Some(page_serial),
+            Some(value) if value != page_serial => break,
+            Some(_) => {}
+        }
+        let table = &bytes[pos + 27..pos + 27 + segment_count];
+        pos += 27 + segment_count;
+        for &segment in table {
+            let take = (segment as usize).min(bytes.len() - pos);
+            payload.extend_from_slice(&bytes[pos..pos + take]);
+            pos += take;
+            if segment < 255 && packets.len() + 1 < count + 1 {
+                packets.push(payload.split_off(payload.len() - take));
+                if packets.len() >= count {
+                    break;
+                }
+            }
+        }
+        if packets.len() >= count {
+            break;
+        }
+    }
+    Some(packets)
+}
+
+/// Decode a Vorbis comment block into the playback tags.
+pub fn parse_vorbis_comment(bytes: &[u8]) -> Option<TrackTags> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let vendor_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if bytes.len() < 8 + vendor_len {
+        return None;
+    }
+    let mut pos = 4 + vendor_len;
+    if pos + 4 > bytes.len() {
+        return None;
+    }
+    let field_count = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+    pos += 4;
+    let mut tags = TrackTags::default();
+    for _ in 0..field_count {
+        if pos + 4 > bytes.len() {
+            break;
+        }
+        let field_len = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        pos += 4;
+        if pos + field_len > bytes.len() {
+            break;
+        }
+        let field = String::from_utf8_lossy(&bytes[pos..pos + field_len]).into_owned();
+        pos += field_len;
+        let Some((key, value)) = field.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_uppercase();
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        apply_vorbis_field(&mut tags, &key, value);
+    }
+    Some(tags)
+}
+
+/// Store one Vorbis comment field into the playback tags. A position written
+/// as `number/total` is read as both.
+fn apply_vorbis_field(tags: &mut TrackTags, key: &str, value: &str) {
+    match key {
+        "TITLE" => tags.title = Some(value.to_owned()),
+        "ARTIST" => tags.artist = Some(value.to_owned()),
+        "ALBUMARTIST" | "ALBUM ARTIST" => tags.album_artist = Some(value.to_owned()),
+        "ALBUM" => tags.album = Some(value.to_owned()),
+        "TRACKNUMBER" => apply_position(tags, true, value),
+        "TRACKTOTAL" => {
+            if let Ok(total) = value.parse::<u16>() {
+                tags.track_total = Some(total);
+            }
+        }
+        "DISCNUMBER" => apply_position(tags, false, value),
+        "DISCTOTAL" => {
+            if let Ok(total) = value.parse::<u16>() {
+                tags.disc_total = Some(total);
+            }
+        }
+        "DATE" | "YEAR" => tags.year = extract_year(value),
+        "GENRE" => tags.genre = Some(value.to_owned()),
+        "COMMENT" => tags.comment = Some(value.to_owned()),
+        _ => {}
+    }
+}
+
+/// Read the tags one input file carries, in the container's own tag form.
+///
+/// An input with no tag block reads as an empty record; nothing here fails a
+/// split.
+pub fn read_input_tags(format: super::stream::InputFormat, bytes: &[u8]) -> TrackTags {
+    match format {
+        super::stream::InputFormat::Mp3 => parse_id3v2(bytes).unwrap_or_default(),
+        super::stream::InputFormat::Flac => parse_flac_tags(bytes).unwrap_or_default(),
+        super::stream::InputFormat::Ogg => parse_ogg_tags(bytes).unwrap_or_default(),
+        super::stream::InputFormat::Mp4 => {
+            super::mp4_audio::read_mp4_tags(bytes).unwrap_or_default()
+        }
+        _ => TrackTags::default(),
+    }
+}
+
+/// Report the tag form of an output format, for the status surface.
+pub fn tag_form(format: super::stream::OutputFormat) -> &'static str {
+    match format {
+        super::stream::OutputFormat::Mp3 | super::stream::OutputFormat::Mp2 => "ID3v2.4",
+        super::stream::OutputFormat::Flac
+        | super::stream::OutputFormat::Ogg
+        | super::stream::OutputFormat::Opus => "Vorbis comment",
+        super::stream::OutputFormat::M4a | super::stream::OutputFormat::Alac => "MP4 item list",
+        super::stream::OutputFormat::Wav | super::stream::OutputFormat::Aiff => {
+            "none (container has no tag block)"
+        }
+        super::stream::OutputFormat::Source => "the source container's own tag form",
+    }
+}

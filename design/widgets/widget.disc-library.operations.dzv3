@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:027f5ed5ea782102d530c7ae5d9be4b78a4fb25d3cd6f6dea99871899ca3d103",
+  "content_digest": "sha256:ebfeed931c0a2f99f7c0cea70a1eb33da2f2577278756faaba48de43f5cdda1b",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -61,6 +61,11 @@
       "label": "Memory budget",
       "actions": ["status", "configure", "policy", "reserve", "ceiling", "load", "unload", "touch"],
       "fields": ["mode:choice:standard|performance|yolo", "ceiling_bytes:uint", "reserve_bytes:uint", "name:text", "system_bytes:uint", "accelerator_bytes:uint"]
+    },
+    "audio_track_splitter": {
+      "label": "Audio Track Splitter",
+      "actions": ["analyze", "split", "tag", "status"],
+      "fields": ["input:path", "output_dir:path", "output:path", "output_format:choice:source|wav|flac|mp3|mp2|ogg|opus|m4a|alac|aiff", "name_template:text", "write_tags:bool", "track_sheet:bool", "silence_threshold_db:float", "min_silence_seconds:float", "detect_fades:bool", "padding_ms:uint", "manual_splits:list:seconds.float", "title:text", "artist:text", "album_artist:text", "album:text", "track_number:uint", "track_total:uint", "disc_number:uint", "disc_total:uint", "year:uint", "genre:text", "comment:text"]
     }
   }
 }

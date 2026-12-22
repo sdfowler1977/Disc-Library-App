@@ -1284,6 +1284,47 @@ fn validate_strict_operation_fields(
                 allowed,
             )?;
         }
+        "audio_track_splitter" => {
+            let action = match fields.get("action") {
+                None => "analyze",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audio track splitter action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "analyze" => &[
+                    "action",
+                    "input",
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                    "manual_splits",
+                ],
+                "split" => &[
+                    "action",
+                    "input",
+                    "output_dir",
+                    "output_format",
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                    "manual_splits",
+                    "name_template",
+                    "write_tags",
+                    "track_sheet",
+                ],
+                "tag" => &["action", "input", "output", "write_tags", "tags"],
+                "status" => &["action"],
+                other => return Err(format!("Unknown audio track splitter action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown audio_track_splitter field {key:?}"));
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -4359,6 +4400,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+            | "audio_track_splitter"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4608,6 +4650,9 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
     if name == "drive_watch" {
         validate_drive_watch_input(&Value::Object(values.clone()))?;
     }
+    if name == "audio_track_splitter" {
+        crate::audio_track_splitter::validate_defaults(&values)?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -4739,7 +4784,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let mut explicit = object(input)?;
     if matches!(
         name,
-        "network_delivery" | "memory_budget" | "library_catalog"
+        "network_delivery" | "memory_budget" | "library_catalog" | "audio_track_splitter"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -4772,19 +4817,32 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         if matches!(
             name,
-            "network_delivery" | "memory_budget" | "library_catalog"
+            "network_delivery" | "memory_budget" | "library_catalog" | "audio_track_splitter"
         ) {
-            let allowed_saved: &[&str] = if name == "network_delivery" {
-                &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
-            } else if name == "memory_budget" {
-                &["mode", "ceiling_bytes", "reserve_bytes"]
-            } else {
-                &["directory"]
+            let allowed_saved: &[&str] = match name {
+                "network_delivery" => {
+                    &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
+                }
+                "memory_budget" => &["mode", "ceiling_bytes", "reserve_bytes"],
+                "library_catalog" => &["directory"],
+                "audio_track_splitter" => &[
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                    "output_format",
+                    "name_template",
+                    "write_tags",
+                ],
+                _ => &[],
             };
             for key in saved_map.keys() {
                 if !allowed_saved.contains(&key.as_str()) {
                     return Err(format!("studio.json: {name}: Unknown {name} field {key:?}"));
                 }
+            }
+            if name == "audio_track_splitter" {
+                crate::audio_track_splitter::validate_defaults(&saved_map)?;
             }
         }
         if name == "capture_studio_widgets" {
@@ -4797,6 +4855,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "audio_track_splitter" => Some("audio_track_splitter."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         _ => None,
     } {
@@ -4897,6 +4956,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "disc_identify" => disc_identify_operation(&x),
         "network_delivery" => network_delivery_operation(&x),
         "memory_budget" => memory_budget_operation(&x),
+        "audio_track_splitter" => crate::audio_track_splitter::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())

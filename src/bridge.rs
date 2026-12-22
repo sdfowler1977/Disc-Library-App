@@ -5064,6 +5064,18 @@ impl App for Desktop {
                 }
             }
             let input = match x.get("input") {
+                // The audio track splitter's request carries its own `input`
+                // field - the audio file - so a flat call is the request
+                // itself; only JSON text nested under `input` is the
+                // envelope. Every other operation has no `input` field of
+                // its own, so a string there is always the envelope.
+                Some(V::String(text)) if k == "audio_track_splitter" => {
+                    if text.trim_start().starts_with('{') {
+                        text.clone()
+                    } else {
+                        x.to_string()
+                    }
+                }
                 Some(V::String(text)) => text.clone(),
                 Some(V::Object(_)) => x["input"].to_string(),
                 Some(V::Null) | None => x.to_string(),

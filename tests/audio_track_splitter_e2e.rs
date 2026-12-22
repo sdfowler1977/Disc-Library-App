@@ -1,0 +1,1123 @@
+//! End-to-end coverage of the Audio Track / Song Splitter operation: the
+//! compiled binary's command line against generated fixture audio, the
+//! saved-settings merge, the strict request contract, and the served MCP
+//! surface. Every claim here is measured from the shipped binary; the
+//! fixtures are synthesized in this file so the suite needs no media assets.
+
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// The fixture rate every assertion below is computed against.
+const RATE: f64 = 44_100.0;
+/// Three one-second tones separated by two 0.8-second gaps: 202860 frames.
+/// The detector cuts the gaps at frames 61952 and 141312.
+const LIVE_SET_FRAMES: usize = 202_860;
+const FIRST_CUT: usize = 61_952;
+const SECOND_CUT: usize = 141_312;
+/// Two one-second tones around a 0.3-second dip: 110250 frames. With fades
+/// detected the dip yields one cut at frame 56832; without them, none.
+const FADED_PAIR_FRAMES: usize = 110_250;
+const FADE_CUT: usize = 56_832;
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh folder inside the project work tree, removed when the guard drops.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("audio-track-splitter-scratch")
+            .join(format!("{label}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("the scratch folder is created");
+        Scratch(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn data(&self) -> PathBuf {
+        let data = self.0.join("data");
+        fs::create_dir_all(&data).expect("the data folder is created");
+        data
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures: generated in-process, read back by the product's own decoders.
+// ---------------------------------------------------------------------------
+
+fn sine_frames(start: f64, seconds: f64, amplitude: f64, frequency: f64) -> Vec<i16> {
+    let count = (seconds * RATE).round() as usize;
+    (0..count)
+        .map(|index| {
+            let time = (start + index as f64) / RATE;
+            let value = (std::f64::consts::TAU * frequency * time).sin() * amplitude;
+            (value * 32_767.0).round() as i16
+        })
+        .collect()
+}
+
+fn silence_frames(seconds: f64) -> Vec<i16> {
+    vec![0i16; (seconds * RATE).round() as usize]
+}
+
+/// Three distinct tones with two digital gaps: the silence detector must
+/// produce exactly two cuts and three tracks.
+fn live_set_samples() -> Vec<i16> {
+    let mut samples = Vec::new();
+    samples.extend(sine_frames(0.0, 1.0, 0.5, 220.0));
+    samples.extend(silence_frames(0.8));
+    samples.extend(sine_frames(1.8, 1.0, 0.5, 330.0));
+    samples.extend(silence_frames(0.8));
+    samples.extend(sine_frames(3.6, 1.0, 0.5, 440.0));
+    assert_eq!(samples.len(), LIVE_SET_FRAMES);
+    samples
+}
+
+/// Two tones around a deep dip with ramps and a sloped floor: the fade
+/// detector must find exactly one cut; the silence detector alone must find
+/// none because the floor never reaches the silence threshold.
+fn faded_pair_samples() -> Vec<i16> {
+    let mut samples = Vec::new();
+    samples.extend(sine_frames(0.0, 1.0, 0.6, 440.0));
+    let ramp = (0.2 * RATE).round() as usize;
+    let floor = (0.1 * RATE).round() as usize;
+    for index in 0..ramp {
+        let amplitude = 0.6 - (0.6 - 0.025) * (index as f64 / (ramp - 1) as f64);
+        samples.push((amplitude * 32_767.0
+            * (std::f64::consts::TAU * 440.0 * ((samples.len()) as f64 / RATE)).sin())
+            .round() as i16);
+    }
+    for index in 0..floor {
+        let amplitude = 0.025 - 0.005 * (index as f64 / (floor - 1) as f64);
+        samples.push((amplitude * 32_767.0
+            * (std::f64::consts::TAU * 440.0 * ((samples.len()) as f64 / RATE)).sin())
+            .round() as i16);
+    }
+    for index in 0..ramp {
+        let amplitude = 0.025 + (0.6 - 0.025) * (index as f64 / (ramp - 1) as f64);
+        samples.push((amplitude * 32_767.0
+            * (std::f64::consts::TAU * 440.0 * ((samples.len()) as f64 / RATE)).sin())
+            .round() as i16);
+    }
+    samples.extend(sine_frames(samples.len() as f64 / RATE, 1.0, 0.6, 440.0));
+    assert_eq!(samples.len(), FADED_PAIR_FRAMES);
+    samples
+}
+
+fn write_wav(path: &Path, samples: &[i16]) {
+    let bytes = samples.len() as u32 * 2;
+    let mut data = Vec::with_capacity(samples.len() * 2 + 44);
+    data.extend_from_slice(b"RIFF");
+    data.extend_from_slice(&(bytes + 36).to_le_bytes());
+    data.extend_from_slice(b"WAVEfmt ");
+    data.extend_from_slice(&16u32.to_le_bytes());
+    data.extend_from_slice(&1u16.to_le_bytes());
+    data.extend_from_slice(&1u16.to_le_bytes());
+    data.extend_from_slice(&(RATE as u32).to_le_bytes());
+    data.extend_from_slice(&((RATE * 2.0) as u32).to_le_bytes());
+    data.extend_from_slice(&2u16.to_le_bytes());
+    data.extend_from_slice(&16u16.to_le_bytes());
+    data.extend_from_slice(b"data");
+    data.extend_from_slice(&bytes.to_le_bytes());
+    for sample in samples {
+        data.extend_from_slice(&sample.to_le_bytes());
+    }
+    fs::write(path, data).expect("the fixture wave is written");
+}
+
+/// The live_set fixture, written once per scratch folder.
+fn live_set_wav(root: &Path) -> PathBuf {
+    let path = root.join("live_set.wav");
+    write_wav(&path, &live_set_samples());
+    path
+}
+
+/// The faded_pair fixture, written once per scratch folder.
+fn faded_pair_wav(root: &Path) -> PathBuf {
+    let path = root.join("faded_pair.wav");
+    write_wav(&path, &faded_pair_samples());
+    path
+}
+
+fn u32_le(block: &[u8], at: usize) -> usize {
+    u32::from_le_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]]) as usize
+}
+
+/// The Vorbis comment block of a FLAC file, exactly as the product wrote it.
+fn flac_comments(path: &Path) -> Vec<String> {
+    let data = fs::read(path).expect("the encoded file reads back");
+    assert_eq!(&data[..4], b"fLaC", "the output is a FLAC stream");
+    let mut pos = 4;
+    while pos + 4 <= data.len() {
+        let header = data[pos];
+        let length = ((data[pos + 1] as usize) << 16)
+            | ((data[pos + 2] as usize) << 8)
+            | data[pos + 3] as usize;
+        pos += 4;
+        if header & 0x7f == 4 {
+            let block = &data[pos..pos + length];
+            let mut at = 4 + u32_le(block, 0);
+            let count = u32_le(block, at);
+            at += 4;
+            let mut comments = Vec::with_capacity(count);
+            for _ in 0..count {
+                let len = u32_le(block, at);
+                at += 4;
+                comments.push(
+                    String::from_utf8(block[at..at + len].to_vec()).expect("comment is UTF-8"),
+                );
+                at += len;
+            }
+            return comments;
+        }
+        pos += length;
+    }
+    panic!("the FLAC stream carries no VORBIS_COMMENT block: {}", path.display())
+}
+
+// ---------------------------------------------------------------------------
+// Command line and served RPC helpers.
+// ---------------------------------------------------------------------------
+
+/// The seven environment names that can seed this operation's saved fields.
+fn operation_envs() -> [&'static str; 8] {
+    [
+        "DISC_LIBRARY_AUDIO_TRACK_SPLITTER",
+        "DISC_LIBRARY_AUDIO_TRACK_SPLITTER_SILENCE_THRESHOLD_DB",
+        "DISC_LIBRARY_AUDIO_TRACK_SPLITTER_MIN_SILENCE_SECONDS",
+        "DISC_LIBRARY_AUDIO_TRACK_SPLITTER_DETECT_FADES",
+        "DISC_LIBRARY_AUDIO_TRACK_SPLITTER_PADDING_MS",
+        "DISC_LIBRARY_AUDIO_TRACK_SPLITTER_OUTPUT_FORMAT",
+        "DISC_LIBRARY_AUDIO_TRACK_SPLITTER_NAME_TEMPLATE",
+        "DISC_LIBRARY_AUDIO_TRACK_SPLITTER_WRITE_TAGS",
+    ]
+}
+
+fn command(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    command.args(args).env("DISC_LIBRARY_DATA", data);
+    for name in operation_envs() {
+        command.env_remove(name);
+    }
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    command
+}
+
+fn run_cli(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    command(data, args, envs)
+        .output()
+        .expect("the product binary runs")
+}
+
+fn combined(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn cli_ok(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
+    let output = run_cli(data, args, envs);
+    assert!(
+        output.status.success(),
+        "the command {args:?} succeeds: {}",
+        combined(&output)
+    );
+    let text = String::from_utf8(output.stdout).expect("the answer is UTF-8");
+    serde_json::from_str(text.trim())
+        .unwrap_or_else(|e| panic!("the command {args:?} answers with JSON: {e}: {text}"))
+}
+
+fn cli_fails(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> String {
+    let output = run_cli(data, args, envs);
+    assert!(
+        !output.status.success(),
+        "the command {args:?} must fail: {}",
+        combined(&output)
+    );
+    combined(&output)
+}
+
+fn split_request(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
+    let mut all = vec!["--audio-track-splitter"];
+    all.extend(args);
+    cli_ok(data, &all, envs)
+}
+
+fn settings_set(data: &Path, pair: &str) -> Value {
+    cli_ok(data, &["--settings-set", pair], &[])
+}
+
+fn settings_get(data: &Path, key: &str) -> Value {
+    cli_ok(data, &["--settings-get", key], &[])
+}
+
+fn approx(actual: f64, expected: f64) -> bool {
+    (actual - expected).abs() < 1e-3
+}
+
+/// One free loopback port, taken and released for the server to bind.
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is found");
+    listener.local_addr().expect("the port is reported").port()
+}
+
+/// The sixteen-line settings file the served product reads; line index 9 is
+/// the MCP door and must be true before --serve will listen.
+fn seed_settings(data: &Path) {
+    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    fs::write(data.join("settings"), settings).expect("the settings file is written");
+}
+
+struct Server {
+    port: u16,
+    key: String,
+    child: Child,
+}
+
+impl Server {
+    fn start(data: &Path) -> Self {
+        let port = free_port();
+        seed_settings(data);
+        let mut child = command(data, &["--serve", &port.to_string()], &[])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the server starts");
+        let mut stdout =
+            BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("the address line arrives");
+        let address = line.trim().to_string();
+        if !address.starts_with("http://127.0.0.1:") {
+            let mut err = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err);
+            }
+            panic!("the server did not serve on loopback: {address:?} {err}");
+        }
+        let key = fs::read_to_string(data.join("harness-v2.key"))
+            .expect("the bearer key exists once the server starts");
+        Server {
+            port,
+            key: key.trim().to_string(),
+            child,
+        }
+    }
+
+    fn post(&self, body: &Value) -> (u16, Value) {
+        let payload = body.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port))
+            .expect("the server is reachable");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("the read timeout is set");
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.port,
+            self.key,
+            payload.len()
+        );
+        stream.write_all(head.as_bytes()).expect("the request head is sent");
+        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("the response arrives");
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("the response is a complete HTTP message");
+        let status = String::from_utf8_lossy(&raw[..split])
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        let body = &raw[split + 4..];
+        let value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(body)
+                .unwrap_or_else(|e| panic!("the response parses: {e}: {}", String::from_utf8_lossy(body)))
+        };
+        (status, value)
+    }
+
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        let (status, value) = self.post(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        }));
+        assert_eq!(status, 200, "the {method} request is answered");
+        value
+            .get("result")
+            .unwrap_or_else(|| panic!("the {method} request returns a result: {value}"))
+            .clone()
+    }
+
+    fn tools_list(&self) -> Value {
+        self.rpc("tools/list", json!({}))
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The operation itself.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn analyze_pins_silence_and_fade_boundaries() {
+    let scratch = Scratch::new("analyze");
+    let root = scratch.path();
+    let live_set = live_set_wav(root);
+    let faded_pair = faded_pair_wav(root);
+    let input = live_set.display().to_string();
+
+    let answer = split_request(root, &[&format!(r#"{{"action":"analyze","input":"{input}"}}"#)], &[]);
+    assert_eq!(answer["action"], json!("analyze"));
+    assert_eq!(answer["input"], json!(input));
+    assert_eq!(answer["format"], json!("wav"));
+    assert_eq!(answer["sample_rate"], json!(44_100));
+    assert_eq!(answer["channels"], json!(1));
+    assert_eq!(answer["bit_depth"], json!(16));
+    assert!(approx(answer["duration_seconds"].as_f64().unwrap(), 4.6));
+    assert_eq!(answer["track_count"], json!(3));
+    let tracks = answer["tracks"].as_array().expect("three tracks");
+    assert_eq!(tracks.len(), 3);
+    let spans = [
+        (0usize, FIRST_CUT, "start", "silence"),
+        (FIRST_CUT, SECOND_CUT, "silence", "silence"),
+        (SECOND_CUT, LIVE_SET_FRAMES, "silence", "end"),
+    ];
+    for (position, (track, (start, end, start_label, end_label))) in
+        tracks.iter().zip(spans).enumerate()
+    {
+        assert_eq!(track["index"], json!(position + 1));
+        assert_eq!(track["start_frame"], json!(start));
+        assert_eq!(track["end_frame"], json!(end));
+        assert_eq!(track["start_boundary"], json!(start_label));
+        assert_eq!(track["end_boundary"], json!(end_label));
+        assert!(approx(
+            track["duration_seconds"].as_f64().unwrap(),
+            (end - start) as f64 / RATE
+        ));
+        assert!(approx(
+            track["start_seconds"].as_f64().unwrap(),
+            start as f64 / RATE
+        ));
+        assert!(approx(
+            track["end_seconds"].as_f64().unwrap(),
+            end as f64 / RATE
+        ));
+    }
+
+    // The dip yields one fade cut with fades detected and none without.
+    let faded_input = faded_pair.display().to_string();
+    let faded = split_request(
+        root,
+        &[&format!(r#"{{"action":"analyze","input":"{faded_input}"}}"#)],
+        &[],
+    );
+    assert_eq!(faded["track_count"], json!(2));
+    let faded_tracks = faded["tracks"].as_array().expect("two tracks");
+    assert_eq!(faded_tracks[0]["end_frame"], json!(FADE_CUT));
+    assert_eq!(faded_tracks[0]["end_boundary"], json!("fade"));
+    assert_eq!(faded_tracks[1]["start_frame"], json!(FADE_CUT));
+    assert_eq!(faded_tracks[1]["end_frame"], json!(FADED_PAIR_FRAMES));
+    assert_eq!(faded_tracks[1]["end_boundary"], json!("end"));
+
+    let faded_off = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"analyze","input":"{faded_input}","detect_fades":false}}"#
+        )],
+        &[],
+    );
+    assert_eq!(faded_off["track_count"], json!(1));
+    assert_eq!(faded_off["tracks"][0]["start_frame"], json!(0));
+    assert_eq!(faded_off["tracks"][0]["end_frame"], json!(FADED_PAIR_FRAMES));
+    assert_eq!(faded_off["tracks"][0]["end_boundary"], json!("end"));
+}
+
+#[test]
+fn split_writes_files_track_sheet_and_round_trips() {
+    let scratch = Scratch::new("split");
+    let root = scratch.path();
+    let live_set = live_set_wav(root);
+    let faded_pair = faded_pair_wav(root);
+    let input = live_set.display().to_string();
+
+    // FLAC delivery: three numbered files plus a track sheet.
+    let answer = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"split","input":"{input}","output_dir":"{}","output_format":"flac","track_sheet":true}}"#,
+            root.display()
+        )],
+        &[],
+    );
+    assert_eq!(answer["action"], json!("split"));
+    assert_eq!(answer["output_format"], json!("flac"));
+    assert_eq!(answer["track_count"], json!(3));
+    let files = answer["files"].as_array().expect("three files");
+    assert_eq!(files.len(), 3);
+    // The split files keep the padded gap halves, so re-analyzing one
+    // decodes it and re-detects the silence it carries: two tracks for the
+    // outer files, three for the one that holds a whole gap half at each end.
+    let expected_ends = [
+        (0.0, FIRST_CUT as f64 / RATE, "silence", 2usize),
+        (
+            FIRST_CUT as f64 / RATE,
+            SECOND_CUT as f64 / RATE,
+            "silence",
+            3,
+        ),
+        (SECOND_CUT as f64 / RATE, 4.6, "end", 2),
+    ];
+    for (file, (index, (start, end, boundary, re_detected))) in
+        files.iter().zip(expected_ends.into_iter().enumerate())
+    {
+        assert_eq!(file["index"], json!(index + 1));
+        assert_eq!(file["file_name"], json!(format!("{:02} - live_set.flac", index + 1)));
+        assert_eq!(file["end_boundary"], json!(boundary));
+        assert!(approx(file["start_seconds"].as_f64().unwrap(), start));
+        assert!(approx(file["end_seconds"].as_f64().unwrap(), end));
+        let written = Path::new(file["path"].as_str().expect("the path is reported"));
+        assert!(written.is_file(), "the split file exists: {}", written.display());
+        // The product decodes its own output at the full split length.
+        let path = written.display().to_string();
+        let round = split_request(
+            root,
+            &[&format!(r#"{{"action":"analyze","input":"{path}"}}"#)],
+            &[],
+        );
+        assert_eq!(round["format"], json!("flac"));
+        assert_eq!(round["track_count"], json!(re_detected));
+        assert!(approx(
+            round["duration_seconds"].as_f64().unwrap(),
+            end - start
+        ));
+    }
+    let sheet_path = answer["track_sheet"].as_str().expect("the track sheet path");
+    let sheet: Value =
+        serde_json::from_str(&fs::read_to_string(sheet_path).expect("the track sheet reads"))
+            .expect("the track sheet is JSON");
+    assert_eq!(sheet["input"], json!(input));
+    assert_eq!(sheet["format"], json!("flac"));
+    assert_eq!(sheet["sample_rate"], json!(44_100));
+    let sheet_tracks = sheet["tracks"].as_array().expect("sheet tracks");
+    assert_eq!(sheet_tracks.len(), 3);
+    // Each sheet entry is the split receipt itself.
+    assert_eq!(sheet_tracks[0]["file_name"], json!("01 - live_set.flac"));
+    assert_eq!(sheet_tracks[0]["index"], json!(1));
+    assert_eq!(sheet_tracks[2]["file_name"], json!("03 - live_set.flac"));
+    assert_eq!(sheet_tracks[2]["end_boundary"], json!("end"));
+
+    // The OGG delivery of the faded pair: two decodable files.
+    let faded_input = faded_pair.display().to_string();
+    let ogg_dir = root.join("ogg");
+    let ogg = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"split","input":"{faded_input}","output_dir":"{}","output_format":"ogg"}}"#,
+            ogg_dir.display()
+        )],
+        &[],
+    );
+    assert_eq!(ogg["track_count"], json!(2));
+    assert!(ogg["track_sheet"].is_null(), "no track sheet was requested");
+    // The fade cut lands inside the dip, so neither half carries silence the
+    // detector would find again: each file decodes to one track.
+    let ogg_names = ["01 - faded_pair.ogg", "02 - faded_pair.ogg"];
+    let ogg_spans = [
+        (0.0, FADE_CUT as f64 / RATE),
+        (FADE_CUT as f64 / RATE, FADED_PAIR_FRAMES as f64 / RATE),
+    ];
+    for (index, file) in ogg["files"].as_array().expect("two files").iter().enumerate() {
+        assert_eq!(file["file_name"], json!(ogg_names[index]));
+        let (start, end) = ogg_spans[index];
+        let path = file["path"].as_str().expect("the path is reported").to_owned();
+        let round = split_request(
+            root,
+            &[&format!(r#"{{"action":"analyze","input":"{path}"}}"#)],
+            &[],
+        );
+        assert_eq!(round["format"], json!("ogg"));
+        assert_eq!(round["track_count"], json!(1));
+        assert!(approx(
+            round["duration_seconds"].as_f64().unwrap(),
+            end - start
+        ));
+    }
+
+    // The source delivery keeps the container and the stem.
+    let wav_dir = root.join("source");
+    let source = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"split","input":"{input}","output_dir":"{}","output_format":"source"}}"#,
+            wav_dir.display()
+        )],
+        &[],
+    );
+    assert_eq!(source["output_format"], json!("wav"));
+    assert_eq!(
+        source["files"][0]["file_name"],
+        json!("01 - live_set.wav")
+    );
+    assert!(Path::new(source["files"][0]["path"].as_str().unwrap()).is_file());
+
+    // A missing output directory is created, not refused.
+    let fresh = root.join("fresh-dir");
+    let created = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"split","input":"{input}","output_dir":"{}"}}"#,
+            fresh.display()
+        )],
+        &[],
+    );
+    assert_eq!(created["track_count"], json!(3));
+    assert!(fresh.is_dir(), "the output directory is created");
+
+    // The action-then-body command line form reaches the same operation.
+    let body = format!(r#"{{"input":"{input}"}}"#);
+    let staged = cli_ok(root, &["--audio-track-splitter", "analyze", &body], &[]);
+    assert_eq!(staged["track_count"], json!(3));
+}
+
+#[test]
+fn tag_round_trip_writes_merges_and_strips() {
+    let scratch = Scratch::new("tag");
+    let root = scratch.path();
+    let live_set = live_set_wav(root);
+    let input = live_set.display().to_string();
+    let flac_dir = root.join("tagged");
+    let split = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"split","input":"{input}","output_dir":"{}","output_format":"flac"}}"#,
+            flac_dir.display()
+        )],
+        &[],
+    );
+    let first = Path::new(split["files"][0]["path"].as_str().expect("the first file"));
+
+    // The WAV input carried no tags, so the encoded file carries only the
+    // track position the split wrote.
+    assert_eq!(
+        flac_comments(first),
+        vec!["TRACKNUMBER=1".to_owned(), "TRACKTOTAL=3".to_owned()]
+    );
+
+    // Explicit tags merge over the input's tags: the position survives and
+    // the new title and artist are written.
+    let tagged = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"tag","input":"{}","tags":{{"title":"Song One","artist":"Performer"}}}}"#,
+            first.display()
+        )],
+        &[],
+    );
+    assert_eq!(tagged["tagged"], json!(true));
+    assert_eq!(tagged["tag_form"], json!("Vorbis comment"));
+    assert_eq!(tagged["fields_written"], json!(4));
+    assert_eq!(tagged["output"], json!(first.display().to_string()));
+    assert_eq!(
+        flac_comments(first),
+        vec![
+            "TITLE=Song One".to_owned(),
+            "ARTIST=Performer".to_owned(),
+            "TRACKNUMBER=1".to_owned(),
+            "TRACKTOTAL=3".to_owned(),
+        ]
+    );
+
+    // A strip leaves an empty comment block: the decoded name the codec
+    // would otherwise persist as TITLE no longer survives.
+    let stripped = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"tag","input":"{}","write_tags":false}}"#,
+            first.display()
+        )],
+        &[],
+    );
+    assert_eq!(stripped["tagged"], json!(true));
+    assert_eq!(stripped["fields_written"], json!(0));
+    assert!(flac_comments(first).is_empty(), "the strip removes every comment");
+
+    // Re-tagging after the strip writes only the requested fields.
+    let retagged = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"tag","input":"{}","tags":{{"title":"Song One"}}}}"#,
+            first.display()
+        )],
+        &[],
+    );
+    assert_eq!(retagged["fields_written"], json!(1));
+    assert_eq!(flac_comments(first), vec!["TITLE=Song One".to_owned()]);
+
+    // A tag run can write a copy and leave the input untouched.
+    let before = fs::read(first).expect("the tagged file reads");
+    let copy = root.join("tagged-copy.flac");
+    let copied = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"album":"Live Set"}}}}"#,
+            first.display(),
+            copy.display()
+        )],
+        &[],
+    );
+    assert_eq!(copied["tagged"], json!(true));
+    assert_eq!(copied["output"], json!(copy.display().to_string()));
+    assert_eq!(fs::read(first).expect("the input reads"), before);
+    assert!(flac_comments(&copy).contains(&"ALBUM=Live Set".to_owned()));
+    assert!(flac_comments(&copy).contains(&"TITLE=Song One".to_owned()));
+
+    // A container without a tag block reports the refusal instead of faking
+    // success.
+    let wav = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"tag","input":"{input}","tags":{{"title":"x"}}}}"#
+        )],
+        &[],
+    );
+    assert_eq!(wav["tagged"], json!(false));
+    assert_eq!(
+        wav["note"],
+        json!("the container has no tag block this operation writes")
+    );
+    assert_eq!(wav["tag_form"], json!("none (container has no tag block)"));
+
+    // The OGG delivery strips just as cleanly.
+    let ogg = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"split","input":"{input}","output_dir":"{}","output_format":"ogg"}}"#,
+            root.join("ogg-tags").display()
+        )],
+        &[],
+    );
+    let ogg_first = Path::new(ogg["files"][0]["path"].as_str().expect("the first ogg"));
+    let ogg_tagged = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"tag","input":"{}","tags":{{"title":"T1"}}}}"#,
+            ogg_first.display()
+        )],
+        &[],
+    );
+    assert_eq!(ogg_tagged["tagged"], json!(true));
+    assert_eq!(ogg_tagged["fields_written"], json!(1));
+    let ogg_stripped = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"tag","input":"{}","write_tags":false}}"#,
+            ogg_first.display()
+        )],
+        &[],
+    );
+    assert_eq!(ogg_stripped["fields_written"], json!(0));
+    // The stripped file still decodes through the product itself, carrying
+    // the same padded gap half the WAV source had.
+    let ogg_path = ogg_first.display().to_string();
+    let round = split_request(
+        root,
+        &[&format!(r#"{{"action":"analyze","input":"{ogg_path}"}}"#)],
+        &[],
+    );
+    assert_eq!(round["format"], json!("ogg"));
+    assert_eq!(round["track_count"], json!(2));
+    assert!(approx(
+        round["duration_seconds"].as_f64().unwrap(),
+        FIRST_CUT as f64 / RATE
+    ));
+}
+
+#[test]
+fn strict_json_refuses_unknown_fields_and_actions() {
+    let scratch = Scratch::new("strict");
+    let root = scratch.path();
+    let live_set = live_set_wav(root);
+    let input = live_set.display().to_string();
+
+    // An unknown field is refused on every action, including status.
+    let error = cli_fails(
+        root,
+        &[
+            "--audio-track-splitter",
+            &format!(r#"{{"action":"analyze","input":"{input}","bogus":1}}"#),
+        ],
+        &[],
+    );
+    assert!(
+        error.contains(r#"Unknown audio_track_splitter field "bogus""#),
+        "the unknown field is named: {error}"
+    );
+    let status_error = cli_fails(
+        root,
+        &["--audio-track-splitter", r#"{"action":"status","silence_threshold_db":-20}"#],
+        &[],
+    );
+    assert!(
+        status_error.contains(r#"Unknown audio_track_splitter field "silence_threshold_db""#),
+        "status accepts only the action: {status_error}"
+    );
+
+    // The tag action takes the tag fields inside `tags`, never flat.
+    let flat_tag = cli_fails(
+        root,
+        &[
+            "--audio-track-splitter",
+            &format!(r#"{{"action":"tag","input":"{input}","title":"x"}}"#),
+        ],
+        &[],
+    );
+    assert!(
+        flat_tag.contains(r#"Unknown audio_track_splitter field "title""#),
+        "a flat tag field is refused: {flat_tag}"
+    );
+
+    // An unknown action is refused.
+    let unknown_action = cli_fails(
+        root,
+        &["--audio-track-splitter", r#"{"action":"bogus","input":"x"}"#],
+        &[],
+    );
+    assert!(
+        unknown_action.contains("Unknown audio track splitter action bogus"),
+        "the unknown action is named: {unknown_action}"
+    );
+
+    // A manual split point outside the supported span is refused.
+    let bad_point = cli_fails(
+        root,
+        &[
+            "--audio-track-splitter",
+            &format!(r#"{{"action":"analyze","input":"{input}","manual_splits":[-1]}}"#),
+        ],
+        &[],
+    );
+    assert!(
+        bad_point.contains("manual split points must be seconds between 0 and 86400"),
+        "the manual point bound is reported: {bad_point}"
+    );
+
+    // Each action names its own missing input.
+    for (action, message) in [
+        ("analyze", "the analyze action needs an input file"),
+        ("split", "the split action needs an input file"),
+        ("tag", "the tag action needs an input file"),
+    ] {
+        let missing = cli_fails(
+            root,
+            &["--audio-track-splitter", &format!(r#"{{"action":"{action}"}}"#)],
+            &[],
+        );
+        assert!(
+            missing.contains(message),
+            "the {action} input requirement is reported: {missing}"
+        );
+    }
+
+    // A file that is not there is refused with the path named.
+    let missing_file = cli_fails(
+        root,
+        &[
+            "--audio-track-splitter",
+            &format!(r#"{{"action":"analyze","input":"{}"}}"#, root.join("absent.wav").display()),
+        ],
+        &[],
+    );
+    assert!(
+        missing_file.contains("Cannot read"),
+        "the unreadable input is reported: {missing_file}"
+    );
+
+    // The whole saved document is held to the same field contract.
+    let document = cli_fails(root, &["--settings-set", r#"audio_track_splitter={"bogus":1}"#], &[]);
+    assert!(
+        document.contains("unknown field `bogus`"),
+        "the saved document refuses unknown fields: {document}"
+    );
+}
+
+#[test]
+fn saved_settings_and_requests_merge_in_order() {
+    let scratch = Scratch::new("merge");
+    let root = scratch.path();
+    let faded_pair = faded_pair_wav(root);
+    let faded_input = faded_pair.display().to_string();
+    let analyze = |extra: &str| {
+        format!(r#"{{"action":"analyze","input":"{faded_input}"{extra}}}"#)
+    };
+
+    // A saved setting replaces the built-in default.
+    let saved = settings_set(root, "audio_track_splitter.detect_fades=false");
+    assert_eq!(saved["key"], json!("audio_track_splitter.detect_fades"));
+    assert_eq!(saved["value"], json!(false));
+    let saved_run = split_request(root, &[&analyze("")], &[]);
+    assert_eq!(
+        saved_run["track_count"],
+        json!(1),
+        "the saved default disables fade detection"
+    );
+
+    // An explicit request field wins over the saved setting.
+    let explicit = split_request(root, &[&analyze(r#","detect_fades":true"#)], &[]);
+    assert_eq!(
+        explicit["track_count"],
+        json!(2),
+        "the explicit field wins over the saved setting"
+    );
+
+    // The status action reports the effective merged defaults.
+    let status = split_request(root, &[r#"{"action":"status"}"#], &[]);
+    let defaults = status["defaults"].as_object().expect("the defaults object");
+    assert_eq!(defaults.len(), 7, "exactly the seven saved fields are reported");
+    assert_eq!(status["defaults"]["detect_fades"], json!(false));
+    assert_eq!(status["defaults"]["silence_threshold_db"], json!(-54.0));
+    assert_eq!(status["defaults"]["min_silence_seconds"], json!(0.3));
+    assert_eq!(status["defaults"]["padding_ms"], json!(0));
+    assert_eq!(status["defaults"]["write_tags"], json!(true));
+    assert_eq!(status["defaults"]["output_format"], json!("source"));
+    assert_eq!(status["defaults"]["name_template"], json!("{index:02} - {title}"));
+
+    // An environment override wins over the saved setting and loses to an
+    // explicit request field.
+    let env_run = split_request(
+        root,
+        &[&analyze("")],
+        &[("DISC_LIBRARY_AUDIO_TRACK_SPLITTER_DETECT_FADES", "true")],
+    );
+    assert_eq!(
+        env_run["track_count"],
+        json!(2),
+        "the environment beats the saved setting"
+    );
+    let env_refused = split_request(
+        root,
+        &[&analyze(r#","detect_fades":false"#)],
+        &[("DISC_LIBRARY_AUDIO_TRACK_SPLITTER_DETECT_FADES", "true")],
+    );
+    assert_eq!(
+        env_refused["track_count"],
+        json!(1),
+        "the explicit field beats the environment"
+    );
+
+    // The settings surface reports the saved row and refuses bad values.
+    let row = settings_get(root, "audio_track_splitter.detect_fades");
+    assert_eq!(row["key"], json!("audio_track_splitter.detect_fades"));
+    assert_eq!(row["value"], json!(false));
+    let not_a_number =
+        cli_fails(root, &["--settings-set", "audio_track_splitter.silence_threshold_db=abc"], &[]);
+    assert!(
+        not_a_number.contains("the value must be a number"),
+        "a non-number is refused: {not_a_number}"
+    );
+    let not_a_bool =
+        cli_fails(root, &["--settings-set", "audio_track_splitter.detect_fades=maybe"], &[]);
+    assert!(
+        not_a_bool.contains("the value must be true or false"),
+        "a non-boolean is refused: {not_a_bool}"
+    );
+    let negative = cli_fails(
+        root,
+        &["--settings-set", "audio_track_splitter.padding_ms=-5"],
+        &[],
+    );
+    assert!(
+        negative.contains("must not be below zero"),
+        "a negative padding is refused: {negative}"
+    );
+}
+
+#[test]
+fn manual_points_move_the_boundary_they_land_on() {
+    let scratch = Scratch::new("manual");
+    let root = scratch.path();
+    let live_set = live_set_wav(root);
+    let input = live_set.display().to_string();
+    let analyze = |points: &str| {
+        format!(r#"{{"action":"analyze","input":"{input}","manual_splits":{points}}}"#)
+    };
+
+    // A point inside a detected gap moves that cut to the point and labels
+    // it manual. The gap is frames 45056..78848; 1.3s is inside it.
+    let moved = split_request(root, &[&analyze("[1.3]")], &[]);
+    assert_eq!(moved["track_count"], json!(3));
+    let tracks = moved["tracks"].as_array().expect("three tracks");
+    assert_eq!(tracks[0]["end_frame"], json!(57_330));
+    assert_eq!(tracks[0]["end_boundary"], json!("manual"));
+    assert_eq!(tracks[1]["start_frame"], json!(57_330));
+    assert_eq!(tracks[1]["start_boundary"], json!("manual"));
+    assert_eq!(tracks[1]["end_boundary"], json!("silence"));
+
+    // A point inside loud audio adds its own cut: four tracks.
+    let added = split_request(root, &[&analyze("[0.5]")], &[]);
+    assert_eq!(added["track_count"], json!(4));
+    let tracks = added["tracks"].as_array().expect("four tracks");
+    assert_eq!(tracks[0]["end_frame"], json!(22_050));
+    assert_eq!(tracks[0]["end_boundary"], json!("manual"));
+    assert_eq!(tracks[3]["end_boundary"], json!("end"));
+
+    // A point within one window of a detected cut wins the collision. The
+    // detected cut sits at 61952; 1.405s is 61960.
+    let collided = split_request(root, &[&analyze(r#"[{"seconds":1.405}]"#)], &[]);
+    assert_eq!(collided["track_count"], json!(3));
+    let tracks = collided["tracks"].as_array().expect("three tracks");
+    assert_eq!(tracks[0]["end_frame"], json!(61_960));
+    assert_eq!(tracks[0]["end_boundary"], json!("manual"));
+    assert_eq!(tracks[1]["start_boundary"], json!("manual"));
+}
+
+#[test]
+fn served_rpc_runs_the_operation() {
+    let scratch = Scratch::new("rpc");
+    let root = scratch.path();
+    let data = scratch.data();
+    let live_set = live_set_wav(root);
+    let input = live_set.display().to_string();
+    let server = Server::start(&data);
+
+    // The operation is in the served catalog with the shape the widget
+    // declares: an action enum, the input path, and open extra fields.
+    let tools = server.tools_list()["tools"]
+        .as_array()
+        .expect("the tool catalog")
+        .clone();
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("audio_track_splitter"))
+        .unwrap_or_else(|| panic!("the audio track splitter is served: {}", tools.len()));
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["additionalProperties"], json!(true));
+    assert_eq!(
+        schema["properties"]["action"]["enum"],
+        json!(["analyze", "split", "tag", "status"])
+    );
+    assert_eq!(schema["properties"]["input"]["type"], json!("string"));
+
+    // The direct form: action and input as sibling fields.
+    let direct = server.call(
+        "audio_track_splitter",
+        json!({ "action": "analyze", "input": input }),
+    );
+    assert_eq!(direct["isError"], json!(false));
+    let direct_content: Value = serde_json::from_str(
+        direct["content"][0]["text"].as_str().expect("the content text"),
+    )
+    .expect("the content is JSON");
+    assert_eq!(direct_content["track_count"], json!(3));
+    assert_eq!(direct["structuredContent"]["track_count"], json!(3));
+    assert_eq!(direct["structuredContent"]["input"], json!(input));
+
+    // The nested envelope form reaches the same operation.
+    let nested = server.call(
+        "audio_track_splitter",
+        json!({ "input": { "action": "analyze", "input": input } }),
+    );
+    assert_eq!(nested["isError"], json!(false));
+    assert_eq!(nested["structuredContent"]["track_count"], json!(3));
+
+    // The JSON-text envelope form serves the status action.
+    let envelope = server.call(
+        "audio_track_splitter",
+        json!({ "input": r#"{"action":"status"}"# }),
+    );
+    assert_eq!(envelope["isError"], json!(false));
+    assert_eq!(envelope["structuredContent"]["action"], json!("status"));
+    assert_eq!(
+        envelope["structuredContent"]["boundaries"],
+        json!(["start", "silence", "fade", "manual", "end"])
+    );
+    let status_defaults = envelope["structuredContent"]["defaults"]
+        .as_object()
+        .expect("the defaults object");
+    assert_eq!(status_defaults.len(), 7);
+
+    // A bare input path runs the default analyze action.
+    let bare = server.call("audio_track_splitter", json!({ "input": input }));
+    assert_eq!(bare["isError"], json!(false));
+    assert_eq!(bare["structuredContent"]["track_count"], json!(3));
+
+    // A failure is reported through content with no structured payload.
+    let failed = server.call(
+        "audio_track_splitter",
+        json!({ "action": "analyze", "input": root.join("absent.wav").display().to_string() }),
+    );
+    assert_eq!(failed["isError"], json!(true));
+    assert!(failed.get("structuredContent").is_none());
+    assert!(
+        failed["content"][0]["text"]
+            .as_str()
+            .expect("the error text")
+            .contains("Cannot read"),
+        "the error names the unreadable input"
+    );
+
+    // The strict field contract holds over RPC as well.
+    let refused = server.call(
+        "audio_track_splitter",
+        json!({ "action": "analyze", "input": input, "bogus": 1 }),
+    );
+    assert_eq!(refused["isError"], json!(true));
+    assert!(refused["content"][0]["text"]
+        .as_str()
+        .expect("the error text")
+        .contains(r#"Unknown audio_track_splitter field "bogus""#));
+
+    // A saved setting written over RPC changes the live operation defaults.
+    let saved = server.call(
+        "settings_set",
+        json!({
+            "key": "audio_track_splitter.silence_threshold_db",
+            "value": -47.5,
+        }),
+    );
+    assert_eq!(saved["isError"], json!(false));
+    let status = server.call("audio_track_splitter", json!({ "action": "status" }));
+    assert_eq!(status["isError"], json!(false));
+    assert_eq!(
+        status["structuredContent"]["defaults"]["silence_threshold_db"],
+        json!(-47.5)
+    );
+}

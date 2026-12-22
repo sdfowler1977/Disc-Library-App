@@ -1323,6 +1323,118 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "analyze" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Analyzed: {input}"));
+            }
+            let summary = format!(
+                "{}  ·  {} track(s)  ·  {:.1}s  ·  {} Hz / {} ch / {} bit",
+                response["format"].as_str().unwrap_or("audio"),
+                response["track_count"].as_u64().unwrap_or(0),
+                response["duration_seconds"].as_f64().unwrap_or(0.0),
+                response["sample_rate"].as_u64().unwrap_or(0),
+                response["channels"].as_u64().unwrap_or(0),
+                response["bit_depth"].as_u64().unwrap_or(0),
+            );
+            push_wrapped(&mut lines, summary);
+            if let Some(tracks) = response["tracks"].as_array() {
+                for track in tracks {
+                    let index = track["index"].as_u64().unwrap_or(0);
+                    let start = track["start_seconds"].as_f64().unwrap_or(0.0);
+                    let end = track["end_seconds"].as_f64().unwrap_or(0.0);
+                    let boundary = track["end_boundary"].as_str().unwrap_or("");
+                    push_wrapped(
+                        &mut lines,
+                        format!("Track {index}: {start:.1}s - {end:.1}s  ·  cut at {boundary}"),
+                    );
+                }
+            }
+        }
+        "split" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Split: {input}"));
+            }
+            let summary = format!(
+                "{} track(s) written as {}",
+                response["track_count"].as_u64().unwrap_or(0),
+                response["output_format"].as_str().unwrap_or("source"),
+            );
+            push_wrapped(&mut lines, summary);
+            if let Some(files) = response["files"].as_array() {
+                for file in files {
+                    let index = file["index"].as_u64().unwrap_or(0);
+                    let name = file["file_name"].as_str().unwrap_or("");
+                    let duration = file["duration_seconds"].as_f64().unwrap_or(0.0);
+                    push_wrapped(
+                        &mut lines,
+                        format!("Track {index}: {name}  ·  {duration:.1}s"),
+                    );
+                }
+            }
+            if let Some(sheet) = response["track_sheet"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Track sheet: {sheet}"));
+            }
+        }
+        "tag" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Retagged: {input}"));
+            }
+            if response["tagged"].as_bool().unwrap_or(false) {
+                let output = response["output"].as_str().unwrap_or("the input");
+                let fields = response["fields_written"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("{}  ·  {fields} field(s) written", output),
+                );
+            } else if let Some(note) = response["note"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, note.to_owned());
+            }
+        }
+        "status" => {
+            if let Some(formats) = response["output_formats"].as_array() {
+                let summary = formats
+                    .iter()
+                    .filter_map(OperationValue::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push_wrapped(&mut lines, format!("Output formats: {summary}"));
+            }
+            if let Some(defaults) = response["defaults"].as_object() {
+                let summary = defaults
+                    .iter()
+                    .map(|(key, value)| {
+                        let text = if let Some(text) = value.as_str() {
+                            text.to_owned()
+                        } else if let Some(flag) = value.as_bool() {
+                            flag.to_string()
+                        } else if let Some(number) = value.as_f64() {
+                            format!("{number}")
+                        } else {
+                            value.to_string()
+                        };
+                        format!("{key}: {text}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ·  ");
+                push_wrapped(&mut lines, format!("Defaults: {summary}"));
+            }
+            if let Some(registry) = response["format_registry"].as_array() {
+                let summary = registry
+                    .iter()
+                    .filter_map(|entry| entry["format"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push_wrapped(&mut lines, format!("Codec formats: {summary}"));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1392,6 +1504,12 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "audio_track_splitter" {
+            let lines = format_audio_track_splitter_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1435,6 +1553,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "audio_track_splitter"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1621,7 +1740,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "audio_track_splitter"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -1722,10 +1841,59 @@ impl OperationPanel {
                     continue;
                 }
             }
+            if self.kind == "audio_track_splitter" {
+                let keep = match self.action {
+                    "analyze" => matches!(
+                        key,
+                        "input"
+                            | "silence_threshold_db"
+                            | "min_silence_seconds"
+                            | "detect_fades"
+                            | "padding_ms"
+                            | "manual_splits"
+                    ),
+                    "split" => matches!(
+                        key,
+                        "input"
+                            | "output_dir"
+                            | "output_format"
+                            | "silence_threshold_db"
+                            | "min_silence_seconds"
+                            | "detect_fades"
+                            | "padding_ms"
+                            | "manual_splits"
+                            | "name_template"
+                            | "write_tags"
+                            | "track_sheet"
+                    ),
+                    "tag" => matches!(
+                        key,
+                        "input"
+                            | "output"
+                            | "write_tags"
+                            | "title"
+                            | "artist"
+                            | "album_artist"
+                            | "album"
+                            | "track_number"
+                            | "track_total"
+                            | "disc_number"
+                            | "disc_total"
+                            | "year"
+                            | "genre"
+                            | "comment"
+                    ),
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
             values.insert(key.to_owned(), value);
         }
         for (key, rows) in &self.rows {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
+            if self.kind == "audio_track_splitter" && !matches!(self.action, "analyze" | "split") { continue; }
             if !rows.is_empty() {
                 if self.kind == "timeline_edl" && key == "sources" {
                     let mut map = serde_json::Map::new();
@@ -1843,6 +2011,26 @@ impl OperationPanel {
                             .collect(),
                     ),
                 );
+            }
+        }
+        if self.kind == "audio_track_splitter" && self.action == "tag" {
+            // The tag action carries one nested tag object: gather the flat
+            // tag fields into it and drop the ones left empty.
+            let mut tags = serde_json::Map::new();
+            for name in ["title", "artist", "album_artist", "album", "genre", "comment"] {
+                if let Some(OperationValue::String(v)) = values.remove(name) {
+                    if !v.is_empty() {
+                        tags.insert(name.into(), OperationValue::String(v));
+                    }
+                }
+            }
+            for name in ["track_number", "track_total", "disc_number", "disc_total", "year"] {
+                if let Some(value) = values.remove(name) {
+                    tags.insert(name.into(), value);
+                }
+            }
+            if !tags.is_empty() {
+                values.insert("tags".into(), OperationValue::Object(tags));
             }
         }
         serde_json::to_string(&OperationValue::Object(values)).map_err(|e| e.to_string())
@@ -2052,7 +2240,7 @@ impl App {
                 "play"
             } else if value == "network_delivery" {
                 "deliver"
-            } else if value == "memory_budget" || value == "library_catalog" {
+            } else if value == "memory_budget" || value == "library_catalog" || value == "audio_track_splitter" {
                 "status"
             } else {
                 "render"
@@ -2086,6 +2274,18 @@ impl App {
                     "hardware".into(),
                     configured["hardware"].as_bool().unwrap_or(true),
                 );
+            }
+            if value == "audio_track_splitter" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in ["write_tags", "detect_fades"] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(true));
+                }
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             self.operation.rows.clear();
@@ -2207,6 +2407,9 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                "analyze" => "analyze",
+                "split" => "split",
+                "tag" => "tag",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -2832,7 +3035,18 @@ impl App {
                 );
             } else if kind == "choice" {
                 c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
-                let choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
+                let mut choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
+                if key == "output_format" {
+                    // The format cycle presents the codec layer's canonical
+                    // order; identifiers the cycle does not name keep their
+                    // relative position at the end.
+                    choices.sort_by_key(|choice| {
+                        crate::audio_track_splitter::audio_codecs::FORMAT_CYCLE
+                            .iter()
+                            .position(|format| *format == *choice)
+                            .unwrap_or(usize::MAX)
+                    });
+                }
                 if choices.len() > 3 {
                     let current = self.operation.field(key);
                     let next = choices

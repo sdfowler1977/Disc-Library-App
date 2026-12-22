@@ -317,7 +317,15 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         // File operations accept either their native argument object or a
         // single wrapped input. Their engines validate the operation fields.
         if schema["additionalProperties"] == true {
-            if key == "input" && (args.len() != 1 || !(v.is_string() || v.is_object())) {
+            // The audio track splitter carries its own `input` field - the
+            // audio file it reads - so the envelope rule would refuse the
+            // direct form this operation is named by. Every other operation
+            // has no `input` field of its own, so `input` there is always
+            // the envelope and must stand alone.
+            if key == "input"
+                && k != "audio_track_splitter"
+                && (args.len() != 1 || !(v.is_string() || v.is_object()))
+            {
                 return Err("Use either input or direct operation arguments".into());
             }
             continue;
