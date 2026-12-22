@@ -1284,6 +1284,9 @@ fn validate_strict_operation_fields(
                 allowed,
             )?;
         }
+        "output_projector" => {
+            crate::output_projector::validate_request_fields(fields)?;
+        }
         _ => {}
     }
     Ok(())
@@ -4358,7 +4361,11 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+        "transport_srt"
+            | "render_queue"
+            | "network_delivery"
+            | "memory_budget"
+            | "output_projector"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4656,6 +4663,9 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
             }
         }
     }
+    if name == "output_projector" {
+        crate::output_projector::validate_persisted_defaults(&Value::Object(values.clone()))?;
+    }
     Ok(values)
 }
 
@@ -4739,7 +4749,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let mut explicit = object(input)?;
     if matches!(
         name,
-        "network_delivery" | "memory_budget" | "library_catalog"
+        "network_delivery"
+            | "memory_budget"
+            | "library_catalog"
+            | "output_projector"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -4798,6 +4811,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "output_projector" => Some("output_projector."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -4805,7 +4819,13 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             let Some(field) = key.strip_prefix(prefix) else {
                 continue;
             };
-            if explicit.contains_key(field) || field == "passphrase_file" {
+            // A field the request names itself is left alone. On the GUI path
+            // the request has already been merged into `fields`, so a field the
+            // panel carries is recognised there instead.
+            if explicit.contains_key(field)
+                || field == "passphrase_file"
+                || (name == "output_projector" && fields.contains_key(field))
+            {
                 continue;
             }
             let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
@@ -4822,6 +4842,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 None if origin == Origin::BuiltInDefault
                     && (fields.contains_key(field)
                         || saved.to_json() == ""
+                        || name == "output_projector"
                         || (name == "network_delivery" && field == "chunk_bytes")) =>
                 {
                     continue
@@ -4896,6 +4917,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "drive_watch" => drive_watch_operation(&x),
         "disc_identify" => disc_identify_operation(&x),
         "network_delivery" => network_delivery_operation(&x),
+        "output_projector" => crate::output_projector::operation(&x),
         "memory_budget" => memory_budget_operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {

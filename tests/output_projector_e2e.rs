@@ -1,0 +1,971 @@
+//! End-to-end tests for the output projector operation.
+//!
+//! Every test drives the real binary - the CLI flag path or the `--serve`
+//! RPC - with an isolated data directory. Nothing is mocked: the picture
+//! decode, the framing, the badge, the guides and the container encoders
+//! are the product's own. The assertions are structural wherever the host
+//! decides a value (which displays are live) and exact wherever the product
+//! computes it (the frame pixels, the bar geometry, the state file).
+
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const BIN: &str = env!("CARGO_BIN_EXE_disc-library");
+
+static SCRATCH: AtomicUsize = AtomicUsize::new(0);
+
+/// A unique scratch directory inside the project work tree, per the standing
+/// rule that all scratch stays under `bloat/`.
+fn scratch_dir(tag: &str) -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("bloat")
+        .join("scratch")
+        .join("output-projector-e2e");
+    fs::create_dir_all(&root).expect("the scratch root creates");
+    let id = SCRATCH.fetch_add(1, Ordering::SeqCst);
+    let dir = root.join(format!("{tag}-{}-{id}", std::process::id()));
+    fs::create_dir_all(&dir).expect("the test scratch creates");
+    dir
+}
+
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The serve bridge only answers peers once MCP is enabled in the settings.
+fn enable_mcp_settings(data_dir: &Path) {
+    let mut rows = [""; 11];
+    rows[9] = "true";
+    fs::write(data_dir.join("settings"), rows.join("\n")).expect("the settings write");
+}
+
+fn run_cli_args(data_dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(BIN)
+        .args(args)
+        .env("DISC_LIBRARY_DATA", data_dir)
+        .output()
+        .expect("the binary starts")
+}
+
+/// Run one operation through the CLI flag path and return its JSON result.
+fn run_cli(data_dir: &Path, flag: &str, input: Value) -> Value {
+    let output = run_cli_args(data_dir, &[flag, &input.to_string()]);
+    assert!(
+        output.status.success(),
+        "{flag} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("{flag} printed invalid JSON: {e}\n{stdout}"))
+}
+
+/// Run one operation through the CLI and return the refusal text.
+fn run_cli_failure(data_dir: &Path, flag: &str, input: Value) -> String {
+    let output = run_cli_args(data_dir, &[flag, &input.to_string()]);
+    assert!(
+        !output.status.success(),
+        "{flag} should fail but printed {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
+/// Write a solid-color P6 PPM picture and return its path.
+fn write_ppm(dir: &Path, name: &str, width: u32, height: u32, rgb: [u8; 3]) -> PathBuf {
+    let path = dir.join(name);
+    let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
+    for _ in 0..(width as usize * height as usize) {
+        bytes.extend_from_slice(&rgb);
+    }
+    fs::write(&path, bytes).expect("the PPM fixture writes");
+    path
+}
+
+// ---------------------------------------------------------------------------
+// A 24-bit bottom-up BMP reader, so the tests can assert real pixels
+// ---------------------------------------------------------------------------
+
+struct Bmp {
+    width: u32,
+    height: u32,
+    header: usize,
+    stride: usize,
+    data: Vec<u8>,
+}
+
+impl Bmp {
+    fn parse(data: &[u8]) -> Bmp {
+        assert_eq!(&data[..2], b"BM", "the BMP signature is missing");
+        let pixel_data_offset = u32::from_le_bytes(data[10..14].try_into().expect("the BMP pixel offset")) as usize;
+        assert!(pixel_data_offset >= 54, "the BMP pixel data offset is too small");
+        let width = u32::from_le_bytes(data[18..22].try_into().expect("the BMP width"));
+        let height = u32::from_le_bytes(data[22..26].try_into().expect("the BMP height"));
+        assert!(width > 0 && height > 0, "the BMP dimensions are empty");
+        let stride = (width as usize * 3 + 3) / 4 * 4;
+        assert!(
+            data.len() >= pixel_data_offset + stride * height as usize,
+            "the BMP pixel data is truncated"
+        );
+        Bmp {
+            width,
+            height,
+            header: pixel_data_offset,
+            stride,
+            data: data.to_vec(),
+        }
+    }
+
+    /// One pixel as RGB, with the origin at the top-left corner.
+    fn pixel(&self, x: u32, y: u32) -> [u8; 3] {
+        assert!(x < self.width && y < self.height, "the pixel is off the bitmap");
+        let from_bottom = self.height - 1 - y;
+        let offset = self.header + from_bottom as usize * self.stride + x as usize * 3;
+        [
+            self.data[offset + 2],
+            self.data[offset + 1],
+            self.data[offset],
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers shared by the tests
+// ---------------------------------------------------------------------------
+
+/// The top-left corner a windowed projector may occupy: the first live
+/// display's origin, or the desktop origin when no display is live.
+fn window_origin(targets: &Value) -> (i64, i64) {
+    match targets["displays"].as_array().and_then(|list| list.first()) {
+        Some(first) => (
+            first["x"].as_i64().expect("the display x"),
+            first["y"].as_i64().expect("the display y"),
+        ),
+        None => (0, 0),
+    }
+}
+
+fn open_windowed(data: &Path, targets: &Value, width: u32, height: u32) -> Value {
+    let (x, y) = window_origin(targets);
+    run_cli(
+        data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": x,
+            "y": y,
+            "width": width,
+            "height": height,
+            "badge": ""
+        }),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The served MCP surface
+// ---------------------------------------------------------------------------
+
+/// Start `--serve` on a free port with an isolated data directory and return
+/// the child guard, the port and the pairing key.
+fn start_serve(data_dir: &Path) -> (ChildGuard, u16, String) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a free port is found")
+        .local_addr()
+        .expect("the port reads")
+        .port();
+    let mut child = ChildGuard(
+        Command::new(BIN)
+            .args(["--serve", &port.to_string()])
+            .env("DISC_LIBRARY_DATA", data_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn --serve"),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().expect("stdout"))
+        .read_line(&mut line)
+        .expect("the serve output reads");
+    assert!(
+        line.contains("/mcp"),
+        "--serve failed to advertise /mcp (got {line:?})"
+    );
+    let key = fs::read_to_string(data_dir.join("harness-v2.key"))
+        .unwrap_or_else(|e| panic!("the pairing key writes: {e}"));
+    (child, port, key.trim().to_owned())
+}
+
+fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
+    let body =
+        json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server connects");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .expect("the read timeout sets");
+    write!(
+        stream,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("the request writes");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("the reply reads");
+    let reply: Value = serde_json::from_str(
+        response
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("bad RPC reply: {response}"))
+            .1,
+    )
+    .unwrap_or_else(|e| panic!("bad RPC reply: {e}: {response}"));
+    reply["result"].clone()
+}
+
+/// Call one operation over the RPC and return its structured content.
+fn tool_call(port: u16, key: &str, name: &str, arguments: Value) -> Value {
+    let result = rpc_call(
+        port,
+        key,
+        "tools/call",
+        json!({"name": name, "arguments": arguments}),
+    );
+    assert_eq!(
+        result["isError"],
+        json!(false),
+        "the tool call for {name} failed: {result}"
+    );
+    result["structuredContent"].clone()
+}
+
+/// Call one operation over the RPC and return the refusal text.
+fn tool_fails(port: u16, key: &str, name: &str, arguments: Value) -> String {
+    let result = rpc_call(
+        port,
+        key,
+        "tools/call",
+        json!({"name": name, "arguments": arguments}),
+    );
+    assert_eq!(result["isError"], json!(true), "the {name} call fails");
+    result["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// The discovery and status surfaces
+// ---------------------------------------------------------------------------
+
+#[test]
+fn targets_lists_sources_and_scene_state() {
+    let data = scratch_dir("targets");
+    let result = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+    assert_eq!(result["action"], json!("targets"));
+    let sources = result["sources"].as_array().expect("the sources list");
+    for expected in ["program", "preview", "multiview"] {
+        assert!(
+            sources.iter().any(|s| s == expected),
+            "the source {expected} is missing"
+        );
+    }
+    let scene = result["scene_catalog"].as_str().expect("the scene state");
+    assert!(
+        matches!(scene, "absent" | "loaded" | "invalid"),
+        "an unknown scene state: {scene}"
+    );
+    if scene == "absent" {
+        assert_eq!(sources.len(), 3, "an empty catalog adds no scene sources");
+    }
+    assert!(result["displays"].is_array(), "the displays list is missing");
+}
+
+#[test]
+fn status_starts_empty_and_reports_builtin_settings() {
+    let data = scratch_dir("status");
+    let result = run_cli(&data, "--output-projector", json!({"action": "status"}));
+    assert_eq!(result["action"], json!("status"));
+    assert_eq!(result["active_count"], json!(0));
+    assert_eq!(result["saved_layout_count"], json!(0));
+    assert_eq!(result["projectors"].as_array().expect("the list").len(), 0);
+    assert_eq!(result["saved_layouts"].as_array().expect("the list").len(), 0);
+    let settings = result["settings"].as_object().expect("the settings object");
+    assert_eq!(settings.len(), 8);
+    assert_eq!(settings["default_mode"]["origin"], json!("BuiltInDefault"));
+    assert_eq!(settings["default_mode"]["value"], json!("fullscreen"));
+    for (key, value) in [
+        ("default_monitor", 0),
+        ("default_window_width", 1280),
+        ("default_window_height", 720),
+    ] {
+        let entry = &settings[key];
+        assert_eq!(entry["origin"], json!("BuiltInDefault"), "{key} origin");
+        assert_eq!(entry["value"], json!(value), "{key} value");
+    }
+    for key in ["always_on_top", "save_projectors_on_exit", "hide_cursor", "preserve_aspect_ratio"] {
+        let entry = &settings[key];
+        assert_eq!(entry["origin"], json!("BuiltInDefault"), "{key} origin");
+        assert!(entry["value"].is_boolean(), "{key} value");
+    }
+    assert_eq!(settings["always_on_top"]["value"], json!(true));
+    assert_eq!(settings["save_projectors_on_exit"]["value"], json!(false));
+    assert_eq!(settings["hide_cursor"]["value"], json!(false));
+    assert_eq!(settings["preserve_aspect_ratio"]["value"], json!(true));
+    assert!(!data.join("output_projector.json").exists());
+}
+
+// ---------------------------------------------------------------------------
+// The full CLI lifecycle with real pixels
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_lifecycle_renders_real_pixels_and_persists_state() {
+    let data = scratch_dir("lifecycle");
+    let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+    let opened = open_windowed(&data, &targets, 64, 64);
+    assert_eq!(opened["action"], json!("open"));
+    let projector = &opened["projector"];
+    assert_eq!(projector["id"], json!("projector-0"));
+    assert_eq!(projector["mode"], json!("windowed"));
+    assert_eq!(projector["source"], json!("program"));
+    assert_eq!(projector["badge"], json!(""));
+    assert_eq!(projector["safe_guides"], json!(false));
+    assert_eq!(projector["width"], json!(64));
+    assert_eq!(projector["height"], json!(64));
+    assert_eq!(projector["frames"], json!(0));
+    assert!(projector["monitor"].is_null());
+    assert_eq!(projector["monitor_live"], json!(false));
+    assert_eq!(projector["always_on_top"], json!(true));
+    assert_eq!(projector["hide_cursor"], json!(false));
+    assert_eq!(projector["save_on_exit"], json!(false));
+    assert_eq!(projector["resizable"], json!(true));
+    assert_eq!(projector["aspect_locked"], json!(true));
+
+    // A real picture through the whole chain: PPM in, framed, BMP out.
+    let source = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
+    let bmp_path = data.join("frame.bmp");
+    let receipt = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": bmp_path.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert_eq!(receipt["action"], json!("render_frame"));
+    assert_eq!(receipt["projector"], json!("projector-0"));
+    assert_eq!(receipt["format"], json!("bmp"));
+    assert_eq!(receipt["width"], json!(64));
+    assert_eq!(receipt["height"], json!(64));
+    assert!(receipt["bytes"].as_u64().expect("the byte count") >= 54);
+    assert_eq!(receipt["frames"], json!(1));
+    assert_eq!(receipt["framing"]["mode"], json!("exact"));
+    assert!(
+        receipt["input"].as_str().expect("the input").contains("white.ppm"),
+        "the receipt does not name the input file"
+    );
+
+    let bmp = Bmp::parse(&fs::read(&bmp_path).expect("read the BMP"));
+    assert_eq!((bmp.width, bmp.height), (64, 64));
+    for y in 0..bmp.height {
+        for x in 0..bmp.width {
+            assert_eq!(
+                bmp.pixel(x, y),
+                [255, 255, 255],
+                "pixel {x},{y} is not the source colour"
+            );
+        }
+    }
+
+    // The badge paints its dark bar over the picture.
+    let badged_path = data.join("badged.bmp");
+    let badged = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": badged_path.to_string_lossy(),
+            "badge": "Q"
+        }),
+    );
+    assert_eq!(badged["badge"], json!("Q"));
+    let badged_bmp = Bmp::parse(&fs::read(&badged_path).expect("read the badged BMP"));
+    assert_eq!(
+        badged_bmp.pixel(20, 6),
+        [16, 16, 16],
+        "the badge bar is missing at its origin"
+    );
+
+    // The built-in preview pattern renders as a real PNG.
+    let png_path = data.join("preview.png");
+    let preview = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source": "program",
+            "source_path": "program",
+            "output": png_path.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert_eq!(preview["input"], json!("preview pattern"));
+    assert_eq!(preview["format"], json!("png"));
+    let png = fs::read(&png_path).expect("read the PNG");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "the PNG signature is missing");
+
+    // The state survives into the next process.
+    assert!(
+        data.join("output_projector.json").is_file(),
+        "the projector state file is missing"
+    );
+    let status = run_cli(&data, "--output-projector", json!({"action": "status"}));
+    assert_eq!(status["active_count"], json!(1));
+    let listed = &status["projectors"][0];
+    assert_eq!(listed["id"], json!("projector-0"));
+    assert_eq!(listed["frames"], json!(3));
+
+    // Configure writes the persisted defaults and reports what it saved.
+    let configured = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "configure",
+            "hide_cursor": true,
+            "preserve_aspect_ratio": false,
+            "default_window_width": 320
+        }),
+    );
+    assert_eq!(configured["action"], json!("configure"));
+    let saved = configured["saved"]
+        .as_array()
+        .expect("the saved list")
+        .iter()
+        .map(|v| v.as_str().expect("a saved key"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        saved,
+        vec![
+            "output_projector.hide_cursor",
+            "output_projector.preserve_aspect_ratio",
+            "output_projector.default_window_width"
+        ]
+    );
+    assert_eq!(configured["settings"]["hide_cursor"], json!(true));
+    assert_eq!(configured["settings"]["default_window_width"], json!(320));
+    let defaults = &configured["defaults"];
+    assert_eq!(defaults["hide_cursor"]["value"], json!(true));
+    assert_eq!(defaults["hide_cursor"]["origin"], json!("UserOverride"));
+    assert_eq!(
+        defaults["default_window_width"]["value"],
+        json!(320)
+    );
+
+    // The saved defaults seed the next open: the configured width and the
+    // configured flags, while the untouched mode default stays fullscreen.
+    let (x, y) = window_origin(&targets);
+    let seeded = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": x,
+            "y": y,
+            "badge": ""
+        }),
+    );
+    let seeded_projector = &seeded["projector"];
+    assert_eq!(seeded_projector["id"], json!("projector-1"));
+    assert_eq!(seeded_projector["width"], json!(320));
+    assert_eq!(seeded_projector["height"], json!(720));
+    assert_eq!(seeded_projector["hide_cursor"], json!(true));
+    assert_eq!(seeded_projector["aspect_locked"], json!(false));
+
+    // Close removes it from the open set; the layout survives only when the
+    // open asked for it.
+    let closed = run_cli(
+        &data,
+        "--output-projector",
+        json!({"action": "close", "projector": "projector-1"}),
+    );
+    assert_eq!(closed["closed"]["id"], json!("projector-1"));
+    assert_eq!(closed["active_projectors"], json!(1));
+    let status = run_cli(&data, "--output-projector", json!({"action": "status"}));
+    assert_eq!(status["active_count"], json!(1));
+
+    // close_all empties the open set; a second call has nothing to close.
+    let all = run_cli(&data, "--output-projector", json!({"action": "close_all"}));
+    assert_eq!(all["closed"].as_array().expect("the closed list").len(), 1);
+    assert_eq!(all["closed_count"], json!(1));
+    let status = run_cli(&data, "--output-projector", json!({"action": "status"}));
+    assert_eq!(status["active_count"], json!(0));
+    let again = run_cli(&data, "--output-projector", json!({"action": "close_all"}));
+    assert_eq!(again["closed_count"], json!(0));
+
+    // The saved layout of a save-on-exit open survives its close.
+    let saved_open = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": x,
+            "y": y,
+            "width": 64,
+            "height": 64,
+            "badge": "",
+            "save_on_exit": true
+        }),
+    );
+    assert_eq!(saved_open["projector"]["id"], json!("projector-2"));
+    assert_eq!(saved_open["saved_layouts"], json!(1));
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({"action": "close", "projector": "projector-2"}),
+    );
+    let status = run_cli(&data, "--output-projector", json!({"action": "status"}));
+    assert_eq!(status["saved_layout_count"], json!(1));
+    assert_eq!(status["saved_layouts"][0]["id"], json!("projector-2"));
+}
+
+// ---------------------------------------------------------------------------
+// Framing, guides and the MP4 container
+// ---------------------------------------------------------------------------
+
+#[test]
+fn framing_letterbox_stretch_and_safe_guides() {
+    let data = scratch_dir("framing");
+    let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+    open_windowed(&data, &targets, 64, 64);
+
+    // A wide picture on a square canvas letterboxes with even bars.
+    let wide = write_ppm(&data, "wide.ppm", 64, 16, [255, 255, 255]);
+    let letterbox_path = data.join("letterbox.bmp");
+    let receipt = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": wide.to_string_lossy(),
+            "output": letterbox_path.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    let framing = &receipt["framing"];
+    assert_eq!(framing["mode"], json!("letterbox"));
+    assert_eq!(framing["left"], json!(0));
+    assert_eq!(framing["right"], json!(0));
+    assert_eq!(framing["top"], json!(24));
+    assert_eq!(framing["bottom"], json!(24));
+    let bmp = Bmp::parse(&fs::read(&letterbox_path).expect("read the BMP"));
+    assert_eq!(bmp.pixel(32, 0), [0, 0, 0], "the top bar is not black");
+    assert_eq!(
+        bmp.pixel(32, 32),
+        [255, 255, 255],
+        "the drawn band is not the source colour"
+    );
+
+    // An unlocked projector stretches the picture over the whole canvas.
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({"action": "close", "projector": "projector-0"}),
+    );
+    let (x, y) = window_origin(&targets);
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": x,
+            "y": y,
+            "width": 64,
+            "height": 64,
+            "badge": "",
+            "aspect_locked": false
+        }),
+    );
+    let stretch_path = data.join("stretch.bmp");
+    let receipt = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-1",
+            "source_path": wide.to_string_lossy(),
+            "output": stretch_path.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert_eq!(receipt["framing"]["mode"], json!("stretch"));
+    assert_eq!(receipt["framing"]["top"], json!(0));
+    assert_eq!(receipt["framing"]["bottom"], json!(0));
+    let bmp = Bmp::parse(&fs::read(&stretch_path).expect("read the BMP"));
+    assert_eq!(
+        bmp.pixel(32, 0),
+        [255, 255, 255],
+        "the stretched picture lost its edge"
+    );
+
+    // The safe guides draw their white bounds over the picture. A dark
+    // source keeps the white guide lines distinguishable from the picture.
+    let dark = write_ppm(&data, "dark64.ppm", 64, 64, [40, 40, 40]);
+    let guides_path = data.join("guides.bmp");
+    let receipt = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-1",
+            "source_path": dark.to_string_lossy(),
+            "output": guides_path.to_string_lossy(),
+            "badge": "",
+            "safe_guides": true
+        }),
+    );
+    assert_eq!(receipt["safe_guides"], json!(true));
+    let bmp = Bmp::parse(&fs::read(&guides_path).expect("read the BMP"));
+    assert_eq!(
+        bmp.pixel(6, 30),
+        [255, 255, 255],
+        "the 80% guide is missing at its left edge"
+    );
+    assert_eq!(
+        bmp.pixel(3, 30),
+        [255, 255, 255],
+        "the 90% guide is missing at its left edge"
+    );
+
+    // Without the guides the same spots carry the picture.
+    let plain_path = data.join("plain.bmp");
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-1",
+            "source_path": dark.to_string_lossy(),
+            "output": plain_path.to_string_lossy(),
+            "badge": "",
+            "safe_guides": false
+        }),
+    );
+    let bmp = Bmp::parse(&fs::read(&plain_path).expect("read the BMP"));
+    assert_eq!(bmp.pixel(6, 30), [40, 40, 40]);
+    assert_eq!(bmp.pixel(3, 30), [40, 40, 40]);
+}
+
+#[test]
+fn mp4_render_writes_real_container_bytes() {
+    let data = scratch_dir("mp4");
+    let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+    open_windowed(&data, &targets, 64, 64);
+    let source = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
+    let mp4_path = data.join("frame.mp4");
+    let receipt = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": mp4_path.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert_eq!(receipt["format"], json!("mp4"));
+    assert_eq!(receipt["width"], json!(64));
+    assert_eq!(receipt["height"], json!(64));
+    let data_bytes = fs::read(&mp4_path).expect("read the MP4");
+    assert!(data_bytes.len() >= 8, "the MP4 is too small");
+    assert_eq!(&data_bytes[4..8], b"ftyp", "the MP4 box signature is missing");
+}
+
+// ---------------------------------------------------------------------------
+// Strict validation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn strict_validation_rejects_unknown_fields_actions_and_bad_values() {
+    let data = scratch_dir("strict");
+    let flag = "--output-projector";
+    let refusal = run_cli_failure(&data, flag, json!({"action": "open", "bogus": true}));
+    assert!(refusal.contains("Unknown field"), "{refusal}");
+    let refusal = run_cli_failure(&data, flag, json!({"action": "frobnicate"}));
+    assert!(refusal.contains("Unsupported action"), "{refusal}");
+    let refusal = run_cli_failure(&data, flag, json!({"action": "open", "width": "abc"}));
+    assert!(refusal.contains("whole number"), "{refusal}");
+    let refusal = run_cli_failure(&data, flag, json!({"action": "open", "source": "bogus"}));
+    assert!(refusal.contains("Unsupported source target"), "{refusal}");
+    let refusal = run_cli_failure(
+        &data,
+        flag,
+        json!({"action": "open", "mode": "windowed", "x": 0, "y": 0, "width": 0, "height": 64}),
+    );
+    assert!(refusal.contains("width 0 is out of range"), "{refusal}");
+    let refusal = run_cli_failure(
+        &data,
+        flag,
+        json!({"action": "open", "mode": "fullscreen", "monitor": 99}),
+    );
+    assert!(refusal.contains("exceeds the 64 limit"), "{refusal}");
+    let refusal = run_cli_failure(&data, flag, json!({"action": "configure"}));
+    assert!(
+        refusal.contains("configure requires at least one output_projector setting"),
+        "{refusal}"
+    );
+
+    // The render cases need a live projector.
+    let targets = run_cli(&data, flag, json!({"action": "targets"}));
+    open_windowed(&data, &targets, 64, 64);
+    let refusal = run_cli_failure(
+        &data,
+        flag,
+        json!({"action": "render_frame", "projector": "projector-99", "output": data.join("out.png").to_string_lossy()}),
+    );
+    assert!(refusal.contains("unknown projector"), "{refusal}");
+    let bogus_path = data.join("picture.xyz");
+    fs::write(&bogus_path, b"x").expect("the fixture writes");
+    let refusal = run_cli_failure(
+        &data,
+        flag,
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": bogus_path.to_string_lossy(),
+            "output": data.join("out.png").to_string_lossy()
+        }),
+    );
+    assert!(refusal.contains("Unsupported input format"), "{refusal}");
+    let refusal = run_cli_failure(
+        &data,
+        flag,
+        json!({"action": "render_frame", "projector": "projector-0"}),
+    );
+    assert!(refusal.contains("output path"), "{refusal}");
+    let refusal = run_cli_failure(
+        &data,
+        flag,
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "output": data.join("out.gif").to_string_lossy()
+        }),
+    );
+    assert!(refusal.contains("Unsupported output format"), "{refusal}");
+    let refusal = run_cli_failure(
+        &data,
+        flag,
+        json!({"action": "close", "projector": "projector-99"}),
+    );
+    assert!(refusal.contains("unknown projector"), "{refusal}");
+    let refusal = run_cli_failure(
+        &data,
+        flag,
+        json!({"action": "render_frame", "projector": 1, "output": data.join("out.png").to_string_lossy()}),
+    );
+    assert!(refusal.contains("must be a string"), "{refusal}");
+}
+
+// ---------------------------------------------------------------------------
+// Persisted defaults and request precedence
+// ---------------------------------------------------------------------------
+
+#[test]
+fn persisted_settings_default_open_behavior_and_request_precedence() {
+    let data = scratch_dir("settings");
+    for pair in [
+        "output_projector.default_mode=windowed",
+        "output_projector.default_window_width=320",
+        "output_projector.default_window_height=240",
+    ] {
+        let output = run_cli_args(&data, &["--settings-set", pair]);
+        assert!(
+            output.status.success(),
+            "the settings save failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let status = run_cli(&data, "--output-projector", json!({"action": "status"}));
+    let settings = status["settings"].as_object().expect("the settings");
+    assert_eq!(settings["default_mode"]["origin"], json!("UserOverride"));
+    assert_eq!(settings["default_mode"]["value"], json!("windowed"));
+    assert_eq!(settings["default_window_width"]["value"], json!(320));
+    assert_eq!(settings["default_window_height"]["value"], json!(240));
+
+    // Without a mode or a size in the request the saved defaults apply.
+    let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+    let (x, y) = window_origin(&targets);
+    let opened = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "source": "program",
+            "x": x,
+            "y": y,
+            "badge": ""
+        }),
+    );
+    assert_eq!(opened["projector"]["mode"], json!("windowed"));
+    assert_eq!(opened["projector"]["width"], json!(320));
+    assert_eq!(opened["projector"]["height"], json!(240));
+
+    // An explicit request field outranks the saved default.
+    let displays_live = !targets["displays"]
+        .as_array()
+        .expect("the displays")
+        .is_empty();
+    let opened = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "fullscreen",
+            "source": "program",
+            "monitor": 0
+        }),
+    );
+    assert_eq!(opened["projector"]["mode"], json!("fullscreen"));
+    if displays_live {
+        assert!(opened["projector"]["width"].as_u64().expect("the width") > 0);
+        assert_eq!(opened["projector"]["monitor_live"], json!(true));
+    } else {
+        assert_eq!(opened["projector"]["width"], json!(0));
+        assert_eq!(opened["projector"]["height"], json!(0));
+        assert_eq!(opened["projector"]["monitor_live"], json!(false));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The served MCP surface
+// ---------------------------------------------------------------------------
+
+#[test]
+fn serve_rpc_delivers_targets_and_full_lifecycle() {
+    let data = scratch_dir("rpc");
+    enable_mcp_settings(&data);
+    let (_server, port, key) = start_serve(&data);
+
+    // The operation is served with the schema the widget declares.
+    let catalog = rpc_call(port, &key, "tools/list", json!({}));
+    let tools = catalog["tools"].as_array().expect("the tools");
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "output_projector")
+        .unwrap_or_else(|| panic!("output_projector is not served"));
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["additionalProperties"], json!(false));
+    let properties = schema["properties"].as_object().expect("the properties");
+    assert!(properties.contains_key("input"), "the input property is missing");
+    let actions = schema["properties"]["action"]["enum"]
+        .as_array()
+        .expect("the action enum");
+    for expected in [
+        "targets",
+        "open",
+        "render_frame",
+        "configure",
+        "close",
+        "close_all",
+        "status",
+    ] {
+        assert!(
+            actions.iter().any(|v| v == expected),
+            "the served action enum lacks {expected}"
+        );
+    }
+    for expected in [
+        "mode",
+        "monitor",
+        "source",
+        "source_path",
+        "output",
+        "badge",
+        "safe_guides",
+    ] {
+        assert!(
+            properties.contains_key(expected),
+            "the served schema lacks {expected}"
+        );
+    }
+
+    // The full lifecycle over RPC.
+    let targets = tool_call(port, &key, "output_projector", json!({"action": "targets"}));
+    assert_eq!(targets["action"], json!("targets"));
+    let (x, y) = window_origin(&targets);
+    let opened = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": x,
+            "y": y,
+            "width": 64,
+            "height": 64,
+            "badge": ""
+        }),
+    );
+    assert_eq!(opened["projector"]["id"], json!("projector-0"));
+
+    let source = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
+    let bmp_path = data.join("frame.bmp");
+    let receipt = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": bmp_path.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert_eq!(receipt["format"], json!("bmp"));
+    assert_eq!(receipt["frames"], json!(1));
+    let bmp = Bmp::parse(&fs::read(&bmp_path).expect("read the BMP"));
+    assert_eq!(bmp.pixel(32, 32), [255, 255, 255]);
+
+    let status = tool_call(port, &key, "output_projector", json!({"action": "status"}));
+    assert_eq!(status["active_count"], json!(1));
+
+    let closed = tool_call(port, &key, "output_projector", json!({"action": "close_all"}));
+    assert_eq!(closed["closed_count"], json!(1));
+    let status = tool_call(port, &key, "output_projector", json!({"action": "status"}));
+    assert_eq!(status["active_count"], json!(0));
+
+    // A refused call carries the reason in its content.
+    let refusal = tool_fails(
+        port,
+        &key,
+        "output_projector",
+        json!({"action": "open", "source": "bogus"}),
+    );
+    assert!(refusal.contains("Unsupported source target"), "{refusal}");
+}

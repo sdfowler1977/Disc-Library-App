@@ -1,0 +1,2625 @@
+//! Fullscreen and windowed output projectors.
+//!
+//! A projector mirrors one source — the program, the preview, a scene, a
+//! source or the multiview — onto a monitor or onto a window. Sessions are
+//! persisted in the data folder so the command line, the served RPC surface
+//! and the GUI all see the same projectors. Rendering reads a real input
+//! picture (PPM, BMP or PNG) or composes a real preview pattern and writes
+//! real PNG, BMP or MP4 frames with aspect-ratio-preserving framing,
+//! optional safe-area guides and an optional on-screen display badge.
+//!
+//! Everything runs in this process: no external program is started, no
+//! frame is synthesised without real pixels behind it, and every written
+//! file is checked against the format its name claims.
+
+use crate::disc::R;
+use crate::screen_capture::studio::scene::SceneSet;
+use serde_json::{json, Map, Value};
+use std::fs;
+use std::path::{Component, Path};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The file the projector sessions persist in, under the data folder.
+const STATE_FILE_NAME: &str = "output_projector.json";
+/// The largest edge a rendered projector frame may carry.
+const MAX_CANVAS_EDGE: u32 = 16_384;
+/// The largest frame area a rendered projector frame may carry.
+const MAX_PROJECTOR_PIXELS: u64 = 8_192 * 8_192;
+/// The default in-process byte budget one render may draw under.
+const DEFAULT_OPERATION_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+/// The largest window dimension and coordinate the program accepts.
+const MAX_DIMENSION: i64 = 65_536;
+/// The largest monitor index the program accepts.
+const MAX_MONITOR_INDEX: i64 = 64;
+/// The largest badge the on-screen display carries.
+const MAX_BADGE_LEN: usize = 64;
+/// The size of the built-in preview pattern.
+const PREVIEW_WIDTH: u32 = 1_280;
+const PREVIEW_HEIGHT: u32 = 720;
+
+/// The persisted default for the opening mode.
+const KEY_DEFAULT_MODE: &str = "output_projector.default_mode";
+/// The persisted default for the always-on-top flag.
+const KEY_ALWAYS_ON_TOP: &str = "output_projector.always_on_top";
+/// The persisted default for save-on-exit.
+const KEY_SAVE_ON_EXIT: &str = "output_projector.save_projectors_on_exit";
+/// The persisted default for hiding the cursor.
+const KEY_HIDE_CURSOR: &str = "output_projector.hide_cursor";
+/// The persisted default for aspect-ratio preservation.
+const KEY_PRESERVE_ASPECT: &str = "output_projector.preserve_aspect_ratio";
+/// The persisted default monitor binding.
+const KEY_DEFAULT_MONITOR: &str = "output_projector.default_monitor";
+/// The persisted default window width.
+const KEY_DEFAULT_WINDOW_WIDTH: &str = "output_projector.default_window_width";
+/// The persisted default window height.
+const KEY_DEFAULT_WINDOW_HEIGHT: &str = "output_projector.default_window_height";
+
+/// Every persisted `output_projector.*` setting, in request-field order.
+const SETTING_FIELDS: [&str; 8] = [
+    "default_mode",
+    "always_on_top",
+    "save_projectors_on_exit",
+    "hide_cursor",
+    "preserve_aspect_ratio",
+    "default_monitor",
+    "default_window_width",
+    "default_window_height",
+];
+
+/// Every action the operation carries.
+pub const ACTIONS: [&str; 7] = [
+    "targets",
+    "open",
+    "render_frame",
+    "configure",
+    "close",
+    "close_all",
+    "status",
+];
+
+// ---------------------------------------------------------------------------
+// The picture frame and its budget
+// ---------------------------------------------------------------------------
+
+/// One RGBA picture the projector composes.
+#[derive(Clone, Debug, PartialEq)]
+struct Frame {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl Frame {
+    fn new(width: u32, height: u32) -> R<Self> {
+        let area = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or("projector frame dimensions overflow".to_owned())?;
+        Ok(Self {
+            width,
+            height,
+            pixels: vec![0u8; area],
+        })
+    }
+
+    fn get(&self, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        [
+            self.pixels[offset],
+            self.pixels[offset + 1],
+            self.pixels[offset + 2],
+            self.pixels[offset + 3],
+        ]
+    }
+
+    fn put(&mut self, x: u32, y: u32, color: [u8; 4]) {
+        let offset = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        self.pixels[offset..offset + 4].copy_from_slice(&color);
+    }
+}
+
+/// Validate a frame's pixel count and in-process byte budget before it is
+/// drawn.
+fn validate_pixel_budget(width: u32, height: u32, budget_bytes: usize) -> R<()> {
+    if width == 0 || height == 0 {
+        return Err("projector frame dimensions must be positive".to_owned());
+    }
+    if width > MAX_CANVAS_EDGE || height > MAX_CANVAS_EDGE {
+        return Err(format!(
+            "projector frame edge {width}x{height} exceeds the {MAX_CANVAS_EDGE}-pixel limit"
+        ));
+    }
+    let area = u64::from(width) * u64::from(height);
+    if area > MAX_PROJECTOR_PIXELS {
+        return Err(format!(
+            "projector frame {width}x{height} exceeds the {MAX_PROJECTOR_PIXELS}-pixel budget"
+        ));
+    }
+    if area.saturating_mul(4) > budget_bytes as u64 {
+        return Err(format!(
+            "projector frame {width}x{height} needs more than the {budget_bytes}-byte operation budget"
+        ));
+    }
+    Ok(())
+}
+
+/// The byte budget one render may draw under.
+fn default_operation_budget_bytes() -> usize {
+    DEFAULT_OPERATION_BUDGET_BYTES
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+/// Reject `.` and `..` components in a supplied path.
+fn reject_path_traversal(path: &Path, label: &str) -> R<()> {
+    for component in path.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir | Component::Prefix(_) | Component::RootDir => {}
+            Component::ParentDir => {
+                return Err(format!("{label} must not contain '..'"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a supplied input picture path: non-empty, no traversal, and a
+/// real file once symlinks are resolved.
+fn validate_source_path(path: &Path) -> R<std::path::PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err("source_path is empty".to_owned());
+    }
+    reject_path_traversal(path, "source_path")?;
+    let root = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("source_path: {e}"))?
+            .join(path)
+    };
+    let canonical =
+        fs::canonicalize(&root).map_err(|e| format!("source_path {}: {e}", root.display()))?;
+    if !canonical.is_file() {
+        return Err(format!("source_path {} is not a file", canonical.display()));
+    }
+    Ok(canonical)
+}
+
+/// Validate a supplied output path: non-empty, no traversal, and not an
+/// existing directory.
+fn validate_output_writable(path: &Path) -> R<std::path::PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err("output is empty".to_owned());
+    }
+    reject_path_traversal(path, "output")?;
+    let canonical = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("output: {e}"))?
+            .join(path)
+    };
+    if canonical.is_dir() {
+        return Err(format!("output {} is a directory", canonical.display()));
+    }
+    Ok(canonical)
+}
+
+/// Refuse a value outside a fixed list, naming the whole list in the error.
+fn format_enum(label: &str, value: &str, allowed: &[&str]) -> R<String> {
+    if allowed.contains(&value) {
+        return Ok(value.to_owned());
+    }
+    Err(format!(
+        "Unsupported {label}. Supported: {}",
+        allowed.join(", ")
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// PNG decoding (RFC 1951 deflate, RFC 2083 PNG)
+// ---------------------------------------------------------------------------
+
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+const PNG_MAX_CHUNKS: usize = 8_192;
+/// The extra bits each length code 257..=285 carries (RFC 1951 3.2.5).
+const PNG_LENGTH_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+/// The base length each length code 257..=285 starts from.
+const PNG_LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+];
+/// The extra bits each distance code 0..=29 carries.
+const PNG_DISTANCE_EXTRA: [u8; 30] = [
+    0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    14, 14,
+];
+/// The base distance each distance code 0..=29 starts from.
+const PNG_DISTANCE_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+
+fn be_u32(bytes: &[u8]) -> R<u32> {
+    if bytes.len() < 4 {
+        return Err("projector picture is truncated".to_owned());
+    }
+    Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn chunk_name(bytes: &[u8; 4]) -> &'static str {
+    match bytes {
+        b"IHDR" => "IHDR",
+        b"PLTE" => "PLTE",
+        b"tRNS" => "tRNS",
+        b"IDAT" => "IDAT",
+        b"IEND" => "IEND",
+        _ => "unknown",
+    }
+}
+
+fn crc32_chunk(kind: &[u8; 4], data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (index, entry) in table.iter_mut().enumerate() {
+        let mut value = index as u32;
+        for _ in 0..8 {
+            value = if value & 1 != 0 {
+                0xEDB8_8320 ^ (value >> 1)
+            } else {
+                value >> 1
+            };
+        }
+        *entry = value;
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    for byte in kind.iter().chain(data.iter()) {
+        crc = table[((crc ^ u32::from(*byte)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn try_grow(buffer: &mut Vec<u8>, additional: usize) -> R<()> {
+    if buffer.len().saturating_add(additional) > DEFAULT_OPERATION_BUDGET_BYTES {
+        return Err(format!(
+            "projector picture exceeds the {DEFAULT_OPERATION_BUDGET_BYTES}-byte budget"
+        ));
+    }
+    buffer.reserve(additional);
+    Ok(())
+}
+
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    bit: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, bit: 0 }
+    }
+
+    fn bits(&mut self, count: usize) -> R<u32> {
+        let mut value = 0u32;
+        for position in 0..count {
+            let byte = (self.bit + position) / 8;
+            let byte_value = *self
+                .bytes
+                .get(byte)
+                .ok_or("projector picture stream ended inside a code".to_owned())?;
+            value |= u32::from((byte_value >> ((self.bit + position) % 8)) & 1) << position;
+        }
+        self.bit += count;
+        Ok(value)
+    }
+
+    fn align(&mut self) {
+        self.bit = (self.bit + 7) / 8 * 8;
+    }
+}
+
+/// A canonical Huffman code: how many codes each length holds, where each
+/// length's symbols begin, and the symbols themselves ordered by length.
+struct HuffmanCode {
+    counts: Vec<u16>,
+    offsets: Vec<u16>,
+    symbols: Vec<u16>,
+}
+
+fn huffman_build(lengths: &[u8]) -> HuffmanCode {
+    let mut counts = vec![0u16; 16];
+    for length in lengths {
+        counts[*length as usize] += 1;
+    }
+    let mut offsets = vec![0u16; 16];
+    for index in 1..16 {
+        offsets[index] = offsets[index - 1] + counts[index - 1];
+    }
+    let total = lengths
+        .iter()
+        .fold(0usize, |sum, length| sum + usize::from(*length != 0))
+        .min(u16::MAX as usize);
+    let mut symbols = vec![0u16; total];
+    for (symbol, length) in lengths.iter().enumerate() {
+        if *length != 0 {
+            symbols[offsets[*length as usize] as usize] = symbol as u16;
+            offsets[*length as usize] += 1;
+        }
+    }
+    HuffmanCode {
+        counts,
+        offsets,
+        symbols,
+    }
+}
+
+/// Decode one canonical Huffman symbol, reading bits most-significant first.
+fn huffman_decode(reader: &mut BitReader, code: &HuffmanCode) -> R<u16> {
+    let mut bases = [0u32; 16];
+    let mut next = 0u32;
+    for length in 1..=15usize {
+        bases[length] = next;
+        next = (next + u32::from(code.counts[length])) << 1;
+    }
+    let mut value = 0u32;
+    for length in 1..=15usize {
+        value |= reader.bits(1)?;
+        let span = u32::from(code.counts[length]);
+        if span > 0 && value >= bases[length] && value - bases[length] < span {
+            let index =
+                code.offsets[length] as usize + (value - bases[length]) as usize;
+            return Ok(*code
+                .symbols
+                .get(index)
+                .ok_or("projector picture Huffman table is truncated".to_owned())?);
+        }
+    }
+    Err("projector picture contains an invalid Huffman code".to_owned())
+}
+
+/// Read the code-length table of a dynamic block and build the literal and
+/// distance trees it describes.
+fn read_dynamic_trees(reader: &mut BitReader) -> R<(HuffmanCode, HuffmanCode)> {
+    const ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let hlit = 257 + reader.bits(5)? as usize;
+    let hdist = 1 + reader.bits(5)? as usize;
+    let hclen = 4 + reader.bits(4)? as usize;
+    let mut code_lengths = vec![0u8; 19];
+    for index in 0..hclen {
+        code_lengths[ORDER[index]] = reader.bits(3)? as u8;
+    }
+    let cl_code = huffman_build(&code_lengths);
+    let mut lengths = vec![0u8; hlit + hdist];
+    let mut pos = 0usize;
+    while pos < lengths.len() {
+        let symbol = huffman_decode(reader, &cl_code)?;
+        match symbol {
+            0..=15 => {
+                lengths[pos] = symbol as u8;
+                pos += 1;
+            }
+            16 => {
+                if pos == 0 {
+                    return Err(
+                        "projector picture repeats a code length before one exists".to_owned()
+                    );
+                }
+                let previous = lengths[pos - 1];
+                let repeat = 3 + reader.bits(2)? as usize;
+                for _ in 0..repeat {
+                    if pos >= lengths.len() {
+                        return Err("projector picture code length table is too long".to_owned());
+                    }
+                    lengths[pos] = previous;
+                    pos += 1;
+                }
+            }
+            17 => {
+                let repeat = 3 + reader.bits(3)? as usize;
+                for _ in 0..repeat {
+                    if pos >= lengths.len() {
+                        return Err("projector picture code length table is too long".to_owned());
+                    }
+                    lengths[pos] = 0;
+                    pos += 1;
+                }
+            }
+            _ => {
+                let repeat = 11 + reader.bits(7)? as usize;
+                for _ in 0..repeat {
+                    if pos >= lengths.len() {
+                        return Err("projector picture code length table is too long".to_owned());
+                    }
+                    lengths[pos] = 0;
+                    pos += 1;
+                }
+            }
+        }
+    }
+    Ok((
+        huffman_build(&lengths[..hlit]),
+        huffman_build(&lengths[hlit..]),
+    ))
+}
+
+fn fixed_literal_code() -> HuffmanCode {
+    let mut lengths = vec![0u8; 288];
+    for (symbol, length) in lengths.iter_mut().enumerate() {
+        *length = match symbol {
+            0..=143 => 8,
+            144..=255 => 9,
+            256..=279 => 7,
+            _ => 8,
+        };
+    }
+    huffman_build(&lengths)
+}
+
+fn fixed_distance_code() -> HuffmanCode {
+    huffman_build(&vec![5u8; 30])
+}
+
+/// Inflate one zlib stream into the raw picture bytes.
+fn inflate(data: &[u8], budget_bytes: usize) -> R<Vec<u8>> {
+    let mut reader = BitReader::new(data);
+    let mut out = Vec::new();
+    loop {
+        let final_block = reader.bits(1)? == 1;
+        let kind = reader.bits(2)?;
+        match kind {
+            0 => {
+                reader.align();
+                if reader.bit / 8 + 4 > data.len() {
+                    return Err("projector picture stored block is truncated".to_owned());
+                }
+                let byte_offset = reader.bit / 8;
+                let length = u16::from_le_bytes([data[byte_offset], data[byte_offset + 1]]);
+                let complement =
+                    u16::from_le_bytes([data[byte_offset + 2], data[byte_offset + 3]]);
+                if length != !complement & 0xFFFF {
+                    return Err("projector picture stored block is corrupt".to_owned());
+                }
+                reader.bit = (byte_offset + 4) * 8;
+                try_grow(&mut out, usize::from(length))?;
+                for index in 0..usize::from(length) {
+                    let byte = *data
+                        .get(byte_offset + 4 + index)
+                        .ok_or("projector picture stored block is truncated".to_owned())?;
+                    out.push(byte);
+                }
+            }
+            1 | 2 => {
+                let (literal, distance) = if kind == 1 {
+                    (fixed_literal_code(), fixed_distance_code())
+                } else {
+                    read_dynamic_trees(&mut reader)?
+                };
+                loop {
+                    let symbol = huffman_decode(&mut reader, &literal)?;
+                    match symbol {
+                        0..=255 => {
+                            try_grow(&mut out, 1)?;
+                            out.push(symbol as u8);
+                        }
+                        256 => break,
+                        length_symbol => {
+                            let index = usize::from(length_symbol).checked_sub(257).ok_or_else(|| {
+                                "projector picture carries an unknown length code".to_owned()
+                            })?;
+                            if index >= PNG_LENGTH_EXTRA.len() {
+                                return Err(
+                                    "projector picture carries an unknown length code".to_owned()
+                                );
+                            }
+                            let length = u32::from(PNG_LENGTH_BASE[index])
+                                + reader.bits(usize::from(PNG_LENGTH_EXTRA[index]))?;
+                            let distance_symbol = huffman_decode(&mut reader, &distance)?;
+                            let distance_index = usize::from(distance_symbol);
+                            if distance_index >= PNG_DISTANCE_EXTRA.len() {
+                                return Err(
+                                    "projector picture carries an unknown distance code".to_owned()
+                                );
+                            }
+                            let distance = u32::from(PNG_DISTANCE_BASE[distance_index])
+                                + reader.bits(usize::from(PNG_DISTANCE_EXTRA[distance_index]))?;
+                            if distance as usize > out.len() {
+                                return Err(
+                                    "projector picture distance reaches before the picture"
+                                        .to_owned(),
+                                );
+                            }
+                            let start = out.len() - distance as usize;
+                            for offset in 0..length as usize {
+                                let byte = out[start + offset];
+                                try_grow(&mut out, 1)?;
+                                out.push(byte);
+                            }
+                        }
+                    }
+                    if out.len() > budget_bytes {
+                        return Err(format!(
+                            "projector picture exceeds the {budget_bytes}-byte budget"
+                        ));
+                    }
+                }
+            }
+            _ => return Err("projector picture carries an unknown block type".to_owned()),
+        }
+        if final_block {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Decode PNG bytes into an RGBA frame.
+fn decode_png(data: &[u8]) -> R<Frame> {
+    if data.len() < 8 || data[..8] != PNG_SIGNATURE {
+        return Err("projector picture is not a PNG".to_owned());
+    }
+    let mut offset = 8;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut depth = 0u8;
+    let mut color = 0u8;
+    let mut interlace = 0u8;
+    let mut compression = 0u8;
+    let mut filter = 0u8;
+    let mut palette = Vec::new();
+    let mut transparency = None;
+    let mut compressed = Vec::new();
+    let mut ended = false;
+    for _ in 0..PNG_MAX_CHUNKS {
+        if offset + 12 > data.len() {
+            return Err("projector picture PNG is truncated".to_owned());
+        }
+        let length = be_u32(&data[offset..])? as usize;
+        let kind = [
+            data[offset + 4],
+            data[offset + 5],
+            data[offset + 6],
+            data[offset + 7],
+        ];
+        let name = chunk_name(&kind);
+        if offset + 12 + length > data.len() {
+            return Err("projector picture PNG chunk is truncated".to_owned());
+        }
+        let payload = &data[offset + 8..offset + 8 + length];
+        let expected_crc = be_u32(&data[offset + 8 + length..])?;
+        if crc32_chunk(&kind, payload) != expected_crc {
+            return Err(format!("projector picture PNG {name} CRC does not match"));
+        }
+        match name {
+            "IHDR" => {
+                if length != 13 {
+                    return Err("projector picture PNG IHDR has the wrong length".to_owned());
+                }
+                width = be_u32(payload)?;
+                height = be_u32(&payload[4..])?;
+                depth = payload[8];
+                color = payload[9];
+                compression = payload[10];
+                filter = payload[11];
+                interlace = payload[12];
+                if width == 0 || height == 0 {
+                    return Err("projector picture PNG carries a zero dimension".to_owned());
+                }
+            }
+            "PLTE" => {
+                if length % 3 != 0 || length > 768 {
+                    return Err("projector picture PNG palette is malformed".to_owned());
+                }
+                palette = payload.to_vec();
+            }
+            "tRNS" => {
+                transparency = Some(payload.to_vec());
+            }
+            "IDAT" => {
+                try_grow(&mut compressed, length)?;
+                compressed.extend_from_slice(payload);
+            }
+            "IEND" => {
+                ended = true;
+                break;
+            }
+            _ => {}
+        }
+        offset += 12 + length;
+    }
+    if !ended || width == 0 || height == 0 {
+        return Err("projector picture PNG is missing IHDR or IEND".to_owned());
+    }
+    if compression != 0 || filter != 0 {
+        return Err("projector picture PNG uses an unsupported compression or filter".to_owned());
+    }
+    if interlace != 0 {
+        return Err("projector picture PNG is interlaced".to_owned());
+    }
+    let channels = match color {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        _ => return Err("projector picture PNG colour type is unsupported".to_owned()),
+    };
+    let allowed_depths: &[u8] = match color {
+        0 => &[1, 2, 4, 8, 16],
+        3 => &[1, 2, 4, 8],
+        _ => &[8, 16],
+    };
+    if !allowed_depths.contains(&depth) {
+        return Err(format!(
+            "projector picture PNG depth {depth} is unsupported for colour type {color}"
+        ));
+    }
+    validate_pixel_budget(width, height, default_operation_budget_bytes())?;
+    let raw = inflate(&compressed, default_operation_budget_bytes())?;
+    let stride = (width as usize * channels as usize * depth as usize + 7) / 8;
+    if raw.len() < (stride + 1) * height as usize {
+        return Err("projector picture PNG pixel data is truncated".to_owned());
+    }
+    let mut frame = Frame::new(width, height)?;
+    let mut previous = vec![0u8; stride];
+    let mut input = 1usize;
+    for y in 0..height {
+        let filter_kind = raw[input];
+        input += 1;
+        let mut current = vec![0u8; stride];
+        current.copy_from_slice(&raw[input..input + stride]);
+        input += stride;
+        defilter(filter_kind, &mut current, &previous, stride)?;
+        for x in 0..width {
+            frame.put(
+                x,
+                y,
+                decode_png_sample(&current, x, channels, depth, &palette, transparency.as_deref())?,
+            );
+        }
+        previous = current;
+    }
+    Ok(frame)
+}
+
+/// Read one pixel out of a defiltered PNG row.
+fn decode_png_sample(
+    row: &[u8],
+    x: u32,
+    channels: u8,
+    depth: u8,
+    palette: &[u8],
+    transparency: Option<&[u8]>,
+) -> R<[u8; 4]> {
+    let d = usize::from(depth);
+    let c = usize::from(channels);
+    let read_bits = |bit: usize, bits: usize| -> R<u32> {
+        let mut value = 0u32;
+        for b in 0..bits {
+            let position = bit + b;
+            let source = *row
+                .get(position / 8)
+                .ok_or("projector picture PNG sample is truncated".to_owned())?;
+            value = (value << 1) | u32::from((source >> (7 - (position % 8))) & 1);
+        }
+        Ok(value)
+    };
+    let scale = |value: u32, bits: u32| -> u8 {
+        match bits {
+            16 => (value >> 8) as u8,
+            8 => value as u8,
+            4 => (value * 17) as u8,
+            2 => (value * 85) as u8,
+            _ => (value * 255) as u8,
+        }
+    };
+    let base = x as usize * c * d;
+    match channels {
+        0 => {
+            let value = read_bits(base, d)?;
+            let gray = scale(value, u32::from(depth));
+            let alpha = transparency
+                .map(|values| {
+                    if values.len() == 2 && u32::from(u16::from_be_bytes([values[0], values[1]])) == value {
+                        0
+                    } else {
+                        255
+                    }
+                })
+                .unwrap_or(255);
+            Ok([gray, gray, gray, alpha])
+        }
+        2 => {
+            let r = scale(read_bits(base, d)?, u32::from(depth));
+            let g = scale(read_bits(base + d, d)?, u32::from(depth));
+            let b = scale(read_bits(base + 2 * d, d)?, u32::from(depth));
+            Ok([r, g, b, 255])
+        }
+        3 => {
+            let index = read_bits(base, d)? as usize;
+            let start = index * 3;
+            if start + 2 >= palette.len() {
+                return Err(
+                    "projector picture PNG palette index is outside the palette".to_owned()
+                );
+            }
+            let alpha = transparency
+                .and_then(|values| values.get(index).copied())
+                .unwrap_or(255);
+            Ok([palette[start], palette[start + 1], palette[start + 2], alpha])
+        }
+        4 => {
+            let gray = scale(read_bits(base, d)?, u32::from(depth));
+            let alpha = scale(read_bits(base + d, d)?, u32::from(depth));
+            Ok([gray, gray, gray, alpha])
+        }
+        _ => {
+            let r = scale(read_bits(base, d)?, u32::from(depth));
+            let g = scale(read_bits(base + d, d)?, u32::from(depth));
+            let b = scale(read_bits(base + 2 * d, d)?, u32::from(depth));
+            let a = scale(read_bits(base + 3 * d, d)?, u32::from(depth));
+            Ok([r, g, b, a])
+        }
+    }
+}
+
+fn defilter(kind: u8, current: &mut [u8], previous: &[u8], stride: usize) -> R<()> {
+    match kind {
+        0 => {}
+        1 => {
+            for x in 1..stride {
+                current[x] = current[x].wrapping_add(current[x - 1]);
+            }
+        }
+        2 => {
+            for x in 0..stride {
+                current[x] = current[x].wrapping_add(previous[x]);
+            }
+        }
+        3 => {
+            for x in 0..stride {
+                let left = if x >= 1 { u32::from(current[x - 1]) } else { 0 };
+                let up = u32::from(previous[x]);
+                current[x] = current[x].wrapping_add(((left + up) / 2) as u8);
+            }
+        }
+        4 => {
+            for x in 0..stride {
+                let left = if x >= 1 { u32::from(current[x - 1]) } else { 0 };
+                let up = u32::from(previous[x]);
+                let up_left = if x >= 1 { u32::from(previous[x - 1]) } else { 0 };
+                current[x] = current[x].wrapping_add(paeth_predictor(left, up, up_left) as u8);
+            }
+        }
+        _ => return Err(format!("projector picture PNG row filter {kind} is unsupported")),
+    }
+    Ok(())
+}
+
+fn paeth_predictor(left: u32, up: u32, up_left: u32) -> u32 {
+    let (left, up, up_left) = (i64::from(left), i64::from(up), i64::from(up_left));
+    let p = left + up - up_left;
+    let pa = (p - left).abs();
+    let pb = (p - up).abs();
+    let pc = (p - up_left).abs();
+    if pa <= pb && pa <= pc {
+        left as u32
+    } else if pb <= pc {
+        up as u32
+    } else {
+        up_left as u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PPM reading
+// ---------------------------------------------------------------------------
+
+fn read_ppm_bytes(data: &[u8], path: &Path) -> R<Frame> {
+    fn skip_ws(data: &[u8], cursor: &mut usize) {
+        while *cursor < data.len() && data[*cursor].is_ascii_whitespace() {
+            *cursor += 1;
+        }
+    }
+    fn token(data: &[u8], cursor: &mut usize) -> R<String> {
+        skip_ws(data, cursor);
+        let start = *cursor;
+        while *cursor < data.len() && !data[*cursor].is_ascii_whitespace() {
+            *cursor += 1;
+        }
+        if start == *cursor {
+            return Err("projector picture PPM is truncated".to_owned());
+        }
+        String::from_utf8(data[start..*cursor].to_vec())
+            .map_err(|_| "projector picture PPM carries invalid header text".to_owned())
+    }
+    let mut cursor = 0usize;
+    let magic = token(data, &mut cursor)?;
+    if magic != "P6" {
+        return Err(format!(
+            "{}: unsupported PPM magic {magic}; expected P6",
+            path.display()
+        ));
+    }
+    let width: u32 = token(data, &mut cursor)?
+        .parse()
+        .map_err(|_| "projector picture PPM width is invalid".to_owned())?;
+    let height: u32 = token(data, &mut cursor)?
+        .parse()
+        .map_err(|_| "projector picture PPM height is invalid".to_owned())?;
+    let _max: u32 = token(data, &mut cursor)?
+        .parse()
+        .map_err(|_| "projector picture PPM maximum value is invalid".to_owned())?;
+    skip_ws(data, &mut cursor);
+    if width == 0 || height == 0 {
+        return Err("projector picture PPM carries a zero dimension".to_owned());
+    }
+    validate_pixel_budget(width, height, default_operation_budget_bytes())?;
+    let mut frame = Frame::new(width, height)?;
+    for y in 0..height {
+        for x in 0..width {
+            if cursor + 3 > data.len() {
+                return Err("projector picture PPM pixel data is truncated".to_owned());
+            }
+            frame.put(x, y, [data[cursor], data[cursor + 1], data[cursor + 2], 255]);
+            cursor += 3;
+        }
+    }
+    Ok(frame)
+}
+
+// ---------------------------------------------------------------------------
+// BMP decoding and encoding
+// ---------------------------------------------------------------------------
+
+const BMP_HEADER: usize = 54;
+
+fn decode_bmp_bytes(data: &[u8], path: &Path) -> R<Frame> {
+    if data.len() < BMP_HEADER + 4 {
+        return Err(format!("{}: BMP header is truncated", path.display()));
+    }
+    if &data[..2] != b"BM" {
+        return Err(format!("{}: BMP signature is missing", path.display()));
+    }
+    let header_size = u32::from_le_bytes([data[14], data[15], data[16], data[17]]) as usize;
+    if header_size < 40 {
+        return Err(format!(
+            "{}: BMP header size {header_size} is unsupported",
+            path.display()
+        ));
+    }
+    if data.len() < header_size + 4 {
+        return Err(format!("{}: BMP pixel data is truncated", path.display()));
+    }
+    let width = i32::from_le_bytes([data[18], data[19], data[20], data[21]]);
+    let height = i32::from_le_bytes([data[22], data[23], data[24], data[25]]);
+    let planes = u16::from_le_bytes([data[26], data[27]]);
+    let bpp = u16::from_le_bytes([data[28], data[29]]);
+    let compression = u32::from_le_bytes([data[30], data[31], data[32], data[33]]);
+    if planes != 1 {
+        return Err(format!(
+            "{}: BMP plane count {planes} is unsupported",
+            path.display()
+        ));
+    }
+    if compression != 0 {
+        return Err(format!(
+            "{}: BMP compression {compression} is unsupported; expected BI_RGB",
+            path.display()
+        ));
+    }
+    if bpp != 24 && bpp != 32 {
+        return Err(format!("{}: BMP depth {bpp} is unsupported", path.display()));
+    }
+    if width <= 0 || height == 0 {
+        return Err(format!(
+            "{}: BMP dimensions {width}x{height} are unsupported",
+            path.display()
+        ));
+    }
+    let top_down = height < 0;
+    let width = width as u32;
+    let height = height.unsigned_abs();
+    let channels = usize::from(bpp) / 8;
+    let stride = (width as usize * channels + 3) / 4 * 4;
+    validate_pixel_budget(width, height, default_operation_budget_bytes())?;
+    if data.len() < header_size + stride * height as usize {
+        return Err(format!("{}: BMP pixel data is truncated", path.display()));
+    }
+    let mut frame = Frame::new(width, height)?;
+    for row in 0..height {
+        let source_row = if top_down { row } else { height - 1 - row };
+        let base = header_size + source_row as usize * stride;
+        for x in 0..width {
+            let pixel = base + x as usize * channels;
+            let b = data[pixel];
+            let g = data[pixel + 1];
+            let r = data[pixel + 2];
+            let a = if channels == 4 { data[pixel + 3] } else { 255 };
+            frame.put(x, row, [r, g, b, a]);
+        }
+    }
+    Ok(frame)
+}
+
+/// Encode an RGBA frame as a 24-bit bottom-up BMP.
+fn encode_bmp(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let row_bytes = (width as usize * 3 + 3) / 4 * 4;
+    let pixel_bytes = row_bytes * height as usize;
+    let file_size = 14 + 40 + pixel_bytes;
+    let mut out = Vec::with_capacity(file_size);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let offset = (y as usize * width as usize + x as usize) * 4;
+            out.push(rgba[offset + 2]);
+            out.push(rgba[offset + 1]);
+            out.push(rgba[offset]);
+        }
+        for _ in 0..row_bytes - width as usize * 3 {
+            out.push(0);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Input picture dispatch
+// ---------------------------------------------------------------------------
+
+/// Decode the input picture named by its extension.
+fn decode_input_picture(path: &Path) -> R<Frame> {
+    let format = parse_input_format(path)?;
+    let data = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    match format {
+        "png" => {
+            if data.starts_with(&PNG_SIGNATURE) {
+                decode_png(&data)
+            } else {
+                read_ppm_bytes(&data, path)
+            }
+        }
+        "bmp" => decode_bmp_bytes(&data, path),
+        _ => read_ppm_bytes(&data, path),
+    }
+}
+
+/// The input formats the projector reads.
+fn parse_input_format(path: &Path) -> R<&'static str> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("png") => Ok("png"),
+        Some("bmp") => Ok("bmp"),
+        Some("ppm") => Ok("ppm"),
+        _ => Err("Unsupported input format. Supported: bmp, ppm, png".to_owned()),
+    }
+}
+
+/// The output formats the projector writes.
+fn parse_output_format(path: &Path) -> R<&'static str> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("png") => Ok("png"),
+        Some("bmp") => Ok("bmp"),
+        Some("mp4") => Ok("mp4"),
+        _ => Err("Unsupported output format. Supported: bmp, mp4, png".to_owned()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The preview pattern, framing, guides and badge
+// ---------------------------------------------------------------------------
+
+/// Compose the built-in preview pattern: a gradient, a crosshair and a
+/// colour-bar strip, all real pixels.
+fn preview_frame(width: u32, height: u32) -> R<Frame> {
+    let mut frame = Frame::new(width, height)?;
+    for y in 0..height {
+        let shade = (20 + (y * 48) / height.max(1)) as u8;
+        for x in 0..width {
+            frame.put(x, y, [shade, shade, shade.saturating_add(4), 255]);
+        }
+    }
+    let centre_x = width / 2;
+    let centre_y = height / 2;
+    for y in 0..height {
+        frame.put(centre_x.min(width - 1), y, [128, 128, 128, 255]);
+    }
+    for x in 0..width {
+        frame.put(x, centre_y.min(height - 1), [128, 128, 128, 255]);
+    }
+    const BARS: [[u8; 3]; 7] = [
+        [255, 255, 255],
+        [255, 255, 0],
+        [0, 255, 255],
+        [0, 255, 0],
+        [255, 0, 255],
+        [255, 0, 0],
+        [0, 0, 255],
+    ];
+    let bars_height = (height / 7).max(1);
+    let bar_width = width / 7;
+    for (index, bar) in BARS.iter().enumerate() {
+        let start = index as u32 * bar_width;
+        let end = if index == 6 { width } else { start + bar_width };
+        for y in height - bars_height..height {
+            for x in start..end {
+                frame.put(x, y, [bar[0], bar[1], bar[2], 255]);
+            }
+        }
+    }
+    Ok(frame)
+}
+
+/// How a source picture was fitted into the projector canvas.
+#[derive(Clone, Debug, PartialEq)]
+struct Framing {
+    mode: &'static str,
+    top: u32,
+    bottom: u32,
+    left: u32,
+    right: u32,
+}
+
+/// Fit a source frame into the canvas. With aspect preservation the source
+/// is scaled to fit and centred, leaving black letterbox or pillarbox bars;
+/// without it the source is stretched to fill.
+fn frame_fitted(
+    frame: &Frame,
+    canvas_width: u32,
+    canvas_height: u32,
+    preserve: bool,
+) -> (Vec<u8>, Framing) {
+    let mut out = vec![0u8; canvas_width as usize * canvas_height as usize * 4];
+    if !preserve {
+        for y in 0..canvas_height {
+            let source_y =
+                ((u64::from(y) * u64::from(frame.height)) / u64::from(canvas_height)) as u32;
+            let source_y = source_y.min(frame.height - 1);
+            for x in 0..canvas_width {
+                let source_x =
+                    ((u64::from(x) * u64::from(frame.width)) / u64::from(canvas_width)) as u32;
+                let source_x = source_x.min(frame.width - 1);
+                let source = frame.get(source_x, source_y);
+                let offset = (y as usize * canvas_width as usize + x as usize) * 4;
+                out[offset..offset + 4].copy_from_slice(&source);
+            }
+        }
+        return (
+            out,
+            Framing {
+                mode: "stretch",
+                top: 0,
+                bottom: 0,
+                left: 0,
+                right: 0,
+            },
+        );
+    }
+    let scale = (f64::from(canvas_width) / f64::from(frame.width))
+        .min(f64::from(canvas_height) / f64::from(frame.height));
+    let drawn_width = ((f64::from(frame.width) * scale).floor() as u32)
+        .max(1)
+        .min(canvas_width);
+    let drawn_height = ((f64::from(frame.height) * scale).floor() as u32)
+        .max(1)
+        .min(canvas_height);
+    let left = (canvas_width - drawn_width) / 2;
+    let top = (canvas_height - drawn_height) / 2;
+    let right = canvas_width - drawn_width - left;
+    let bottom = canvas_height - drawn_height - top;
+    for y in 0..drawn_height {
+        let source_y = (y as f64 / scale) as u32;
+        let source_y = source_y.min(frame.height - 1);
+        for x in 0..drawn_width {
+            let source_x = (x as f64 / scale) as u32;
+            let source_x = source_x.min(frame.width - 1);
+            let source = frame.get(source_x, source_y);
+            let offset =
+                ((top as usize + y as usize) * canvas_width as usize + left as usize + x as usize)
+                    * 4;
+            out[offset..offset + 4].copy_from_slice(&source);
+        }
+    }
+    let mode = if left > 0 || right > 0 {
+        "pillarbox"
+    } else if top > 0 || bottom > 0 {
+        "letterbox"
+    } else {
+        "exact"
+    };
+    (
+        out,
+        Framing {
+            mode,
+            top,
+            bottom,
+            left,
+            right,
+        },
+    )
+}
+
+fn set_pixel(pixels: &mut [u8], canvas_width: u32, x: u32, y: u32, color: [u8; 4]) {
+    if x >= canvas_width || y as usize >= pixels.len() / (canvas_width as usize * 4) {
+        return;
+    }
+    let offset = (y as usize * canvas_width as usize + x as usize) * 4;
+    pixels[offset..offset + 4].copy_from_slice(&color);
+}
+
+/// Draw the action-safe (90%) and title-safe (80%) guide rectangles.
+fn draw_safe_guides(pixels: &mut [u8], canvas_width: u32, canvas_height: u32) {
+    for percent in [90u32, 80] {
+        let width = ((canvas_width * percent) / 100).max(2);
+        let height = ((canvas_height * percent) / 100).max(2);
+        let left = (canvas_width - width) / 2;
+        let top = (canvas_height - height) / 2;
+        for x in left..(left + width) {
+            set_pixel(pixels, canvas_width, x, top, [255, 255, 255, 255]);
+            set_pixel(pixels, canvas_width, x, top + height - 1, [255, 255, 255, 255]);
+        }
+        for y in top..(top + height) {
+            set_pixel(pixels, canvas_width, left, y, [255, 255, 255, 255]);
+            set_pixel(pixels, canvas_width, left + width - 1, y, [255, 255, 255, 255]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The badge font
+// ---------------------------------------------------------------------------
+
+/// A 5x7 bitmap font for the on-screen badge. Each glyph carries seven row
+/// bytes; bit 0 is the leftmost pixel of the row. The table covers every
+/// printable ASCII code point from space to tilde.
+const FONT: [[u8; 7]; 95] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // space
+    [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04], // !
+    [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00], // "
+    [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A], // #
+    [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x0F, 0x04], // $
+    [0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13], // %
+    [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D], // &
+    [0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00], // '
+    [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02], // (
+    [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08], // )
+    [0x00, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0x00], // *
+    [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00], // +
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08], // ,
+    [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00], // -
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04], // .
+    [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01], // /
+    [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E], // 0
+    [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E], // 1
+    [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F], // 2
+    [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E], // 3
+    [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02], // 4
+    [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E], // 5
+    [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E], // 6
+    [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08], // 7
+    [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E], // 8
+    [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C], // 9
+    [0x00, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00], // :
+    [0x00, 0x00, 0x04, 0x00, 0x04, 0x04, 0x08], // ;
+    [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02], // <
+    [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00], // =
+    [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08], // >
+    [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04], // ?
+    [0x0E, 0x11, 0x17, 0x15, 0x16, 0x10, 0x0C], // @
+    [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11], // A
+    [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E], // B
+    [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E], // C
+    [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E], // D
+    [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F], // E
+    [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10], // F
+    [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E], // G
+    [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11], // H
+    [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E], // I
+    [0x10, 0x10, 0x10, 0x10, 0x11, 0x11, 0x0E], // J
+    [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11], // K
+    [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F], // L
+    [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11], // M
+    [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11], // N
+    [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E], // O
+    [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10], // P
+    [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D], // Q
+    [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11], // R
+    [0x0E, 0x11, 0x10, 0x0E, 0x01, 0x11, 0x0E], // S
+    [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04], // T
+    [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E], // U
+    [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04], // V
+    [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A], // W
+    [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11], // X
+    [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04], // Y
+    [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F], // Z
+    [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E], // [
+    [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10], // backslash
+    [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E], // ]
+    [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00], // ^
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F], // _
+    [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00], // `
+    [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F], // a
+    [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x1E], // b
+    [0x00, 0x00, 0x0E, 0x11, 0x10, 0x11, 0x0E], // c
+    [0x01, 0x01, 0x0D, 0x13, 0x11, 0x11, 0x0F], // d
+    [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E], // e
+    [0x06, 0x09, 0x08, 0x1C, 0x08, 0x08, 0x08], // f
+    [0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E], // g
+    [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11], // h
+    [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E], // i
+    [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C], // j
+    [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12], // k
+    [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E], // l
+    [0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x15], // m
+    [0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11], // n
+    [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E], // o
+    [0x00, 0x00, 0x1E, 0x11, 0x11, 0x1E, 0x10], // p
+    [0x00, 0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01], // q
+    [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10], // r
+    [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E], // s
+    [0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06], // t
+    [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D], // u
+    [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04], // v
+    [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A], // w
+    [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11], // x
+    [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E], // y
+    [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F], // z
+    [0x06, 0x08, 0x08, 0x10, 0x08, 0x08, 0x06], // {
+    [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04], // |
+    [0x0C, 0x02, 0x02, 0x04, 0x02, 0x02, 0x0C], // }
+    [0x00, 0x08, 0x15, 0x02, 0x00, 0x00, 0x00], // ~
+];
+
+fn glyph_for(character: char) -> [u8; 7] {
+    let code = character as u32;
+    if (0x20..=0x7E).contains(&code) {
+        FONT[(code - 0x20) as usize]
+    } else {
+        [0x00; 7]
+    }
+}
+
+/// Draw badge text at `scale`, one pixel gap between glyphs.
+fn draw_text(
+    pixels: &mut [u8],
+    canvas_width: u32,
+    text: &str,
+    origin_x: u32,
+    origin_y: u32,
+    scale: u32,
+    color: [u8; 4],
+) {
+    for (index, character) in text.chars().enumerate() {
+        let glyph = glyph_for(character);
+        for row in 0..7u32 {
+            for column in 0..5u32 {
+                if glyph[row as usize] & (1u8 << column) == 0 {
+                    continue;
+                }
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let x = origin_x + (index as u32 * 6 + column) * scale + dx;
+                        let y = origin_y + row * scale + dy;
+                        set_pixel(pixels, canvas_width, x, y, color);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draw the on-screen display badge: a dark bar carrying the text.
+fn draw_badge(pixels: &mut [u8], canvas_width: u32, canvas_height: u32, text: &str) {
+    const SCALE: u32 = 2;
+    const PADDING: u32 = 4;
+    let characters = text.chars().count() as u32;
+    let text_width = characters.saturating_mul(6).saturating_sub(1) * SCALE;
+    let bar_width = text_width + PADDING * 2 * SCALE;
+    let bar_height = 7 * SCALE + PADDING * 2 * SCALE;
+    let origin_x = 6;
+    let origin_y = 6;
+    for y in origin_y..(origin_y + bar_height).min(canvas_height) {
+        for x in origin_x..(origin_x + bar_width).min(canvas_width) {
+            set_pixel(pixels, canvas_width, x, y, [16, 16, 16, 255]);
+        }
+    }
+    draw_text(
+        pixels,
+        canvas_width,
+        text,
+        origin_x + PADDING * SCALE,
+        origin_y + PADDING * SCALE,
+        SCALE,
+        [255, 255, 255, 255],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Source targets
+// ---------------------------------------------------------------------------
+
+/// Validate a projector source target: `program`, `preview`, `multiview`,
+/// `scene:<name>` or `source:<name>`.
+fn validate_source_target(name: &str) -> R<String> {
+    if name == "program" || name == "preview" || name == "multiview" {
+        return Ok(name.to_owned());
+    }
+    for prefix in ["scene:", "source:"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return Err(format!(
+                    "source target '{name}' carries an empty {prefix} name"
+                ));
+            }
+            if rest.len() > 128 {
+                return Err(format!(
+                    "source target '{name}' carries a name longer than 128 characters"
+                ));
+            }
+            if !rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '.' | '-' | '/'))
+            {
+                return Err(format!(
+                    "source target '{name}' carries an unsupported name character"
+                ));
+            }
+            return Ok(format!("{prefix}{rest}"));
+        }
+    }
+    Err(
+        "Unsupported source target. Supported: program, preview, multiview, scene:<name>, source:<name>"
+            .to_owned(),
+    )
+}
+
+/// Validate a badge: printable ASCII within the badge length.
+fn validate_badge(text: &str) -> R<String> {
+    if text.chars().count() > MAX_BADGE_LEN {
+        return Err(format!("badge is longer than {MAX_BADGE_LEN} characters"));
+    }
+    if !text.chars().all(|c| (0x20..=0x7E).contains(&(c as u32))) {
+        return Err("badge must carry printable ASCII characters".to_owned());
+    }
+    Ok(text.to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Monitor bindings and geometry
+// ---------------------------------------------------------------------------
+
+/// One live display the projector can bind to.
+#[derive(Clone, Debug, PartialEq)]
+struct LiveDisplay {
+    index: i64,
+    id: String,
+    name: String,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    primary: bool,
+}
+
+fn live_displays() -> Vec<LiveDisplay> {
+    crate::capture_select::list_displays()
+        .into_iter()
+        .map(|display| LiveDisplay {
+            index: display.index as i64,
+            id: display.id,
+            name: display.name,
+            x: i64::from(display.x),
+            y: i64::from(display.y),
+            width: i64::from(display.width),
+            height: i64::from(display.height),
+            primary: display.primary,
+        })
+        .collect()
+}
+
+fn display_json(display: &LiveDisplay) -> Value {
+    json!({
+        "index": display.index,
+        "id": display.id,
+        "name": display.name,
+        "x": display.x,
+        "y": display.y,
+        "width": display.width,
+        "height": display.height,
+        "primary": display.primary,
+    })
+}
+
+/// A monitor binding: an index or a display id.
+#[derive(Clone, Debug, PartialEq)]
+enum MonitorRef {
+    Index(i64),
+    Id(String),
+}
+
+impl MonitorRef {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Index(index) => json!(index),
+            Self::Id(id) => json!(id),
+        }
+    }
+
+    fn from_json(value: &Value) -> R<Self> {
+        match value {
+            Value::Number(number) => number
+                .as_i64()
+                .map(Self::Index)
+                .ok_or("monitor must be a whole number".to_owned()),
+            Value::String(text) => Ok(Self::Id(text.clone())),
+            _ => Err("monitor must be a monitor index or id".to_owned()),
+        }
+    }
+}
+
+/// Parse and validate a monitor binding against the live displays.
+fn parse_monitor(
+    value: Option<&Value>,
+    default_monitor: i64,
+    displays: &[LiveDisplay],
+) -> R<MonitorRef> {
+    let raw = match value {
+        Some(value) => value.clone(),
+        None => json!(default_monitor),
+    };
+    match &raw {
+        Value::String(text) => {
+            if let Ok(index) = text.parse::<i64>() {
+                return validate_monitor_index(index, displays).map(MonitorRef::Index);
+            }
+            if displays.is_empty() {
+                return Err(format!("unknown monitor id '{text}'; no displays are live"));
+            }
+            if displays.iter().any(|display| display.id == *text) {
+                return Ok(MonitorRef::Id(text.clone()));
+            }
+            Err(format!("unknown monitor id '{text}'"))
+        }
+        Value::Number(number) => match number.as_i64() {
+            Some(index) => validate_monitor_index(index, displays).map(MonitorRef::Index),
+            None => Err("monitor must be a whole number".to_owned()),
+        },
+        _ => Err("monitor must be a monitor index or id".to_owned()),
+    }
+}
+
+fn validate_monitor_index(index: i64, displays: &[LiveDisplay]) -> R<i64> {
+    if index < 0 {
+        return Err(format!("monitor index {index} is out of range"));
+    }
+    if index > MAX_MONITOR_INDEX {
+        return Err(format!(
+            "monitor index {index} exceeds the {MAX_MONITOR_INDEX} limit"
+        ));
+    }
+    if !displays.is_empty() && index >= displays.len() as i64 {
+        return Err(format!(
+            "monitor index {index} is out of range; {} displays are live",
+            displays.len()
+        ));
+    }
+    Ok(index)
+}
+
+/// Validate windowed geometry: positive dimensions within the limit and a
+/// top-left corner inside the virtual desktop.
+fn validate_window_geometry(
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    displays: &[LiveDisplay],
+) -> R<()> {
+    if width < 1 || width > MAX_DIMENSION {
+        return Err(format!("width {width} is out of range (1..={MAX_DIMENSION})"));
+    }
+    if height < 1 || height > MAX_DIMENSION {
+        return Err(format!("height {height} is out of range (1..={MAX_DIMENSION})"));
+    }
+    if displays.is_empty() {
+        if x < 0 || x >= MAX_DIMENSION {
+            return Err(format!("x {x} is out of range (0..{MAX_DIMENSION})"));
+        }
+        if y < 0 || y >= MAX_DIMENSION {
+            return Err(format!("y {y} is out of range (0..{MAX_DIMENSION})"));
+        }
+        return Ok(());
+    }
+    let min_x = displays.iter().map(|display| display.x).min().unwrap_or(0);
+    let min_y = displays.iter().map(|display| display.y).min().unwrap_or(0);
+    let max_x = displays
+        .iter()
+        .map(|display| display.x + display.width)
+        .max()
+        .unwrap_or(0);
+    let max_y = displays
+        .iter()
+        .map(|display| display.y + display.height)
+        .max()
+        .unwrap_or(0);
+    if x < min_x || x >= max_x {
+        return Err(format!(
+            "x {x} is outside the virtual desktop ({min_x}..{max_x})"
+        ));
+    }
+    if y < min_y || y >= max_y {
+        return Err(format!(
+            "y {y} is outside the virtual desktop ({min_y}..{max_y})"
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Persisted settings defaults
+// ---------------------------------------------------------------------------
+
+/// The effective `output_projector.*` defaults one operation reads.
+#[derive(Clone, Debug, PartialEq)]
+struct Defaults {
+    default_mode: String,
+    always_on_top: bool,
+    save_projectors_on_exit: bool,
+    hide_cursor: bool,
+    preserve_aspect_ratio: bool,
+    default_monitor: i64,
+    default_window_width: i64,
+    default_window_height: i64,
+}
+
+fn builtin_defaults() -> Defaults {
+    Defaults {
+        default_mode: "fullscreen".to_owned(),
+        always_on_top: true,
+        save_projectors_on_exit: false,
+        hide_cursor: false,
+        preserve_aspect_ratio: true,
+        default_monitor: 0,
+        default_window_width: 1_280,
+        default_window_height: 720,
+    }
+}
+
+fn field_text(fields: &Map<String, Value>, key: &str, fallback: &str) -> R<String> {
+    match fields.get(key) {
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(other) => Err(format!(
+            "{key} must be a string, found {}",
+            json_kind(other)
+        )),
+        None => Ok(fallback.to_owned()),
+    }
+}
+
+fn field_bool(fields: &Map<String, Value>, key: &str, fallback: bool) -> R<bool> {
+    match fields.get(key) {
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(other) => Err(format!(
+            "{key} must be true or false, found {}",
+            json_kind(other)
+        )),
+        None => Ok(fallback),
+    }
+}
+
+fn field_int(fields: &Map<String, Value>, key: &str, fallback: i64) -> R<i64> {
+    match fields.get(key) {
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .ok_or_else(|| format!("{key} must be a whole number")),
+        Some(other) => Err(format!(
+            "{key} must be a whole number, found {}",
+            json_kind(other)
+        )),
+        None => Ok(fallback),
+    }
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// Read the effective defaults from the merged request fields, falling back
+/// to the built-in defaults for anything absent.
+fn defaults_from_fields(fields: &Map<String, Value>) -> R<Defaults> {
+    let builtin = builtin_defaults();
+    Ok(Defaults {
+        default_mode: field_text(fields, "default_mode", &builtin.default_mode)?,
+        always_on_top: field_bool(fields, "always_on_top", builtin.always_on_top)?,
+        save_projectors_on_exit: field_bool(
+            fields,
+            "save_projectors_on_exit",
+            builtin.save_projectors_on_exit,
+        )?,
+        hide_cursor: field_bool(fields, "hide_cursor", builtin.hide_cursor)?,
+        preserve_aspect_ratio: field_bool(
+            fields,
+            "preserve_aspect_ratio",
+            builtin.preserve_aspect_ratio,
+        )?,
+        default_monitor: field_int(fields, "default_monitor", builtin.default_monitor)?,
+        default_window_width: field_int(
+            fields,
+            "default_window_width",
+            builtin.default_window_width,
+        )?,
+        default_window_height: field_int(
+            fields,
+            "default_window_height",
+            builtin.default_window_height,
+        )?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Persisted projector state
+// ---------------------------------------------------------------------------
+
+/// One receipt a render left behind.
+#[derive(Clone, Debug, PartialEq)]
+struct FrameReceipt {
+    path: String,
+    width: u32,
+    height: u32,
+    format: String,
+    bytes: u64,
+    rendered_ms: u64,
+}
+
+/// One open projector session.
+#[derive(Clone, Debug, PartialEq)]
+struct ProjectorSession {
+    id: String,
+    mode: String,
+    source: String,
+    badge: String,
+    safe_guides: bool,
+    monitor: Option<MonitorRef>,
+    style: Option<String>,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    always_on_top: bool,
+    hide_cursor: bool,
+    save_on_exit: bool,
+    resizable: bool,
+    aspect_locked: bool,
+    monitor_live: bool,
+    opened_ms: u64,
+    frames: u64,
+    last_frame: Option<FrameReceipt>,
+}
+
+impl ProjectorSession {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "mode": self.mode,
+            "source": self.source,
+            "badge": self.badge,
+            "safe_guides": self.safe_guides,
+            "monitor": self.monitor.as_ref().map(MonitorRef::to_json),
+            "style": self.style,
+            "x": self.x,
+            "y": self.y,
+            "width": self.width,
+            "height": self.height,
+            "always_on_top": self.always_on_top,
+            "hide_cursor": self.hide_cursor,
+            "save_on_exit": self.save_on_exit,
+            "resizable": self.resizable,
+            "aspect_locked": self.aspect_locked,
+            "monitor_live": self.monitor_live,
+            "opened_ms": self.opened_ms,
+            "frames": self.frames,
+            "last_frame": self.last_frame.as_ref().map(|receipt| json!({
+                "path": receipt.path,
+                "width": receipt.width,
+                "height": receipt.height,
+                "format": receipt.format,
+                "bytes": receipt.bytes,
+                "rendered_ms": receipt.rendered_ms,
+            })),
+        })
+    }
+
+    fn from_json(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("a projector session must be an object")?;
+        let required = |key: &str| -> R<&Value> {
+            object
+                .get(key)
+                .ok_or_else(|| format!("the projector session is missing {key}"))
+        };
+        let monitor = match object.get("monitor") {
+            Some(Value::Null) | None => None,
+            Some(value) => Some(MonitorRef::from_json(value)?),
+        };
+        let style = match object.get("style") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(_) => return Err("the projector session style must be a string".to_owned()),
+        };
+        let last_frame = match object.get("last_frame") {
+            Some(Value::Null) | None => None,
+            Some(value) => {
+                let receipt = value.as_object().ok_or("last_frame must be an object")?;
+                Some(FrameReceipt {
+                    path: receipt
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .ok_or("last_frame is missing path")?
+                        .to_owned(),
+                    width: receipt
+                        .get("width")
+                        .and_then(Value::as_u64)
+                        .ok_or("last_frame is missing width")? as u32,
+                    height: receipt
+                        .get("height")
+                        .and_then(Value::as_u64)
+                        .ok_or("last_frame is missing height")? as u32,
+                    format: receipt
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .ok_or("last_frame is missing format")?
+                        .to_owned(),
+                    bytes: receipt
+                        .get("bytes")
+                        .and_then(Value::as_u64)
+                        .ok_or("last_frame is missing bytes")?,
+                    rendered_ms: receipt
+                        .get("rendered_ms")
+                        .and_then(Value::as_u64)
+                        .ok_or("last_frame is missing rendered_ms")?,
+                })
+            }
+        };
+        Ok(Self {
+            id: required("id")?.as_str().ok_or("session id")?.to_owned(),
+            mode: required("mode")?.as_str().ok_or("session mode")?.to_owned(),
+            source: required("source")?.as_str().ok_or("session source")?.to_owned(),
+            badge: object
+                .get("badge")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            safe_guides: object
+                .get("safe_guides")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            monitor,
+            style,
+            x: required("x")?.as_i64().ok_or("session x")?,
+            y: required("y")?.as_i64().ok_or("session y")?,
+            width: required("width")?.as_i64().ok_or("session width")?,
+            height: required("height")?.as_i64().ok_or("session height")?,
+            always_on_top: required("always_on_top")?.as_bool().ok_or("always_on_top")?,
+            hide_cursor: required("hide_cursor")?.as_bool().ok_or("hide_cursor")?,
+            save_on_exit: required("save_on_exit")?.as_bool().ok_or("save_on_exit")?,
+            resizable: required("resizable")?.as_bool().ok_or("resizable")?,
+            aspect_locked: required("aspect_locked")?.as_bool().ok_or("aspect_locked")?,
+            monitor_live: required("monitor_live")?.as_bool().ok_or("monitor_live")?,
+            opened_ms: required("opened_ms")?.as_u64().ok_or("opened_ms")?,
+            frames: required("frames")?.as_u64().ok_or("frames")?,
+            last_frame,
+        })
+    }
+}
+
+/// The persisted projector state.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ProjectorState {
+    projectors: Vec<ProjectorSession>,
+    saved_layouts: Vec<ProjectorSession>,
+    next_id: u64,
+}
+
+fn state_path() -> std::path::PathBuf {
+    crate::queue::home().join(STATE_FILE_NAME)
+}
+
+fn load_state() -> R<ProjectorState> {
+    let path = state_path();
+    if !path.exists() {
+        return Ok(ProjectorState::default());
+    }
+    let text =
+        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let document: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let object = document.as_object().ok_or_else(|| {
+        format!("{}: the projector state must be an object", path.display())
+    })?;
+    let read_sessions = |key: &str| -> R<Vec<ProjectorSession>> {
+        match object.get(key) {
+            Some(Value::Array(entries)) => entries
+                .iter()
+                .map(ProjectorSession::from_json)
+                .collect(),
+            Some(Value::Null) | None => Ok(Vec::new()),
+            Some(_) => Err(format!("{key} must be an array")),
+        }
+    };
+    let projectors = read_sessions("projectors")?;
+    let saved_layouts = read_sessions("saved_layouts")?;
+    let next_id = match object.get("next_id") {
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .ok_or("next_id must be a whole number")?
+            .max(1),
+        Some(Value::Null) | None => {
+            let highest = projectors
+                .iter()
+                .chain(saved_layouts.iter())
+                .filter_map(|session| {
+                    session
+                        .id
+                        .rsplit_once('-')
+                        .and_then(|(_, suffix)| suffix.parse::<u64>().ok())
+                })
+                .max()
+                .unwrap_or(0);
+            highest + 1
+        }
+        Some(_) => return Err("next_id must be a whole number".to_owned()),
+    };
+    Ok(ProjectorState {
+        projectors,
+        saved_layouts,
+        next_id,
+    })
+}
+
+fn save_state(state: &ProjectorState) -> R<()> {
+    let path = state_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let document = json!({
+        "projectors": state.projectors.iter().map(ProjectorSession::to_json).collect::<Vec<_>>(),
+        "saved_layouts": state.saved_layouts.iter().map(ProjectorSession::to_json).collect::<Vec<_>>(),
+        "next_id": state.next_id,
+    });
+    fs::write(&path, document.to_string())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn epoch_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Settings status
+// ---------------------------------------------------------------------------
+
+/// Read the current effective values and origins of every persisted
+/// `output_projector.*` setting.
+fn settings_status() -> R<Value> {
+    let settings = crate::engine_cli::runtime_settings().map_err(|e| e.to_string())?;
+    let mut entries = serde_json::Map::new();
+    for key in [
+        KEY_DEFAULT_MODE,
+        KEY_ALWAYS_ON_TOP,
+        KEY_SAVE_ON_EXIT,
+        KEY_HIDE_CURSOR,
+        KEY_PRESERVE_ASPECT,
+        KEY_DEFAULT_MONITOR,
+        KEY_DEFAULT_WINDOW_WIDTH,
+        KEY_DEFAULT_WINDOW_HEIGHT,
+    ] {
+        let (value, origin) = settings
+            .get_with_origin(key)
+            .map_err(|e| format!("{key}: {e}"))?;
+        entries.insert(
+            key.rsplit_once('.').map(|(_, field)| field).unwrap_or(key).to_owned(),
+            json!({"value": value.to_json(), "origin": format!("{origin:?}")}),
+        );
+    }
+    Ok(Value::Object(entries))
+}
+
+// ---------------------------------------------------------------------------
+// Strict field validation
+// ---------------------------------------------------------------------------
+
+/// The fields one action carries beyond the persisted settings.
+fn action_fields(action: &str) -> &'static [&'static str] {
+    match action {
+        "open" => &[
+            "mode",
+            "source",
+            "monitor",
+            "style",
+            "x",
+            "y",
+            "width",
+            "height",
+            "always_on_top",
+            "hide_cursor",
+            "save_on_exit",
+            "resizable",
+            "aspect_locked",
+            "source_path",
+            "safe_guides",
+            "badge",
+        ],
+        "render_frame" => &[
+            "projector",
+            "source",
+            "source_path",
+            "output",
+            "safe_guides",
+            "badge",
+        ],
+        "close" => &["projector"],
+        _ => &[],
+    }
+}
+
+/// Every field one action accepts, including the persisted settings.
+pub fn allowed_fields_for_action(action: &str) -> Vec<&'static str> {
+    let mut allowed: Vec<&'static str> = vec!["action"];
+    allowed.extend(SETTING_FIELDS.iter().copied());
+    allowed.extend(action_fields(action).iter().copied());
+    allowed.sort_unstable();
+    allowed.dedup();
+    allowed
+}
+
+fn check_field_type(key: &str, value: &Value) -> R<()> {
+    match key {
+        "action" | "mode" | "default_mode" | "source" | "style" | "projector" | "output"
+        | "source_path" | "badge" => match value {
+            Value::String(_) => Ok(()),
+            _ => Err(format!("{key} must be a string, found {}", json_kind(value))),
+        },
+        "monitor" => match value {
+            Value::String(_) => Ok(()),
+            Value::Number(number) => number
+                .as_i64()
+                .map(|_| ())
+                .ok_or_else(|| "monitor must be a whole number".to_owned()),
+            _ => Err(format!(
+                "monitor must be a monitor index or id, found {}",
+                json_kind(value)
+            )),
+        },
+        "default_monitor" => value.as_i64().map(|_| ()).ok_or_else(|| {
+            format!(
+                "default_monitor must be a whole number, found {}",
+                json_kind(value)
+            )
+        }),
+        "x" | "y" | "width" | "height" | "default_window_width" | "default_window_height" => {
+            value.as_i64().map(|_| ()).ok_or_else(|| {
+                format!("{key} must be a whole number, found {}", json_kind(value))
+            })
+        }
+        "always_on_top" | "hide_cursor" | "save_on_exit" | "resizable" | "aspect_locked"
+        | "safe_guides" | "save_projectors_on_exit" | "preserve_aspect_ratio" => {
+            value.as_bool().map(|_| ()).ok_or_else(|| {
+                format!("{key} must be true or false, found {}", json_kind(value))
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Validate the strict shape of explicit request fields: a known action,
+/// known fields for that action, and strict types.
+pub fn validate_request_fields(fields: &Map<String, Value>) -> R<()> {
+    let action = match fields.get("action") {
+        None => "status",
+        Some(value) => {
+            let action =
+                value.as_str().ok_or_else(|| format!("action must be a string, found {}", json_kind(value)))?;
+            if !ACTIONS.contains(&action) {
+                return Err(format!(
+                    "Unsupported action. Supported: {}",
+                    ACTIONS.join(", ")
+                ));
+            }
+            action
+        }
+    };
+    let allowed = allowed_fields_for_action(action);
+    for (key, value) in fields {
+        if key == "action" {
+            continue;
+        }
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!(
+                "Unknown field: {key}. Supported fields: {}",
+                allowed.join(", ")
+            ));
+        }
+        check_field_type(key, value)?;
+    }
+    Ok(())
+}
+
+/// Validate the persisted `output_projector` operation defaults: only the
+/// persisted settings may be saved, each with a strict type and, where the
+/// value carries a bound, a value inside that bound.
+pub fn validate_persisted_defaults(input: &Value) -> R<()> {
+    let fields = input
+        .as_object()
+        .ok_or("the persisted output projector defaults must be an object")?;
+    for (key, value) in fields {
+        if !SETTING_FIELDS.contains(&key.as_str()) {
+            return Err(format!(
+                "Unknown output_projector default field: {key}. Supported: {}",
+                SETTING_FIELDS.join(", ")
+            ));
+        }
+        check_field_type(key, value)?;
+    }
+    if let Some(value) = fields.get("default_mode") {
+        let mode = value.as_str().ok_or_else(|| {
+            format!(
+                "default_mode must be a string, found {}",
+                json_kind(value)
+            )
+        })?;
+        format_enum("default mode", mode, &["fullscreen", "windowed"])?;
+    }
+    if let Some(value) = fields.get("default_monitor") {
+        let index = value.as_i64().ok_or_else(|| {
+            format!(
+                "default_monitor must be a whole number, found {}",
+                json_kind(value)
+            )
+        })?;
+        if index < 0 || index > MAX_MONITOR_INDEX {
+            return Err(format!(
+                "default_monitor {index} is out of range (0..={MAX_MONITOR_INDEX})"
+            ));
+        }
+    }
+    for key in ["default_window_width", "default_window_height"] {
+        if let Some(value) = fields.get(key) {
+            let edge = value.as_i64().ok_or_else(|| {
+                format!(
+                    "{key} must be a whole number, found {}",
+                    json_kind(value)
+                )
+            })?;
+            if edge < 1 || edge > MAX_DIMENSION {
+                return Err(format!("{key} {edge} is out of range (1..={MAX_DIMENSION})"));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The actions
+// ---------------------------------------------------------------------------
+
+fn action_targets() -> R<Value> {
+    let displays = live_displays();
+    let mut sources: Vec<Value> = vec![json!("program"), json!("preview"), json!("multiview")];
+    let scene_catalog = if !SceneSet::path().exists() {
+        "absent"
+    } else {
+        match SceneSet::load() {
+            Ok(set) => {
+                for scene in &set.scenes {
+                    sources.push(json!(format!("scene:{}", scene.name)));
+                    for layer in &scene.layers {
+                        sources.push(json!(format!("source:{}", layer.name)));
+                    }
+                }
+                "loaded"
+            }
+            Err(_) => "invalid",
+        }
+    };
+    Ok(json!({
+        "action": "targets",
+        "displays": displays.iter().map(display_json).collect::<Vec<_>>(),
+        "sources": sources,
+        "scene_catalog": scene_catalog,
+    }))
+}
+
+fn action_open(fields: &Map<String, Value>) -> R<Value> {
+    let defaults = defaults_from_fields(fields)?;
+    let mode = match fields.get("mode") {
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("mode must be a string, found {}", json_kind(value)))?;
+            format_enum("mode", text, &["fullscreen", "windowed"])?
+        }
+        None => format_enum("mode", &defaults.default_mode, &["fullscreen", "windowed"])?,
+    };
+    let source = match fields.get("source") {
+        Some(value) => validate_source_target(
+            value
+                .as_str()
+                .ok_or_else(|| format!("source must be a string, found {}", json_kind(value)))?,
+        )?,
+        None => "program".to_owned(),
+    };
+    let displays = live_displays();
+    let mut state = load_state()?;
+    let id = format!("projector-{}", state.next_id);
+    state.next_id += 1;
+    let always_on_top = field_bool(fields, "always_on_top", defaults.always_on_top)?;
+    let hide_cursor = field_bool(fields, "hide_cursor", defaults.hide_cursor)?;
+    let save_on_exit = field_bool(fields, "save_on_exit", defaults.save_projectors_on_exit)?;
+    let aspect_locked = field_bool(fields, "aspect_locked", defaults.preserve_aspect_ratio)?;
+    let badge = match fields.get("badge") {
+        Some(value) => validate_badge(
+            value
+                .as_str()
+                .ok_or_else(|| format!("badge must be a string, found {}", json_kind(value)))?,
+        )?,
+        None => String::new(),
+    };
+    let safe_guides = field_bool(fields, "safe_guides", false)?;
+    let (monitor, style, x, y, width, height, resizable, monitor_live) = if mode == "fullscreen" {
+        let monitor = parse_monitor(fields.get("monitor"), defaults.default_monitor, &displays)?;
+        let style = match fields.get("style") {
+            Some(value) => {
+                let text = value.as_str().ok_or_else(|| {
+                    format!("style must be a string, found {}", json_kind(value))
+                })?;
+                format_enum("style", text, &["borderless", "exclusive"])?
+            }
+            None => "borderless".to_owned(),
+        };
+        let (live, x, y, width, height) = match &monitor {
+            MonitorRef::Index(index) => match displays.iter().find(|d| d.index == *index) {
+                Some(display) => (true, display.x, display.y, display.width, display.height),
+                None => (false, 0, 0, 0, 0),
+            },
+            MonitorRef::Id(display_id) => {
+                match displays.iter().find(|d| &d.id == display_id) {
+                    Some(display) => (true, display.x, display.y, display.width, display.height),
+                    None => (false, 0, 0, 0, 0),
+                }
+            }
+        };
+        (Some(monitor), Some(style), x, y, width, height, false, live)
+    } else {
+        let x = field_int(fields, "x", 0)?;
+        let y = field_int(fields, "y", 0)?;
+        let width = field_int(fields, "width", defaults.default_window_width)?;
+        let height = field_int(fields, "height", defaults.default_window_height)?;
+        validate_window_geometry(x, y, width, height, &displays)?;
+        let resizable = field_bool(fields, "resizable", true)?;
+        (None, None, x, y, width, height, resizable, false)
+    };
+    let session = ProjectorSession {
+        id: id.clone(),
+        mode: mode.clone(),
+        source: source.clone(),
+        badge: badge.clone(),
+        safe_guides,
+        monitor: monitor.clone(),
+        style: style.clone(),
+        x,
+        y,
+        width,
+        height,
+        always_on_top,
+        hide_cursor,
+        save_on_exit,
+        resizable,
+        aspect_locked,
+        monitor_live,
+        opened_ms: epoch_millis(),
+        frames: 0,
+        last_frame: None,
+    };
+    if save_on_exit {
+        state.saved_layouts.retain(|layout| layout.id != session.id);
+        state.saved_layouts.push(session.clone());
+    }
+    state.projectors.push(session.clone());
+    save_state(&state)?;
+    Ok(json!({
+        "action": "open",
+        "projector": session.to_json(),
+        "active_projectors": state.projectors.len(),
+        "saved_layouts": state.saved_layouts.len(),
+    }))
+}
+
+/// Encode one frame as a single-frame H.264 MP4 container, writing it to
+/// `path` and returning the bytes plus the even dimensions it carries.
+fn encode_mp4(canvas_width: u32, canvas_height: u32, rgba: &[u8], path: &Path) -> R<(Vec<u8>, u32, u32)> {
+    use crate::media_pipeline::{color::rgb24_to_yuv420p, h264::RealH264Encoder, mp4::Mp4Writer};
+    let w = canvas_width as usize & !1;
+    let h = canvas_height as usize & !1;
+    if w < 2 || h < 2 {
+        return Err("MP4 output requires an even frame of at least 2x2".to_owned());
+    }
+    let stride = canvas_width as usize;
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        let row = y * stride * 4;
+        for x in 0..w {
+            let p = row + x * 4;
+            rgb.extend_from_slice(&[rgba[p], rgba[p + 1], rgba[p + 2]]);
+        }
+    }
+    let (y_plane, u_plane, v_plane) = rgb24_to_yuv420p(&rgb, w, h)?;
+    let topology = crate::media_pipeline::active_topology(false);
+    let mut encoder = RealH264Encoder::new(w, h, 30, 8_000);
+    let (compressed, _) = encoder.encode_yuv420p(&topology, &y_plane, &u_plane, &v_plane, 0, true);
+    let result = (|| -> R<()> {
+        let mut writer =
+            Mp4Writer::create(path, w as u32, h as u32, 30, &Default::default(), &[])?;
+        writer.set_video_config(encoder.avcc_record());
+        writer.write_video_sample(&compressed.avcc_sample, true)?;
+        writer.finish()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+        result?;
+    }
+    let encoded =
+        fs::read(path).map_err(|e| format!("cannot read back {}: {e}", path.display()))?;
+    if encoded.len() < 8 || &encoded[4..8] != b"ftyp" {
+        return Err("the MP4 writer did not produce an MP4".to_owned());
+    }
+    Ok((encoded, w as u32, h as u32))
+}
+
+fn action_render_frame(fields: &Map<String, Value>) -> R<Value> {
+    let defaults = defaults_from_fields(fields)?;
+    let mut state = load_state()?;
+    let projector_id = match fields.get("projector") {
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| format!("projector must be a string, found {}", json_kind(value)))?
+            .to_owned(),
+        None => state
+            .projectors
+            .first()
+            .map(|session| session.id.clone())
+            .ok_or("no active projector; open one first")?,
+    };
+    let index = state
+        .projectors
+        .iter()
+        .position(|session| session.id == projector_id)
+        .ok_or_else(|| format!("unknown projector '{projector_id}'"))?;
+    let session = state.projectors[index].clone();
+    let source = match fields.get("source") {
+        Some(value) => validate_source_target(
+            value
+                .as_str()
+                .ok_or_else(|| format!("source must be a string, found {}", json_kind(value)))?,
+        )?,
+        None => session.source.clone(),
+    };
+    let (canvas_width, canvas_height) = if session.mode == "windowed" || session.monitor_live {
+        (session.width as u32, session.height as u32)
+    } else {
+        (
+            defaults.default_window_width as u32,
+            defaults.default_window_height as u32,
+        )
+    };
+    validate_pixel_budget(canvas_width, canvas_height, default_operation_budget_bytes())?;
+    let (frame, input) = match fields.get("source_path") {
+        Some(value) => {
+            let text = value.as_str().ok_or_else(|| {
+                format!("source_path must be a string, found {}", json_kind(value))
+            })?;
+            if text == source {
+                (
+                    preview_frame(PREVIEW_WIDTH, PREVIEW_HEIGHT)?,
+                    "preview pattern".to_owned(),
+                )
+            } else {
+                let path = validate_source_path(Path::new(text))?;
+                let frame = decode_input_picture(&path)?;
+                (frame, format!("file {}", path.display()))
+            }
+        }
+        None => (
+            preview_frame(PREVIEW_WIDTH, PREVIEW_HEIGHT)?,
+            "preview pattern".to_owned(),
+        ),
+    };
+    let output_text = fields
+        .get("output")
+        .and_then(Value::as_str)
+        .ok_or("render_frame requires an output path")?;
+    let output = validate_output_writable(Path::new(output_text))?;
+    let format = parse_output_format(&output)?;
+    let safe_guides = field_bool(fields, "safe_guides", session.safe_guides)?;
+    let badge = match fields.get("badge") {
+        Some(value) => validate_badge(
+            value
+                .as_str()
+                .ok_or_else(|| format!("badge must be a string, found {}", json_kind(value)))?,
+        )?,
+        None => session.badge.clone(),
+    };
+    let (mut pixels, framing) =
+        frame_fitted(&frame, canvas_width, canvas_height, session.aspect_locked);
+    if safe_guides {
+        draw_safe_guides(&mut pixels, canvas_width, canvas_height);
+    }
+    if !badge.is_empty() {
+        draw_badge(&mut pixels, canvas_width, canvas_height, &badge);
+    }
+    let (bytes, out_width, out_height) = match format {
+        "png" => {
+            let mut rgb =
+                Vec::with_capacity(canvas_width as usize * canvas_height as usize);
+            for pixel in pixels.chunks_exact(4) {
+                rgb.push(
+                    (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2]),
+                );
+            }
+            let encoded = crate::snapshot_png::encode(
+                canvas_width as usize,
+                canvas_height as usize,
+                &rgb,
+                &[],
+            );
+            if !encoded.starts_with(&PNG_SIGNATURE) {
+                return Err("the PNG encoder did not produce a PNG".to_owned());
+            }
+            (encoded, canvas_width, canvas_height)
+        }
+        "bmp" => {
+            let encoded = encode_bmp(canvas_width, canvas_height, &pixels);
+            if encoded.len() < 2 || &encoded[..2] != b"BM" {
+                return Err("the BMP encoder did not produce a BMP".to_owned());
+            }
+            (encoded, canvas_width, canvas_height)
+        }
+        _ => encode_mp4(canvas_width, canvas_height, &pixels, &output)?,
+    };
+    if format != "mp4" {
+        fs::write(&output, &bytes)
+            .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+    }
+    let written = fs::metadata(&output)
+        .map_err(|e| format!("cannot read back {}: {e}", output.display()))?
+        .len();
+    if written != bytes.len() as u64 {
+        return Err(format!(
+            "the written file carries {written} bytes, expected {}",
+            bytes.len()
+        ));
+    }
+    let receipt = FrameReceipt {
+        path: output.display().to_string(),
+        width: out_width,
+        height: out_height,
+        format: format.to_owned(),
+        bytes: bytes.len() as u64,
+        rendered_ms: epoch_millis(),
+    };
+    state.projectors[index].frames += 1;
+    state.projectors[index].last_frame = Some(receipt.clone());
+    save_state(&state)?;
+    Ok(json!({
+        "action": "render_frame",
+        "projector": session.id,
+        "source": source,
+        "input": input,
+        "width": out_width,
+        "height": out_height,
+        "format": format,
+        "bytes": receipt.bytes,
+        "output": receipt.path,
+        "framing": {
+            "mode": framing.mode,
+            "top": framing.top,
+            "bottom": framing.bottom,
+            "left": framing.left,
+            "right": framing.right,
+        },
+        "safe_guides": safe_guides,
+        "badge": badge,
+        "frames": state.projectors[index].frames,
+        "rendered_ms": receipt.rendered_ms,
+    }))
+}
+
+fn action_configure(fields: &Map<String, Value>) -> R<Value> {
+    use crate::settings_registry::SettingValue;
+    let mut settings = crate::engine_cli::runtime_settings().map_err(|e| e.to_string())?;
+    let mut written: Vec<String> = Vec::new();
+    let mut values = serde_json::Map::new();
+    if let Some(value) = fields.get("default_mode") {
+        let mode = format_enum(
+            "default mode",
+            value.as_str().ok_or("default_mode must be a string")?,
+            &["fullscreen", "windowed"],
+        )?;
+        settings
+            .set_user(KEY_DEFAULT_MODE, SettingValue::Text(mode.clone()))
+            .map_err(|e| e.to_string())?;
+        written.push(KEY_DEFAULT_MODE.to_owned());
+        values.insert("default_mode".to_owned(), json!(mode));
+    }
+    for (key, field) in [
+        (KEY_ALWAYS_ON_TOP, "always_on_top"),
+        (KEY_SAVE_ON_EXIT, "save_projectors_on_exit"),
+        (KEY_HIDE_CURSOR, "hide_cursor"),
+        (KEY_PRESERVE_ASPECT, "preserve_aspect_ratio"),
+    ] {
+        if let Some(value) = fields.get(field) {
+            let boolean = value
+                .as_bool()
+                .ok_or_else(|| format!("{field} must be true or false"))?;
+            settings
+                .set_user(key, SettingValue::Bool(boolean))
+                .map_err(|e| e.to_string())?;
+            written.push(key.to_owned());
+            values.insert(field.to_owned(), json!(boolean));
+        }
+    }
+    if let Some(value) = fields.get("default_monitor") {
+        let index = value.as_i64().ok_or("default_monitor must be a whole number")?;
+        if index < 0 || index > MAX_MONITOR_INDEX {
+            return Err(format!(
+                "default_monitor {index} is out of range (0..={MAX_MONITOR_INDEX})"
+            ));
+        }
+        settings
+            .set_user(KEY_DEFAULT_MONITOR, SettingValue::Int(index))
+            .map_err(|e| e.to_string())?;
+        written.push(KEY_DEFAULT_MONITOR.to_owned());
+        values.insert("default_monitor".to_owned(), json!(index));
+    }
+    for (key, field) in [
+        (KEY_DEFAULT_WINDOW_WIDTH, "default_window_width"),
+        (KEY_DEFAULT_WINDOW_HEIGHT, "default_window_height"),
+    ] {
+        if let Some(value) = fields.get(field) {
+            let edge = value.as_i64().ok_or("the dimension must be a whole number")?;
+            if edge < 1 || edge > MAX_DIMENSION {
+                return Err(format!("{key} {edge} is out of range (1..={MAX_DIMENSION})"));
+            }
+            settings
+                .set_user(key, SettingValue::Int(edge))
+                .map_err(|e| e.to_string())?;
+            written.push(key.to_owned());
+            values.insert(field.to_owned(), json!(edge));
+        }
+    }
+    if written.is_empty() {
+        return Err("configure requires at least one output_projector setting".to_owned());
+    }
+    crate::engine_cli::save_runtime_settings(&settings).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "action": "configure",
+        "settings": Value::Object(values),
+        "saved": written,
+        "defaults": settings_status()?,
+    }))
+}
+
+fn action_close(fields: &Map<String, Value>) -> R<Value> {
+    let projector_id = fields
+        .get("projector")
+        .and_then(Value::as_str)
+        .ok_or("close requires a projector id")?;
+    let mut state = load_state()?;
+    let index = state
+        .projectors
+        .iter()
+        .position(|session| session.id == projector_id)
+        .ok_or_else(|| format!("unknown projector '{projector_id}'"))?;
+    let closed = state.projectors.remove(index);
+    save_state(&state)?;
+    Ok(json!({
+        "action": "close",
+        "closed": closed.to_json(),
+        "active_projectors": state.projectors.len(),
+        "saved_layouts": state.saved_layouts.len(),
+    }))
+}
+
+fn action_close_all() -> R<Value> {
+    let mut state = load_state()?;
+    let closed: Vec<String> = state
+        .projectors
+        .iter()
+        .map(|session| session.id.clone())
+        .collect();
+    state.projectors.clear();
+    save_state(&state)?;
+    Ok(json!({
+        "action": "close_all",
+        "closed": closed,
+        "closed_count": closed.len(),
+        "active_projectors": 0,
+        "saved_layouts": state.saved_layouts.len(),
+    }))
+}
+
+fn action_status() -> R<Value> {
+    let state = load_state()?;
+    Ok(json!({
+        "action": "status",
+        "projectors": state.projectors.iter().map(ProjectorSession::to_json).collect::<Vec<_>>(),
+        "saved_layouts": state.saved_layouts.iter().map(ProjectorSession::to_json).collect::<Vec<_>>(),
+        "settings": settings_status()?,
+        "active_count": state.projectors.len(),
+        "saved_layout_count": state.saved_layouts.len(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// The operation entry point
+// ---------------------------------------------------------------------------
+
+/// Run one output projector operation.
+pub fn operation(input: &Value) -> R<Value> {
+    let fields: Map<String, Value> = input
+        .as_object()
+        .cloned()
+        .ok_or("the output projector input must be an object")?;
+    validate_request_fields(&fields)?;
+    let action = match fields.get("action") {
+        Some(value) => value.as_str().ok_or("action must be a string")?.to_owned(),
+        None => "status".to_owned(),
+    };
+    match action.as_str() {
+        "targets" => action_targets(),
+        "open" => action_open(&fields),
+        "render_frame" => action_render_frame(&fields),
+        "configure" => action_configure(&fields),
+        "close" => action_close(&fields),
+        "close_all" => action_close_all(),
+        _ => action_status(),
+    }
+}
