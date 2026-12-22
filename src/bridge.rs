@@ -1530,6 +1530,16 @@ impl Studio {
         }
         let auto_rules = limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
         sync_auto_switcher(&st.control, st.hotkeys.as_ref(), auto_rules);
+        // A recording that is already running picks up the marker settings the
+        // operator just changed, so a persisted choice takes effect without
+        // stopping the recording.
+        if let Some(session) = crate::live_chapter_markers::current() {
+            if let Ok(mut held) = session.lock() {
+                held.set_settings(crate::live_chapter_markers::LiveSettings::from_registry(
+                    &limits,
+                ));
+            }
+        }
         st.limits = limits;
         st.sync_replay_budget();
         Ok(())
@@ -2235,6 +2245,27 @@ impl Studio {
                 Err(err)
             }
         }
+    }
+
+    /// Drop a chapter marker on the recording running in this process.
+    fn add_chapter_marker(&self, label: Option<&str>) -> R<V> {
+        let mut input = serde_json::Map::new();
+        input.insert("action".into(), json!("add_marker"));
+        if let Some(label) = label.filter(|label| !label.trim().is_empty()) {
+            input.insert("label".into(), json!(label));
+        }
+        crate::engine_cli::operation(
+            crate::live_chapter_markers::OPERATION,
+            &V::Object(input).to_string(),
+        )
+    }
+
+    /// Split the recording running in this process at the current position.
+    fn split_recording(&self) -> R<V> {
+        crate::engine_cli::operation(
+            crate::live_chapter_markers::OPERATION,
+            &json!({"action": "split_now"}).to_string(),
+        )
     }
 
     fn stream_start(&self, endpoint: Option<&str>) -> R<V> {
@@ -3243,6 +3274,10 @@ impl Studio {
                 }
             }
             Operation::ToggleStreaming => self.stream_toggle(context["endpoint"].as_str()),
+            Operation::AddChapterMarker { label } => {
+                self.add_chapter_marker(Some(label.as_str()))
+            }
+            Operation::SplitRecording => self.split_recording(),
         }
     }
 
@@ -3442,7 +3477,7 @@ impl Studio {
                 .limits
                 .get_text("hotkeys.focus_behavior")
                 .unwrap_or_else(|_| "never_disable".to_owned());
-            let builtin = [
+            let mut builtin: Vec<(&str, String)> = [
                 ("start_record", st.limits.get_text("hotkeys.start_record").unwrap_or_default()),
                 ("stop_record", st.limits.get_text("hotkeys.stop_record").unwrap_or_default()),
                 ("pause_record", st.limits.get_text("hotkeys.pause_record").unwrap_or_default()),
@@ -3453,7 +3488,18 @@ impl Studio {
                 ("save_replay", st.limits.get_text("hotkeys.save_replay").unwrap_or_default()),
                 ("studio_transition", st.limits.get_text("hotkeys.studio_transition").unwrap_or_default()),
                 ("mute_master", st.limits.get_text("hotkeys.mute_master").unwrap_or_default()),
-            ];
+            ]
+            .to_vec();
+            // The two live recording operations bind the settings the marker
+            // module names, so the stroke a user edits and the operation the
+            // stroke runs cannot drift apart.
+            builtin.extend(
+                crate::live_chapter_markers::HOTKEY_SETTING_KEYS
+                    .iter()
+                    .map(|(operation, key)| {
+                        (*operation, st.limits.get_text(key).unwrap_or_default())
+                    }),
+            );
             (
                 enabled,
                 focus_policy,
@@ -3509,6 +3555,8 @@ impl Studio {
                                     self.scene_switch(&next.to_string())?
                                 }
                                 "mute_master" => self.audio_mute(1, None)?,
+                                "add_chapter_marker" => self.add_chapter_marker(None)?,
+                                "split_recording" => self.split_recording()?,
                                 _ => continue,
                             };
                             return Ok(json!({
@@ -4521,6 +4569,37 @@ impl State {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.export()
     }
+    /// Drop a chapter marker on the recording running in this process.
+    pub(crate) fn studio_add_chapter_marker(&self, label: Option<&str>) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.add_chapter_marker(label)
+    }
+    /// Split the recording running in this process at the current position.
+    pub(crate) fn studio_split_recording(&self) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.split_recording()
+    }
+    /// The markers the recording running in this process carries, so the
+    /// Controls dock can show the count while it runs.
+    pub(crate) fn studio_chapter_marker_count(&self) -> usize {
+        let Some(session) = crate::live_chapter_markers::current() else {
+            return 0;
+        };
+        let Ok(held) = session.lock() else {
+            return 0;
+        };
+        held.status()["marker_count"].as_u64().unwrap_or(0) as usize
+    }
+    /// Whether the recording running in this process is paused.
+    pub(crate) fn studio_recording_paused(&self) -> bool {
+        let Some(session) = crate::live_chapter_markers::current() else {
+            return false;
+        };
+        let Ok(held) = session.lock() else {
+            return false;
+        };
+        held.is_paused()
+    }
     pub(crate) fn studio_action(&self, name: String, input: V, result: mpsc::Sender<R<V>>) {
         let shared = self.shared.clone();
         thread::spawn(move || {
@@ -5046,6 +5125,24 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == crate::live_chapter_markers::OPERATION {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": [
+                        "add_marker", "list_markers", "rename_marker", "remove_marker",
+                        "split_now", "pause", "resume", "status", "embed_chapters", "recover"
+                    ]},
+                    "label": {"type": "string"},
+                    "id": {"type": "integer", "minimum": 0},
+                    "metadata": {"type": "object"},
+                    "source": {"type": "string"},
+                    "output": {"type": "string"},
+                    "directory": {"type": "string"},
+                    "markers": {"type": "array", "items": {"type": "object"}},
+                    "journal": {"type": "string"},
+                    "finalize": {"type": "boolean"}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5193,6 +5290,7 @@ impl App for Desktop {
                     | "legacy_intake"
                     | "restore_presets"
                     | "recording_pause"
+                    | "live_chapter_markers"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
@@ -5203,11 +5301,18 @@ impl App for Desktop {
             let input = match x.get("input") {
                 Some(V::String(text)) => text.clone(),
                 Some(V::Object(_)) => x["input"].to_string(),
-                Some(V::Null) if matches!(k, "network_delivery" | "memory_budget" | "layout_scaling") => {
+                Some(V::Null)
+                    if matches!(
+                        k,
+                        "network_delivery"
+                            | "memory_budget"
+                            | "layout_scaling"
+                            | "live_chapter_markers"
+                    ) =>
+                {
                     return Err("Operation input must be a JSON object or JSON text".into());
                 }
                 Some(V::Null) | None => x.to_string(),
-                None => x.to_string(),
                 _ => return Err("Operation input must be a JSON object or JSON text".into()),
             };
             if k == "capture_studio_widgets" {

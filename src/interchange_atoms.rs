@@ -1039,6 +1039,25 @@ fn refuse_provenance_text(text: &str, where_: &str) -> R<()> {
     Ok(())
 }
 
+/// Refuse a chapter label a player cannot carry.
+///
+/// A label is the text a player shows for the chapter, so it must name the
+/// work rather than the tool, the host or the user, and it must fit the
+/// single-byte length field the chapter index carries.
+pub fn validate_chapter_label(label: &str) -> R<()> {
+    if label.is_empty() {
+        return Err("The chapter label is empty".to_owned());
+    }
+    refuse_provenance_text(label, "chapter label")?;
+    if label.as_bytes().len() > 255 {
+        return Err(format!(
+            "The chapter label is {} bytes, past the 255 its length field holds",
+            label.as_bytes().len()
+        ));
+    }
+    Ok(())
+}
+
 /// Write the chapter index as the Nero `chpl` box the product's MP4 writer
 /// emits: a reserved word, a chapter count, and per chapter a start time in
 /// hundred-nanosecond units and a label of at most 255 bytes.
@@ -1054,14 +1073,8 @@ pub fn write_chpl(chapters: &[Chapter]) -> R<Vec<u8>> {
     body.extend_from_slice(&0u32.to_be_bytes());
     body.push(chapters.len() as u8);
     for chapter in chapters {
-        refuse_provenance_text(&chapter.label, "chapter label")?;
+        validate_chapter_label(&chapter.label)?;
         let label = chapter.label.as_bytes();
-        if label.len() > 255 {
-            return Err(format!(
-                "The chapter label is {} bytes, past the 255 its length field holds",
-                label.len()
-            ));
-        }
         body.extend_from_slice(&chapter.start_ms.saturating_mul(10_000).to_be_bytes());
         body.push(label.len() as u8);
         body.extend_from_slice(label);

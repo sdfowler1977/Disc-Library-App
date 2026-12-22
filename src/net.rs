@@ -171,6 +171,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "accel_kernels"
                 | "layout_scaling"
                 | "recording_pause"
+                | "live_chapter_markers"
         ) {
             continue;
         }
@@ -365,6 +366,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "layout_scaling"
+                | "live_chapter_markers"
                 | "vhs_calibration"
                 | "vhs_restore"
                 | "legacy_intake"
@@ -443,15 +445,18 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             })),
             _ => false,
         };
-        if !ok
-            || d["enum"]
-                .as_array()
-                .is_some_and(|choices| !choices.contains(v))
-        {
+        if !ok {
             if d["enum"].is_array() {
-                return Err(format!("Invalid {key}: {v}"));
+                let shown: String = v.to_string().chars().take(80).collect();
+                return Err(format!("Invalid {key}: {shown}"));
             }
             return Err(format!("Invalid {key}"));
+        }
+        if let Some(choices) = d["enum"].as_array() {
+            if !choices.contains(v) {
+                let shown: String = v.to_string().chars().take(80).collect();
+                return Err(format!("Invalid {key}: {shown}"));
+            }
         }
     }
     match k {
@@ -597,6 +602,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "legacy_intake"
                             | "restore_presets"
                             | "recording_pause"
+                            | "live_chapter_markers"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,

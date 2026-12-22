@@ -60,6 +60,7 @@ use disc_os_ffi::encode_settings::{
 };
 use super::frame::{self, channel_delta, Frame, Rect, R};
 use super::upscale;
+use crate::live_chapter_markers;
 use crate::recording_pause::{PauseController, PauseStatus};
 use crate::sr_engine::SrModel;
 
@@ -1402,6 +1403,10 @@ struct BasicRecorder {
     audio_samples_written: u64,
     last_v_ts: i64,
     nv12: Vec<u8>,
+    /// The chapter markers dropped on this recording. The Media Foundation
+    /// writer carries no marker session of its own, so the recording closes
+    /// it; the product container writer closes its own.
+    markers: Option<crate::live_chapter_markers::SharedMarkers>,
 }
 
 /// How many times the capture device is opened again before the recording
@@ -1893,7 +1898,7 @@ fn open_basic_recorder(
     let out = plan_output_path(out_dir, episode_title, SystemTime::now(), parsed_container.key());
     let width = video.width as usize;
     let height = video.height as usize;
-    let writer = if parsed_container == crate::container_recording::RecordingContainer::Mp4 {
+    let (writer, markers) = if parsed_container == crate::container_recording::RecordingContainer::Mp4 {
         let mut mf = win::Mp4SinkWriter::create()?;
         match encoder {
             EncoderPreference::Hardware => mf.enable_hardware_transforms()?,
@@ -1905,7 +1910,22 @@ fn open_basic_recorder(
         mf.configure_video(video)?;
         mf.configure_audio_tracks(audio)?;
         mf.begin_writing()?;
-        BasicWriterBackend::Mf(mf)
+        // Register the live marker session only after the writer succeeds so a
+        // failed open cannot leave global CURRENT populated.
+        let markers = live_chapter_markers::LiveMarkerSession::start(
+            out.clone(),
+            live_chapter_markers::LiveSettings::from_registry(
+                &crate::engine_cli::runtime_settings().unwrap_or_default(),
+            ),
+        )?;
+        {
+            let mut held = markers
+                .lock()
+                .map_err(|_| "The marker session is busy".to_owned())?;
+            held.begin_segment(out.clone(), 0);
+        }
+        live_chapter_markers::register(markers.clone());
+        (BasicWriterBackend::Mf(mf), Some(markers))
     } else {
         let a_fmt = audio.first().map(|a| (a.sample_rate, a.channels as usize));
         let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
@@ -1920,8 +1940,15 @@ fn open_basic_recorder(
             let _ = opts.apply_registry(&reg);
         }
         opts.container = parsed_container;
-        let sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
-        BasicWriterBackend::Container(sink)
+        let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
+        let markers = live_chapter_markers::LiveMarkerSession::start(
+            out.clone(),
+            live_chapter_markers::LiveSettings::from_registry(
+                &crate::engine_cli::runtime_settings().unwrap_or_default(),
+            ),
+        )?;
+        sink.attach_markers(markers.clone())?;
+        (BasicWriterBackend::Container(sink), Some(markers))
     };
     Ok(BasicRecorder {
         writer,
@@ -1935,6 +1962,7 @@ fn open_basic_recorder(
         audio_samples_written: 0,
         last_v_ts: -1,
         nv12: vec![0u8; width * height * 3 / 2],
+        markers,
     })
 }
 
@@ -1953,16 +1981,22 @@ fn keep_last_output(last: &mut Option<PathBuf>, recorder: Option<BasicRecorder>)
 fn finish_basic_recorder(recorder: Option<BasicRecorder>) -> R<Option<PathBuf>> {
     match recorder {
         Some(rec) => {
+            let output = rec.output.clone();
             match rec.writer {
                 BasicWriterBackend::Mf(mf) => {
                     mf.finalize()?;
                     tag_captured_mp4(&rec.output);
+                    // The Media Foundation writer leaves the chapters to the
+                    // recording: the markers it holds become the file's index.
+                    if let Some(markers) = rec.markers {
+                        live_chapter_markers::finalize_recording(&markers, &output)?;
+                    }
                 }
                 BasicWriterBackend::Container(sink) => {
                     sink.finish()?;
                 }
             }
-            Ok(Some(rec.output))
+            Ok(Some(output))
         }
         None => Ok(None),
     }
@@ -2159,6 +2193,7 @@ pub fn start_basic_capture_with_pause(
             active.sink.finish()?;
             return Ok(Some(active.path));
         }
+        active.sink.abort_marker_session();
         Ok(None)
     };
 
@@ -2235,7 +2270,15 @@ pub fn start_basic_capture_with_pause(
                     &settings.basic.video_codec,
                 )?;
                 let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
-                let created = crate::container_recording::ContainerMediaSink::create(&out_path, opts)?;
+                let mut created =
+                    crate::container_recording::ContainerMediaSink::create(&out_path, opts)?;
+                let markers = live_chapter_markers::LiveMarkerSession::start(
+                    out_path.clone(),
+                    live_chapter_markers::LiveSettings::from_registry(
+                        &crate::engine_cli::runtime_settings().unwrap_or_default(),
+                    ),
+                )?;
+                created.attach_markers(markers)?;
                 sink_opt = Some(ActiveBasicSink {
                     sink: created,
                     path: out_path,

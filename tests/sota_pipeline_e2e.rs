@@ -3575,7 +3575,7 @@ mod queue {
     }
 }
 
-pub use disc_library::{layout_scaling, settings_registry};
+pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
 pub use disc_library::{streaming_outputs, transport_srt};
 
