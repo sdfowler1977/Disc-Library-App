@@ -275,6 +275,20 @@ pub fn decode_video(path: &Path) -> R<VideoTrack> {
 /// The number of pictures is returned. A file that cannot be decoded is
 /// reported, so a file that was never finished is not counted as finished.
 pub fn count_decoded_frames(path: &Path) -> R<u64> {
+    count_decoded_frames_with_progress(path, None, 0)
+}
+
+/// Count every decoded picture, optionally reporting progress to a file.
+///
+/// The progress file uses the same out_time_us line the queue already reads
+/// during verification, so a long frame-by-frame check shows real movement
+/// instead of staying at zero until it finishes.
+pub fn count_decoded_frames_with_progress(
+    path: &Path,
+    progress: Option<&Path>,
+    duration_us: u64,
+) -> R<u64> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let tracks = mp4::read_tracks(path)?;
     let video = tracks
         .iter()
@@ -284,6 +298,17 @@ pub fn count_decoded_frames(path: &Path) -> R<u64> {
         return Err("The file does not hold H.264 video".into());
     }
     let total = video.sizes.len();
+    let progress_path = progress.map(|p| p.to_path_buf());
+    let report = |decoded: u64| {
+        if let Some(target) = progress_path.as_deref() {
+            let us = if total > 0 {
+                (u128::from(duration_us) * u128::from(decoded) / u128::from(total as u64)) as u64
+            } else {
+                0
+            };
+            let _ = std::fs::write(target, format!("out_time_us={us}\n"));
+        }
+    };
     // Every keyframe starts a closed GOP in the delivered stream, so each
     // segment can be decoded on its own decoder in parallel. The pictures are
     // still counted one by one, and any error falls back to the full scan.
@@ -317,17 +342,38 @@ pub fn count_decoded_frames(path: &Path) -> R<u64> {
                 .min(12);
             if workers > 1 {
                 let next = std::sync::atomic::AtomicUsize::new(0);
+                let done = AtomicU64::new(0);
+                let stop = AtomicBool::new(false);
                 let results: Vec<Result<u64, String>> = std::thread::scope(|scope| {
+                    let reporter = progress_path.clone().map(|target| {
+                        let done = &done;
+                        let stop = &stop;
+                        scope.spawn(move || loop {
+                            let decoded = done.load(Ordering::Relaxed);
+                            let us = if total > 0 {
+                                (u128::from(duration_us) * u128::from(decoded)
+                                    / u128::from(total as u64)) as u64
+                            } else {
+                                0
+                            };
+                            let _ = std::fs::write(&target, format!("out_time_us={us}\n"));
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        })
+                    });
                     let mut handles = Vec::with_capacity(workers);
                     for _ in 0..workers {
                         let next = &next;
+                        let done = &done;
                         let segments = &segments;
                         handles.push(scope.spawn(move || -> Result<u64, String> {
                             let mut file = std::fs::File::open(path)
                                 .map_err(|e| format!("Cannot read the file: {e}"))?;
                             let mut count = 0u64;
                             loop {
-                                let segment = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let segment = next.fetch_add(1, Ordering::Relaxed);
                                 let Some(&(first, end)) = segments.get(segment) else {
                                     break;
                                 };
@@ -337,19 +383,25 @@ pub fn count_decoded_frames(path: &Path) -> R<u64> {
                                     let sample = mp4::read_sample(&mut file, video, index)?;
                                     decoder.decode_avcc_sample(&sample)?;
                                     count += 1;
+                                    done.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                             Ok(count)
                         }));
                     }
-                    handles
+                    let results: Vec<Result<u64, String>> = handles
                         .into_iter()
                         .map(|handle| {
                             handle.join().unwrap_or_else(|_| {
                                 Err("The picture check stopped unexpectedly".into())
                             })
                         })
-                        .collect()
+                        .collect();
+                    stop.store(true, Ordering::Relaxed);
+                    if let Some(handle) = reporter {
+                        let _ = handle.join();
+                    }
+                    results
                 });
                 let mut counted = 0u64;
                 let mut ok = true;
@@ -363,6 +415,7 @@ pub fn count_decoded_frames(path: &Path) -> R<u64> {
                     }
                 }
                 if ok && counted == total as u64 {
+                    report(counted);
                     return Ok(counted);
                 }
             }
@@ -375,7 +428,11 @@ pub fn count_decoded_frames(path: &Path) -> R<u64> {
         let sample = mp4::read_sample(&mut file, video, index)?;
         decoder.decode_avcc_sample(&sample)?;
         count += 1;
+        if index % 256 == 255 {
+            report(count);
+        }
     }
+    report(count);
     Ok(count)
 }
 

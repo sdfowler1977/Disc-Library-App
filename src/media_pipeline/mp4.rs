@@ -506,57 +506,14 @@ impl Mp4Writer {
         Ok(())
     }
 
-    /// Put a main English track first, followed by the other English tracks
-    /// and then the other languages. Preserve source order within each group.
+    /// Keep every sound track in the order it was declared.
+    ///
+    /// The callers put the selected main track first, followed by the alternate
+    /// tracks. Reordering here moved an alternate ahead of the selected track,
+    /// changed which language a player opened by default, and made verification
+    /// compare the digests in a different order from the one they were built in.
     fn ordered_audio(&self) -> Vec<usize> {
-        if self.audio.len() <= 1 {
-            return (0..self.audio.len()).collect();
-        }
-        let is_english = |code: &[u8; 3]| {
-            let lower = [
-                code[0].to_ascii_lowercase(),
-                code[1].to_ascii_lowercase(),
-                code[2].to_ascii_lowercase(),
-            ];
-            lower == *b"eng"
-        };
-        let is_secondary = |name: &str| {
-            let lower = name.to_ascii_lowercase();
-            lower.contains("commentary")
-                || lower.contains("description")
-                || lower.contains("visually impaired")
-                || lower.contains("director")
-        };
-        let pick = |want_ac3: bool, stereo_only: bool| {
-            self.audio.iter().position(|t| {
-                is_english(&t.spec.language_iso639_2)
-                    && (!stereo_only || t.spec.channels == 2)
-                    && t.spec.is_ac3() == want_ac3
-                    && !is_secondary(&t.spec.name)
-            })
-        };
-        let best = pick(false, true)
-            .or_else(|| pick(true, true))
-            .or_else(|| pick(false, false))
-            .or_else(|| pick(true, false))
-            .or_else(|| {
-                self.audio
-                    .iter()
-                    .position(|t| is_english(&t.spec.language_iso639_2))
-            })
-            .unwrap_or(0);
-        let mut order = vec![best];
-        for idx in 0..self.audio.len() {
-            if idx != best && is_english(&self.audio[idx].spec.language_iso639_2) {
-                order.push(idx);
-            }
-        }
-        for idx in 0..self.audio.len() {
-            if idx != best && !is_english(&self.audio[idx].spec.language_iso639_2) {
-                order.push(idx);
-            }
-        }
-        order
+        (0..self.audio.len()).collect()
     }
 
     fn build_moov(&self, order: &[usize], audio_offsets: &[u64], video_offset: u64, use_co64: bool) -> Vec<u8> {
@@ -2313,6 +2270,51 @@ mod tests {
         let tracks = read_tracks(&target).expect("tracks");
         let video = tracks.iter().find(|t| t.is_video()).expect("a video track");
         assert!(video.composition_offsets.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn declared_audio_order_is_the_delivered_default_order() {
+        let dir = scratch_dir("audio-order");
+        let target = dir.join("out.mp4");
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (64usize, 48usize);
+        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
+        let mut writer =
+            Mp4Writer::create(&target, w as u32, h as u32, 25, &MediaTags::default(), &[])
+                .expect("writer");
+        writer.set_video_config(encoder.avcc_record());
+        let y = vec![100u8; w * h];
+        let u = vec![120u8; (w / 2) * (h / 2)];
+        let v = vec![140u8; (w / 2) * (h / 2)];
+        let (sample, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, 0, true);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .expect("video");
+        // The selected main track is declared first; a stereo English alternate
+        // and a French alternate follow. The writer must not promote either
+        // alternate ahead of the selected track.
+        let first = writer.add_audio(AudioTrackSpec::ac3("Original Dolby Digital", *b"eng", 48_000, 6));
+        let second = writer.add_audio(AudioTrackSpec::ac3("English", *b"eng", 48_000, 2));
+        let third = writer.add_audio(AudioTrackSpec::ac3("French", *b"fra", 48_000, 2));
+        for (index, fill) in [(first, 0xAAu8), (second, 0xBB), (third, 0xCC)] {
+            writer.set_audio_frame_samples(index, 1536);
+            writer.write_audio_sample(index, &vec![fill; 768]).expect("audio");
+        }
+        writer.finish().expect("finish");
+        let tracks = read_tracks(&target).expect("tracks");
+        let audio: Vec<_> = tracks.iter().filter(|t| !t.is_video()).collect();
+        assert_eq!(audio.len(), 3);
+        assert_eq!(audio[0].language, *b"eng");
+        assert_eq!(audio[0].channels, 6);
+        assert_eq!(audio[1].language, *b"eng");
+        assert_eq!(audio[1].channels, 2);
+        assert_eq!(audio[2].language, *b"fra");
+        let mut file = std::fs::File::open(&target).expect("open");
+        for (track, fill) in audio.iter().zip([0xAAu8, 0xBB, 0xCC]) {
+            let bytes = read_sample(&mut file, track, 0).expect("sample");
+            assert!(bytes.iter().all(|&b| b == fill));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -611,7 +611,20 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
     let audio_pid=crate::playback::reader_audio(idx).and_then(|x|i64::try_from(x).ok())
         .ok_or("Missing DVD audio selection")? as u8 & 255;
     let (numerator,denominator)=cadence_rate(cadence);
-    let mut progress_report=|_fraction:f32|Ok(());
+    // The queue reads convert.txt while the owned encoder runs. Without it
+    // a long film looks stuck at zero for the whole encode.
+    let progress_path=job.join("convert.txt");
+    let total_us=idx["expected_ms"].as_u64().unwrap_or(0).saturating_mul(1000);
+    let mut last_report:Option<std::time::Instant>=None;
+    let mut progress_report=|fraction:f32|{
+        let now=std::time::Instant::now();
+        if last_report.is_none_or(|t|now.duration_since(t)>=Duration::from_millis(250)) || fraction>=1.0 {
+            last_report=Some(now);
+            let us=(fraction.clamp(0.0,1.0) as f64 * total_us as f64).round() as u64;
+            let _=fs::write(&progress_path,format!("out_time_us={us}\n"));
+        }
+        Ok(())
+    };
     let mut request=crate::media_pipeline::EncodeRequest{
         source:&source_path,
         output:&output_path,
@@ -1188,7 +1201,11 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
     }
     // The delivery file is decoded in process, so a file that was never
     // finished is not counted as finished.
-    if crate::media_pipeline::analysis::count_decoded_frames(&delivery)? != frames {
+    if crate::media_pipeline::analysis::count_decoded_frames_with_progress(
+        &delivery,
+        Some(&job.join("decode.txt")),
+        duration.saturating_mul(1000),
+    )? != frames {
         return Err("Invalid decode count".into());
     }
     // The sound of the delivery file is read back and compared with the sound
