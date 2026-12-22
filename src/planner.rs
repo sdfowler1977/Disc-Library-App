@@ -845,9 +845,10 @@ fn inspect_source(job: &Path, idx: &V, encoded: Option<(u64,u64)>) -> R<SourceIn
         let log=fs::read(job.join("reader.log")).unwrap_or_default();
         direct_clock(idx,&String::from_utf8_lossy(&log)).unwrap_or_default()
     }else{DirectClock::default()};
-    let verified_route=direct.confirmed || idx["navigation"]==true && job.join("menu-end.json").is_file()
+    let verified_route=direct.confirmed || idx["navigation"]==true && (job.join("menu-end.json").is_file() || crate::playback::verified_owned_read(job))
         || idx["batch"]==true && job.join("sectors.json").is_file() && crate::queue::check_sector_receipt(job).is_ok();
     let mixed=verified_route && !pal && adjust && !damaged_source(job) && gops.len()>1;
+    eprintln!("timing-check: pics={pics} fields={fields} cadence={cadence:?} field_duration={field_duration} duration={duration} expected={expected} tol={tol} adjust={adjust} verified_route={verified_route} mixed={mixed} gops={}", gops.len());
     if expected.abs_diff(field_duration) > tol || (!mixed && expected.abs_diff(duration) > tol) {
         return Err(format!("DVD timing mismatch. Read {field_duration} ms of {expected} ms. Check the disc or select the correct title."));
     }
@@ -888,7 +889,7 @@ fn inspect_source(job: &Path, idx: &V, encoded: Option<(u64,u64)>) -> R<SourceIn
             (cells*50).min(1200)
         }else if multi_angle_ntsc {
             tol
-        }else if idx["navigation"]==true && job.join("menu-end.json").exists(){260}else{120};
+        }else if idx["navigation"]==true && (job.join("menu-end.json").exists() || crate::playback::verified_owned_read(job)){260}else{120};
         let ref_ms = if multi_angle_ntsc { target } else { ms };
         if ((y+500)/1000).abs_diff(ref_ms)>tolerance || near>=active_dur
             || marks.last().is_some_and(|&t| t>=near) {

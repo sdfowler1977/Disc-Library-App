@@ -196,6 +196,38 @@ pub fn lookup(label: &str) -> String {
     }
     guess(label)
 }
+/// Resolves a usable title for a mounted drive. A recognized label wins; a
+/// generic or empty label uses the disc's own DVD-Text name; a disc that
+/// states no usable name gets a stable serial-qualified working title so an
+/// automatic job can start without stopping at Review.
+pub(crate) fn drive_title(root: &Path, label: &str, drive: &Drive) -> String {
+    let named = lookup(label);
+    if !named.is_empty() {
+        return named;
+    }
+    if drive.kind == "DVD" {
+        if let Some(names) = crate::disc_optical::ifo::read_dvd_text_names(root) {
+            for text in names.disc.into_iter().chain(names.titles.into_iter().flatten()) {
+                let title = clean(&text);
+                if !title.is_empty() && !crate::disc_identity::reads_generic(&title) {
+                    return title;
+                }
+            }
+        }
+    }
+    let serial = drive.key.split('-').next().unwrap_or("").trim();
+    let serial: String = serial
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    let medium = if drive.kind == "DVD" { "DVD" } else { "disc" };
+    if serial.is_empty() {
+        format!("Untitled {medium}")
+    } else {
+        format!("Untitled {medium} {serial}")
+    }
+}
 pub fn remember(label: &str, title: &str) {
     if !label.is_empty()
         && !guess(label).is_empty()
@@ -257,6 +289,8 @@ impl Job {
                 && lookup(&label) == guess(&label)
             {
                 "Alice in Wonderland (1951)".into()
+            } else if let Some(drive) = d.as_ref() {
+                drive_title(&p, &label, drive)
             } else {
                 lookup(&label)
             },

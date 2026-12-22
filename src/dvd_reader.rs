@@ -80,6 +80,8 @@ impl Default for ExtractOptions {
 pub struct ExtractStats {
     pub bytes_written: u64,
     pub sectors_written: u64,
+    /// One-based PGC cell numbers in the order the reader extracted them.
+    pub cells_read: Vec<u32>,
     pub descrambled_sectors: u64,
     pub retried_sectors: u64,
     pub skipped_sectors: u64,
@@ -470,7 +472,7 @@ impl SectorSource for VobFileSource {
 }
 
 /// Select the ordered list of cells to extract based on angle path, chapter range, and seek/duration options.
-fn select_cells<'a>(pgc: &'a IfoPgc, opts: &ExtractOptions) -> Vec<&'a IfoCell> {
+fn select_cells<'a>(pgc: &'a IfoPgc, opts: &ExtractOptions) -> Vec<(usize, &'a IfoCell)> {
     let base_indices: Vec<usize> = if let Some(ref angle_cells) = opts.angle_cells {
         angle_cells
             .iter()
@@ -515,7 +517,7 @@ fn select_cells<'a>(pgc: &'a IfoPgc, opts: &ExtractOptions) -> Vec<&'a IfoCell> 
         if seek_ms > 0 && cell_end_ms <= seek_ms {
             continue;
         }
-        chosen.push(cell);
+        chosen.push((idx, cell));
         kept_ms = kept_ms.saturating_add(cell.duration_ms);
         if let Some(max_ms) = opts.max_duration_ms {
             if kept_ms >= max_ms {
@@ -531,7 +533,7 @@ fn select_cells<'a>(pgc: &'a IfoPgc, opts: &ExtractOptions) -> Vec<&'a IfoCell> 
 /// and try recovery on each one, accepting only a key that verifies on other packs.
 fn scan_plaintext_title_key(
     source: &mut dyn SectorSource,
-    cells: &[&IfoCell],
+    cells: &[(usize, &IfoCell)],
     from_sector: u64,
 ) -> R<Option<[u8; 5]>> {
     const PLAINTEXT_SCAN_SECTORS: u64 = 16384;
@@ -540,7 +542,7 @@ fn scan_plaintext_title_key(
     let mut buf = vec![0u8; BATCH * SECTOR_SIZE];
     let mut scanned = 0u64;
     let mut started = false;
-    'cells: for cell in cells {
+    'cells: for (_, cell) in cells {
         let mut sec = (cell.first_sector as u64).max(if started { 0 } else { from_sector });
         if sec > cell.last_sector as u64 {
             continue;
@@ -612,13 +614,14 @@ pub fn extract_from_source(
     }
     let total_sectors: u64 = cells
         .iter()
-        .map(|c| c.last_sector.saturating_sub(c.first_sector) as u64 + 1)
+        .map(|(_, c)| c.last_sector.saturating_sub(c.first_sector) as u64 + 1)
         .sum();
     let file = File::create(out_mpg).map_err(|e| format!("Create {}: {e}", out_mpg.display()))?;
     let mut out = BufWriter::with_capacity(256 * 1024, file);
 
     let mut stats = ExtractStats {
         key_method: "none".into(),
+        cells_read: cells.iter().map(|(idx, _)| (*idx + 1) as u32).collect(),
         ..Default::default()
     };
     let mut active_title_key: Option<[u8; 5]> = None;
@@ -627,7 +630,7 @@ pub fn extract_from_source(
     let mut single_buf = [0u8; SECTOR_SIZE];
     let mut processed_sectors = 0u64;
 
-    for cell in &cells {
+    for (_, cell) in &cells {
         let mut sec = cell.first_sector as u64;
         let last = cell.last_sector as u64;
         while sec <= last {

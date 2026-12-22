@@ -522,23 +522,40 @@ impl App {
         // job instead of leaving another failed entry in the review list.
         if self.cfg.queen && !self.menu_next && !d.as_ref().is_some_and(crate::queue::sound_pending) {
             if let Some(disc) = d.as_ref().filter(|v| v.kind == "DVD" && !v.key.is_empty()) {
-                if let Some(i) = self.jobs.iter().position(|j| j.drive.as_ref() == Some(disc)
-                    && (matches!(j.phase.as_str(), "Attention" | "Needs selection" | "Stopped" | "Bonus disc") || j.phase=="Review"&&j.batch_file().is_file()) && j.ready.as_os_str().is_empty()
-                    && (!j.name.is_empty() || j.batch_file().is_file()) && j.source == p) {
+                if let Some(i) = self.jobs.iter().position(|j| {
+                    let review_unnamed = j.phase == "Review"
+                        && j.name.is_empty()
+                        && j.drive.as_ref().is_some_and(|v| v.kind == "DVD");
+                    j.drive.as_ref() == Some(disc)
+                        && (matches!(j.phase.as_str(), "Attention" | "Needs selection" | "Stopped" | "Bonus disc")
+                            || j.phase == "Review" && (j.batch_file().is_file() || review_unnamed))
+                        && j.ready.as_os_str().is_empty()
+                        && (!j.name.is_empty() || j.batch_file().is_file() || review_unnamed)
+                        && j.source == p
+                }) {
                     let mut job = self.jobs.remove(i);
-                    job.trigger=trigger;
-                    job.stop = Arc::new(AtomicBool::new(false));
-                    job.paused = Arc::new(AtomicBool::new(false));
-                    job.manual = Arc::new(AtomicBool::new(false));
-                    job.phase = "Scanning".into();
-                    job.note = "Checking previous DVD progress".into();
-                    job.pct = 0.;
-                    job.clone().spawn(self.tx.clone(), self.cfg.clone(), true);
-                    self.jobs.insert(0, job);
-                    self.mcp.update(&self.jobs);
-                    self.tab = 0;
-                    self.offset = 0;
-                    return;
+                    if job.name.is_empty() {
+                        if let Some(disc) = job.drive.clone() {
+                            job.name = crate::queue::drive_title(&job.source, &job.label, &disc);
+                        }
+                    }
+                    if job.name.is_empty() && !job.batch_file().is_file() {
+                        self.jobs.insert(i, job);
+                    } else {
+                        job.trigger=trigger;
+                        job.stop = Arc::new(AtomicBool::new(false));
+                        job.paused = Arc::new(AtomicBool::new(false));
+                        job.manual = Arc::new(AtomicBool::new(false));
+                        job.phase = "Scanning".into();
+                        job.note = "Checking previous DVD progress".into();
+                        job.pct = 0.;
+                        job.clone().spawn(self.tx.clone(), self.cfg.clone(), true);
+                        self.jobs.insert(0, job);
+                        self.mcp.update(&self.jobs);
+                        self.tab = 0;
+                        self.offset = 0;
+                        return;
+                    }
                 }
             }
         }

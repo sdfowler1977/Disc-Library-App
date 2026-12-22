@@ -220,7 +220,7 @@ pub fn cli(a: &[String]) -> R<String> {
  let mut last=None;for x in rx{eprintln!("{} {:.0}% {}",x.phase,x.pct*100.,x.note);last=Some(x)}
  let end=last.ok_or("Missing DVD job")?;if end.phase=="Saved"{Ok(end.saved.display().to_string())}else{Err(end.note)}
  },
- "--drives"=>Ok(drives().iter().map(|d|format!("{} {} {}",d.root.display(),d.kind,lookup(&d.label))).collect::<Vec<_>>().join("\n")),
+ "--drives"=>Ok(drives().iter().map(|d|{let title=if d.key.is_empty(){lookup(&d.label)}else{crate::queue::drive_title(&d.root,&d.label,d)};format!("{} {} {}",d.root.display(),d.kind,title)}).collect::<Vec<_>>().join("\n")),
  "--watch-drives"=>watch_drives(a),
  "--probe"=>{
      let path=Path::new(arg(2)?);

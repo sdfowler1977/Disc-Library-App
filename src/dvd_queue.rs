@@ -167,6 +167,9 @@ impl Job {
             .filter(|d| d.kind == "DVD")
             .ok_or("The AI DVD mode requires a mounted movie DVD. Use Adaptive for a file.")?;
         self.name = clean(&self.name);
+        if self.name.is_empty() && !self.manual.load(Ordering::Relaxed) {
+            self.name = crate::queue::drive_title(&drive.root, &drive.label, &drive);
+        }
         if self.name.is_empty() && self.manual.load(Ordering::Relaxed) {
             self.event(tx, "Review", 0., "Enter a movie name to continue");
             return Ok(());
@@ -343,6 +346,9 @@ impl Job {
         }
         if !drives().contains(&drive) {
             return Err("Reinsert the original DVD".into());
+        }
+        if self.name.is_empty() && !self.manual.load(Ordering::Relaxed) {
+            self.name = crate::queue::drive_title(&drive.root, &drive.label, &drive);
         }
         if self.name.is_empty() {
             self.event(tx, "Review", 0., "Enter a movie name to continue");
@@ -587,6 +593,7 @@ impl Job {
             || crate::planner::damaged_source(&job) { return None; }
         if idx["tracks"].as_array().is_some_and(|t|t.len()>1) && idx["reader_audio"]!=128 && idx["multi_audio"]!=true && !job.join("sectors.json").exists(){return None}
         let bytes = crate::playback::complete_read(&job).ok()?;
+        crate::playback::ensure_owned_navigation_log(&drive.root, &job).ok()?;
         let encoded = record(&job.join("encoded.json")).is_ok_and(|report| {
             report["source_bytes"] == bytes && report["selection"] == idx
                 && file_count(&job.join("encoded.mp4")) > 0

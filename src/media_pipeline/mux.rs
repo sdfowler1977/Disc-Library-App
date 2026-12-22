@@ -106,10 +106,18 @@ fn picture_durations(timing: &[(u64, u64)], count: usize, timescale: u32) -> R<V
     }
     let times = picture_times(timing, count);
     let mut out = Vec::with_capacity(count);
-    for index in 0..count {
-        let span = times[index + 1].saturating_sub(times[index]);
-        let ticks = u64::from(timescale) * span / 1_000_000;
-        out.push(ticks.max(1) as u32);
+    // Round the time at each picture boundary, then take the difference. A
+    // per-frame floor would lose most of a tick on every picture and make a
+    // feature end seconds before the disc clock says it does.
+    let boundary = |time: u64| -> u128 {
+        (u128::from(time) * u128::from(timescale) + 500_000) / 1_000_000
+    };
+    let mut previous = boundary(times[0]);
+    for &time in &times[1..] {
+        let tick = boundary(time).max(previous + 1);
+        let span = (tick - previous).min(u128::from(u32::MAX));
+        out.push(span as u32);
+        previous += span;
     }
     Ok(out)
 }
@@ -544,5 +552,18 @@ mod tests {
             assert_eq!(sample, &stream[index * 768..(index + 1) * 768]);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picture_durations_keep_the_field_clock_total() {
+        let count = 240u64;
+        let end = (count as f64 * (1001.0 / 24.0) * 1000.0).round() as u64;
+        let timing = vec![(0u64, 0u64), (count, end)];
+        let durations = picture_durations(&timing, count as usize, 24_000).expect("durations");
+        assert_eq!(durations.len(), count as usize);
+        let total: u128 = durations.iter().map(|&d| u128::from(d)).sum();
+        let expected = (u128::from(end) * 24_000 + 500_000) / 1_000_000;
+        assert_eq!(total, expected, "durations must sum to the disc clock");
+        assert!(durations.iter().all(|&d| (900..=1100).contains(&d)), "{durations:?}");
     }
 }
