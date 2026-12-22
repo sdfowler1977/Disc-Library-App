@@ -1,0 +1,2071 @@
+//! End-to-end coverage for the `metadata_tag_editor` operation.
+//!
+//! Every container family gets a real-byte fixture: WAV LIST/INFO, FLAC
+//! STREAMINFO/VORBIS_COMMENT/PADDING, MP3 ID3v2.4 + MPEG sync + ID3v1, the
+//! MP4 family (ftyp/free/moov/udta/ilst with a stco chunk offset that must
+//! move when moov grows) and Matroska/WebM EBML with SeekHead and Cues whose
+//! positions must re-base. The tests also cover the JSON and NFO sidecars,
+//! the R5 spoofing rejections with zero output bytes, the CLI surface and the
+//! served MCP surface.
+
+use disc_library::metadata_tag_editor::operation;
+use serde_json::{json, Value as V};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
+
+// ---------------------------------------------------------------------------
+// Scratch space and operation helpers
+// ---------------------------------------------------------------------------
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn scratch(label: &str) -> PathBuf {
+    let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("metadata-tag-editor-e2e-scratch")
+        .join(format!("{label}-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&path).expect("the scratch folder is created");
+    path
+}
+
+fn op_ok(input: V) -> V {
+    operation(&input)
+        .unwrap_or_else(|error| panic!("the operation succeeds: {error} for {input}"))
+}
+
+fn op_err(input: V) -> String {
+    match operation(&input) {
+        Ok(value) => panic!("the operation must fail: {value} for {input}"),
+        Err(text) => text,
+    }
+}
+
+fn write_file(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap_or_else(|error| panic!("{} is written: {error}", path.display()));
+}
+
+fn read_file(path: &Path) -> Vec<u8> {
+    fs::read(path).unwrap_or_else(|error| panic!("{} is readable: {error}", path.display()))
+}
+
+// ---------------------------------------------------------------------------
+// WAV fixture
+// ---------------------------------------------------------------------------
+
+fn wav_audio() -> Vec<u8> {
+    (0..80).map(|index| (index * 7 % 251) as u8).collect()
+}
+
+fn wav_fixture() -> Vec<u8> {
+    let mut info = Vec::new();
+    info.extend_from_slice(b"INFO");
+    info.extend_from_slice(b"INAM");
+    info.extend_from_slice(&10u32.to_le_bytes());
+    info.extend_from_slice(b"Old Title");
+    info.push(0);
+    info.extend_from_slice(b"IART");
+    info.extend_from_slice(&10u32.to_le_bytes());
+    info.extend_from_slice(b"Old Artist");
+    let audio = wav_audio();
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&[1u8, 0, 1, 0]);
+    out.extend_from_slice(&8000u32.to_le_bytes());
+    out.extend_from_slice(&16000u32.to_le_bytes());
+    out.extend_from_slice(&[2u8, 0, 16, 0]);
+    out.extend_from_slice(b"LIST");
+    out.extend_from_slice(&(info.len() as u32).to_le_bytes());
+    out.extend_from_slice(&info);
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(audio.len() as u32).to_le_bytes());
+    out.extend_from_slice(&audio);
+    let size = out.len() as u32 - 8;
+    out[4..8].copy_from_slice(&size.to_le_bytes());
+    out
+}
+
+fn wav_data_payload(bytes: &[u8]) -> Vec<u8> {
+    let mut pos = 12;
+    while pos + 8 <= bytes.len() {
+        let ty = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
+        if ty == b"data" {
+            return bytes[pos + 8..pos + 8 + size].to_vec();
+        }
+        pos += 8 + size + (size % 2);
+    }
+    panic!("the WAV fixture carries a data chunk");
+}
+
+// ---------------------------------------------------------------------------
+// FLAC fixture
+// ---------------------------------------------------------------------------
+
+fn flac_block(ty: u8, last: bool, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.push((last as u8) << 7 | ty);
+    let len = payload.len();
+    out.extend_from_slice(&[((len >> 16) & 0xFF) as u8, ((len >> 8) & 0xFF) as u8, (len & 0xFF) as u8]);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn flac_audio() -> Vec<u8> {
+    (0..64).map(|index| (index * 13 % 251) as u8).collect()
+}
+
+fn flac_fixture_with(entries: &[(&str, &str)]) -> Vec<u8> {
+    let vendor = b"disc-library-test";
+    let mut vc = Vec::new();
+    vc.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    vc.extend_from_slice(vendor);
+    vc.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for &(name, value) in entries {
+        let text = format!("{name}={value}");
+        vc.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        vc.extend_from_slice(text.as_bytes());
+    }
+    let audio = flac_audio();
+    let mut out = b"fLaC".to_vec();
+    out.extend_from_slice(&flac_block(0, false, &vec![0u8; 34]));
+    out.extend_from_slice(&flac_block(4, false, &vc));
+    out.extend_from_slice(&flac_block(1, true, &[0u8; 8]));
+    out.extend_from_slice(&audio);
+    out
+}
+
+fn flac_fixture() -> Vec<u8> {
+    flac_fixture_with(&[
+        ("TITLE", "Old Song"),
+        ("ARTIST", "Old Artist"),
+        ("REPLAYGAIN_TRACK_GAIN", "-3.0 dB"),
+    ])
+}
+
+fn flac_vc_entries(bytes: &[u8]) -> Vec<(String, String)> {
+    assert_eq!(&bytes[0..4], b"fLaC");
+    let mut pos = 4;
+    loop {
+        let header = bytes[pos];
+        let last = header & 0x80 != 0;
+        let ty = header & 0x7F;
+        let size =
+            ((bytes[pos + 1] as usize) << 16) | ((bytes[pos + 2] as usize) << 8) | bytes[pos + 3] as usize;
+        let payload = &bytes[pos + 4..pos + 4 + size];
+        if ty == 4 {
+            let vendor_len =
+                u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+            let mut cursor = 4 + vendor_len;
+            let count = u32::from_le_bytes([
+                payload[cursor],
+                payload[cursor + 1],
+                payload[cursor + 2],
+                payload[cursor + 3],
+            ]) as usize;
+            cursor += 4;
+            let mut entries = Vec::new();
+            for _ in 0..count {
+                let len = u32::from_le_bytes([
+                    payload[cursor],
+                    payload[cursor + 1],
+                    payload[cursor + 2],
+                    payload[cursor + 3],
+                ]) as usize;
+                cursor += 4;
+                let text = String::from_utf8(payload[cursor..cursor + len].to_vec()).unwrap();
+                cursor += len;
+                let (name, value) = text.split_once('=').expect("K=V entries");
+                entries.push((name.to_owned(), value.to_owned()));
+            }
+            return entries;
+        }
+        pos += 4 + size;
+        if last {
+            break;
+        }
+    }
+    panic!("the FLAC fixture carries a VORBIS_COMMENT block");
+}
+
+fn flac_audio_tail(bytes: &[u8]) -> Vec<u8> {
+    let mut pos = 4;
+    loop {
+        let header = bytes[pos];
+        let last = header & 0x80 != 0;
+        let size =
+            ((bytes[pos + 1] as usize) << 16) | ((bytes[pos + 2] as usize) << 8) | bytes[pos + 3] as usize;
+        pos += 4 + size;
+        if last {
+            break;
+        }
+    }
+    bytes[pos..].to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// MP3 fixture
+// ---------------------------------------------------------------------------
+
+fn synchsafe(len: usize) -> [u8; 4] {
+    [
+        ((len >> 21) & 0x7F) as u8,
+        ((len >> 14) & 0x7F) as u8,
+        ((len >> 7) & 0x7F) as u8,
+        (len & 0x7F) as u8,
+    ]
+}
+
+fn id3_frame(id: &str, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + payload.len());
+    out.extend_from_slice(id.as_bytes());
+    out.extend_from_slice(&synchsafe(payload.len()));
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn mp3_audio() -> Vec<u8> {
+    let mut audio = vec![0xFF, 0xFB, 0x90, 0x00];
+    audio.extend((0..60).map(|index| (index * 5 % 251) as u8));
+    audio
+}
+
+fn mp3_fixture() -> Vec<u8> {
+    let title_payload: Vec<u8> = {
+        let mut payload = vec![1u8];
+        payload.extend_from_slice(b"Old Song");
+        payload
+    };
+    let artist_payload: Vec<u8> = {
+        let mut payload = vec![1u8];
+        payload.extend_from_slice(b"Old Artist");
+        payload
+    };
+    let mut body = Vec::new();
+    body.extend_from_slice(&id3_frame("TIT2", &title_payload));
+    body.extend_from_slice(&id3_frame("TPE1", &artist_payload));
+    body.extend_from_slice(&id3_frame("MCDI", &[0, 1, 2, 3]));
+    let mut out = b"ID3".to_vec();
+    out.push(4);
+    out.push(0);
+    out.push(0);
+    out.extend_from_slice(&synchsafe(body.len()));
+    out.extend_from_slice(&body);
+    let audio = mp3_audio();
+    out.extend_from_slice(&audio);
+    let mut trailer = b"TAG".to_vec();
+    trailer.extend_from_slice(&[0u8; 125]);
+    out.extend_from_slice(&trailer);
+    out
+}
+
+fn mp3_frames(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    assert_eq!(&bytes[0..3], b"ID3");
+    assert_eq!(bytes[5], 0, "the fixture writes unsynchronised-free frames");
+    let size = ((bytes[6] as usize & 0x7F) << 21)
+        | ((bytes[7] as usize & 0x7F) << 14)
+        | ((bytes[8] as usize & 0x7F) << 7)
+        | (bytes[9] as usize & 0x7F);
+    let mut pos = 10;
+    let end = 10 + size;
+    let mut frames = Vec::new();
+    while pos + 10 <= end {
+        let id = String::from_utf8(bytes[pos..pos + 4].to_vec()).unwrap();
+        let frame_size = ((bytes[pos + 4] as usize & 0x7F) << 21)
+            | ((bytes[pos + 5] as usize & 0x7F) << 14)
+            | ((bytes[pos + 6] as usize & 0x7F) << 7)
+            | (bytes[pos + 7] as usize & 0x7F);
+        let payload = bytes[pos + 10..pos + 10 + frame_size].to_vec();
+        frames.push((id, payload));
+        pos += 10 + frame_size;
+    }
+    frames
+}
+
+fn mp3_id3v1_trailer(bytes: &[u8]) -> Vec<u8> {
+    assert!(bytes.len() >= 128);
+    let trailer = &bytes[bytes.len() - 128..];
+    assert_eq!(&trailer[0..3], b"TAG");
+    trailer.to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// MP4 fixture
+// ---------------------------------------------------------------------------
+
+fn mp4_box(ty: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(ty);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn mp4_full_box(ty: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + payload.len());
+    body.push(version);
+    body.extend_from_slice(&flags.to_be_bytes()[1..]);
+    body.extend_from_slice(payload);
+    mp4_box(ty, &body)
+}
+
+fn mp4_text_item(ty: &[u8; 4], text: &str) -> Vec<u8> {
+    let mut body = vec![0u8; 4];
+    body.extend_from_slice(text.as_bytes());
+    mp4_box(ty, &mp4_full_box(b"data", 0, 1, &body))
+}
+
+fn mp4_trkn_item(track: u16, total: u16) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&track.to_be_bytes());
+    body.extend_from_slice(&total.to_be_bytes());
+    mp4_box(b"trkn", &mp4_full_box(b"data", 0, 0, &body))
+}
+
+fn mp4_audio() -> Vec<u8> {
+    (0..160).map(|index| (index * 11 % 251) as u8).collect()
+}
+
+struct Mp4Box {
+    ty: [u8; 4],
+    start: usize,
+    end: usize,
+}
+
+fn mp4_boxes(buf: &[u8], lo: usize, hi: usize) -> Vec<Mp4Box> {
+    let mut out = Vec::new();
+    let mut pos = lo;
+    while pos + 8 <= hi {
+        let size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+        let ty = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+        assert!(size >= 8 && pos + size <= hi, "the {} box fits", String::from_utf8_lossy(&ty));
+        out.push(Mp4Box { ty, start: pos, end: pos + size });
+        pos += size;
+    }
+    assert_eq!(pos, hi, "no trailing bytes");
+    out
+}
+
+fn mp4_child(buf: &[u8], span: &Mp4Box, ty: &[u8; 4]) -> Option<Mp4Box> {
+    mp4_boxes(buf, span.start + 8, span.end)
+        .into_iter()
+        .find(|child| child.ty == *ty)
+}
+
+fn mp4_find(buf: &[u8], lo: usize, hi: usize, ty: [u8; 4]) -> Option<Mp4Box> {
+    mp4_boxes(buf, lo, hi).into_iter().find(|child| child.ty == ty)
+}
+
+fn stco_entries(buf: &[u8]) -> Vec<u32> {
+    let moov = mp4_find(buf, 0, buf.len(), *b"moov").expect("the moov box");
+    let mut entries = Vec::new();
+    for trak in mp4_boxes(buf, moov.start + 8, moov.end)
+        .into_iter()
+        .filter(|child| child.ty == *b"trak")
+    {
+        let mdia = mp4_child(buf, &trak, b"mdia").expect("the mdia box");
+        let minf = mp4_child(buf, &mdia, b"minf").expect("the minf box");
+        let stbl = mp4_child(buf, &minf, b"stbl").expect("the stbl box");
+        let stco = mp4_child(buf, &stbl, b"stco").expect("the stco box");
+        let payload = &buf[stco.start + 12..stco.end];
+        let count = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+        for index in 0..count {
+            let at = 4 + index * 4;
+            entries.push(u32::from_be_bytes([payload[at], payload[at + 1], payload[at + 2], payload[at + 3]]));
+        }
+    }
+    entries
+}
+
+fn mp4_ilst_items(buf: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+    let moov = mp4_find(buf, 0, buf.len(), *b"moov").expect("the moov box");
+    let udta = mp4_child(buf, &moov, b"udta").expect("the udta box");
+    let meta = mp4_child(buf, &udta, b"meta").expect("the meta box");
+    // meta is a full box, so its children begin after the 4-byte version/flags.
+    let ilst = match mp4_boxes(buf, meta.start + 12, meta.end)
+        .into_iter()
+        .find(|child| child.ty == *b"ilst")
+    {
+        Some(ilst) => ilst,
+        None => return Vec::new(),
+    };
+    mp4_boxes(buf, ilst.start + 8, ilst.end)
+        .into_iter()
+        .map(|item| {
+            let data = mp4_child(buf, &item, b"data").expect("the data box");
+            let payload = &buf[data.start + 12..data.end];
+            (item.ty, payload.to_vec())
+        })
+        .collect()
+}
+
+fn mp4_fixture(major: &[u8; 4]) -> Vec<u8> {
+    let ftyp_payload = {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(major);
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(b"isom");
+        payload.extend_from_slice(b"mp41");
+        payload
+    };
+    let ftyp = mp4_box(b"ftyp", &ftyp_payload);
+    let free = mp4_box(b"free", &[7u8; 8]);
+    let mvhd = mp4_full_box(b"mvhd", 0, 0, &[0u8; 20]);
+    let stco = mp4_full_box(
+        b"stco",
+        0,
+        0,
+        &[
+            0, 0, 0, 2, // two entries, patched once the layout is known
+            0, 0, 0, 0,
+            0, 0, 0, 0,
+        ],
+    );
+    let stbl = mp4_box(b"stbl", &stco);
+    let minf = mp4_box(b"minf", &stbl);
+    let mdia = mp4_box(b"mdia", &minf);
+    let trak = mp4_box(b"trak", &mdia);
+    let hdlr = mp4_full_box(
+        b"hdlr",
+        0,
+        0,
+        &[0u8, 0, 0, 0].iter().copied()
+            .chain(b"mdir".iter().copied())
+            .chain([0u8; 12].iter().copied())
+            .chain([0u8].iter().copied())
+            .collect::<Vec<u8>>(),
+    );
+    let ilst = mp4_box(
+        b"ilst",
+        &{
+            let mut items = Vec::new();
+            items.extend_from_slice(&mp4_text_item(b"\xa9nam", "Old Song"));
+            items.extend_from_slice(&mp4_trkn_item(3, 12));
+            items.extend_from_slice(&mp4_text_item(b"\xa9too", "Test Tool"));
+            items
+        },
+    );
+    let meta = mp4_full_box(
+        b"meta",
+        0,
+        0,
+        &{
+            let mut body = Vec::new();
+            body.extend_from_slice(&hdlr);
+            body.extend_from_slice(&ilst);
+            body
+        },
+    );
+    let udta = mp4_box(b"udta", &meta);
+    let moov_payload = {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&mvhd);
+        payload.extend_from_slice(&trak);
+        payload.extend_from_slice(&udta);
+        payload
+    };
+    let mut moov = mp4_box(b"moov", &moov_payload);
+    // Patch the stco entries: one points into the mdat payload (it must move
+    // with moov), the other into the free box before moov (it must not).
+    let mdat_payload_offset = ftyp.len() + free.len() + moov.len() + 8;
+    let free_mid = ftyp.len() + 4;
+    let moov_top = ftyp.len() + free.len();
+    let stco_abs = {
+        let moov_body = mp4_boxes(&moov, 8, moov.len());
+        let trak = moov_body.iter().find(|child| child.ty == *b"trak").expect("trak");
+        let mdia = mp4_child(&moov, trak, b"mdia").expect("mdia");
+        let minf = mp4_child(&moov, &mdia, b"minf").expect("minf");
+        let stbl = mp4_child(&moov, &minf, b"stbl").expect("stbl");
+        let stco = mp4_child(&moov, &stbl, b"stco").expect("stco");
+        moov_top + stco.start + 16
+    };
+    moov[stco_abs - moov_top..stco_abs - moov_top + 4]
+        .copy_from_slice(&(mdat_payload_offset as u32).to_be_bytes());
+    moov[stco_abs - moov_top + 4..stco_abs - moov_top + 8]
+        .copy_from_slice(&(free_mid as u32).to_be_bytes());
+    let mdat = mp4_box(b"mdat", &mp4_audio());
+    let mut out = ftyp;
+    out.extend_from_slice(&free);
+    out.extend_from_slice(&moov);
+    out.extend_from_slice(&mdat);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Matroska / WebM fixture
+// ---------------------------------------------------------------------------
+
+const EBML_ID: u32 = 0x1A45_DFA3;
+const SEGMENT_ID: u32 = 0x1853_8067;
+const DOCTYPE_ID: u32 = 0x4282;
+const TAGS_ID: u32 = 0x1254_C367;
+const TAG_ID: u32 = 0x73C4;
+const TARGET_TYPE_VALUE_ID: u32 = 0x63CA;
+const SIMPLE_TAG_ID: u32 = 0x67C8;
+const TAG_NAME_ID: u32 = 0x45A3;
+const TAG_STRING_ID: u32 = 0x4487;
+const SEEK_HEAD_ID: u32 = 0x114D_9B74;
+const SEEK_ID: u32 = 0x4DBB;
+const SEEK_POSITION_ID: u32 = 0x53AC;
+const CUES_ID: u32 = 0x1C53_BB6B;
+const CUE_POINT_ID: u32 = 0x00BB;
+const CUE_TRACK_POSITIONS_ID: u32 = 0x00B7;
+const CUE_CLUSTER_POSITION_ID: u32 = 0x00F1;
+const CUE_TIME_ID: u32 = 0xF7;
+const CLUSTER_ID: u32 = 0x1F43_B675;
+
+fn test_vint_id(out: &mut Vec<u8>, id: u32) {
+    if id > 0x00FF_FFFF {
+        out.extend_from_slice(&id.to_be_bytes());
+    } else if id > 0x0000_FFFF {
+        out.extend_from_slice(&id.to_be_bytes()[1..4]);
+    } else if id > 0x0000_00FF {
+        out.extend_from_slice(&(id as u16).to_be_bytes());
+    } else {
+        out.push(id as u8);
+    }
+}
+
+fn test_vint_size(out: &mut Vec<u8>, len: usize) {
+    if len < 0x7F {
+        out.push(0x80 | (len as u8));
+    } else if len < 0x3FFF {
+        out.extend_from_slice(&(0x4000u16 | (len as u16)).to_be_bytes());
+    } else if len < 0x1F_FFFF {
+        out.extend_from_slice(&(0x20_0000u32 | (len as u32)).to_be_bytes()[1..4]);
+    } else if len < 0x0FFF_FFFF {
+        out.extend_from_slice(&(0x1000_0000u32 | (len as u32)).to_be_bytes());
+    } else {
+        out.extend_from_slice(&(0x0100_0000_0000_0000u64 | (len as u64)).to_be_bytes());
+    }
+}
+
+fn test_ebml(id: u32, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + body.len());
+    test_vint_id(&mut out, id);
+    test_vint_size(&mut out, body.len());
+    out.extend_from_slice(body);
+    out
+}
+
+fn test_uint_bytes(value: u64) -> Vec<u8> {
+    let bytes = value.to_be_bytes();
+    let first = bytes.iter().position(|byte| *byte != 0).unwrap_or(7);
+    bytes[first..].to_vec()
+}
+
+fn test_ebml_len(first: u8) -> usize {
+    if first & 0x80 != 0 {
+        1
+    } else if first & 0x40 != 0 {
+        2
+    } else if first & 0x20 != 0 {
+        3
+    } else {
+        4
+    }
+}
+
+#[derive(Clone)]
+struct TestEbml {
+    id: u32,
+    start: usize,
+    data_start: usize,
+    data_end: usize,
+}
+
+fn test_parse_ebml(b: &[u8], pos: usize, hi: usize) -> TestEbml {
+    let id_len = test_ebml_len(b[pos]);
+    let mut id = 0u32;
+    for index in 0..id_len {
+        id = (id << 8) | b[pos + index] as u32;
+    }
+    let size_pos = pos + id_len;
+    let size_len = test_ebml_len(b[size_pos]);
+    let mask = (1u64 << (7 * size_len)) - 1;
+    let mut size = (b[size_pos] as u64) & mask;
+    for index in 1..size_len {
+        size = (size << 8) | b[size_pos + index] as u64;
+    }
+    let data_start = size_pos + size_len;
+    let data_end = if size == mask { hi } else { data_start + size as usize };
+    assert!(data_end <= hi, "the element fits its parent");
+    TestEbml { id, start: pos, data_start, data_end }
+}
+
+fn test_walk_ebml(b: &[u8], lo: usize, hi: usize) -> Vec<TestEbml> {
+    let mut out = Vec::new();
+    let mut pos = lo;
+    while pos < hi {
+        let elem = test_parse_ebml(b, pos, hi);
+        pos = elem.data_end;
+        out.push(elem);
+    }
+    out
+}
+
+fn test_uint(b: &[u8], elem: &TestEbml) -> u64 {
+    let mut value = 0;
+    for byte in &b[elem.data_start..elem.data_end] {
+        value = (value << 8) | *byte as u64;
+    }
+    value
+}
+
+struct MkvProbe {
+    segment_data_start: usize,
+    tags: Option<TestEbml>,
+    seek_positions: Vec<u64>,
+    cue_positions: Vec<u64>,
+    simple_tags: Vec<(String, String)>,
+    target_type: Option<u64>,
+    cluster_data: Vec<u8>,
+}
+
+fn probe_mkv(b: &[u8]) -> MkvProbe {
+    let header = test_parse_ebml(b, 0, b.len());
+    assert_eq!(header.id, EBML_ID, "the file starts with the EBML header");
+    let top = test_walk_ebml(b, header.data_end, b.len());
+    let segment = top.iter().find(|elem| elem.id == SEGMENT_ID).expect("the Segment").clone();
+    let children = test_walk_ebml(b, segment.data_start, segment.data_end);
+    let tags = children.iter().find(|elem| elem.id == TAGS_ID).cloned();
+    let mut seek_positions = Vec::new();
+    let mut cue_positions = Vec::new();
+    let mut simple_tags = Vec::new();
+    let mut target_type = None;
+    let mut cluster_data = Vec::new();
+    for child in &children {
+        match child.id {
+            SEEK_HEAD_ID => {
+                for seek in test_walk_ebml(b, child.data_start, child.data_end) {
+                    assert_eq!(seek.id, SEEK_ID);
+                    for field in test_walk_ebml(b, seek.data_start, seek.data_end) {
+                        if field.id == SEEK_POSITION_ID {
+                            seek_positions.push(test_uint(b, &field));
+                        }
+                    }
+                }
+            }
+            CUES_ID => {
+                for point in test_walk_ebml(b, child.data_start, child.data_end) {
+                    assert_eq!(point.id, CUE_POINT_ID);
+                    for field in test_walk_ebml(b, point.data_start, point.data_end) {
+                        if field.id == CUE_TRACK_POSITIONS_ID {
+                            for sub in test_walk_ebml(b, field.data_start, field.data_end) {
+                                if sub.id == CUE_CLUSTER_POSITION_ID {
+                                    cue_positions.push(test_uint(b, &sub));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TAGS_ID => {
+                for tag in test_walk_ebml(b, child.data_start, child.data_end) {
+                    assert_eq!(tag.id, TAG_ID);
+                    for field in test_walk_ebml(b, tag.data_start, tag.data_end) {
+                        match field.id {
+                            TARGET_TYPE_VALUE_ID => target_type = Some(test_uint(b, &field)),
+                            SIMPLE_TAG_ID => {
+                                let mut name = None;
+                                let mut value = None;
+                                for sub in test_walk_ebml(b, field.data_start, field.data_end) {
+                                    if sub.id == TAG_NAME_ID {
+                                        name = Some(String::from_utf8(b[sub.data_start..sub.data_end].to_vec()).unwrap());
+                                    }
+                                    if sub.id == TAG_STRING_ID {
+                                        value = Some(String::from_utf8(b[sub.data_start..sub.data_end].to_vec()).unwrap());
+                                    }
+                                }
+                                if let (Some(name), Some(value)) = (name, value) {
+                                    simple_tags.push((name, value));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            CLUSTER_ID => cluster_data = b[child.data_start..child.data_end].to_vec(),
+            _ => {}
+        }
+    }
+    MkvProbe {
+        segment_data_start: segment.data_start,
+        tags,
+        seek_positions,
+        cue_positions,
+        simple_tags,
+        target_type,
+        cluster_data,
+    }
+}
+
+fn mkv_fixture(doctype: &str, title: &str) -> Vec<u8> {
+    let header = test_ebml(EBML_ID, &test_ebml(DOCTYPE_ID, doctype.as_bytes()));
+    let simple = |name: &str, value: &str| {
+        let mut body = Vec::new();
+        body.extend_from_slice(&test_ebml(TAG_NAME_ID, name.as_bytes()));
+        body.extend_from_slice(&test_ebml(TAG_STRING_ID, value.as_bytes()));
+        test_ebml(SIMPLE_TAG_ID, &body)
+    };
+    let build_body = |seek_after: u64, cue_after: u64| -> (Vec<u8>, usize) {
+        let mut tag_body = Vec::new();
+        tag_body.extend_from_slice(&test_ebml(TARGET_TYPE_VALUE_ID, &test_uint_bytes(2)));
+        tag_body.extend_from_slice(&simple("TITLE", title));
+        tag_body.extend_from_slice(&simple("WMFOpacity", "100"));
+        let tags = test_ebml(TAGS_ID, &test_ebml(TAG_ID, &tag_body));
+        let seek_entry = |position: u64| {
+            test_ebml(SEEK_ID, &test_ebml(SEEK_POSITION_ID, &test_uint_bytes(position)))
+        };
+        let mut seek_body = Vec::new();
+        seek_body.extend_from_slice(&seek_entry(seek_after));
+        seek_body.extend_from_slice(&seek_entry(3));
+        let seek_head = test_ebml(SEEK_HEAD_ID, &seek_body);
+        let cue_point = |position: u64| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&test_ebml(CUE_TIME_ID, &test_uint_bytes(0)));
+            body.extend_from_slice(&test_ebml(
+                CUE_TRACK_POSITIONS_ID,
+                &test_ebml(CUE_CLUSTER_POSITION_ID, &test_uint_bytes(position)),
+            ));
+            test_ebml(CUE_POINT_ID, &body)
+        };
+        let mut cues_body = Vec::new();
+        cues_body.extend_from_slice(&cue_point(cue_after));
+        cues_body.extend_from_slice(&cue_point(7));
+        let cues = test_ebml(CUES_ID, &cues_body);
+        let cluster = test_ebml(CLUSTER_ID, &[0xAA, 0xBB, 0xCC, 0xDD]);
+        let mut body = Vec::new();
+        body.extend_from_slice(&seek_head);
+        let tags_at = body.len();
+        body.extend_from_slice(&tags);
+        body.extend_from_slice(&cues);
+        body.extend_from_slice(&cluster);
+        (body, tags_at)
+    };
+    // Two passes: locate the Tags element, then embed its position relative
+    // to the start of the Segment data as the SeekHead and Cues targets - the
+    // coordinate Matroska players and the engine's re-basing use. The position
+    // values must not change the body size, which the assertion below proves.
+    let (body0, tags_at) = build_body(0, 0);
+    let parsed0 = test_walk_ebml(&body0, 0, body0.len());
+    let tags_elem = parsed0.iter().find(|elem| elem.id == TAGS_ID).expect("the Tags element");
+    let tags_len = tags_elem.data_end - tags_elem.start;
+    let cue_after = tags_at as u64 + tags_len as u64;
+    let (body1, _) = build_body(tags_at as u64, cue_after);
+    assert_eq!(body1.len(), body0.len(), "the fixture positions are size-stable");
+    let mut out = header;
+    let mut segment = Vec::with_capacity(body1.len() + 16);
+    test_vint_id(&mut segment, SEGMENT_ID);
+    test_vint_size(&mut segment, body1.len());
+    segment.extend_from_slice(&body1);
+    out.extend_from_slice(&segment);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Container round trips
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wav_round_trip_inspect_write_strip() {
+    let dir = scratch("wav");
+    let source = dir.join("song.wav");
+    write_file(&source, &wav_fixture());
+
+    let inspect = op_ok(json!({"action": "inspect", "source": source.display().to_string()}));
+    assert_eq!(inspect["operation"], "metadata_tag_editor");
+    assert_eq!(inspect["action"], "inspect");
+    assert_eq!(inspect["container"], "wav");
+    assert_eq!(inspect["source"], source.display().to_string());
+    assert_eq!(inspect["tag_count"], 2);
+    assert_eq!(inspect["tags"]["title"], "Old Title");
+    assert_eq!(inspect["tags"]["artist"], "Old Artist");
+
+    let target = dir.join("song-tagged.wav");
+    let written = op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": target.display().to_string(),
+        "title": "New Title",
+        "album": "New Album"
+    }));
+    assert_eq!(written["action"], "write");
+    assert_eq!(written["container"], "wav");
+    assert_eq!(written["output"], target.display().to_string());
+    assert_eq!(written["applied"]["title"], "New Title");
+    assert_eq!(written["applied"]["album"], "New Album");
+    assert_eq!(written["removed"], json!([]));
+    assert_eq!(written["output_bytes"], fs::metadata(&target).unwrap().len());
+    let source_bytes = fs::metadata(&source).unwrap().len();
+    assert!(fs::metadata(&target).unwrap().len() >= source_bytes);
+
+    let reread = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
+    assert_eq!(reread["tags"]["title"], "New Title");
+    assert_eq!(reread["tags"]["album"], "New Album");
+    assert_eq!(reread["tags"]["artist"], "Old Artist", "the untouched tag merges");
+
+    let stripped = op_ok(json!({"action": "strip", "source": target.display().to_string()}));
+    assert_eq!(stripped["action"], "strip");
+    assert_eq!(stripped["removed"], json!(["album", "artist", "title"]));
+    assert_eq!(stripped["output_bytes"], fs::metadata(&target).unwrap().len());
+
+    let bare = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
+    assert_eq!(bare["tag_count"], 0);
+    assert_eq!(wav_data_payload(&read_file(&target)), wav_audio(), "the audio bytes survive");
+}
+
+#[test]
+fn flac_round_trip_keeps_unknown_comment_keys() {
+    let dir = scratch("flac");
+    let source = dir.join("song.flac");
+    write_file(&source, &flac_fixture());
+
+    let inspect = op_ok(json!({"action": "inspect", "source": source.display().to_string()}));
+    assert_eq!(inspect["container"], "flac");
+    assert_eq!(inspect["tag_count"], 2);
+    assert_eq!(inspect["tags"]["title"], "Old Song");
+    assert_eq!(inspect["tags"]["artist"], "Old Artist");
+
+    let target = dir.join("song-tagged.flac");
+    let written = op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": target.display().to_string(),
+        "title": "Neu",
+        "track": "3",
+        "language": "ENG"
+    }));
+    assert_eq!(written["applied"]["title"], "Neu");
+    assert_eq!(written["applied"]["track"], "3");
+    assert_eq!(written["applied"]["language"], "eng", "the language is normalised");
+
+    let entries = flac_vc_entries(&read_file(&target));
+    let get = |name: &str| entries.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
+    assert_eq!(get("TITLE").as_deref(), Some("Neu"));
+    assert_eq!(get("TRACKNUMBER").as_deref(), Some("3"));
+    assert_eq!(get("LANGUAGE").as_deref(), Some("eng"));
+    assert_eq!(get("ARTIST").as_deref(), Some("Old Artist"));
+    assert_eq!(
+        get("REPLAYGAIN_TRACK_GAIN").as_deref(),
+        Some("-3.0 dB"),
+        "the unknown comment key survives the merge"
+    );
+    assert_eq!(flac_audio_tail(&read_file(&target)), flac_audio());
+
+    let stripped = op_ok(json!({"action": "strip", "source": target.display().to_string()}));
+    assert_eq!(stripped["removed"], json!(["artist", "language", "title", "track"]));
+    let bare = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
+    assert_eq!(bare["tag_count"], 0);
+    assert_eq!(flac_audio_tail(&read_file(&target)), flac_audio());
+}
+
+#[test]
+fn flac_write_without_changes_is_byte_identical() {
+    let dir = scratch("flac-identity");
+    let source = dir.join("song.flac");
+    let bytes = flac_fixture();
+    write_file(&source, &bytes);
+    let target = dir.join("song-copy.flac");
+    let written = op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": target.display().to_string()
+    }));
+    assert_eq!(written["output_bytes"], bytes.len());
+    assert_eq!(read_file(&target), bytes, "an empty merge re-emits the same bytes");
+}
+
+#[test]
+fn flac_track_edit_replaces_an_existing_tracknumber_atom() {
+    let dir = scratch("flac-track-edit");
+    let source = dir.join("song.flac");
+    write_file(&source, &flac_fixture_with(&[("TITLE", "Old Song"), ("TRACKNUMBER", "7")]));
+
+    let inspect = op_ok(json!({"action": "inspect", "source": source.display().to_string()}));
+    assert_eq!(inspect["tags"]["track"], "7", "the existing TRACKNUMBER atom reads back as track");
+
+    let target = dir.join("song-retagged.flac");
+    let written = op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": target.display().to_string(),
+        "track": "3"
+    }));
+    assert_eq!(written["applied"]["track"], "3");
+
+    let entries = flac_vc_entries(&read_file(&target));
+    let track_values: Vec<&str> = entries
+        .iter()
+        .filter(|(key, _)| key == "TRACKNUMBER")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(
+        track_values.len(),
+        1,
+        "the edited track replaces the existing TRACKNUMBER instead of stacking a second one"
+    );
+    assert_eq!(track_values[0], "3");
+
+    let reinspect = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
+    assert_eq!(reinspect["tags"]["track"], "3", "the fresh value is what reads back");
+}
+
+#[test]
+fn mp3_round_trip_keeps_trailer_and_unknown_frames() {
+    let dir = scratch("mp3");
+    let source = dir.join("song.mp3");
+    write_file(&source, &mp3_fixture());
+
+    let inspect = op_ok(json!({"action": "inspect", "source": source.display().to_string()}));
+    assert_eq!(inspect["container"], "mp3");
+    assert_eq!(inspect["tags"]["title"], "Old Song");
+    assert_eq!(inspect["tags"]["artist"], "Old Artist");
+
+    let target = dir.join("song-tagged.mp3");
+    let written = op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": target.display().to_string(),
+        "title": "New Song",
+        "track": "7",
+        "language": "spa"
+    }));
+    assert_eq!(written["applied"]["title"], "New Song");
+    assert_eq!(written["applied"]["track"], "7");
+    assert_eq!(written["applied"]["language"], "spa");
+
+    let out = read_file(&target);
+    let frames = mp3_frames(&out);
+    let payload_of = |id: &str| {
+        frames
+            .iter()
+            .find(|(frame, _)| frame == id)
+            .map(|(_, payload)| payload.clone())
+    };
+    let title = payload_of("TIT2").expect("the title frame is rewritten");
+    assert_eq!(title[0], 1);
+    assert_eq!(&title[1..], b"New Song");
+    let artist = payload_of("TPE1").expect("the untouched frame survives");
+    assert_eq!(&artist[1..], b"Old Artist");
+    let mcdi = payload_of("MCDI").expect("the unknown frame survives");
+    assert_eq!(mcdi, vec![0, 1, 2, 3]);
+    let trkn = payload_of("TRCK").expect("the track frame is added");
+    assert_eq!(&trkn[1..], b"7");
+    let language = payload_of("TLAN").expect("the language frame is added");
+    assert_eq!(&language[1..], b"spa");
+    assert_eq!(mp3_id3v1_trailer(&out), mp3_id3v1_trailer(&mp3_fixture()), "the ID3v1 trailer survives");
+    let audio = &out[out.len() - 128 - 64..out.len() - 128];
+    assert_eq!(audio, &mp3_audio());
+
+    let reread = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
+    assert_eq!(reread["tags"]["title"], "New Song");
+    assert_eq!(reread["tags"]["track"], "7");
+    assert_eq!(reread["tags"]["language"], "spa");
+    assert_eq!(reread["tags"]["artist"], "Old Artist");
+
+    let comment = op_ok(json!({
+        "action": "write",
+        "source": target.display().to_string(),
+        "comment": "Hello world",
+        "language": "spa"
+    }));
+    assert_eq!(comment["applied"]["comment"], "Hello world");
+    let out = read_file(&target);
+    let frames = mp3_frames(&out);
+    let comm = frames.iter().find(|(id, _)| id == "COMM").expect("the comment frame");
+    let payload = &comm.1;
+    assert_eq!(payload[0], 1);
+    assert_eq!(&payload[1..4], b"spa");
+    assert_eq!(payload[4], 0);
+    assert_eq!(&payload[5..], b"Hello world");
+
+    let stripped = op_ok(json!({"action": "strip", "source": target.display().to_string()}));
+    assert_eq!(stripped["output_bytes"], 64, "only the audio survives the strip");
+    assert_eq!(read_file(&target), mp3_audio());
+}
+
+#[test]
+fn mp3_track_with_disc_total_normalises() {
+    let dir = scratch("mp3-track");
+    let source = dir.join("song.mp3");
+    write_file(&source, &mp3_fixture());
+    let target = dir.join("song-track.mp3");
+    op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": target.display().to_string(),
+        "track": "3/12"
+    }));
+    let reread = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
+    assert_eq!(reread["tags"]["track"], "3");
+}
+
+#[test]
+fn mp4_round_trip_and_stco_delta_fixup() {
+    let dir = scratch("mp4");
+    let source = dir.join("movie.mp4");
+    let fixture = mp4_fixture(b"isom");
+    write_file(&source, &fixture);
+
+    let inspect = op_ok(json!({"action": "inspect", "source": source.display().to_string()}));
+    assert_eq!(inspect["container"], "mp4");
+    assert_eq!(inspect["tags"]["title"], "Old Song");
+    assert_eq!(inspect["tags"]["track"], "3");
+
+    let before = stco_entries(&fixture);
+    assert_eq!(before.len(), 2);
+    let mdat_payload_before = {
+        let mdat = mp4_find(&fixture, 0, fixture.len(), *b"mdat").expect("mdat");
+        mdat.start + 8
+    };
+    assert_eq!(before[0] as usize, mdat_payload_before);
+    assert_eq!(before[1] as usize, 28, "the free-box offset stays put");
+
+    let target = dir.join("movie-tagged.mp4");
+    let written = op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": target.display().to_string(),
+        "title": "New Song Title",
+        "copyright": "\u{a9} 2026 The Lane"
+    }));
+    assert_eq!(written["action"], "write");
+    assert_eq!(written["applied"]["title"], "New Song Title");
+    assert_eq!(written["applied"]["copyright"], "\u{a9} 2026 The Lane");
+    assert_eq!(written["output_bytes"], fs::metadata(&target).unwrap().len());
+
+    let out = read_file(&target);
+    let mdat = mp4_find(&out, 0, out.len(), *b"mdat").expect("mdat");
+    let entries = stco_entries(&out);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[0] as usize,
+        mdat.start + 8,
+        "the stco entry follows the grown moov"
+    );
+    assert_eq!(entries[1], 28, "the entry before moov is not shifted");
+    assert_eq!(&out[mdat.start + 8..mdat.end], &mp4_audio(), "the audio bytes survive");
+
+    let items = mp4_ilst_items(&out);
+    let item_text = |ty: &[u8; 4]| {
+        items
+            .iter()
+            .find(|(atom, _)| atom == ty)
+            .map(|(_, payload)| String::from_utf8_lossy(&payload[4..]).into_owned())
+    };
+    assert_eq!(item_text(b"\xa9nam").as_deref(), Some("New Song Title"));
+    assert_eq!(item_text(b"\xa9too").as_deref(), Some("Test Tool"), "the unknown item survives");
+    assert_eq!(item_text(b"cprt").as_deref(), Some("\u{a9} 2026 The Lane"));
+    let trkn = items.iter().find(|(atom, _)| atom == b"trkn").expect("the trkn item");
+    assert_eq!(u16::from_be_bytes([trkn.1[0], trkn.1[1]]), 3, "the track number survives");
+    assert_eq!(u16::from_be_bytes([trkn.1[2], trkn.1[3]]), 12, "the trkn total survives");
+
+    let reread = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
+    assert_eq!(reread["tags"]["title"], "New Song Title");
+    assert_eq!(reread["tags"]["track"], "3");
+    assert_eq!(reread["tags"]["copyright"], "\u{a9} 2026 The Lane");
+
+    // A track write keeps the existing total.
+    let track_target = dir.join("movie-track.mp4");
+    op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": track_target.display().to_string(),
+        "track": "9"
+    }));
+    let items = mp4_ilst_items(&read_file(&track_target));
+    let trkn = items.iter().find(|(atom, _)| atom == b"trkn").expect("the trkn item");
+    assert_eq!(u16::from_be_bytes([trkn.1[0], trkn.1[1]]), 9);
+    assert_eq!(u16::from_be_bytes([trkn.1[2], trkn.1[3]]), 12);
+}
+
+#[test]
+fn mp4_strip_shifts_offsets_down_and_drops_ilst() {
+    let dir = scratch("mp4-strip");
+    let source = dir.join("movie.mp4");
+    let fixture = mp4_fixture(b"isom");
+    write_file(&source, &fixture);
+
+    let stripped = op_ok(json!({"action": "strip", "source": source.display().to_string()}));
+    assert_eq!(stripped["removed"], json!(["title", "track"]));
+
+    let out = read_file(&source);
+    assert!(mp4_ilst_items(&out).is_empty(), "the ilst is gone");
+    let mdat = mp4_find(&out, 0, out.len(), *b"mdat").expect("mdat");
+    let entries = stco_entries(&out);
+    assert_eq!(entries[0] as usize, mdat.start + 8, "the stco entry follows the shrunken moov");
+    assert_eq!(entries[1], 28);
+    assert_eq!(&out[mdat.start + 8..mdat.end], &mp4_audio());
+    let reread = op_ok(json!({"action": "inspect", "source": source.display().to_string()}));
+    assert_eq!(reread["tag_count"], 0);
+}
+
+#[test]
+fn mp4_family_brand_validation() {
+    let dir = scratch("mp4-brands");
+    let m4a = dir.join("song.m4a");
+    write_file(&m4a, &mp4_fixture(b"M4A "));
+    let inspect = op_ok(json!({"action": "inspect", "source": m4a.display().to_string()}));
+    assert_eq!(inspect["container"], "m4a");
+
+    let mov = dir.join("movie.mov");
+    write_file(&mov, &mp4_fixture(b"qt  "));
+    let inspect = op_ok(json!({"action": "inspect", "source": mov.display().to_string()}));
+    assert_eq!(inspect["container"], "mov");
+
+    // The same isom bytes under a .mov extension are refused.
+    let wrong = dir.join("wrong.mov");
+    write_file(&wrong, &mp4_fixture(b"isom"));
+    let err = op_err(json!({"action": "inspect", "source": wrong.display().to_string()}));
+    assert_eq!(
+        err,
+        format!("The wrong.mov file carries the ftyp brand isom which is not valid for a .mov file")
+    );
+
+    // An M4A brand under a .mp4 extension is refused.
+    let wrong_mp4 = dir.join("wrong.mp4");
+    write_file(&wrong_mp4, &mp4_fixture(b"M4A "));
+    let err = op_err(json!({"action": "inspect", "source": wrong_mp4.display().to_string()}));
+    assert_eq!(
+        err,
+        format!("The wrong.mp4 file carries the ftyp brand M4A which is not valid for a .mp4 file")
+    );
+
+    // No ftyp at all.
+    let bare = dir.join("bare.mp4");
+    write_file(&bare, &mp4_box(b"mdat", &[0u8; 4]));
+    let err = op_err(json!({"action": "inspect", "source": bare.display().to_string()}));
+    assert_eq!(err, "The bare.mp4 file does not start with an ftyp box");
+
+    // ftyp without a moov.
+    let no_moov = dir.join("nomov.mp4");
+    write_file(&no_moov, &{
+        let mut out = mp4_box(
+            b"ftyp",
+            &{
+                let mut payload = Vec::new();
+                payload.extend_from_slice(b"isom");
+                payload.extend_from_slice(&0u32.to_be_bytes());
+                payload
+            },
+        );
+        out.extend_from_slice(&mp4_box(b"mdat", &[0u8; 4]));
+        out
+    });
+    let err = op_err(json!({"action": "inspect", "source": no_moov.display().to_string()}));
+    assert_eq!(err, "The MP4-family file has no moov box");
+}
+
+#[test]
+fn mkv_webm_round_trip_rebases_positions() {
+    let dir = scratch("mkv");
+    let source = dir.join("movie.mkv");
+    write_file(&source, &mkv_fixture("matroska", "Old Song"));
+
+    let bytes = read_file(&source);
+    let before = probe_mkv(&bytes);
+    let tags_span = before.tags.expect("the Tags element");
+    let tags_len = tags_span.data_end - tags_span.start;
+    let tags_rel = tags_span.start - before.segment_data_start;
+    assert_eq!(before.seek_positions, vec![tags_rel as u64, 3]);
+    assert_eq!(before.cue_positions, vec![tags_rel as u64 + tags_len as u64, 7]);
+    assert_eq!(before.target_type, Some(2));
+    assert_eq!(
+        before.simple_tags,
+        vec![
+            ("TITLE".to_owned(), "Old Song".to_owned()),
+            ("WMFOpacity".to_owned(), "100".to_owned()),
+        ]
+    );
+    assert_eq!(before.cluster_data, vec![0xAA, 0xBB, 0xCC, 0xDD]);
+
+    let inspect = op_ok(json!({"action": "inspect", "source": source.display().to_string()}));
+    assert_eq!(inspect["container"], "mkv");
+    assert_eq!(inspect["tags"]["title"], "Old Song");
+
+    let target = dir.join("movie-tagged.mkv");
+    let new_title = "A Much Longer New Title";
+    let written = op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": target.display().to_string(),
+        "title": new_title
+    }));
+    assert_eq!(written["applied"]["title"], new_title);
+
+    let out = read_file(&target);
+    let after = probe_mkv(&out);
+    let tags_span = after.tags.expect("the Tags element");
+    let delta = (tags_span.data_end - tags_span.start) as i64 - tags_len as i64;
+    assert!(delta > 0, "the longer title grows the Tags element");
+    assert_eq!(after.target_type, Some(2), "the target type survives");
+    assert!(
+        after.simple_tags.contains(&(
+            "TITLE".to_owned(),
+            new_title.to_owned()
+        )),
+        "the title is rewritten"
+    );
+    assert!(
+        after.simple_tags.contains(&("WMFOpacity".to_owned(), "100".to_owned())),
+        "the unknown tag survives the merge"
+    );
+    assert_eq!(
+        after.seek_positions[0],
+        tags_rel as i64 as u64 + delta as u64,
+        "the seek position pointing at Tags re-bases"
+    );
+    assert_eq!(after.seek_positions[1], 3, "the position before Tags stays put");
+    assert_eq!(
+        after.cue_positions[0],
+        tags_rel as i64 as u64 + tags_len as u64 + delta as u64,
+        "the cue position re-bases"
+    );
+    assert_eq!(after.cue_positions[1], 7);
+    assert_eq!(after.cluster_data, vec![0xAA, 0xBB, 0xCC, 0xDD], "the Cluster passes through");
+
+    let reread = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
+    assert_eq!(reread["tags"]["title"], new_title);
+
+    let stripped = op_ok(json!({"action": "strip", "source": target.display().to_string()}));
+    assert_eq!(stripped["removed"], json!(["title"]));
+    let out = read_file(&target);
+    let after = probe_mkv(&out);
+    assert!(after.tags.is_none(), "the Tags element is removed");
+    let expected = (tags_rel as i64 - tags_len as i64).max(0) as u64;
+    assert_eq!(after.seek_positions[0], expected, "a negative shift clamps to the old value");
+    assert_eq!(after.seek_positions[1], 3);
+    assert_eq!(after.cue_positions[0], tags_rel as u64);
+    assert_eq!(after.cue_positions[1], 7);
+    assert_eq!(after.cluster_data, vec![0xAA, 0xBB, 0xCC, 0xDD]);
+}
+
+#[test]
+fn webm_doctype_round_trip_and_spoofing() {
+    let dir = scratch("webm");
+    let source = dir.join("movie.webm");
+    write_file(&source, &mkv_fixture("webm", "Old Song"));
+    let inspect = op_ok(json!({"action": "inspect", "source": source.display().to_string()}));
+    assert_eq!(inspect["container"], "webm");
+    assert_eq!(inspect["tags"]["title"], "Old Song");
+
+    let wrong = dir.join("wrong.webm");
+    write_file(&wrong, &mkv_fixture("matroska", "Old Song"));
+    let err = op_err(json!({"action": "inspect", "source": wrong.display().to_string()}));
+    assert_eq!(
+        err,
+        format!("The wrong.webm file is a matroska document but carries a .webm extension")
+    );
+
+    let wrong = dir.join("wrong.mkv");
+    write_file(&wrong, &mkv_fixture("webm", "Old Song"));
+    let err = op_err(json!({"action": "inspect", "source": wrong.display().to_string()}));
+    assert_eq!(
+        err,
+        format!("The wrong.mkv file is a webm document but carries a .mkv extension")
+    );
+
+    let wrong = dir.join("wrong.mkv");
+    write_file(&wrong, &mkv_fixture("dash", "Old Song"));
+    let err = op_err(json!({"action": "inspect", "source": wrong.display().to_string()}));
+    assert_eq!(
+        err,
+        format!("The wrong.mkv file is a dash document but carries a .mkv extension")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Sidecars
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sidecar_json_export_import_round_trip() {
+    let dir = scratch("sidecar-json");
+    let source = dir.join("song.wav");
+    write_file(&source, &wav_fixture());
+
+    let sidecar = dir.join("song.json");
+    let exported = op_ok(json!({
+        "action": "export_sidecar",
+        "source": source.display().to_string(),
+        "sidecar": sidecar.display().to_string()
+    }));
+    assert_eq!(exported["action"], "export_sidecar");
+    assert_eq!(exported["format"], "json");
+    assert_eq!(exported["sidecar"], sidecar.display().to_string());
+    assert_eq!(exported["tag_count"], 2);
+    assert_eq!(exported["tags"]["title"], "Old Title");
+
+    let text = fs::read_to_string(&sidecar).unwrap();
+    let parsed: V = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed["format"], "disc-library-sidecar");
+    assert_eq!(parsed["tags"]["title"], "Old Title");
+    assert_eq!(parsed["tags"]["artist"], "Old Artist");
+
+    // Import into a fresh copy of the source.
+    let target = dir.join("song-imported.wav");
+    write_file(&target, &wav_fixture());
+    let imported = op_ok(json!({
+        "action": "import_sidecar",
+        "source": target.display().to_string(),
+        "sidecar": sidecar.display().to_string()
+    }));
+    assert_eq!(imported["action"], "import_sidecar");
+    assert_eq!(imported["applied"]["title"], "Old Title");
+    let reread = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
+    assert_eq!(reread["tags"]["title"], "Old Title");
+    assert_eq!(reread["tags"]["artist"], "Old Artist");
+}
+
+#[test]
+fn sidecar_nfo_export_import_round_trip_with_escaping() {
+    let dir = scratch("sidecar-nfo");
+    let source = dir.join("song.wav");
+    write_file(&source, &wav_fixture());
+    let tagged = dir.join("song-tagged.wav");
+    op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": tagged.display().to_string(),
+        "title": "A & B <C> D"
+    }));
+
+    let sidecar = dir.join("song.nfo");
+    let exported = op_ok(json!({
+        "action": "export_sidecar",
+        "source": tagged.display().to_string(),
+        "sidecar": sidecar.display().to_string(),
+        "sidecar_format": "nfo"
+    }));
+    assert_eq!(exported["format"], "nfo");
+    let text = fs::read_to_string(&sidecar).unwrap();
+    assert!(text.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n"));
+    assert!(text.contains("<title>A &amp; B &lt;C&gt; D</title>"), "{text}");
+    assert!(text.ends_with("</metadata>\n"));
+
+    let target = dir.join("song-imported.wav");
+    write_file(&target, &wav_fixture());
+    op_ok(json!({
+        "action": "import_sidecar",
+        "source": target.display().to_string(),
+        "sidecar": sidecar.display().to_string()
+    }));
+    let reread = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
+    assert_eq!(reread["tags"]["title"], "A & B <C> D", "the escapes round-trip");
+    assert_eq!(reread["tags"]["artist"], "Old Artist");
+
+    // Numeric entities are decoded on import.
+    let numeric = dir.join("numeric.nfo");
+    fs::write(&numeric, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n  <title>&#65;&x42;</title>\n</metadata>\n").unwrap();
+    let target2 = dir.join("song-numeric.wav");
+    write_file(&target2, &wav_fixture());
+    op_ok(json!({
+        "action": "import_sidecar",
+        "source": target2.display().to_string(),
+        "sidecar": numeric.display().to_string()
+    }));
+    let reread = op_ok(json!({"action": "inspect", "source": target2.display().to_string()}));
+    assert_eq!(reread["tags"]["title"], "AB");
+}
+
+#[test]
+fn sidecar_extension_rejections() {
+    let dir = scratch("sidecar-ext");
+    let source = dir.join("song.wav");
+    write_file(&source, &wav_fixture());
+
+    let err = op_err(json!({
+        "action": "export_sidecar",
+        "source": source.display().to_string(),
+        "sidecar": dir.join("song.txt").display().to_string()
+    }));
+    assert_eq!(err, "The sidecar extension \"txt\" is not supported; use .json or .nfo");
+
+    let err = op_err(json!({
+        "action": "import_sidecar",
+        "source": source.display().to_string(),
+        "sidecar": dir.join("song.txt").display().to_string()
+    }));
+    assert_eq!(err, "The sidecar extension \"txt\" is not supported; use .json or .nfo");
+
+    // A sidecar without an extension follows the sidecar_format option.
+    let plain = dir.join("song");
+    let exported = op_ok(json!({
+        "action": "export_sidecar",
+        "source": source.display().to_string(),
+        "sidecar": plain.display().to_string()
+    }));
+    assert_eq!(exported["format"], "json");
+    assert!(dir.join("song.json").is_file());
+
+    let plain2 = dir.join("song2");
+    let exported = op_ok(json!({
+        "action": "export_sidecar",
+        "source": source.display().to_string(),
+        "sidecar": plain2.display().to_string(),
+        "sidecar_format": "nfo"
+    }));
+    assert_eq!(exported["format"], "nfo");
+    assert!(dir.join("song2.nfo").is_file());
+
+    // Importing a sidecar that is not a disc-library sidecar.
+    let foreign = dir.join("foreign.json");
+    fs::write(&foreign, "{\"format\":\"other\",\"tags\":{\"title\":\"x\"}}").unwrap();
+    let err = op_err(json!({
+        "action": "import_sidecar",
+        "source": source.display().to_string(),
+        "sidecar": foreign.display().to_string()
+    }));
+    assert_eq!(err, "The sidecar is not a disc-library metadata sidecar");
+
+    // Unknown fields and unknown tags inside the sidecar.
+    let extra = dir.join("extra.json");
+    fs::write(&extra, "{\"format\":\"disc-library-sidecar\",\"tags\":{\"title\":\"x\"},\"extra\":1}").unwrap();
+    let err = op_err(json!({
+        "action": "import_sidecar",
+        "source": source.display().to_string(),
+        "sidecar": extra.display().to_string()
+    }));
+    assert_eq!(err, "Unknown sidecar field \"extra\"");
+
+    let unknown = dir.join("unknown.json");
+    fs::write(&unknown, "{\"format\":\"disc-library-sidecar\",\"tags\":{\"bogus\":\"x\"}}").unwrap();
+    let err = op_err(json!({
+        "action": "import_sidecar",
+        "source": source.display().to_string(),
+        "sidecar": unknown.display().to_string()
+    }));
+    assert_eq!(err, "Unknown sidecar tag \"bogus\"");
+
+    // Stray text between NFO elements.
+    let stray = dir.join("stray.nfo");
+    fs::write(&stray, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n  <title>x</title>\nstray\n</metadata>\n").unwrap();
+    let err = op_err(json!({
+        "action": "import_sidecar",
+        "source": source.display().to_string(),
+        "sidecar": stray.display().to_string()
+    }));
+    assert_eq!(err, "The sidecar carries stray text between its elements");
+}
+
+// ---------------------------------------------------------------------------
+// R5 spoofing rejections with zero output bytes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spoofing_rejections_write_zero_output_bytes() {
+    let dir = scratch("spoofing");
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("fake.mp4", wav_fixture()),
+        ("fake.wav", mp4_fixture(b"isom")),
+        ("fake.mp3", flac_fixture()),
+        ("fake.flac", mp3_fixture()),
+        ("fake.mp4", mp4_fixture(b"qt  ")),
+        ("fake.mov", mp4_fixture(b"isom")),
+        ("fake.webm", mkv_fixture("matroska", "Old Song")),
+        ("fake.mkv", mkv_fixture("webm", "Old Song")),
+        ("fake.mp4", b"not a container at all".to_vec()),
+    ];
+    for (name, bytes) in cases {
+        let source = dir.join(name);
+        write_file(&source, &bytes);
+        let clone = dir.join(format!("{name}.clone"));
+        let err = op_err(json!({
+            "action": "write",
+            "source": source.display().to_string(),
+            "output": clone.display().to_string(),
+            "title": "Whatever"
+        }));
+        assert!(!err.is_empty(), "the {name} spoof is refused");
+        assert!(!clone.exists(), "the {name} spoof writes no output bytes");
+        let err = op_err(json!({"action": "strip", "source": source.display().to_string()}));
+        assert!(!err.is_empty(), "the {name} spoof is refused on strip too");
+    }
+
+    // A missing file is refused cleanly.
+    let err = op_err(json!({
+        "action": "inspect",
+        "source": dir.join("gone.wav").display().to_string()
+    }));
+    assert!(err.contains("gone.wav"), "{err}");
+
+    // Unsupported and missing extensions.
+    let odd = dir.join("song.xyz");
+    write_file(&odd, &wav_fixture());
+    let err = op_err(json!({"action": "inspect", "source": odd.display().to_string()}));
+    assert_eq!(
+        err,
+        "The extension \"xyz\" is not a supported metadata container; supported: wav, flac, mp3, mp4, m4a, mov, mkv, webm"
+    );
+    let bare = dir.join("song");
+    write_file(&bare, &wav_fixture());
+    let err = op_err(json!({"action": "inspect", "source": bare.display().to_string()}));
+    assert_eq!(
+        err,
+        "The file song has no extension; supported: wav, flac, mp3, mp4, m4a, mov, mkv, webm"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Batch behaviour and input validation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn batch_sources_wrapper_and_object_entries() {
+    let dir = scratch("batch");
+    let first = dir.join("first.wav");
+    let second = dir.join("second.wav");
+    write_file(&first, &wav_fixture());
+    write_file(&second, &wav_fixture());
+
+    let inspected = op_ok(json!({
+        "action": "inspect",
+        "sources": [first.display().to_string(), {"source": second.display().to_string()}]
+    }));
+    assert_eq!(inspected["operation"], "metadata_tag_editor");
+    assert_eq!(inspected["action"], "inspect");
+    let results = inspected["results"].as_array().expect("the results array");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["source"], first.display().to_string());
+    assert_eq!(results[1]["source"], second.display().to_string());
+    assert_eq!(results[1]["tag_count"], 2);
+
+    // A batch writes to a folder.
+    let folder = dir.join("out");
+    fs::create_dir(&folder).unwrap();
+    let written = op_ok(json!({
+        "action": "write",
+        "sources": [first.display().to_string(), second.display().to_string()],
+        "output": folder.display().to_string(),
+        "title": "Batch Title"
+    }));
+    let results = written["results"].as_array().expect("the results array");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["output"], folder.join("first.wav").display().to_string());
+    assert_eq!(results[1]["output"], folder.join("second.wav").display().to_string());
+    let reread = op_ok(json!({"action": "inspect", "source": folder.join("second.wav").display().to_string()}));
+    assert_eq!(reread["tags"]["title"], "Batch Title");
+
+    // One failing source names its index.
+    let broken = dir.join("broken.mp4");
+    write_file(&broken, &wav_fixture());
+    let err = op_err(json!({
+        "action": "inspect",
+        "sources": [first.display().to_string(), broken.display().to_string()]
+    }));
+    assert!(err.contains("Source 2"), "{err}");
+    assert!(err.contains("broken.mp4"), "{err}");
+
+    // Malformed batches.
+    let err = op_err(json!({"action": "inspect", "sources": []}));
+    assert_eq!(err, "The sources list is empty");
+    let err = op_err(json!({"action": "inspect", "sources": "first.wav"}));
+    assert_eq!(err, "The sources field must be a list of paths");
+    let err = op_err(json!({"action": "inspect", "sources": [42]}));
+    assert_eq!(err, "Each entry of sources must be a path");
+    let err = op_err(json!({"action": "inspect", "sources": ["  "]}));
+    assert_eq!(err, "A sources entry is blank");
+
+    // The sidecar actions take a single source.
+    let err = op_err(json!({
+        "action": "export_sidecar",
+        "sources": [first.display().to_string()],
+        "sidecar": dir.join("s.json").display().to_string()
+    }));
+    assert_eq!(err, "The export_sidecar action takes a single source");
+    let err = op_err(json!({
+        "action": "import_sidecar",
+        "sources": [first.display().to_string()],
+        "sidecar": dir.join("s.json").display().to_string()
+    }));
+    assert_eq!(err, "The import_sidecar action takes a single source");
+}
+
+#[test]
+fn input_validation_errors() {
+    let dir = scratch("validation");
+    let media = dir.join("song.wav");
+    write_file(&media, &wav_fixture());
+    let source = media.display().to_string();
+
+    let err = op_err(json!({"action": "bogus", "source": source}));
+    assert_eq!(
+        err,
+        "Unknown metadata_tag_editor action \"bogus\"; expected inspect, write, strip, export_sidecar or import_sidecar"
+    );
+    let err = op_err(json!({"action": 5, "source": source}));
+    assert_eq!(err, "The action field must be text");
+    let err = op_err(json!([]));
+    assert_eq!(err, "The metadata_tag_editor input must be an object");
+    let err = op_err(json!({"action": "inspect", "source": source, "bogus": 1}));
+    assert_eq!(err, "Unknown metadata_tag_editor field \"bogus\"");
+    let err = op_err(json!({"action": "inspect"}));
+    assert_eq!(err, "Provide a source");
+    let err = op_err(json!({"action": "inspect", "source": "  "}));
+    assert_eq!(err, "The source path is blank");
+    let err = op_err(json!({"action": "inspect", "source": 7}));
+    assert_eq!(err, "The source field must be a path");
+
+    let err = op_err(json!({"action": "write", "source": source, "tags": "x"}));
+    assert_eq!(err, "The tags field must be an object");
+    let err = op_err(json!({"action": "write", "source": source, "tags": {"bogus": "x"}}));
+    assert_eq!(err, "Unknown metadata tag \"bogus\"");
+    let err = op_err(json!({"action": "write", "source": source, "title": 5.5}));
+    assert_eq!(err, "The title tag must be a whole number or text");
+    let err = op_err(json!({"action": "write", "source": source, "title": true}));
+    assert_eq!(err, "The title tag must be text, a number, or null");
+    let err = op_err(json!({"action": "write", "source": source, "track": "abc"}));
+    assert_eq!(err, "The track tag \"abc\" must be a whole number");
+    let err = op_err(json!({"action": "write", "source": source, "language": "english"}));
+    assert_eq!(err, "The language \"english\" must be three letters (for example eng)");
+    let err = op_err(json!({"action": "write", "source": source, "show": "X"}));
+    assert_eq!(err, "The wav container does not carry the show tag");
+    let err = op_err(json!({"action": "write", "source": source, "sidecar_format": "xml"}));
+    assert_eq!(err, "The sidecar_format \"xml\" must be json or nfo");
+    let err = op_err(json!({"action": "write", "source": source, "preserve_timestamps": "yes"}));
+    assert_eq!(err, "The preserve_timestamps field must be true or false");
+
+    let err = op_err(json!({
+        "action": "write",
+        "source": source,
+        "title": "X",
+        "output": dir.join("out.flac").display().to_string()
+    }));
+    assert_eq!(err, "The output extension \"flac\" does not match the source container wav");
+    let err = op_err(json!({
+        "action": "write",
+        "source": source,
+        "title": "X",
+        "output": dir.join("out.xyz").display().to_string()
+    }));
+    assert_eq!(
+        err,
+        "The output extension \"xyz\" is not a supported metadata container; supported: wav, flac, mp3, mp4, m4a, mov, mkv, webm"
+    );
+    let err = op_err(json!({
+        "action": "write",
+        "source": source,
+        "title": "X",
+        "output": dir.join("out").display().to_string()
+    }));
+    assert_eq!(
+        err,
+        format!("The output path {} has no container extension", dir.join("out").display())
+    );
+    let err = op_err(json!({
+        "action": "write",
+        "source": source,
+        "title": "X",
+        "output": ""
+    }));
+    assert_eq!(err, "The output path is blank");
+
+    // A numeric tag value is accepted as text.
+    let target = dir.join("numeric.wav");
+    write_file(&target, &wav_fixture());
+    op_ok(json!({
+        "action": "write",
+        "source": target.display().to_string(),
+        "title": 5
+    }));
+    let reread = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
+    assert_eq!(reread["tags"]["title"], "5");
+
+    // A null value removes the tag.
+    op_ok(json!({
+        "action": "write",
+        "source": target.display().to_string(),
+        "title": null
+    }));
+    let reread = op_ok(json!({"action": "inspect", "source": target.display().to_string()}));
+    assert!(reread["tags"].get("title").is_none());
+}
+
+#[test]
+fn preserve_timestamps_and_auto_export_nfo() {
+    let dir = scratch("timestamps");
+    let source = dir.join("song.wav");
+    write_file(&source, &wav_fixture());
+    let old = UNIX_EPOCH + Duration::from_secs(1_577_836_800); // 2020-01-01T00:00:00Z
+    let file = fs::OpenOptions::new().write(true).open(&source).unwrap();
+    file.set_times(
+        std::fs::FileTimes::new()
+            .set_accessed(old)
+            .set_modified(old),
+    )
+    .unwrap();
+
+    let target = dir.join("song-stamped.wav");
+    op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": target.display().to_string(),
+        "title": "Stamped"
+    }));
+    let stamped = fs::metadata(&target).unwrap().modified().unwrap();
+    assert_eq!(
+        stamped.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+        1_577_836_800,
+        "the source timestamps are preserved by default"
+    );
+
+    let fresh = dir.join("song-fresh.wav");
+    op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": fresh.display().to_string(),
+        "title": "Fresh",
+        "preserve_timestamps": false
+    }));
+    let fresh_time = fs::metadata(&fresh).unwrap().modified().unwrap();
+    assert_ne!(fresh_time, stamped, "an explicit false takes the current time");
+
+    let nfo_target = dir.join("song-nfo.wav");
+    let written = op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": nfo_target.display().to_string(),
+        "title": "Nfo Title",
+        "auto_export_nfo": true
+    }));
+    let nfo = written["nfo"].as_str().expect("the nfo path");
+    assert_eq!(nfo, dir.join("song-nfo.nfo").display().to_string());
+    let text = fs::read_to_string(dir.join("song-nfo.nfo")).unwrap();
+    assert!(text.contains("<title>Nfo Title</title>"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// CLI surface
+// ---------------------------------------------------------------------------
+
+fn cli(data: &Path, args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .args(args)
+        .env("DISC_LIBRARY_DATA", data)
+        .output()
+        .expect("the CLI runs");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn cli_inspect_write_and_error_paths() {
+    let dir = scratch("cli");
+    let media = dir.join("song.wav");
+    write_file(&media, &wav_fixture());
+    let source = media.display().to_string();
+
+    let (ok, stdout, stderr) = cli(
+        &dir,
+        &["--metadata-tag-editor", &json!({"action": "inspect", "source": source}).to_string()],
+    );
+    assert!(ok, "{stderr}");
+    let value: V = serde_json::from_str(stdout.trim()).expect("the stdout is JSON");
+    assert_eq!(value["operation"], "metadata_tag_editor");
+    assert_eq!(value["action"], "inspect");
+    assert_eq!(value["container"], "wav");
+    assert_eq!(value["tag_count"], 2);
+    assert_eq!(value["tags"]["title"], "Old Title");
+
+    let target = dir.join("song-tagged.wav");
+    let (ok, stdout, stderr) = cli(
+        &dir,
+        &[
+            "--metadata-tag-editor",
+            &json!({
+                "action": "write",
+                "source": source,
+                "output": target.display().to_string(),
+                "title": "CLI Title"
+            })
+            .to_string(),
+        ],
+    );
+    assert!(ok, "{stderr}");
+    let value: V = serde_json::from_str(stdout.trim()).expect("the stdout is JSON");
+    assert_eq!(value["action"], "write");
+    assert_eq!(value["applied"]["title"], "CLI Title");
+    let (ok, stdout, _) = cli(
+        &dir,
+        &["--metadata-tag-editor", &json!({"action": "inspect", "source": target.display().to_string()}).to_string()],
+    );
+    assert!(ok);
+    let value: V = serde_json::from_str(stdout.trim()).expect("the stdout is JSON");
+    assert_eq!(value["tags"]["title"], "CLI Title");
+
+    // The default action is inspect.
+    let (ok, stdout, _) = cli(
+        &dir,
+        &["--metadata-tag-editor", &json!({"source": target.display().to_string()}).to_string()],
+    );
+    assert!(ok);
+    let value: V = serde_json::from_str(stdout.trim()).expect("the stdout is JSON");
+    assert_eq!(value["action"], "inspect");
+
+    // A spoofed file fails with a clear message and a non-zero status.
+    let spoof = dir.join("fake.mp4");
+    write_file(&spoof, &wav_fixture());
+    let (ok, _, stderr) = cli(
+        &dir,
+        &["--metadata-tag-editor", &json!({"action": "inspect", "source": spoof.display().to_string()}).to_string()],
+    );
+    assert!(!ok);
+    assert!(
+        stderr.contains("does not carry RIFF/WAVE bytes"),
+        "{stderr}"
+    );
+
+    // A malformed request fails too.
+    let (ok, _, stderr) = cli(
+        &dir,
+        &["--metadata-tag-editor", &json!({"action": "bogus", "source": source}).to_string()],
+    );
+    assert!(!ok);
+    assert!(stderr.contains("Unknown metadata_tag_editor action"), "{stderr}");
+}
+
+#[test]
+fn cli_saved_defaults_flow_through_operation() {
+    let dir = scratch("cli-settings");
+    let media = dir.join("song.wav");
+    write_file(&media, &wav_fixture());
+    let source = media.display().to_string();
+
+    let (ok, _, stderr) = cli(&dir, &["--settings-describe"]);
+    assert!(ok, "{stderr}");
+
+    // A saved default that carries a request field is refused.
+    let (ok, _, stderr) = cli(
+        &dir,
+        &["--settings-set", "metadata_tag_editor={\"action\":\"write\"}"],
+    );
+    assert!(!ok);
+    assert!(
+        stderr.contains("Provide action with the operation, not as a saved default"),
+        "{stderr}"
+    );
+
+    // A valid saved default steers the sidecar format.
+    let (ok, _, stderr) = cli(
+        &dir,
+        &["--settings-set", "metadata_tag_editor={\"sidecar_format\":\"nfo\"}"],
+    );
+    assert!(ok, "{stderr}");
+    let (ok, _, stderr) = cli(&dir, &["--settings-describe"]);
+    assert!(ok, "{stderr}");
+
+    let sidecar = dir.join("song");
+    let (ok, stdout, stderr) = cli(
+        &dir,
+        &[
+            "--metadata-tag-editor",
+            &json!({"action": "export_sidecar", "source": source, "sidecar": sidecar.display().to_string()})
+                .to_string(),
+        ],
+    );
+    assert!(ok, "{stderr}");
+    let value: V = serde_json::from_str(stdout.trim()).expect("the stdout is JSON");
+    assert_eq!(value["format"], "nfo", "the saved default applies");
+    assert!(dir.join("song.nfo").is_file());
+
+    // An explicit request field outranks the saved default.
+    let sidecar = dir.join("song2");
+    let (ok, stdout, stderr) = cli(
+        &dir,
+        &[
+            "--metadata-tag-editor",
+            &json!({
+                "action": "export_sidecar",
+                "source": source,
+                "sidecar": sidecar.display().to_string(),
+                "sidecar_format": "json"
+            })
+            .to_string(),
+        ],
+    );
+    assert!(ok, "{stderr}");
+    let value: V = serde_json::from_str(stdout.trim()).expect("the stdout is JSON");
+    assert_eq!(value["format"], "json");
+    assert!(dir.join("song2.json").is_file());
+
+    // An invalid saved value is refused at set time.
+    let (ok, _, stderr) = cli(
+        &dir,
+        &["--settings-set", "metadata_tag_editor={\"sidecar_format\":\"xml\"}"],
+    );
+    assert!(!ok);
+    assert!(stderr.contains("sidecar_format default must be json or nfo"), "{stderr}");
+}
+
+// ---------------------------------------------------------------------------
+// Served MCP surface
+// ---------------------------------------------------------------------------
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral port");
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+#[test]
+fn served_rpc_serves_metadata_tag_editor() {
+    let dir = scratch("rpc");
+    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    fs::write(dir.join("settings"), settings).unwrap();
+    let media = dir.join("song.wav");
+    write_file(&media, &wav_fixture());
+    let source = media.display().to_string();
+
+    let port = free_port();
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .arg("--serve")
+        .arg(port.to_string())
+        .env("DISC_LIBRARY_DATA", &dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the served product starts");
+    let mut stdout = BufReader::new(child.stdout.take().expect("the server stdout"));
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("the server prints its address");
+    assert!(line.trim().starts_with("http://127.0.0.1:"), "{line}");
+    let stderr_drainer = {
+        let stderr = child.stderr.take().expect("the server stderr");
+        std::thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut sink = Vec::new();
+            let _ = stderr.read_to_end(&mut sink);
+        })
+    };
+
+    let key = {
+        let mut key = String::new();
+        for _ in 0..100 {
+            if let Ok(text) = fs::read_to_string(dir.join("harness-v2.key")) {
+                if !text.trim().is_empty() {
+                    key = text.trim().to_owned();
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!key.is_empty(), "the bearer key appears");
+        key
+    };
+
+    let post = |body: &V| -> V {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server accepts the connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("the read timeout is set");
+        let payload = body.to_string();
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(head.as_bytes()).expect("the request head is sent");
+        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("the response arrives");
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("the response head ends");
+        serde_json::from_slice(&raw[split + 4..]).expect("the response body is JSON")
+    };
+
+    // The operation is registered as a tool.
+    let list = post(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    let tools = list["result"]["tools"].as_array().expect("the tools list");
+    assert!(
+        tools.iter().any(|tool| tool["name"] == "metadata_tag_editor"),
+        "the operation is served: {tools:?}"
+    );
+
+    // Inspect over RPC.
+    let call = post(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "metadata_tag_editor",
+            "arguments": {"input": {"action": "inspect", "source": source}}
+        }
+    }));
+    let result = &call["result"];
+    assert_ne!(result["isError"], json!(true), "{}", result["content"][0]["text"]);
+    let content = &result["structuredContent"];
+    assert_eq!(content["operation"], "metadata_tag_editor");
+    assert_eq!(content["action"], "inspect");
+    assert_eq!(content["container"], "wav");
+    assert_eq!(content["tag_count"], 2);
+
+    // Write over RPC.
+    let target = dir.join("song-tagged.wav");
+    let call = post(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "metadata_tag_editor",
+            "arguments": {"input": {
+                "action": "write",
+                "source": source,
+                "output": target.display().to_string(),
+                "title": "RPC Title"
+            }}
+        }
+    }));
+    let result = &call["result"];
+    assert_ne!(result["isError"], json!(true), "{}", result["content"][0]["text"]);
+    assert_eq!(result["structuredContent"]["action"], "write");
+    assert_eq!(result["structuredContent"]["applied"]["title"], "RPC Title");
+
+    // A string input is accepted as well.
+    let call = post(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "metadata_tag_editor",
+            "arguments": {"input": json!({"action": "inspect", "source": target.display().to_string()}).to_string()}
+        }
+    }));
+    let result = &call["result"];
+    assert_ne!(result["isError"], json!(true), "{}", result["content"][0]["text"]);
+    assert_eq!(result["structuredContent"]["tags"]["title"], "RPC Title");
+
+    // The error path reports isError.
+    let call = post(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "metadata_tag_editor",
+            "arguments": {"input": {"action": "bogus"}}
+        }
+    }));
+    let result = &call["result"];
+    assert_eq!(result["isError"], json!(true));
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("Unknown metadata_tag_editor action"), "{text}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = stderr_drainer.join();
+}

@@ -1435,6 +1435,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "metadata_tag_editor"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1621,7 +1622,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "metadata_tag_editor"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -2054,6 +2055,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
+            } else if value == "metadata_tag_editor" {
+                "inspect"
             } else {
                 "render"
             };
@@ -2086,6 +2089,21 @@ impl App {
                     "hardware".into(),
                     configured["hardware"].as_bool().unwrap_or(true),
                 );
+            }
+            if value == "metadata_tag_editor" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in ["preserve_timestamps", "auto_export_nfo"] {
+                    let fallback = key == "preserve_timestamps";
+                    if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), configured[key].as_bool().unwrap_or(fallback));
+                }
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             self.operation.rows.clear();
@@ -2207,6 +2225,11 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                "inspect" => "inspect",
+                "write" => "write",
+                "strip" => "strip",
+                "export_sidecar" => "export_sidecar",
+                "import_sidecar" => "import_sidecar",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());

@@ -3133,6 +3133,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     ("media_organizer", "Recording title and track metadata, or source folder batch", "{}"),
     (
+        "metadata_tag_editor",
+        "Inspect, edit or strip media tags and export or import JSON and NFO sidecars (action, source, sources, output, sidecar, tags, title, artist, album, date, genre, comment, track, show, season, episode, copyright, language, sidecar_format, preserve_timestamps, auto_export_nfo)",
+        "{}",
+    ),
+    (
         "library_catalog",
         "Local media library catalog and crash-safe destination save journal (action scan, report, save, recover or status; root, source, destination, file_name, directory)",
         "{}",

@@ -21,6 +21,7 @@ pub mod time_remap;
 pub mod keyframe_motion;
 pub mod interchange_atoms;
 pub mod media_organizer;
+pub mod metadata_tag_editor;
 pub mod motion_graphics;
 pub mod audio_restoration;
 pub mod render_queue;

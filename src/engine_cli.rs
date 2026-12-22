@@ -1273,7 +1273,7 @@ fn validate_strict_operation_fields(
                     .to_ascii_lowercase(),
             };
             let allowed: &[&str] = match action.as_str() {
-                "scan" => &["action", "root", "directory"],
+                "scan" => &["action", "root", "directory", "digest"],
                 "report" | "recover" | "status" => &["action", "directory"],
                 "save" => &["action", "source", "destination", "file_name", "directory"],
                 other => return Err(format!("The catalog operation has no {other} action.")),
@@ -4359,6 +4359,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt" | "render_queue" | "network_delivery" | "memory_budget"
+            | "metadata_tag_editor"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4656,6 +4657,54 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
             }
         }
     }
+    if name == "metadata_tag_editor" {
+        reject_unknown_fields(
+            &Value::Object(values.clone()),
+            "metadata_tag_editor",
+            &[
+                "sidecar_format",
+                "preserve_timestamps",
+                "auto_export_nfo",
+                "language",
+                "title",
+                "artist",
+                "album",
+                "date",
+                "genre",
+                "comment",
+                "track",
+                "show",
+                "season",
+                "episode",
+                "copyright",
+            ],
+        )?;
+        if let Some(format) = values.get("sidecar_format") {
+            match format {
+                Value::String(text) if text == "json" || text == "nfo" => {}
+                _ => {
+                    return Err("The sidecar_format default must be json or nfo.".into());
+                }
+            }
+        }
+        for field in ["preserve_timestamps", "auto_export_nfo"] {
+            if let Some(value) = values.get(field) {
+                if !value.is_boolean() {
+                    return Err(format!("The {field} default must be true or false."));
+                }
+            }
+        }
+        if let Some(language) = values.get("language") {
+            match language {
+                Value::String(text)
+                    if text.trim().len() == 3
+                        && text.trim().bytes().all(|byte| byte.is_ascii_alphabetic()) => {}
+                _ => {
+                    return Err("The language default must be three letters.".into());
+                }
+            }
+        }
+    }
     Ok(values)
 }
 
@@ -4886,6 +4935,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             edit::operation(name, &x)
         }
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
+        "metadata_tag_editor" => metadata_tag_editor::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
         // One-shot CLI runs operate on persisted widget configuration only;
