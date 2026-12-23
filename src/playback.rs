@@ -981,6 +981,7 @@ pub(crate) fn dvd_extract_segment(
         keep_all_subpictures: idx["subtitles"].as_array().is_some_and(|a| !a.is_empty()),
         selected_audio_substream: selected_audio,
         angle_cells,
+        fast_dead_zone_bail: start_chapter > 1 || seek_ms.is_some(),
         ..Default::default()
     };
     let target = job.join("feature.mpg");
