@@ -180,3 +180,165 @@ pub fn system_memory_bytes() -> Option<(u64, u64)> {
 pub fn system_memory_bytes() -> Option<(u64, u64)> {
     None
 }
+
+/// Bind a spawned worker child PID to a process-owned Windows Job Object with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so closing, restarting, or crashing the
+/// parent app automatically terminates every child worker with zero orphans.
+#[cfg(windows)]
+pub fn bind_child_to_parent_job(pid: u32) {
+    use core::ffi::c_void;
+    use core::ptr::{null, null_mut};
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimitInfo {
+        per_process_user_time: i64,
+        per_job_user_time: i64,
+        limit_flags: u32,
+        min_working_set: usize,
+        max_working_set: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_ops: u64,
+        write_ops: u64,
+        other_ops: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+        other_bytes: u64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimitInfo {
+        basic: BasicLimitInfo,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(core::mem::size_of::<ExtendedLimitInfo>() == 144);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: u32,
+            info: *const c_void,
+            len: u32,
+        ) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    static JOB_HANDLE: OnceLock<usize> = OnceLock::new();
+    let job = *JOB_HANDLE.get_or_init(|| {
+        // SAFETY: CreateJobObjectW creates an unnamed kernel job object owned
+        // for the lifetime of this process; closing the process automatically
+        // closes this handle and kills all assigned children.
+        let h = unsafe { CreateJobObjectW(null_mut(), null()) };
+        if h.is_null() {
+            return 0;
+        }
+        let mut info = ExtendedLimitInfo::default();
+        info.basic.limit_flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        // SAFETY: JobObjectExtendedLimitInformation (9) matches ExtendedLimitInfo.
+        let ok = unsafe {
+            SetInformationJobObject(
+                h,
+                9,
+                (&info as *const ExtendedLimitInfo).cast(),
+                core::mem::size_of::<ExtendedLimitInfo>() as u32,
+            )
+        };
+        if ok == 0 {
+            unsafe {
+                CloseHandle(h);
+            }
+            return 0;
+        }
+        h as usize
+    });
+    if job == 0 {
+        return;
+    }
+    // PROCESS_TERMINATE (0x0001) | PROCESS_SET_QUOTA (0x0100)
+    let proc_handle = unsafe { OpenProcess(0x0101, 0, pid) };
+    if !proc_handle.is_null() {
+        unsafe {
+            let _ = AssignProcessToJobObject(job as *mut c_void, proc_handle);
+            CloseHandle(proc_handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn bind_child_to_parent_job(_pid: u32) {}
+
+/// Terminate a stale worker PID recorded in a job lockfile ONLY if that PID is
+/// still running the same executable image as the current process (preventing
+/// PID-reuse collateral kills while eliminating orphan worker collisions).
+#[cfg(windows)]
+pub fn terminate_stale_worker_pid(pid: u32) {
+    use core::ffi::c_void;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    let Some(my_name) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_os_string()))
+    else {
+        return;
+    };
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn QueryFullProcessImageNameW(
+            process: *mut c_void,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    // PROCESS_TERMINATE (0x0001) | SYNCHRONIZE (0x0010_0000) | PROCESS_QUERY_LIMITED_INFORMATION (0x1000)
+    let handle = unsafe { OpenProcess(0x0010_1001, 0, pid) };
+    if handle.is_null() {
+        return;
+    }
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    let queried = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+    if queried != 0 && (len as usize) <= buf.len() {
+        let image = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
+        let same_exe = image
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(&my_name));
+        if same_exe {
+            unsafe {
+                let _ = TerminateProcess(handle, 1);
+                let _ = WaitForSingleObject(handle, 5_000);
+            }
+        }
+    }
+    unsafe {
+        CloseHandle(handle);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn terminate_stale_worker_pid(_pid: u32) {}

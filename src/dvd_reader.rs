@@ -14,7 +14,9 @@ use std::{
 pub type R<T> = Result<T, String>;
 
 const SECTOR_SIZE: usize = 2048;
-const BULK_SECTORS: usize = 256;
+/// 1 MB optical read chunks keep modern 16x DVD drives streaming continuously
+/// without spin-down stalls between I/O commands.
+const BULK_SECTORS: usize = 512;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct IfoAudioTrack {
@@ -617,7 +619,7 @@ pub fn extract_from_source(
         .map(|(_, c)| c.last_sector.saturating_sub(c.first_sector) as u64 + 1)
         .sum();
     let file = File::create(out_mpg).map_err(|e| format!("Create {}: {e}", out_mpg.display()))?;
-    let mut out = BufWriter::with_capacity(256 * 1024, file);
+    let mut out = BufWriter::with_capacity(4 * 1024 * 1024, file);
 
     let mut stats = ExtractStats {
         key_method: "none".into(),
@@ -626,152 +628,233 @@ pub fn extract_from_source(
     };
     let mut active_title_key: Option<[u8; 5]> = None;
     let mut consecutive_skips = 0usize;
-    let mut bulk_buf = vec![0u8; BULK_SECTORS * SECTOR_SIZE];
     let mut single_buf = [0u8; SECTOR_SIZE];
     let mut processed_sectors = 0u64;
 
-    for (_, cell) in &cells {
-        let mut sec = cell.first_sector as u64;
-        let last = cell.last_sector as u64;
-        while sec <= last {
-            let remaining = (last - sec + 1) as usize;
-            let chunk_want = remaining.min(BULK_SECTORS);
-            let bulk_res = source.read_sectors(sec, chunk_want, &mut bulk_buf[..chunk_want * SECTOR_SIZE]);
-            let mut from_bulk = true;
-            let count = match bulk_res {
-                Ok(n) if n > 0 => {
-                    consecutive_skips = 0;
-                    n
-                }
-                _ => {
-                    // Fallback to single-sector read with retries + skip/splice on permanently bad sectors.
-                    let mut got = false;
-                    for attempt in 0..=opts.max_sector_retries {
-                        if attempt > 0 {
-                            stats.retried_sectors += 1;
-                            thread::sleep(Duration::from_millis(20));
+    // Double-buffered pipelined extraction: the reader thread continuously
+    // saturates a 16x optical drive with 1 MB reads into recycled buffers while
+    // a dedicated writer thread performs CSS descrambling, stream filtering,
+    // and 4 MB buffered writes to `feature.mpg` concurrently.
+    struct WriteChunk {
+        buf: Vec<u8>,
+        len: usize,
+        title_key: Option<[u8; 5]>,
+    }
+    struct WriterStats {
+        descrambled_sectors: u64,
+        scrambled_remaining: u64,
+        sectors_written: u64,
+        bytes_written: u64,
+        audio_substreams_seen: Vec<u8>,
+    }
+
+    let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<WriteChunk>(4);
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+    for _ in 0..4 {
+        let _ = recycle_tx.send(vec![0u8; BULK_SECTORS * SECTOR_SIZE]);
+    }
+    let reader_recycle_tx = recycle_tx.clone();
+    let writer_opts = opts.clone();
+
+    let writer_result: R<WriterStats> = thread::scope(|scope| {
+        let writer_handle = scope.spawn(move || -> R<WriterStats> {
+            let mut ws = WriterStats {
+                descrambled_sectors: 0,
+                scrambled_remaining: 0,
+                sectors_written: 0,
+                bytes_written: 0,
+                audio_substreams_seen: Vec::new(),
+            };
+            while let Ok(mut chunk) = chunk_rx.recv() {
+                for sector in chunk.buf[..chunk.len].chunks_exact_mut(SECTOR_SIZE) {
+                    if sector_is_css_scrambled(sector) {
+                        let Some(tk) = chunk.title_key else {
+                            return Err(
+                                "DVD sector is CSS-scrambled and title key could not be obtained from drive or plaintext recovery"
+                                    .into(),
+                            );
+                        };
+                        let sector_array: &mut [u8; SECTOR_SIZE] = sector.try_into().unwrap();
+                        if crate::css::descramble_sector(&tk, sector_array) {
+                            ws.descrambled_sectors += 1;
                         }
-                        if let Ok(n) = source.read_sectors(sec, 1, &mut single_buf) {
-                            if n == 1 {
-                                got = true;
-                                break;
+                        if sector_is_css_scrambled(sector) {
+                            ws.scrambled_remaining += 1;
+                            return Err(
+                                "CSS descramble invariant violated: scrambled pack remained".into(),
+                            );
+                        }
+                    }
+
+                    let (keep, audio_sub) = filter_pack_stream(sector, &writer_opts);
+                    if !keep {
+                        continue;
+                    }
+                    if let Some(sub) = audio_sub {
+                        if !ws.audio_substreams_seen.contains(&sub) {
+                            ws.audio_substreams_seen.push(sub);
+                        }
+                    }
+                    out.write_all(sector)
+                        .map_err(|e| format!("Write feature.mpg: {e}"))?;
+                    ws.sectors_written += 1;
+                    ws.bytes_written += SECTOR_SIZE as u64;
+                }
+                let _ = recycle_tx.send(chunk.buf);
+            }
+            out.flush().map_err(|e| format!("Flush feature.mpg: {e}"))?;
+            Ok(ws)
+        });
+
+        let mut reader_err: Option<String> = None;
+        'cells: for (_, cell) in &cells {
+            let mut sec = cell.first_sector as u64;
+            let last = cell.last_sector as u64;
+            while sec <= last {
+                let remaining = (last - sec + 1) as usize;
+                let chunk_want = remaining.min(BULK_SECTORS);
+                let mut bulk_buf = recycle_rx
+                    .recv()
+                    .unwrap_or_else(|_| vec![0u8; BULK_SECTORS * SECTOR_SIZE]);
+                if bulk_buf.len() < BULK_SECTORS * SECTOR_SIZE {
+                    bulk_buf.resize(BULK_SECTORS * SECTOR_SIZE, 0);
+                }
+                let bulk_res =
+                    source.read_sectors(sec, chunk_want, &mut bulk_buf[..chunk_want * SECTOR_SIZE]);
+                let count = match bulk_res {
+                    Ok(n) if n > 0 => {
+                        consecutive_skips = 0;
+                        n
+                    }
+                    _ => {
+                        // Fallback to single-sector read with retries + skip/splice on permanently bad sectors.
+                        let mut got = false;
+                        for attempt in 0..=opts.max_sector_retries {
+                            if attempt > 0 {
+                                stats.retried_sectors += 1;
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                            if let Ok(n) = source.read_sectors(sec, 1, &mut single_buf) {
+                                if n == 1 {
+                                    got = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !got {
+                            let _ = reader_recycle_tx.send(bulk_buf);
+                            stats.skipped_sectors += 1;
+                            consecutive_skips += 1;
+                            if consecutive_skips > opts.max_consecutive_skips {
+                                reader_err = Some(format!(
+                                    "Too many consecutive unreadable DVD sectors ({consecutive_skips}) at sector {sec}"
+                                ));
+                                break 'cells;
+                            }
+                            sec += 1;
+                            processed_sectors += 1;
+                            continue;
+                        }
+                        bulk_buf[..SECTOR_SIZE].copy_from_slice(&single_buf);
+                        1
+                    }
+                };
+                let step = count as u64;
+                let chunk_len = count * SECTOR_SIZE;
+                let batch = &bulk_buf[..chunk_len];
+
+                // If any sector in this chunk is CSS-scrambled and we don't have a title key yet,
+                // acquire via drive authentication first, then fall back to known-plaintext recovery.
+                if active_title_key.is_none()
+                    && batch
+                        .chunks_exact(SECTOR_SIZE)
+                        .any(|s| sector_is_css_scrambled(s))
+                {
+                    let sample: Vec<[u8; SECTOR_SIZE]> = batch
+                        .chunks_exact(SECTOR_SIZE)
+                        .map(|s| s.try_into().unwrap())
+                        .collect();
+                    if let Some(tk) = source.drive_title_key(sec) {
+                        if crate::css::title_key_verifies(&tk, &sample)
+                            || sample.iter().filter(|s| sector_is_css_scrambled(&s[..])).count() < 2
+                        {
+                            active_title_key = Some(tk);
+                            stats.key_method = "drive-auth".into();
+                        } else {
+                            eprintln!("DVD CSS drive title key did not verify against scrambled sectors; trying plaintext recovery");
+                        }
+                    }
+                    if active_title_key.is_none() {
+                        if let Some(tk) = crate::css::recover_title_key_from_sectors(&sample) {
+                            if crate::css::title_key_verifies(&tk, &sample) {
+                                active_title_key = Some(tk);
+                                stats.key_method = "known-plaintext".into();
                             }
                         }
                     }
-                    if !got {
-                        stats.skipped_sectors += 1;
-                        consecutive_skips += 1;
-                        if consecutive_skips > opts.max_consecutive_skips {
-                            let _ = fs::remove_file(out_mpg);
-                            return Err(format!(
-                                "Too many consecutive unreadable DVD sectors ({consecutive_skips}) at sector {sec}"
-                            ));
-                        }
-                        sec += 1;
-                        processed_sectors += 1;
-                        continue;
-                    }
-                    from_bulk = false;
-                    1
-                }
-            };
-            let step = count as u64;
-            let batch: &[u8] = if from_bulk {
-                &bulk_buf[..count * SECTOR_SIZE]
-            } else {
-                &single_buf[..]
-            };
-
-            // If any sector in this chunk is CSS-scrambled and we don't have a title key yet,
-            // acquire via drive authentication first, then fall back to known-plaintext recovery.
-            if active_title_key.is_none()
-                && batch
-                    .chunks_exact(SECTOR_SIZE)
-                    .any(|s| sector_is_css_scrambled(s))
-            {
-                let sample: Vec<[u8; SECTOR_SIZE]> = batch
-                    .chunks_exact(SECTOR_SIZE)
-                    .map(|s| s.try_into().unwrap())
-                    .collect();
-                if let Some(tk) = source.drive_title_key(sec) {
-                    if crate::css::title_key_verifies(&tk, &sample)
-                        || sample.iter().filter(|s| sector_is_css_scrambled(&s[..])).count() < 2
-                    {
-                        active_title_key = Some(tk);
-                        stats.key_method = "drive-auth".into();
-                    } else {
-                        eprintln!("DVD CSS drive title key did not verify against scrambled sectors; trying plaintext recovery");
-                    }
-                }
-                if active_title_key.is_none() {
-                    if let Some(tk) = crate::css::recover_title_key_from_sectors(&sample) {
-                        if crate::css::title_key_verifies(&tk, &sample) {
-                            active_title_key = Some(tk);
-                            stats.key_method = "known-plaintext".into();
+                    if active_title_key.is_none() {
+                        // Scan further scrambled packs across the remaining title cells.
+                        match scan_plaintext_title_key(source, &cells, sec) {
+                            Ok(Some(tk)) => {
+                                active_title_key = Some(tk);
+                                stats.key_method = "known-plaintext".into();
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                reader_err = Some(e);
+                                break 'cells;
+                            }
                         }
                     }
                 }
-                if active_title_key.is_none() {
-                    // Scan further scrambled packs across the remaining title cells.
-                    if let Some(tk) = scan_plaintext_title_key(source, &cells, sec)? {
-                        active_title_key = Some(tk);
-                        stats.key_method = "known-plaintext".into();
-                    }
-                }
-            }
 
-            let batch_mut: &mut [u8] = if from_bulk {
-                &mut bulk_buf[..count * SECTOR_SIZE]
-            } else {
-                &mut single_buf[..]
-            };
-            for sector in batch_mut.chunks_exact_mut(SECTOR_SIZE) {
-                if sector_is_css_scrambled(sector) {
-                    let Some(tk) = active_title_key else {
-                        let _ = fs::remove_file(out_mpg);
-                        return Err(
-                            "DVD sector is CSS-scrambled and title key could not be obtained from drive or plaintext recovery"
-                                .into(),
-                        );
-                    };
-                    let sector_array: &mut [u8; SECTOR_SIZE] = sector.try_into().unwrap();
-                    if crate::css::descramble_sector(&tk, sector_array) {
-                        stats.descrambled_sectors += 1;
-                    }
-                    if sector_is_css_scrambled(sector) {
-                        stats.scrambled_remaining += 1;
-                        let _ = fs::remove_file(out_mpg);
-                        return Err("CSS descramble invariant violated: scrambled pack remained".into());
-                    }
+                if chunk_tx
+                    .send(WriteChunk {
+                        buf: bulk_buf,
+                        len: chunk_len,
+                        title_key: active_title_key,
+                    })
+                    .is_err()
+                {
+                    break 'cells;
                 }
 
-                let (keep, audio_sub) = filter_pack_stream(sector, opts);
-                if !keep {
-                    continue;
-                }
-                if let Some(sub) = audio_sub {
-                    if !stats.audio_substreams_seen.contains(&sub) {
-                        stats.audio_substreams_seen.push(sub);
+                sec += step;
+                processed_sectors += step;
+                if processed_sectors % 512 < step {
+                    if let Err(e) = on_progress(processed_sectors, total_sectors.max(1)) {
+                        reader_err = Some(e);
+                        break 'cells;
                     }
                 }
-                out.write_all(sector)
-                    .map_err(|e| format!("Write feature.mpg: {e}"))?;
-                stats.sectors_written += 1;
-                stats.bytes_written += SECTOR_SIZE as u64;
-            }
-
-            sec += step;
-            processed_sectors += step;
-            if processed_sectors % 512 < step {
-                on_progress(processed_sectors, total_sectors.max(1))?;
             }
         }
-    }
+        drop(chunk_tx);
+        let ws = writer_handle
+            .join()
+            .map_err(|_| "DVD extraction writer thread stopped unexpectedly".to_string())?;
+        if let Some(err) = reader_err {
+            return Err(err);
+        }
+        ws
+    });
+
+    let ws = match writer_result {
+        Ok(ws) => ws,
+        Err(err) => {
+            let _ = fs::remove_file(out_mpg);
+            return Err(err);
+        }
+    };
+    stats.descrambled_sectors = ws.descrambled_sectors;
+    stats.scrambled_remaining = ws.scrambled_remaining;
+    stats.sectors_written = ws.sectors_written;
+    stats.bytes_written = ws.bytes_written;
+    stats.audio_substreams_seen = ws.audio_substreams_seen;
 
     let (drive_status, auth_error) = source.drive_status();
     stats.drive_status = drive_status;
     stats.auth_error = auth_error;
-    out.flush().map_err(|e| format!("Flush feature.mpg: {e}"))?;
     on_progress(total_sectors.max(1), total_sectors.max(1))?;
     Ok(stats)
 }

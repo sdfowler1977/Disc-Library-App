@@ -1728,13 +1728,24 @@ impl HtpSession {
         };
         fp16.value[0] = 1;
         // QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION = 1;
-        // optimizationOption = { type = 1 (GRAPH_FINALIZE_OPTIMIZATION_FLAG), floatValue = 3.0 (O3) }.
+        // type = 1 (GRAPH_FINALIZE_OPTIMIZATION_FLAG), floatValue = 3.0 (O3).
         let mut opt_o3 = HtpConfig {
             option: 1,
             value: [0; 6],
         };
         opt_o3.value[0] = 1u64 | (u64::from(3.0f32.to_bits()) << 32);
-        let configs_o3 = [
+        // type = 4 (ENABLE_DLBC), floatValue = 1.0 (hardware DDR bandwidth compression).
+        let mut dlbc = HtpConfig {
+            option: 1,
+            value: [0; 6],
+        };
+        dlbc.value[0] = 4u64 | (u64::from(1.0f32.to_bits()) << 32);
+        // QNN_HTP_GRAPH_CONFIG_OPTION_VTCM_SIZE = 3; 0 = maximum hardware VTCM.
+        let mut vtcm_max = HtpConfig {
+            option: 3,
+            value: [0; 6],
+        };
+        let configs_full = [
             GraphConfig {
                 option: 0,
                 custom: (&mut fp16 as *mut HtpConfig).cast(),
@@ -1743,26 +1754,52 @@ impl HtpSession {
                 option: 0,
                 custom: (&mut opt_o3 as *mut HtpConfig).cast(),
             },
+            GraphConfig {
+                option: 0,
+                custom: (&mut dlbc as *mut HtpConfig).cast(),
+            },
+            GraphConfig {
+                option: 0,
+                custom: (&mut vtcm_max as *mut HtpConfig).cast(),
+            },
         ];
-        let config_ptrs_o3 = [
-            &configs_o3[0] as *const GraphConfig,
-            &configs_o3[1] as *const GraphConfig,
+        let config_ptrs_full = [
+            &configs_full[0] as *const GraphConfig,
+            &configs_full[1] as *const GraphConfig,
+            &configs_full[2] as *const GraphConfig,
+            &configs_full[3] as *const GraphConfig,
             null(),
         ];
         let mut graph = null_mut();
-        // SAFETY: context is live, fp16/opt_o3 and graph_name outlive the call,
-        // and config_ptrs_o3 is a NUL-terminated array of config pointers.
+        // SAFETY: context is live, config structs and graph_name outlive the call,
+        // and config_ptrs_* are NUL-terminated arrays of config pointers.
         let mut created = unsafe {
             (self.fns.graph_create)(
                 self.handles.context,
                 graph_name.as_ptr(),
-                config_ptrs_o3.as_ptr(),
+                config_ptrs_full.as_ptr(),
                 &mut graph,
             )
         };
-        compile_trace.push_str(&format!("; graphCreate(fp16+O3)={created:#x}"));
+        compile_trace.push_str(&format!("; graphCreate(fp16+O3+dlbc+vtcm)={created:#x}"));
         if created != 0 {
-            let config_ptrs_fp16 = [&configs_o3[0] as *const GraphConfig, null()];
+            let config_ptrs_o3 = [
+                &configs_full[0] as *const GraphConfig,
+                &configs_full[1] as *const GraphConfig,
+                null(),
+            ];
+            created = unsafe {
+                (self.fns.graph_create)(
+                    self.handles.context,
+                    graph_name.as_ptr(),
+                    config_ptrs_o3.as_ptr(),
+                    &mut graph,
+                )
+            };
+            compile_trace.push_str(&format!("; graphCreate(fp16+O3)={created:#x}"));
+        }
+        if created != 0 {
+            let config_ptrs_fp16 = [&configs_full[0] as *const GraphConfig, null()];
             created = unsafe {
                 (self.fns.graph_create)(
                     self.handles.context,

@@ -673,6 +673,12 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
     let ai_backend=crate::overrides::resolve_upscale_ai_backend(&extra).value;
     let ai_denoise=crate::overrides::resolve_upscale_denoise(&extra).value;
     let ai_sharpen=crate::overrides::resolve_upscale_sharpen(&extra).value;
+    let parallel_pool=if !elementary {
+        crate::upscale_rust::ParallelNeuralPool::try_open(
+            &ai_backend,Some(&weights),ai_denoise,ai_sharpen)?
+    } else {
+        None
+    };
     let mut neural_engine:Option<crate::upscale_rust::Engine>=None;
     let mut neural_plan:Option<crate::upscale_rust::Plan>=None;
     let mut neural=|rgb:&[u8],sw:usize,sh:usize,tw:usize,th:usize|->R<Vec<u8>>{
@@ -709,14 +715,21 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
         // The sound of a cut title sits in its own file, so it is carried
         // over by hand.
         audio_out:if elementary{None}else{Some(&audio_path)},
-        neural:Some(&mut neural),
+        neural:if parallel_pool.is_some(){None}else{Some(&mut neural)},
         progress:&mut progress_report,
     };
-    let report=crate::media_pipeline::encode(&mut request)
-        .map_err(|e|{ if e.contains("damaged")||e.contains("corrupt"){format!("Damaged DVD picture or sound. Clean the disc and retry. {e}")}else{e} })?;
+    let report=match parallel_pool.as_ref() {
+        Some(pool)=>crate::media_pipeline::encode_with_neural_pool(&mut request,pool),
+        None=>crate::media_pipeline::encode(&mut request),
+    }
+    .map_err(|e|{ if e.contains("damaged")||e.contains("corrupt"){format!("Damaged DVD picture or sound. Clean the disc and retry. {e}")}else{e} })?;
     drop(request);
     drop(neural);
-    let ai_report=neural_engine.as_ref().map(|engine|engine.describe()).unwrap_or_default();
+    let ai_report=if let Some(pool)=parallel_pool.as_ref() {
+        pool.describe(720,480,plan.scaled.0 as usize,plan.scaled.1 as usize)
+    } else {
+        neural_engine.as_ref().map(|engine|engine.describe()).unwrap_or_default()
+    };
     if elementary {
         // The cut title keeps its sound in the file the disc read left.
         fs::copy(job.join("program.ac3"),&audio_path).msg()?;
