@@ -5,6 +5,11 @@
 // Included inside ui.rs.
 impl App {
     fn start_settings_accelerator_probe(&mut self) {
+        // Never spawn a contending NPU/HTP hardware probe while a local job
+        // is actively rendering on the accelerator.
+        if self.jobs.iter().any(|j| j.active()) {
+            return;
+        }
         let requested = crate::accelerator::options().accelerator;
         let status = crate::dazzle_viewport::accelerator_status();
         let pending_compute = status
@@ -350,7 +355,7 @@ impl App {
             c.txt(x, lb + 214, sw, "Picture accelerator", 13, true, WHITE);
             let requested = self.edit.extra.accelerator.clone();
             let mut choices: Vec<String> = crate::dazzle_catalog_widgets::accelerator_choices().iter().map(|v| (*v).to_owned()).collect();
-            let devices = crate::accelerator::devices();
+            let devices = crate::accelerator::cached_devices();
             for device in &devices {
                 if device["available"] == true {
                     if let Some(id) = device["id"].as_str() {
@@ -377,9 +382,17 @@ impl App {
             let status = crate::dazzle_viewport::accelerator_status();
             let actual = status.get("selected").and_then(|v| v.as_str()).unwrap_or("unknown");
             let reason = status.get("reason").and_then(|v| v.as_str()).unwrap_or("No probe result");
-            c.txt(x, lb + 306, sw, &format!("Current engine: {actual}"), 12, true, CYAN);
+            let busy_reason = active > 0 && reason.contains("probe pending");
+            let engine_line = if busy_reason {
+                "Current engine: active render".to_owned()
+            } else {
+                format!("Current engine: {actual}")
+            };
+            c.txt(x, lb + 306, sw, &engine_line, 12, true, CYAN);
             if let Some((key, value)) = self.edit.extra.invalid_policy_rows.first() {
                 c.txt(x, lb + 324, sw, &format!("Invalid saved {key} value {value:?}"), 11, true, AMBER);
+            } else if busy_reason {
+                c.txt(x, lb + 324, sw, "Accelerator is currently in use by an active job", 11, false, MUTED);
             } else {
                 c.txt(x, lb + 324, sw, reason, 11, false, MUTED);
             }
@@ -416,25 +429,25 @@ impl App {
             }
 
             // Right Top Dock: Automation & Enhancement
-            let top_rh = 342;
+            let top_rh = 320;
             let rb1 = c.dock_pane(rx, top, rw, top_rh, "AUTOMATION & ENHANCEMENT", "", SOFT);
             let x2 = rx + 16;
             let sw2 = rw - 32;
-            c.txt(x2, rb1 + 6, sw2, "Automation", 12, true, SOFT);
-            self.toggle(c, x2, rb1 + 22, sw2, "auto", design::AUTO_START_ON_INSERT, self.edit.auto);
+            c.txt(x2, rb1 + 4, sw2, "Automation", 12, true, SOFT);
+            self.toggle(c, x2, rb1 + 18, sw2, "auto", design::AUTO_START_ON_INSERT, self.edit.auto);
             self.toggle(
                 c,
                 x2,
-                rb1 + 54,
+                rb1 + 48,
                 sw2,
                 "eject",
                 if self.edit.queen { "Eject after saving" } else { design::EJECT_AFTER_READING },
                 self.edit.eject,
             );
-            self.toggle(c, x2, rb1 + 86, sw2, "hw", "Prefer hardware encoding", self.edit.hw);
+            self.toggle(c, x2, rb1 + 78, sw2, "hw", "Prefer hardware encoding", self.edit.hw);
 
-            c.fill_rect(x2, rb1 + 122, sw2, 1, LINE);
-            c.txt(x2, rb1 + 130, sw2, "Enhancement", 12, true, WHITE);
+            c.fill_rect(x2, rb1 + 111, sw2, 1, LINE);
+            c.txt(x2, rb1 + 116, sw2, "Enhancement", 12, true, WHITE);
             let mode = if self.edit.queen {
                 3
             } else if self.edit.remote {
@@ -442,17 +455,17 @@ impl App {
             } else {
                 self.edit.detail as usize
             };
-            let mode_y = rb1 + 148;
-            c.seg_track(x2, mode_y, sw2, 28);
+            let mode_y = rb1 + 132;
+            c.seg_track(x2, mode_y, sw2, 26);
             let mode_labels = ["Standard", "Adaptive", "AI worker", "AI DVD"];
             for (i, s) in mode_labels.iter().enumerate() {
                 let sx = x2 + (i as i32 * sw2) / 4;
                 let nx = x2 + ((i as i32 + 1) * sw2) / 4;
-                self.seg_btn(c, sx, mode_y, nx - sx, 28, &format!("mode{i}"), s, mode == i, i == 0);
+                self.seg_btn(c, sx, mode_y, nx - sx, 26, &format!("mode{i}"), s, mode == i, i == 0);
             }
             c.txt(
                 x2,
-                rb1 + 180,
+                rb1 + 161,
                 sw2,
                 [
                     "Resize without extra sharpening.",
@@ -465,9 +478,9 @@ impl App {
                 MUTED,
             );
 
-            c.txt(x2, rb1 + 198, sw2, "Grain handling", 12, true, WHITE);
-            let grain_y = rb1 + 216;
-            c.seg_track(x2, grain_y, sw2, 28);
+            c.txt(x2, rb1 + 178, sw2, "Grain handling", 12, true, WHITE);
+            let grain_y = rb1 + 194;
+            c.seg_track(x2, grain_y, sw2, 26);
             for (i, (value, label)) in [("off", "Off"), ("remove", "Remove"), ("preserve", "Preserve"), ("synthesize", "Synthesize")].iter().enumerate() {
                 let sx = x2 + (i as i32 * sw2) / 4;
                 let nx = x2 + ((i as i32 + 1) * sw2) / 4;
@@ -476,7 +489,7 @@ impl App {
                     sx,
                     grain_y,
                     nx - sx,
-                    28,
+                    26,
                     &format!("grain:{value}"),
                     label,
                     self.edit.extra.denoise_grain_mode == *value,
@@ -484,9 +497,9 @@ impl App {
                 );
             }
 
-            c.txt(x2, rb1 + 252, sw2, "AI enhancement level (quality / speed)", 12, true, WHITE);
-            let um_y = rb1 + 270;
-            c.seg_track(x2, um_y, sw2, 28);
+            c.txt(x2, rb1 + 227, sw2, "AI enhancement level (quality / speed)", 12, true, WHITE);
+            let um_y = rb1 + 243;
+            c.seg_track(x2, um_y, sw2, 26);
             let um_items = [
                 ("auto", "Auto"),
                 ("fast", "Fast ~20m"),
@@ -501,7 +514,7 @@ impl App {
                     sx,
                     um_y,
                     nx - sx,
-                    28,
+                    26,
                     &format!("upscale_mode:{value}"),
                     label,
                     self.edit.extra.upscale_mode == *value,
@@ -510,11 +523,11 @@ impl App {
             }
             let um_desc = match self.edit.extra.upscale_mode.as_str() {
                 "fast" => "SOTA Detail Recon + Lanczos-3 + CAS + BT.709 (~18-25 min / 1.5h movie).",
-                "temporal_ai" => "Temporal Neural VSR: 34-layer AI anchors + optical flow (~33-45 min on NPU, ~20m on RTX/Spark).",
-                "deep_ai" => "Every-frame deep neural AI (~20-40 min on RTX/Spark, ~3.5h on laptop NPU).",
-                _ => "Auto: Smart Temporal AI on laptop NPU (~35m), Max AI on RTX/Spark (~25m), Fast SOTA on CPU.",
+                "temporal_ai" => "Temporal Neural VSR: 34-layer AI anchors + optical flow (~35-55m on NPU, ~20m on RTX/Spark).",
+                "deep_ai" => "Every-frame deep neural AI (~15-35m on RTX/Spark, ~2.7-4.1h on laptop NPU).",
+                _ => "Auto: Smart Temporal AI on laptop NPU, Max AI on RTX/Spark, Fast SOTA on CPU.",
             };
-            c.txt(x2, rb1 + 302, sw2, um_desc, 11, false, MUTED);
+            c.txt(x2, rb1 + 272, sw2, um_desc, 11, false, MUTED);
 
             // Right Bottom Dock: Runtime Settings Summary (studio.json)
             let lc_y = top + top_rh + 10;
@@ -529,8 +542,8 @@ impl App {
                 if self.settings_validation.starts_with("Valid") { GREEN } else { AMBER },
             );
             let path_str = crate::engine_cli::studio_settings_path().display().to_string();
-            c.txt(x2, lb2 + 6, sw2, &self.settings_validation, 12, true, CYAN);
-            c.txt(x2, lb2 + 23, sw2, &format!("File: {path_str}"), 11, false, MUTED);
+            c.txt(x2, lb2 + 4, sw2, &self.settings_validation, 12, true, CYAN);
+            c.txt(x2, lb2 + 20, sw2, &format!("File: {path_str}"), 11, false, MUTED);
 
             // Live quick-toggle summary rows reading & editing real `studio.json` keys
             let cur_container = self.studio_settings.get_text("output.container").unwrap_or_else(|_| "mp4".into());
@@ -540,14 +553,14 @@ impl App {
             let cur_audio_hz = self.studio_settings.get_int("audio.sample_rate_hz").unwrap_or(48000);
             let cur_tbc = self.studio_settings.get_bool("vhs.tbc_enabled").unwrap_or(false);
 
-            let qrow_y = lb2 + 44;
+            let qrow_y = lb2 + 38;
             let qw = (sw2 - 8) / 2;
             self.btn(
                 c,
                 x2,
                 qrow_y,
                 qw,
-                26,
+                25,
                 "cfg:cycle:output.container",
                 &format!("Container: {}", cur_container.replace('_', " ").to_uppercase()),
                 0,
@@ -557,7 +570,7 @@ impl App {
                 x2 + qw + 8,
                 qrow_y,
                 qw,
-                26,
+                25,
                 "cfg:cycle:nle.frame_timing",
                 &format!("NLE Timing: {}", cur_timing.to_uppercase()),
                 0,
@@ -565,9 +578,9 @@ impl App {
             self.btn(
                 c,
                 x2,
-                qrow_y + 32,
+                qrow_y + 30,
                 qw,
-                26,
+                25,
                 "cfg:cycle:video.color_space",
                 &format!("Color: {}", cur_space.replace('_', " ").to_uppercase()),
                 0,
@@ -575,21 +588,21 @@ impl App {
             self.btn(
                 c,
                 x2 + qw + 8,
-                qrow_y + 32,
+                qrow_y + 30,
                 qw,
-                26,
+                25,
                 "cfg:cycle:pro.layout",
                 &format!("Pro Layout: {}", cur_layout.replace('_', " ")),
                 0,
             );
 
-            let qrow3_y = qrow_y + 64;
+            let qrow3_y = qrow_y + 60;
             self.btn(
                 c,
                 x2,
                 qrow3_y,
                 qw,
-                26,
+                25,
                 "cfg:toggle:vhs.tbc_enabled",
                 &format!("VHS TBC: {}  ·  {} Hz", if cur_tbc { "On" } else { "Off" }, cur_audio_hz),
                 if cur_tbc { 2 } else { 0 },
@@ -599,14 +612,14 @@ impl App {
                 x2 + qw + 8,
                 qrow3_y,
                 qw,
-                26,
+                25,
                 "cfg:tab:5",
                 "Open All Settings",
                 1,
             );
 
             // R16 Resource Budget segmented control (Standard | Performance | YOLO)
-            let budget_y = qrow3_y + 34;
+            let budget_y = qrow3_y + 30;
             let cur_budget_mode = self
                 .studio_settings
                 .get_text("memory_budget.mode")
@@ -615,9 +628,9 @@ impl App {
             self.seg_row(
                 c,
                 x2,
-                budget_y + 18,
+                budget_y + 16,
                 sw2,
-                26,
+                24,
                 &[
                     (
                         "cfg:set:memory_budget.mode:standard",
@@ -653,14 +666,14 @@ impl App {
             );
             c.txt(
                 x2,
-                budget_y + 50,
+                budget_y + 44,
                 sw2,
                 &budget_line_1,
                 11,
                 true,
                 if live_budget.mode.is_yolo() { AMBER } else { CYAN },
             );
-            c.txt(x2, budget_y + 66, sw2, &budget_line_2, 11, false, SOFT);
+            c.txt(x2, budget_y + 59, sw2, &budget_line_2, 11, false, SOFT);
         } else {
             // =================================================================
             // TABS 1..5: FULL SETTINGS CATEGORY EDITOR & STUDIO JSON VIEW

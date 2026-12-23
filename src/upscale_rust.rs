@@ -387,95 +387,78 @@ fn denoise_band(src: &[u8], w: usize, h: usize, y0: usize, y1: usize, out: &mut 
 
 /// Unsharp mask restricted to luminance: the detail signal comes from
 /// luminance only and is added to all three channels equally, so edges gain
-/// clarity without colour fringing.
+/// clarity without colour fringing. Runs in parallel bands on the shared
+/// persistent worker pool without spawning per-frame OS threads.
 pub fn sharpen(frame: &mut [u8], w: usize, h: usize) -> R<()> {
-    let detail = detail_planes(frame, w, h)?;
-    for i in 0..w * h {
-        let d = detail[i] * SHARPEN_AMOUNT;
-        if d != 0.0 {
-            for c in 0..3 {
-                let v = frame[i * 3 + c] as f32 + d;
-                frame[i * 3 + c] = v.clamp(0.0, 255.0).round() as u8;
+    if w == 0 || h == 0 || frame.len() < w * h * 3 {
+        return Ok(());
+    }
+    let src = frame.to_vec();
+    let dst_ptr = crate::media_pipeline::compute::SyncPtr(frame.as_mut_ptr());
+    const BAND: usize = 32;
+    let bands = h.div_ceil(BAND);
+    let run_band = |b: usize| {
+        let y0 = b * BAND;
+        let y1 = (y0 + BAND).min(h);
+        let ha0 = y0.saturating_sub(1);
+        let ha1 = (y1 + 1).min(h);
+        let rows = ha1 - ha0;
+        let mut luma = vec![0f32; rows * w];
+        for y in ha0..ha1 {
+            let src_row = y * w * 3;
+            let dst_row = (y - ha0) * w;
+            for x in 0..w {
+                let p = src_row + x * 3;
+                luma[dst_row + x] = 0.299 * src[p] as f32
+                    + 0.587 * src[p + 1] as f32
+                    + 0.114 * src[p + 2] as f32;
             }
+        }
+        // Separable binomial blur [1,2,1] x [1,2,1] / 16.
+        let mut tmp = vec![0f32; rows * w];
+        for y in 0..rows {
+            let row = y * w;
+            if w == 1 {
+                tmp[row] = luma[row];
+            } else {
+                tmp[row] = (3.0 * luma[row] + luma[row + 1]) * 0.25;
+                for x in 1..w - 1 {
+                    tmp[row + x] =
+                        (luma[row + x - 1] + 2.0 * luma[row + x] + luma[row + x + 1]) * 0.25;
+                }
+                tmp[row + w - 1] = (luma[row + w - 2] + 3.0 * luma[row + w - 1]) * 0.25;
+            }
+        }
+        for y in y0..y1 {
+            let r = y - ha0;
+            let rm = r.saturating_sub(1) * w;
+            let rc = r * w;
+            let rp = (r + 1).min(rows - 1) * w;
+            let base = y * w * 3;
+            for x in 0..w {
+                let blurred = (tmp[rm + x] + 2.0 * tmp[rc + x] + tmp[rp + x]) * 0.25;
+                let d = (luma[rc + x] - blurred) * SHARPEN_AMOUNT;
+                if d != 0.0 {
+                    let p = base + x * 3;
+                    for c in 0..3 {
+                        let v = (src[p + c] as f32 + d).clamp(0.0, 255.0).round() as u8;
+                        // SAFETY: band `b` writes disjoint rows [y0..y1).
+                        unsafe {
+                            *dst_ptr.offset(p + c) = v;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if bands >= 2 {
+        crate::media_pipeline::compute::parallel_for(bands, run_band);
+    } else {
+        for b in 0..bands {
+            run_band(b);
         }
     }
     Ok(())
-}
-
-/// The per-pixel luma detail: luminance minus its 3x3 binomial blur. Bands
-/// are computed with a one-row halo, so band seams carry no visible step.
-fn detail_planes(frame: &[u8], w: usize, h: usize) -> R<Vec<f32>> {
-    // The worker count follows the cores the machine has and the resident
-    // memory the policy allows: no fixed ceiling stands between the frame
-    // and the machine, and the rows one worker holds are measured against
-    // the memory ceiling.
-    let topology = sr_engine::SrTopology::discover();
-    let rows = h.div_ceil(topology.cores.min(h).max(1));
-    let bytes_per_worker = 3 * (rows + 2) * w * std::mem::size_of::<f32>();
-    let workers = topology.workers(h, bytes_per_worker).min(h);
-    if workers <= 1 || h <= 2 {
-        return Ok(band_detail(frame, w, h, 0, h));
-    }
-    let chunk = h.div_ceil(workers);
-    let mut detail = vec![0f32; w * h];
-    let joined: R<()> = thread::scope(|scope| {
-        let mut handles = Vec::new();
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        let mut y = 0;
-        while y < h {
-            let y1 = (y + chunk).min(h);
-            spans.push((y, y1));
-            handles.push(scope.spawn(move || band_detail(frame, w, h, y, y1)));
-            y = y1;
-        }
-        for (handle, (y0, y1)) in handles.into_iter().zip(spans) {
-            let band = handle
-                .join()
-                .map_err(|_| "A sharpen worker stopped".to_string())?;
-            detail[y0 * w..y1 * w].copy_from_slice(&band);
-        }
-        Ok(())
-    });
-    joined?;
-    Ok(detail)
-}
-
-/// Luma detail for rows [y0, y1), reading a one-row halo. The halo window's
-/// own borders clamp, which is exact at the frame edges and invisible inside.
-fn band_detail(frame: &[u8], w: usize, h: usize, y0: usize, y1: usize) -> Vec<f32> {
-    let ha0 = y0.saturating_sub(1);
-    let ha1 = (y1 + 1).min(h);
-    let rows = ha1 - ha0;
-    let mut luma = vec![0f32; rows * w];
-    for y in ha0..ha1 {
-        for x in 0..w {
-            let base = (y * w + x) * 3;
-            luma[(y - ha0) * w + x] = 0.299 * frame[base] as f32
-                + 0.587 * frame[base + 1] as f32
-                + 0.114 * frame[base + 2] as f32;
-        }
-    }
-    // Separable binomial blur [1,2,1] x [1,2,1] / 16.
-    let mut tmp = vec![0f32; rows * w];
-    for y in 0..rows {
-        for x in 0..w {
-            let xm = x.saturating_sub(1);
-            let xp = (x + 1).min(w - 1);
-            tmp[y * w + x] =
-                (luma[y * w + xm] + 2.0 * luma[y * w + x] + luma[y * w + xp]) / 4.0;
-        }
-    }
-    let mut detail = vec![0f32; (y1 - y0) * w];
-    for y in y0..y1 {
-        let r = y - ha0;
-        let rm = r.saturating_sub(1);
-        let rp = (r + 1).min(rows - 1);
-        for x in 0..w {
-            let blurred = (tmp[rm * w + x] + 2.0 * tmp[r * w + x] + tmp[rp * w + x]) / 4.0;
-            detail[(y - y0) * w + x] = luma[r * w + x] - blurred;
-        }
-    }
-    detail
 }
 
 /// Split a user command into arguments. Double quotes group arguments that
