@@ -978,6 +978,7 @@ pub(crate) fn dvd_extract_segment(
         seek_ms,
         max_duration_ms,
         keep_all_audio,
+        keep_all_subpictures: idx["subtitles"].as_array().is_some_and(|a| !a.is_empty()),
         selected_audio_substream: selected_audio,
         angle_cells,
         ..Default::default()
@@ -1222,6 +1223,9 @@ pub fn capture(root: &Path, job: &Path, _exe: &Path) -> R<String> {
     let keep_all_audio = !job.join("sound-only").exists() && idx["tracks"].as_array().is_some_and(|t| t.len()>1);
     if keep_all_audio {
         idx["multi_audio"]=json!(true);
+    }
+    if !job.join("sound-only").exists() {
+        crate::dvd_subtitles::save_catalog_on_selection(root, &mut idx);
     }
     let _ = protocol;
     crate::queue::save(&job.join("selection.json"), &idx.to_string())?;

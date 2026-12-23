@@ -39,6 +39,7 @@ mod drive_watcher;
 #[allow(dead_code)] mod overrides;
 mod css;
 mod dvd_reader;
+#[allow(dead_code)] mod dvd_subtitles;
 #[allow(dead_code)] mod layout_scaling;
 mod library;
 mod library_catalog;

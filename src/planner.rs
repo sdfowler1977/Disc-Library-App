@@ -1269,9 +1269,48 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
         title: name.clone(),
         ..crate::media_pipeline::MediaTags::default()
     };
+    // Extract all selectable DVD VobSub subtitle tracks preserved in feature.mpg.
+    let subtitle_tracks: Vec<crate::media_pipeline::mux::SubtitleTrack> =
+        if job.join("feature.mpg").is_file() {
+            crate::dvd_subtitles::load_catalog_from_selection(&idx)
+                .and_then(|cat| {
+                    let prefs = crate::playback::preferred_languages();
+                    crate::dvd_subtitles::extract_subtitles_from_mpg(
+                        &job.join("feature.mpg"),
+                        &cat,
+                        &prefs,
+                        language,
+                    )
+                    .ok()
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|sub| crate::media_pipeline::mux::SubtitleTrack {
+                    name: sub.name,
+                    language: sub.language,
+                    width: sub.width,
+                    height: sub.height,
+                    palette_yuv: sub.palette_yuv,
+                    enabled: sub.default_enabled,
+                    samples: sub
+                        .samples
+                        .into_iter()
+                        .map(|s| crate::media_pipeline::mux::SubtitleSample {
+                            pts_ms: s.pts_ms.saturating_add(delay),
+                            duration_ms: s.duration_ms,
+                            data: s.data,
+                        })
+                        .collect(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let subtitle_count = subtitle_tracks.len();
     let request = crate::media_pipeline::mux::MuxRequest {
         video: &encoded,
         audio: tracks,
+        subtitles: subtitle_tracks,
         chapters,
         tags,
         output: &delivery,
@@ -1313,7 +1352,7 @@ pub fn verify(job: &Path, name: &str) -> R<String> {
     if delivered != expected {
         return Err("The original Dolby track did not match".into());
     }
-    let proof = json!({"encoder":report["encoder"],"codec":report["codec"],"name":name,"field_timing":!timing.is_empty(),"video_ms":duration,"audio_ms":audio_ms,"audio_delay_ms":delay,"silent_postroll_ms":if postroll{duration.saturating_sub(audio_ms+delay)}else{0},"silent_audio_tail_ms":if postroll{(audio_ms+delay).saturating_sub(duration)}else{0},"frames":frames,"chapters":count,"audio_hash":hash.trim(),"bytes":job.join("verified.mp4").metadata().msg()?.len(),"queen":q});
+    let proof = json!({"encoder":report["encoder"],"codec":report["codec"],"name":name,"field_timing":!timing.is_empty(),"video_ms":duration,"audio_ms":audio_ms,"audio_delay_ms":delay,"silent_postroll_ms":if postroll{duration.saturating_sub(audio_ms+delay)}else{0},"silent_audio_tail_ms":if postroll{(audio_ms+delay).saturating_sub(duration)}else{0},"frames":frames,"chapters":count,"subtitles":subtitle_count,"audio_hash":hash.trim(),"bytes":job.join("verified.mp4").metadata().msg()?.len(),"queen":q});
     save(&job.join("verified.json"), &proof.to_string())?;
     Ok(proof.to_string())
 }

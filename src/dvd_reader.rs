@@ -53,6 +53,9 @@ pub struct ExtractOptions {
     pub seek_ms: Option<u64>,
     pub max_duration_ms: Option<u64>,
     pub keep_all_audio: bool,
+    /// Preserve all DVD subpicture/subtitle substreams (`0x20..=0x3F`) in the
+    /// extracted MPEG-2 PS so selectable subtitle tracks can be muxed into MP4.
+    pub keep_all_subpictures: bool,
     pub selected_audio_substream: Option<u8>,
     /// Selected DVD subpicture substream (0x20..=0x3f); none keeps subtitles off.
     pub selected_subpicture_substream: Option<u8>,
@@ -69,6 +72,7 @@ impl Default for ExtractOptions {
             seek_ms: None,
             max_duration_ms: None,
             keep_all_audio: true,
+            keep_all_subpictures: false,
             selected_audio_substream: None,
             selected_subpicture_substream: None,
             angle_cells: None,
@@ -268,7 +272,9 @@ fn filter_pack_stream(sector: &[u8], opts: &ExtractOptions) -> (bool, Option<u8>
         if sub_pos < sector.len() {
             let sub_id = sector[sub_pos];
             if (0x20..=0x3F).contains(&sub_id) {
-                return (opts.selected_subpicture_substream == Some(sub_id), Some(sub_id));
+                let keep = opts.keep_all_subpictures
+                    || opts.selected_subpicture_substream == Some(sub_id);
+                return (keep, None);
             }
             if (0x80..=0x8F).contains(&sub_id) || (0xA0..=0xA7).contains(&sub_id) {
                 if !opts.keep_all_audio {

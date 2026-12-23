@@ -14,10 +14,30 @@
 use std::path::Path;
 
 use super::ac3;
-use super::mp4::{self, AudioTrackSpec, Mp4Writer};
+use super::mp4::{self, AudioTrackSpec, Mp4Writer, SubtitleTrackSpec};
 use super::types::{MarkerSpan, MediaTags};
 
 type R<T> = Result<T, String>;
+
+/// One timed DVD VobSub (`mp4s`) subtitle cue.
+#[derive(Debug, Clone)]
+pub struct SubtitleSample {
+    pub pts_ms: u64,
+    pub duration_ms: u64,
+    pub data: Vec<u8>,
+}
+
+/// One selectable DVD VobSub (`subp` / `mp4s`) subtitle track to mux into MP4.
+#[derive(Debug, Clone)]
+pub struct SubtitleTrack {
+    pub name: String,
+    pub language: [u8; 3],
+    pub width: u32,
+    pub height: u32,
+    pub palette_yuv: [u8; 64],
+    pub enabled: bool,
+    pub samples: Vec<SubtitleSample>,
+}
 
 /// One sound track to place in the delivery file.
 pub struct AudioTrack<'a> {
@@ -36,6 +56,8 @@ pub struct MuxRequest<'a> {
     pub video: &'a Path,
     /// The sound tracks to place beside it.
     pub audio: Vec<AudioTrack<'a>>,
+    /// Optional selectable DVD VobSub (`mp4s`) subtitle tracks to place beside it.
+    pub subtitles: Vec<SubtitleTrack>,
     /// The chapters to place in it.
     pub chapters: Vec<MarkerSpan>,
     /// The playback-only tags to place in it.
@@ -128,7 +150,7 @@ fn picture_durations(timing: &[(u64, u64)], count: usize, timescale: u32) -> R<V
 /// decoded to answer the question.
 pub fn carries_sound(path: &Path) -> bool {
     mp4::read_tracks(path)
-        .map(|tracks| tracks.iter().any(|track| !track.is_video()))
+        .map(|tracks| tracks.iter().any(|track| track.is_audio()))
         .unwrap_or(false)
 }
 
@@ -148,7 +170,7 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
         return Err("The encoded file does not hold H.264 video".into());
     }
     if !request.replace_sound {
-        for track in tracks.iter().filter(|t| !t.is_video()) {
+        for track in tracks.iter().filter(|t| t.is_audio()) {
             if track.codec == "mp4a" {
                 super::aac_lc::validate_aac_lc_config(track.aac_config())?;
             }
@@ -178,7 +200,7 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
     // that is given a new soundtrack keeps no sound of its own.
     let mut sound_tracks = Vec::new();
     if !request.replace_sound {
-        for track in tracks.iter().filter(|t| !t.is_video()) {
+        for track in tracks.iter().filter(|t| t.is_audio()) {
             let spec = if track.is_ac3 {
                 AudioTrackSpec::ac3(
                     request.audio_name,
@@ -251,6 +273,23 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
         placed += 1;
     }
 
+    for sub in &request.subtitles {
+        if sub.samples.is_empty() {
+            continue;
+        }
+        let sub_idx = writer.add_subtitle(SubtitleTrackSpec {
+            name: sub.name.clone(),
+            language_iso639_2: sub.language,
+            width: sub.width,
+            height: sub.height,
+            palette_yuv: sub.palette_yuv,
+            enabled: sub.enabled,
+        });
+        for cue in &sub.samples {
+            writer.write_subtitle_sample(sub_idx, cue.pts_ms, cue.duration_ms, &cue.data)?;
+        }
+    }
+
     writer.finish()?;
     Ok(format!(
         "{} × {}   ·   {} picture track, {} sound tracks   ·   in process",
@@ -267,6 +306,15 @@ pub fn mux_delivery(request: &MuxRequest) -> R<String> {
 /// they stand, so nothing is re-encoded and the joins carry no generation
 /// loss. The parts must hold the same picture size and the same codecs.
 pub fn concat(parts: &[&Path], output: &Path, tags: &MediaTags) -> R<String> {
+    concat_with_subtitles(parts, &[], output, tags)
+}
+
+pub fn concat_with_subtitles(
+    parts: &[&Path],
+    subtitles: &[SubtitleTrack],
+    output: &Path,
+    tags: &MediaTags,
+) -> R<String> {
     let Some(first) = parts.first() else {
         return Err("There are no parts to join".into());
     };
@@ -278,7 +326,7 @@ pub fn concat(parts: &[&Path], output: &Path, tags: &MediaTags) -> R<String> {
     if video.codec != "avc1" {
         return Err("The part does not hold H.264 video".into());
     }
-    let sound = tracks.iter().find(|t| !t.is_video());
+    let sound = tracks.iter().find(|t| t.is_audio());
     if let Some(track) = sound {
         if track.codec == "mp4a" {
             super::aac_lc::validate_aac_lc_config(track.aac_config())?;
@@ -334,7 +382,7 @@ pub fn concat(parts: &[&Path], output: &Path, tags: &MediaTags) -> R<String> {
         if part_video.width != video.width || part_video.height != video.height {
             return Err("The parts do not share a picture size".into());
         }
-        let part_sound = part_tracks.iter().find(|t| !t.is_video());
+        let part_sound = part_tracks.iter().find(|t| t.is_audio());
         let mut file = std::fs::File::open(part)
             .map_err(|e| format!("Cannot read the part: {e}"))?;
         for index in 0..part_video.sizes.len() {
@@ -356,6 +404,22 @@ pub fn concat(parts: &[&Path], output: &Path, tags: &MediaTags) -> R<String> {
                 writer.write_audio_sample(index, &bytes)?;
                 sounds += 1;
             }
+        }
+    }
+    for sub in subtitles {
+        if sub.samples.is_empty() {
+            continue;
+        }
+        let sub_idx = writer.add_subtitle(SubtitleTrackSpec {
+            name: sub.name.clone(),
+            language_iso639_2: sub.language,
+            width: sub.width,
+            height: sub.height,
+            palette_yuv: sub.palette_yuv,
+            enabled: sub.enabled,
+        });
+        for cue in &sub.samples {
+            writer.write_subtitle_sample(sub_idx, cue.pts_ms, cue.duration_ms, &cue.data)?;
         }
     }
     writer.finish()?;
@@ -427,6 +491,7 @@ mod tests {
                 language: *b"eng",
                 path: &sound,
             }],
+            subtitles: Vec::new(),
             chapters,
             tags: MediaTags {
                 title: "A title".into(),
@@ -525,6 +590,7 @@ mod tests {
                 language: *b"eng",
                 path: &sound,
             }],
+            subtitles: Vec::new(),
             chapters: Vec::new(),
             tags: MediaTags {
                 title: "A title".into(),

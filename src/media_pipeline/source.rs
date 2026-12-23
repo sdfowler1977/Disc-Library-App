@@ -300,10 +300,7 @@ pub fn probe(path: &Path) -> R<Info> {
 fn probe_mp4(path: &Path) -> R<Info> {
     let tracks = super::mp4::read_tracks(path)?;
     let video = tracks.iter().find(|t| t.is_video());
-    let audio = tracks
-        .iter()
-        .find(|t| t.handler == *b"soun")
-        .or_else(|| tracks.iter().find(|t| !t.is_video()));
+    let audio = tracks.iter().find(|t| t.is_audio());
     let (width, height) = video
         .map(|t| (t.width, t.height))
         .unwrap_or((0, 0));
