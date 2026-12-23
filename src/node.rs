@@ -7,6 +7,7 @@ use restoration::Quality;
 mod detail;
 #[allow(dead_code)] mod mp4_mux;
 mod sr_engine;
+#[allow(dead_code)] mod temporal_vsr;
 mod accelerator;
 mod frame_bench;
 // sr_engine's recurrent dispatch resolves the scheduler, budget and kernel
@@ -198,11 +199,13 @@ fn process(
     };
     let parallel_pool = if neural {
         let ex = load_node_extra();
-        upscale_rust::ParallelNeuralPool::try_open(
+        let mode_cfg = overrides::resolve_upscale_mode(&ex).value;
+        upscale_rust::ParallelNeuralPool::try_open_with_mode(
             &overrides::resolve_upscale_ai_backend(&ex).value,
             Some(weights),
             overrides::resolve_upscale_denoise(&ex).value,
             overrides::resolve_upscale_sharpen(&ex).value,
+            &mode_cfg,
         )?
     } else {
         None

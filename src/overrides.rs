@@ -186,6 +186,8 @@ pub struct ExtraSettings {
     pub accelerator_halo: usize,
     pub accelerator_budget_ms: f64,
     pub denoise_grain_mode: String,
+    /// AI enhancement tier: "auto" | "fast" | "temporal_ai" | "deep_ai".
+    pub upscale_mode: String,
     /// Invalid persisted policy rows, retained verbatim until that key is repaired.
     pub invalid_policy_rows: Vec<(String, String)>,
     // Row 50: Data folder override (DISC_LIBRARY_DATA)
@@ -304,6 +306,7 @@ impl Default for ExtraSettings {
             accelerator_halo: 16,
             accelerator_budget_ms: 16.667,
             denoise_grain_mode: "off".into(),
+            upscale_mode: "auto".into(),
             invalid_policy_rows: Vec::new(),
             data_dir: String::new(),
             ffmpeg_path: String::new(),
@@ -407,6 +410,11 @@ impl ExtraSettings {
                 {
                     self.denoise_grain_mode = v.to_owned()
                 }
+                "adv.upscale_mode"
+                    if matches!(v, "auto" | "fast" | "temporal_ai" | "deep_ai") =>
+                {
+                    self.upscale_mode = v.to_owned()
+                }
                 key @ ("adv.accelerator"
                 | "adv.accelerator_tile"
                 | "adv.accelerator_halo"
@@ -497,6 +505,7 @@ impl ExtraSettings {
         if self.accelerator_halo != 16 { out.push_str(&format!("adv.accelerator_halo={}\n", self.accelerator_halo)); }
         if self.accelerator_budget_ms != 16.667 { out.push_str(&format!("adv.accelerator_budget_ms={}\n", self.accelerator_budget_ms)); }
         if self.denoise_grain_mode != "off" { out.push_str(&format!("adv.denoise_grain_mode={}\n", self.denoise_grain_mode)); }
+        if self.upscale_mode != "auto" { out.push_str(&format!("adv.upscale_mode={}\n", self.upscale_mode)); }
         for (key, value) in &self.invalid_policy_rows { out.push_str(&format!("{key}={value}\n")); }
         push_str(&mut out, "adv.ffmpeg_path", &self.ffmpeg_path);
         push_str(&mut out, "adv.vlc_path", &self.vlc_path);
@@ -1595,6 +1604,29 @@ pub fn resolve_upscale_sharpen(extra: &ExtraSettings) -> Resolved<bool> {
     )
 }
 
+/// AI enhancement quality/speed tier: "auto" (default), "fast", "temporal_ai", or "deep_ai".
+pub fn resolve_upscale_mode(extra: &ExtraSettings) -> Resolved<String> {
+    let cli = get_cli_override("upscale_mode");
+    let env_val = env::var("DISC_UPSCALE_MODE").ok();
+    let raw = resolve_str(
+        cli.as_ref().map(|(f, v)| (f.as_str(), v.as_str())),
+        Some(("DISC_UPSCALE_MODE", env_val)),
+        None,
+        &extra.upscale_mode,
+        "auto",
+    );
+    let norm = match raw.value.trim().to_ascii_lowercase().as_str() {
+        "fast" => "fast",
+        "temporal_ai" | "smart" | "smart_ai" => "temporal_ai",
+        "deep_ai" | "max" | "max_ai" => "deep_ai",
+        _ => "auto",
+    };
+    Resolved {
+        value: norm.to_owned(),
+        source: raw.source,
+    }
+}
+
 /// Capture automation: start recording automatically when a source is detected.
 /// Priority: CLI > env (DISC_CAPTURE_AUTO_RECORD) > config.
 pub fn resolve_capture_auto_record(extra: &ExtraSettings) -> Resolved<bool> {
@@ -1747,6 +1779,7 @@ mod tests {
             accelerator_halo: 8,
             accelerator_budget_ms: 12.5,
             denoise_grain_mode: "preserve".into(),
+            upscale_mode: "temporal_ai".into(),
             invalid_policy_rows: Vec::new(),
             data_dir: "C:\\data".into(),
             ffmpeg_path: "C:\\tools\\enc.exe".into(),
@@ -1955,6 +1988,7 @@ mod tests {
             accelerator_halo: 16,
             accelerator_budget_ms: 16.667,
             denoise_grain_mode: "off".into(),
+            upscale_mode: "auto".into(),
             invalid_policy_rows: Vec::new(),
             data_dir: "C:\\gui_data".into(),
             ffmpeg_path: "C:\\gui\\enc.exe".into(),

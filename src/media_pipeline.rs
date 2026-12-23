@@ -1142,10 +1142,11 @@ fn encode_program_stream(
     let mut pictures_written = 0u64;
 
     if let Some(pool) = neural_pool {
-        // Heterogeneous 3-stage ordered pipeline:
-        // Stage 1 (producer + calling thread): MPEG-2 decode + deinterlace + cleanup + YUV->RGB + zero-loss duplicate detection.
-        // Stage 2 (N accelerator workers): concurrent fused SR across all verified accelerators (e.g. Hexagon NPU + Adreno GPU, or multi-GPU RTX 3090/4090/5090).
-        // Stage 3 (encoder thread): exact-order BTreeMap reassembly + temporal stabilization + BT.709 YUV + post-SR CAS + pad + parallel CABAC H.264 + MP4 muxing.
+        // Heterogeneous 3-stage ordered pipeline (supporting both every-frame
+        // Deep Neural AI and DLSS/BasicVSR-style Temporal Neural VSR):
+        // Stage 1 (producer + calling thread): MPEG-2 decode + deinterlace + cleanup + YUV->RGB + duplicate skip + optional optical-flow anchor planning.
+        // Stage 2 (N accelerator workers): concurrent fused SR across all verified accelerators with zero-loss active letterbox crop.
+        // Stage 3 (encoder thread): exact-order BTreeMap reassembly + neural detail propagation / NPU raw finish + temporal stabilization + BT.709 YUV + post-SR CAS + pad + parallel CABAC H.264 + MP4 muxing.
         struct SrTask {
             seq: u64,
             rgb: Vec<u8>,
@@ -1153,10 +1154,20 @@ fn encode_program_stream(
             sh: usize,
             pts_us: u64,
             keyframe: bool,
+            keep_sd: bool,
         }
         enum PendingVideo {
             Frame {
                 output: crate::upscale_rust::WorkerFrameOutput,
+                sd_rgb: Option<(Vec<u8>, usize, usize)>,
+                pts_us: u64,
+                keyframe: bool,
+            },
+            Propagate {
+                cur_rgb: Vec<u8>,
+                sw: usize,
+                sh: usize,
+                flow: crate::temporal_vsr::FlowField,
                 pts_us: u64,
                 keyframe: bool,
             },
@@ -1187,12 +1198,17 @@ fn encode_program_stream(
             Some((pw, ph)) if pad_bars => (pw, ph),
             _ => (sw_target, sh_target),
         };
-        let queue_limit = (pool.worker_count() * 2).max(4);
+        let temporal_span = pool.temporal_vsr_span;
+        let in_flight_limit = temporal_span.map_or((pool.worker_count() * 2).max(4), |s| s + 8);
         let work_queue = std::sync::Mutex::new((std::collections::VecDeque::<SrTask>::new(), false));
         let not_empty = std::sync::Condvar::new();
-        let not_full = std::sync::Condvar::new();
+        let in_flight = std::sync::Mutex::new(0usize);
+        let in_flight_cv = std::sync::Condvar::new();
         let abort = std::sync::atomic::AtomicBool::new(false);
-        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<CompletedItem>(queue_limit + 4);
+        // Unbounded completion channel paired with `in_flight_limit` makes
+        // Stage 1 -> Stage 2 -> Stage 3 mathematically deadlock-free while
+        // keeping memory strictly bounded to `in_flight_limit` frames.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<CompletedItem>();
         let cleanup_cfg = request.cleanup;
         let mut effective_cleanup = cleanup_cfg;
         effective_cleanup.sharpen = 0.0;
@@ -1205,12 +1221,13 @@ fn encode_program_stream(
             let audio_pending_ref = &mut audio_pending;
             let topo_ref = &topology;
             let abort_ref = &abort;
+            let in_flight_ref = &in_flight;
+            let in_flight_cv_ref = &in_flight_cv;
 
             let mut worker_handles = Vec::with_capacity(pool.worker_count());
             for &(backend, ref device_id) in &pool.workers {
                 let q_ref = &work_queue;
                 let ne_ref = &not_empty;
-                let nf_ref = &not_full;
                 let tx = done_tx.clone();
                 let dev = device_id.clone();
                 worker_handles.push(scope.spawn(move || {
@@ -1219,17 +1236,17 @@ fn encode_program_stream(
                     loop {
                         let task = {
                             let mut guard = q_ref.lock().unwrap();
-                            while guard.0.is_empty() && !guard.1 && !abort_ref.load(std::sync::atomic::Ordering::Acquire) {
+                            while guard.0.is_empty()
+                                && !guard.1
+                                && !abort_ref.load(std::sync::atomic::Ordering::Acquire)
+                            {
                                 guard = ne_ref.wait(guard).unwrap();
                             }
                             if abort_ref.load(std::sync::atomic::Ordering::Acquire) {
                                 break;
                             }
                             match guard.0.pop_front() {
-                                Some(t) => {
-                                    nf_ref.notify_one();
-                                    t
-                                }
+                                Some(t) => t,
                                 None => break,
                             }
                         };
@@ -1243,11 +1260,13 @@ fn encode_program_stream(
                             dev.as_deref(),
                         ) {
                             Ok(output) => {
+                                let sd_rgb = task.keep_sd.then_some((task.rgb, task.sw, task.sh));
                                 if tx
                                     .send(CompletedItem::Video {
                                         seq: task.seq,
                                         item: PendingVideo::Frame {
                                             output,
+                                            sd_rgb,
                                             pts_us: task.pts_us,
                                             keyframe: task.keyframe,
                                         },
@@ -1274,22 +1293,23 @@ fn encode_program_stream(
             let encoder_handle = scope.spawn(move || -> R<()> {
                 let mut temporal = pool.new_temporal();
                 let mut last_raw_rgb: Vec<u8> = Vec::new();
+                let mut anchor_detail: Vec<i16> = Vec::new();
                 let mut pending_video = std::collections::BTreeMap::<u64, PendingVideo>::new();
                 let mut pending_audio = std::collections::BTreeMap::<u64, Vec<Vec<u8>>>::new();
                 let mut next_seq = 0u64;
 
                 let flush_audio_up_to = |limit_seq: u64,
-                                             pending_audio: &mut std::collections::BTreeMap<u64, Vec<Vec<u8>>>,
-                                             writer_ref: &mut Mp4Writer,
-                                             mp2_ref: &mut Option<(
-                                                 mp2::Mp2Decoder,
-                                                 aac::AacPcmStream,
-                                                 u32,
-                                                 usize,
-                                                 Vec<f32>,
-                                             )>,
-                                             audio_file_ref: &mut Option<std::fs::File>,
-                                             audio_pending_ref: &mut Vec<u8>|
+                                         pending_audio: &mut std::collections::BTreeMap<u64, Vec<Vec<u8>>>,
+                                         writer_ref: &mut Mp4Writer,
+                                         mp2_ref: &mut Option<(
+                                             mp2::Mp2Decoder,
+                                             aac::AacPcmStream,
+                                             u32,
+                                             usize,
+                                             Vec<f32>,
+                                         )>,
+                                         audio_file_ref: &mut Option<std::fs::File>,
+                                         audio_pending_ref: &mut Vec<u8>|
                  -> R<()> {
                     let keys: Vec<u64> = pending_audio
                         .range(..=limit_seq)
@@ -1385,7 +1405,11 @@ fn encode_program_stream(
 
                 while let Ok(item) = done_rx.recv() {
                     match item {
-                        CompletedItem::Error(e) => return Err(e),
+                        CompletedItem::Error(e) => {
+                            abort_ref.store(true, std::sync::atomic::Ordering::Release);
+                            in_flight_cv_ref.notify_all();
+                            return Err(e);
+                        }
                         CompletedItem::Audio { seq, data } => {
                             pending_audio.entry(seq).or_default().push(data);
                         }
@@ -1408,19 +1432,61 @@ fn encode_program_stream(
                         let (pts_us, keyframe, raw_rgb) = match vid {
                             PendingVideo::Frame {
                                 output,
+                                sd_rgb,
                                 pts_us,
                                 keyframe,
                             } => {
                                 let raised_rgb =
                                     pool.finalize_worker_frame(output, sw_target, sh_target)?;
+                                if let Some((sd, sw, sh)) = sd_rgb {
+                                    let base = crate::temporal_vsr::resize_rgb24_bicubic(
+                                        &sd, sw, sh, sw_target, sh_target,
+                                    );
+                                    anchor_detail = crate::temporal_vsr::extract_detail_residual(
+                                        &raised_rgb,
+                                        &base,
+                                    );
+                                }
                                 last_raw_rgb.clear();
                                 last_raw_rgb.extend_from_slice(&raised_rgb);
                                 (pts_us, keyframe, raised_rgb)
+                            }
+                            PendingVideo::Propagate {
+                                cur_rgb,
+                                sw,
+                                sh,
+                                flow,
+                                pts_us,
+                                keyframe,
+                            } => {
+                                let mut synth = crate::temporal_vsr::synthesize_propagated_frame(
+                                    &cur_rgb,
+                                    sw,
+                                    sh,
+                                    sw_target,
+                                    sh_target,
+                                    &anchor_detail,
+                                    &flow,
+                                );
+                                crate::denoise_grain::process_rgb24(
+                                    sw_target,
+                                    sh_target,
+                                    &mut synth,
+                                    pool.grain_mode,
+                                )?;
+                                last_raw_rgb.clear();
+                                last_raw_rgb.extend_from_slice(&synth);
+                                (pts_us, keyframe, synth)
                             }
                             PendingVideo::Duplicate { pts_us, keyframe } => {
                                 (pts_us, keyframe, last_raw_rgb.clone())
                             }
                         };
+                        {
+                            let mut n = in_flight_ref.lock().unwrap();
+                            *n = n.saturating_sub(1);
+                            in_flight_cv_ref.notify_one();
+                        }
                         if raw_rgb.len() != sw_target * sh_target * 3 {
                             return Err("The neural engine returned the wrong picture size".into());
                         }
@@ -1459,6 +1525,11 @@ fn encode_program_stream(
 
             let mut prepare_err: Option<String> = None;
             let mut prev_rgb: Vec<u8> = Vec::new();
+            let mut anchor_luma: Vec<u8> = Vec::new();
+            let mut anchor_dims: (usize, usize) = (0, 0);
+            let mut prev_flow: Option<crate::temporal_vsr::FlowField> = None;
+            let mut frames_since_anchor: usize = 0;
+
             while let Ok(item) = source_rx.recv() {
                 if abort.load(std::sync::atomic::Ordering::Acquire) {
                     break;
@@ -1517,6 +1588,19 @@ fn encode_program_stream(
                                 break;
                             }
                         };
+                        // Acquire one in-flight slot so memory stays strictly bounded.
+                        {
+                            let mut n = in_flight.lock().unwrap();
+                            while *n >= in_flight_limit
+                                && !abort.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                n = in_flight_cv.wait(n).unwrap();
+                            }
+                            if abort.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            *n += 1;
+                        }
                         let seq = frame_index;
                         let keyframe = frame_index % 48 == 0;
                         let pts_us = (frame_index * 1_000_000 * u64::from(rate_den))
@@ -1535,24 +1619,75 @@ fn encode_program_stream(
                         } else {
                             prev_rgb.clear();
                             prev_rgb.extend_from_slice(&rgb);
-                            let mut guard = work_queue.lock().unwrap();
-                            while guard.0.len() >= queue_limit
-                                && !abort.load(std::sync::atomic::Ordering::Acquire)
-                            {
-                                guard = not_full.wait(guard).unwrap();
+                            let propagate_flow = if let Some(max_span) = temporal_span {
+                                let cur_y = crate::temporal_vsr::rgb24_to_luma(
+                                    &rgb,
+                                    source_width,
+                                    source_height,
+                                );
+                                if !anchor_luma.is_empty()
+                                    && anchor_dims == (source_width, source_height)
+                                    && frames_since_anchor < max_span
+                                {
+                                    let flow = crate::temporal_vsr::estimate_flow(
+                                        &anchor_luma,
+                                        &cur_y,
+                                        source_width,
+                                        source_height,
+                                        prev_flow.as_ref(),
+                                    );
+                                    if !flow.needs_fresh_anchor() {
+                                        frames_since_anchor += 1;
+                                        prev_flow = Some(flow.clone());
+                                        Some(flow)
+                                    } else {
+                                        anchor_luma = cur_y;
+                                        anchor_dims = (source_width, source_height);
+                                        prev_flow = None;
+                                        frames_since_anchor = 0;
+                                        None
+                                    }
+                                } else {
+                                    anchor_luma = cur_y;
+                                    anchor_dims = (source_width, source_height);
+                                    prev_flow = None;
+                                    frames_since_anchor = 0;
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(flow) = propagate_flow {
+                                if done_tx
+                                    .send(CompletedItem::Video {
+                                        seq,
+                                        item: PendingVideo::Propagate {
+                                            cur_rgb: rgb,
+                                            sw: source_width,
+                                            sh: source_height,
+                                            flow,
+                                            pts_us,
+                                            keyframe,
+                                        },
+                                    })
+                                    .is_err()
+                                {
+                                    abort.store(true, std::sync::atomic::Ordering::Release);
+                                    break;
+                                }
+                            } else {
+                                let mut guard = work_queue.lock().unwrap();
+                                guard.0.push_back(SrTask {
+                                    seq,
+                                    rgb,
+                                    sw: source_width,
+                                    sh: source_height,
+                                    pts_us,
+                                    keyframe,
+                                    keep_sd: temporal_span.is_some(),
+                                });
+                                not_empty.notify_one();
                             }
-                            if abort.load(std::sync::atomic::Ordering::Acquire) {
-                                break;
-                            }
-                            guard.0.push_back(SrTask {
-                                seq,
-                                rgb,
-                                sw: source_width,
-                                sh: source_height,
-                                pts_us,
-                                keyframe,
-                            });
-                            not_empty.notify_one();
                         }
                         frame_index += 1;
                         pictures_written += 1;
@@ -1582,8 +1717,8 @@ fn encode_program_stream(
                 let mut guard = work_queue.lock().unwrap();
                 guard.1 = true;
                 not_empty.notify_all();
-                not_full.notify_all();
             }
+            in_flight_cv.notify_all();
             for handle in worker_handles {
                 let _ = handle.join();
             }
