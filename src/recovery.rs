@@ -584,6 +584,30 @@ impl Job {
         let reason = missing_note(&dir)?;
         self.salvage(tx, &path, &reason, None)
     }
+    fn try_chapter_rescue(
+        &mut self,
+        tx: &Sender<Job>,
+        drive: &Drive,
+        idx: &Value,
+        job: &Path,
+    ) -> Option<R<PathBuf>> {
+        if !job.join("read-failure.txt").is_file() {
+            return None;
+        }
+        match self.continue_movie(tx, drive, idx, job) {
+            Ok(_) => Some(Err(
+                "Incomplete DVD · Recovered with AI gap repair in Videos.".into(),
+            )),
+            Err(e) => {
+                if let Err(stop) = self.check() {
+                    return Some(Err(stop));
+                }
+                crate::reliability::step(self, "chapter_recovery_stopped", &e);
+                None
+            }
+        }
+    }
+
     pub(super) fn queen_recovery(
         &mut self,
         tx: &Sender<Job>,
@@ -614,18 +638,8 @@ impl Job {
         let title = match crate::playback::sector_title(&drive.root, idx, &drive.key) {
             Ok(t) => t,
             Err(_) => {
-                if idx["navigation"] == true && job.join("read-failure.txt").is_file() {
-                    match self.continue_movie(tx, drive, idx, job) {
-                        Ok(_) => {
-                            return Err(
-                                "Incomplete DVD · Later chapters recovered in Videos.".into()
-                            )
-                        }
-                        Err(e) => {
-                            self.check()?;
-                            crate::reliability::step(self, "chapter_recovery_stopped", &e);
-                        }
-                    }
+                if let Some(res) = self.try_chapter_rescue(tx, drive, idx, job) {
+                    return res;
                 }
                 return self.salvage(tx, &fallback, reason, audio);
             }
@@ -635,6 +649,9 @@ impl Job {
         let path = match self.rescue(tx, &title, &drive.key, &dir, Some(drive)) {
             Ok(Some(path)) => path,
             Ok(None) => {
+                if let Some(res) = self.try_chapter_rescue(tx, drive, idx, job) {
+                    return res;
+                }
                 let path = dir
                     .join(fingerprint(&title, &drive.key)?)
                     .join("recording.part");
@@ -642,7 +659,10 @@ impl Job {
                 return self.salvage(tx, &path, &missing, audio);
             }
             Err(e) if e.contains("Protected") && file_count(&fallback) > 0 => {
-                return self.salvage(tx, &fallback, reason, audio)
+                if let Some(res) = self.try_chapter_rescue(tx, drive, idx, job) {
+                    return res;
+                }
+                return self.salvage(tx, &fallback, reason, audio);
             }
             Err(e) => return Err(e),
         };

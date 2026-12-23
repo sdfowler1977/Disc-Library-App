@@ -166,10 +166,33 @@ fn eject_checks_original_volume_and_waits_for_removal(){
     assert_eq!(eject_original(&d,||vec![d.clone()],|_|Err("busy".into()),||{}),"eject_failed");
 }
 fn retry_read(error: &str) -> bool {
-    ["DVD read failed", "DVD reader skipped", "DVD stopped reading",
-     "DVD playback reported a navigation error", "DVD playback did not reach every chapter",
-     "DVD reader did not confirm", "Incomplete feature ", "Damaged DVD picture or sound"]
-        .iter().any(|prefix| error.starts_with(prefix))
+    [
+        "DVD read failed",
+        "DVD read stalled",
+        "Too many consecutive unreadable DVD sectors",
+        "DVD reader skipped",
+        "DVD stopped reading",
+        "DVD playback reported a navigation error",
+        "DVD playback did not reach every chapter",
+        "DVD reader did not confirm",
+        "Incomplete feature ",
+        "Damaged DVD picture or sound",
+    ]
+    .iter()
+    .any(|prefix| error.starts_with(prefix))
+}
+
+#[cfg(test)]
+#[test]
+fn retry_read_triggers_auto_recovery_for_stalls_and_bad_sectors() {
+    assert!(retry_read(
+        "DVD read stalled for 180s at 52.4% with no data (disc may be scratched)"
+    ));
+    assert!(retry_read(
+        "Too many consecutive unreadable DVD sectors (264) at sector 1022961"
+    ));
+    assert!(retry_read("DVD read failed"));
+    assert!(!retry_read("Cancelled by user"));
 }
 
 impl Job {

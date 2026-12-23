@@ -671,6 +671,181 @@ pub fn generate_ac3_stream(frame_count: usize, role: Ac3Role) -> Vec<u8> {
     out
 }
 
+/// Build a single compliant, CRC-verified silent AC-3 syncframe with exact
+/// A/52 parameters `(fscod, frmsizecod, acmod, has_lfe)`.
+///
+/// Using `csnroffst = 0, fsnroffst = 0` sets `snroffset = -960`, allocating
+/// zero mantissa bits across every bin while keeping `dithflag = 0` so the
+/// decoded PCM is exact silence across all channels and fits cleanly inside
+/// every AC-3 bitrate frame size.
+fn build_silent_frame_raw(fscod: u8, frmsizecod: u8, acmod: u8, has_lfe: bool) -> Option<Vec<u8>> {
+    let rate = *[48_000u32, 44_100, 32_000].get(usize::from(fscod))?;
+    let kbps = *AC3_BIT_RATES.get(usize::from(frmsizecod / 2))?;
+    let words = kbps * 96_000 / rate + u32::from(rate == 44_100 && frmsizecod & 1 != 0);
+    let frame_bytes = words as usize * 2;
+    let count = *AC3_CHANNELS.get(usize::from(acmod))? as usize;
+    let total_channels = count + usize::from(has_lfe);
+    if frame_bytes < 128 {
+        return None;
+    }
+
+    let mut bw = BitWriter::new();
+    // syncinfo
+    bw.put(0x0B77, 16);
+    bw.put(0, 16); // crc1 placeholder
+    bw.put(u32::from(fscod), 2);
+    bw.put(u32::from(frmsizecod), 6);
+    // bsi
+    bw.put(8, 5); // bsid = 8 (legacy AC-3)
+    bw.put(0, 3); // bsmod = 0 (complete main)
+    bw.put(u32::from(acmod), 3);
+    if acmod & 1 != 0 && acmod != 1 {
+        bw.put(0, 2); // cmixlev
+    }
+    if acmod & 4 != 0 {
+        bw.put(0, 2); // surmixlev
+    }
+    if acmod == 2 {
+        bw.put(0, 2); // dsurmod
+    }
+    bw.put(u32::from(has_lfe), 1); // lfeon
+    for _ in 0..if acmod == 0 { 2 } else { 1 } {
+        bw.put(31, 5); // dialnorm
+        bw.put(0, 1); // compre
+        bw.put(0, 1); // langcode
+        bw.put(0, 1); // audprodie
+    }
+    bw.put(0, 1); // copyrightb
+    bw.put(1, 1); // origbs
+    bw.put(0, 1); // timecod1e
+    bw.put(0, 1); // timecod2e
+    bw.put(0, 1); // addbsie
+
+    // Zero-delta D45/D15 exponent group (all 3 deltas == 0 -> code 62).
+    let flat_group = d15_code([0, 0, 0]);
+    for blk in 0..6 {
+        for _ in 0..count {
+            bw.put(0, 1); // blksw = long block
+        }
+        for _ in 0..count {
+            bw.put(0, 1); // dithflag = 0 (exact silence, no dither)
+        }
+        bw.put(0, 1); // dynrnge
+        if acmod == 0 {
+            bw.put(0, 1); // dynrng2e
+        }
+        if blk == 0 {
+            bw.put(1, 1); // cplstre
+            bw.put(0, 1); // cplinu = 0
+        } else {
+            bw.put(0, 1); // reuse coupling strategy
+        }
+        if acmod == 2 {
+            if blk == 0 {
+                bw.put(1, 1); // rematstr
+                bw.put(0, 4); // rematflg[4]
+            } else {
+                bw.put(0, 1);
+            }
+        }
+        // Exponent strategies: D45 (3) on block 0 for full-bandwidth channels, reuse (0) after.
+        for _ in 0..count {
+            bw.put(if blk == 0 { 3 } else { 0 }, 2);
+        }
+        if has_lfe {
+            bw.put(if blk == 0 { 1 } else { 0 }, 1);
+        }
+        if blk == 0 {
+            // chbwcod = 0 => end_mant = 73 bins (smallest valid bandwidth).
+            for _ in 0..count {
+                bw.put(0, 6);
+            }
+            // D45 exponents: 1 absolute exp (24, minimum energy) + ceil(72 / 12) = 6 flat groups.
+            for _ in 0..count {
+                bw.put(24, 4);
+                for _ in 0..6 {
+                    bw.put(flat_group, 7);
+                }
+                bw.put(0, 2); // gainrng
+            }
+            if has_lfe {
+                // LFE has 7 bins (1 absolute + 2 D15 groups of 3).
+                bw.put(24, 4);
+                for _ in 0..2 {
+                    bw.put(flat_group, 7);
+                }
+            }
+            // Bit allocation parameters & zero-allocation SNR offsets.
+            bw.put(1, 1); // baie
+            bw.put(SDYCOD, 2);
+            bw.put(FDYCOD, 2);
+            bw.put(SGAINCOD, 2);
+            bw.put(DBPBCOD, 2);
+            bw.put(FLOORCOD, 3);
+            bw.put(1, 1); // snroffste
+            bw.put(0, 6); // csnroffst = 0 => snroffset = -960 (0 mantissa bits)
+            for _ in 0..total_channels {
+                bw.put(0, 4); // fsnroffst = 0
+                bw.put(0, 3); // fgaincod = 0
+            }
+        } else {
+            bw.put(0, 1); // baie = reuse
+            bw.put(0, 1); // snroffste = reuse
+        }
+        bw.put(0, 1); // deltbaie
+        bw.put(0, 1); // skiple
+    }
+    bw.put(0, 1); // auxdatae
+
+    let mut frame = bw.finish();
+    if frame.len() + 2 > frame_bytes {
+        return None;
+    }
+    frame.resize(frame_bytes, 0);
+    let five_eighths = crc_boundary(frame_bytes);
+    let c1 = solve_crc_prefix(&frame[4..five_eighths]);
+    frame[2] = c1[0];
+    frame[3] = c1[1];
+    let c2 = crc16(&frame[2..frame_bytes - 2]);
+    frame[frame_bytes - 2] = (c2 >> 8) as u8;
+    frame[frame_bytes - 1] = (c2 & 0xFF) as u8;
+    Some(frame)
+}
+
+/// Build a silent AC-3 syncframe matching the exact rate, channel layout, LFE
+/// flag, and bitrate of an existing AC-3 syncframe from the source track.
+pub fn build_silent_frame_like(template: &[u8]) -> Option<Vec<u8>> {
+    let info = parse_frame_header(template)?;
+    let fscod = template[4] >> 6;
+    let frmsizecod = template[4] & 0x3f;
+    let acmod = template[6] >> 5;
+    build_silent_frame_raw(fscod, frmsizecod, acmod, info.has_lfe)
+}
+
+/// Build a silent AC-3 syncframe for explicit `(sample_rate, channels, bit_rate_kbps)`.
+pub fn build_silent_frame(sample_rate: u32, channels: u16, bit_rate_kbps: u32) -> Option<Vec<u8>> {
+    let fscod = match sample_rate {
+        48_000 => 0u8,
+        44_100 => 1u8,
+        32_000 => 2u8,
+        _ => return None,
+    };
+    let (acmod, has_lfe) = match channels {
+        1 => (1u8, false),
+        2 => (2u8, false),
+        3 => (3u8, false),
+        4 => (6u8, false),
+        5 => (7u8, false),
+        6 => (7u8, true),
+        _ => (2u8, false),
+    };
+    let idx = AC3_BIT_RATES
+        .iter()
+        .position(|&r| r == bit_rate_kbps)
+        .unwrap_or(if channels >= 6 { 15 } else { 10 }); // 448 kbps for 5.1, 192 kbps for stereo
+    build_silent_frame_raw(fscod, (idx * 2) as u8, acmod, has_lfe)
+}
+
 /// Test helper: retag a generated syncframe header as a different layout and
 /// refresh its check words so header probes can exercise multi-channel tracks.
 #[cfg(test)]
@@ -1808,5 +1983,41 @@ mod tests {
         }
         assert!(!tail_silent(&moving, 0.7));
         assert!(!tail_silent(&[], 0.7));
+    }
+
+    #[test]
+    fn silent_frames_validate_and_decode_to_exact_silence_across_layouts() {
+        for (rate, channels, kbps) in [
+            (48_000u32, 1u16, 96u32),
+            (48_000, 2, 192),
+            (48_000, 6, 384),
+            (48_000, 6, 448),
+            (44_100, 2, 192),
+            (32_000, 2, 128),
+        ] {
+            let frame = build_silent_frame(rate, channels, kbps)
+                .unwrap_or_else(|| panic!("build silent AC-3 failed for {rate}/{channels}/{kbps}"));
+            let check = validate_stream(&frame).expect("CRC & header validate");
+            assert_eq!(check.crc_errors, 0);
+            assert_eq!(check.frames, 1);
+            assert_eq!(check.sample_rate, rate);
+            assert_eq!(check.channels, channels);
+            assert_eq!(check.bit_rate_kbps, kbps);
+            let pcm = decode_pcm(&frame).expect("decode silent AC-3");
+            assert_eq!(pcm.sample_rate, rate);
+            assert_eq!(pcm.channels, usize::from(channels));
+            assert!(
+                pcm.planes.iter().all(|p| p.len() == 1536 && p.iter().all(|&s| s == 0)),
+                "expected exact silence for {rate}/{channels}/{kbps}"
+            );
+        }
+        // Match the 5.1 surround TONE fixture header directly.
+        let like_tone = build_silent_frame_like(&TONE).expect("silent frame matching TONE");
+        assert_eq!(like_tone.len(), TONE.len());
+        let check = validate_stream(&like_tone).expect("validate silent TONE");
+        assert_eq!(check.crc_errors, 0);
+        assert_eq!(check.channels, 6);
+        let pcm = decode_pcm(&like_tone).expect("decode silent TONE");
+        assert!(pcm.planes.iter().all(|p| p.iter().all(|&s| s == 0)));
     }
 }
