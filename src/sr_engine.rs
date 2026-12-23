@@ -2191,6 +2191,9 @@ const MOVING_LEVELS: f32 = 32.0;
 pub struct TemporalAccumulator {
     /// The low-frequency band carried forward, one plane per channel.
     band: Vec<u8>,
+    /// Reusable scratch buffer for the current frame's low-frequency band so
+    /// frames pay zero multi-megabyte allocator traffic.
+    scratch: Vec<u8>,
     /// The width of the carried band.
     w: usize,
     /// The height of the carried band.
@@ -2205,6 +2208,7 @@ impl TemporalAccumulator {
     pub fn new(strength: f32) -> Self {
         Self {
             band: Vec::new(),
+            scratch: Vec::new(),
             w: 0,
             h: 0,
             strength: strength.clamp(0.0, 1.0),
@@ -2219,43 +2223,80 @@ impl TemporalAccumulator {
         if w == 0 || h == 0 || frame.len() != w * h * 3 {
             return frame.to_vec();
         }
-        if self.w != w || self.h != h || self.band.len() != w * h * 3 {
+        let needed = w * h * 3;
+        if self.w != w || self.h != h || self.band.len() != needed {
             self.w = w;
             self.h = h;
-            self.band = low_band(frame, w, h);
+            low_band_into(frame, w, h, &mut self.band);
             return frame.to_vec();
         }
-        let current = low_band(frame, w, h);
-        let weights = motion_weights(&current, &self.band, w, h, self.strength);
+        low_band_into(frame, w, h, &mut self.scratch);
+        let current = &self.scratch;
         let blocks_x = w.div_ceil(MOTION_BLOCK);
         let blocks_y = h.div_ceil(MOTION_BLOCK);
-        let mut out = vec![0u8; frame.len()];
-        let mut carried = vec![0u8; frame.len()];
+        let mut out = vec![0u8; needed];
         let plane = w * h;
-        if blocks_y >= 4 {
-            let out_ptr = crate::media_pipeline::compute::SyncPtr(out.as_mut_ptr());
-            let carried_ptr = crate::media_pipeline::compute::SyncPtr(carried.as_mut_ptr());
-            let band_ref = &self.band;
-            crate::media_pipeline::compute::parallel_for(blocks_y, |by| {
-                let y0 = by * MOTION_BLOCK;
-                let y1 = (y0 + MOTION_BLOCK).min(h);
-                for bx in 0..blocks_x {
-                    let alpha = weights[by * blocks_x + bx];
-                    let x0 = bx * MOTION_BLOCK;
-                    let x1 = (x0 + MOTION_BLOCK).min(w);
+        let span = (MOVING_LEVELS - STILL_LEVELS).max(1.0);
+        let strength = self.strength;
+        let band_ptr = crate::media_pipeline::compute::SyncPtr(self.band.as_mut_ptr());
+        let out_ptr = crate::media_pipeline::compute::SyncPtr(out.as_mut_ptr());
+        let run_block_row = |by: usize| {
+            let y0 = by * MOTION_BLOCK;
+            let y1 = (y0 + MOTION_BLOCK).min(h);
+            for bx in 0..blocks_x {
+                let x0 = bx * MOTION_BLOCK;
+                let x1 = (x0 + MOTION_BLOCK).min(w);
+                let mut motion = 0.0f32;
+                for y in y0..y1 {
+                    let row = y * w;
+                    for x in x0..x1 {
+                        let p = row + x;
+                        // SAFETY: block rows `by` cover disjoint y ranges [y0..y1).
+                        let (br, bg, bb) = unsafe {
+                            (
+                                *band_ptr.offset(p),
+                                *band_ptr.offset(plane + p),
+                                *band_ptr.offset(2 * plane + p),
+                            )
+                        };
+                        let now = luma(current[p], current[plane + p], current[2 * plane + p]);
+                        let before = luma(br, bg, bb);
+                        motion = motion.max((now - before).abs());
+                    }
+                }
+                let factor = ((motion - STILL_LEVELS) / span).clamp(0.0, 1.0);
+                let alpha = strength * (1.0 - factor);
+                if alpha <= 0.0 {
                     for y in y0..y1 {
+                        let row = y * w;
                         for x in x0..x1 {
-                            let p = y * w + x;
+                            let p = row + x;
+                            // SAFETY: block rows `by` cover disjoint y ranges [y0..y1).
+                            unsafe {
+                                *band_ptr.offset(p) = current[p];
+                                *band_ptr.offset(plane + p) = current[plane + p];
+                                *band_ptr.offset(2 * plane + p) = current[2 * plane + p];
+                                *out_ptr.offset(p * 3) = frame[p * 3];
+                                *out_ptr.offset(p * 3 + 1) = frame[p * 3 + 1];
+                                *out_ptr.offset(p * 3 + 2) = frame[p * 3 + 2];
+                            }
+                        }
+                    }
+                } else {
+                    for y in y0..y1 {
+                        let row = y * w;
+                        for x in x0..x1 {
+                            let p = row + x;
                             for ch in 0..3 {
                                 let index = ch * plane + p;
                                 let now = current[index] as f32;
-                                let before = band_ref[index] as f32;
+                                // SAFETY: block rows `by` cover disjoint y ranges [y0..y1).
+                                let before = unsafe { *band_ptr.offset(index) } as f32;
                                 let level =
                                     (now + alpha * (before - now)).round().clamp(0.0, 255.0);
                                 let value = frame[p * 3 + ch] as f32 + (level - now);
-                                // SAFETY: block rows `by` cover disjoint y ranges [y0..y1).
                                 unsafe {
-                                    *carried_ptr.offset(index) = level as u8;
+                                    *band_ptr.offset(index) = level as u8;
                                     *out_ptr.offset(p * 3 + ch) =
                                         value.round().clamp(0.0, 255.0) as u8;
                                 }
@@ -2263,44 +2304,27 @@ impl TemporalAccumulator {
                         }
                     }
                 }
-            });
+            }
+        };
+        if blocks_y >= 2 {
+            crate::media_pipeline::compute::parallel_for(blocks_y, run_block_row);
         } else {
             for by in 0..blocks_y {
-                for bx in 0..blocks_x {
-                    let alpha = weights[by * blocks_x + bx];
-                    let y0 = by * MOTION_BLOCK;
-                    let y1 = (y0 + MOTION_BLOCK).min(h);
-                    let x0 = bx * MOTION_BLOCK;
-                    let x1 = (x0 + MOTION_BLOCK).min(w);
-                    for y in y0..y1 {
-                        for x in x0..x1 {
-                            let p = y * w + x;
-                            for ch in 0..3 {
-                                let index = ch * plane + p;
-                                let now = current[index] as f32;
-                                let before = self.band[index] as f32;
-                                let level =
-                                    (now + alpha * (before - now)).round().clamp(0.0, 255.0);
-                                carried[index] = level as u8;
-                                let value = frame[p * 3 + ch] as f32 + (level - now);
-                                out[p * 3 + ch] = value.round().clamp(0.0, 255.0) as u8;
-                            }
-                        }
-                    }
-                }
+                run_block_row(by);
             }
         }
-        self.band = carried;
         out
     }
 }
 
-/// The low-frequency band of a frame: the per-channel binomial blur, one
-/// plane per channel. The rows are walked in bands so the working set stays
-/// small whatever the frame size is.
-fn low_band(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
+/// The low-frequency band of a frame: the per-channel exact integer binomial
+/// blur `[1,2,1] x [1,2,1] / 16`, written into a reusable planar buffer.
+fn low_band_into(frame: &[u8], w: usize, h: usize, out: &mut Vec<u8>) {
     let plane = w * h;
-    let mut out = vec![0u8; 3 * plane];
+    let total = 3 * plane;
+    if out.len() != total {
+        out.resize(total, 0);
+    }
     const BAND: usize = 32;
     let bands = h.div_ceil(BAND);
     let out_ptr = crate::media_pipeline::compute::SyncPtr(out.as_mut_ptr());
@@ -2310,31 +2334,38 @@ fn low_band(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
         let ha0 = y0.saturating_sub(1);
         let ha1 = (y1 + 1).min(h);
         let rows = ha1 - ha0;
-        let mut tmp = vec![0.0f32; rows * w];
+        let mut tmp = vec![0u16; rows * w];
         for ch in 0..3 {
             for y in ha0..ha1 {
                 let base = y * w;
                 let dst_row = &mut tmp[(y - ha0) * w..(y - ha0 + 1) * w];
-                for x in 0..w {
-                    let left = x.saturating_sub(1);
-                    let right = (x + 1).min(w - 1);
-                    dst_row[x] = (frame[(base + left) * 3 + ch] as f32
-                        + 2.0 * frame[(base + x) * 3 + ch] as f32
-                        + frame[(base + right) * 3 + ch] as f32)
-                        * 0.25;
+                if w == 1 {
+                    dst_row[0] = (frame[base * 3 + ch] as u16) * 4;
+                } else {
+                    dst_row[0] = (frame[base * 3 + ch] as u16) * 3
+                        + frame[(base + 1) * 3 + ch] as u16;
+                    for x in 1..w - 1 {
+                        dst_row[x] = frame[(base + x - 1) * 3 + ch] as u16
+                            + (frame[(base + x) * 3 + ch] as u16) * 2
+                            + frame[(base + x + 1) * 3 + ch] as u16;
+                    }
+                    dst_row[w - 1] = frame[(base + w - 2) * 3 + ch] as u16
+                        + (frame[(base + w - 1) * 3 + ch] as u16) * 3;
                 }
             }
             for y in y0..y1 {
                 let r = y - ha0;
-                let above = r.saturating_sub(1);
-                let below = (r + 1).min(rows - 1);
+                let above = r.saturating_sub(1) * w;
+                let mid = r * w;
+                let below = (r + 1).min(rows - 1) * w;
                 let out_row = ch * plane + y * w;
                 for x in 0..w {
-                    let blurred = (tmp[above * w + x] + 2.0 * tmp[r * w + x] + tmp[below * w + x])
-                        * 0.25;
+                    let sum = tmp[above + x] as u32
+                        + (tmp[mid + x] as u32) * 2
+                        + tmp[below + x] as u32;
                     // SAFETY: band `b` writes disjoint rows [y0..y1).
                     unsafe {
-                        *out_ptr.offset(out_row + x) = blurred.round().clamp(0.0, 255.0) as u8;
+                        *out_ptr.offset(out_row + x) = ((sum + 8) >> 4) as u8;
                     }
                 }
             }
@@ -2347,49 +2378,12 @@ fn low_band(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
             run_band(b);
         }
     }
-    out
 }
 
 /// The luma of a pixel, in levels.
+#[inline]
 fn luma(red: u8, green: u8, blue: u8) -> f32 {
     0.299 * red as f32 + 0.587 * green as f32 + 0.114 * blue as f32
-}
-
-/// The weight the carried band holds in every block: a block that does not
-/// move trusts the band, a block that moves falls back to the frame.
-fn motion_weights(current: &[u8], carried: &[u8], w: usize, h: usize, strength: f32) -> Vec<f32> {
-    let plane = w * h;
-    let blocks_x = w.div_ceil(MOTION_BLOCK);
-    let mut weights = vec![strength; blocks_x * h.div_ceil(MOTION_BLOCK)];
-    let span = (MOVING_LEVELS - STILL_LEVELS).max(1.0);
-    for by in 0..h.div_ceil(MOTION_BLOCK) {
-        for bx in 0..blocks_x {
-            let x0 = bx * MOTION_BLOCK;
-            let x1 = (x0 + MOTION_BLOCK).min(w);
-            let y0 = by * MOTION_BLOCK;
-            let y1 = (y0 + MOTION_BLOCK).min(h);
-            let mut motion = 0.0f32;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let p = y * w + x;
-                    let now = luma(
-                        current[p],
-                        current[plane + p],
-                        current[2 * plane + p],
-                    );
-                    let before = luma(
-                        carried[p],
-                        carried[plane + p],
-                        carried[2 * plane + p],
-                    );
-                    motion = motion.max((now - before).abs());
-                }
-            }
-            let factor = ((motion - STILL_LEVELS) / span).clamp(0.0, 1.0);
-            weights[by * blocks_x + bx] = strength * (1.0 - factor);
-        }
-    }
-    weights
 }
 
 // ---------------------------------------------------------------------------

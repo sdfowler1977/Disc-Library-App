@@ -1491,7 +1491,12 @@ fn encode_program_stream(
                             return Err("The neural engine returned the wrong picture size".into());
                         }
                         let mut stabilised = temporal.accumulate(&raw_rgb, sw_target, sh_target);
-                        pool.post_sharpen(&mut stabilised, sw_target, sh_target)?;
+                        // When post-SR Contrast-Adaptive Sharpening (`cas_luma`) is active,
+                        // skip the redundant binomial unsharp mask to avoid double-sharpening
+                        // edge halos and save an extra full-frame RGB pass.
+                        if cleanup_cfg.sharpen <= 0.0 {
+                            pool.post_sharpen(&mut stabilised, sw_target, sh_target)?;
+                        }
                         let (mut ny, ncb, ncr) = if final_h >= 720 {
                             color::rgb24_to_yuv420p_bt709(&stabilised, sw_target, sh_target)?
                         } else {

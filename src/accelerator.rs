@@ -375,6 +375,14 @@ pub fn devices() -> Vec<Value> {
     inventory(Some(&c), Some(signal_report()))
 }
 
+/// Non-blocking cached accelerator inventory for UI paint and click paths.
+/// Never initiates a hardware probe or blocks on `Local\DiscLibraryHexagonHtpMutex`
+/// while an active background render holds the NPU session.
+pub fn cached_devices() -> Vec<Value> {
+    let c = cached_compute_report();
+    inventory(c.as_ref(), SIGNAL.get())
+}
+
 fn inventory(
     compute: Option<&disc_os_ffi::compute::Report>,
     signal: Option<&disc_os_ffi::signal::Report>,

@@ -1932,6 +1932,10 @@ mod ui_tests {
             "grain:remove",
             "grain:preserve",
             "grain:synthesize",
+            "upscale_mode:auto",
+            "upscale_mode:fast",
+            "upscale_mode:temporal_ai",
+            "upscale_mode:deep_ai",
             "tile:less",
             "tile:more",
             "halo:less",
@@ -1961,6 +1965,38 @@ mod ui_tests {
                 "Main page still hosts the Live Config control {k}"
             );
         }
+    }
+
+    #[test]
+    fn settings_page_opens_and_draws_without_blocking_probes() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("settings-nonblocking");
+        let mut a = App::new(start(true));
+        a.action("settings_page").unwrap();
+        assert!(a.page == Page::Settings);
+        // Simulate an active DVD render so Settings must never block or spawn a
+        // contending HTP probe on paint or click.
+        let mut active_job = Job::new(PathBuf::from("Y:\\"), None);
+        active_job.phase = "Converting".into();
+        a.jobs.push(active_job);
+        let t0 = Instant::now();
+        for (w, h) in [(900, 650), (1200, 750), (1600, 1000)] {
+            let mut c = Canvas::new(w, h);
+            a.draw(&mut c);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "Settings draw blocked UI thread: {:?}",
+            t0.elapsed()
+        );
+        // Unlock job and test AI enhancement tier buttons round-trip cleanly.
+        a.jobs.clear();
+        for mode in ["fast", "temporal_ai", "deep_ai", "auto"] {
+            a.action(&format!("upscale_mode:{mode}")).unwrap();
+            assert_eq!(a.edit.extra.upscale_mode, mode);
+        }
+        let mut c = Canvas::new(1200, 750);
+        a.draw(&mut c);
     }
 
     #[test]

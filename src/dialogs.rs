@@ -1471,7 +1471,8 @@ impl App {
             return Err(format!("Invalid saved {key} value {value:?}. Enter a replacement in Settings."));
         }
         if !(matches!(accelerator.accelerator.as_str(), "auto" | "npu" | "gpu" | "cpu" | "dsp")
-            || crate::accelerator::devices().iter().any(|device| device["id"] == accelerator.accelerator && device["available"] == true))
+            || accelerator.accelerator == self.cfg.extra.accelerator
+            || crate::accelerator::cached_devices().iter().any(|device| device["id"] == accelerator.accelerator && device["available"] == true))
             || accelerator.accelerator_tile == 0
             || !accelerator.accelerator_budget_ms.is_finite()
             || accelerator.accelerator_budget_ms <= 0.0 {
