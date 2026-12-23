@@ -251,9 +251,10 @@ fn validated_segment(
         let (a, b) = span(&path, pal).ok()?;
         (a.checked_sub(origin)?, b.checked_sub(origin)?)
     };
+    let limit_tol = (limit / 500).max(3000);
     if start <= end
         || start.abs_diff(target) > 15000
-        || stop > limit + 3000
+        || stop > limit + limit_tol
         || stop <= start + 1500
     {
         return None;
@@ -740,8 +741,9 @@ impl Job {
             }
         };
         let audio = crate::playback::reader_audio(idx).ok_or("Missing audio")? & 255;
+        let limit_tol = (limit / 500).max(3000);
         for p in parts.iter() {
-            if p.start < pos || p.end <= p.start || p.end > limit + 3000 {
+            if p.start < pos || p.end <= p.start || p.end > limit + limit_tol {
                 return Err("Overlapping DVD clocks".into());
             }
             source_total += p.end - p.start;
@@ -888,6 +890,7 @@ impl Job {
         // sections so playback stays smooth and runtime/sync are preserved.
         let mut concat_paths: Vec<std::path::PathBuf> = Vec::new();
         let mut bridge_files: Vec<std::path::PathBuf> = Vec::new();
+        let mut bridged_before: Vec<Option<u64>> = vec![None; parts.len()];
         let mut total = 0u64;
         let mut repaired_gaps = 0usize;
         let mut prev_end = 0u64;
@@ -934,6 +937,7 @@ impl Job {
                             if let Some(rep) = rendered {
                                 add_gap(prev_end, p.start, total, Some(&rep), &mut report, &mut gaps);
                                 total += rep.duration_ms;
+                                bridged_before[i] = Some(rep.duration_ms);
                                 concat_paths.push(bridge_path.clone());
                                 bridge_files.push(bridge_path);
                                 repaired_gaps += 1;
@@ -962,6 +966,55 @@ impl Job {
         }
         if prev_end + 3000 < limit {
             add_gap(prev_end, limit, total, None, &mut report, &mut gaps);
+        }
+
+        // Preserve selectable alternate DVD audio tracks (e.g. Spanish 2.0,
+        // English commentary) across every recovered section, matching any
+        // AI gap bridge with silent AC-3 frames so all soundtracks stay in sync.
+        let primary_lang = idx["language"]
+            .as_str()
+            .and_then(crate::dvd_subtitles::normalize_iso639_2)
+            .unwrap_or(*b"und");
+        let mut alt_audio_files: Vec<(PathBuf, [u8; 3], String)> = Vec::new();
+        if idx["multi_audio"] == true {
+            for (stream_id, lang, label) in crate::playback::alternate_tracks(idx) {
+                let mut combined = Vec::<u8>::new();
+                let mut template_frame: Option<Vec<u8>> = None;
+                for (i, p) in parts.iter().enumerate() {
+                    if let Some(gap_ms) = bridged_before[i] {
+                        if let Some(ref tmpl) = template_frame {
+                            if let Some(silent) =
+                                crate::media_pipeline::ac3::build_silent_frame_like(tmpl)
+                            {
+                                let n_frames = ((gap_ms + 16) / 32).max(1) as usize;
+                                for _ in 0..n_frames {
+                                    combined.extend_from_slice(&silent);
+                                }
+                            }
+                        }
+                    }
+                    let mpg = p.dir.join("feature.mpg");
+                    if let Ok(bytes) =
+                        crate::media_pipeline::ps::extract_audio_stream(&mpg, stream_id as u8)
+                    {
+                        if !bytes.is_empty() {
+                            if template_frame.is_none() {
+                                let split = crate::media_pipeline::ac3::split_syncframes(&bytes);
+                                template_frame = split.frames.first().cloned();
+                            }
+                            combined.extend_from_slice(&bytes);
+                        }
+                    }
+                }
+                if !combined.is_empty() {
+                    let alt_path = work.join(format!("alt-audio-{stream_id:x}.ac3"));
+                    if fs::write(&alt_path, &combined).is_ok() {
+                        let code = crate::dvd_subtitles::normalize_iso639_2(lang)
+                            .unwrap_or(*b"und");
+                        alt_audio_files.push((alt_path, code, label));
+                    }
+                }
+            }
         }
 
         // Merge selectable DVD VobSub subtitle tracks across every recovered
@@ -1042,6 +1095,14 @@ impl Job {
 
         let temp = root.join(format!("{stamp}.part.mp4"));
         let concat_refs: Vec<&Path> = concat_paths.iter().map(|p| p.as_path()).collect();
+        let extra_audio_tracks: Vec<crate::media_pipeline::mux::AudioTrack<'_>> = alt_audio_files
+            .iter()
+            .map(|(path, lang, label)| crate::media_pipeline::mux::AudioTrack {
+                name: label.as_str(),
+                language: *lang,
+                path: path.as_path(),
+            })
+            .collect();
         self.run_review(
             tx,
             if repaired_gaps > 0 {
@@ -1058,8 +1119,11 @@ impl Job {
                 } else {
                     "INCOMPLETE DVD RECOVERY".into()
                 };
-                crate::media_pipeline::mux::concat_with_subtitles(
+                crate::media_pipeline::mux::concat_with_tracks(
                     &concat_refs,
+                    "Original Dolby Digital",
+                    primary_lang,
+                    &extra_audio_tracks,
                     &merged_subtitles,
                     &temp,
                     &tags,
@@ -1124,6 +1188,9 @@ impl Job {
         }
         for bf in &bridge_files {
             let _ = fs::remove_file(bf);
+        }
+        for (af, _, _) in &alt_audio_files {
+            let _ = fs::remove_file(af);
         }
         Ok(out)
     }

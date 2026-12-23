@@ -679,7 +679,8 @@ impl Job {
             info = media::probe(&path)?;
             Some(working)
         } else { None };
-        let h = if cfg.remote { 0 } else { cfg.height };
+        let effective_height = effective_target_height(&info, cfg.height);
+        let h = if cfg.remote { 0 } else { effective_height };
         self.event(
             tx,
             "Queued",
@@ -740,7 +741,7 @@ impl Job {
                         &input,
                         &local,
                         &info,
-                        cfg.height,
+                        effective_height,
                         cfg.quality,
                         cfg.detail,
                         &mut notify,
@@ -790,7 +791,7 @@ impl Job {
         let mut src = local.clone();
         let mut msg = note;
         if cfg.remote {
-            let expected = media::target(&info, cfg.height)?;
+            let expected = media::target(&info, effective_height)?;
             if cfg.ai == "@paired" {
                 let peer = crate::net::Client::load(&home().join("worker.peer"))?;
                 let pause = self.paused.clone();
@@ -1612,6 +1613,28 @@ fn yolo_mode_lifts_default_parallel_encode_slots_to_host_cores() {
     assert_eq!(parallel_encode_slots(), 2);
 }
 
+/// Treat the configured output height (e.g. 1080p or 4K) as a minimum floor,
+/// never a downscale cap: if scaling to `requested_height` would shrink either
+/// stored pixel dimension below the source (or keep both identical), return `0`
+/// so the pipeline keeps the source's native dimensions untouched (preserving
+/// 1080p, 2K DCI 2048×1080, 1440p, 4K UHD/DCI, and 8K at full resolution).
+pub(crate) fn effective_target_height(info: &media::Info, requested_height: u32) -> u32 {
+    if requested_height == 0 {
+        return 0;
+    }
+    match media::target(info, requested_height) {
+        Ok((tw, th)) => {
+            let (sw, sh) = (info.size.0 & !1, info.size.1 & !1);
+            if tw < sw || th < sh || (tw == sw && th == sh) {
+                0
+            } else {
+                requested_height
+            }
+        }
+        Err(_) => requested_height,
+    }
+}
+
 #[cfg(test)]
 mod settings_passthrough_tests {
     use super::*;
@@ -2001,5 +2024,46 @@ mod settings_default_tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].saved, kept);
         assert!(jobs[0].id.starts_with("folder:"));
+    }
+
+    #[test]
+    fn effective_target_height_never_downgrades_high_res_sources() {
+        let mk = |w, h, par| media::Info {
+            size: (w, h),
+            par,
+            fps: (24000, 1001),
+            ticks: 10_000_000,
+            video: crate::media_pipeline::source::VIDEO_H264,
+            audio: crate::media_pipeline::source::AUDIO_AAC,
+        };
+        // SD / 720p sources still upscale to 1080p.
+        assert_eq!(effective_target_height(&mk(720, 480, (32, 27)), 1080), 1080);
+        assert_eq!(effective_target_height(&mk(1280, 720, (1, 1)), 1080), 1080);
+        // 1080p, 1080p CinemaScope, 2K DCI, 2K CinemaScope, 1440p, 4K, and 8K stay native at 1080p target.
+        for (w, h) in [
+            (1920, 1080),
+            (1920, 804),
+            (2048, 1080),
+            (2048, 858),
+            (2560, 1440),
+            (3840, 2160),
+            (3840, 1600),
+            (4096, 2160),
+            (7680, 4320),
+        ] {
+            let info = mk(w, h, (1, 1));
+            let eff = effective_target_height(&info, 1080);
+            assert_eq!(eff, 0, "{w}x{h} must never downgrade when target=1080");
+            assert_eq!(media::target(&info, eff).unwrap(), (w & !1, h & !1));
+        }
+        // 4K DCI and 8K stay native even when target=2160 (4K).
+        assert_eq!(effective_target_height(&mk(4096, 2160, (1, 1)), 2160), 0);
+        assert_eq!(effective_target_height(&mk(7680, 4320, (1, 1)), 2160), 0);
+        // 1080p, 2K DCI, and 1440p upscale to 4K when target=2160.
+        assert_eq!(effective_target_height(&mk(1920, 1080, (1, 1)), 2160), 2160);
+        assert_eq!(effective_target_height(&mk(2048, 1080, (1, 1)), 2160), 2160);
+        assert_eq!(effective_target_height(&mk(2560, 1440, (1, 1)), 2160), 2160);
+        // Anamorphic 1440x1080 (PAR 4:3 -> display 1920x1080) expands cleanly to 1920x1080.
+        assert_eq!(effective_target_height(&mk(1440, 1080, (4, 3)), 1080), 1080);
     }
 }

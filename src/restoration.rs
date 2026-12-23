@@ -44,7 +44,9 @@ impl Quality {
         self.texture_id == 2
     }
     pub fn kbps(self, h: u32, queen: bool) -> u32 {
-        let rates = if h > 1080 {
+        let rates = if h > 2160 {
+            [80000, 110000, 150000]
+        } else if h > 1080 {
             [32000, 45000, 60000]
         } else if queen {
             [5900, 12000, 20000]
@@ -278,13 +280,18 @@ mod tests {
                 q.kbps(480, false),
                 q.kbps(1080, false),
                 q.kbps(1080, true),
-                q.kbps(2160, false)
+                q.kbps(2160, false),
+                q.kbps(4320, false),
             ),
-            (5500, 10000, 5900, 32000)
+            (5500, 10000, 5900, 32000, 80000)
         );
         assert_eq!(
             Quality::parse("maximum", "grain").unwrap().kbps(2160, true),
             60000
+        );
+        assert_eq!(
+            Quality::parse("maximum", "grain").unwrap().kbps(4320, false),
+            150000
         );
         assert!(Quality::parse("ultra", "grain").is_err());
     }

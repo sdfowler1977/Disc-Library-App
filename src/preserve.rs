@@ -43,7 +43,7 @@ fn keep_original(profile: &Record, height: u32, queen: bool) -> bool {
         || ["10le", "12le", "14le", "16le", "10be", "12be"]
             .iter()
             .any(|end| fmt.ends_with(end))
-        || (queen && profile["interlaced"] != true && (w >= 1920 || h >= 1080))
+        || (queen && profile["interlaced"] != true && (w >= max * 16 / 9 || h >= max))
 }
 fn preserved_tracks(src: &Record, out: &Record) -> bool {
     [
