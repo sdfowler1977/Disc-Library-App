@@ -890,7 +890,10 @@ pub(crate) fn verified_owned_read(job: &Path) -> bool {
     let Ok(receipt) = serde_json::from_slice::<serde_json::Value>(&raw) else {
         return false;
     };
-    receipt["engine"] == "owned-rust-dvd" && complete_read(job).is_ok()
+    receipt["engine"] == "owned-rust-dvd"
+        && receipt["skipped_sectors"].as_u64().unwrap_or(0) == 0
+        && receipt["scrambled_remaining"].as_u64().unwrap_or(0) == 0
+        && complete_read(job).is_ok()
 }
 
 pub fn complete_read(job: &Path) -> R<u64> {

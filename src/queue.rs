@@ -1091,6 +1091,233 @@ pub fn history() -> Vec<Job> {
     out.sort_by(|a, b| b.id.cmp(&a.id));
     out
 }
+
+fn is_saved_video_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp4" | "mkv" | "m4v" | "mov" | "ts" | "m2ts" | "avi" | "webm"
+            )
+        })
+}
+
+fn normalize_media_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        raw.to_ascii_lowercase()
+    } else {
+        raw
+    }
+}
+
+fn scan_media_files_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_file() && is_saved_video_file(&path) {
+            out.push(path);
+        } else if ft.is_dir() && depth < 2 && crate::library::folder(&path) {
+            scan_media_files_recursive(&path, depth + 1, out);
+        }
+    }
+}
+
+fn folder_job_id(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(normalize_media_key(path).as_bytes());
+    let mut hex = String::with_capacity(23);
+    hex.push_str("folder:");
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn remove_cached_job_dir(id: &str) {
+    if id.is_empty() || id.starts_with("folder:") {
+        return;
+    }
+    if !id.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        return;
+    }
+    let _ = fs::remove_dir_all(home().join("cache").join(id));
+}
+
+/// Reconcile the `Saved` list with what actually exists on disk in the
+/// configured Movies and TV folders.
+///
+/// - Any `Saved` job whose output file was deleted from disk is pruned (and its
+///   stale cache directory removed so it never comes back on restart and
+///   reinserting the disc can re-import it).
+/// - Any video file present in the Movies or TV folder that has no matching
+///   `Saved` job is populated as a folder-backed `Saved` entry.
+/// - If neither configured folder is currently mounted/accessible, returns
+///   `false` without discarding entries.
+pub fn sync_folder_saved(jobs: &mut Vec<Job>, dest: &Path) -> bool {
+    if dest.as_os_str().is_empty() {
+        return false;
+    }
+    let shelves = crate::library::Settings::load(dest);
+    let movies_ok = shelves.movies.is_dir();
+    let tv_ok = shelves.tv.is_dir();
+    if !movies_ok && !tv_ok {
+        return false;
+    }
+    let mut changed = false;
+
+    // 1. Prune Saved jobs whose delivered files no longer exist on disk.
+    let mut stale_ids = Vec::new();
+    jobs.retain(|j| {
+        if j.phase != "Saved" {
+            return true;
+        }
+        let exists = if j.id.starts_with("folder:") {
+            j.saved.is_file()
+        } else {
+            j.saved.is_file() || j.completed_here(&shelves)
+        };
+        if !exists {
+            stale_ids.push(j.id.clone());
+            changed = true;
+            false
+        } else {
+            true
+        }
+    });
+    for id in stale_ids {
+        remove_cached_job_dir(&id);
+    }
+
+    // 2. Scan configured Movies and TV folders for live video files.
+    let mut folder_files: Vec<(PathBuf, bool)> = Vec::new();
+    if movies_ok {
+        let mut found = Vec::new();
+        scan_media_files_recursive(&shelves.movies, 0, &mut found);
+        for p in found {
+            folder_files.push((p, false));
+        }
+    }
+    if tv_ok && normalize_media_key(&shelves.tv) != normalize_media_key(&shelves.movies) {
+        let mut found = Vec::new();
+        scan_media_files_recursive(&shelves.tv, 0, &mut found);
+        for p in found {
+            folder_files.push((p, true));
+        }
+    }
+    folder_files.sort_by(|a, b| {
+        let ma = fs::metadata(&a.0).and_then(|m| m.modified()).ok();
+        let mb = fs::metadata(&b.0).and_then(|m| m.modified()).ok();
+        mb.cmp(&ma).then_with(|| a.0.cmp(&b.0))
+    });
+
+    // Deduplicate existing Saved entries pointing to the same file path,
+    // preferring richer cached jobs over folder-only placeholders.
+    let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for j in jobs.iter().filter(|j| j.phase == "Saved" && !j.id.starts_with("folder:")) {
+        if !j.saved.as_os_str().is_empty() {
+            seen_paths.insert(normalize_media_key(&j.saved));
+        }
+    }
+    jobs.retain(|j| {
+        if j.phase != "Saved" || !j.id.starts_with("folder:") {
+            return true;
+        }
+        let key = normalize_media_key(&j.saved);
+        if seen_paths.insert(key) {
+            true
+        } else {
+            changed = true;
+            false
+        }
+    });
+
+    // 3. Add folder-backed Saved entries for video files not already tracked.
+    for (path, in_tv) in folder_files {
+        let key = normalize_media_key(&path);
+        if !seen_paths.insert(key) {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Movie")
+            .to_string();
+        let note = if in_tv {
+            "In TV folder"
+        } else {
+            "In movie folder"
+        };
+        jobs.push(Job {
+            id: folder_job_id(&path),
+            name: stem.clone(),
+            label: stem,
+            source: path.clone(),
+            saved: path,
+            phase: "Saved".into(),
+            note: note.into(),
+            pct: 1.0,
+            ..Default::default()
+        });
+        changed = true;
+    }
+    changed
+}
+
+/// Remove a single non-active job from the queue and its cache directory.
+/// When `delete_file` is true and the delivered output file exists, also
+/// deletes the video file from disk so unwanted rips can be removed directly.
+pub fn remove_job_entry(jobs: &mut Vec<Job>, id: &str, delete_file: bool) -> R<String> {
+    let Some(pos) = jobs.iter().position(|j| j.id == id) else {
+        return Err("Job not found".into());
+    };
+    if jobs[pos].active() {
+        return Err("Stop the active job before removing it.".into());
+    }
+    let title = jobs[pos].title();
+    let saved_path = jobs[pos].saved.clone();
+    let is_folder_only = jobs[pos].id.starts_with("folder:");
+    if delete_file {
+        if saved_path.is_file() {
+            fs::remove_file(&saved_path).msg()?;
+        }
+    } else if is_folder_only && saved_path.is_file() {
+        return Err(
+            "This movie is in your folder. Choose Delete file to remove it from disk.".into(),
+        );
+    }
+    let removed = jobs.remove(pos);
+    remove_cached_job_dir(&removed.id);
+    Ok(title)
+}
+
+/// Clear all finished/stopped/archived/review cached jobs from the queue and
+/// cache directory without deleting any saved video files from the Movies or TV
+/// folders, then resync `Saved` with what actually exists in those folders.
+pub fn clear_finished_jobs(jobs: &mut Vec<Job>, dest: &Path) -> R<usize> {
+    let mut removed_ids = Vec::new();
+    jobs.retain(|j| {
+        if j.active() || j.id.starts_with("folder:") {
+            true
+        } else {
+            removed_ids.push(j.id.clone());
+            false
+        }
+    });
+    let count = removed_ids.len();
+    for id in removed_ids {
+        remove_cached_job_dir(&id);
+    }
+    let _ = sync_folder_saved(jobs, dest);
+    Ok(count)
+}
 fn preflight(c: &Config, name: &str) -> R<PathBuf> {
     let root = Path::new(&c.dest);
     if !root.is_dir() {
@@ -1698,5 +1925,81 @@ mod settings_default_tests {
             c,
             "every saved setting must load back unchanged"
         );
+    }
+
+    #[test]
+    fn sync_folder_saved_prunes_deleted_movies_and_populates_from_folder() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("folder-saved-sync");
+        let movies = home().join("Movies");
+        fs::create_dir_all(&movies).unwrap();
+        let existing = movies.join("Alice in Wonderland (1951).mp4");
+        fs::write(&existing, b"mp4").unwrap();
+        let deleted = movies.join("Frosty the Snowman.mp4");
+
+        // Create a stale Saved job pointing to a deleted file.
+        let mut stale = Job::new(deleted.clone(), None);
+        stale.id = "1797438568707455000-21252".into();
+        stale.name = "Frosty the Snowman".into();
+        stale.saved = deleted;
+        stale.phase = "Saved".into();
+        stale.persist().unwrap();
+        assert!(home().join("cache").join(&stale.id).is_dir());
+
+        let mut jobs = vec![stale.clone()];
+        assert!(sync_folder_saved(&mut jobs, &movies));
+        assert!(
+            !jobs.iter().any(|j| j.name.contains("Frosty")),
+            "deleted movie must be pruned from Saved list"
+        );
+        assert!(
+            !home().join("cache").join(&stale.id).exists(),
+            "stale cache directory for deleted movie must be cleaned"
+        );
+        let alice = jobs
+            .iter()
+            .find(|j| j.saved == existing)
+            .expect("existing movie in folder must populate Saved list");
+        assert_eq!(alice.phase, "Saved");
+        assert_eq!(alice.name, "Alice in Wonderland (1951)");
+
+        // Deleting Alice via remove_job_entry(delete_file=true) removes both file and list entry.
+        let alice_id = alice.id.clone();
+        remove_job_entry(&mut jobs, &alice_id, true).unwrap();
+        assert!(!existing.exists());
+        assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn clear_finished_jobs_clears_cache_history_but_preserves_folder_movies() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("clear-finished");
+        let movies = home().join("Movies");
+        fs::create_dir_all(&movies).unwrap();
+        let kept = movies.join("Blade II (2002).mp4");
+        fs::write(&kept, b"mp4").unwrap();
+
+        let mut done = Job::new(kept.clone(), None);
+        done.id = "1797433658832466100-24720".into();
+        done.name = "Blade II (2002)".into();
+        done.saved = kept.clone();
+        done.phase = "Saved".into();
+        done.persist().unwrap();
+
+        let mut failed = Job::new(movies.join("Old.iso"), None);
+        failed.id = "1797433658832466101-24720".into();
+        failed.name = "Old".into();
+        failed.phase = "Attention".into();
+        failed.persist().unwrap();
+
+        let mut jobs = vec![done.clone(), failed.clone()];
+        let cleared = clear_finished_jobs(&mut jobs, &movies).unwrap();
+        assert_eq!(cleared, 2);
+        assert!(!home().join("cache").join(&done.id).exists());
+        assert!(!home().join("cache").join(&failed.id).exists());
+        assert!(kept.is_file(), "clear_finished_jobs must never delete movie files");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].saved, kept);
+        assert!(jobs[0].id.starts_with("folder:"));
     }
 }
