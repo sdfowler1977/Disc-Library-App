@@ -1975,8 +1975,14 @@ pub fn clean_aac_sample(sample: &mut [u8]) -> R<()> {
     Ok(())
 }
 
-/// Read one sample of a track out of an open file.
-pub fn read_sample(file: &mut File, track: &Mp4Track, index: usize) -> R<Vec<u8>> {
+/// Read one sample of a track into a caller-owned buffer, so a long
+/// verification pass can reuse the same allocation for every picture.
+pub fn read_sample_into(
+    file: &mut File,
+    track: &Mp4Track,
+    index: usize,
+    buffer: &mut Vec<u8>,
+) -> R<()> {
     let size = *track
         .sizes
         .get(index)
@@ -1986,11 +1992,18 @@ pub fn read_sample(file: &mut File, track: &Mp4Track, index: usize) -> R<Vec<u8>
         .get(index)
         .ok_or_else(|| "Sample offset out of range".to_string())?;
     use std::io::{Read, Seek, SeekFrom};
+    buffer.resize(size as usize, 0);
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("Cannot seek to the sample: {e}"))?;
-    let mut buffer = vec![0u8; size as usize];
-    file.read_exact(&mut buffer)
+    file.read_exact(buffer)
         .map_err(|e| format!("Cannot read the sample: {e}"))?;
+    Ok(())
+}
+
+/// Read one sample of a track out of an open file.
+pub fn read_sample(file: &mut File, track: &Mp4Track, index: usize) -> R<Vec<u8>> {
+    let mut buffer = Vec::new();
+    read_sample_into(file, track, index, &mut buffer)?;
     Ok(buffer)
 }
 

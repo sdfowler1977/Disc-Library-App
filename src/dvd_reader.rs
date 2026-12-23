@@ -14,7 +14,7 @@ use std::{
 pub type R<T> = Result<T, String>;
 
 const SECTOR_SIZE: usize = 2048;
-const BULK_SECTORS: usize = 64;
+const BULK_SECTORS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct IfoAudioTrack {
@@ -637,21 +637,15 @@ pub fn extract_from_source(
             let remaining = (last - sec + 1) as usize;
             let chunk_want = remaining.min(BULK_SECTORS);
             let bulk_res = source.read_sectors(sec, chunk_want, &mut bulk_buf[..chunk_want * SECTOR_SIZE]);
-
-            let read_sectors_list: Vec<(u64, [u8; SECTOR_SIZE])> = match bulk_res {
+            let mut from_bulk = true;
+            let count = match bulk_res {
                 Ok(n) if n > 0 => {
                     consecutive_skips = 0;
-                    (0..n)
-                        .map(|i| {
-                            let mut s = [0u8; SECTOR_SIZE];
-                            s.copy_from_slice(&bulk_buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]);
-                            (sec + i as u64, s)
-                        })
-                        .collect()
+                    n
                 }
                 _ => {
                     // Fallback to single-sector read with retries + skip/splice on permanently bad sectors.
-                    let mut got = None;
+                    let mut got = false;
                     for attempt in 0..=opts.max_sector_retries {
                         if attempt > 0 {
                             stats.retried_sectors += 1;
@@ -659,15 +653,12 @@ pub fn extract_from_source(
                         }
                         if let Ok(n) = source.read_sectors(sec, 1, &mut single_buf) {
                             if n == 1 {
-                                got = Some(single_buf);
+                                got = true;
                                 break;
                             }
                         }
                     }
-                    if let Some(s) = got {
-                        consecutive_skips = 0;
-                        vec![(sec, s)]
-                    } else {
+                    if !got {
                         stats.skipped_sectors += 1;
                         consecutive_skips += 1;
                         if consecutive_skips > opts.max_consecutive_skips {
@@ -680,21 +671,31 @@ pub fn extract_from_source(
                         processed_sectors += 1;
                         continue;
                     }
+                    from_bulk = false;
+                    1
                 }
             };
-
-            let step = read_sectors_list.len() as u64;
+            let step = count as u64;
+            let batch: &[u8] = if from_bulk {
+                &bulk_buf[..count * SECTOR_SIZE]
+            } else {
+                &single_buf[..]
+            };
 
             // If any sector in this chunk is CSS-scrambled and we don't have a title key yet,
             // acquire via drive authentication first, then fall back to known-plaintext recovery.
             if active_title_key.is_none()
-                && read_sectors_list
-                    .iter()
-                    .any(|(_, s)| sector_is_css_scrambled(s))
+                && batch
+                    .chunks_exact(SECTOR_SIZE)
+                    .any(|s| sector_is_css_scrambled(s))
             {
+                let sample: Vec<[u8; SECTOR_SIZE]> = batch
+                    .chunks_exact(SECTOR_SIZE)
+                    .map(|s| s.try_into().unwrap())
+                    .collect();
                 if let Some(tk) = source.drive_title_key(sec) {
-                    if crate::css::title_key_verifies(&tk, &read_sectors_list.iter().map(|(_, s)| *s).collect::<Vec<_>>())
-                        || read_sectors_list.iter().filter(|(_, s)| sector_is_css_scrambled(s)).count() < 2
+                    if crate::css::title_key_verifies(&tk, &sample)
+                        || sample.iter().filter(|s| sector_is_css_scrambled(&s[..])).count() < 2
                     {
                         active_title_key = Some(tk);
                         stats.key_method = "drive-auth".into();
@@ -703,8 +704,6 @@ pub fn extract_from_source(
                     }
                 }
                 if active_title_key.is_none() {
-                    let sample: Vec<[u8; SECTOR_SIZE]> =
-                        read_sectors_list.iter().map(|(_, s)| *s).collect();
                     if let Some(tk) = crate::css::recover_title_key_from_sectors(&sample) {
                         if crate::css::title_key_verifies(&tk, &sample) {
                             active_title_key = Some(tk);
@@ -721,8 +720,13 @@ pub fn extract_from_source(
                 }
             }
 
-            for (_s_idx, mut sector) in read_sectors_list {
-                if sector_is_css_scrambled(&sector) {
+            let batch_mut: &mut [u8] = if from_bulk {
+                &mut bulk_buf[..count * SECTOR_SIZE]
+            } else {
+                &mut single_buf[..]
+            };
+            for sector in batch_mut.chunks_exact_mut(SECTOR_SIZE) {
+                if sector_is_css_scrambled(sector) {
                     let Some(tk) = active_title_key else {
                         let _ = fs::remove_file(out_mpg);
                         return Err(
@@ -730,17 +734,18 @@ pub fn extract_from_source(
                                 .into(),
                         );
                     };
-                    if crate::css::descramble_sector(&tk, &mut sector) {
+                    let sector_array: &mut [u8; SECTOR_SIZE] = sector.try_into().unwrap();
+                    if crate::css::descramble_sector(&tk, sector_array) {
                         stats.descrambled_sectors += 1;
                     }
-                    if sector_is_css_scrambled(&sector) {
+                    if sector_is_css_scrambled(sector) {
                         stats.scrambled_remaining += 1;
                         let _ = fs::remove_file(out_mpg);
                         return Err("CSS descramble invariant violated: scrambled pack remained".into());
                     }
                 }
 
-                let (keep, audio_sub) = filter_pack_stream(&sector, opts);
+                let (keep, audio_sub) = filter_pack_stream(sector, opts);
                 if !keep {
                     continue;
                 }
@@ -749,7 +754,7 @@ pub fn extract_from_source(
                         stats.audio_substreams_seen.push(sub);
                     }
                 }
-                out.write_all(&sector)
+                out.write_all(sector)
                     .map_err(|e| format!("Write feature.mpg: {e}"))?;
                 stats.sectors_written += 1;
                 stats.bytes_written += SECTOR_SIZE as u64;

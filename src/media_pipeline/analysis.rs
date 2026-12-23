@@ -372,6 +372,7 @@ pub fn count_decoded_frames_with_progress(
                             let mut file = std::fs::File::open(path)
                                 .map_err(|e| format!("Cannot read the file: {e}"))?;
                             let mut count = 0u64;
+                            let mut sample = Vec::new();
                             loop {
                                 let segment = next.fetch_add(1, Ordering::Relaxed);
                                 let Some(&(first, end)) = segments.get(segment) else {
@@ -380,8 +381,8 @@ pub fn count_decoded_frames_with_progress(
                                 let mut decoder =
                                     BaselineH264Decoder::from_avcc(&video.avcc_record)?;
                                 for index in first..end {
-                                    let sample = mp4::read_sample(&mut file, video, index)?;
-                                    decoder.decode_avcc_sample(&sample)?;
+                                    mp4::read_sample_into(&mut file, video, index, &mut sample)?;
+                                    decoder.decode_avcc_sample_checked(&sample)?;
                                     count += 1;
                                     done.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -424,9 +425,10 @@ pub fn count_decoded_frames_with_progress(
     let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
     let mut count = 0u64;
+    let mut sample = Vec::new();
     for index in 0..total {
-        let sample = mp4::read_sample(&mut file, video, index)?;
-        decoder.decode_avcc_sample(&sample)?;
+        mp4::read_sample_into(&mut file, video, index, &mut sample)?;
+        decoder.decode_avcc_sample_checked(&sample)?;
         count += 1;
         if index % 256 == 255 {
             report(count);

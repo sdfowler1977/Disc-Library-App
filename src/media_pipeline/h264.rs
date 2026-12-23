@@ -12657,7 +12657,11 @@ impl BaselineH264Decoder {
         }
     }
 
-    fn decode_nal_list(&mut self, nals: &[&[u8]]) -> Result<(DecodedYuvFrame, i32, bool), String> {
+    fn decode_nal_list_impl(
+        &mut self,
+        nals: &[&[u8]],
+        materialize: bool,
+    ) -> Result<(Option<DecodedYuvFrame>, i32, bool), String> {
         let mut slice_nals = Vec::new();
         for &nal in nals {
             if nal.is_empty() {
@@ -12838,7 +12842,11 @@ impl BaselineH264Decoder {
         } else {
             self.pending_field_frame = None;
         }
-        let cropped = self.crop_frame(&sps, &buf.y, &buf.u, &buf.v);
+        let cropped = if materialize {
+            Some(self.crop_frame(&sps, &buf.y, &buf.u, &buf.v))
+        } else {
+            None
+        };
         let col_grid = self.build_col_grid(&buf);
         self.store_in_dpb(
             &sh,
@@ -12854,7 +12862,13 @@ impl BaselineH264Decoder {
         Ok((cropped, out_poc, out_idr))
     }
 
-    pub fn decode_avcc_sample(&mut self, sample: &[u8]) -> Result<DecodedYuvFrame, String> {
+    fn decode_nal_list(&mut self, nals: &[&[u8]]) -> Result<(DecodedYuvFrame, i32, bool), String> {
+        let (frame, poc, idr) = self.decode_nal_list_impl(nals, true)?;
+        let frame = frame.ok_or("H.264 decode produced no picture")?;
+        Ok((frame, poc, idr))
+    }
+
+    fn sample_nals<'a>(&self, sample: &'a [u8]) -> Result<Vec<&'a [u8]>, String> {
         let mut nals = Vec::new();
         let ls = self.nal_length_size;
         let mut pos = 0usize;
@@ -12881,7 +12895,21 @@ impl BaselineH264Decoder {
                 return Err("avcc sample truncated".into());
             }
         }
+        Ok(nals)
+    }
+
+    pub fn decode_avcc_sample(&mut self, sample: &[u8]) -> Result<DecodedYuvFrame, String> {
+        let nals = self.sample_nals(sample)?;
         self.decode_nal_list(&nals).map(|(f, _, _)| f)
+    }
+
+    /// Decode a sample and check every syntax and reconstruction step while
+    /// discarding the display frame. Verification only needs to prove that
+    /// every picture decodes, so skipping the cropped output copy avoids
+    /// moving megabytes per frame without changing decode work or errors.
+    pub fn decode_avcc_sample_checked(&mut self, sample: &[u8]) -> Result<(), String> {
+        let nals = self.sample_nals(sample)?;
+        self.decode_nal_list_impl(&nals, false).map(|_| ())
     }
 
     /// Decode an entire Annex-B elementary stream (such as H.264 in MPEG-TS) and return frames in display order.
