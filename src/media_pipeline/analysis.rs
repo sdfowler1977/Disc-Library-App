@@ -155,12 +155,25 @@ pub struct VideoTrack {
 pub fn stream_ordered_avc_frames(
     file: &mut std::fs::File,
     video: &mp4::Mp4Track,
+    on_frame: impl FnMut(usize, super::h264::DecodedYuvFrame) -> R<bool>,
+) -> R<()> {
+    stream_ordered_avc_frames_from(file, video, 0, on_frame)
+}
+
+/// Decode the H.264 samples starting at a keyframe sample.
+///
+/// A track without composition reordering can begin at any sync sample with a
+/// fresh decoder, so only the pictures wanted from the tail of a film are
+/// decoded. Tracks that reorder pictures are still decoded from the start.
+pub fn stream_ordered_avc_frames_from(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    start: usize,
     mut on_frame: impl FnMut(usize, super::h264::DecodedYuvFrame) -> R<bool>,
 ) -> R<()> {
     if !matches!(video.codec.as_str(), "avc1" | "avc3") {
         return Err("The file does not hold H.264 video".into());
     }
-    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let has_reorder = {
         let mut decode_tick = 0i128;
         let mut prev_display = i128::MIN;
@@ -182,8 +195,10 @@ pub fn stream_ordered_avc_frames(
         }
         reordered
     };
+    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+    let start = if has_reorder { 0 } else { start.min(video.sizes.len()) };
     if !has_reorder {
-        for index in 0..video.sizes.len() {
+        for index in start..video.sizes.len() {
             let sample = mp4::read_sample(file, video, index)?;
             let frame = decoder.decode_avcc_sample(&sample)?;
             if !on_frame(index, frame)? {
@@ -260,6 +275,20 @@ pub fn decode_video(path: &Path) -> R<VideoTrack> {
 /// The number of pictures is returned. A file that cannot be decoded is
 /// reported, so a file that was never finished is not counted as finished.
 pub fn count_decoded_frames(path: &Path) -> R<u64> {
+    count_decoded_frames_with_progress(path, None, 0)
+}
+
+/// Count every decoded picture, optionally reporting progress to a file.
+///
+/// The progress file uses the same out_time_us line the queue already reads
+/// during verification, so a long frame-by-frame check shows real movement
+/// instead of staying at zero until it finishes.
+pub fn count_decoded_frames_with_progress(
+    path: &Path,
+    progress: Option<&Path>,
+    duration_us: u64,
+) -> R<u64> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let tracks = mp4::read_tracks(path)?;
     let video = tracks
         .iter()
@@ -268,14 +297,144 @@ pub fn count_decoded_frames(path: &Path) -> R<u64> {
     if !matches!(video.codec.as_str(), "avc1" | "avc3") {
         return Err("The file does not hold H.264 video".into());
     }
+    let total = video.sizes.len();
+    let progress_path = progress.map(|p| p.to_path_buf());
+    let report = |decoded: u64| {
+        if let Some(target) = progress_path.as_deref() {
+            let us = if total > 0 {
+                (u128::from(duration_us) * u128::from(decoded) / u128::from(total as u64)) as u64
+            } else {
+                0
+            };
+            let _ = std::fs::write(target, format!("out_time_us={us}\n"));
+        }
+    };
+    // Every keyframe starts a closed GOP in the delivered stream, so each
+    // segment can be decoded on its own decoder in parallel. The pictures are
+    // still counted one by one, and any error falls back to the full scan.
+    let independent = total >= 256
+        && video.sync_samples.first().copied() == Some(1)
+        && video.composition_offsets.iter().all(|&offset| offset == 0)
+        && video
+            .sync_samples
+            .iter()
+            .all(|&sample| sample >= 1 && sample as usize <= total);
+    if independent {
+        let mut starts: Vec<usize> = video
+            .sync_samples
+            .iter()
+            .map(|&sample| sample as usize - 1)
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        if starts.first() == Some(&0) {
+            let mut segments = Vec::with_capacity(starts.len());
+            for (index, &first) in starts.iter().enumerate() {
+                let end = starts.get(index + 1).copied().unwrap_or(total);
+                if first < end {
+                    segments.push((first, end));
+                }
+            }
+            let workers = std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(4)
+                .min(segments.len())
+                .min(12);
+            if workers > 1 {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let done = AtomicU64::new(0);
+                let stop = AtomicBool::new(false);
+                let results: Vec<Result<u64, String>> = std::thread::scope(|scope| {
+                    let reporter = progress_path.clone().map(|target| {
+                        let done = &done;
+                        let stop = &stop;
+                        scope.spawn(move || loop {
+                            let decoded = done.load(Ordering::Relaxed);
+                            let us = if total > 0 {
+                                (u128::from(duration_us) * u128::from(decoded)
+                                    / u128::from(total as u64)) as u64
+                            } else {
+                                0
+                            };
+                            let _ = std::fs::write(&target, format!("out_time_us={us}\n"));
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        })
+                    });
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        let next = &next;
+                        let done = &done;
+                        let segments = &segments;
+                        handles.push(scope.spawn(move || -> Result<u64, String> {
+                            let mut file = std::fs::File::open(path)
+                                .map_err(|e| format!("Cannot read the file: {e}"))?;
+                            let mut count = 0u64;
+                            let mut sample = Vec::new();
+                            loop {
+                                let segment = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(&(first, end)) = segments.get(segment) else {
+                                    break;
+                                };
+                                let mut decoder =
+                                    BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+                                for index in first..end {
+                                    mp4::read_sample_into(&mut file, video, index, &mut sample)?;
+                                    decoder.decode_avcc_sample_checked(&sample)?;
+                                    count += 1;
+                                    done.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Ok(count)
+                        }));
+                    }
+                    let results: Vec<Result<u64, String>> = handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err("The picture check stopped unexpectedly".into())
+                            })
+                        })
+                        .collect();
+                    stop.store(true, Ordering::Relaxed);
+                    if let Some(handle) = reporter {
+                        let _ = handle.join();
+                    }
+                    results
+                });
+                let mut counted = 0u64;
+                let mut ok = true;
+                for result in results {
+                    match result {
+                        Ok(count) => counted += count,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && counted == total as u64 {
+                    report(counted);
+                    return Ok(counted);
+                }
+            }
+        }
+    }
     let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
     let mut count = 0u64;
-    for index in 0..video.sizes.len() {
-        let sample = mp4::read_sample(&mut file, video, index)?;
-        decoder.decode_avcc_sample(&sample)?;
+    let mut sample = Vec::new();
+    for index in 0..total {
+        mp4::read_sample_into(&mut file, video, index, &mut sample)?;
+        decoder.decode_avcc_sample_checked(&sample)?;
         count += 1;
+        if index % 256 == 255 {
+            report(count);
+        }
     }
+    report(count);
     Ok(count)
 }
 
@@ -358,11 +517,26 @@ pub fn gray_tail(path: &Path, count: usize, width: usize, height: usize) -> R<Ve
         .find(|t| t.is_video())
         .ok_or("The file has no picture track")?;
     let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+    // Start at the last keyframe that still leaves every wanted picture in
+    // the tail, so a long film does not have to be decoded from its opening.
+    let len = video.sizes.len();
+    let mut start = 0usize;
+    if len > count && !video.sync_samples.is_empty() {
+        let last_start = len - count;
+        for &sample in &video.sync_samples {
+            let index = usize::try_from(sample.saturating_sub(1)).unwrap_or(usize::MAX);
+            if index <= last_start {
+                start = index;
+            } else {
+                break;
+            }
+        }
+    }
     // Only the last pictures are held, so a long film does not have to fit
     // in memory to have its ending looked at.
     let mut kept: std::collections::VecDeque<super::h264::DecodedYuvFrame> =
         std::collections::VecDeque::with_capacity(count.max(1) + 1);
-    stream_ordered_avc_frames(&mut file, video, |_, frame| {
+    stream_ordered_avc_frames_from(&mut file, video, start, |_, frame| {
         kept.push_back(frame);
         if kept.len() > count {
             kept.pop_front();

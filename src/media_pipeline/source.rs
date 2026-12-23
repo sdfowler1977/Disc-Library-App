@@ -309,10 +309,17 @@ fn probe_mp4(path: &Path) -> R<Info> {
         .unwrap_or((0, 0));
     let fps = video
         .map(|t| {
-            if t.sample_delta == 0 {
+            if t.sample_delta == 0 || t.timescale == 0 {
                 (25u32, 1u32)
             } else {
-                (t.timescale / t.sample_delta.max(1), 1)
+                let mut a = t.timescale;
+                let mut b = t.sample_delta;
+                while b != 0 {
+                    let rest = a % b;
+                    a = b;
+                    b = rest;
+                }
+                (t.timescale / a, t.sample_delta / a)
             }
         })
         .unwrap_or((25, 1));
@@ -340,15 +347,23 @@ fn probe_mp4(path: &Path) -> R<Info> {
         par: (1, 1),
         fps,
         ticks,
-        video: video.map(|_| VIDEO_H264).unwrap_or(0),
+        video: video
+            .map(|t| match t.codec.as_str() {
+                "avc1" | "avc3" => VIDEO_H264,
+                "mp4v" => VIDEO_MPEG4,
+                _ => 0,
+            })
+            .unwrap_or(0),
         audio: audio
             .map(|t| {
                 if t.is_ac3 {
                     AUDIO_AC3
                 } else if matches!(t.codec.as_str(), ".mp2" | ".mp3") {
                     AUDIO_MP2
-                } else {
+                } else if t.codec == "mp4a" {
                     AUDIO_AAC
+                } else {
+                    0
                 }
             })
             .unwrap_or(0),

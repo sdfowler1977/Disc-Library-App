@@ -11,7 +11,7 @@
 //! Nero `chpl` box that players understand.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use super::h264::{strip_non_playback_sei, verify_avcc_sample_clean};
@@ -496,63 +496,24 @@ impl Mp4Writer {
             let _ = std::fs::remove_file(scratch);
         }
 
-        let written =
-            std::fs::read(&self.target).map_err(|e| format!("Cannot read the finished file: {e}"))?;
-        verify_clean_metadata(&written)?;
+        // A movie's metadata is its file type and movie header. The media
+        // data box is picture and sound, where any four-byte sequence can
+        // occur by chance, so the header is proved and the payload is not
+        // mistaken for metadata.
+        let mut header = ftyp;
+        header.extend_from_slice(&moov);
+        verify_clean_metadata(&header)?;
         Ok(())
     }
 
-    /// Put a main English track first, followed by the other English tracks
-    /// and then the other languages. Preserve source order within each group.
+    /// Keep every sound track in the order it was declared.
+    ///
+    /// The callers put the selected main track first, followed by the alternate
+    /// tracks. Reordering here moved an alternate ahead of the selected track,
+    /// changed which language a player opened by default, and made verification
+    /// compare the digests in a different order from the one they were built in.
     fn ordered_audio(&self) -> Vec<usize> {
-        if self.audio.len() <= 1 {
-            return (0..self.audio.len()).collect();
-        }
-        let is_english = |code: &[u8; 3]| {
-            let lower = [
-                code[0].to_ascii_lowercase(),
-                code[1].to_ascii_lowercase(),
-                code[2].to_ascii_lowercase(),
-            ];
-            lower == *b"eng"
-        };
-        let is_secondary = |name: &str| {
-            let lower = name.to_ascii_lowercase();
-            lower.contains("commentary")
-                || lower.contains("description")
-                || lower.contains("visually impaired")
-                || lower.contains("director")
-        };
-        let pick = |want_ac3: bool, stereo_only: bool| {
-            self.audio.iter().position(|t| {
-                is_english(&t.spec.language_iso639_2)
-                    && (!stereo_only || t.spec.channels == 2)
-                    && t.spec.is_ac3() == want_ac3
-                    && !is_secondary(&t.spec.name)
-            })
-        };
-        let best = pick(false, true)
-            .or_else(|| pick(true, true))
-            .or_else(|| pick(false, false))
-            .or_else(|| pick(true, false))
-            .or_else(|| {
-                self.audio
-                    .iter()
-                    .position(|t| is_english(&t.spec.language_iso639_2))
-            })
-            .unwrap_or(0);
-        let mut order = vec![best];
-        for idx in 0..self.audio.len() {
-            if idx != best && is_english(&self.audio[idx].spec.language_iso639_2) {
-                order.push(idx);
-            }
-        }
-        for idx in 0..self.audio.len() {
-            if idx != best && !is_english(&self.audio[idx].spec.language_iso639_2) {
-                order.push(idx);
-            }
-        }
-        order
+        (0..self.audio.len()).collect()
     }
 
     fn build_moov(&self, order: &[usize], audio_offsets: &[u64], video_offset: u64, use_co64: bool) -> Vec<u8> {
@@ -1382,10 +1343,62 @@ fn find_child_box<'a>(body: &'a [u8], offset: usize, fourcc: &[u8; 4]) -> Option
         .map(|(_, (start, end))| &rest[start..end])
 }
 
+/// Read one top-level box without loading the rest of the file.
+///
+/// The movie header carries the track tables, so a feature-length payload
+/// never has to be read into memory just to inspect what the file holds.
+fn top_level_box(path: &Path, wanted: &[u8; 4]) -> R<Vec<u8>> {
+    let mut file = File::open(path).map_err(|e| format!("Cannot read the source: {e}"))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("Cannot read the source: {e}"))?
+        .len();
+    let mut position = 0u64;
+    while position.saturating_add(8) <= len {
+        file.seek(SeekFrom::Start(position))
+            .map_err(|e| format!("Cannot read the source: {e}"))?;
+        let mut header = [0u8; 16];
+        file.read_exact(&mut header[..8])
+            .map_err(|e| format!("Cannot read the source: {e}"))?;
+        let mut size = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let code = [header[4], header[5], header[6], header[7]];
+        let mut header_len = 8u64;
+        if size == 1 {
+            file.read_exact(&mut header[8..16])
+                .map_err(|e| format!("Cannot read the source: {e}"))?;
+            size = u64::from_be_bytes([
+                header[8], header[9], header[10], header[11], header[12], header[13],
+                header[14], header[15],
+            ]);
+            header_len = 16;
+        } else if size == 0 {
+            size = len - position;
+        }
+        let Some(end) = position.checked_add(size) else {
+            break;
+        };
+        if size < header_len || end > len {
+            break;
+        }
+        if &code == wanted {
+            let body = usize::try_from(size - header_len)
+                .map_err(|_| "The MP4 header is too large to read".to_string())?;
+            let mut data = vec![0u8; body];
+            file.read_exact(&mut data)
+                .map_err(|e| format!("Cannot read the source: {e}"))?;
+            return Ok(data);
+        }
+        position = end;
+    }
+    Err("Not an MP4 file".into())
+}
+
 /// Read the track tables of an existing MP4 file.
 pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
-    let data = std::fs::read(path).map_err(|e| format!("Cannot read the source: {e}"))?;
-    let moov = find_box(&data, b"moov").ok_or_else(|| "Not an MP4 file".to_string())?;
+    let moov_data = top_level_box(path, b"moov")?;
+    let moov = moov_data.as_slice();
     let movie_clock = find_box(moov, b"mvhd").and_then(|header| {
         let at = if *header.first()? == 1 { 20 } else { 12 };
         Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?))
@@ -1962,8 +1975,14 @@ pub fn clean_aac_sample(sample: &mut [u8]) -> R<()> {
     Ok(())
 }
 
-/// Read one sample of a track out of an open file.
-pub fn read_sample(file: &mut File, track: &Mp4Track, index: usize) -> R<Vec<u8>> {
+/// Read one sample of a track into a caller-owned buffer, so a long
+/// verification pass can reuse the same allocation for every picture.
+pub fn read_sample_into(
+    file: &mut File,
+    track: &Mp4Track,
+    index: usize,
+    buffer: &mut Vec<u8>,
+) -> R<()> {
     let size = *track
         .sizes
         .get(index)
@@ -1973,11 +1992,18 @@ pub fn read_sample(file: &mut File, track: &Mp4Track, index: usize) -> R<Vec<u8>
         .get(index)
         .ok_or_else(|| "Sample offset out of range".to_string())?;
     use std::io::{Read, Seek, SeekFrom};
+    buffer.resize(size as usize, 0);
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("Cannot seek to the sample: {e}"))?;
-    let mut buffer = vec![0u8; size as usize];
-    file.read_exact(&mut buffer)
+    file.read_exact(buffer)
         .map_err(|e| format!("Cannot read the sample: {e}"))?;
+    Ok(())
+}
+
+/// Read one sample of a track out of an open file.
+pub fn read_sample(file: &mut File, track: &Mp4Track, index: usize) -> R<Vec<u8>> {
+    let mut buffer = Vec::new();
+    read_sample_into(file, track, index, &mut buffer)?;
     Ok(buffer)
 }
 
@@ -2257,6 +2283,51 @@ mod tests {
         let tracks = read_tracks(&target).expect("tracks");
         let video = tracks.iter().find(|t| t.is_video()).expect("a video track");
         assert!(video.composition_offsets.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn declared_audio_order_is_the_delivered_default_order() {
+        let dir = scratch_dir("audio-order");
+        let target = dir.join("out.mp4");
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (64usize, 48usize);
+        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
+        let mut writer =
+            Mp4Writer::create(&target, w as u32, h as u32, 25, &MediaTags::default(), &[])
+                .expect("writer");
+        writer.set_video_config(encoder.avcc_record());
+        let y = vec![100u8; w * h];
+        let u = vec![120u8; (w / 2) * (h / 2)];
+        let v = vec![140u8; (w / 2) * (h / 2)];
+        let (sample, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, 0, true);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .expect("video");
+        // The selected main track is declared first; a stereo English alternate
+        // and a French alternate follow. The writer must not promote either
+        // alternate ahead of the selected track.
+        let first = writer.add_audio(AudioTrackSpec::ac3("Original Dolby Digital", *b"eng", 48_000, 6));
+        let second = writer.add_audio(AudioTrackSpec::ac3("English", *b"eng", 48_000, 2));
+        let third = writer.add_audio(AudioTrackSpec::ac3("French", *b"fra", 48_000, 2));
+        for (index, fill) in [(first, 0xAAu8), (second, 0xBB), (third, 0xCC)] {
+            writer.set_audio_frame_samples(index, 1536);
+            writer.write_audio_sample(index, &vec![fill; 768]).expect("audio");
+        }
+        writer.finish().expect("finish");
+        let tracks = read_tracks(&target).expect("tracks");
+        let audio: Vec<_> = tracks.iter().filter(|t| !t.is_video()).collect();
+        assert_eq!(audio.len(), 3);
+        assert_eq!(audio[0].language, *b"eng");
+        assert_eq!(audio[0].channels, 6);
+        assert_eq!(audio[1].language, *b"eng");
+        assert_eq!(audio[1].channels, 2);
+        assert_eq!(audio[2].language, *b"fra");
+        let mut file = std::fs::File::open(&target).expect("open");
+        for (track, fill) in audio.iter().zip([0xAAu8, 0xBB, 0xCC]) {
+            let bytes = read_sample(&mut file, track, 0).expect("sample");
+            assert!(bytes.iter().all(|&b| b == fill));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

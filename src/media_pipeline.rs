@@ -197,7 +197,11 @@ fn padded_size(
     scaled: (u32, u32),
 ) -> ((u32, u32), Option<(usize, usize)>) {
     match request.pad {
-        Some((width, height)) if width > scaled.0 && height > scaled.1 => (
+        Some((width, height))
+            if width >= scaled.0
+                && height >= scaled.1
+                && (width > scaled.0 || height > scaled.1) =>
+        (
             (width & !1, height & !1),
             Some((width as usize, height as usize)),
         ),
@@ -212,6 +216,10 @@ struct PictureState<'a> {
     detail_enabled: bool,
     grain: Option<grain_dither::Settings>,
     neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
+    rescale: scale::Scratch,
+    out_y: Vec<u8>,
+    out_u: Vec<u8>,
+    out_v: Vec<u8>,
 }
 
 impl<'a> PictureState<'a> {
@@ -222,6 +230,10 @@ impl<'a> PictureState<'a> {
             detail_enabled: detail,
             grain,
             neural,
+            rescale: scale::Scratch::new(),
+            out_y: Vec::new(),
+            out_u: Vec::new(),
+            out_v: Vec::new(),
         }
     }
 }
@@ -261,6 +273,18 @@ impl Pictures {
             None => Some((picture.y, picture.cb, picture.cr, width, height)),
         }
     }
+
+    /// Take back the picture still held for deinterlacing at the end of the stream.
+    ///
+    /// The held picture has no picture after it, so the deinterlacer rebuilds it
+    /// against itself and returns it with both fields intact. Without this the
+    /// final picture of every interlaced source would be dropped.
+    fn flush(&mut self) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize)> {
+        self.deinterlacer
+            .as_mut()
+            .and_then(|deinterlacer| deinterlacer.flush())
+            .map(|out| (out.y, out.cb, out.cr, out.width, out.height))
+    }
 }
 
 /// Clean up a decoded picture and bring it to the output size.
@@ -268,7 +292,7 @@ impl Pictures {
 /// The clean-up runs at the size of the source, because that is where the
 /// blocking and the noise are. The picture is then scaled to the output
 /// size.
-fn prepare(
+fn prepare<'s>(
     luma_in: &[u8],
     cb_in: &[u8],
     cr_in: &[u8],
@@ -280,10 +304,18 @@ fn prepare(
     topology: &ComputeTopology,
     cleanup: &cleanup::Cleanup,
     resampler: scale::Resampler,
-    state: &mut PictureState,
-) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    state: &'s mut PictureState,
+) -> R<(&'s [u8], &'s [u8], &'s [u8])> {
+    // Avoid pre-upscale sharpening halos when upscaling (neural SR or HD/4K CAS
+    // restores crisp edges cleanly at the target resolution after scaling).
+    let post_cas_active =
+        cleanup.sharpen > 0.0 && (state.neural.is_some() || (height >= 720 && width > source_width));
+    let mut effective_cleanup = *cleanup;
+    if state.neural.is_some() || post_cas_active {
+        effective_cleanup.sharpen = 0.0;
+    }
     let cleaned = cleanup::clean(
-        cleanup,
+        &effective_cleanup,
         luma_in,
         cb_in,
         cr_in,
@@ -292,62 +324,158 @@ fn prepare(
         &mut state.temporal,
     );
     let mut luma = cleaned.luma;
-    let cb = cleaned.cb;
-    let cr = cleaned.cr;
+    let mut cb = cleaned.cb;
+    let mut cr = cleaned.cr;
     if state.detail_enabled {
-        // The detail filter works on a picture with the chroma packed behind
-        // the luma, so the planes are joined for it and split apart again.
-        let luma_len = source_width * source_height;
-        let mut buffer = vec![0u8; luma_len * 3 / 2];
-        buffer[..luma_len].copy_from_slice(&luma);
-        if state
+        // The detail filter only restores luma; hand it the plane directly
+        // instead of packing a colour picture around it and copying back.
+        let _ = state
             .detail
-            .process(&mut buffer, source_width, source_height)
-            .is_ok()
-        {
-            luma.copy_from_slice(&buffer[..luma_len]);
-        }
+            .process_plane(&mut luma, source_width, source_height);
     }
+    let pad_bars = matches!(
+        pad,
+        Some((padded_width, padded_height))
+            if padded_width >= width
+                && padded_height >= height
+                && (padded_width > width || padded_height > height)
+    );
+    let (final_w, final_h, off_x, off_y) = match pad {
+        Some((padded_width, padded_height)) if pad_bars => (
+            padded_width,
+            padded_height,
+            (padded_width - width) / 2,
+            (padded_height - height) / 2,
+        ),
+        _ => (width, height, 0, 0),
+    };
     if let Some(neural) = state.neural.as_mut() {
         // The neural engine works in colour, so the picture is turned into
-        // colour for it and turned back again afterwards. The picture it
-        // returns sets the size of the output.
-        let rgb = color::yuv420p_to_rgb24(&luma, &cb, &cr, source_width, source_height)?;
+        // colour for it and turned back again afterwards. Use BT.709 decode for
+        // HD/Blu-ray inputs (height >= 720) and BT.601 for SD/DVD inputs so
+        // Blu-ray -> 4K and DVD -> 1080p/4K both preserve exact colours.
+        let rgb = if source_height >= 720 {
+            color::yuv420p_bt709_to_rgb24(&luma, &cb, &cr, source_width, source_height)?
+        } else {
+            color::yuv420p_to_rgb24(&luma, &cb, &cr, source_width, source_height)?
+        };
         let raised = neural(&rgb, source_width, source_height, width, height)?;
-        let (ny, ncb, ncr) = color::rgb24_to_yuv420p(&raised, width, height)?;
-        return Ok((ny, ncb, ncr));
-    }
-    let (luma, cb, cr) = if source_width == width && source_height == height {
-        (luma, cb, cr)
-    } else {
-        scale::rescale_yuv420p(
-            topology,
-            resampler,
-            &luma,
-            &cb,
-            &cr,
-            source_width,
-            source_height,
-            width,
-            height,
-        )
-    };
-    // The scale quantises the picture a second time at the size it is
-    // delivered at, and the clean-up debander ran on the grid of the source.
-    // The delivery-size pass breaks up the banding that second quantisation
-    // leaves before the picture is fitted into its frame.
-    let (luma, cb, cr) = match state.grain.take() {
-        Some(settings) => break_up_bands(width, height, &luma, &cb, &cr, &settings)?,
-        None => (luma, cb, cr),
-    };
-    match pad {
-        Some((padded_width, padded_height))
-            if padded_width > width && padded_height > height =>
-        {
-            Ok(pad_picture(&luma, &cb, &cr, width, height, padded_width, padded_height))
+        if raised.len() != width * height * 3 {
+            return Err("The neural engine returned the wrong picture size".into());
         }
-        _ => Ok((luma, cb, cr)),
+        let (mut ny, ncb, ncr) = if final_h >= 720 {
+            color::rgb24_to_yuv420p_bt709(&raised, width, height)?
+        } else {
+            color::rgb24_to_yuv420p(&raised, width, height)?
+        };
+        if cleanup.sharpen > 0.0 {
+            // Post-SR Contrast-Adaptive Sharpening on the active picture before
+            // pillarbox padding so fine details stay crisp with zero edge halos.
+            let cas_strength = (cleanup.sharpen * 2.0).clamp(0.15, 0.30);
+            cleanup::cas_luma(&mut ny, width, height, cas_strength);
+        }
+        let (ny, ncb, ncr) = if pad_bars {
+            pad_picture(&ny, &ncb, &ncr, width, height, final_w, final_h)
+        } else {
+            (ny, ncb, ncr)
+        };
+        state.out_y = ny;
+        state.out_u = ncb;
+        state.out_v = ncr;
+        return Ok((&state.out_y, &state.out_u, &state.out_v));
     }
+    // Non-neural SD -> HD/4K path: convert BT.601 source planes to BT.709 at
+    // source resolution (<0.4 ms parallel) so output pixels match HD/4K SPS VUI.
+    if source_height < 720 && final_h >= 720 {
+        color::bt601_to_bt709_yuv420p(&mut luma, &mut cb, &mut cr, source_width, source_height);
+    }
+    let grain_settings = state.grain.take();
+    if let Some(settings) = grain_settings {
+        // The precision-domain band breaker runs on the delivered picture
+        // before it is fitted into its frame. This is not the path a film
+        // without the setting takes, so it keeps the straightforward
+        // allocation-per-frame shape.
+        let (l, u, v) = if source_width == width && source_height == height {
+            (luma, cb, cr)
+        } else {
+            scale::rescale_yuv420p(
+                topology,
+                resampler,
+                &luma,
+                &cb,
+                &cr,
+                source_width,
+                source_height,
+                width,
+                height,
+            )
+        };
+        let (l, u, v) = break_up_bands(width, height, &l, &u, &v, &settings)?;
+        let (l, u, v) = if pad_bars {
+            pad_picture(&l, &u, &v, width, height, final_w, final_h)
+        } else {
+            (l, u, v)
+        };
+        state.out_y = l;
+        state.out_u = u;
+        state.out_v = v;
+        return Ok((&state.out_y, &state.out_u, &state.out_v));
+    }
+    let luma_len = final_w * final_h;
+    let chroma_w = final_w / 2;
+    let chroma_h = final_h / 2;
+    let chroma_len = chroma_w * chroma_h;
+    let PictureState {
+        rescale,
+        out_y,
+        out_u,
+        out_v,
+        ..
+    } = state;
+    if out_y.len() != luma_len {
+        *out_y = vec![16u8; luma_len];
+    }
+    if out_u.len() != chroma_len {
+        *out_u = vec![128u8; chroma_len];
+        *out_v = vec![128u8; chroma_len];
+    }
+    rescale.rescale_yuv_into(
+        resampler,
+        &luma,
+        &cb,
+        &cr,
+        source_width,
+        source_height,
+        width,
+        height,
+        out_y,
+        out_u,
+        out_v,
+        final_w,
+        off_y,
+        off_x,
+        chroma_w,
+        off_y / 2,
+        off_x / 2,
+    );
+    if post_cas_active && !pad_bars {
+        let cas_strength = (cleanup.sharpen * 2.0).clamp(0.15, 0.30);
+        cleanup::cas_luma(out_y, final_w, final_h, cas_strength);
+    } else if post_cas_active {
+        // Apply CAS inside the active picture region only so pillarbox bars stay pure black.
+        let mut active = vec![0u8; width * height];
+        for row in 0..height {
+            let src_off = (off_y + row) * final_w + off_x;
+            active[row * width..(row + 1) * width].copy_from_slice(&out_y[src_off..src_off + width]);
+        }
+        let cas_strength = (cleanup.sharpen * 2.0).clamp(0.15, 0.30);
+        cleanup::cas_luma(&mut active, width, height, cas_strength);
+        for row in 0..height {
+            let dst_off = (off_y + row) * final_w + off_x;
+            out_y[dst_off..dst_off + width].copy_from_slice(&active[row * width..(row + 1) * width]);
+        }
+    }
+    Ok((&state.out_y, &state.out_u, &state.out_v))
 }
 
 /// Break up the banding the delivery scale leaves in a picture.
@@ -402,10 +530,28 @@ fn pad_picture(
     let offset_x = (padded_width - width) / 2;
     let offset_y = (padded_height - height) / 2;
     let mut padded_luma = vec![16u8; padded_width * padded_height];
-    for row in 0..height {
-        let from = row * width;
-        let to = (row + offset_y) * padded_width + offset_x;
-        padded_luma[to..to + width].copy_from_slice(&luma[from..from + width]);
+    if height >= 256 {
+        let band = 32usize;
+        let bands = height.div_ceil(band);
+        let dst_ptr = compute::SyncPtr(padded_luma.as_mut_ptr());
+        compute::parallel_for(bands, |b| {
+            let y0 = b * band;
+            let y1 = (y0 + band).min(height);
+            for row in y0..y1 {
+                let from = row * width;
+                let to = (row + offset_y) * padded_width + offset_x;
+                // SAFETY: row bands [y0..y1) write disjoint rows in padded_luma.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(luma.as_ptr().add(from), dst_ptr.offset(to), width);
+                }
+            }
+        });
+    } else {
+        for row in 0..height {
+            let from = row * width;
+            let to = (row + offset_y) * padded_width + offset_x;
+            padded_luma[to..to + width].copy_from_slice(&luma[from..from + width]);
+        }
     }
     let chroma_width = padded_width / 2;
     let chroma_height = padded_height / 2;
@@ -415,11 +561,39 @@ fn pad_picture(
     let source_chroma_height = height / 2;
     let chroma_x = offset_x / 2;
     let chroma_y = offset_y / 2;
-    for row in 0..source_chroma_height {
-        let from = row * source_chroma_width;
-        let to = (row + chroma_y) * chroma_width + chroma_x;
-        padded_cb[to..to + source_chroma_width].copy_from_slice(&cb[from..from + source_chroma_width]);
-        padded_cr[to..to + source_chroma_width].copy_from_slice(&cr[from..from + source_chroma_width]);
+    if source_chroma_height >= 128 {
+        let band = 32usize;
+        let bands = source_chroma_height.div_ceil(band);
+        let cb_ptr = compute::SyncPtr(padded_cb.as_mut_ptr());
+        let cr_ptr = compute::SyncPtr(padded_cr.as_mut_ptr());
+        compute::parallel_for(bands, |b| {
+            let y0 = b * band;
+            let y1 = (y0 + band).min(source_chroma_height);
+            for row in y0..y1 {
+                let from = row * source_chroma_width;
+                let to = (row + chroma_y) * chroma_width + chroma_x;
+                // SAFETY: row bands [y0..y1) write disjoint rows in padded_cb/cr.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        cb.as_ptr().add(from),
+                        cb_ptr.offset(to),
+                        source_chroma_width,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        cr.as_ptr().add(from),
+                        cr_ptr.offset(to),
+                        source_chroma_width,
+                    );
+                }
+            }
+        });
+    } else {
+        for row in 0..source_chroma_height {
+            let from = row * source_chroma_width;
+            let to = (row + chroma_y) * chroma_width + chroma_x;
+            padded_cb[to..to + source_chroma_width].copy_from_slice(&cb[from..from + source_chroma_width]);
+            padded_cr[to..to + source_chroma_width].copy_from_slice(&cr[from..from + source_chroma_width]);
+        }
     }
     (padded_luma, padded_cb, padded_cr)
 }
@@ -726,23 +900,60 @@ fn frame_rate(fps: (u32, u32)) -> u32 {
     }
 }
 /// Encode an MPEG-2 program stream, the shape a DVD video is stored in.
-fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
+fn encode_program_stream(
+request: &mut EncodeRequest) -> R<String> {
     let stream_info = PsDemuxer::probe(request.source)?;
+    let audio_info = match request.audio_stream {
+        Some(stream) => {
+            let info = PsDemuxer::probe_audio(request.source, stream)?;
+            if !info.has_ac3 && !info.has_mp2 {
+                return Err("The selected audio stream could not be read".into());
+            }
+            info
+        }
+        None => stream_info.clone(),
+    };
     if !stream_info.has_video {
         return Err("The program stream has no video".into());
     }
-    let fps = frame_rate(request.frame_rate.unwrap_or(stream_info.fps));
+    let (rate_num, rate_den) = {
+        let (n, d) = request.frame_rate.unwrap_or(stream_info.fps);
+        let n = if n == 0 { 25 } else { n };
+        let d = if d == 0 { 1 } else { d };
+        let rate = n as f64 / d as f64;
+        if rate < 1.0 || rate > 240.0 {
+            (25, 1)
+        } else {
+            (n, d)
+        }
+    };
+    let fps = frame_rate((rate_num, rate_den));
     let (scaled_width, scaled_height) =
         output_size(request, (stream_info.width, stream_info.height))?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
-    let mut demuxer = PsDemuxer::open(request.source)?;
-    if let Some(stream) = request.audio_stream {
-        demuxer = demuxer.only_audio(stream);
-    }
     let total = std::fs::metadata(request.source)
         .map(|m| m.len())
         .unwrap_or(0)
         .max(1);
+    // The source is read, decoded and deinterlaced on a thread of its own.
+    // The pictures are handed over a bounded channel while the previous ones
+    // are being prepared and encoded, so the serial decode work overlaps the
+    // parallel stages instead of leaving the cores idle between them.
+    enum StreamItem {
+        Video {
+            y: Vec<u8>,
+            cb: Vec<u8>,
+            cr: Vec<u8>,
+            width: usize,
+            height: usize,
+            bytes: u64,
+        },
+        Audio {
+            data: Vec<u8>,
+            bytes: u64,
+        },
+        Error(String),
+    }
 
     let topology = active_topology(false);
     let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
@@ -760,24 +971,25 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
         &tags,
         &request.chapters,
     )?;
+    writer.set_picture_rate(rate_num, rate_den)?;
     writer.set_video_config(encoder.avcc_record());
-    let (audio_track, mut mp2_transcode) = if stream_info.has_ac3 {
+    let (audio_track, mut mp2_transcode) = if audio_info.has_ac3 {
         (
             Some(writer.add_audio(AudioTrackSpec::ac3(
                 "English",
                 *b"eng",
-                stream_info.sample_rate.max(1),
-                stream_info.channels.max(1),
+                audio_info.sample_rate.max(1),
+                audio_info.channels.max(1),
             ))),
             None,
         )
-    } else if stream_info.has_mp2 {
-        let out_channels = if stream_info.channels == 1 { 1 } else { 2 };
+    } else if audio_info.has_mp2 {
+        let out_channels = if audio_info.channels == 1 { 1 } else { 2 };
         let out_rate = if matches!(
-            stream_info.sample_rate,
+            audio_info.sample_rate,
             32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
         ) {
-            stream_info.sample_rate
+            audio_info.sample_rate
         } else {
             48_000
         };
@@ -803,9 +1015,88 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
         (None, None)
     };
 
-    let mut reader = Mpeg2Reader::new();
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
-    let mut pictures = Pictures::new(request.deinterlace);
+    let source_path = request.source.to_path_buf();
+    let audio_stream = request.audio_stream;
+    let deinterlace = request.deinterlace;
+    let (source_tx, source_rx) = std::sync::mpsc::sync_channel::<StreamItem>(4);
+    let producer = std::thread::Builder::new()
+        .name("disc-source".to_string())
+        .spawn(move || {
+            let result = (|| -> R<()> {
+                let mut demuxer = PsDemuxer::open(&source_path)?;
+                if let Some(stream) = audio_stream {
+                    demuxer = demuxer.only_audio(stream);
+                }
+                let mut reader = Mpeg2Reader::new();
+                let mut pictures = Pictures::new(deinterlace);
+                let mut last_bytes = 0u64;
+                loop {
+                    let Some(chunk) = demuxer.next_chunk()? else {
+                        break;
+                    };
+                    let bytes = demuxer.bytes_read();
+                    last_bytes = bytes;
+                    match chunk.kind {
+                        EsKind::Video => {
+                            reader.push(&chunk.data);
+                            loop {
+                                let decoded = reader.next_pictures()?;
+                                if decoded.is_empty() {
+                                    break;
+                                }
+                                for picture in decoded {
+                                    if let Some((y, cb, cr, width, height)) = pictures.push(picture) {
+                                        if source_tx
+                                            .send(StreamItem::Video { y, cb, cr, width, height, bytes })
+                                            .is_err()
+                                        {
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        EsKind::Audio => {
+                            let data = chunk.data;
+                            if source_tx.send(StreamItem::Audio { data, bytes }).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                reader.finish();
+                loop {
+                    let decoded = reader.next_pictures()?;
+                    if decoded.is_empty() {
+                        break;
+                    }
+                    for picture in decoded {
+                        if let Some((y, cb, cr, width, height)) = pictures.push(picture) {
+                            if source_tx
+                                .send(StreamItem::Video { y, cb, cr, width, height, bytes: last_bytes })
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                if let Some((y, cb, cr, width, height)) = pictures.flush() {
+                    if source_tx
+                        .send(StreamItem::Video { y, cb, cr, width, height, bytes: last_bytes })
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(message) = result {
+                let _ = source_tx.send(StreamItem::Error(message));
+            }
+        })
+        .map_err(|e| format!("Cannot start the decode thread: {e}"))?;
     let mut audio_pending: Vec<u8> = Vec::new();
     let mut audio_file = match request.audio_out {
         Some(path) => Some(
@@ -816,25 +1107,146 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
     let mut frame_index = 0u64;
     let mut pictures_written = 0u64;
 
-    loop {
-        let Some(chunk) = demuxer.next_chunk()? else {
-            break;
-        };
-        match chunk.kind {
-            EsKind::Video => {
-                reader.push(&chunk.data);
-                loop {
-                    let decoded = reader.next_pictures()?;
-                    if decoded.is_empty() {
+    if state.neural.is_some() {
+        // Overlap neural NPU super-resolution on the calling thread (which owns
+        // the thread-local QNN HTP session) with 10-core parallel CABAC H.264
+        // encoding and MP4 muxing on a dedicated scoped thread via a bounded
+        // 2-frame channel. At 1080p and 4K, H.264 encoding hides completely
+        // behind the Hexagon NPU frame window.
+        enum PreparedItem {
+            Video {
+                y: Vec<u8>,
+                u: Vec<u8>,
+                v: Vec<u8>,
+                pts_us: u64,
+                keyframe: bool,
+            },
+            Audio {
+                data: Vec<u8>,
+            },
+        }
+        let (enc_tx, enc_rx) = std::sync::mpsc::sync_channel::<PreparedItem>(2);
+        let pipeline_result: R<()> = std::thread::scope(|scope| {
+            let enc_ref = &mut encoder;
+            let writer_ref = &mut writer;
+            let mp2_ref = &mut mp2_transcode;
+            let audio_file_ref = &mut audio_file;
+            let audio_pending_ref = &mut audio_pending;
+            let topo_ref = &topology;
+            let encoder_handle = scope.spawn(move || -> R<()> {
+                while let Ok(item) = enc_rx.recv() {
+                    match item {
+                        PreparedItem::Video {
+                            y,
+                            u,
+                            v,
+                            pts_us,
+                            keyframe,
+                        } => {
+                            let (sample, _receipt) =
+                                enc_ref.encode_yuv420p(topo_ref, &y, &u, &v, pts_us, keyframe);
+                            writer_ref.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+                        }
+                        PreparedItem::Audio { data } => {
+                            let Some(track) = audio_track else {
+                                continue;
+                            };
+                            audio_pending_ref.extend_from_slice(&data);
+                            if let Some((mp2_dec, aac_stream, out_rate, out_ch, pcm_buf)) =
+                                mp2_ref.as_mut()
+                            {
+                                let split = mp2::split_syncframes(audio_pending_ref);
+                                for frame in &split.frames {
+                                    if let Some(file) = audio_file_ref.as_mut() {
+                                        use std::io::Write;
+                                        file.write_all(frame).map_err(|e| {
+                                            format!("Cannot write the sound track: {e}")
+                                        })?;
+                                    }
+                                    pcm_buf.clear();
+                                    let info = mp2_dec.decode_frame(frame, pcm_buf)?;
+                                    let in_ch = usize::from(info.channels).max(1);
+                                    let mut pcm_i16 =
+                                        Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
+                                    for sample_frame in pcm_buf.chunks_exact(in_ch) {
+                                        if in_ch == *out_ch {
+                                            for &s in sample_frame {
+                                                pcm_i16.push(
+                                                    (s.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                                                );
+                                            }
+                                        } else if in_ch == 1 && *out_ch == 2 {
+                                            let v = (sample_frame[0].clamp(-1.0, 1.0) * 32767.0)
+                                                .round()
+                                                as i16;
+                                            pcm_i16.push(v);
+                                            pcm_i16.push(v);
+                                        } else {
+                                            let avg = sample_frame.iter().copied().sum::<f32>()
+                                                / in_ch as f32;
+                                            pcm_i16.push(
+                                                (avg.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                                            );
+                                        }
+                                    }
+                                    if info.sample_rate != *out_rate {
+                                        pcm_i16 = aac::resample_pcm_i16(
+                                            &pcm_i16,
+                                            *out_ch,
+                                            info.sample_rate,
+                                            *out_rate,
+                                        );
+                                    }
+                                    for encoded in aac_stream.push(&pcm_i16) {
+                                        writer_ref.set_audio_frame_samples(
+                                            track,
+                                            encoded.samples_per_channel,
+                                        );
+                                        writer_ref.write_audio_sample(track, &encoded.data)?;
+                                    }
+                                }
+                                if split.consumed > 0 {
+                                    audio_pending_ref.drain(..split.consumed);
+                                }
+                            } else {
+                                let split = ac3::split_syncframes(audio_pending_ref);
+                                for frame in &split.frames {
+                                    writer_ref.set_audio_frame_samples(track, 1536);
+                                    writer_ref.write_audio_sample(track, frame)?;
+                                    if let Some(file) = audio_file_ref.as_mut() {
+                                        use std::io::Write;
+                                        file.write_all(frame).map_err(|e| {
+                                            format!("Cannot write the sound track: {e}")
+                                        })?;
+                                    }
+                                }
+                                if split.consumed > 0 {
+                                    audio_pending_ref.drain(..split.consumed);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+
+            let mut prepare_err: Option<String> = None;
+            while let Ok(item) = source_rx.recv() {
+                let progress_bytes;
+                match item {
+                    StreamItem::Error(message) => {
+                        prepare_err = Some(message);
                         break;
                     }
-                    for picture in decoded {
-                        let Some((luma, cb, cr, source_width, source_height)) =
-                            pictures.push(picture)
-                        else {
-                            continue;
-                        };
-                        let (y, u, v) = prepare(
+                    StreamItem::Video {
+                        y: luma,
+                        cb,
+                        cr,
+                        width: source_width,
+                        height: source_height,
+                        bytes,
+                    } => {
+                        match prepare(
                             &luma,
                             &cb,
                             &cr,
@@ -847,118 +1259,183 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
                             &request.cleanup,
                             request.resampler,
                             &mut state,
-                        )?;
-                        let keyframe = frame_index % 48 == 0;
-                        let pts_us = frame_index * 1_000_000 / u64::from(fps.max(1));
-                        let (sample, _receipt) =
-                            encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
-                        writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
-                        frame_index += 1;
-                        pictures_written += 1;
-                    }
-                }
-            }
-            EsKind::Audio => {
-                let Some(track) = audio_track else {
-                    continue;
-                };
-                audio_pending.extend_from_slice(&chunk.data);
-                if let Some((mp2_dec, aac_stream, out_rate, out_ch, pcm_buf)) =
-                    mp2_transcode.as_mut()
-                {
-                    let split = mp2::split_syncframes(&audio_pending);
-                    for frame in &split.frames {
-                        if let Some(file) = audio_file.as_mut() {
-                            use std::io::Write;
-                            file.write_all(frame)
-                                .map_err(|e| format!("Cannot write the sound track: {e}"))?;
-                        }
-                        pcm_buf.clear();
-                        let info = mp2_dec.decode_frame(frame, pcm_buf)?;
-                        let in_ch = usize::from(info.channels).max(1);
-                        let mut pcm_i16 = Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
-                        for sample_frame in pcm_buf.chunks_exact(in_ch) {
-                            if in_ch == *out_ch {
-                                for &s in sample_frame {
-                                    pcm_i16.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
-                                }
-                            } else if in_ch == 1 && *out_ch == 2 {
-                                let v = (sample_frame[0].clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                                pcm_i16.push(v);
-                                pcm_i16.push(v);
-                            } else {
-                                let avg = sample_frame.iter().copied().sum::<f32>() / in_ch as f32;
-                                pcm_i16.push((avg.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                        ) {
+                            Ok(_) => {}
+                            Err(e) => {
+                                prepare_err = Some(e);
+                                break;
                             }
                         }
-                        if info.sample_rate != *out_rate {
-                            pcm_i16 = aac::resample_pcm_i16(
-                                &pcm_i16,
-                                *out_ch,
-                                info.sample_rate,
-                                *out_rate,
-                            );
+                        let y = std::mem::take(&mut state.out_y);
+                        let u = std::mem::take(&mut state.out_u);
+                        let v = std::mem::take(&mut state.out_v);
+                        let keyframe = frame_index % 48 == 0;
+                        let pts_us = (frame_index * 1_000_000 * u64::from(rate_den))
+                            / u64::from(rate_num.max(1));
+                        if enc_tx
+                            .send(PreparedItem::Video {
+                                y,
+                                u,
+                                v,
+                                pts_us,
+                                keyframe,
+                            })
+                            .is_err()
+                        {
+                            break;
                         }
-                        for encoded in aac_stream.push(&pcm_i16) {
-                            writer.set_audio_frame_samples(track, encoded.samples_per_channel);
-                            writer.write_audio_sample(track, &encoded.data)?;
+                        frame_index += 1;
+                        pictures_written += 1;
+                        progress_bytes = bytes;
+                    }
+                    StreamItem::Audio { data, bytes } => {
+                        if enc_tx.send(PreparedItem::Audio { data }).is_err() {
+                            break;
                         }
+                        progress_bytes = bytes;
                     }
-                    if split.consumed > 0 {
-                        audio_pending.drain(..split.consumed);
-                    }
-                } else {
-                    let split = ac3::split_syncframes(&audio_pending);
-                    for frame in &split.frames {
-                        writer.set_audio_frame_samples(track, 1536);
-                        writer.write_audio_sample(track, frame)?;
-                        if let Some(file) = audio_file.as_mut() {
-                            use std::io::Write;
-                            file.write_all(frame)
-                                .map_err(|e| format!("Cannot write the sound track: {e}"))?;
+                }
+                if let Err(e) = request.progress(progress_bytes as f32 / total as f32) {
+                    prepare_err = Some(e);
+                    break;
+                }
+            }
+            drop(enc_tx);
+            let enc_result = encoder_handle
+                .join()
+                .map_err(|_| "The H.264 encoder thread stopped unexpectedly".to_string())?;
+            if let Some(err) = prepare_err {
+                return Err(err);
+            }
+            enc_result
+        });
+        pipeline_result?;
+    } else {
+        'source: loop {
+            let item = match source_rx.recv() {
+                Ok(item) => item,
+                Err(_) => break 'source,
+            };
+            let progress_bytes;
+            match item {
+                StreamItem::Error(message) => return Err(message),
+                StreamItem::Video {
+                    y: luma,
+                    cb,
+                    cr,
+                    width: source_width,
+                    height: source_height,
+                    bytes,
+                } => {
+                    let (y, u, v) = prepare(
+                        &luma,
+                        &cb,
+                        &cr,
+                        source_width,
+                        source_height,
+                        scaled_width as usize,
+                        scaled_height as usize,
+                        pad,
+                        &topology,
+                        &request.cleanup,
+                        request.resampler,
+                        &mut state,
+                    )?;
+                    let keyframe = frame_index % 48 == 0;
+                    let pts_us = (frame_index * 1_000_000 * u64::from(rate_den))
+                        / u64::from(rate_num.max(1));
+                    let (sample, _receipt) =
+                        encoder.encode_yuv420p(&topology, y, u, v, pts_us, keyframe);
+                    writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+                    frame_index += 1;
+                    pictures_written += 1;
+                    progress_bytes = bytes;
+                }
+                StreamItem::Audio { data, bytes } => {
+                    let Some(track) = audio_track else {
+                        continue;
+                    };
+                    audio_pending.extend_from_slice(&data);
+                    progress_bytes = bytes;
+                    if let Some((mp2_dec, aac_stream, out_rate, out_ch, pcm_buf)) =
+                        mp2_transcode.as_mut()
+                    {
+                        let split = mp2::split_syncframes(&audio_pending);
+                        for frame in &split.frames {
+                            if let Some(file) = audio_file.as_mut() {
+                                use std::io::Write;
+                                file.write_all(frame)
+                                    .map_err(|e| format!("Cannot write the sound track: {e}"))?;
+                            }
+                            pcm_buf.clear();
+                            let info = mp2_dec.decode_frame(frame, pcm_buf)?;
+                            let in_ch = usize::from(info.channels).max(1);
+                            let mut pcm_i16 =
+                                Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
+                            for sample_frame in pcm_buf.chunks_exact(in_ch) {
+                                if in_ch == *out_ch {
+                                    for &s in sample_frame {
+                                        pcm_i16.push(
+                                            (s.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                                        );
+                                    }
+                                } else if in_ch == 1 && *out_ch == 2 {
+                                    let v = (sample_frame[0].clamp(-1.0, 1.0) * 32767.0).round()
+                                        as i16;
+                                    pcm_i16.push(v);
+                                    pcm_i16.push(v);
+                                } else {
+                                    let avg = sample_frame.iter().copied().sum::<f32>()
+                                        / in_ch as f32;
+                                    pcm_i16.push(
+                                        (avg.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                                    );
+                                }
+                            }
+                            if info.sample_rate != *out_rate {
+                                pcm_i16 = aac::resample_pcm_i16(
+                                    &pcm_i16,
+                                    *out_ch,
+                                    info.sample_rate,
+                                    *out_rate,
+                                );
+                            }
+                            for encoded in aac_stream.push(&pcm_i16) {
+                                writer.set_audio_frame_samples(track, encoded.samples_per_channel);
+                                writer.write_audio_sample(track, &encoded.data)?;
+                            }
                         }
-                    }
-                    if split.consumed > 0 {
-                        audio_pending.drain(..split.consumed);
+                        if split.consumed > 0 {
+                            audio_pending.drain(..split.consumed);
+                        }
+                    } else {
+                        let split = ac3::split_syncframes(&audio_pending);
+                        for frame in &split.frames {
+                            writer.set_audio_frame_samples(track, 1536);
+                            writer.write_audio_sample(track, frame)?;
+                            if let Some(file) = audio_file.as_mut() {
+                                use std::io::Write;
+                                file.write_all(frame)
+                                    .map_err(|e| format!("Cannot write the sound track: {e}"))?;
+                            }
+                        }
+                        if split.consumed > 0 {
+                            audio_pending.drain(..split.consumed);
+                        }
                     }
                 }
             }
+            request.progress(progress_bytes as f32 / total as f32)?;
         }
-        request.progress(demuxer.bytes_read() as f32 / total as f32)?;
     }
 
-    reader.finish();
-    loop {
-        let decoded = reader.next_pictures()?;
-        if decoded.is_empty() {
-            break;
-        }
-        for picture in decoded {
-            let Some((luma, cb, cr, source_width, source_height)) = pictures.push(picture) else {
-                continue;
-            };
-            let (y, u, v) = prepare(
-                &luma,
-                &cb,
-                &cr,
-                source_width,
-                source_height,
-                scaled_width as usize,
-                scaled_height as usize,
-                pad,
-                &topology,
-                &request.cleanup,
-                request.resampler,
-                &mut state,
-            )?;
-            let keyframe = frame_index % 48 == 0;
-            let pts_us = frame_index * 1_000_000 / u64::from(fps.max(1));
-            let (sample, _receipt) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
-            writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
-            frame_index += 1;
-            pictures_written += 1;
-        }
+    if producer.join().is_err() {
+
+        return Err("The decode thread stopped unexpectedly".into());
+
     }
+
+
 
     if let (Some(track), Some((mp2_dec, aac_stream, out_rate, out_ch, pcm_buf))) =
         (audio_track, mp2_transcode.as_mut())
@@ -1018,9 +1495,9 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
     }
     writer.finish()?;
     request.progress(1.0)?;
-    let audio_label = if stream_info.has_ac3 {
+    let audio_label = if audio_info.has_ac3 {
         "H.264 / AC-3"
-    } else if stream_info.has_mp2 {
+    } else if audio_info.has_mp2 {
         "H.264 / AAC"
     } else {
         "H.264"
@@ -1034,7 +1511,18 @@ fn encode_program_stream(request: &mut EncodeRequest) -> R<String> {
 /// Encode a bare MPEG-2 video elementary stream.
 fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     let info = source::probe(request.source)?;
-    let fps = frame_rate(request.frame_rate.unwrap_or(info.fps));
+    let (rate_num, rate_den) = {
+        let (n, d) = request.frame_rate.unwrap_or(info.fps);
+        let n = if n == 0 { 25 } else { n };
+        let d = if d == 0 { 1 } else { d };
+        let rate = n as f64 / d as f64;
+        if rate < 1.0 || rate > 240.0 {
+            (25, 1)
+        } else {
+            (n, d)
+        }
+    };
+    let fps = frame_rate((rate_num, rate_den));
     let (scaled_width, scaled_height) = target_size(info.size, request.height)?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(false);
@@ -1053,6 +1541,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
         &tags,
         &request.chapters,
     )?;
+    writer.set_picture_rate(rate_num, rate_den)?;
     writer.set_video_config(encoder.avcc_record());
 
     let mut reader = Mpeg2Reader::new();
@@ -1078,39 +1567,46 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     // the stream is closed. Draining is therefore a step of its own, taken
     // after every read and once more after the stream is closed, so the tail
     // of the source is delivered with the rest of it.
-    let mut drain = |reader: &mut Mpeg2Reader| -> R<()> {
+    let mut drain = |reader: &mut Mpeg2Reader, end: bool| -> R<()> {
+        let mut ready: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize)> = Vec::new();
         loop {
             let decoded = reader.next_pictures()?;
             if decoded.is_empty() {
                 break;
             }
             for picture in decoded {
-                let Some((luma, cb, cr, source_width, source_height)) = pictures.push(picture)
-                else {
-                    continue;
-                };
-                let (y, u, v) = prepare(
-                    &luma,
-                    &cb,
-                    &cr,
-                    source_width,
-                    source_height,
-                    scaled_width as usize,
-                    scaled_height as usize,
-                    pad,
-                    &topology,
-                    &cleanup,
-                    resampler,
-                    &mut state,
-                )?;
-                let keyframe = frame_index % 48 == 0;
-                let pts_us = frame_index * 1_000_000 / u64::from(fps.max(1));
-                let (sample, _receipt) =
-                    encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
-                writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
-                frame_index += 1;
-                pictures_written += 1;
+                if let Some(out) = pictures.push(picture) {
+                    ready.push(out);
+                }
             }
+        }
+        if end {
+            if let Some(out) = pictures.flush() {
+                ready.push(out);
+            }
+        }
+        for (luma, cb, cr, source_width, source_height) in ready {
+            let (y, u, v) = prepare(
+                &luma,
+                &cb,
+                &cr,
+                source_width,
+                source_height,
+                scaled_width as usize,
+                scaled_height as usize,
+                pad,
+                &topology,
+                &cleanup,
+                resampler,
+                &mut state,
+            )?;
+            let keyframe = frame_index % 48 == 0;
+            let pts_us = (frame_index * 1_000_000 * u64::from(rate_den)) / u64::from(rate_num.max(1));
+            let (sample, _receipt) =
+                encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
+            writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+            frame_index += 1;
+            pictures_written += 1;
         }
         Ok(())
     };
@@ -1124,11 +1620,11 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
         }
         reader.push(&buffer[..read]);
         read_total += read as u64;
-        drain(&mut reader)?;
+        drain(&mut reader, false)?;
         request.progress(read_total as f32 / total as f32)?;
     }
     reader.finish();
-    drain(&mut reader)?;
+    drain(&mut reader, true)?;
     if pictures_written == 0 {
         return Err("No pictures could be decoded from the source".into());
     }

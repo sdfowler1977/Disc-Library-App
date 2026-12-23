@@ -583,6 +583,9 @@ pub struct Engine {
     /// The difference the measured execution paths showed on the probe.
     deviation: Option<f32>,
     grain_mode: crate::denoise_grain::Mode,
+    /// The thread-local HTP session kept open for the engine's lifetime on the NPU.
+    /// The compiled per-layer graphs stay resident so a film compiles them once.
+    npu_scope: Option<disc_os_ffi::compute::NpuSessionScope>,
 }
 
 impl Engine {
@@ -619,6 +622,13 @@ impl Engine {
             Some(model) => measure_execution(model),
             None => (sr_engine::Execution::Float, None),
         };
+        let npu_scope = if model.is_some()
+            && sr_engine::ModelBackend::selected() == sr_engine::ModelBackend::Npu
+        {
+            Some(disc_os_ffi::compute::npu_session_scope())
+        } else {
+            None
+        };
         Ok(Self {
             plan,
             backend,
@@ -633,6 +643,7 @@ impl Engine {
             execution,
             deviation,
             grain_mode: crate::denoise_grain::Mode::parse(&crate::overrides::denoise_grain_mode()?)?,
+            npu_scope,
         })
     }
 
@@ -796,6 +807,14 @@ impl Engine {
         }
         text.push_str(&format!(" · {}", self.os_accel));
         text
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(scope) = self.npu_scope.take() {
+            let _ = scope.close();
+        }
     }
 }
 

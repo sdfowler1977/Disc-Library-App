@@ -10,6 +10,9 @@
 #![allow(dead_code)]
 
 use super::types::{ExecReceipt, MemoryPolicy};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Memory ceiling derived from the machine and the active policy.
@@ -93,6 +96,275 @@ fn detect_total_memory_bytes() -> u64 {
     32u64 * 1024 * 1024 * 1024
 }
 
+/// The shared worker pool.
+///
+/// The pool keeps one OS thread per core apart from the calling thread alive
+/// for the life of the process. Submitting a job only wakes the workers, so a
+/// picture does not pay for creating a dozen threads at every stage.
+struct JobCtx {
+    f: &'static (dyn Fn(usize) + Sync),
+    next: AtomicUsize,
+    tasks: usize,
+    /// When there are no more tasks than threads each thread takes exactly
+    /// one task by id, so a delayed thread can never make a fast one run two
+    /// slices back to back.
+    static_dispatch: bool,
+    /// Captures the first task panic payload so workers unwind cleanly without
+    /// leaving `remaining > 0` and deadlocking `wait_done()`.
+    panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+struct FinishGuard<'a>(&'a ThreadPool);
+
+impl Drop for FinishGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+fn record_panic(ctx: &JobCtx, payload: Box<dyn std::any::Any + Send>) {
+    let mut slot = ctx.panic.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(payload);
+    }
+}
+
+/// How many pause instructions a worker spins before parking. The media
+/// pipeline dispatches dozens of short jobs back to back per frame, so
+/// keeping workers hot between dispatches avoids the OS wake-up latency that
+/// used to dominate every stage.
+const SPIN_LIMIT: u32 = 60_000;
+
+struct ThreadPool {
+    /// Serialises submissions. Production dispatches from the pipeline
+    /// thread only, but tests and any future caller may submit from several
+    /// threads; the job slot below is single-occupancy.
+    submit_lock: Mutex<()>,
+    generation: AtomicU64,
+    ctx: AtomicUsize,
+    remaining: AtomicUsize,
+    sleep_lock: Mutex<()>,
+    sleep_cv: Condvar,
+    done_lock: Mutex<()>,
+    done_cv: Condvar,
+    sleepers: AtomicUsize,
+    done_waiting: AtomicUsize,
+    workers: usize,
+}
+
+impl ThreadPool {
+    fn new(workers: usize) -> Arc<Self> {
+        let pool = Arc::new(Self {
+            submit_lock: Mutex::new(()),
+            generation: AtomicU64::new(0),
+            ctx: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(0),
+            sleep_lock: Mutex::new(()),
+            sleep_cv: Condvar::new(),
+            done_lock: Mutex::new(()),
+            done_cv: Condvar::new(),
+            sleepers: AtomicUsize::new(0),
+            done_waiting: AtomicUsize::new(0),
+            workers,
+        });
+        for index in 0..workers {
+            let worker_pool = Arc::clone(&pool);
+            std::thread::Builder::new()
+                .name("disc-worker".to_string())
+                .spawn(move || worker_loop(worker_pool, index + 1))
+                .expect("worker thread");
+        }
+        pool
+    }
+
+    #[inline]
+    fn finish(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+            && self.done_waiting.load(Ordering::SeqCst) > 0
+        {
+            let _guard = self.done_lock.lock().expect("done lock");
+            self.done_cv.notify_all();
+        }
+    }
+
+    fn wait_done(&self) {
+        let start = Instant::now();
+        let mut spins = 0u32;
+        while self.remaining.load(Ordering::Acquire) != 0 {
+            if spins & 0x3FF == 0 && start.elapsed() >= std::time::Duration::from_micros(120) {
+                let guard = self.done_lock.lock().expect("done lock");
+                if self.remaining.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                self.done_waiting.fetch_add(1, Ordering::SeqCst);
+                if self.remaining.load(Ordering::SeqCst) != 0 {
+                    let _ = self
+                        .done_cv
+                        .wait_timeout(guard, std::time::Duration::from_micros(1000))
+                        .expect("done wait");
+                }
+                self.done_waiting.fetch_sub(1, Ordering::SeqCst);
+                spins = 0;
+                continue;
+            }
+            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+        }
+    }
+
+    fn run<F: Fn(usize) + Sync>(&self, tasks: usize, f: F) {
+        if tasks == 0 {
+            return;
+        }
+        if self.workers == 0 || tasks == 1 {
+            for index in 0..tasks {
+                f(index);
+            }
+            return;
+        }
+        let _submit = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let static_dispatch = tasks <= self.workers + 1;
+        let ctx = JobCtx {
+            f: unsafe {
+                std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(&f)
+            },
+            next: AtomicUsize::new(0),
+            tasks,
+            static_dispatch,
+            panic: Mutex::new(None),
+        };
+        self.ctx
+            .store((&ctx as *const JobCtx) as usize, Ordering::Release);
+        self.remaining.store(self.workers + 1, Ordering::Release);
+        let next_generation = self.generation.load(Ordering::Relaxed).wrapping_add(1);
+        self.generation.store(next_generation, Ordering::SeqCst);
+        if self.sleepers.load(Ordering::SeqCst) > 0 {
+            let _guard = self.sleep_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.sleep_cv.notify_all();
+        }
+        {
+            let _finish_guard = FinishGuard(self);
+            let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if static_dispatch {
+                    f(0);
+                } else {
+                    loop {
+                        let index = ctx.next.fetch_add(1, Ordering::Relaxed);
+                        if index >= tasks {
+                            break;
+                        }
+                        f(index);
+                    }
+                }
+            }));
+            if let Err(payload) = run_result {
+                record_panic(&ctx, payload);
+            }
+        }
+        self.wait_done();
+        let panic_payload = ctx
+            .panic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
+fn worker_loop(pool: Arc<ThreadPool>, worker_id: usize) {
+    const HOT_SPIN: std::time::Duration = std::time::Duration::from_micros(120);
+    let mut seen_generation = 0u64;
+    loop {
+        let mut generation = pool.generation.load(Ordering::Acquire);
+        if generation == seen_generation {
+            let start = Instant::now();
+            let mut spins = 0u32;
+            while generation == seen_generation {
+                if spins & 0x3FF == 0 && start.elapsed() >= HOT_SPIN {
+                    let mut guard = pool.sleep_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    generation = pool.generation.load(Ordering::SeqCst);
+                    if generation == seen_generation {
+                        pool.sleepers.fetch_add(1, Ordering::SeqCst);
+                        if pool.generation.load(Ordering::SeqCst) == seen_generation {
+                            guard = pool
+                                .sleep_cv
+                                .wait(guard)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        pool.sleepers.fetch_sub(1, Ordering::SeqCst);
+                        generation = pool.generation.load(Ordering::Acquire);
+                    }
+                    spins = 0;
+                    continue;
+                }
+                std::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                generation = pool.generation.load(Ordering::Acquire);
+            }
+        }
+        seen_generation = generation;
+        let ctx_ptr = pool.ctx.load(Ordering::Acquire);
+        let ctx = unsafe { &*(ctx_ptr as *const JobCtx) };
+        let _finish_guard = FinishGuard(&pool);
+        let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if ctx.static_dispatch {
+                if worker_id < ctx.tasks {
+                    (ctx.f)(worker_id);
+                }
+            } else {
+                loop {
+                    let index = ctx.next.fetch_add(1, Ordering::Relaxed);
+                    if index >= ctx.tasks {
+                        break;
+                    }
+                    (ctx.f)(index);
+                }
+            }
+        }));
+        if let Err(payload) = run_result {
+            record_panic(ctx, payload);
+        }
+    }
+}
+
+fn pool() -> &'static ThreadPool {
+    static POOL: OnceLock<Arc<ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+        // The calling thread joins every job and the pipeline keeps one
+        // producer thread decoding the next picture, so one worker slot per
+        // core would oversubscribe the machine and a preempted worker would
+        // stall the barrier for a full scheduler quantum.
+        ThreadPool::new(cores.saturating_sub(2))
+    })
+}
+
+/// A raw pointer that can be shared with pool workers when each worker
+/// writes a disjoint region.
+#[derive(Clone, Copy)]
+pub struct SyncPtr<T>(pub *mut T);
+unsafe impl<T> Send for SyncPtr<T> {}
+unsafe impl<T> Sync for SyncPtr<T> {}
+
+impl<T> SyncPtr<T> {
+    /// Offset the pointer. A method call keeps closures capturing the whole
+    /// wrapper, which is `Sync`, instead of the bare raw pointer field.
+    #[inline]
+    pub unsafe fn offset(&self, count: usize) -> *mut T {
+        self.0.add(count)
+    }
+}
+
+/// Run `tasks` independent indexed jobs across the worker pool.
+pub fn parallel_for<F: Fn(usize) + Sync>(tasks: usize, f: F) {
+    pool().run(tasks, f);
+}
+
 /// Bounded multicore parallel map preserving deterministic output order.
 pub fn parallel_map<T, R, F>(
     topology: &ComputeTopology,
@@ -110,19 +382,38 @@ where
     let results = if workers <= 1 || items.len() <= 1 {
         items.iter().map(&f).collect()
     } else {
+        struct ResultCell<T>(UnsafeCell<Vec<T>>);
+        unsafe impl<T> Sync for ResultCell<T> {}
+        impl<T> ResultCell<T> {
+            fn new() -> Self {
+                Self(UnsafeCell::new(Vec::new()))
+            }
+            unsafe fn set(&self, value: Vec<T>) {
+                *self.0.get() = value;
+            }
+            fn take(self) -> Vec<T> {
+                self.0.into_inner()
+            }
+        }
+        let cells: Vec<ResultCell<R>> = (0..workers).map(|_| ResultCell::new()).collect();
         let chunk_size = items.len().div_ceil(workers);
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(workers);
-            for chunk in items.chunks(chunk_size) {
-                let func = &f;
-                handles.push(s.spawn(move || chunk.iter().map(func).collect::<Vec<R>>()));
+        parallel_for(workers, |worker| {
+            let offset = worker * chunk_size;
+            let values = if offset < items.len() {
+                let end = (offset + chunk_size).min(items.len());
+                items[offset..end].iter().map(&f).collect::<Vec<R>>()
+            } else {
+                Vec::new()
+            };
+            unsafe {
+                cells[worker].set(values);
             }
-            let mut out = Vec::with_capacity(items.len());
-            for h in handles {
-                out.extend(h.join().expect("worker thread panicked"));
-            }
-            out
-        })
+        });
+        let mut out = Vec::with_capacity(items.len());
+        for cell in cells {
+            out.extend(cell.take());
+        }
+        out
     };
     let receipt = ExecReceipt {
         operation: operation.to_string(),
@@ -140,4 +431,30 @@ where
         elapsed_us: start.elapsed().as_micros() as u64,
     };
     (results, receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn parallel_for_recovers_after_task_panic() {
+        let caught = std::panic::catch_unwind(|| {
+            parallel_for(8, |index| {
+                if index == 3 {
+                    panic!("simulated worker panic");
+                }
+            });
+        });
+        assert!(caught.is_err(), "panic from worker must propagate to caller");
+
+        // Subsequent jobs on the same shared pool must still complete cleanly
+        // without deadlocking.
+        let sum = AtomicUsize::new(0);
+        parallel_for(16, |index| {
+            sum.fetch_add(index + 1, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), (16 * 17) / 2);
+    }
 }

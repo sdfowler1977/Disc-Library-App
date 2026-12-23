@@ -94,6 +94,44 @@ fn timing_retry(error: &str) -> bool {
     error.starts_with("Title duration mismatch,") || error == "Frame cadence changed"
         || error.starts_with("Picture count mismatch:")
 }
+/// Clear an unusable cached encode so the retry renders from the source.
+///
+/// A legacy or interrupted render may leave an output that cannot be
+/// rechecked. Removing its receipts, output and scratch parts makes the next
+/// pass take the ordinary fresh-render path instead of trusting stale state.
+fn clear_recheck_cache(job: &Path) -> R<()> {
+    for name in [
+        "encoded.json",
+        "audio-check.json",
+        "audio-check.txt",
+        "audio-check.log",
+        "encoded.mp4",
+        "original.ac3",
+        "convert.txt",
+    ] {
+        match fs::remove_file(job.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cannot clear the stale encode: {e}")),
+        }
+    }
+    if let Ok(entries) = fs::read_dir(job) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("encoded.mp4.part.")
+            {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("Cannot clear the stale encode: {e}")),
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 include!("automatic.rs");
 #[cfg(test)]
@@ -129,6 +167,9 @@ impl Job {
             .filter(|d| d.kind == "DVD")
             .ok_or("The AI DVD mode requires a mounted movie DVD. Use Adaptive for a file.")?;
         self.name = clean(&self.name);
+        if self.name.is_empty() && !self.manual.load(Ordering::Relaxed) {
+            self.name = crate::queue::drive_title(&drive.root, &drive.label, &drive);
+        }
         if self.name.is_empty() && self.manual.load(Ordering::Relaxed) {
             self.event(tx, "Review", 0., "Enter a movie name to continue");
             return Ok(());
@@ -305,6 +346,9 @@ impl Job {
         }
         if !drives().contains(&drive) {
             return Err("Reinsert the original DVD".into());
+        }
+        if self.name.is_empty() && !self.manual.load(Ordering::Relaxed) {
+            self.name = crate::queue::drive_title(&drive.root, &drive.label, &drive);
         }
         if self.name.is_empty() {
             self.event(tx, "Review", 0., "Enter a movie name to continue");
@@ -504,7 +548,7 @@ impl Job {
                     if recheck && !crate::planner::damaged_source(job) {
                         crate::reliability::step(self,"cached_encode_retry",&error);
                         // A stale or incomplete cache may never skip the fresh render.
-                        fs::remove_file(job.join("convert.txt")).msg()?;
+                        clear_recheck_cache(job)?;
                     } else if !timing && timing_retry(&error) && !crate::planner::damaged_source(job) {
                         crate::reliability::step(self,"timing_retry",&error);
                         timing = true;
@@ -549,6 +593,7 @@ impl Job {
             || crate::planner::damaged_source(&job) { return None; }
         if idx["tracks"].as_array().is_some_and(|t|t.len()>1) && idx["reader_audio"]!=128 && idx["multi_audio"]!=true && !job.join("sectors.json").exists(){return None}
         let bytes = crate::playback::complete_read(&job).ok()?;
+        crate::playback::ensure_owned_navigation_log(&drive.root, &job).ok()?;
         let encoded = record(&job.join("encoded.json")).is_ok_and(|report| {
             report["source_bytes"] == bytes && report["selection"] == idx
                 && file_count(&job.join("encoded.mp4")) > 0

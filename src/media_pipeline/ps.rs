@@ -162,6 +162,27 @@ impl PsDemuxer {
         })
     }
 
+    /// Probe only one audio stream, so its sample rate and channel count are
+    /// reported even when other soundtracks appear earlier in the program.
+    pub fn probe_audio(path: &Path, stream_id: u8) -> R<PsStreamInfo> {
+        let mut demuxer = Self::open(path)?.only_audio(stream_id);
+        demuxer.probing = true;
+        while demuxer.file_offset < PROBE_LIMIT && demuxer.next_chunk()?.is_some() {
+            if demuxer.saw_ac3 || demuxer.saw_mp2 {
+                break;
+            }
+        }
+        Ok(PsStreamInfo {
+            has_video: demuxer.saw_video,
+            has_ac3: demuxer.saw_ac3,
+            has_mp2: demuxer.saw_mp2,
+            width: demuxer.width,
+            height: demuxer.height,
+            fps: demuxer.fps,
+            sample_rate: demuxer.sample_rate,
+            channels: demuxer.channels,
+        })
+    }
     pub fn bytes_read(&self) -> u64 {
         self.file_offset
     }
@@ -728,6 +749,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn probe_audio_reports_the_selected_stream_layout() {
+        let dir = crate::media_pipeline::scratch_dir("disc-ps", "selected-layout");
+        let path = dir.join("selected.mpg");
+        let stereo = generate_ac3_stream(1, Ac3Role::Main);
+        let mut six = generate_ac3_stream(1, Ac3Role::Main);
+        crate::media_pipeline::ac3::set_channels_for_test(&mut six, 7, true);
+        assert_eq!(crate::media_pipeline::ac3::parse_frame_header(&six).unwrap().channels, 6);
+        let mut first = vec![0x82, 0, 0, 1];
+        first.extend_from_slice(&stereo);
+        let mut second = vec![0x80, 0, 0, 1];
+        second.extend_from_slice(&six);
+        let mut ps = Vec::new();
+        ps.extend(pes(0xBD, &first));
+        ps.extend(pes(0xBD, &second));
+        std::fs::write(&path, ps).unwrap();
+        assert_eq!(PsDemuxer::probe(&path).unwrap().channels, 2);
+        let chosen = PsDemuxer::probe_audio(&path, 0x80).unwrap();
+        assert!(chosen.has_ac3);
+        assert_eq!(chosen.channels, 6);
+        assert_eq!(PsDemuxer::probe_audio(&path, 0x82).unwrap().channels, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     fn pes(id: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = vec![0, 0, 1, id];
         out.extend_from_slice(&((payload.len() + 3) as u16).to_be_bytes());

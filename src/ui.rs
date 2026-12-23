@@ -49,6 +49,7 @@ struct App {
     tx: Sender<Job>,
     page: Page,
     tab: usize,
+    hide_saved_in_all: bool,
     offset: usize,
     selected: String,
     title: String,
@@ -230,6 +231,8 @@ impl App {
         let cap_windows = crate::capture_select::list_windows();
         let cap_picker_decl = crate::dazzle_monitor_picker::validate_shipped_declaration()
             .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
+        let mut jobs = history();
+        sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -238,13 +241,14 @@ impl App {
             drives: vec![],
             di: 0,
             seen: Default::default(),
-            jobs: history(),
+            jobs,
             last_sync: Instant::now(),
             menu_next: false,
             rx,
             tx,
             page: Page::Main,
             tab: 0,
+            hide_saved_in_all: false,
             offset: 0,
             selected: String::new(),
             title: String::new(),
@@ -522,23 +526,40 @@ impl App {
         // job instead of leaving another failed entry in the review list.
         if self.cfg.queen && !self.menu_next && !d.as_ref().is_some_and(crate::queue::sound_pending) {
             if let Some(disc) = d.as_ref().filter(|v| v.kind == "DVD" && !v.key.is_empty()) {
-                if let Some(i) = self.jobs.iter().position(|j| j.drive.as_ref() == Some(disc)
-                    && (matches!(j.phase.as_str(), "Attention" | "Needs selection" | "Stopped" | "Bonus disc") || j.phase=="Review"&&j.batch_file().is_file()) && j.ready.as_os_str().is_empty()
-                    && (!j.name.is_empty() || j.batch_file().is_file()) && j.source == p) {
+                if let Some(i) = self.jobs.iter().position(|j| {
+                    let review_unnamed = j.phase == "Review"
+                        && j.name.is_empty()
+                        && j.drive.as_ref().is_some_and(|v| v.kind == "DVD");
+                    j.drive.as_ref() == Some(disc)
+                        && (matches!(j.phase.as_str(), "Attention" | "Needs selection" | "Stopped" | "Bonus disc")
+                            || j.phase == "Review" && (j.batch_file().is_file() || review_unnamed))
+                        && j.ready.as_os_str().is_empty()
+                        && (!j.name.is_empty() || j.batch_file().is_file() || review_unnamed)
+                        && j.source == p
+                }) {
                     let mut job = self.jobs.remove(i);
-                    job.trigger=trigger;
-                    job.stop = Arc::new(AtomicBool::new(false));
-                    job.paused = Arc::new(AtomicBool::new(false));
-                    job.manual = Arc::new(AtomicBool::new(false));
-                    job.phase = "Scanning".into();
-                    job.note = "Checking previous DVD progress".into();
-                    job.pct = 0.;
-                    job.clone().spawn(self.tx.clone(), self.cfg.clone(), true);
-                    self.jobs.insert(0, job);
-                    self.mcp.update(&self.jobs);
-                    self.tab = 0;
-                    self.offset = 0;
-                    return;
+                    if job.name.is_empty() {
+                        if let Some(disc) = job.drive.clone() {
+                            job.name = crate::queue::drive_title(&job.source, &job.label, &disc);
+                        }
+                    }
+                    if job.name.is_empty() && !job.batch_file().is_file() {
+                        self.jobs.insert(i, job);
+                    } else {
+                        job.trigger=trigger;
+                        job.stop = Arc::new(AtomicBool::new(false));
+                        job.paused = Arc::new(AtomicBool::new(false));
+                        job.manual = Arc::new(AtomicBool::new(false));
+                        job.phase = "Scanning".into();
+                        job.note = "Checking previous DVD progress".into();
+                        job.pct = 0.;
+                        job.clone().spawn(self.tx.clone(), self.cfg.clone(), true);
+                        self.jobs.insert(0, job);
+                        self.mcp.update(&self.jobs);
+                        self.tab = 0;
+                        self.offset = 0;
+                        return;
+                    }
                 }
             }
         }
@@ -647,6 +668,9 @@ impl App {
             change = true
         }
         while let Ok(j) = self.rx.try_recv() {
+            if j.phase == "Saved" {
+                self.hide_saved_in_all = false;
+            }
             if let Some(old) = self.jobs.iter_mut().find(|x| x.id == j.id) {
                 if old.phase != j.phase {
                     self.status = format!("{}    /    {}    •    {}", j.title(), j.phase, j.note)
@@ -660,13 +684,17 @@ impl App {
         }
         if self.last_sync.elapsed() >= Duration::from_secs(2) {
             self.last_sync=Instant::now();
-            if sync_saved(&mut self.jobs){
+            let synced_bg = sync_saved(&mut self.jobs);
+            let synced_folders = sync_folder_saved(&mut self.jobs, std::path::Path::new(&self.cfg.dest));
+            if synced_bg || synced_folders {
                 if let Some(i)=self.index().filter(|&i|self.jobs[i].phase=="Saved" || self.jobs[i].external){
                     self.title=self.jobs[i].title();
                 }
-                self.status=if let Some(j)=self.jobs.iter().find(|j|j.external) {
-                    format!("{}    /    {}    •    {}",j.title(),j.phase,j.note)
-                }else{"Background job updated. The queue has been refreshed.".into()};
+                if synced_bg {
+                    self.status=if let Some(j)=self.jobs.iter().find(|j|j.external) {
+                        format!("{}    /    {}    •    {}",j.title(),j.phase,j.note)
+                    }else{"Background job updated. The queue has been refreshed.".into()};
+                }
                 change=true;
             }
         }
@@ -1402,7 +1430,28 @@ impl App {
             .iter()
             .filter(|j| j.needs_review(&self.jobs))
             .count();
-        let l0 = format!("All  {}", self.jobs.len());
+        let all_count = self
+            .jobs
+            .iter()
+            .filter(|j| !(self.hide_saved_in_all && j.phase == "Saved"))
+            .count();
+        let has_clearable = self
+            .jobs
+            .iter()
+            .any(|j| !j.active() && (!j.id.starts_with("folder:") || !self.hide_saved_in_all));
+        if has_clearable {
+            self.btn(
+                c,
+                left + wide - 442,
+                yy + 9,
+                114,
+                30,
+                "clear_finished",
+                "Clear finished",
+                0,
+            );
+        }
+        let l0 = format!("All  {all_count}");
         let l1 = format!("Review  {review}");
         let l2 = format!("Saved  {saved}");
         self.seg_row(
@@ -1423,7 +1472,7 @@ impl App {
             .filter(|j| match self.tab {
                 1 => j.needs_review(&self.jobs),
                 2 => j.phase == "Saved",
-                _ => true,
+                _ => !(self.hide_saved_in_all && j.phase == "Saved"),
             })
             .cloned()
             .collect();

@@ -422,10 +422,19 @@ impl App {
             self.btn(c, x, t + 341, 134, 36, "copy", "Copy details", 0)
         }
         if can {
-            self.btn(c, x + 144, t + 341, 165, 36, "archive", "Archive job", 0)
+            self.btn(c, x + 144, t + 341, 126, 36, "archive", "Archive job", 0);
+            self.btn(c, x + 280, t + 341, 108, 36, "remove_job", "Remove", 0);
+        } else if !j.active() {
+            if !j.id.starts_with("folder:") {
+                self.btn(c, x + 144, t + 341, 134, 36, "remove_job", "Remove entry", 0);
+            }
+            if j.phase == "Saved" && j.saved.is_file() {
+                let dx = if j.id.starts_with("folder:") { x + 144 } else { x + 288 };
+                self.btn(c, dx, t + 341, 134, 36, "delete_saved_file", "Delete file", 4);
+            }
         }
         if self.cfg.queen && j.drive.as_ref().is_some_and(|d|d.kind=="DVD") && (can || Self::can_take_over(&j)){
-            self.btn(c,x+320,t+341,158,36,"job_menu","DVD menu",2);
+            self.btn(c,x+398,t+341,158,36,"job_menu","DVD menu",2);
         }
         if can && j.can_repair() {
             self.btn(c,x,t+383,165,36,"donor","Match DVD folder",2);
@@ -1548,7 +1557,11 @@ impl App {
                     self.apply()?
                 }
             }
-            "setup" | "apply" => self.apply()?,
+            "setup" | "apply" => {
+                self.apply()?;
+                sync_folder_saved(&mut self.jobs, std::path::Path::new(&self.cfg.dest));
+                self.mcp.update(&self.jobs);
+            }
             "watch" | "ai" | "dest" => {
                 if let Some(p) = pick(
                     self.win,
@@ -2723,6 +2736,44 @@ impl App {
                     )),
                 );
                 self.status = "Job details copied.".into()
+            }
+            "clear_finished" => {
+                let cleared = clear_finished_jobs(&mut self.jobs, std::path::Path::new(&self.cfg.dest))?;
+                self.hide_saved_in_all = true;
+                self.seen.clear();
+                self.offset = 0;
+                self.mcp.update(&self.jobs);
+                self.status = if cleared > 0 {
+                    format!("Cleared {cleared} completed job(s). Saved tab reflects your movie folder.")
+                } else {
+                    "Cleared completed items from All. Saved tab reflects your movie folder.".into()
+                };
+            }
+            "remove_job" => {
+                let Some(idx) = self.index() else { return Ok(()) };
+                let id = self.jobs[idx].id.clone();
+                let title = remove_job_entry(&mut self.jobs, &id, false)?;
+                sync_folder_saved(&mut self.jobs, std::path::Path::new(&self.cfg.dest));
+                self.seen.clear();
+                self.mcp.update(&self.jobs);
+                self.status = format!("Removed {title} from queue.");
+                self.close();
+            }
+            "delete_saved_file" => {
+                let Some(idx) = self.index() else { return Ok(()) };
+                let id = self.jobs[idx].id.clone();
+                let path_text = self.jobs[idx].saved.display().to_string();
+                if confirm(
+                    self.win,
+                    &format!("Delete this video file from your library folder?\n\n{path_text}"),
+                ) {
+                    let title = remove_job_entry(&mut self.jobs, &id, true)?;
+                    sync_folder_saved(&mut self.jobs, std::path::Path::new(&self.cfg.dest));
+                    self.seen.clear();
+                    self.mcp.update(&self.jobs);
+                    self.status = format!("Deleted {title}.");
+                    self.close();
+                }
             }
             "archive" | "restore" => {
                 let j = &mut self.jobs[ii];
