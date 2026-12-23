@@ -383,6 +383,10 @@ pub fn cli(a: &[String]) -> R<String> {
          let mode=crate::denoise_grain::Mode::parse(arg(i+1)?)?;
          crate::overrides::set_cli_override("denoise_grain_mode", "--grain-mode", mode.label());
      }
+     if let Some(i)=a.iter().position(|s|s=="--upscale-mode") {
+         let mode=arg(i+1)?;
+         crate::overrides::set_cli_override("upscale_mode", "--upscale-mode", mode);
+     }
      if let Some(i)=a.iter().position(|s|s=="--backend"){backend=arg(i+1)?.to_owned()}
      for s in a.iter(){match s.as_str(){"--denoise"=>denoise=true,"--no-denoise"=>denoise=false,"--sharpen"=>sharpen=true,"--no-sharpen"=>sharpen=false,_=>{}}}
      let weights=if let Some(i)=a.iter().position(|s|s=="--weights") {

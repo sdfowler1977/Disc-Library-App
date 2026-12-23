@@ -668,24 +668,35 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
         }
         Ok(())
     };
-    let weights=dvd_model_weights()?;
     let extra=crate::overrides::load_extra_settings();
+    let upscale_mode_cfg=crate::overrides::resolve_upscale_mode(&extra).value;
+    let hw_workers=crate::sr_engine::ModelBackend::parallel_workers();
+    let resolved_tier=crate::temporal_vsr::resolve_effective_mode(&upscale_mode_cfg,&hw_workers);
     let ai_backend=crate::overrides::resolve_upscale_ai_backend(&extra).value;
     let ai_denoise=crate::overrides::resolve_upscale_denoise(&extra).value;
     let ai_sharpen=crate::overrides::resolve_upscale_sharpen(&extra).value;
+    let weights_opt=if resolved_tier==crate::temporal_vsr::ResolvedUpscaleMode::Fast {
+        None
+    } else {
+        Some(dvd_model_weights()?)
+    };
     let parallel_pool=if !elementary {
-        crate::upscale_rust::ParallelNeuralPool::try_open(
-            &ai_backend,Some(&weights),ai_denoise,ai_sharpen)?
+        match weights_opt.as_deref() {
+            Some(w)=>crate::upscale_rust::ParallelNeuralPool::try_open_with_mode(
+                &ai_backend,Some(w),ai_denoise,ai_sharpen,&upscale_mode_cfg)?,
+            None=>None,
+        }
     } else {
         None
     };
+    let use_neural_callback = parallel_pool.is_none() && weights_opt.is_some();
     let mut neural_engine:Option<crate::upscale_rust::Engine>=None;
     let mut neural_plan:Option<crate::upscale_rust::Plan>=None;
     let mut neural=|rgb:&[u8],sw:usize,sh:usize,tw:usize,th:usize|->R<Vec<u8>>{
         let plan=crate::upscale_rust::Plan::validate(sw as u64,sh as u64,tw as u64,th as u64)?;
         if neural_plan!=Some(plan){
             neural_engine=Some(crate::upscale_rust::Engine::open(
-                &ai_backend,Some(&weights),plan,ai_denoise,ai_sharpen)?);
+                &ai_backend,weights_opt.as_deref(),plan,ai_denoise,ai_sharpen)?);
             neural_plan=Some(plan);
         }
         neural_engine.as_mut()
@@ -707,15 +718,16 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
         frame_rate:Some((numerator,denominator)),
         target:Some(plan.scaled),
         pad:Some(plan.output),
-        // The AI model performs detail restoration and sharpening itself;
-        // running the separate planar detail filter first double-processes it.
-        detail:false,
+        // In Fast SOTA mode (no neural SR), run owned self-supervised detail
+        // reconstruction for non-grain films; in neural modes the AI model
+        // restores detail directly so double-processing is avoided.
+        detail:resolved_tier==crate::temporal_vsr::ResolvedUpscaleMode::Fast && !q.grain(),
         grain:None,
         audio_stream:Some(audio_pid),
         // The sound of a cut title sits in its own file, so it is carried
         // over by hand.
         audio_out:if elementary{None}else{Some(&audio_path)},
-        neural:if parallel_pool.is_some(){None}else{Some(&mut neural)},
+        neural:if use_neural_callback{Some(&mut neural)}else{None},
         progress:&mut progress_report,
     };
     let report=match parallel_pool.as_ref() {
@@ -727,6 +739,8 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
     drop(neural);
     let ai_report=if let Some(pool)=parallel_pool.as_ref() {
         pool.describe(720,480,plan.scaled.0 as usize,plan.scaled.1 as usize)
+    } else if resolved_tier==crate::temporal_vsr::ResolvedUpscaleMode::Fast {
+        format!("Upscale -> {}x{} via {} (Detail Recon + Lanczos-3 + BT.709 + CAS)", plan.scaled.0, plan.scaled.1, resolved_tier.label())
     } else {
         neural_engine.as_ref().map(|engine|engine.describe()).unwrap_or_default()
     };

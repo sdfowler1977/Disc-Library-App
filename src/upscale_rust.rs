@@ -837,38 +837,64 @@ impl Drop for Engine {
 /// Output handed from a Stage-2 accelerator worker to Stage-3 CPU post-processing.
 pub(crate) enum WorkerFrameOutput {
     Rgb(Vec<u8>),
-    NpuRaw(sr_engine::NpuRawOutput),
+    NpuRaw {
+        raw: sr_engine::NpuRawOutput,
+        crop: Option<crate::temporal_vsr::ActiveCrop>,
+    },
 }
 
 /// Shared multi-accelerator super-resolution configuration for ordered 3-stage
-/// pipelines (e.g. Hexagon NPU + Adreno X1-85 GPU on Snapdragon X Elite, or
-/// multiple RTX 3090/4090/5090 GPUs in parallel).
+/// pipelines (e.g. Hexagon NPU with Temporal Neural VSR, single RTX/Spark GPU,
+/// or multi-GPU RTX 3090/4090/5090 in parallel).
 pub struct ParallelNeuralPool {
     pub(crate) model: std::sync::Arc<sr_engine::SrModel>,
     pub(crate) workers: Vec<(sr_engine::ModelBackend, Option<String>)>,
     pub(crate) denoise: bool,
     pub(crate) sharpen: bool,
     pub(crate) grain_mode: crate::denoise_grain::Mode,
+    pub(crate) resolved_mode: crate::temporal_vsr::ResolvedUpscaleMode,
+    /// When `Some(span)`, enables DLSS/BasicVSR-style Temporal Neural VSR with
+    /// full neural anchors on scene cuts, fast action, and every `span` frames.
+    pub(crate) temporal_vsr_span: Option<usize>,
     os_accel: String,
     route_note: String,
 }
 
 impl ParallelNeuralPool {
-    /// Open the ordered 3-stage neural pipeline whenever `>= 1` verified
-    /// hardware accelerator (Hexagon NPU, single RTX GPU, or multi-GPU RTX
-    /// 3090/4090/5090) is available and model weights exist.
-    /// Returns `Ok(None)` on CPU-only machines (e.g. Surface Pro 3).
+    /// Open the ordered 3-stage neural pipeline for the resolved AI tier
+    /// (`TemporalAi` or `DeepAi`) whenever `>= 1` verified hardware accelerator
+    /// is available and model weights exist. Returns `Ok(None)` when `Fast`
+    /// analytical restoration or CPU-only execution should run.
     pub fn try_open(
         backend_command: &str,
         weights: Option<&Path>,
         denoise_enabled: bool,
         sharpen_enabled: bool,
     ) -> R<Option<Self>> {
+        let extra = crate::overrides::load_extra_settings();
+        let configured = crate::overrides::resolve_upscale_mode(&extra).value;
+        Self::try_open_with_mode(
+            backend_command,
+            weights,
+            denoise_enabled,
+            sharpen_enabled,
+            &configured,
+        )
+    }
+
+    pub fn try_open_with_mode(
+        backend_command: &str,
+        weights: Option<&Path>,
+        denoise_enabled: bool,
+        sharpen_enabled: bool,
+        configured_mode: &str,
+    ) -> R<Option<Self>> {
         let Some(path) = weights.filter(|p| p.is_file()) else {
             return Ok(None);
         };
         let workers = sr_engine::ModelBackend::parallel_workers();
-        if workers.is_empty() {
+        let resolved_mode = crate::temporal_vsr::resolve_effective_mode(configured_mode, &workers);
+        if resolved_mode == crate::temporal_vsr::ResolvedUpscaleMode::Fast || workers.is_empty() {
             return Ok(None);
         }
         let route_note = if backend_command.trim().is_empty() {
@@ -879,12 +905,19 @@ impl ParallelNeuralPool {
         };
         let model = std::sync::Arc::new(sr_engine::SrModel::load(path)?);
         let grain_mode = crate::denoise_grain::Mode::parse(&crate::overrides::denoise_grain_mode()?)?;
+        let temporal_vsr_span = match resolved_mode {
+            crate::temporal_vsr::ResolvedUpscaleMode::TemporalAi => Some(6),
+            crate::temporal_vsr::ResolvedUpscaleMode::DeepAi => None,
+            crate::temporal_vsr::ResolvedUpscaleMode::Fast => return Ok(None),
+        };
         Ok(Some(Self {
             model,
             workers,
             denoise: denoise_enabled,
             sharpen: sharpen_enabled,
             grain_mode,
+            resolved_mode,
+            temporal_vsr_span,
             os_accel: disc_os_ffi::accel::summary(),
             route_note,
         }))
@@ -894,10 +927,11 @@ impl ParallelNeuralPool {
         self.workers.len()
     }
 
-    /// Execute the accelerator portion of one frame. For Hexagon NPU frames
-    /// eligible for the fused split path, returns raw NHWC FP16 output immediately
-    /// so Stage 3 CPU threads run PixelShuffle + bicubic resize + grain while
-    /// the NPU begins the next frame back-to-back.
+    /// Execute the accelerator portion of one frame (with zero-loss active
+    /// letterbox cropping on pure-black widescreen bars). For Hexagon NPU
+    /// frames eligible for the fused split path, returns raw NHWC FP16 output
+    /// immediately so Stage 3 CPU threads run PixelShuffle + bicubic resize +
+    /// grain while the NPU begins the next frame back-to-back.
     pub(crate) fn run_worker_frame(
         &self,
         rgb: &[u8],
@@ -913,18 +947,30 @@ impl ParallelNeuralPool {
         } else {
             std::borrow::Cow::Borrowed(rgb)
         };
+        let crop = crate::temporal_vsr::active_crop_geometry(&input_cow, sw, sh, ow, oh);
+        let (eff_rgb, eff_sh, eff_oh) = match crop {
+            Some(c) => (
+                &input_cow[c.y0 * sw * 3..c.y1 * sw * 3],
+                c.active_sh,
+                c.active_oh,
+            ),
+            None => (input_cow.as_ref(), sh, oh),
+        };
         if backend == sr_engine::ModelBackend::Npu {
             if let Ok(raw) = self
                 .model
-                .run_npu_raw_f16(&input_cow, sw, sh, device_id)
+                .run_npu_raw_f16(eff_rgb, sw, eff_sh, device_id)
             {
-                return Ok(WorkerFrameOutput::NpuRaw(raw));
+                return Ok(WorkerFrameOutput::NpuRaw { raw, crop });
             }
         }
         let mut out = self
             .model
-            .upscale_rgb24_on_backend(&input_cow, sw, sh, ow, oh, backend, device_id)?
+            .upscale_rgb24_on_backend(eff_rgb, sw, eff_sh, ow, eff_oh, backend, device_id)?
             .0;
+        if let Some(c) = crop {
+            out = crate::temporal_vsr::paste_active_rgb(&out, ow, oh, c);
+        }
         crate::denoise_grain::process_rgb24(ow, oh, &mut out, self.grain_mode)?;
         Ok(WorkerFrameOutput::Rgb(out))
     }
@@ -938,8 +984,12 @@ impl ParallelNeuralPool {
     ) -> R<Vec<u8>> {
         match output {
             WorkerFrameOutput::Rgb(rgb) => Ok(rgb),
-            WorkerFrameOutput::NpuRaw(raw) => {
-                let mut rgb = self.model.finish_npu_raw_f16(&raw, ow, oh)?;
+            WorkerFrameOutput::NpuRaw { raw, crop } => {
+                let target_h = crop.map_or(oh, |c| c.active_oh);
+                let mut rgb = self.model.finish_npu_raw_f16(&raw, ow, target_h)?;
+                if let Some(c) = crop {
+                    rgb = crate::temporal_vsr::paste_active_rgb(&rgb, ow, oh, c);
+                }
                 crate::denoise_grain::process_rgb24(ow, oh, &mut rgb, self.grain_mode)?;
                 Ok(rgb)
             }
@@ -969,8 +1019,9 @@ impl ParallelNeuralPool {
             })
             .collect();
         format!(
-            "Upscale {sw}x{sh} -> {ow}x{oh} via {} — parallel heterogeneous accelerators [{}] · temporal stabilisation on · {}",
+            "Upscale {sw}x{sh} -> {ow}x{oh} via {} ({}) — accelerators [{}] · active letterbox crop · temporal stabilisation on · {}",
             self.route_note,
+            self.resolved_mode.label(),
             names.join(" + "),
             self.os_accel
         )

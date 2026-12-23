@@ -531,6 +531,14 @@ impl App {
             self.edit.extra.clear_invalid_policy_row("adv.denoise_grain_mode");
             return Some(Ok(()));
         }
+        if let Some(mode) = key.strip_prefix("upscale_mode:") {
+            if self.locked(key) { return Some(Err("Settings unlock when all jobs finish or stop.".into())); }
+            if !matches!(mode, "auto" | "fast" | "temporal_ai" | "deep_ai") {
+                return Some(Err("Unknown AI enhancement level".into()));
+            }
+            self.edit.extra.upscale_mode = mode.into();
+            return Some(Ok(()));
+        }
         if matches!(key, "tile:less" | "tile:more" | "halo:less" | "halo:more" | "budget:less" | "budget:more") {
             if self.locked(key) { return Some(Err("Settings unlock when all jobs finish or stop.".into())); }
             if let Err(error) = self.commit_accelerator_edit() { return Some(Err(error)); }

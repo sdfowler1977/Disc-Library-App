@@ -416,7 +416,7 @@ impl App {
             }
 
             // Right Top Dock: Automation & Enhancement
-            let top_rh = 276;
+            let top_rh = 342;
             let rb1 = c.dock_pane(rx, top, rw, top_rh, "AUTOMATION & ENHANCEMENT", "", SOFT);
             let x2 = rx + 16;
             let sw2 = rw - 32;
@@ -483,6 +483,38 @@ impl App {
                     i == 0,
                 );
             }
+
+            c.txt(x2, rb1 + 252, sw2, "AI enhancement level (quality / speed)", 12, true, WHITE);
+            let um_y = rb1 + 270;
+            c.seg_track(x2, um_y, sw2, 28);
+            let um_items = [
+                ("auto", "Auto"),
+                ("fast", "Fast ~20m"),
+                ("temporal_ai", "Smart AI ~35m"),
+                ("deep_ai", "Max AI"),
+            ];
+            for (i, (value, label)) in um_items.iter().enumerate() {
+                let sx = x2 + (i as i32 * sw2) / 4;
+                let nx = x2 + ((i as i32 + 1) * sw2) / 4;
+                self.seg_btn(
+                    c,
+                    sx,
+                    um_y,
+                    nx - sx,
+                    28,
+                    &format!("upscale_mode:{value}"),
+                    label,
+                    self.edit.extra.upscale_mode == *value,
+                    i == 0,
+                );
+            }
+            let um_desc = match self.edit.extra.upscale_mode.as_str() {
+                "fast" => "SOTA Detail Recon + Lanczos-3 + CAS + BT.709 (~18-25 min / 1.5h movie).",
+                "temporal_ai" => "Temporal Neural VSR: 34-layer AI anchors + optical flow (~33-45 min on NPU, ~20m on RTX/Spark).",
+                "deep_ai" => "Every-frame deep neural AI (~20-40 min on RTX/Spark, ~3.5h on laptop NPU).",
+                _ => "Auto: Smart Temporal AI on laptop NPU (~35m), Max AI on RTX/Spark (~25m), Fast SOTA on CPU.",
+            };
+            c.txt(x2, rb1 + 302, sw2, um_desc, 11, false, MUTED);
 
             // Right Bottom Dock: Runtime Settings Summary (studio.json)
             let lc_y = top + top_rh + 10;

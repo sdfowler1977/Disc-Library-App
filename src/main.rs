@@ -51,6 +51,7 @@ mod series;
 mod subtitles_chapters;
 mod series_planner;
 #[allow(dead_code)] mod sr_engine;
+#[allow(dead_code)] mod temporal_vsr;
 #[allow(dead_code)] mod dazzle_scaling_widgets;
 #[allow(dead_code)] mod dazzle_library_widgets;
 #[allow(dead_code)] mod dazzle_studio_widgets;
