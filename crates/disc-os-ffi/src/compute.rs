@@ -86,9 +86,6 @@ mod driver;
 mod execution;
 #[cfg(windows)]
 mod graph;
-#[cfg(windows)]
-pub(crate) mod half;
-#[cfg(all(test, not(windows)))]
 pub(crate) mod half;
 #[cfg(windows)]
 pub(crate) mod interpolation;
@@ -832,6 +829,62 @@ pub fn convolve_model(
     {
         let _ = (pixels, width, height, layers, input_channels, output_channels, model_key);
         Err("no supported model graph NPU execution path".into())
+    }
+}
+
+/// Execute an entire 3×3 convolution + bias + PReLU neural SR model as one
+/// fused GPU graph:
+/// - Windows (x64 & ARM64): DirectML fused graph (RTX 3090/4090/5090, AMD, Intel, Adreno)
+/// - Linux (x86_64): Persistent VRAM-resident CUDA PTX graph (RTX 3090/4090/5090+)
+pub fn convolve_model_gpu(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    layers: &[ModelLayer],
+    input_channels: usize,
+    output_channels: usize,
+    model_key: [u64; 2],
+) -> Result<Vec<f32>, String> {
+    if layers.is_empty()
+        || width == 0
+        || height == 0
+        || input_channels == 0
+        || output_channels == 0
+        || pixels.len() != width * height * input_channels
+    {
+        return Err("GPU model graph dimensions do not match input".into());
+    }
+    if layers[0].in_channels != input_channels
+        || layers[layers.len() - 1].out_channels != output_channels
+        || layers
+            .windows(2)
+            .any(|pair| pair[0].out_channels != pair[1].in_channels)
+    {
+        return Err("GPU model graph layers do not form one channel chain".into());
+    }
+    if pixels.iter().any(|value| !value.is_finite()) {
+        return Err("GPU model graph input contains non-finite values".into());
+    }
+    #[cfg(windows)]
+    {
+        execution::convolve_model(pixels, width, height, layers, output_channels, model_key)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        driver::convolve_model(pixels, width, height, layers, output_channels, model_key)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (
+            pixels,
+            width,
+            height,
+            layers,
+            input_channels,
+            output_channels,
+            model_key,
+        );
+        Err("no supported GPU model graph execution path".into())
     }
 }
 

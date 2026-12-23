@@ -1914,6 +1914,61 @@ fn deband_row(plane: &mut [u8], amplitude: i32) {
 /// have is added back. A pixel that already sits against the top or the
 /// bottom of the range is left alone, because moving it would only make the
 /// edge harder.
+/// Contrast-Adaptive Sharpening (CAS) on an 8-bit limited-range luma plane.
+/// Sharpens soft details strongly while attenuating high-contrast edges so
+/// neural super-resolution outputs stay razor-crisp without ringing halos.
+pub fn cas_luma(plane: &mut [u8], width: usize, height: usize, strength: f64) {
+    let s = strength.clamp(0.0, 1.0) as f32;
+    if s <= 0.0 || width < 3 || height < 3 || plane.len() < width * height {
+        return;
+    }
+    let src = plane[..width * height].to_vec();
+    let peak = -1.0f32 / (8.0f32 - 3.0f32 * s);
+    let run_rows = |y0: usize, y1: usize, out_ptr: super::compute::SyncPtr<u8>| {
+        for y in y0..y1 {
+            let base = y * width;
+            for x in 1..width - 1 {
+                let i = base + x;
+                let b = f32::from(src[i - width]);
+                let d = f32::from(src[i - 1]);
+                let e = f32::from(src[i]);
+                let f = f32::from(src[i + 1]);
+                let h = f32::from(src[i + width]);
+                let mn = b.min(d).min(e).min(f).min(h);
+                let mx = b.max(d).max(e).max(f).max(h);
+                if mx <= 16.0 {
+                    continue;
+                }
+                let amp = (mn.min(235.0 - mx).max(0.0) / mx).clamp(0.0, 1.0).sqrt();
+                let w = amp * peak;
+                let denom = 1.0 + 4.0 * w;
+                let val = if denom > 1e-4 {
+                    (e + w * (b + d + f + h)) / denom
+                } else {
+                    e
+                };
+                // SAFETY: row bands [y0..y1) are disjoint across tasks.
+                unsafe {
+                    *out_ptr.offset(i) = val.round().clamp(16.0, 235.0) as u8;
+                }
+            }
+        }
+    };
+    let out_ptr = super::compute::SyncPtr(plane.as_mut_ptr());
+    if height > 34 {
+        let interior = height - 2;
+        let band = 16usize;
+        let bands = interior.div_ceil(band);
+        super::compute::parallel_for(bands, |b| {
+            let y0 = 1 + b * band;
+            let y1 = (y0 + band).min(height - 1);
+            run_rows(y0, y1, out_ptr);
+        });
+    } else {
+        run_rows(1, height - 1, out_ptr);
+    }
+}
+
 fn sharpen(out: &mut Cleaned, width: usize, height: usize, strength: f64) {
     if strength <= 0.0 || width < 3 || height < 3 {
         return;

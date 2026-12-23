@@ -526,16 +526,10 @@ impl H264EncoderConfig {
             max_bitrate_kbps: None,
             rate_control: RateControlMode::Vbr,
             keyframe_interval: f * 2,
-            // Maximum and High bitrates must be able to spend their budget on
-            // detail. The old 20 floor capped a 20 Mbps title at about 7 Mbps
-            // on clean upscaled pictures; let the controller reach low QPs.
-            qp_min: if bitrate_kbps >= 20_000 {
-                10
-            } else if bitrate_kbps >= 10_000 {
-                14
-            } else {
-                18
-            },
+            // Let the VBR rate controller spend its configured bitrate budget
+            // down to transparent low QPs (QP 10) on clean upscaled detail and
+            // smooth dark gradients without blowing frame-0 VBR budget.
+            qp_min: 10,
             qp_max: 46,
             texture_cleanup: TextureCleanup::Off,
             enhancement_mode: EnhancementMode::Standard,
@@ -1764,6 +1758,7 @@ impl SliceScratch {
         st.mb_skipped[m0..m1].fill(false);
         st.mb_is_i4x4[m0..m1].fill(false);
         st.mb_is_intra[m0..m1].fill(is_idr);
+        st.mb_chroma_mode_nz[m0..m1].fill(false);
         st.mb_transform_8x8[m0..m1].fill(false);
         st.mb_mvd[m0..m1].fill((0, 0));
         st.mb_pred_list[m0..m1].fill(-1);
@@ -2109,7 +2104,11 @@ impl RealH264Encoder {
         let cw = w / 2;
         let ch = h / 2;
         let frame_vaq_qps = compute_frame_vaq_qps(y, w, h, mb_w, mb_h, qp, self.rate_ctrl.qp_min);
-        let num_slices = (topo.active_workers(mb_h) * 6).max(1).min(mb_h);
+        // Keep at least 8 macroblock rows (128 px) per slice so vertical intra
+        // prediction, motion-vector prediction, and CABAC probability adaptation
+        // stay intact while still saturating CPU cores on 1080p (8 slices) and
+        // 4K (10-12 slices).
+        let num_slices = topo.active_workers(mb_h).min(mb_h / 8).max(1);
         let base_rows = mb_h / num_slices;
         let extra_rows = mb_h % num_slices;
         let mut ranges = Vec::with_capacity(num_slices);
@@ -2168,7 +2167,9 @@ impl RealH264Encoder {
                         bw.write_bit(false); // no_output_of_prior_pics_flag
                         bw.write_bit(false); // long_term_reference_flag
                         bw.write_se(qp_delta); // slice_qp_delta
-                        bw.write_ue(1); // disable_deblocking_filter_idc (loop filter off, no offsets)
+                        bw.write_ue(0); // disable_deblocking_filter_idc = 0 (in-loop §8.7 deblocking, film tune -1,-1)
+                        bw.write_se(-1); // slice_alpha_c0_offset_div2 (-1 -> alpha_off = -2)
+                        bw.write_se(-1); // slice_beta_offset_div2 (-1 -> beta_off = -2)
                         bw.write_cabac_align_one_bits();
                         let mut cabac = CabacEncoder::new();
                         let mut ctx = init_cabac_contexts(CabacSliceType::I, qp);
@@ -2237,7 +2238,9 @@ impl RealH264Encoder {
                         }
                         bw.write_ue(0); // cabac_init_idc = 0
                         bw.write_se(qp_delta); // slice_qp_delta
-                        bw.write_ue(1); // disable_deblocking_filter_idc (loop filter off, no offsets)
+                        bw.write_ue(0); // disable_deblocking_filter_idc = 0 (in-loop §8.7 deblocking, film tune -1,-1)
+                        bw.write_se(-1); // slice_alpha_c0_offset_div2 (-1 -> alpha_off = -2)
+                        bw.write_se(-1); // slice_beta_offset_div2 (-1 -> beta_off = -2)
                         bw.write_cabac_align_one_bits();
                         let mut cabac = CabacEncoder::new();
                         let mut ctx = init_cabac_contexts(CabacSliceType::P, qp);
@@ -2271,8 +2274,8 @@ impl RealH264Encoder {
                                         v,
                                         ref_u,
                                         ref_v,
-                                        w / 2,
-                                        h / 2,
+                                        w,
+                                        h,
                                         mbx,
                                         mby,
                                         skip_x,
@@ -2497,6 +2500,7 @@ impl RealH264Encoder {
         let mut intra_mbs = 0usize;
         let mut inter_mbs = 0usize;
         let mut avcc_sample = Vec::new();
+        let mut deblock_info = Vec::with_capacity(mb_w * mb_h);
         for slot in self.slice_scratch[..num_slices].iter_mut() {
             avcc_sample.extend_from_slice(&(slot.nal.len() as u32).to_be_bytes());
             avcc_sample.extend_from_slice(&slot.nal);
@@ -2515,10 +2519,51 @@ impl RealH264Encoder {
                 next_recon_v[cy0 * cw..cy1 * cw]
                     .copy_from_slice(&slot.recon_v[cy0 * cw..cy1 * cw]);
             }
+            for mby in row_lo..row_hi {
+                for mbx in 0..mb_w {
+                    let mut nz_mask = 0u16;
+                    for dy in 0..4 {
+                        for dx in 0..4 {
+                            if slot.nz_luma[(mby * 4 + dy) * w4 + (mbx * 4 + dx)] != 0 {
+                                nz_mask |= 1 << (dy * 4 + dx);
+                            }
+                        }
+                    }
+                    let mbi = mby * mb_w + mbx;
+                    let m_intra = slot.mb_is_intra[mbi];
+                    deblock_info.push(MbDeblockInfo {
+                        is_intra: m_intra,
+                        qp: slot.mb_qps[mbi],
+                        nz_luma_mask: nz_mask,
+                        mv_l0: if m_intra {
+                            (0, 0)
+                        } else {
+                            (slot.frame_mvs[mbi].0 as i16, slot.frame_mvs[mbi].1 as i16)
+                        },
+                        ref_l0: if m_intra { -1 } else { slot.mb_refs[mbi] },
+                        mv_l1: (0, 0),
+                        ref_l1: -1,
+                        transform_8x8: slot.mb_is_8x8[mbi],
+                    });
+                }
+            }
             skipped_mbs += slot.skipped;
             intra_mbs += slot.intra;
             inter_mbs += slot.inter;
         }
+        // Apply ITU-T H.264 §8.7 in-loop deblocking (film tune -1/-1 -> -2/-2)
+        // across the stitched frame so DPB references match compliant decoders
+        // while preserving crisp AI-enhanced detail and preventing dark banding.
+        deblock_frame_yuv420p(
+            &mut next_recon_y,
+            &mut next_recon_u,
+            &mut next_recon_v,
+            w,
+            h,
+            &deblock_info,
+            -2,
+            -2,
+        );
         self.frame_count = self.frame_count.wrapping_add(1);
         self.frames_since_idr = if is_idr { 1 } else { self.frames_since_idr + 1 };
         if kind == PictureKind::Anchor {
@@ -2787,7 +2832,7 @@ impl RealH264Encoder {
                     let can_skip = mvx == skip_x
                         && mvy == skip_y
                         && sad <= skip_thresh
-                        && chroma_skip_ok(u, v, &self.recon_u, &self.recon_v, self.width / 2, self.height / 2, mbx, mby, skip_x, skip_y, qp);
+                        && chroma_skip_ok(u, v, &self.recon_u, &self.recon_v, self.width, self.height, mbx, mby, skip_x, skip_y, qp);
 
                     let left_not_skip = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)];
                     let top_not_skip = mby > 0 && !st.mb_skipped[st.mb_idx(mbx, mby - 1)];
@@ -5345,6 +5390,7 @@ struct CabacSliceState {
     mb_skipped: Vec<bool>,
     mb_is_i4x4: Vec<bool>,
     mb_is_intra: Vec<bool>,
+    mb_chroma_mode_nz: Vec<bool>,
     mb_transform_8x8: Vec<bool>,
     mb_mvd: Vec<(i32, i32)>,
     mb_pred_list: Vec<i8>,
@@ -5368,6 +5414,7 @@ impl CabacSliceState {
             mb_skipped: vec![false; total],
             mb_is_i4x4: vec![false; total],
             mb_is_intra: vec![false; total],
+            mb_chroma_mode_nz: vec![false; total],
             mb_transform_8x8: vec![false; total],
             mb_mvd: vec![(0, 0); total],
             mb_pred_list: vec![-1; total],
@@ -5692,8 +5739,60 @@ fn encode_intra_16x16_mb_cabac(
     let ch = h / 2;
     let qpc = QPC_TABLE[usize::from(qp.min(51))];
     let has_top = mby > st.slice_top;
-    let pred_u = predict_chroma_dc_8x8(recon_u, cw, ch, mbx, mby, has_top);
-    let pred_v = predict_chroma_dc_8x8(recon_v, cw, ch, mbx, mby, has_top);
+    let cbx = mbx * 8;
+    let cby = mby * 8;
+    let chroma_sad = |plane: &[u8], pred: &[u8; 64]| -> u32 {
+        let mut s = 0u32;
+        for dy in 0..8 {
+            let py = (cby + dy).min(ch - 1);
+            for dx in 0..8 {
+                let px = (cbx + dx).min(cw - 1);
+                s += u32::from(plane[py * cw + px].abs_diff(pred[dy * 8 + dx]));
+            }
+        }
+        s
+    };
+    let mut best_chroma_mode = 0u8;
+    let mut pred_u = predict_chroma_dc_8x8(recon_u, cw, ch, mbx, mby, has_top);
+    let mut pred_v = predict_chroma_dc_8x8(recon_v, cw, ch, mbx, mby, has_top);
+    let mut best_csad = chroma_sad(u, &pred_u) + chroma_sad(v, &pred_v);
+    if has_left {
+        let mut hu = [0u8; 64];
+        let mut hv = [0u8; 64];
+        for dy in 0..8 {
+            let py = (cby + dy).min(ch - 1);
+            let lu = recon_u[py * cw + (cbx - 1)];
+            let lv = recon_v[py * cw + (cbx - 1)];
+            for dx in 0..8 {
+                hu[dy * 8 + dx] = lu;
+                hv[dy * 8 + dx] = lv;
+            }
+        }
+        let s = chroma_sad(u, &hu) + chroma_sad(v, &hv);
+        if s < best_csad {
+            best_csad = s;
+            best_chroma_mode = 1;
+            pred_u = hu;
+            pred_v = hv;
+        }
+    }
+    if has_top {
+        let mut vu = [0u8; 64];
+        let mut vv = [0u8; 64];
+        for dy in 0..8 {
+            for dx in 0..8 {
+                let px = (cbx + dx).min(cw - 1);
+                vu[dy * 8 + dx] = recon_u[(cby - 1) * cw + px];
+                vv[dy * 8 + dx] = recon_v[(cby - 1) * cw + px];
+            }
+        }
+        let s = chroma_sad(u, &vu) + chroma_sad(v, &vv);
+        if s < best_csad {
+            best_chroma_mode = 2;
+            pred_u = vu;
+            pred_v = vv;
+        }
+    }
     let (u_dc_nz, u_ac_nz, u_dc_q, u_ac_q) =
         transform_quant_recon_chroma_8x8(u, &pred_u, recon_u, cw, ch, mbx, mby, qpc, true);
     let (v_dc_nz, v_ac_nz, v_dc_q, v_ac_q) =
@@ -5709,7 +5808,14 @@ fn encode_intra_16x16_mb_cabac(
         let top_not_i4 = mby > st.slice_top && !st.mb_is_i4x4[st.mb_idx(mbx, mby - 1)];
         cabac.encode_mb_type_i_16x16(ctx, left_not_i4, top_not_i4, best_mode, has_luma_ac, cbp_chroma);
     }
-    cabac.encode_intra_chroma_pred_mode(ctx, false, false, 0);
+    let left_cz = mbx > 0
+        && st.mb_is_intra[st.mb_idx(mbx - 1, mby)]
+        && st.mb_chroma_mode_nz[st.mb_idx(mbx - 1, mby)];
+    let top_cz = has_top
+        && st.mb_is_intra[st.mb_idx(mbx, mby - 1)]
+        && st.mb_chroma_mode_nz[st.mb_idx(mbx, mby - 1)];
+    cabac.encode_intra_chroma_pred_mode(ctx, left_cz, top_cz, best_chroma_mode);
+    st.mb_chroma_mode_nz[idx] = best_chroma_mode != 0;
     let dq_qp = i32::from(qp) - i32::from(*cur_qp);
     cabac.encode_mb_qp_delta(ctx, st.prev_qp_delta_nz, dq_qp);
     st.prev_qp_delta_nz = dq_qp != 0;
@@ -5870,11 +5976,14 @@ fn encode_inter_16x16_mb_cabac(
         }
     }
 
-    // An inter block whose residual is already inside the quantiser's
-    // dead zone is sent with an empty residual: its reconstruction is the
-    // motion-compensated prediction, exactly what the decoder builds, and
-    // the transform, quantiser and residual coder are skipped entirely.
-    if pred_opt.is_some() && res_abs <= u32::from(qp) * 10 {
+    // An inter block whose luma AND chroma residuals are already inside the
+    // quantiser's dead zone is sent with an empty residual: its reconstruction
+    // is the motion-compensated prediction, exactly what the decoder builds,
+    // and the transform, quantiser and residual coder are skipped entirely.
+    if pred_opt.is_some()
+        && res_abs <= u32::from(qp) * 10
+        && chroma_skip_ok(u, v, ref_u, ref_v, w, h, mbx, mby, mvx, mvy, qp)
+    {
         let cw = w / 2;
         let ch = h / 2;
         if bx + 16 <= w && by + 16 <= h {
@@ -6771,11 +6880,18 @@ fn build_sps_nal(width: usize, height: usize, mb_w: usize, mb_h: usize, fps: u32
     } else {
         bw.write_bit(false);
     }
-    // VUI parameters (timing_info only -- no encoder/app strings)
+    // VUI parameters (colorimetry + timing_info -- no encoder/app strings)
+    let color_code: u32 = if height >= 720 { 1 } else { 6 }; // 1 = BT.709 (HD/4K), 6 = BT.601 (SD)
     bw.write_bit(true); // vui_parameters_present_flag
     bw.write_bit(false); // aspect_ratio_info_present_flag
     bw.write_bit(false); // overscan_info_present_flag
-    bw.write_bit(false); // video_signal_type_present_flag
+    bw.write_bit(true); // video_signal_type_present_flag
+    bw.write_bits(5, 3); // video_format = Unspecified
+    bw.write_bit(false); // video_full_range_flag = limited TV range
+    bw.write_bit(true); // colour_description_present_flag
+    bw.write_bits(color_code, 8); // colour_primaries
+    bw.write_bits(color_code, 8); // transfer_characteristics
+    bw.write_bits(color_code, 8); // matrix_coefficients
     bw.write_bit(false); // chroma_loc_info_present_flag
     bw.write_bit(true); // timing_info_present_flag
     bw.write_bits(1, 32); // num_units_in_tick

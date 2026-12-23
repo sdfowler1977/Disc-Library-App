@@ -35,7 +35,9 @@ struct Api {
     name: unsafe extern "C" fn(*mut c_char, i32, Device) -> i32,
     pci_id: unsafe extern "C" fn(*mut c_char, i32, Device) -> i32,
     total: unsafe extern "C" fn(*mut usize, Device) -> i32,
+    mem_info: Option<unsafe extern "C" fn(*mut usize, *mut usize) -> i32>,
     context_create: unsafe extern "C" fn(*mut Handle, u32, Device) -> i32,
+    context_set_current: Option<unsafe extern "C" fn(Handle) -> i32>,
     context_destroy: unsafe extern "C" fn(Handle) -> i32,
     module_load: unsafe extern "C" fn(*mut Handle, *const c_void) -> i32,
     module_unload: unsafe extern "C" fn(Handle) -> i32,
@@ -94,10 +96,33 @@ impl Api {
                 "cuDeviceTotalMem_v2",
                 unsafe extern "C" fn(*mut usize, Device) -> i32
             ),
+            mem_info: {
+                let addr = unsafe { dlsym(library.0, b"cuMemGetInfo_v2\0".as_ptr()) };
+                if addr.is_null() {
+                    None
+                } else {
+                    Some(unsafe {
+                        core::mem::transmute::<
+                            Handle,
+                            unsafe extern "C" fn(*mut usize, *mut usize) -> i32,
+                        >(addr)
+                    })
+                }
+            },
             context_create: symbol!(
                 "cuCtxCreate_v2",
                 unsafe extern "C" fn(*mut Handle, u32, Device) -> i32
             ),
+            context_set_current: {
+                let addr = unsafe { dlsym(library.0, b"cuCtxSetCurrent\0".as_ptr()) };
+                if addr.is_null() {
+                    None
+                } else {
+                    Some(unsafe {
+                        core::mem::transmute::<Handle, unsafe extern "C" fn(Handle) -> i32>(addr)
+                    })
+                }
+            },
             context_destroy: symbol!("cuCtxDestroy_v2", unsafe extern "C" fn(Handle) -> i32),
             module_load: symbol!(
                 "cuModuleLoadData",
@@ -769,3 +794,420 @@ st.global.f32 [%rd9],%f1;
 done: ret;
 }
 "#;
+
+// Forward-compatible PTX (sm_50+) fused 3x3 zero-padded convolution + bias +
+// optional per-channel PReLU. JIT-compiled by the installed NVIDIA driver for
+// RTX 3090 (sm_86), RTX 4090 (sm_89), RTX 5090 (sm_120), and future GPUs.
+const CONV3X3_BIAS_PRELU: &str = r#".version 6.4
+.target sm_50
+.address_size 64
+.visible .entry conv3x3_bias_prelu(
+.param .u64 src, .param .u64 dst, .param .u64 weights,
+.param .u64 bias, .param .u64 prelu,
+.param .u32 width, .param .u32 height,
+.param .u32 input_channels, .param .u32 output_channels,
+.param .u32 has_prelu, .param .u32 prelu_per_channel)
+{
+.reg .pred %p<8>;
+.reg .b32 %r<44>;
+.reg .b64 %rd<16>;
+.reg .f32 %f<8>;
+ld.param.u64 %rd1,[src]; ld.param.u64 %rd2,[dst]; ld.param.u64 %rd3,[weights];
+ld.param.u64 %rd10,[bias]; ld.param.u64 %rd11,[prelu];
+ld.param.u32 %r1,[width]; ld.param.u32 %r2,[height];
+ld.param.u32 %r3,[input_channels]; ld.param.u32 %r4,[output_channels];
+ld.param.u32 %r25,[has_prelu]; ld.param.u32 %r26,[prelu_per_channel];
+mov.u32 %r5,%ctaid.x; mov.u32 %r6,%ntid.x; mov.u32 %r7,%tid.x;
+mad.lo.u32 %r8,%r5,%r6,%r7;
+mul.lo.u32 %r9,%r1,%r2; mul.lo.u32 %r10,%r9,%r4;
+setp.ge.u32 %p1,%r8,%r10; @%p1 bra done;
+div.u32 %r11,%r8,%r9; rem.u32 %r12,%r8,%r9;
+div.u32 %r13,%r12,%r1; rem.u32 %r14,%r12,%r1;
+mul.wide.u32 %rd12,%r11,4; add.u64 %rd13,%rd10,%rd12;
+ld.global.f32 %f1,[%rd13];
+mov.u32 %r15,0;
+cloop:
+mov.s32 %r16,-1;
+yloop:
+add.s32 %r17,%r13,%r16; setp.lt.s32 %p2,%r17,0; @%p2 bra ynext;
+setp.ge.s32 %p2,%r17,%r2; @%p2 bra ynext;
+mov.s32 %r18,-1;
+xloop:
+add.s32 %r19,%r14,%r18; setp.lt.s32 %p3,%r19,0; @%p3 bra xnext;
+setp.ge.s32 %p3,%r19,%r1; @%p3 bra xnext;
+mul.lo.u32 %r20,%r15,%r9; mad.lo.s32 %r20,%r17,%r1,%r20;
+add.s32 %r20,%r20,%r19;
+mul.wide.u32 %rd4,%r20,4; add.u64 %rd5,%rd1,%rd4;
+ld.global.f32 %f2,[%rd5];
+mad.lo.u32 %r21,%r11,%r3,%r15; mul.lo.u32 %r21,%r21,9;
+add.s32 %r22,%r16,1; mad.lo.u32 %r21,%r22,3,%r21;
+add.s32 %r22,%r18,1; add.u32 %r21,%r21,%r22;
+mul.wide.u32 %rd6,%r21,4; add.u64 %rd7,%rd3,%rd6;
+ld.global.f32 %f3,[%rd7]; fma.rn.f32 %f1,%f2,%f3,%f1;
+xnext:
+add.s32 %r18,%r18,1; setp.lt.s32 %p4,%r18,2; @%p4 bra xloop;
+ynext:
+add.s32 %r16,%r16,1; setp.lt.s32 %p4,%r16,2; @%p4 bra yloop;
+add.u32 %r15,%r15,1; setp.lt.u32 %p4,%r15,%r3; @%p4 bra cloop;
+setp.eq.u32 %p5,%r25,0; @%p5 bra store;
+setp.ge.f32 %p6,%f1,0f00000000; @%p6 bra store;
+setp.eq.u32 %p7,%r26,0;
+selp.u32 %r27,0,%r11,%p7;
+mul.wide.u32 %rd14,%r27,4; add.u64 %rd15,%rd11,%rd14;
+ld.global.f32 %f4,[%rd15];
+mul.f32 %f1,%f1,%f4;
+store:
+mul.wide.u32 %rd8,%r8,4; add.u64 %rd9,%rd2,%rd8;
+st.global.f32 [%rd9],%f1;
+done: ret;
+}
+"#;
+
+struct CachedCudaLayer {
+    weights: Address,
+    bias: Address,
+    prelu: Address,
+    in_channels: u32,
+    out_channels: u32,
+    has_prelu: u32,
+    prelu_per_channel: u32,
+}
+
+struct CachedCudaModel {
+    api: Api,
+    device: Device,
+    context: Handle,
+    module: Handle,
+    kernel: Handle,
+    model_key: [u64; 2],
+    layers: Vec<CachedCudaLayer>,
+    buf_a: Address,
+    buf_b: Address,
+    buf_bytes: usize,
+}
+
+// SAFETY: Access to CachedCudaModel is serialized behind CUDA_MODEL_CACHE Mutex,
+// and `cuCtxSetCurrent` binds the context to the executing thread before every
+// CUDA driver call.
+unsafe impl Send for CachedCudaModel {}
+
+impl Drop for CachedCudaModel {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(set_ctx) = self.api.context_set_current {
+                let _ = set_ctx(self.context);
+            }
+            if self.buf_a != 0 {
+                let _ = (self.api.free)(self.buf_a);
+            }
+            if self.buf_b != 0 {
+                let _ = (self.api.free)(self.buf_b);
+            }
+            for layer in &self.layers {
+                if layer.weights != 0 {
+                    let _ = (self.api.free)(layer.weights);
+                }
+                if layer.bias != 0 {
+                    let _ = (self.api.free)(layer.bias);
+                }
+                if layer.prelu != 0 {
+                    let _ = (self.api.free)(layer.prelu);
+                }
+            }
+            if !self.module.is_null() {
+                let _ = (self.api.module_unload)(self.module);
+            }
+            if !self.context.is_null() {
+                let _ = (self.api.context_destroy)(self.context);
+            }
+        }
+    }
+}
+
+static CUDA_MODEL_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedCudaModel>>> =
+    std::sync::OnceLock::new();
+
+fn cuda_model_cache() -> &'static std::sync::Mutex<Option<CachedCudaModel>> {
+    CUDA_MODEL_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+impl CachedCudaModel {
+    fn open(
+        device: Device,
+        layers: &[super::ModelLayer<'_>],
+        model_key: [u64; 2],
+    ) -> Result<Self, String> {
+        let api = Api::open()?;
+        let _ = verified_devices(&api)?;
+        let mut context = null_mut();
+        let mut module = null_mut();
+        let mut kernel = null_mut();
+        unsafe {
+            Api::check(
+                (api.context_create)(&mut context, 0, device),
+                "model context creation",
+            )?;
+            let program =
+                CString::new(CONV3X3_BIAS_PRELU).map_err(|_| "invalid fused PTX kernel")?;
+            if let Err(err) = Api::check(
+                (api.module_load)(&mut module, program.as_ptr().cast()),
+                "fused kernel compilation",
+            ) {
+                let _ = (api.context_destroy)(context);
+                return Err(err);
+            }
+            if let Err(err) = Api::check(
+                (api.function)(&mut kernel, module, c"conv3x3_bias_prelu".as_ptr()),
+                "fused kernel lookup",
+            ) {
+                let _ = (api.module_unload)(module);
+                let _ = (api.context_destroy)(context);
+                return Err(err);
+            }
+        }
+        let mut model = Self {
+            api,
+            device,
+            context,
+            module,
+            kernel,
+            model_key,
+            layers: Vec::with_capacity(layers.len()),
+            buf_a: 0,
+            buf_b: 0,
+            buf_bytes: 0,
+        };
+        for layer in layers {
+            let w_bytes = layer
+                .weights
+                .len()
+                .checked_mul(4)
+                .ok_or("CUDA weight byte overflow")?;
+            let b_bytes = layer
+                .bias
+                .len()
+                .checked_mul(4)
+                .ok_or("CUDA bias byte overflow")?;
+            let mut d_w = 0u64;
+            let mut d_b = 0u64;
+            let mut d_p = 0u64;
+            let mut has_prelu = 0u32;
+            let mut prelu_per_channel = 0u32;
+            unsafe {
+                Api::check((model.api.alloc)(&mut d_w, w_bytes), "layer weight alloc")?;
+                Api::check(
+                    (model.api.upload)(d_w, layer.weights.as_ptr().cast(), w_bytes),
+                    "layer weight upload",
+                )?;
+                Api::check((model.api.alloc)(&mut d_b, b_bytes), "layer bias alloc")?;
+                Api::check(
+                    (model.api.upload)(d_b, layer.bias.as_ptr().cast(), b_bytes),
+                    "layer bias upload",
+                )?;
+                if let Some(alpha) = layer.prelu {
+                    let p_bytes = alpha
+                        .len()
+                        .checked_mul(4)
+                        .ok_or("CUDA prelu byte overflow")?;
+                    Api::check((model.api.alloc)(&mut d_p, p_bytes), "layer prelu alloc")?;
+                    Api::check(
+                        (model.api.upload)(d_p, alpha.as_ptr().cast(), p_bytes),
+                        "layer prelu upload",
+                    )?;
+                    has_prelu = 1;
+                    prelu_per_channel = u32::from(alpha.len() > 1);
+                }
+            }
+            model.layers.push(CachedCudaLayer {
+                weights: d_w,
+                bias: d_b,
+                prelu: d_p,
+                in_channels: u32::try_from(layer.in_channels)
+                    .map_err(|_| "CUDA input channels exceed u32")?,
+                out_channels: u32::try_from(layer.out_channels)
+                    .map_err(|_| "CUDA output channels exceed u32")?,
+                has_prelu,
+                prelu_per_channel,
+            });
+        }
+        Ok(model)
+    }
+
+    fn ensure_ping_pong(&mut self, required_bytes: usize) -> Result<(), String> {
+        if self.buf_bytes >= required_bytes && self.buf_a != 0 && self.buf_b != 0 {
+            return Ok(());
+        }
+        // Respect co-resident GPU workloads (e.g. Strata on dual RTX 3090s):
+        // cap ping-pong buffers to <= 50% of currently free VRAM when queryable.
+        if let Some(mem_info) = self.api.mem_info {
+            let mut free = 0usize;
+            let mut total = 0usize;
+            if unsafe { mem_info(&mut free, &mut total) } == 0 {
+                let needed = required_bytes.saturating_mul(2);
+                if needed > free / 2 {
+                    return Err(format!(
+                        "CUDA model activation buffers ({needed} B) exceed 50% of free VRAM ({free} B)"
+                    ));
+                }
+            }
+        }
+        unsafe {
+            if self.buf_a != 0 {
+                let _ = (self.api.free)(self.buf_a);
+                self.buf_a = 0;
+            }
+            if self.buf_b != 0 {
+                let _ = (self.api.free)(self.buf_b);
+                self.buf_b = 0;
+            }
+            self.buf_bytes = 0;
+            Api::check(
+                (self.api.alloc)(&mut self.buf_a, required_bytes),
+                "ping-pong A alloc",
+            )?;
+            if let Err(err) = Api::check(
+                (self.api.alloc)(&mut self.buf_b, required_bytes),
+                "ping-pong B alloc",
+            ) {
+                let _ = (self.api.free)(self.buf_a);
+                self.buf_a = 0;
+                return Err(err);
+            }
+        }
+        self.buf_bytes = required_bytes;
+        Ok(())
+    }
+
+    fn run(
+        &mut self,
+        pixels: &[f32],
+        width: usize,
+        height: usize,
+        output_channels: usize,
+    ) -> Result<Vec<f32>, String> {
+        let plane = width.checked_mul(height).ok_or("CUDA plane overflow")?;
+        let max_c = self
+            .layers
+            .iter()
+            .map(|l| l.in_channels.max(l.out_channels) as usize)
+            .max()
+            .unwrap_or(1);
+        let max_bytes = plane
+            .checked_mul(max_c)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("CUDA activation buffer overflow")?;
+        let in_bytes = pixels
+            .len()
+            .checked_mul(4)
+            .ok_or("CUDA input bytes overflow")?;
+        let out_len = plane
+            .checked_mul(output_channels)
+            .ok_or("CUDA output len overflow")?;
+        let out_bytes = out_len
+            .checked_mul(4)
+            .ok_or("CUDA output bytes overflow")?;
+        let mut w_u32 = u32::try_from(width).map_err(|_| "CUDA width overflow")?;
+        let mut h_u32 = u32::try_from(height).map_err(|_| "CUDA height overflow")?;
+
+        unsafe {
+            if let Some(set_ctx) = self.api.context_set_current {
+                Api::check(set_ctx(self.context), "context bind")?;
+            }
+        }
+        self.ensure_ping_pong(max_bytes)?;
+
+        unsafe {
+            Api::check(
+                (self.api.upload)(self.buf_a, pixels.as_ptr().cast(), in_bytes),
+                "model input upload",
+            )?;
+            let mut src_buf = self.buf_a;
+            let mut dst_buf = self.buf_b;
+            for layer in &self.layers {
+                let mut d_w = layer.weights;
+                let mut d_b = layer.bias;
+                let mut d_p = layer.prelu;
+                let mut in_c = layer.in_channels;
+                let mut out_c = layer.out_channels;
+                let mut has_p = layer.has_prelu;
+                let mut p_per_c = layer.prelu_per_channel;
+                let threads = u32::try_from(
+                    plane
+                        .checked_mul(out_c as usize)
+                        .ok_or("CUDA thread count overflow")?,
+                )
+                .map_err(|_| "CUDA thread count exceeds u32")?;
+                let mut args = [
+                    &mut src_buf as *mut Address as *mut c_void,
+                    &mut dst_buf as *mut Address as *mut c_void,
+                    &mut d_w as *mut Address as *mut c_void,
+                    &mut d_b as *mut Address as *mut c_void,
+                    &mut d_p as *mut Address as *mut c_void,
+                    &mut w_u32 as *mut u32 as *mut c_void,
+                    &mut h_u32 as *mut u32 as *mut c_void,
+                    &mut in_c as *mut u32 as *mut c_void,
+                    &mut out_c as *mut u32 as *mut c_void,
+                    &mut has_p as *mut u32 as *mut c_void,
+                    &mut p_per_c as *mut u32 as *mut c_void,
+                ];
+                Api::check(
+                    (self.api.launch)(
+                        self.kernel,
+                        threads.div_ceil(256),
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        null_mut(),
+                        args.as_mut_ptr(),
+                        null_mut(),
+                    ),
+                    "fused conv3x3_bias_prelu dispatch",
+                )?;
+                core::mem::swap(&mut src_buf, &mut dst_buf);
+            }
+            Api::check((self.api.sync)(), "fused model completion")?;
+            let mut result = vec![0.0f32; out_len];
+            Api::check(
+                (self.api.download)(result.as_mut_ptr().cast(), src_buf, out_bytes),
+                "model output readback",
+            )?;
+            if result.iter().any(|v| !v.is_finite()) {
+                return Err("CUDA fused model returned non-finite output".into());
+            }
+            Ok(result)
+        }
+    }
+}
+
+/// Execute an entire 3x3 conv + bias + PReLU neural super-resolution model on
+/// a verified Linux NVIDIA GPU (RTX 3090 / 4090 / 5090 / future GPUs) with
+/// persistent VRAM-resident weights and ping-pong intermediate activations.
+pub(super) fn convolve_model(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    layers: &[super::ModelLayer<'_>],
+    output_channels: usize,
+    model_key: [u64; 2],
+) -> Result<Vec<f32>, String> {
+    let api = Api::open()?;
+    let devices = verified_devices(&api)?;
+    let device = select_device(&api, devices, pixels, width, height)?;
+    let mut cache = cuda_model_cache()
+        .lock()
+        .map_err(|_| "CUDA model cache lock poisoned")?;
+    let reuse = cache
+        .as_ref()
+        .is_some_and(|m| m.device == device && m.model_key == model_key && m.layers.len() == layers.len());
+    if !reuse {
+        *cache = None;
+        *cache = Some(CachedCudaModel::open(device, layers, model_key)?);
+    }
+    cache
+        .as_mut()
+        .expect("cached CUDA model initialized")
+        .run(pixels, width, height, output_channels)
+}

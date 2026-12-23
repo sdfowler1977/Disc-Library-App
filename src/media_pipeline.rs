@@ -306,10 +306,12 @@ fn prepare<'s>(
     resampler: scale::Resampler,
     state: &'s mut PictureState,
 ) -> R<(&'s [u8], &'s [u8], &'s [u8])> {
-    // Avoid pre-SR sharpening halos when the neural super-resolution model is
-    // active: SRVGGNetCompact restores crisp edges directly from clean frames.
+    // Avoid pre-upscale sharpening halos when upscaling (neural SR or HD/4K CAS
+    // restores crisp edges cleanly at the target resolution after scaling).
+    let post_cas_active =
+        cleanup.sharpen > 0.0 && (state.neural.is_some() || (height >= 720 && width > source_width));
     let mut effective_cleanup = *cleanup;
-    if state.neural.is_some() {
+    if state.neural.is_some() || post_cas_active {
         effective_cleanup.sharpen = 0.0;
     }
     let cleaned = cleanup::clean(
@@ -322,8 +324,8 @@ fn prepare<'s>(
         &mut state.temporal,
     );
     let mut luma = cleaned.luma;
-    let cb = cleaned.cb;
-    let cr = cleaned.cr;
+    let mut cb = cleaned.cb;
+    let mut cr = cleaned.cr;
     if state.detail_enabled {
         // The detail filter only restores luma; hand it the plane directly
         // instead of packing a colour picture around it and copying back.
@@ -349,15 +351,29 @@ fn prepare<'s>(
     };
     if let Some(neural) = state.neural.as_mut() {
         // The neural engine works in colour, so the picture is turned into
-        // colour for it and turned back again afterwards. The picture it
-        // returns sets the size of the output; a 4:3 title is then fitted
-        // into its 16:9 delivery frame with the black side bars.
-        let rgb = color::yuv420p_to_rgb24(&luma, &cb, &cr, source_width, source_height)?;
+        // colour for it and turned back again afterwards. Use BT.709 decode for
+        // HD/Blu-ray inputs (height >= 720) and BT.601 for SD/DVD inputs so
+        // Blu-ray -> 4K and DVD -> 1080p/4K both preserve exact colours.
+        let rgb = if source_height >= 720 {
+            color::yuv420p_bt709_to_rgb24(&luma, &cb, &cr, source_width, source_height)?
+        } else {
+            color::yuv420p_to_rgb24(&luma, &cb, &cr, source_width, source_height)?
+        };
         let raised = neural(&rgb, source_width, source_height, width, height)?;
         if raised.len() != width * height * 3 {
             return Err("The neural engine returned the wrong picture size".into());
         }
-        let (ny, ncb, ncr) = color::rgb24_to_yuv420p(&raised, width, height)?;
+        let (mut ny, ncb, ncr) = if final_h >= 720 {
+            color::rgb24_to_yuv420p_bt709(&raised, width, height)?
+        } else {
+            color::rgb24_to_yuv420p(&raised, width, height)?
+        };
+        if cleanup.sharpen > 0.0 {
+            // Post-SR Contrast-Adaptive Sharpening on the active picture before
+            // pillarbox padding so fine details stay crisp with zero edge halos.
+            let cas_strength = (cleanup.sharpen * 2.0).clamp(0.15, 0.30);
+            cleanup::cas_luma(&mut ny, width, height, cas_strength);
+        }
         let (ny, ncb, ncr) = if pad_bars {
             pad_picture(&ny, &ncb, &ncr, width, height, final_w, final_h)
         } else {
@@ -367,6 +383,11 @@ fn prepare<'s>(
         state.out_u = ncb;
         state.out_v = ncr;
         return Ok((&state.out_y, &state.out_u, &state.out_v));
+    }
+    // Non-neural SD -> HD/4K path: convert BT.601 source planes to BT.709 at
+    // source resolution (<0.4 ms parallel) so output pixels match HD/4K SPS VUI.
+    if source_height < 720 && final_h >= 720 {
+        color::bt601_to_bt709_yuv420p(&mut luma, &mut cb, &mut cr, source_width, source_height);
     }
     let grain_settings = state.grain.take();
     if let Some(settings) = grain_settings {
@@ -437,6 +458,23 @@ fn prepare<'s>(
         off_y / 2,
         off_x / 2,
     );
+    if post_cas_active && !pad_bars {
+        let cas_strength = (cleanup.sharpen * 2.0).clamp(0.15, 0.30);
+        cleanup::cas_luma(out_y, final_w, final_h, cas_strength);
+    } else if post_cas_active {
+        // Apply CAS inside the active picture region only so pillarbox bars stay pure black.
+        let mut active = vec![0u8; width * height];
+        for row in 0..height {
+            let src_off = (off_y + row) * final_w + off_x;
+            active[row * width..(row + 1) * width].copy_from_slice(&out_y[src_off..src_off + width]);
+        }
+        let cas_strength = (cleanup.sharpen * 2.0).clamp(0.15, 0.30);
+        cleanup::cas_luma(&mut active, width, height, cas_strength);
+        for row in 0..height {
+            let dst_off = (off_y + row) * final_w + off_x;
+            out_y[dst_off..dst_off + width].copy_from_slice(&active[row * width..(row + 1) * width]);
+        }
+    }
     Ok((&state.out_y, &state.out_u, &state.out_v))
 }
 
