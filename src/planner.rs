@@ -677,6 +677,8 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
     let ai_sharpen=crate::overrides::resolve_upscale_sharpen(&extra).value;
     let weights_opt=if resolved_tier==crate::temporal_vsr::ResolvedUpscaleMode::Fast {
         None
+    } else if let Some(custom)=crate::temporal_vsr::ProTuning::load_active().weights_path {
+        Some(custom)
     } else {
         Some(dvd_model_weights()?)
     };

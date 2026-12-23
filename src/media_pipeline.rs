@@ -990,12 +990,14 @@ fn encode_program_stream(
     }
 
     let topology = active_topology(false);
-    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
+    let mut enc_cfg = H264EncoderConfig::new(
         width as usize,
         height as usize,
         fps,
         request.bitrate_kbps,
-    ));
+    );
+    crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut enc_cfg);
+    let mut encoder = RealH264Encoder::with_config(enc_cfg);
     let tags = metadata::playback_tags(&request.tags);
     let mut writer = Mp4Writer::create(
         request.output,
@@ -1459,7 +1461,7 @@ fn encode_program_stream(
                                 pts_us,
                                 keyframe,
                             } => {
-                                let mut synth = crate::temporal_vsr::synthesize_propagated_frame(
+                                let mut synth = crate::temporal_vsr::synthesize_propagated_frame_with_crop(
                                     &cur_rgb,
                                     sw,
                                     sh,
@@ -1467,6 +1469,7 @@ fn encode_program_stream(
                                     sh_target,
                                     &anchor_detail,
                                     &flow,
+                                    pool.pro.letterbox_crop,
                                 );
                                 crate::denoise_grain::process_rgb24(
                                     sw_target,
@@ -1490,11 +1493,22 @@ fn encode_program_stream(
                         if raw_rgb.len() != sw_target * sh_target * 3 {
                             return Err("The neural engine returned the wrong picture size".into());
                         }
-                        let mut stabilised = temporal.accumulate(&raw_rgb, sw_target, sh_target);
+                        let mut stabilised = if pool.pro.temporal_strength > 0.0 {
+                            temporal.accumulate(&raw_rgb, sw_target, sh_target)
+                        } else {
+                            raw_rgb
+                        };
+                        let cas_strength: f64 = match pool.pro.cas_strength {
+                            Some(s) => f64::from(s),
+                            None if cleanup_cfg.sharpen > 0.0 => {
+                                (cleanup_cfg.sharpen * 2.0).clamp(0.15, 0.30)
+                            }
+                            None => 0.0,
+                        };
                         // When post-SR Contrast-Adaptive Sharpening (`cas_luma`) is active,
                         // skip the redundant binomial unsharp mask to avoid double-sharpening
                         // edge halos and save an extra full-frame RGB pass.
-                        if cleanup_cfg.sharpen <= 0.0 {
+                        if cas_strength <= 0.0 {
                             pool.post_sharpen(&mut stabilised, sw_target, sh_target)?;
                         }
                         let (mut ny, ncb, ncr) = if final_h >= 720 {
@@ -1502,8 +1516,7 @@ fn encode_program_stream(
                         } else {
                             color::rgb24_to_yuv420p(&stabilised, sw_target, sh_target)?
                         };
-                        if cleanup_cfg.sharpen > 0.0 {
-                            let cas_strength = (cleanup_cfg.sharpen * 2.0).clamp(0.15, 0.30);
+                        if cas_strength > 0.0 {
                             cleanup::cas_luma(&mut ny, sw_target, sh_target, cas_strength);
                         }
                         let (ny, ncb, ncr) = if pad_bars {
@@ -1641,7 +1654,7 @@ fn encode_program_stream(
                                         source_height,
                                         prev_flow.as_ref(),
                                     );
-                                    if !flow.needs_fresh_anchor() {
+                                    if !flow.needs_fresh_anchor_with_threshold(pool.pro.motion_threshold) {
                                         frames_since_anchor += 1;
                                         prev_flow = Some(flow.clone());
                                         Some(flow)
@@ -2156,12 +2169,14 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     let (scaled_width, scaled_height) = target_size(info.size, request.height)?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(false);
-    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
+    let mut enc_cfg = H264EncoderConfig::new(
         width as usize,
         height as usize,
         fps,
         request.bitrate_kbps,
-    ));
+    );
+    crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut enc_cfg);
+    let mut encoder = RealH264Encoder::with_config(enc_cfg);
     let tags = metadata::playback_tags(&request.tags);
     let mut writer = Mp4Writer::create(
         request.output,
@@ -2292,12 +2307,14 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
     let (scaled_width, scaled_height) = output_size(request, (video.width, video.height))?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(false);
-    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
+    let mut enc_cfg = H264EncoderConfig::new(
         width as usize,
         height as usize,
         fps,
         request.bitrate_kbps,
-    ));
+    );
+    crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut enc_cfg);
+    let mut encoder = RealH264Encoder::with_config(enc_cfg);
     let tags = metadata::playback_tags(&request.tags);
     let mut writer = Mp4Writer::create(
         request.output,

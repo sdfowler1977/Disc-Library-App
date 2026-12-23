@@ -12,7 +12,148 @@
 //! throughput while simultaneously reducing single-frame neural texture flicker.
 
 use crate::media_pipeline::compute::{parallel_for, SyncPtr};
+use crate::media_pipeline::h264::{H264EncoderConfig, RateControlMode};
 use crate::sr_engine::ModelBackend;
+
+/// Professional Mode fine-tuning parameters loaded from `studio.json`.
+/// In Basic (Standard) Mode, all fields stay at their clean automatic defaults
+/// so non-technical users only interact with the 4 high-level AI tiers.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProTuning {
+    /// Max frames between full neural anchors in Smart AI Temporal Neural VSR (`1..=16`).
+    pub temporal_span: usize,
+    /// Optical-flow mean-MAD threshold that triggers a fresh neural anchor (`1.0..=25.0`).
+    pub motion_threshold: f32,
+    /// Whether zero-loss active letterbox bar cropping runs before neural SR.
+    pub letterbox_crop: bool,
+    /// Optional explicit post-SR AMD FidelityFX CAS sharpening override (`0.0..=1.0`).
+    pub cas_strength: Option<f32>,
+    /// Temporal low-band anti-flicker accumulation strength (`0.0..=1.0`).
+    pub temporal_strength: f32,
+    /// Optional custom `.safetensors` neural SR model weights file.
+    pub weights_path: Option<std::path::PathBuf>,
+    /// H.264 rate control policy (`Vbr`, `Cbr`, or `Cqp { qp }`).
+    pub rate_control: RateControlMode,
+    /// Optional explicit target video bitrate in kbps (`Some(kbps)` when `enc.bitrate_kbps > 0`).
+    pub custom_bitrate_kbps: Option<u32>,
+    /// Minimum H.264 quantizer (`1..=51`).
+    pub qp_min: u8,
+    /// Maximum H.264 quantizer (`qp_min..=51`).
+    pub qp_max: u8,
+}
+
+impl Default for ProTuning {
+    fn default() -> Self {
+        Self {
+            temporal_span: 6,
+            motion_threshold: 7.5,
+            letterbox_crop: true,
+            cas_strength: None,
+            temporal_strength: 0.45,
+            weights_path: None,
+            rate_control: RateControlMode::Vbr,
+            custom_bitrate_kbps: None,
+            qp_min: 10,
+            qp_max: 46,
+        }
+    }
+}
+
+impl ProTuning {
+    /// Load active Professional Mode tuning from `studio.json`. Returns clean
+    /// defaults whenever the app is in Basic Mode or `studio.json` is absent.
+    pub(crate) fn load_active() -> Self {
+        let extra = crate::overrides::load_extra_settings();
+        let path = crate::overrides::resolve_data_dir(&extra)
+            .value
+            .join("studio.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Self::default();
+        };
+        match disc_library::settings_registry::SettingsRegistry::from_json_value(&doc) {
+            Ok(reg) => Self::from_registry(&reg),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub(crate) fn from_registry(
+        reg: &disc_library::settings_registry::SettingsRegistry,
+    ) -> Self {
+        let mut tuning = Self::default();
+        if reg.mode() != disc_library::settings_registry::Mode::Professional {
+            return tuning;
+        }
+        if let Ok(span) = reg.get_int("upscale.temporal_span") {
+            tuning.temporal_span = span.clamp(1, 16) as usize;
+        }
+        if let Ok(mt) = reg.get_float("upscale.temporal_motion_threshold") {
+            if mt.is_finite() {
+                tuning.motion_threshold = (mt as f32).clamp(1.0, 25.0);
+            }
+        }
+        if let Ok(crop) = reg.get_bool("upscale.letterbox_crop") {
+            tuning.letterbox_crop = crop;
+        }
+        if let Ok((val, origin)) = reg.get_with_origin("upscale.cas_strength") {
+            if matches!(
+                origin,
+                disc_library::settings_registry::Origin::UserOverride
+                    | disc_library::settings_registry::Origin::CliOrServeSession
+                    | disc_library::settings_registry::Origin::Profile
+            ) {
+                if let Some(f) = val.as_float().filter(|v| v.is_finite()) {
+                    tuning.cas_strength = Some((f as f32).clamp(0.0, 1.0));
+                }
+            }
+        }
+        if let Ok(ts) = reg.get_float("upscale.temporal_strength") {
+            if ts.is_finite() {
+                tuning.temporal_strength = (ts as f32).clamp(0.0, 1.0);
+            }
+        }
+        if let Ok(path) = reg.get_text("upscale.weights_path") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                let pb = std::path::PathBuf::from(trimmed);
+                if pb.is_file() {
+                    tuning.weights_path = Some(pb);
+                }
+            }
+        }
+        let qp = reg.get_int("enc.qp").unwrap_or(18).clamp(1, 51) as u8;
+        if let Ok(rc) = reg.get_text("enc.rate_control") {
+            tuning.rate_control = match rc.trim().to_ascii_lowercase().as_str() {
+                "cbr" => RateControlMode::Cbr,
+                "cqp" => RateControlMode::Cqp { qp },
+                _ => RateControlMode::Vbr,
+            };
+        }
+        if let Ok(kbps) = reg.get_int("enc.bitrate_kbps") {
+            if kbps > 0 {
+                tuning.custom_bitrate_kbps = Some(kbps.min(u32::MAX as i64) as u32);
+            }
+        }
+        let qmin = reg.get_int("enc.qp_min").unwrap_or(10).clamp(1, 51) as u8;
+        let qmax = reg.get_int("enc.qp_max").unwrap_or(46).clamp(1, 51) as u8;
+        tuning.qp_min = qmin.min(qmax);
+        tuning.qp_max = qmax.max(qmin);
+        tuning
+    }
+
+    /// Apply Professional Mode H.264 rate-control, bitrate, and QP bounds onto
+    /// an encoder configuration.
+    pub(crate) fn apply_to_h264(&self, cfg: &mut H264EncoderConfig) {
+        if let Some(kbps) = self.custom_bitrate_kbps {
+            cfg.bitrate_kbps = kbps;
+        }
+        cfg.rate_control = self.rate_control;
+        cfg.qp_min = self.qp_min;
+        cfg.qp_max = self.qp_max;
+    }
+}
 
 /// Resolved AI enhancement tier for a render job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,9 +286,17 @@ impl FlowField {
     /// promoted to a full neural SR anchor (scene cut, explosion, whip-pan,
     /// zoom, or large disocclusion) so zero ghosting or blur ever occurs.
     pub(crate) fn needs_fresh_anchor(&self) -> bool {
-        self.high_error_fraction > 0.10
-            || self.disoccluded_fraction > 0.22
-            || self.mean_mad > 7.5
+        self.needs_fresh_anchor_with_threshold(7.5)
+    }
+
+    /// Parameterized anchor trigger for Professional Mode fine-tuning.
+    /// At the default `motion_threshold = 7.5`, matches `needs_fresh_anchor()` exactly.
+    pub(crate) fn needs_fresh_anchor_with_threshold(&self, motion_threshold: f32) -> bool {
+        let thresh = motion_threshold.clamp(1.0, 25.0);
+        let scale = thresh / 7.5;
+        self.high_error_fraction > (0.10 * scale).clamp(0.02, 0.50)
+            || self.disoccluded_fraction > (0.22 * scale).clamp(0.05, 0.70)
+            || self.mean_mad > thresh
     }
 }
 
@@ -622,13 +771,30 @@ pub(crate) fn synthesize_propagated_frame(
     anchor_detail: &[i16],
     flow: &FlowField,
 ) -> Vec<u8> {
+    synthesize_propagated_frame_with_crop(cur_rgb, sw, sh, ow, oh, anchor_detail, flow, true)
+}
+
+pub(crate) fn synthesize_propagated_frame_with_crop(
+    cur_rgb: &[u8],
+    sw: usize,
+    sh: usize,
+    ow: usize,
+    oh: usize,
+    anchor_detail: &[i16],
+    flow: &FlowField,
+    enable_crop: bool,
+) -> Vec<u8> {
     if sw == ow && sh == oh {
         return cur_rgb.to_vec();
     }
     if anchor_detail.len() != ow * oh * 3 || flow.cols == 0 || flow.rows == 0 {
         return resize_rgb24_bicubic(cur_rgb, sw, sh, ow, oh);
     }
-    let crop = active_crop_geometry(cur_rgb, sw, sh, ow, oh);
+    let crop = if enable_crop {
+        active_crop_geometry(cur_rgb, sw, sh, ow, oh)
+    } else {
+        None
+    };
     let (src_y_start, src_y_end, dst_y_start, dst_y_end) = match crop {
         Some(c) => (c.y0.saturating_sub(2), (c.y1 + 2).min(sh), c.oy0, c.oy1),
         None => (0, sh, 0, oh),
@@ -1011,6 +1177,46 @@ mod tests {
         assert_eq!(resolve_effective_mode("fast", &gpu_workers), ResolvedUpscaleMode::Fast);
         assert_eq!(resolve_effective_mode("temporal_ai", &gpu_workers), ResolvedUpscaleMode::TemporalAi);
         assert_eq!(resolve_effective_mode("deep_ai", &npu_workers), ResolvedUpscaleMode::DeepAi);
+    }
+
+    #[test]
+    fn pro_tuning_applies_only_in_professional_mode_and_configures_h264() {
+        use disc_library::settings_registry::{Mode, SettingValue, SettingsRegistry};
+        let mut reg = SettingsRegistry::new();
+        reg.set_mode(Mode::Professional);
+        reg.set_user("upscale.temporal_span", SettingValue::Int(4)).unwrap();
+        reg.set_user("upscale.temporal_motion_threshold", SettingValue::Float(5.0)).unwrap();
+        reg.set_user("upscale.letterbox_crop", SettingValue::Bool(false)).unwrap();
+        reg.set_user("upscale.cas_strength", SettingValue::Float(0.35)).unwrap();
+        reg.set_user("upscale.temporal_strength", SettingValue::Float(0.25)).unwrap();
+        reg.set_user("enc.rate_control", SettingValue::Text("cqp".into())).unwrap();
+        reg.set_user("enc.bitrate_kbps", SettingValue::Int(35000)).unwrap();
+        reg.set_user("enc.qp", SettingValue::Int(16)).unwrap();
+        reg.set_user("enc.qp_min", SettingValue::Int(8)).unwrap();
+        reg.set_user("enc.qp_max", SettingValue::Int(32)).unwrap();
+
+        let pro = ProTuning::from_registry(&reg);
+        assert_eq!(pro.temporal_span, 4);
+        assert!((pro.motion_threshold - 5.0).abs() < 1e-5);
+        assert!(!pro.letterbox_crop);
+        assert_eq!(pro.cas_strength, Some(0.35));
+        assert!((pro.temporal_strength - 0.25).abs() < 1e-5);
+        assert_eq!(pro.rate_control, RateControlMode::Cqp { qp: 16 });
+        assert_eq!(pro.custom_bitrate_kbps, Some(35000));
+        assert_eq!(pro.qp_min, 8);
+        assert_eq!(pro.qp_max, 32);
+
+        let mut h264 = H264EncoderConfig::new(1920, 1080, 24, 20000);
+        pro.apply_to_h264(&mut h264);
+        assert_eq!(h264.bitrate_kbps, 35000);
+        assert_eq!(h264.rate_control, RateControlMode::Cqp { qp: 16 });
+        assert_eq!(h264.qp_min, 8);
+        assert_eq!(h264.qp_max, 32);
+
+        // Switching back to Basic Mode restores clean Standard defaults without losing saved overrides.
+        reg.set_mode(Mode::Basic);
+        let basic = ProTuning::from_registry(&reg);
+        assert_eq!(basic, ProTuning::default());
     }
 
     #[test]

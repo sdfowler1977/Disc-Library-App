@@ -73,9 +73,11 @@ impl App {
             }
             4 => {
                 if v.key.starts_with("disc.") { 0 }
-                else if v.key.starts_with("vhs.") { 1 }
-                else if v.key.starts_with("compute.") || v.key.starts_with("accelerator") { 2 }
-                else { 3 }
+                else if v.key.starts_with("upscale.") { 1 }
+                else if v.key.starts_with("enc.") { 2 }
+                else if v.key.starts_with("compute.") || v.key.starts_with("accelerator") { 3 }
+                else if v.key.starts_with("vhs.") { 4 }
+                else { 5 }
             }
             _ => 0,
         });
@@ -156,6 +158,18 @@ impl App {
                     self.cfg.dest = trimmed.clone();
                 }
                 self.edit.dest = trimmed;
+            }
+        }
+        if key == "upscale.mode" {
+            if let Ok(mode) = self.studio_settings.get_text("upscale.mode") {
+                let norm = mode.trim().to_ascii_lowercase();
+                if matches!(norm.as_str(), "auto" | "fast" | "temporal_ai" | "deep_ai") {
+                    self.edit.extra.upscale_mode = norm.clone();
+                    if self.cfg.extra.upscale_mode != norm {
+                        let _ = save(&home().join("settings"), &self.edit.data());
+                        self.cfg.extra.upscale_mode = norm;
+                    }
+                }
             }
         }
         if crate::capture_select::is_capture_setting_key(key) {
