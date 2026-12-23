@@ -839,6 +839,8 @@ pub struct ParallelNeuralPool {
     /// When `Some(span)`, enables DLSS/BasicVSR-style Temporal Neural VSR with
     /// full neural anchors on scene cuts, fast action, and every `span` frames.
     pub(crate) temporal_vsr_span: Option<usize>,
+    /// Active Professional Mode fine-tuning (or clean defaults in Basic Mode).
+    pub(crate) pro: crate::temporal_vsr::ProTuning,
     os_accel: String,
     route_note: String,
 }
@@ -888,8 +890,11 @@ impl ParallelNeuralPool {
         };
         let model = std::sync::Arc::new(sr_engine::SrModel::load(path)?);
         let grain_mode = crate::denoise_grain::Mode::parse(&crate::overrides::denoise_grain_mode()?)?;
+        let pro = crate::temporal_vsr::ProTuning::load_active();
         let temporal_vsr_span = match resolved_mode {
-            crate::temporal_vsr::ResolvedUpscaleMode::TemporalAi => Some(6),
+            crate::temporal_vsr::ResolvedUpscaleMode::TemporalAi => {
+                (pro.temporal_span > 1).then_some(pro.temporal_span)
+            }
             crate::temporal_vsr::ResolvedUpscaleMode::DeepAi => None,
             crate::temporal_vsr::ResolvedUpscaleMode::Fast => return Ok(None),
         };
@@ -901,6 +906,7 @@ impl ParallelNeuralPool {
             grain_mode,
             resolved_mode,
             temporal_vsr_span,
+            pro,
             os_accel: disc_os_ffi::accel::summary(),
             route_note,
         }))
@@ -930,7 +936,11 @@ impl ParallelNeuralPool {
         } else {
             std::borrow::Cow::Borrowed(rgb)
         };
-        let crop = crate::temporal_vsr::active_crop_geometry(&input_cow, sw, sh, ow, oh);
+        let crop = if self.pro.letterbox_crop {
+            crate::temporal_vsr::active_crop_geometry(&input_cow, sw, sh, ow, oh)
+        } else {
+            None
+        };
         let (eff_rgb, eff_sh, eff_oh) = match crop {
             Some(c) => (
                 &input_cow[c.y0 * sw * 3..c.y1 * sw * 3],
@@ -979,9 +989,9 @@ impl ParallelNeuralPool {
         }
     }
 
-    /// Create a fresh ordered temporal accumulator matching `Engine`.
+    /// Create a fresh ordered temporal accumulator matching `Engine` (or Professional Mode strength).
     pub(crate) fn new_temporal(&self) -> sr_engine::TemporalAccumulator {
-        sr_engine::TemporalAccumulator::new(TEMPORAL_STRENGTH)
+        sr_engine::TemporalAccumulator::new(self.pro.temporal_strength)
     }
 
     /// Apply optional post-temporal sharpening matching `Engine`.

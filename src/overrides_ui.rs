@@ -537,6 +537,10 @@ impl App {
                 return Some(Err("Unknown AI enhancement level".into()));
             }
             self.edit.extra.upscale_mode = mode.into();
+            let _ = self.studio_settings.set_user(
+                "upscale.mode",
+                crate::settings_registry::SettingValue::Text(mode.to_owned()),
+            );
             return Some(Ok(()));
         }
         if matches!(key, "tile:less" | "tile:more" | "halo:less" | "halo:more" | "budget:less" | "budget:more") {
