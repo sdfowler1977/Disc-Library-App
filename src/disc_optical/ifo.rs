@@ -1153,17 +1153,20 @@ pub fn select_default_audio_track<'a>(
         return Some(pick);
     }
 
-    let pref_any: Vec<_> = pool.iter().copied().filter(|t| lang_eq(&t.track)).collect();
-    if let Some(pick) = best_in(pref_any) {
-        return Some(pick);
-    }
-
+    // Prefer a main-feature soundtrack in the film's original language (e.g.
+    // Spanish 5.1 on Pan's Labyrinth) over English Director's Commentary or
+    // Audio Description.
     let any_main: Vec<_> = pool
         .iter()
         .copied()
         .filter(|t| is_main_role(t.track.role))
         .collect();
     if let Some(pick) = best_in(any_main) {
+        return Some(pick);
+    }
+
+    let pref_any: Vec<_> = pool.iter().copied().filter(|t| lang_eq(&t.track)).collect();
+    if let Some(pick) = best_in(pref_any) {
         return Some(pick);
     }
 
@@ -1214,6 +1217,21 @@ mod audio_select_tests {
         assert_eq!(picked.track.index, 3);
         assert_eq!(picked.track.language, "en");
         assert_eq!(picked.substream_id, 0x83);
+    }
+
+    #[test]
+    fn foreign_film_picks_native_51_main_over_english_commentary() {
+        // Exact Pan's Labyrinth track table: Spanish 5.1 main, Spanish 2.0 main,
+        // English 2.0 Director's Commentary.
+        let tracks = vec![
+            mk(1, "es", 6, AudioRole::Normal, 0x81),
+            mk(2, "es", 2, AudioRole::Normal, 0x82),
+            mk(3, "en", 2, AudioRole::DirectorsComments, 0x83),
+        ];
+        let picked = select_default_audio_track(&tracks, "en").expect("pick");
+        assert_eq!(picked.track.index, 1);
+        assert_eq!(picked.track.language, "es");
+        assert_eq!(picked.substream_id, 0x81);
     }
 
     #[test]

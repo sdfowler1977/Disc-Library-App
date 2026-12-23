@@ -473,7 +473,7 @@ pub fn audio_track_digests(path: &Path) -> R<Vec<String>> {
     use sha2::{Digest, Sha256};
     let tracks = mp4::read_tracks(path)?;
     let mut out = Vec::new();
-    for track in tracks.iter().filter(|t| !t.is_video()) {
+    for track in tracks.iter().filter(|t| t.is_audio()) {
         let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
         let mut hasher = Sha256::new();
         for index in 0..track.sizes.len() {

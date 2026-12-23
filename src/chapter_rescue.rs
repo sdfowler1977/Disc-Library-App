@@ -949,6 +949,82 @@ impl Job {
             add_gap(prev_end, limit, total, None, &mut report, &mut gaps);
         }
 
+        // Merge selectable DVD VobSub subtitle tracks across every recovered
+        // section, offsetting each part's cue timestamps onto the restored
+        // review timeline (accounting for any AI-reconstructed gap bridges).
+        let merged_subtitles: Vec<crate::media_pipeline::mux::SubtitleTrack> =
+            if let Some(catalog) = crate::dvd_subtitles::load_catalog_from_selection(idx) {
+                let prefs = crate::playback::preferred_languages();
+                let primary_lang = idx["language"]
+                    .as_str()
+                    .and_then(crate::dvd_subtitles::normalize_iso639_2)
+                    .unwrap_or(*b"und");
+                let mut by_sub: std::collections::BTreeMap<
+                    u8,
+                    crate::media_pipeline::mux::SubtitleTrack,
+                > = std::collections::BTreeMap::new();
+                for (i, p) in parts.iter().enumerate() {
+                    let review_offset = spans
+                        .get(i)
+                        .and_then(|s| s["review_ms"].as_u64())
+                        .unwrap_or(0);
+                    let mpg = p.dir.join("feature.mpg");
+                    if let Ok(tracks) = crate::dvd_subtitles::extract_subtitles_from_mpg(
+                        &mpg,
+                        &catalog,
+                        &prefs,
+                        primary_lang,
+                    ) {
+                        for tr in tracks {
+                            let entry = by_sub.entry(tr.substream_id).or_insert_with(|| {
+                                crate::media_pipeline::mux::SubtitleTrack {
+                                    name: tr.name,
+                                    language: tr.language,
+                                    width: tr.width,
+                                    height: tr.height,
+                                    palette_yuv: tr.palette_yuv,
+                                    enabled: tr.default_enabled,
+                                    samples: Vec::new(),
+                                }
+                            });
+                            for cue in tr.samples {
+                                entry
+                                    .samples
+                                    .push(crate::media_pipeline::mux::SubtitleSample {
+                                        pts_ms: review_offset.saturating_add(cue.pts_ms),
+                                        duration_ms: cue.duration_ms,
+                                        data: cue.data,
+                                    });
+                            }
+                        }
+                    }
+                }
+                let pref_codes: Vec<[u8; 3]> = prefs
+                    .iter()
+                    .filter_map(|s| crate::dvd_subtitles::normalize_iso639_2(s))
+                    .collect();
+                let mut out: Vec<_> = by_sub.into_values().collect();
+                for t in &mut out {
+                    t.samples.sort_by_key(|s| s.pts_ms);
+                    for j in 0..t.samples.len().saturating_sub(1) {
+                        let gap = t.samples[j + 1].pts_ms.saturating_sub(t.samples[j].pts_ms);
+                        if gap > 0 && t.samples[j].duration_ms > gap {
+                            t.samples[j].duration_ms = gap;
+                        }
+                    }
+                }
+                out.sort_by_key(|t| {
+                    let rank = pref_codes
+                        .iter()
+                        .position(|&c| c == t.language)
+                        .unwrap_or(pref_codes.len() + 1);
+                    (rank, t.name.contains("Commentary"))
+                });
+                out
+            } else {
+                Vec::new()
+            };
+
         let temp = root.join(format!("{stamp}.part.mp4"));
         let concat_refs: Vec<&Path> = concat_paths.iter().map(|p| p.as_path()).collect();
         self.run_review(
@@ -967,7 +1043,13 @@ impl Job {
                 } else {
                     "INCOMPLETE DVD RECOVERY".into()
                 };
-                crate::media_pipeline::mux::concat(&concat_refs, &temp, &tags).map(|_| ())
+                crate::media_pipeline::mux::concat_with_subtitles(
+                    &concat_refs,
+                    &merged_subtitles,
+                    &temp,
+                    &tags,
+                )
+                .map(|_| ())
             },
         )?;
         self.run_review(

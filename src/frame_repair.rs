@@ -571,7 +571,7 @@ pub(crate) fn render_ai_gap_bridge(
         .iter()
         .find(|t| t.is_video())
         .ok_or("Previous recovery section has no video track")?;
-    let prev_audio = tracks.iter().find(|t| !t.is_video());
+    let prev_audio = tracks.iter().find(|t| t.is_audio());
 
     let (left, left_prev) = decode_boundary_frames(prev_mp4, true)?;
     let (right, right_next) = decode_boundary_frames(next_mp4, false)?;
@@ -887,7 +887,7 @@ mod tests {
         // Verify 5.1 AC-3 audio stays aligned with exact 23.976 fps video timeline.
         let tracks = mp4::read_tracks(&joined).expect("tracks");
         let vtrack = tracks.iter().find(|t| t.is_video()).unwrap();
-        let atrack = tracks.iter().find(|t| !t.is_video()).unwrap();
+        let atrack = tracks.iter().find(|t| t.is_audio()).unwrap();
         assert_eq!(vtrack.timescale, 24000);
         assert_eq!(vtrack.sample_delta, 1001);
         assert!(atrack.is_ac3);
