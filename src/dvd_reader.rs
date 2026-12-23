@@ -421,12 +421,23 @@ impl SectorSource for VobFileSource {
                 let raw_count = to_read.min(contig as usize);
                 match io_dev.read_raw_sectors(lba, &mut buf[..raw_count * SECTOR_SIZE]) {
                     Ok(n) if n >= SECTOR_SIZE => return Ok(n / SECTOR_SIZE),
-                    Ok(_) => {}
-                    Err(e) if !self.raw_read_error_logged => {
-                        self.raw_read_error_logged = true;
-                        eprintln!("DVD raw sector read failed at LBA {lba} ({raw_count} sectors): {e}");
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("DVD raw sector read returned short data at LBA {lba}"),
+                        ));
                     }
-                    Err(_) => {}
+                    Err(e) => {
+                        if !self.raw_read_error_logged {
+                            self.raw_read_error_logged = true;
+                            eprintln!(
+                                "DVD raw sector read failed at LBA {lba} ({raw_count} sectors): {e}"
+                            );
+                        }
+                        // Never fall through into Windows UDF file ReadFile on an optical CRC/media
+                        // error: that triggers multi-minute USB CDROM retries and locks up slim drives.
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -639,6 +650,7 @@ pub fn extract_from_source(
         buf: Vec<u8>,
         len: usize,
         title_key: Option<[u8; 5]>,
+        flush_after: bool,
     }
     struct WriterStats {
         descrambled_sectors: u64,
@@ -700,6 +712,9 @@ pub fn extract_from_source(
                     ws.sectors_written += 1;
                     ws.bytes_written += SECTOR_SIZE as u64;
                 }
+                if chunk.flush_after {
+                    out.flush().map_err(|e| format!("Flush feature.mpg: {e}"))?;
+                }
                 let _ = recycle_tx.send(chunk.buf);
             }
             out.flush().map_err(|e| format!("Flush feature.mpg: {e}"))?;
@@ -707,12 +722,16 @@ pub fn extract_from_source(
         });
 
         let mut reader_err: Option<String> = None;
+        let mut current_bulk: usize = BULK_SECTORS;
+        let mut max_bulk_cap: usize = BULK_SECTORS;
+        let mut clean_since_error: usize = 0;
+        let mut unflushed_sectors: usize = 0;
         'cells: for (_, cell) in &cells {
             let mut sec = cell.first_sector as u64;
             let last = cell.last_sector as u64;
             while sec <= last {
                 let remaining = (last - sec + 1) as usize;
-                let chunk_want = remaining.min(BULK_SECTORS);
+                let chunk_want = remaining.min(current_bulk);
                 let mut bulk_buf = recycle_rx
                     .recv()
                     .unwrap_or_else(|_| vec![0u8; BULK_SECTORS * SECTOR_SIZE]);
@@ -724,16 +743,39 @@ pub fn extract_from_source(
                 let count = match bulk_res {
                     Ok(n) if n > 0 => {
                         consecutive_skips = 0;
+                        clean_since_error = clean_since_error.saturating_add(n);
+                        if current_bulk < max_bulk_cap && clean_since_error >= 256 {
+                            current_bulk = (current_bulk * 2).min(max_bulk_cap);
+                            clean_since_error = 0;
+                        }
                         n
                     }
+                    Err(e) if chunk_want > 1 => {
+                        // Some USB bridges reject >128 KB transfers with InvalidInput/87/122;
+                        // remember that cap permanently for this read.
+                        if chunk_want > 64
+                            && (e.kind() == io::ErrorKind::InvalidInput
+                                || matches!(e.raw_os_error(), Some(87 | 122)))
+                        {
+                            max_bulk_cap = 64;
+                            current_bulk = 64;
+                        } else {
+                            // Exponential bisection (512 -> 128 -> 32 -> 8 -> 1) isolates a
+                            // scratched sector in ~4 probes instead of hammering it 400x with
+                            // repeated 1 MB reads.
+                            current_bulk = (chunk_want / 4).max(1);
+                        }
+                        clean_since_error = 0;
+                        let _ = reader_recycle_tx.send(bulk_buf);
+                        continue;
+                    }
                     _ => {
-                        // Fallback to single-sector read with retries + skip/splice on permanently bad sectors.
+                        clean_since_error = 0;
+                        // Single-sector read failed: retry up to `max_sector_retries`, then skip.
                         let mut got = false;
-                        for attempt in 0..=opts.max_sector_retries {
-                            if attempt > 0 {
-                                stats.retried_sectors += 1;
-                                thread::sleep(Duration::from_millis(20));
-                            }
+                        for attempt in 1..=opts.max_sector_retries {
+                            stats.retried_sectors += 1;
+                            thread::sleep(Duration::from_millis(20 * attempt as u64));
                             if let Ok(n) = source.read_sectors(sec, 1, &mut single_buf) {
                                 if n == 1 {
                                     got = true;
@@ -743,18 +785,27 @@ pub fn extract_from_source(
                         }
                         if !got {
                             let _ = reader_recycle_tx.send(bulk_buf);
-                            stats.skipped_sectors += 1;
-                            consecutive_skips += 1;
+                            // If we are inside a wide physical scratch (16+ bad sectors in a row),
+                            // step over 8 sectors at a time instead of stalling the USB drive on
+                            // every individual sector.
+                            let skip_step = if consecutive_skips >= 16 {
+                                8usize.min(remaining)
+                            } else {
+                                1usize
+                            };
+                            stats.skipped_sectors += skip_step as u64;
+                            consecutive_skips += skip_step;
                             if consecutive_skips > opts.max_consecutive_skips {
                                 reader_err = Some(format!(
                                     "Too many consecutive unreadable DVD sectors ({consecutive_skips}) at sector {sec}"
                                 ));
                                 break 'cells;
                             }
-                            sec += 1;
-                            processed_sectors += 1;
+                            sec += skip_step as u64;
+                            processed_sectors += skip_step as u64;
                             continue;
                         }
+                        consecutive_skips = 0;
                         bulk_buf[..SECTOR_SIZE].copy_from_slice(&single_buf);
                         1
                     }
@@ -808,11 +859,17 @@ pub fn extract_from_source(
                     }
                 }
 
+                unflushed_sectors += count;
+                let flush_after = current_bulk < max_bulk_cap || unflushed_sectors >= 1024;
+                if flush_after {
+                    unflushed_sectors = 0;
+                }
                 if chunk_tx
                     .send(WriteChunk {
                         buf: bulk_buf,
                         len: chunk_len,
                         title_key: active_title_key,
+                        flush_after,
                     })
                     .is_err()
                 {
@@ -1172,5 +1229,59 @@ mod tests {
         assert_eq!(picked.track.channels, 6);
         assert_eq!(picked.track.role, crate::disc_optical::ifo::AudioRole::Normal);
         assert_eq!(picked.substream_id, 0x80);
+    }
+
+    #[test]
+    fn bad_sector_bisection_avoids_repeated_bulk_crc_hammering() {
+        // Simulate a 1024-sector title with a single scratched sector at index 400.
+        // Without bisection, 512-sector bulk reads would hit sector 400 ~400 times.
+        struct CountingSource {
+            sectors: Vec<[u8; SECTOR_SIZE]>,
+            bad_sector: u64,
+            failed_reads: usize,
+        }
+        impl SectorSource for CountingSource {
+            fn read_sectors(&mut self, logical_sector: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+                let end = logical_sector + count as u64;
+                if self.bad_sector >= logical_sector && self.bad_sector < end {
+                    self.failed_reads += 1;
+                    return Err(io::Error::from_raw_os_error(23));
+                }
+                let avail = (self.sectors.len() as u64).saturating_sub(logical_sector) as usize;
+                let n = count.min(avail);
+                for i in 0..n {
+                    buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]
+                        .copy_from_slice(&self.sectors[logical_sector as usize + i]);
+                }
+                Ok(n)
+            }
+        }
+        let sectors: Vec<[u8; SECTOR_SIZE]> = (0..1024).map(|_| make_pack(0xE0, None, false)).collect();
+        let mut src = CountingSource {
+            sectors,
+            bad_sector: 400,
+            failed_reads: 0,
+        };
+        let pgc = dummy_pgc(1023);
+        let out_path = std::env::temp_dir().join(format!(
+            "disc-lib-bisect-test-{}.mpg",
+            std::process::id()
+        ));
+        let opts = ExtractOptions {
+            max_sector_retries: 2,
+            max_consecutive_skips: 16,
+            ..Default::default()
+        };
+        let stats = extract_from_source(&mut src, &pgc, &out_path, &opts, |_, _| Ok(()))
+            .expect("bisection extraction must succeed");
+        let _ = fs::remove_file(&out_path);
+        assert_eq!(stats.skipped_sectors, 1);
+        assert_eq!(stats.sectors_written, 1023);
+        // 4 bulk bisection failures (512, 128, 32, 8) + 1 initial single-sector fail + 2 retries = 7 total!
+        assert!(
+            src.failed_reads <= 12,
+            "bisection should isolate scratched sector in <=12 failed reads, got {}",
+            src.failed_reads
+        );
     }
 }
