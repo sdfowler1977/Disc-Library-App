@@ -332,6 +332,19 @@ impl Job {
                     };
                     self.check()?;
                     save(&job.join("read-failure.txt"), &e)?;
+                    // When a read already captured substantial verified footage
+                    // (>= 50 MB) and then stalled or hit an unreadable scratch,
+                    // jump straight into chapter recovery + AI gap repair
+                    // instead of wasting 20 minutes re-reading Layer 0 from 0%.
+                    let physical_scratch = e.starts_with("DVD read stalled")
+                        || e.starts_with("Too many consecutive unreadable DVD sectors");
+                    if physical_scratch
+                        && selection["range_start"].is_null()
+                        && file_count(&job.join("feature.mpg")) >= 50_000_000
+                    {
+                        crate::reliability::step(self, "scratch_direct_recovery", &e);
+                        break self.queen_recovery(tx, &drive, &selection, &job, &e)?;
+                    }
                     crate::reliability::step(self,"read_retry",&e);
                     // Keep the first readable prefix until another path succeeds.
                     let mut retry=selection;

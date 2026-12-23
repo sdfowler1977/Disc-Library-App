@@ -62,6 +62,10 @@ pub struct ExtractOptions {
     pub angle_cells: Option<Vec<usize>>,
     pub max_sector_retries: usize,
     pub max_consecutive_skips: usize,
+    /// When true (chapter-rescue probing), bail early if the opening of a
+    /// requested segment hits consecutive physical CRC errors without reading
+    /// meaningful data, preventing 10-minute USB stalls inside dead zones.
+    pub fast_dead_zone_bail: bool,
 }
 
 impl Default for ExtractOptions {
@@ -78,6 +82,7 @@ impl Default for ExtractOptions {
             angle_cells: None,
             max_sector_retries: 3,
             max_consecutive_skips: 256,
+            fast_dead_zone_bail: false,
         }
     }
 }
@@ -491,8 +496,11 @@ impl SectorSource for VobFileSource {
     }
 }
 
-/// Select the ordered list of cells to extract based on angle path, chapter range, and seek/duration options.
-fn select_cells<'a>(pgc: &'a IfoPgc, opts: &ExtractOptions) -> Vec<(usize, &'a IfoCell)> {
+/// Select the ordered list of `(cell_index, first_sector, last_sector)` spans
+/// to extract based on angle path, chapter range, and seek/duration options.
+/// When `seek_ms` falls mid-cell, advances `first_sector` proportionally so
+/// recovery seeks jump past mid-cell scratches instead of re-reading them.
+fn select_cells(pgc: &IfoPgc, opts: &ExtractOptions) -> Vec<(usize, u32, u32)> {
     let base_indices: Vec<usize> = if let Some(ref angle_cells) = opts.angle_cells {
         angle_cells
             .iter()
@@ -532,13 +540,24 @@ fn select_cells<'a>(pgc: &'a IfoPgc, opts: &ExtractOptions) -> Vec<(usize, &'a I
             continue;
         }
         let cell = &pgc.cells[idx];
+        let cell_start_ms = elapsed_ms;
         let cell_end_ms = elapsed_ms.saturating_add(cell.duration_ms);
         elapsed_ms = cell_end_ms;
         if seek_ms > 0 && cell_end_ms <= seek_ms {
             continue;
         }
-        chosen.push((idx, cell));
-        kept_ms = kept_ms.saturating_add(cell.duration_ms);
+        let mut first = cell.first_sector;
+        let last = cell.last_sector;
+        let mut eff_dur = cell.duration_ms;
+        if seek_ms > cell_start_ms && cell.duration_ms > 0 && last > first {
+            let into_ms = seek_ms - cell_start_ms;
+            let span = u64::from(last - first);
+            let offset = (span.saturating_mul(into_ms) / cell.duration_ms).min(span);
+            first = first.saturating_add(offset as u32);
+            eff_dur = cell.duration_ms.saturating_sub(into_ms);
+        }
+        chosen.push((idx, first, last));
+        kept_ms = kept_ms.saturating_add(eff_dur);
         if let Some(max_ms) = opts.max_duration_ms {
             if kept_ms >= max_ms {
                 break;
@@ -553,7 +572,7 @@ fn select_cells<'a>(pgc: &'a IfoPgc, opts: &ExtractOptions) -> Vec<(usize, &'a I
 /// and try recovery on each one, accepting only a key that verifies on other packs.
 fn scan_plaintext_title_key(
     source: &mut dyn SectorSource,
-    cells: &[(usize, &IfoCell)],
+    cells: &[(usize, u32, u32)],
     from_sector: u64,
 ) -> R<Option<[u8; 5]>> {
     const PLAINTEXT_SCAN_SECTORS: u64 = 16384;
@@ -562,14 +581,14 @@ fn scan_plaintext_title_key(
     let mut buf = vec![0u8; BATCH * SECTOR_SIZE];
     let mut scanned = 0u64;
     let mut started = false;
-    'cells: for (_, cell) in cells {
-        let mut sec = (cell.first_sector as u64).max(if started { 0 } else { from_sector });
-        if sec > cell.last_sector as u64 {
+    'cells: for &(_, first_sector, last_sector) in cells {
+        let mut sec = (first_sector as u64).max(if started { 0 } else { from_sector });
+        if sec > last_sector as u64 {
             continue;
         }
         started = true;
-        while sec <= cell.last_sector as u64 && scanned < PLAINTEXT_SCAN_SECTORS {
-            let want = ((cell.last_sector as u64 - sec + 1) as usize).min(BATCH);
+        while sec <= last_sector as u64 && scanned < PLAINTEXT_SCAN_SECTORS {
+            let want = ((last_sector as u64 - sec + 1) as usize).min(BATCH);
             let n = match source.read_sectors(sec, want, &mut buf[..want * SECTOR_SIZE]) {
                 Ok(n) if n > 0 => n,
                 _ => match source.read_sectors(sec, 1, &mut buf[..SECTOR_SIZE]) {
@@ -634,14 +653,14 @@ pub fn extract_from_source(
     }
     let total_sectors: u64 = cells
         .iter()
-        .map(|(_, c)| c.last_sector.saturating_sub(c.first_sector) as u64 + 1)
+        .map(|&(_, first, last)| last.saturating_sub(first) as u64 + 1)
         .sum();
     let file = File::create(out_mpg).map_err(|e| format!("Create {}: {e}", out_mpg.display()))?;
     let mut out = BufWriter::with_capacity(4 * 1024 * 1024, file);
 
     let mut stats = ExtractStats {
         key_method: "none".into(),
-        cells_read: cells.iter().map(|(idx, _)| (*idx + 1) as u32).collect(),
+        cells_read: cells.iter().map(|&(idx, _, _)| (idx + 1) as u32).collect(),
         ..Default::default()
     };
     let mut active_title_key: Option<[u8; 5]> = None;
@@ -736,9 +755,9 @@ pub fn extract_from_source(
         let mut clean_since_error: usize = 0;
         let mut unflushed_sectors: usize = 0;
         let mut pending_bad: Vec<u64> = Vec::new();
-        'cells: for (_, cell) in &cells {
-            let mut sec = cell.first_sector as u64;
-            let last = cell.last_sector as u64;
+        'cells: for &(_, first_sector, last_sector) in &cells {
+            let mut sec = first_sector as u64;
+            let last = last_sector as u64;
             pending_bad.clear();
             while sec <= last {
                 let remaining = (last - sec + 1) as usize;
@@ -782,9 +801,19 @@ pub fn extract_from_source(
                     }
                     _ => {
                         clean_since_error = 0;
-                        // Single-sector read failed: retry up to `max_sector_retries`, then skip.
+                        // Single-sector read failed. Once inside a multi-sector
+                        // physical scratch, avoid redundant retries because the
+                        // optical drive's own firmware already retried ~10s per
+                        // call; ramp skip stride exponentially (1 -> 2 -> 4 ->
+                        // 8 -> 16 -> 32) so layer-break/scratch zones cross in
+                        // ~30-45s instead of stalling the USB drive for minutes.
+                        let retries = if consecutive_skips == 0 {
+                            opts.max_sector_retries
+                        } else {
+                            0
+                        };
                         let mut got = false;
-                        for attempt in 1..=opts.max_sector_retries {
+                        for attempt in 1..=retries {
                             stats.retried_sectors += 1;
                             thread::sleep(Duration::from_millis(20 * attempt as u64));
                             if let Ok(n) = source.read_sectors(sec, 1, &mut single_buf) {
@@ -796,14 +825,15 @@ pub fn extract_from_source(
                         }
                         if !got {
                             let _ = reader_recycle_tx.send(bulk_buf);
-                            // If we are inside a wide physical scratch (16+ bad sectors in a row),
-                            // step over 8 sectors at a time instead of stalling the USB drive on
-                            // every individual sector.
-                            let skip_step = if consecutive_skips >= 16 {
-                                8usize.min(remaining)
-                            } else {
-                                1usize
-                            };
+                            let skip_step = match consecutive_skips {
+                                0 => 1usize,
+                                1..=2 => 2,
+                                3..=6 => 4,
+                                7..=14 => 8,
+                                15..=30 => 16,
+                                _ => 32,
+                            }
+                            .min(remaining);
                             if pending_bad.len() + skip_step <= 16 {
                                 for offset in 0..skip_step as u64 {
                                     pending_bad.push(sec + offset);
@@ -814,7 +844,10 @@ pub fn extract_from_source(
                             }
                             stats.skipped_sectors += skip_step as u64;
                             consecutive_skips += skip_step;
-                            if consecutive_skips > opts.max_consecutive_skips {
+                            let dead_zone_hit = opts.fast_dead_zone_bail
+                                && processed_sectors <= 64
+                                && consecutive_skips >= 15;
+                            if dead_zone_hit || consecutive_skips > opts.max_consecutive_skips {
                                 reader_err = Some(format!(
                                     "Too many consecutive unreadable DVD sectors ({consecutive_skips}) at sector {sec}"
                                 ));

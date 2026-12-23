@@ -267,11 +267,17 @@ fn validated_segment(
         return None;
     }
     let expected = marks.partition_point(|v| v.as_u64().unwrap_or(0) <= start + 1500);
+    let ntsc_drift_tol = (start / 400).max(2000);
+    let matches_next_ntsc = marks
+        .get(expected)
+        .and_then(|v| v.as_u64())
+        .is_some_and(|m| programs.contains(&(expected + 1)) && start.abs_diff(m) <= ntsc_drift_tol);
     if !programs.is_empty()
         && !programs.contains(&expected)
+        && !matches_next_ntsc
         && !(expected > 0
             && programs.contains(&(expected - 1))
-            && start.abs_diff(marks[expected - 1].as_u64()?) < 2000)
+            && start.abs_diff(marks[expected - 1].as_u64()?) < ntsc_drift_tol)
     {
         return None;
     }
@@ -392,7 +398,9 @@ impl Job {
         }
         let mut failures = 0;
         let mut attempts = 0;
-        while attempts < 24 && failures < 6 {
+        let max_failures = marks.len().max(12);
+        let max_attempts = marks.len().saturating_add(12).max(32);
+        while attempts < max_attempts && failures < max_failures {
             self.check()?;
             let end = parts.last().unwrap().end;
             if end + 3000 >= limit {
@@ -796,6 +804,7 @@ impl Job {
 
         let mut elapsed = 0u64;
         let mut written: Vec<std::path::PathBuf> = Vec::new();
+        let mut written_ms: Vec<u64> = Vec::new();
         for (i, p) in parts.iter().enumerate() {
             let mut input = p.dir.join("feature.mpg");
             if let Ok(receipt) = record(&p.dir.join("boundary.json")) {
@@ -861,10 +870,16 @@ impl Job {
             )?;
             self.check()?;
             let info = media::probe(&output)?;
-            if (info.ticks / 10000).abs_diff(duration) > 2500 {
-                return Err("Review section length changed".into());
+            let actual_ms = info.ticks / 10000;
+            // Allow 0.25% (>= 2.5s) tolerance for NTSC 1001/1000 GOP timecode drift on long sections.
+            let tol = (duration / 400).max(2500);
+            if actual_ms.abs_diff(duration) > tol {
+                return Err(format!(
+                    "Review section length changed ({actual_ms} ms vs {duration} ms)"
+                ));
             }
             written.push(output);
+            written_ms.push(actual_ms);
             elapsed += duration;
         }
 
@@ -942,7 +957,7 @@ impl Job {
                 "source_bytes": file_count(&p.dir.join("feature.mpg"))
             }));
             concat_paths.push(written[i].clone());
-            total += p.end - p.start;
+            total += written_ms.get(i).copied().unwrap_or(p.end - p.start);
             prev_end = p.end;
         }
         if prev_end + 3000 < limit {
@@ -1127,14 +1142,24 @@ pub fn resume_chapters(id: &str) -> R<String> {
         return Err("Insert the original DVD".into());
     }
     let (dir, idx) = latest_rescue(&job.local(), &drive).ok_or("No matching failed read")?;
-    let (tx, _) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    let printer = std::thread::spawn(move || {
+        let mut last = String::new();
+        for ev in rx {
+            let line = format!("{} {:.0}% {}", ev.phase, ev.pct * 100., ev.note);
+            if line != last {
+                eprintln!("{line}");
+                last = line;
+            }
+        }
+    });
     job.trigger = "retry";
     job.event(&tx, "Recovering", 0., "Recovering accessible chapters");
     job.persist()?;
     crate::reliability::begin(&mut job, &Config::load(), true);
     let result = job.continue_movie(&tx, &drive, &idx, &dir);
     let note = match &result {
-        Ok(_) => "Incomplete DVD · Later chapters recovered in Videos. Safe to eject.",
+        Ok(_) => "Incomplete DVD · Recovered with AI gap repair in Videos. Safe to eject.",
         Err(e) => e.as_str(),
     };
     job.event(
@@ -1147,6 +1172,8 @@ pub fn resume_chapters(id: &str) -> R<String> {
         0.,
         note,
     );
+    drop(tx);
+    let _ = printer.join();
     job.persist()?;
     crate::reliability::finish(&job);
     result.map(|p| p.display().to_string())
