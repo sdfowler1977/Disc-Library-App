@@ -478,6 +478,19 @@ impl Job {
             }
             let n = file_count(&job.join("feature.mpg")).max(file_count(&job.join("program.tmp")));
             if n != last_read.0 { last_read = (n, Instant::now()); }
+            let stalled_secs = last_read.1.elapsed().as_secs();
+            // Never let a wedged USB optical drive stall Reading indefinitely with idle CPU/NPU/GPU.
+            const DVD_READ_STALL_TIMEOUT_SECS: u64 = 180;
+            if sectors > 0 && stalled_secs >= DVD_READ_STALL_TIMEOUT_SECS {
+                let pct = ((n as f64 / (sectors.max(1) as f64 * 2048.0)) * 100.0).min(99.9);
+                let msg = format!(
+                    "DVD read stalled for {stalled_secs}s at {pct:.1}% with no data (disc may be scratched or drive stopped responding). Clean the disc and retry."
+                );
+                let _ = save(&job.join("read-failure.txt"), &msg);
+                let _ = tasks.0[0].kill();
+                let _ = tasks.0[0].wait();
+                return Err(msg);
+            }
             let note = if sectors == 0 {
                 if repeat.is_some() {
                     "Opening the selected DVD program".to_owned()
@@ -488,12 +501,12 @@ impl Job {
                 } else if self.manual.load(Ordering::Relaxed) {
                     if !request.exists(){ save(&request, "1")?; }
                     "Opening manual DVD controls".to_owned()
-                } else { format!("Checking main feature and Play · {}s",last_read.1.elapsed().as_secs()) }
+                } else { format!("Checking main feature and Play · {}s", stalled_secs) }
             } else {
-                if last_read.1.elapsed().as_secs() >= 12 {
+                if stalled_secs >= 12 {
                     if n==0 && job.join("navigation.read").is_file(){
-                        format!("Opening DVD playback · {}s",last_read.1.elapsed().as_secs())
-                    } else {format!("Waiting for DVD data for {}s", last_read.1.elapsed().as_secs())}
+                        format!("Opening DVD playback · {}s", stalled_secs)
+                    } else {format!("Waiting for DVD data for {}s (timeout {}s)", stalled_secs, DVD_READ_STALL_TIMEOUT_SECS)}
                 } else { format!("{aspect}  ·  Reading DVD before encoding") }
             };
             self.event(
