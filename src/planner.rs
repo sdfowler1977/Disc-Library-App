@@ -606,7 +606,7 @@ pub(crate) fn optional_model_weights() -> Option<PathBuf> {
 /// otherwise the copy bundled beside the executable is used. A missing model is
 /// an error rather than a silent drop to the software resampler, because the AI
 /// stage is part of the delivered picture.
-fn dvd_model_weights() -> R<PathBuf> {
+pub(crate) fn dvd_model_weights() -> R<PathBuf> {
     let mut extra = crate::overrides::ExtraSettings::default();
     if std::env::var_os("DISC_LIBRARY_DATA").is_none() {
         if let Ok(text) = fs::read_to_string(crate::overrides::default_data_dir().join("settings")) {

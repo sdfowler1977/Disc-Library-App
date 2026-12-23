@@ -287,7 +287,7 @@ pub fn concat(parts: &[&Path], output: &Path, tags: &MediaTags) -> R<String> {
     let fps = if video.sample_delta == 0 {
         25
     } else {
-        (video.timescale / video.sample_delta.max(1)).max(1)
+        ((video.timescale + video.sample_delta / 2) / video.sample_delta.max(1)).max(1)
     };
     let mut writer = Mp4Writer::create(
         output,
@@ -297,6 +297,9 @@ pub fn concat(parts: &[&Path], output: &Path, tags: &MediaTags) -> R<String> {
         &super::metadata::playback_tags(tags),
         &[],
     )?;
+    if video.timescale > 0 && video.sample_delta > 0 {
+        writer.set_picture_rate(video.timescale, video.sample_delta)?;
+    }
     writer.set_video_config(video.avcc_record.clone());
     let sound_index = match sound {
         Some(track) => {

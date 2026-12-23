@@ -983,10 +983,39 @@ pub(crate) fn dvd_extract_segment(
         ..Default::default()
     };
     let target = job.join("feature.mpg");
-    let stats = crate::dvd_reader::extract_vts_title(root, set, &pgc, &target, &opts, on_progress)?;
+    let stats = match crate::dvd_reader::extract_vts_title(root, set, &pgc, &target, &opts, on_progress) {
+        Ok(stats) => stats,
+        Err(e) => {
+            // If a second scratch stopped extraction mid-segment after writing
+            // usable footage, record a partial reader log so chapter rescue can
+            // still validate the readable portion up to that scratch.
+            if fs::metadata(&target).is_ok_and(|m| m.len() >= 1_000_000) {
+                let mut log = owned_navigation_log_range(
+                    root,
+                    idx,
+                    &pgc,
+                    &[],
+                    start_chapter,
+                    end_chapter,
+                    false,
+                );
+                log.push_str(&format!("dvd-reader: read failed: {e}\n-- logger module stopped --\n"));
+                let _ = crate::queue::save(&job.join("reader.log"), &log);
+            }
+            return Err(e);
+        }
+    };
     let _ = crate::queue::save(
         &job.join("reader.log"),
-        &owned_navigation_log(root, idx, &pgc, &stats.cells_read),
+        &owned_navigation_log_range(
+            root,
+            idx,
+            &pgc,
+            &stats.cells_read,
+            start_chapter,
+            end_chapter,
+            true,
+        ),
     );
     Ok(stats)
 }
@@ -1001,18 +1030,45 @@ fn owned_navigation_log(
     pgc: &crate::dvd_reader::IfoPgc,
     cells: &[u32],
 ) -> String {
-    if idx["navigation"] != true {
-        return "dvd-reader: complete\nmain debug: EOF reached\n-- logger module stopped --\n".into();
-    }
+    let chapters = idx["chapter_count"].as_u64().unwrap_or(1).max(1);
+    owned_navigation_log_range(root, idx, pgc, cells, 1, chapters, true)
+}
+
+fn owned_navigation_log_range(
+    root: &Path,
+    idx: &serde_json::Value,
+    pgc: &crate::dvd_reader::IfoPgc,
+    cells: &[u32],
+    start_chapter: u64,
+    end_chapter: u64,
+    complete: bool,
+) -> String {
     let title = idx["title"].as_u64().unwrap_or(0);
-    let chapters = idx["chapter_count"].as_u64().unwrap_or(0);
     let set = idx["set"].as_u64().unwrap_or(pgc.title_set as u64);
     let base = root.to_string_lossy().replace('\\', "/");
     let base = base.trim_end_matches('/');
-    let mut log = String::from("dvd-reader: complete\n");
+    if idx["navigation"] != true {
+        let mut log = if complete {
+            String::from("dvd-reader: complete\n")
+        } else {
+            String::from("dvd-reader: partial\n")
+        };
+        log.push_str(&format!(
+            "main debug: dvd://{base}/#{title}:{start_chapter}-{title}:{end_chapter}' successfully opened\n"
+        ));
+        if complete {
+            log.push_str("main debug: EOF reached\n-- logger module stopped --\n");
+        }
+        return log;
+    }
+    let mut log = if complete {
+        String::from("dvd-reader: complete\n")
+    } else {
+        String::from("dvd-reader: partial\n")
+    };
     log.push_str(&format!("dvdread debug: open VTS {set}, for title {title}\n"));
     log.push_str(&format!(
-        "main debug: dvd://{base}/#{title}:1-{title}:{chapters}' successfully opened\n"
+        "main debug: dvd://{base}/#{title}:{start_chapter}-{title}:{end_chapter}' successfully opened\n"
     ));
     log.push_str("dvdnav debug: DVDNAV_VTS_CHANGE\ndvdnav debug: - vtsN=");
     log.push_str(&set.to_string());
@@ -1027,7 +1083,9 @@ fn owned_navigation_log(
             "dvdnav debug: - cellN={number}\ndvdnav debug: - pgN={program}\n"
         ));
     }
-    log.push_str("main debug: EOF reached\nmain debug: removing module \"dvdnav\"\n-- logger module stopped --\n");
+    if complete {
+        log.push_str("main debug: EOF reached\nmain debug: removing module \"dvdnav\"\n-- logger module stopped --\n");
+    }
     log
 }
 

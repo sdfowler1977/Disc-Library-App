@@ -87,6 +87,7 @@ pub struct ExtractStats {
     pub descrambled_sectors: u64,
     pub retried_sectors: u64,
     pub skipped_sectors: u64,
+    pub rescued_sectors: u64,
     pub scrambled_remaining: u64,
     pub audio_substreams_seen: Vec<u8>,
     /// "none" (no scrambled sectors), "drive-auth" or "known-plaintext".
@@ -715,7 +716,9 @@ pub fn extract_from_source(
                 if chunk.flush_after {
                     out.flush().map_err(|e| format!("Flush feature.mpg: {e}"))?;
                 }
-                let _ = recycle_tx.send(chunk.buf);
+                if chunk.buf.capacity() >= BULK_SECTORS * SECTOR_SIZE {
+                    let _ = recycle_tx.try_send(chunk.buf);
+                }
             }
             out.flush().map_err(|e| format!("Flush feature.mpg: {e}"))?;
             Ok(ws)
@@ -726,9 +729,11 @@ pub fn extract_from_source(
         let mut max_bulk_cap: usize = BULK_SECTORS;
         let mut clean_since_error: usize = 0;
         let mut unflushed_sectors: usize = 0;
+        let mut pending_bad: Vec<u64> = Vec::new();
         'cells: for (_, cell) in &cells {
             let mut sec = cell.first_sector as u64;
             let last = cell.last_sector as u64;
+            pending_bad.clear();
             while sec <= last {
                 let remaining = (last - sec + 1) as usize;
                 let chunk_want = remaining.min(current_bulk);
@@ -793,6 +798,14 @@ pub fn extract_from_source(
                             } else {
                                 1usize
                             };
+                            if pending_bad.len() + skip_step <= 16 {
+                                for offset in 0..skip_step as u64 {
+                                    pending_bad.push(sec + offset);
+                                }
+                            } else {
+                                // Wide scratch: skip reverse sweep so USB drives don't stall.
+                                pending_bad.clear();
+                            }
                             stats.skipped_sectors += skip_step as u64;
                             consecutive_skips += skip_step;
                             if consecutive_skips > opts.max_consecutive_skips {
@@ -810,6 +823,43 @@ pub fn extract_from_source(
                         1
                     }
                 };
+                // ddrescue-style reverse-approach optical re-read: right after
+                // re-locking onto a clean sector past a short scratch (<=16
+                // sectors), sweep the skipped sectors in reverse LBA order once
+                // and emit any rescued sectors in exact ascending order BEFORE
+                // the post-scratch chunk so MPEG-2 pack order stays intact.
+                if !pending_bad.is_empty() {
+                    let mut rescued: Vec<(u64, [u8; SECTOR_SIZE])> = Vec::new();
+                    for &bad_sec in pending_bad.iter().rev() {
+                        stats.retried_sectors += 1;
+                        if let Ok(1) = source.read_sectors(bad_sec, 1, &mut single_buf) {
+                            rescued.push((bad_sec, single_buf));
+                        }
+                    }
+                    pending_bad.clear();
+                    if !rescued.is_empty() {
+                        rescued.sort_by_key(|(s, _)| *s);
+                        let n_rescued = rescued.len();
+                        let mut rescue_buf = Vec::with_capacity(n_rescued * SECTOR_SIZE);
+                        for (_, data) in &rescued {
+                            rescue_buf.extend_from_slice(data);
+                        }
+                        stats.rescued_sectors += n_rescued as u64;
+                        stats.skipped_sectors = stats.skipped_sectors.saturating_sub(n_rescued as u64);
+                        if chunk_tx
+                            .send(WriteChunk {
+                                buf: rescue_buf,
+                                len: n_rescued * SECTOR_SIZE,
+                                title_key: active_title_key,
+                                flush_after: true,
+                            })
+                            .is_err()
+                        {
+                            let _ = reader_recycle_tx.send(bulk_buf);
+                            break 'cells;
+                        }
+                    }
+                }
                 let step = count as u64;
                 let chunk_len = count * SECTOR_SIZE;
                 let batch = &bulk_buf[..chunk_len];
@@ -1283,5 +1333,72 @@ mod tests {
             "bisection should isolate scratched sector in <=12 failed reads, got {}",
             src.failed_reads
         );
+    }
+
+    #[test]
+    fn reverse_approach_rescues_sectors_and_preserves_order() {
+        // Simulate an optical tracking servo slip on sectors 20..=22 that fails
+        // on forward approach and succeeds once the drive reads past sector 22.
+        struct ReverseRecoverableSource {
+            sectors: Vec<[u8; SECTOR_SIZE]>,
+            unlocked: bool,
+        }
+        impl SectorSource for ReverseRecoverableSource {
+            fn read_sectors(
+                &mut self,
+                logical_sector: u64,
+                count: usize,
+                buf: &mut [u8],
+            ) -> io::Result<usize> {
+                let end = logical_sector + count as u64;
+                if !self.unlocked && logical_sector <= 22 && end > 20 {
+                    return Err(io::Error::from_raw_os_error(23));
+                }
+                if logical_sector >= 23 {
+                    self.unlocked = true;
+                }
+                let avail = (self.sectors.len() as u64).saturating_sub(logical_sector) as usize;
+                let n = count.min(avail);
+                for i in 0..n {
+                    buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]
+                        .copy_from_slice(&self.sectors[logical_sector as usize + i]);
+                }
+                Ok(n)
+            }
+        }
+        let sectors: Vec<[u8; SECTOR_SIZE]> = (0..40u32)
+            .map(|i| {
+                let mut p = make_pack(0xE0, None, false);
+                p[100..104].copy_from_slice(&i.to_be_bytes());
+                p
+            })
+            .collect();
+        let mut src = ReverseRecoverableSource {
+            sectors,
+            unlocked: false,
+        };
+        let pgc = dummy_pgc(39);
+        let out_path = std::env::temp_dir().join(format!(
+            "disc-lib-reverse-rescue-{}.mpg",
+            std::process::id()
+        ));
+        let opts = ExtractOptions {
+            max_sector_retries: 1,
+            max_consecutive_skips: 16,
+            ..Default::default()
+        };
+        let stats = extract_from_source(&mut src, &pgc, &out_path, &opts, |_, _| Ok(()))
+            .expect("reverse rescue extraction must succeed");
+        let bytes = fs::read(&out_path).unwrap();
+        let _ = fs::remove_file(&out_path);
+        assert_eq!(stats.rescued_sectors, 3);
+        assert_eq!(stats.skipped_sectors, 0);
+        assert_eq!(stats.sectors_written, 40);
+        // Every single sector 0..40 must appear in exact ascending order!
+        for i in 0..40u32 {
+            let off = i as usize * SECTOR_SIZE + 100;
+            let got = u32::from_be_bytes(bytes[off..off + 4].try_into().unwrap());
+            assert_eq!(got, i, "sector order broken at index {i}");
+        }
     }
 }
