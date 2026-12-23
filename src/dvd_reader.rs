@@ -750,7 +750,15 @@ pub fn extract_from_source(
         });
 
         let mut reader_err: Option<String> = None;
-        let mut current_bulk: usize = BULK_SECTORS;
+        // When probing a recovery jump (fast_dead_zone_bail), start with a
+        // 1-sector probe so landing inside a wide dead zone avoids 4 wasted
+        // multi-second bulk bisections, then jump straight to full bulk speed
+        // on the first clean sector read.
+        let mut current_bulk: usize = if opts.fast_dead_zone_bail {
+            1
+        } else {
+            BULK_SECTORS
+        };
         let mut max_bulk_cap: usize = BULK_SECTORS;
         let mut clean_since_error: usize = 0;
         let mut unflushed_sectors: usize = 0;
@@ -774,7 +782,13 @@ pub fn extract_from_source(
                     Ok(n) if n > 0 => {
                         consecutive_skips = 0;
                         clean_since_error = clean_since_error.saturating_add(n);
-                        if current_bulk < max_bulk_cap && clean_since_error >= 256 {
+                        if opts.fast_dead_zone_bail
+                            && processed_sectors <= 64
+                            && current_bulk < max_bulk_cap
+                        {
+                            current_bulk = max_bulk_cap;
+                            clean_since_error = 0;
+                        } else if current_bulk < max_bulk_cap && clean_since_error >= 256 {
                             current_bulk = (current_bulk * 2).min(max_bulk_cap);
                             clean_since_error = 0;
                         }
@@ -807,7 +821,9 @@ pub fn extract_from_source(
                         // call; ramp skip stride exponentially (1 -> 2 -> 4 ->
                         // 8 -> 16 -> 32) so layer-break/scratch zones cross in
                         // ~30-45s instead of stalling the USB drive for minutes.
-                        let retries = if consecutive_skips == 0 {
+                        let retries = if consecutive_skips == 0
+                            && !(opts.fast_dead_zone_bail && processed_sectors == 0)
+                        {
                             opts.max_sector_retries
                         } else {
                             0
@@ -825,13 +841,23 @@ pub fn extract_from_source(
                         }
                         if !got {
                             let _ = reader_recycle_tx.send(bulk_buf);
-                            let skip_step = match consecutive_skips {
-                                0 => 1usize,
-                                1..=2 => 2,
-                                3..=6 => 4,
-                                7..=14 => 8,
-                                15..=30 => 16,
-                                _ => 32,
+                            let skip_step = if opts.fast_dead_zone_bail
+                                && processed_sectors == 0
+                                && consecutive_skips == 0
+                            {
+                                // Probe 16 sectors (32 KB) ahead so a single-sector speck at a
+                                // chapter boundary still recovers, while a wide dead zone bails
+                                // on the second probe (~2 drive calls instead of 10).
+                                16usize
+                            } else {
+                                match consecutive_skips {
+                                    0 => 1usize,
+                                    1..=2 => 2,
+                                    3..=6 => 4,
+                                    7..=14 => 8,
+                                    15..=30 => 16,
+                                    _ => 32,
+                                }
                             }
                             .min(remaining);
                             if pending_bad.len() + skip_step <= 16 {
@@ -846,7 +872,7 @@ pub fn extract_from_source(
                             consecutive_skips += skip_step;
                             let dead_zone_hit = opts.fast_dead_zone_bail
                                 && processed_sectors <= 64
-                                && consecutive_skips >= 15;
+                                && consecutive_skips >= 17;
                             if dead_zone_hit || consecutive_skips > opts.max_consecutive_skips {
                                 reader_err = Some(format!(
                                     "Too many consecutive unreadable DVD sectors ({consecutive_skips}) at sector {sec}"
@@ -1439,5 +1465,66 @@ mod tests {
             let got = u32::from_be_bytes(bytes[off..off + 4].try_into().unwrap());
             assert_eq!(got, i, "sector order broken at index {i}");
         }
+    }
+
+    #[test]
+    fn fast_dead_zone_bail_exits_in_two_probes_and_ramps_clean_chapters() {
+        struct DeadSource {
+            failed_calls: usize,
+        }
+        impl SectorSource for DeadSource {
+            fn read_sectors(&mut self, _: u64, _: usize, _: &mut [u8]) -> io::Result<usize> {
+                self.failed_calls += 1;
+                Err(io::Error::from_raw_os_error(23))
+            }
+        }
+        let mut dead = DeadSource { failed_calls: 0 };
+        let pgc = dummy_pgc(1023);
+        let out_path = std::env::temp_dir().join(format!(
+            "disc-lib-fast-bail-{}.mpg",
+            std::process::id()
+        ));
+        let opts = ExtractOptions {
+            max_sector_retries: 2,
+            max_consecutive_skips: 64,
+            fast_dead_zone_bail: true,
+            ..Default::default()
+        };
+        let err = extract_from_source(&mut dead, &pgc, &out_path, &opts, |_, _| Ok(()))
+            .expect_err("dead zone must bail immediately");
+        let _ = fs::remove_file(&out_path);
+        assert!(err.contains("Too many consecutive unreadable DVD sectors"), "{err}");
+        assert_eq!(
+            dead.failed_calls, 2,
+            "fast dead-zone bail must exit in exactly 2 probes, got {}",
+            dead.failed_calls
+        );
+
+        // Verify a clean chapter immediately ramps from 1-sector probe to full bulk speed.
+        struct BulkTrackingSource {
+            sectors: Vec<[u8; SECTOR_SIZE]>,
+            max_count_seen: usize,
+        }
+        impl SectorSource for BulkTrackingSource {
+            fn read_sectors(&mut self, sec: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+                self.max_count_seen = self.max_count_seen.max(count);
+                let avail = (self.sectors.len() as u64).saturating_sub(sec) as usize;
+                let n = count.min(avail);
+                for i in 0..n {
+                    buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]
+                        .copy_from_slice(&self.sectors[sec as usize + i]);
+                }
+                Ok(n)
+            }
+        }
+        let mut clean = BulkTrackingSource {
+            sectors: (0..1024).map(|_| make_pack(0xE0, None, false)).collect(),
+            max_count_seen: 0,
+        };
+        let stats = extract_from_source(&mut clean, &pgc, &out_path, &opts, |_, _| Ok(()))
+            .expect("clean chapter must read");
+        let _ = fs::remove_file(&out_path);
+        assert_eq!(stats.sectors_written, 1024);
+        assert_eq!(clean.max_count_seen, BULK_SECTORS);
     }
 }

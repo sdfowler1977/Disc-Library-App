@@ -683,12 +683,21 @@ fn source_floor_and_hdr_before_enhancement() {
     let s = |w, h| json!({"width":w,"height":h,"hdr":false,"format":"yuv420p"});
     assert!(keep_original(&s(3840, 1608), 2160, false));
     assert!(keep_original(&s(4096, 2160), 1080, true));
+    assert!(keep_original(&s(7680, 4320), 1080, true));
+    assert!(keep_original(&s(7680, 4320), 2160, false));
+    assert!(keep_original(&s(2048, 1080), 1080, true));
     assert!(keep_original(&s(2560, 1080), 1080, false));
+    assert!(keep_original(&s(1920, 1080), 1080, true));
     assert!(keep_original(&s(1920, 800), 1080, true));
+    // Explicitly asking for 4K on a 1080p SDR progressive Blu-ray allows AI upscaling.
+    assert!(!keep_original(&s(1920, 1080), 2160, true));
     assert!(!keep_original(&s(720, 480), 1080, true));
     let mut hdr = s(1280, 720);
     hdr["hdr"] = true.into();
     assert!(keep_original(&hdr, 2160, false));
+    let mut hdr_1080 = s(1920, 1080);
+    hdr_1080["hdr"] = true.into();
+    assert!(keep_original(&hdr_1080, 2160, true));
 }
 #[test]
 #[ignore]

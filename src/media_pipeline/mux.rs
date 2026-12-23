@@ -315,6 +315,20 @@ pub fn concat_with_subtitles(
     output: &Path,
     tags: &MediaTags,
 ) -> R<String> {
+    concat_with_tracks(parts, "Stereo", *b"eng", &[], subtitles, output, tags)
+}
+
+/// Join the parts of one film into a single file, carrying primary audio
+/// metadata, optional alternate AC-3 soundtracks, and selectable subtitle tracks.
+pub fn concat_with_tracks(
+    parts: &[&Path],
+    primary_audio_label: &str,
+    primary_audio_lang: [u8; 3],
+    extra_audio: &[AudioTrack<'_>],
+    subtitles: &[SubtitleTrack],
+    output: &Path,
+    tags: &MediaTags,
+) -> R<String> {
     let Some(first) = parts.first() else {
         return Err("There are no parts to join".into());
     };
@@ -353,15 +367,15 @@ pub fn concat_with_subtitles(
         Some(track) => {
             let spec = if track.is_ac3 {
                 AudioTrackSpec::ac3(
-                    "Stereo",
-                    *b"eng",
+                    primary_audio_label,
+                    primary_audio_lang,
                     track.sample_rate.max(1),
                     track.channels.max(1),
                 )
             } else {
                 AudioTrackSpec::aac(
-                    "Stereo",
-                    *b"eng",
+                    primary_audio_label,
+                    primary_audio_lang,
                     track.sample_rate.max(1),
                     track.channels.max(1),
                     track.audio_specific_config,
@@ -404,6 +418,27 @@ pub fn concat_with_subtitles(
                 writer.write_audio_sample(index, &bytes)?;
                 sounds += 1;
             }
+        }
+    }
+    for extra in extra_audio {
+        let data = std::fs::read(extra.path)
+            .map_err(|e| format!("Cannot read alternate sound track: {e}"))?;
+        let split = ac3::split_syncframes(&data);
+        if split.frames.is_empty() {
+            continue;
+        }
+        let Some(info) = ac3::parse_frame_header(&split.frames[0]) else {
+            continue;
+        };
+        let index = writer.add_audio(AudioTrackSpec::ac3(
+            extra.name,
+            extra.language,
+            info.sample_rate.max(1),
+            info.channels.max(1),
+        ));
+        for frame in &split.frames {
+            writer.set_audio_frame_samples(index, 1536);
+            writer.write_audio_sample(index, frame)?;
         }
     }
     for sub in subtitles {

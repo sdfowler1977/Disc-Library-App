@@ -31,15 +31,34 @@ pub fn encode(
     if q.grain() {
         cleanup.sharpen = 0.0;
     }
-    let weights = if h > info.size.1 {
-        crate::planner::optional_model_weights()
+    let extra = crate::overrides::load_extra_settings();
+    let upscale_mode_cfg = crate::overrides::resolve_upscale_mode(&extra).value;
+    let hw_workers = crate::sr_engine::ModelBackend::parallel_workers();
+    let resolved_tier =
+        crate::temporal_vsr::resolve_effective_mode(&upscale_mode_cfg, &hw_workers);
+    let upscaling = h > info.size.1 || w > info.size.0;
+    let weights = if upscaling && resolved_tier != crate::temporal_vsr::ResolvedUpscaleMode::Fast {
+        crate::temporal_vsr::ProTuning::load_active()
+            .weights_path
+            .or_else(crate::planner::optional_model_weights)
     } else {
         None
     };
-    let extra = crate::overrides::load_extra_settings();
     let ai_backend = crate::overrides::resolve_upscale_ai_backend(&extra).value;
     let ai_denoise = crate::overrides::resolve_upscale_denoise(&extra).value;
     let ai_sharpen = crate::overrides::resolve_upscale_sharpen(&extra).value;
+    let parallel_pool = match weights.as_deref() {
+        Some(wp) => crate::upscale_rust::ParallelNeuralPool::try_open_with_mode(
+            &ai_backend,
+            Some(wp),
+            ai_denoise,
+            ai_sharpen,
+            &upscale_mode_cfg,
+        )
+        .ok()
+        .flatten(),
+        None => None,
+    };
     let mut neural_engine: Option<crate::upscale_rust::Engine> = None;
     let mut neural_plan: Option<crate::upscale_rust::Plan> = None;
     let mut neural_fn = |rgb: &[u8], sw: usize, sh: usize, tw: usize, th: usize| -> R<Vec<u8>> {
@@ -62,7 +81,8 @@ pub fn encode(
             .ok_or_else(|| "The AI enhancement engine did not open".to_string())?
             .upscale_frame(rgb)
     };
-    let use_neural = weights.is_some();
+    let use_neural_callback = parallel_pool.is_none() && weights.is_some();
+    let use_neural = parallel_pool.is_some() || use_neural_callback;
     let mut request = crate::media_pipeline::EncodeRequest {
         source: input,
         output: out,
@@ -72,7 +92,11 @@ pub fn encode(
         chapters: Vec::new(),
         cleanup,
         target: None,
-        neural: if use_neural { Some(&mut neural_fn) } else { None },
+        neural: if use_neural_callback {
+            Some(&mut neural_fn)
+        } else {
+            None
+        },
         deinterlace: None,
         resampler: if q.grain() {
             crate::media_pipeline::scale::Resampler::Bicubic
@@ -80,7 +104,9 @@ pub fn encode(
             crate::media_pipeline::scale::Resampler::Lanczos
         },
         frame_rate: None,
-        detail: detail && !q.grain() && !use_neural,
+        detail: (detail || (upscaling && resolved_tier == crate::temporal_vsr::ResolvedUpscaleMode::Fast))
+            && !q.grain()
+            && !use_neural,
         // The clean-up debands on the grid of the source and the scale
         // quantises the picture again at the size it is delivered at, so the
         // grainy film choice runs the delivery-size deband, grain and dither
@@ -91,14 +117,18 @@ pub fn encode(
         pad: None,
         progress: &mut progress,
     };
-    crate::media_pipeline::encode(&mut request)?;
+    match parallel_pool.as_ref() {
+        Some(pool) => crate::media_pipeline::encode_with_neural_pool(&mut request, pool)?,
+        None => crate::media_pipeline::encode(&mut request)?,
+    };
     drop(request);
     drop(neural_fn);
     let pictures = check(out, info, w, h)?;
-    let ai_suffix = neural_engine
-        .as_ref()
-        .map(|_| "  ·  AI enhanced")
-        .unwrap_or("");
+    let ai_suffix = if parallel_pool.is_some() || neural_engine.is_some() {
+        "  ·  AI enhanced"
+    } else {
+        ""
+    };
     Ok(format!(
         "{w} × {h}  ·  {}  ·  {} Mbps target  ·  Checked {pictures} frames{ai_suffix}  ·  in process",
         TEXTURE_LABELS[q.texture_id],
