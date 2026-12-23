@@ -466,6 +466,16 @@ impl SectorSource for VobFileSource {
         if let Some(cached) = self.vobs[vob_idx].cached_title_key {
             return cached;
         }
+        // All VOBs in one DVD Video Title Set (VTS_xx_1..9.VOB) share a single
+        // CSS title key. Reuse any already-authenticated VOB key immediately.
+        if let Some(tk) = self
+            .vobs
+            .iter()
+            .find_map(|v| v.cached_title_key.flatten())
+        {
+            self.vobs[vob_idx].cached_title_key = Some(Some(tk));
+            return Some(tk);
+        }
         let io_dev = self.drive_io.as_ref()?;
         if !self.disc_key_attempted {
             self.disc_key_attempted = true;
@@ -478,17 +488,43 @@ impl SectorSource for VobFileSource {
             }
         }
         let dk = self.disc_key?;
-        let start_lba = self.vobs[vob_idx].physical_extents.first().map(|e| e.0)?;
-        let tk = match crate::css::authenticate_title_key(io_dev, &dk, start_lba) {
-            Ok(tk) => Some(tk),
-            Err(e) => {
-                eprintln!("DVD CSS title key read failed at LBA {start_lba}: {e}");
-                self.auth_error = Some(e);
-                None
+        // Prefer VTS_xx_1.VOB (index 0, Layer 0) first because outer Layer-1
+        // VOBs are far more likely to have a scratched first LBA; fall back
+        // through the requested VOB and any remaining VOBs in the VTS.
+        let mut order = Vec::with_capacity(self.vobs.len());
+        order.push(0);
+        if vob_idx != 0 {
+            order.push(vob_idx);
+        }
+        for i in 1..self.vobs.len() {
+            if i != vob_idx {
+                order.push(i);
             }
-        };
-        self.vobs[vob_idx].cached_title_key = Some(tk);
-        tk
+        }
+        let mut found = None;
+        for idx in order {
+            let Some(start_lba) = self.vobs[idx].physical_extents.first().map(|e| e.0) else {
+                continue;
+            };
+            match crate::css::authenticate_title_key(io_dev, &dk, start_lba) {
+                Ok(tk) => {
+                    found = Some(tk);
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("DVD CSS title key read failed at LBA {start_lba}: {e}");
+                    self.auth_error = Some(e);
+                }
+            }
+        }
+        if let Some(tk) = found {
+            for v in &mut self.vobs {
+                v.cached_title_key = Some(Some(tk));
+            }
+        } else {
+            self.vobs[vob_idx].cached_title_key = Some(None);
+        }
+        found
     }
 
     fn drive_status(&self) -> (String, Option<String>) {
@@ -580,6 +616,7 @@ fn scan_plaintext_title_key(
     let mut samples: Vec<[u8; SECTOR_SIZE]> = Vec::new();
     let mut buf = vec![0u8; BATCH * SECTOR_SIZE];
     let mut scanned = 0u64;
+    let mut consecutive_errors = 0usize;
     let mut started = false;
     'cells: for &(_, first_sector, last_sector) in cells {
         let mut sec = (first_sector as u64).max(if started { 0 } else { from_sector });
@@ -590,10 +627,20 @@ fn scan_plaintext_title_key(
         while sec <= last_sector as u64 && scanned < PLAINTEXT_SCAN_SECTORS {
             let want = ((last_sector as u64 - sec + 1) as usize).min(BATCH);
             let n = match source.read_sectors(sec, want, &mut buf[..want * SECTOR_SIZE]) {
-                Ok(n) if n > 0 => n,
+                Ok(n) if n > 0 => {
+                    consecutive_errors = 0;
+                    n
+                }
                 _ => match source.read_sectors(sec, 1, &mut buf[..SECTOR_SIZE]) {
-                    Ok(1) => 1,
+                    Ok(1) => {
+                        consecutive_errors = 0;
+                        1
+                    }
                     _ => {
+                        consecutive_errors += 1;
+                        if consecutive_errors >= 3 {
+                            break 'cells;
+                        }
                         sec += 1;
                         scanned += 1;
                         continue;
@@ -782,12 +829,17 @@ pub fn extract_from_source(
                     Ok(n) if n > 0 => {
                         consecutive_skips = 0;
                         clean_since_error = clean_since_error.saturating_add(n);
-                        if opts.fast_dead_zone_bail
-                            && processed_sectors <= 64
-                            && current_bulk < max_bulk_cap
-                        {
-                            current_bulk = max_bulk_cap;
-                            clean_since_error = 0;
+                        if opts.fast_dead_zone_bail && current_bulk < max_bulk_cap {
+                            // Graduated ramp (1 -> 16 -> 512) so an isolated
+                            // readable sector inside a dead scratch zone does
+                            // not trigger 4x bulk bisections, while clean
+                            // chapters hit full 1 MB speed within 18 sectors.
+                            if current_bulk == 1 && clean_since_error >= 2 {
+                                current_bulk = 16.min(max_bulk_cap);
+                            } else if current_bulk >= 16 && clean_since_error >= 18 {
+                                current_bulk = max_bulk_cap;
+                                clean_since_error = 0;
+                            }
                         } else if current_bulk < max_bulk_cap && clean_since_error >= 256 {
                             current_bulk = (current_bulk * 2).min(max_bulk_cap);
                             clean_since_error = 0;
@@ -822,7 +874,7 @@ pub fn extract_from_source(
                         // 8 -> 16 -> 32) so layer-break/scratch zones cross in
                         // ~30-45s instead of stalling the USB drive for minutes.
                         let retries = if consecutive_skips == 0
-                            && !(opts.fast_dead_zone_bail && processed_sectors == 0)
+                            && !(opts.fast_dead_zone_bail && processed_sectors <= 64)
                         {
                             opts.max_sector_retries
                         } else {
@@ -842,7 +894,7 @@ pub fn extract_from_source(
                         if !got {
                             let _ = reader_recycle_tx.send(bulk_buf);
                             let skip_step = if opts.fast_dead_zone_bail
-                                && processed_sectors == 0
+                                && processed_sectors <= 32
                                 && consecutive_skips == 0
                             {
                                 // Probe 16 sectors (32 KB) ahead so a single-sector speck at a
@@ -860,12 +912,18 @@ pub fn extract_from_source(
                                 }
                             }
                             .min(remaining);
-                            if pending_bad.len() + skip_step <= 16 {
+                            // Only queue reverse-approach optical re-reads for
+                            // short scratches (<=4 sectors) outside initial
+                            // dead-zone probes; never re-read a 16-sector probe
+                            // skip one-by-one on a slim USB drive.
+                            if skip_step <= 4
+                                && !(opts.fast_dead_zone_bail && processed_sectors <= 64)
+                                && pending_bad.len() + skip_step <= 16
+                            {
                                 for offset in 0..skip_step as u64 {
                                     pending_bad.push(sec + offset);
                                 }
                             } else {
-                                // Wide scratch: skip reverse sweep so USB drives don't stall.
                                 pending_bad.clear();
                             }
                             stats.skipped_sectors += skip_step as u64;
@@ -1526,5 +1584,46 @@ mod tests {
         let _ = fs::remove_file(&out_path);
         assert_eq!(stats.sectors_written, 1024);
         assert_eq!(clean.max_count_seen, BULK_SECTORS);
+
+        // Verify an isolated lone readable sector inside a dead scratch zone
+        // (like Chapter 14/17) still bails in <=3 failed probes without bulk
+        // bisections or 16-sector reverse-sweep hammering!
+        struct IsolatedSpeckInDeadZone {
+            good_sec: u64,
+            failed_calls: usize,
+            max_failed_count: usize,
+        }
+        impl SectorSource for IsolatedSpeckInDeadZone {
+            fn read_sectors(&mut self, sec: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+                if sec == self.good_sec && count == 1 {
+                    buf[..SECTOR_SIZE].copy_from_slice(&make_pack(0xE0, None, false));
+                    return Ok(1);
+                }
+                self.failed_calls += 1;
+                self.max_failed_count = self.max_failed_count.max(count);
+                Err(io::Error::from_raw_os_error(23))
+            }
+        }
+        for good_sec in [0u64, 16u64] {
+            let mut speck = IsolatedSpeckInDeadZone {
+                good_sec,
+                failed_calls: 0,
+                max_failed_count: 0,
+            };
+            let err = extract_from_source(&mut speck, &pgc, &out_path, &opts, |_, _| Ok(()))
+                .expect_err("dead zone with isolated readable sector must bail");
+            let _ = fs::remove_file(&out_path);
+            assert!(err.contains("Too many consecutive unreadable DVD sectors"), "{err}");
+            assert!(
+                speck.failed_calls <= 3,
+                "isolated speck at {good_sec} must bail in <=3 failed calls (no 16x reverse sweep!), got {}",
+                speck.failed_calls
+            );
+            assert_eq!(
+                speck.max_failed_count, 1,
+                "isolated speck at {good_sec} must not trigger 512-sector bulk bisections, got {}",
+                speck.max_failed_count
+            );
+        }
     }
 }
