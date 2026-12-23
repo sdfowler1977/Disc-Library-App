@@ -196,6 +196,17 @@ fn process(
         task.update("Converting", (fraction as f64 * 0.98).min(0.98), mode);
         Ok(())
     };
+    let parallel_pool = if neural {
+        let ex = load_node_extra();
+        upscale_rust::ParallelNeuralPool::try_open(
+            &overrides::resolve_upscale_ai_backend(&ex).value,
+            Some(weights),
+            overrides::resolve_upscale_denoise(&ex).value,
+            overrides::resolve_upscale_sharpen(&ex).value,
+        )?
+    } else {
+        None
+    };
     let mut request = crate::media_pipeline::EncodeRequest {
         source: input,
         output: &dest,
@@ -217,7 +228,10 @@ fn process(
         progress: &mut progress,
     };
     task.update("Converting", 0., mode);
-    crate::media_pipeline::transcode(&mut request)?;
+    match parallel_pool.as_ref() {
+        Some(pool) => crate::media_pipeline::transcode_with_neural_pool(&mut request, pool)?,
+        None => crate::media_pipeline::transcode(&mut request)?,
+    };
     task.check()?;
     task.update("Verifying", 0.995, mode);
     let out = probe(&dest)?;

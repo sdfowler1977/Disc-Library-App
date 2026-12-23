@@ -748,9 +748,26 @@ fn crop_luma(picture: &mpeg2::DecodedFrame, width: usize, height: usize) -> Opti
 /// added to the soundtrack. The finished file is checked against the
 /// playback-only metadata rule before it is accepted.
 pub fn encode(request: &mut EncodeRequest) -> R<String> {
+    encode_with_pool_inner(request, None)
+}
+
+/// Encode a source using a pre-opened multi-accelerator neural pool when
+/// encoding an MPEG-2 program stream (e.g. Hexagon NPU + Adreno GPU in
+/// parallel, or multi-GPU RTX 3090/4090/5090 desktops).
+pub fn encode_with_neural_pool(
+    request: &mut EncodeRequest,
+    pool: &crate::upscale_rust::ParallelNeuralPool,
+) -> R<String> {
+    encode_with_pool_inner(request, Some(pool))
+}
+
+fn encode_with_pool_inner(
+    request: &mut EncodeRequest,
+    pool: Option<&crate::upscale_rust::ParallelNeuralPool>,
+) -> R<String> {
     let kind = source::detect(request.source)?;
     match kind {
-        SourceKind::ProgramStream => encode_program_stream(request),
+        SourceKind::ProgramStream => encode_program_stream(request, pool),
         SourceKind::TransportStream => Err("Transport source requires the picture and sound footage pipeline".into()),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
         SourceKind::Mp4 => remux_mp4(request),
@@ -790,10 +807,25 @@ pub fn remux(request: &mut EncodeRequest) -> R<String> {
 /// rate or a new clean-up can be given to a finished movie. The soundtrack
 /// is copied across as it stands, so it stays bit exact.
 pub fn transcode(request: &mut EncodeRequest) -> R<String> {
+    transcode_with_pool_inner(request, None)
+}
+
+/// Transcode a source using a multi-accelerator neural pool when available.
+pub fn transcode_with_neural_pool(
+    request: &mut EncodeRequest,
+    pool: &crate::upscale_rust::ParallelNeuralPool,
+) -> R<String> {
+    transcode_with_pool_inner(request, Some(pool))
+}
+
+fn transcode_with_pool_inner(
+    request: &mut EncodeRequest,
+    pool: Option<&crate::upscale_rust::ParallelNeuralPool>,
+) -> R<String> {
     let kind = source::detect(request.source)?;
     match kind {
         SourceKind::Mp4 => encode_movie(request),
-        SourceKind::ProgramStream => encode_program_stream(request),
+        SourceKind::ProgramStream => encode_program_stream(request, pool),
         SourceKind::TransportStream => Err("Transport source requires the picture and sound footage pipeline".into()),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
         SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
@@ -901,7 +933,9 @@ fn frame_rate(fps: (u32, u32)) -> u32 {
 }
 /// Encode an MPEG-2 program stream, the shape a DVD video is stored in.
 fn encode_program_stream(
-request: &mut EncodeRequest) -> R<String> {
+    request: &mut EncodeRequest,
+    neural_pool: Option<&crate::upscale_rust::ParallelNeuralPool>,
+) -> R<String> {
     let stream_info = PsDemuxer::probe(request.source)?;
     let audio_info = match request.audio_stream {
         Some(stream) => {
@@ -1107,7 +1141,463 @@ request: &mut EncodeRequest) -> R<String> {
     let mut frame_index = 0u64;
     let mut pictures_written = 0u64;
 
-    if state.neural.is_some() {
+    if let Some(pool) = neural_pool {
+        // Heterogeneous 3-stage ordered pipeline:
+        // Stage 1 (producer + calling thread): MPEG-2 decode + deinterlace + cleanup + YUV->RGB + zero-loss duplicate detection.
+        // Stage 2 (N accelerator workers): concurrent fused SR across all verified accelerators (e.g. Hexagon NPU + Adreno GPU, or multi-GPU RTX 3090/4090/5090).
+        // Stage 3 (encoder thread): exact-order BTreeMap reassembly + temporal stabilization + BT.709 YUV + post-SR CAS + pad + parallel CABAC H.264 + MP4 muxing.
+        struct SrTask {
+            seq: u64,
+            rgb: Vec<u8>,
+            sw: usize,
+            sh: usize,
+            pts_us: u64,
+            keyframe: bool,
+        }
+        enum PendingVideo {
+            Frame {
+                output: crate::upscale_rust::WorkerFrameOutput,
+                pts_us: u64,
+                keyframe: bool,
+            },
+            Duplicate {
+                pts_us: u64,
+                keyframe: bool,
+            },
+        }
+        enum CompletedItem {
+            Video {
+                seq: u64,
+                item: PendingVideo,
+            },
+            Audio {
+                seq: u64,
+                data: Vec<u8>,
+            },
+            Error(String),
+        }
+
+        let sw_target = scaled_width as usize;
+        let sh_target = scaled_height as usize;
+        let pad_bars = matches!(
+            pad,
+            Some((pw, ph)) if pw >= sw_target && ph >= sh_target && (pw > sw_target || ph > sh_target)
+        );
+        let (final_w, final_h) = match pad {
+            Some((pw, ph)) if pad_bars => (pw, ph),
+            _ => (sw_target, sh_target),
+        };
+        let queue_limit = (pool.worker_count() * 2).max(4);
+        let work_queue = std::sync::Mutex::new((std::collections::VecDeque::<SrTask>::new(), false));
+        let not_empty = std::sync::Condvar::new();
+        let not_full = std::sync::Condvar::new();
+        let abort = std::sync::atomic::AtomicBool::new(false);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<CompletedItem>(queue_limit + 4);
+        let cleanup_cfg = request.cleanup;
+        let mut effective_cleanup = cleanup_cfg;
+        effective_cleanup.sharpen = 0.0;
+
+        let pipeline_result: R<()> = std::thread::scope(|scope| {
+            let enc_ref = &mut encoder;
+            let writer_ref = &mut writer;
+            let mp2_ref = &mut mp2_transcode;
+            let audio_file_ref = &mut audio_file;
+            let audio_pending_ref = &mut audio_pending;
+            let topo_ref = &topology;
+            let abort_ref = &abort;
+
+            let mut worker_handles = Vec::with_capacity(pool.worker_count());
+            for &(backend, ref device_id) in &pool.workers {
+                let q_ref = &work_queue;
+                let ne_ref = &not_empty;
+                let nf_ref = &not_full;
+                let tx = done_tx.clone();
+                let dev = device_id.clone();
+                worker_handles.push(scope.spawn(move || {
+                    let npu_scope = (backend == crate::sr_engine::ModelBackend::Npu)
+                        .then(disc_os_ffi::compute::npu_session_scope);
+                    loop {
+                        let task = {
+                            let mut guard = q_ref.lock().unwrap();
+                            while guard.0.is_empty() && !guard.1 && !abort_ref.load(std::sync::atomic::Ordering::Acquire) {
+                                guard = ne_ref.wait(guard).unwrap();
+                            }
+                            if abort_ref.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            match guard.0.pop_front() {
+                                Some(t) => {
+                                    nf_ref.notify_one();
+                                    t
+                                }
+                                None => break,
+                            }
+                        };
+                        match pool.run_worker_frame(
+                            &task.rgb,
+                            task.sw,
+                            task.sh,
+                            sw_target,
+                            sh_target,
+                            backend,
+                            dev.as_deref(),
+                        ) {
+                            Ok(output) => {
+                                if tx
+                                    .send(CompletedItem::Video {
+                                        seq: task.seq,
+                                        item: PendingVideo::Frame {
+                                            output,
+                                            pts_us: task.pts_us,
+                                            keyframe: task.keyframe,
+                                        },
+                                    })
+                                    .is_err()
+                                {
+                                    abort_ref.store(true, std::sync::atomic::Ordering::Release);
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                abort_ref.store(true, std::sync::atomic::Ordering::Release);
+                                let _ = tx.send(CompletedItem::Error(e));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(sc) = npu_scope {
+                        let _ = sc.close();
+                    }
+                }));
+            }
+
+            let encoder_handle = scope.spawn(move || -> R<()> {
+                let mut temporal = pool.new_temporal();
+                let mut last_raw_rgb: Vec<u8> = Vec::new();
+                let mut pending_video = std::collections::BTreeMap::<u64, PendingVideo>::new();
+                let mut pending_audio = std::collections::BTreeMap::<u64, Vec<Vec<u8>>>::new();
+                let mut next_seq = 0u64;
+
+                let flush_audio_up_to = |limit_seq: u64,
+                                             pending_audio: &mut std::collections::BTreeMap<u64, Vec<Vec<u8>>>,
+                                             writer_ref: &mut Mp4Writer,
+                                             mp2_ref: &mut Option<(
+                                                 mp2::Mp2Decoder,
+                                                 aac::AacPcmStream,
+                                                 u32,
+                                                 usize,
+                                                 Vec<f32>,
+                                             )>,
+                                             audio_file_ref: &mut Option<std::fs::File>,
+                                             audio_pending_ref: &mut Vec<u8>|
+                 -> R<()> {
+                    let keys: Vec<u64> = pending_audio
+                        .range(..=limit_seq)
+                        .map(|(&k, _)| k)
+                        .collect();
+                    for k in keys {
+                        if let Some(chunks) = pending_audio.remove(&k) {
+                            let Some(track) = audio_track else {
+                                continue;
+                            };
+                            for data in chunks {
+                                audio_pending_ref.extend_from_slice(&data);
+                                if let Some((mp2_dec, aac_stream, out_rate, out_ch, pcm_buf)) =
+                                    mp2_ref.as_mut()
+                                {
+                                    let split = mp2::split_syncframes(audio_pending_ref);
+                                    for frame in &split.frames {
+                                        if let Some(file) = audio_file_ref.as_mut() {
+                                            use std::io::Write;
+                                            file.write_all(frame).map_err(|e| {
+                                                format!("Cannot write the sound track: {e}")
+                                            })?;
+                                        }
+                                        pcm_buf.clear();
+                                        let info = mp2_dec.decode_frame(frame, pcm_buf)?;
+                                        let in_ch = usize::from(info.channels).max(1);
+                                        let mut pcm_i16 =
+                                            Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
+                                        for sample_frame in pcm_buf.chunks_exact(in_ch) {
+                                            if in_ch == *out_ch {
+                                                for &s in sample_frame {
+                                                    pcm_i16.push(
+                                                        (s.clamp(-1.0, 1.0) * 32767.0).round()
+                                                            as i16,
+                                                    );
+                                                }
+                                            } else if in_ch == 1 && *out_ch == 2 {
+                                                let v = (sample_frame[0].clamp(-1.0, 1.0)
+                                                    * 32767.0)
+                                                    .round()
+                                                    as i16;
+                                                pcm_i16.push(v);
+                                                pcm_i16.push(v);
+                                            } else {
+                                                let avg =
+                                                    sample_frame.iter().copied().sum::<f32>()
+                                                        / in_ch as f32;
+                                                pcm_i16.push(
+                                                    (avg.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                                                );
+                                            }
+                                        }
+                                        if info.sample_rate != *out_rate {
+                                            pcm_i16 = aac::resample_pcm_i16(
+                                                &pcm_i16,
+                                                *out_ch,
+                                                info.sample_rate,
+                                                *out_rate,
+                                            );
+                                        }
+                                        for encoded in aac_stream.push(&pcm_i16) {
+                                            writer_ref.set_audio_frame_samples(
+                                                track,
+                                                encoded.samples_per_channel,
+                                            );
+                                            writer_ref.write_audio_sample(track, &encoded.data)?;
+                                        }
+                                    }
+                                    if split.consumed > 0 {
+                                        audio_pending_ref.drain(..split.consumed);
+                                    }
+                                } else {
+                                    let split = ac3::split_syncframes(audio_pending_ref);
+                                    for frame in &split.frames {
+                                        writer_ref.set_audio_frame_samples(track, 1536);
+                                        writer_ref.write_audio_sample(track, frame)?;
+                                        if let Some(file) = audio_file_ref.as_mut() {
+                                            use std::io::Write;
+                                            file.write_all(frame).map_err(|e| {
+                                                format!("Cannot write the sound track: {e}")
+                                            })?;
+                                        }
+                                    }
+                                    if split.consumed > 0 {
+                                        audio_pending_ref.drain(..split.consumed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+
+                while let Ok(item) = done_rx.recv() {
+                    match item {
+                        CompletedItem::Error(e) => return Err(e),
+                        CompletedItem::Audio { seq, data } => {
+                            pending_audio.entry(seq).or_default().push(data);
+                        }
+                        CompletedItem::Video { seq, item } => {
+                            pending_video.insert(seq, item);
+                        }
+                    }
+                    loop {
+                        flush_audio_up_to(
+                            next_seq,
+                            &mut pending_audio,
+                            writer_ref,
+                            mp2_ref,
+                            audio_file_ref,
+                            audio_pending_ref,
+                        )?;
+                        let Some(vid) = pending_video.remove(&next_seq) else {
+                            break;
+                        };
+                        let (pts_us, keyframe, raw_rgb) = match vid {
+                            PendingVideo::Frame {
+                                output,
+                                pts_us,
+                                keyframe,
+                            } => {
+                                let raised_rgb =
+                                    pool.finalize_worker_frame(output, sw_target, sh_target)?;
+                                last_raw_rgb.clear();
+                                last_raw_rgb.extend_from_slice(&raised_rgb);
+                                (pts_us, keyframe, raised_rgb)
+                            }
+                            PendingVideo::Duplicate { pts_us, keyframe } => {
+                                (pts_us, keyframe, last_raw_rgb.clone())
+                            }
+                        };
+                        if raw_rgb.len() != sw_target * sh_target * 3 {
+                            return Err("The neural engine returned the wrong picture size".into());
+                        }
+                        let mut stabilised = temporal.accumulate(&raw_rgb, sw_target, sh_target);
+                        pool.post_sharpen(&mut stabilised, sw_target, sh_target)?;
+                        let (mut ny, ncb, ncr) = if final_h >= 720 {
+                            color::rgb24_to_yuv420p_bt709(&stabilised, sw_target, sh_target)?
+                        } else {
+                            color::rgb24_to_yuv420p(&stabilised, sw_target, sh_target)?
+                        };
+                        if cleanup_cfg.sharpen > 0.0 {
+                            let cas_strength = (cleanup_cfg.sharpen * 2.0).clamp(0.15, 0.30);
+                            cleanup::cas_luma(&mut ny, sw_target, sh_target, cas_strength);
+                        }
+                        let (ny, ncb, ncr) = if pad_bars {
+                            pad_picture(&ny, &ncb, &ncr, sw_target, sh_target, final_w, final_h)
+                        } else {
+                            (ny, ncb, ncr)
+                        };
+                        let (sample, _receipt) =
+                            enc_ref.encode_yuv420p(topo_ref, &ny, &ncb, &ncr, pts_us, keyframe);
+                        writer_ref.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+                        next_seq += 1;
+                    }
+                }
+                flush_audio_up_to(
+                    u64::MAX,
+                    &mut pending_audio,
+                    writer_ref,
+                    mp2_ref,
+                    audio_file_ref,
+                    audio_pending_ref,
+                )?;
+                Ok(())
+            });
+
+            let mut prepare_err: Option<String> = None;
+            let mut prev_rgb: Vec<u8> = Vec::new();
+            while let Ok(item) = source_rx.recv() {
+                if abort.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let progress_bytes;
+                match item {
+                    StreamItem::Error(message) => {
+                        prepare_err = Some(message);
+                        abort.store(true, std::sync::atomic::Ordering::Release);
+                        break;
+                    }
+                    StreamItem::Video {
+                        y: luma,
+                        cb,
+                        cr,
+                        width: source_width,
+                        height: source_height,
+                        bytes,
+                    } => {
+                        let cleaned = cleanup::clean(
+                            &effective_cleanup,
+                            &luma,
+                            &cb,
+                            &cr,
+                            source_width,
+                            source_height,
+                            &mut state.temporal,
+                        );
+                        let mut cluma = cleaned.luma;
+                        if state.detail_enabled {
+                            let _ = state
+                                .detail
+                                .process_plane(&mut cluma, source_width, source_height);
+                        }
+                        let rgb = match if source_height >= 720 {
+                            color::yuv420p_bt709_to_rgb24(
+                                &cluma,
+                                &cleaned.cb,
+                                &cleaned.cr,
+                                source_width,
+                                source_height,
+                            )
+                        } else {
+                            color::yuv420p_to_rgb24(
+                                &cluma,
+                                &cleaned.cb,
+                                &cleaned.cr,
+                                source_width,
+                                source_height,
+                            )
+                        } {
+                            Ok(r) => r,
+                            Err(e) => {
+                                prepare_err = Some(e);
+                                abort.store(true, std::sync::atomic::Ordering::Release);
+                                break;
+                            }
+                        };
+                        let seq = frame_index;
+                        let keyframe = frame_index % 48 == 0;
+                        let pts_us = (frame_index * 1_000_000 * u64::from(rate_den))
+                            / u64::from(rate_num.max(1));
+                        if !prev_rgb.is_empty() && prev_rgb.as_slice() == rgb.as_slice() {
+                            if done_tx
+                                .send(CompletedItem::Video {
+                                    seq,
+                                    item: PendingVideo::Duplicate { pts_us, keyframe },
+                                })
+                                .is_err()
+                            {
+                                abort.store(true, std::sync::atomic::Ordering::Release);
+                                break;
+                            }
+                        } else {
+                            prev_rgb.clear();
+                            prev_rgb.extend_from_slice(&rgb);
+                            let mut guard = work_queue.lock().unwrap();
+                            while guard.0.len() >= queue_limit
+                                && !abort.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                guard = not_full.wait(guard).unwrap();
+                            }
+                            if abort.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            guard.0.push_back(SrTask {
+                                seq,
+                                rgb,
+                                sw: source_width,
+                                sh: source_height,
+                                pts_us,
+                                keyframe,
+                            });
+                            not_empty.notify_one();
+                        }
+                        frame_index += 1;
+                        pictures_written += 1;
+                        progress_bytes = bytes;
+                    }
+                    StreamItem::Audio { data, bytes } => {
+                        if done_tx
+                            .send(CompletedItem::Audio {
+                                seq: frame_index,
+                                data,
+                            })
+                            .is_err()
+                        {
+                            abort.store(true, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                        progress_bytes = bytes;
+                    }
+                }
+                if let Err(e) = request.progress(progress_bytes as f32 / total as f32) {
+                    prepare_err = Some(e);
+                    abort.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
+            }
+            {
+                let mut guard = work_queue.lock().unwrap();
+                guard.1 = true;
+                not_empty.notify_all();
+                not_full.notify_all();
+            }
+            for handle in worker_handles {
+                let _ = handle.join();
+            }
+            drop(done_tx);
+            let enc_result = encoder_handle
+                .join()
+                .map_err(|_| "The H.264 encoder thread stopped unexpectedly".to_string())?;
+            if let Some(err) = prepare_err {
+                return Err(err);
+            }
+            enc_result
+        });
+        pipeline_result?;
+    } else if state.neural.is_some() {
         // Overlap neural NPU super-resolution on the calling thread (which owns
         // the thread-local QNN HTP session) with 10-core parallel CABAC H.264
         // encoding and MP4 muxing on a dedicated scoped thread via a bounded

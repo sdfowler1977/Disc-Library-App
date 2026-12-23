@@ -73,12 +73,29 @@ fn encoder_log(software: bool, timing: bool) -> &'static str {
         (false, true) => "timing.log", (true, true) => "timing-software.log",
     }
 }
+fn spawn_bound(cmd: &mut Command, pid_file: Option<&Path>) -> R<Child> {
+    if let Some(path) = pid_file {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(old_pid) = text.trim().parse::<u32>() {
+                disc_os_ffi::fs::terminate_stale_worker_pid(old_pid);
+            }
+        }
+    }
+    let child = cmd.spawn().msg()?;
+    disc_os_ffi::fs::bind_child_to_parent_job(child.id());
+    if let Some(path) = pid_file {
+        let _ = fs::write(path, format!("{}\n", child.id()));
+    }
+    Ok(child)
+}
+
 fn start_encoder(job: &Path, software: bool, timing: bool) -> R<Child> {
     // Preserve prior receipts until the reader has committed this title.
     crate::playback::complete_read(job)?;
+    let pid_file = job.join("render.pid");
     if !timing && crate::planner::pending_audio_check(job) {
         let mut cmd=dvd_child("--queen-recheck-audio",job,encoder_log(software,timing))?;
-        return cmd.arg(job).spawn().msg();
+        return spawn_bound(cmd.arg(job), Some(&pid_file));
     }
     for file in ["audio-check.json", "audio-check.txt", "audio-check.log", "audio-failure.txt",
                  "encoded.json", "verified.json", "convert.txt", "decode.txt", "timeline.checked", "encoder.txt"] {
@@ -88,7 +105,7 @@ fn start_encoder(job: &Path, software: bool, timing: bool) -> R<Child> {
     let verb = if timing { "--queen-recover-timing" } else { "--queen-render" };
     let mut cmd = dvd_child(verb, job, encoder_log(software, timing))?;
     if software { cmd.env("DISC_SOFTWARE", "1"); }
-    cmd.arg(job).spawn().msg()
+    spawn_bound(cmd.arg(job), Some(&pid_file))
 }
 fn timing_retry(error: &str) -> bool {
     error.starts_with("Title duration mismatch,") || error == "Frame cadence changed"
@@ -417,13 +434,8 @@ impl Job {
         if repeat.is_none() && self.manual.load(Ordering::Relaxed){save(&request,"1")?;}
         let mut tasks = Tasks(vec![]);
         let mut capture = dvd_child("--dvd-play", &job, "navigation.log")?;
-        tasks.0.push(
-            capture
-                .arg(&drive.root)
-                .arg(&job)
-                .spawn()
-                .msg()?,
-        );
+        capture.arg(&drive.root).arg(&job);
+        tasks.0.push(spawn_bound(&mut capture, Some(&job.join("dvd-read.pid")))?);
         let mut last_read = (0, Instant::now());
         let mut sectors = 0;
         let mut menu_logged=false;
@@ -640,11 +652,9 @@ impl Job {
             "Checking source frames, chapter boundaries and audio",
         );
         if job.join("decode.txt").exists() { fs::remove_file(job.join("decode.txt")).msg()?; }
-        let mut tasks = Tasks(vec![dvd_child("--queen-verify", job, "verify.log")?
-            .arg(job)
-            .arg(&self.name)
-            .spawn()
-            .msg()?]);
+        let mut verify_cmd = dvd_child("--queen-verify", job, "verify.log")?;
+        verify_cmd.arg(job).arg(&self.name);
+        let mut tasks = Tasks(vec![spawn_bound(&mut verify_cmd, Some(&job.join("verify.pid")))?]);
         loop {
             self.check()?;
             if let Some(x) = tasks.0[0].try_wait().msg()? {

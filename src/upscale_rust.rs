@@ -586,6 +586,11 @@ pub struct Engine {
     /// The thread-local HTP session kept open for the engine's lifetime on the NPU.
     /// The compiled per-layer graphs stay resident so a film compiles them once.
     npu_scope: Option<disc_os_ffi::compute::NpuSessionScope>,
+    /// Zero-loss duplicate-frame cache: when consecutive cleaned RGB inputs are
+    /// byte-identical (title cards, held frames, static menus), reuse the exact
+    /// previous neural SR output in 0 ms.
+    last_in_rgb: Vec<u8>,
+    last_raw_out: Vec<u8>,
 }
 
 impl Engine {
@@ -644,6 +649,8 @@ impl Engine {
             deviation,
             grain_mode: crate::denoise_grain::Mode::parse(&crate::overrides::denoise_grain_mode()?)?,
             npu_scope,
+            last_in_rgb: Vec::new(),
+            last_raw_out: Vec::new(),
         })
     }
 
@@ -670,12 +677,21 @@ impl Engine {
                 self.plan.frame_bytes()
             ));
         }
-        let frame = if self.denoise {
-            denoise(rgb, self.plan.sw, self.plan.sh)?
+        let mut out = if !self.last_raw_out.is_empty() && self.last_in_rgb.as_slice() == rgb {
+            self.last_raw_out.clone()
         } else {
-            rgb.to_vec()
+            let frame = if self.denoise {
+                denoise(rgb, self.plan.sw, self.plan.sh)?
+            } else {
+                rgb.to_vec()
+            };
+            let raw = self.upscale_raw(&frame)?;
+            self.last_in_rgb.clear();
+            self.last_in_rgb.extend_from_slice(rgb);
+            self.last_raw_out.clear();
+            self.last_raw_out.extend_from_slice(&raw);
+            raw
         };
-        let mut out = self.upscale_raw(&frame)?;
         crate::denoise_grain::process_rgb24(self.plan.ow, self.plan.oh, &mut out, self.grain_mode)?;
         // The temporal accumulator folds the frame into the one it carried
         // forward, so the flicker of a sequence is taken out while the
@@ -815,6 +831,149 @@ impl Drop for Engine {
         if let Some(scope) = self.npu_scope.take() {
             let _ = scope.close();
         }
+    }
+}
+
+/// Output handed from a Stage-2 accelerator worker to Stage-3 CPU post-processing.
+pub(crate) enum WorkerFrameOutput {
+    Rgb(Vec<u8>),
+    NpuRaw(sr_engine::NpuRawOutput),
+}
+
+/// Shared multi-accelerator super-resolution configuration for ordered 3-stage
+/// pipelines (e.g. Hexagon NPU + Adreno X1-85 GPU on Snapdragon X Elite, or
+/// multiple RTX 3090/4090/5090 GPUs in parallel).
+pub struct ParallelNeuralPool {
+    pub(crate) model: std::sync::Arc<sr_engine::SrModel>,
+    pub(crate) workers: Vec<(sr_engine::ModelBackend, Option<String>)>,
+    pub(crate) denoise: bool,
+    pub(crate) sharpen: bool,
+    pub(crate) grain_mode: crate::denoise_grain::Mode,
+    os_accel: String,
+    route_note: String,
+}
+
+impl ParallelNeuralPool {
+    /// Open the ordered 3-stage neural pipeline whenever `>= 1` verified
+    /// hardware accelerator (Hexagon NPU, single RTX GPU, or multi-GPU RTX
+    /// 3090/4090/5090) is available and model weights exist.
+    /// Returns `Ok(None)` on CPU-only machines (e.g. Surface Pro 3).
+    pub fn try_open(
+        backend_command: &str,
+        weights: Option<&Path>,
+        denoise_enabled: bool,
+        sharpen_enabled: bool,
+    ) -> R<Option<Self>> {
+        let Some(path) = weights.filter(|p| p.is_file()) else {
+            return Ok(None);
+        };
+        let workers = sr_engine::ModelBackend::parallel_workers();
+        if workers.is_empty() {
+            return Ok(None);
+        }
+        let route_note = if backend_command.trim().is_empty() {
+            "built-in model".to_owned()
+        } else {
+            let backend = AiBackend::from_command(backend_command)?;
+            format!("AI backend ({})", backend.command())
+        };
+        let model = std::sync::Arc::new(sr_engine::SrModel::load(path)?);
+        let grain_mode = crate::denoise_grain::Mode::parse(&crate::overrides::denoise_grain_mode()?)?;
+        Ok(Some(Self {
+            model,
+            workers,
+            denoise: denoise_enabled,
+            sharpen: sharpen_enabled,
+            grain_mode,
+            os_accel: disc_os_ffi::accel::summary(),
+            route_note,
+        }))
+    }
+
+    pub fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    /// Execute the accelerator portion of one frame. For Hexagon NPU frames
+    /// eligible for the fused split path, returns raw NHWC FP16 output immediately
+    /// so Stage 3 CPU threads run PixelShuffle + bicubic resize + grain while
+    /// the NPU begins the next frame back-to-back.
+    pub(crate) fn run_worker_frame(
+        &self,
+        rgb: &[u8],
+        sw: usize,
+        sh: usize,
+        ow: usize,
+        oh: usize,
+        backend: sr_engine::ModelBackend,
+        device_id: Option<&str>,
+    ) -> R<WorkerFrameOutput> {
+        let input_cow: std::borrow::Cow<'_, [u8]> = if self.denoise {
+            std::borrow::Cow::Owned(denoise(rgb, sw, sh)?)
+        } else {
+            std::borrow::Cow::Borrowed(rgb)
+        };
+        if backend == sr_engine::ModelBackend::Npu {
+            if let Ok(raw) = self
+                .model
+                .run_npu_raw_f16(&input_cow, sw, sh, device_id)
+            {
+                return Ok(WorkerFrameOutput::NpuRaw(raw));
+            }
+        }
+        let mut out = self
+            .model
+            .upscale_rgb24_on_backend(&input_cow, sw, sh, ow, oh, backend, device_id)?
+            .0;
+        crate::denoise_grain::process_rgb24(ow, oh, &mut out, self.grain_mode)?;
+        Ok(WorkerFrameOutput::Rgb(out))
+    }
+
+    /// Finalize a `WorkerFrameOutput` into RGB24 on the Stage-3 CPU thread.
+    pub(crate) fn finalize_worker_frame(
+        &self,
+        output: WorkerFrameOutput,
+        ow: usize,
+        oh: usize,
+    ) -> R<Vec<u8>> {
+        match output {
+            WorkerFrameOutput::Rgb(rgb) => Ok(rgb),
+            WorkerFrameOutput::NpuRaw(raw) => {
+                let mut rgb = self.model.finish_npu_raw_f16(&raw, ow, oh)?;
+                crate::denoise_grain::process_rgb24(ow, oh, &mut rgb, self.grain_mode)?;
+                Ok(rgb)
+            }
+        }
+    }
+
+    /// Create a fresh ordered temporal accumulator matching `Engine`.
+    pub(crate) fn new_temporal(&self) -> sr_engine::TemporalAccumulator {
+        sr_engine::TemporalAccumulator::new(TEMPORAL_STRENGTH)
+    }
+
+    /// Apply optional post-temporal sharpening matching `Engine`.
+    pub(crate) fn post_sharpen(&self, rgb: &mut [u8], ow: usize, oh: usize) -> R<()> {
+        if self.sharpen {
+            sharpen(rgb, ow, oh)?;
+        }
+        Ok(())
+    }
+
+    pub fn describe(&self, sw: usize, sh: usize, ow: usize, oh: usize) -> String {
+        let names: Vec<String> = self
+            .workers
+            .iter()
+            .map(|(b, id)| match id {
+                Some(id) => format!("{b:?}({id})"),
+                None => format!("{b:?}"),
+            })
+            .collect();
+        format!(
+            "Upscale {sw}x{sh} -> {ow}x{oh} via {} — parallel heterogeneous accelerators [{}] · temporal stabilisation on · {}",
+            self.route_note,
+            names.join(" + "),
+            self.os_accel
+        )
     }
 }
 
