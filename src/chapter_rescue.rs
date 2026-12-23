@@ -89,7 +89,32 @@ fn span(p: &Path, pal: bool) -> R<(u64, u64)> {
         return Err("Insufficient DVD timestamps".into());
     }
     let start = a[0];
-    let end = *b.last().unwrap();
+    // Split tail timestamps into contiguous forward runs (<= 1.5s step).
+    // Retail DVDs commonly append a short (0.5-5s) black exit cell whose VOBID
+    // resets the GOP timecode backward; ignore a short trailing exit-cell reset
+    // when preceded by the main feature's continuous forward timeline.
+    let mut runs: Vec<(usize, u64)> = Vec::new();
+    let mut run_len = 1usize;
+    let mut run_end = b[0];
+    for &t in &b[1..] {
+        if t > run_end && t - run_end <= 1500 {
+            run_len += 1;
+            run_end = t;
+        } else {
+            runs.push((run_len, run_end));
+            run_len = 1;
+            run_end = t;
+        }
+    }
+    runs.push((run_len, run_end));
+    let mut end = runs.last().unwrap().1;
+    if runs.len() >= 2 {
+        let (last_len, last_end) = runs[runs.len() - 1];
+        let (prev_len, prev_end) = runs[runs.len() - 2];
+        if last_len <= 20 && last_end < prev_end && prev_len >= 4 && prev_end > start + 1000 {
+            end = prev_end;
+        }
+    }
     if end <= start + 1000 {
         return Err("Dropped DVD clock".into());
     }
@@ -850,7 +875,11 @@ impl Job {
                         tags: crate::media_pipeline::MediaTags::default(),
                         chapters: Vec::new(),
                         cleanup: Default::default(),
-                        deinterlace: Some(crate::media_pipeline::deinterlace::Parity::Auto),
+                        deinterlace: if rate == "24000/1001" {
+                            None
+                        } else {
+                            Some(crate::media_pipeline::deinterlace::Parity::Auto)
+                        },
                         resampler: crate::media_pipeline::scale::Resampler::Lanczos,
                         frame_rate: Some((rate_n, rate_d)),
                         target: Some((w, h)),
@@ -874,8 +903,8 @@ impl Job {
             self.check()?;
             let info = media::probe(&output)?;
             let actual_ms = info.ticks / 10000;
-            // Allow 0.25% (>= 2.5s) tolerance for NTSC 1001/1000 GOP timecode drift on long sections.
-            let tol = (duration / 400).max(2500);
+            // Allow 0.33% (>= 4s) tolerance for NTSC 1001/1000 GOP drift and short exit cells.
+            let tol = (duration / 300).max(4000);
             if actual_ms.abs_diff(duration) > tol {
                 return Err(format!(
                     "Review section length changed ({actual_ms} ms vs {duration} ms)"
@@ -1328,6 +1357,18 @@ fn pure_rust_prefix_and_segment_validation_work_without_legacy_dvdnav() {
         validated_segment(&seg_dir, &idx, origin, part.end, log).expect("owned segment validates");
     assert_eq!(start, 40_000);
     assert!(stop >= 62_000 && stop <= 65_000);
+
+    // Retail DVD trailing exit cell (short VOBID clock reset at end of title)
+    // must not invalidate a clean segment.
+    for s in 10..14u32 {
+        seg_mpg.extend_from_slice(&make_gop(s));
+        seg_mpg.extend_from_slice(&[0u8; 64]);
+    }
+    fs::write(seg_dir.join("feature.mpg"), &seg_mpg).unwrap();
+    let (start2, stop2) = validated_segment(&seg_dir, &idx, origin, part.end, log)
+        .expect("segment with trailing exit-cell GOP reset must still validate");
+    assert_eq!(start2, 40_000);
+    assert!(stop2 >= 62_000 && stop2 <= 65_000);
 
     let _ = fs::remove_dir_all(&dir);
 }
