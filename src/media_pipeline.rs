@@ -804,6 +804,16 @@ fn frame_rate(fps: (u32, u32)) -> u32 {
 fn encode_program_stream(
 request: &mut EncodeRequest) -> R<String> {
     let stream_info = PsDemuxer::probe(request.source)?;
+    let audio_info = match request.audio_stream {
+        Some(stream) => {
+            let info = PsDemuxer::probe_audio(request.source, stream)?;
+            if !info.has_ac3 && !info.has_mp2 {
+                return Err("The selected audio stream could not be read".into());
+            }
+            info
+        }
+        None => stream_info.clone(),
+    };
     if !stream_info.has_video {
         return Err("The program stream has no video".into());
     }
@@ -864,23 +874,23 @@ request: &mut EncodeRequest) -> R<String> {
     )?;
     writer.set_picture_rate(rate_num, rate_den)?;
     writer.set_video_config(encoder.avcc_record());
-    let (audio_track, mut mp2_transcode) = if stream_info.has_ac3 {
+    let (audio_track, mut mp2_transcode) = if audio_info.has_ac3 {
         (
             Some(writer.add_audio(AudioTrackSpec::ac3(
                 "English",
                 *b"eng",
-                stream_info.sample_rate.max(1),
-                stream_info.channels.max(1),
+                audio_info.sample_rate.max(1),
+                audio_info.channels.max(1),
             ))),
             None,
         )
-    } else if stream_info.has_mp2 {
-        let out_channels = if stream_info.channels == 1 { 1 } else { 2 };
+    } else if audio_info.has_mp2 {
+        let out_channels = if audio_info.channels == 1 { 1 } else { 2 };
         let out_rate = if matches!(
-            stream_info.sample_rate,
+            audio_info.sample_rate,
             32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
         ) {
-            stream_info.sample_rate
+            audio_info.sample_rate
         } else {
             48_000
         };
@@ -1176,9 +1186,9 @@ request: &mut EncodeRequest) -> R<String> {
     }
     writer.finish()?;
     request.progress(1.0)?;
-    let audio_label = if stream_info.has_ac3 {
+    let audio_label = if audio_info.has_ac3 {
         "H.264 / AC-3"
-    } else if stream_info.has_mp2 {
+    } else if audio_info.has_mp2 {
         "H.264 / AAC"
     } else {
         "H.264"

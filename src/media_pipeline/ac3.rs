@@ -671,6 +671,30 @@ pub fn generate_ac3_stream(frame_count: usize, role: Ac3Role) -> Vec<u8> {
     out
 }
 
+/// Test helper: retag a generated syncframe header as a different layout and
+/// refresh its check words so header probes can exercise multi-channel tracks.
+#[cfg(test)]
+pub(crate) fn set_channels_for_test(frame: &mut [u8], mode: u32, lfe: bool) {
+    if frame.len() < FRAME_BYTES {
+        return;
+    }
+    frame[6] = (frame[6] & 0x1F) | (((mode & 7) as u8) << 5);
+    if mode == 7 {
+        if lfe {
+            frame[6] |= 0x01;
+        } else {
+            frame[6] &= !0x01;
+        }
+    }
+    let five_eighths = crc_boundary(frame.len());
+    let c1 = solve_crc_prefix(&frame[4..five_eighths]);
+    frame[2] = c1[0];
+    frame[3] = c1[1];
+    let c2 = crc16(&frame[2..frame.len() - 2]);
+    frame[frame.len() - 2] = (c2 >> 8) as u8;
+    frame[frame.len() - 1] = (c2 & 0xFF) as u8;
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedAc3Frame {
     pub bsmod: u8,
