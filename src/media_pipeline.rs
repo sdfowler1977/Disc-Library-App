@@ -306,8 +306,14 @@ fn prepare<'s>(
     resampler: scale::Resampler,
     state: &'s mut PictureState,
 ) -> R<(&'s [u8], &'s [u8], &'s [u8])> {
+    // Avoid pre-SR sharpening halos when the neural super-resolution model is
+    // active: SRVGGNetCompact restores crisp edges directly from clean frames.
+    let mut effective_cleanup = *cleanup;
+    if state.neural.is_some() {
+        effective_cleanup.sharpen = 0.0;
+    }
     let cleaned = cleanup::clean(
-        cleanup,
+        &effective_cleanup,
         luma_in,
         cb_in,
         cr_in,
@@ -325,18 +331,6 @@ fn prepare<'s>(
             .detail
             .process_plane(&mut luma, source_width, source_height);
     }
-    if let Some(neural) = state.neural.as_mut() {
-        // The neural engine works in colour, so the picture is turned into
-        // colour for it and turned back again afterwards. The picture it
-        // returns sets the size of the output.
-        let rgb = color::yuv420p_to_rgb24(&luma, &cb, &cr, source_width, source_height)?;
-        let raised = neural(&rgb, source_width, source_height, width, height)?;
-        let (ny, ncb, ncr) = color::rgb24_to_yuv420p(&raised, width, height)?;
-        state.out_y = ny;
-        state.out_u = ncb;
-        state.out_v = ncr;
-        return Ok((&state.out_y, &state.out_u, &state.out_v));
-    }
     let pad_bars = matches!(
         pad,
         Some((padded_width, padded_height))
@@ -353,6 +347,27 @@ fn prepare<'s>(
         ),
         _ => (width, height, 0, 0),
     };
+    if let Some(neural) = state.neural.as_mut() {
+        // The neural engine works in colour, so the picture is turned into
+        // colour for it and turned back again afterwards. The picture it
+        // returns sets the size of the output; a 4:3 title is then fitted
+        // into its 16:9 delivery frame with the black side bars.
+        let rgb = color::yuv420p_to_rgb24(&luma, &cb, &cr, source_width, source_height)?;
+        let raised = neural(&rgb, source_width, source_height, width, height)?;
+        if raised.len() != width * height * 3 {
+            return Err("The neural engine returned the wrong picture size".into());
+        }
+        let (ny, ncb, ncr) = color::rgb24_to_yuv420p(&raised, width, height)?;
+        let (ny, ncb, ncr) = if pad_bars {
+            pad_picture(&ny, &ncb, &ncr, width, height, final_w, final_h)
+        } else {
+            (ny, ncb, ncr)
+        };
+        state.out_y = ny;
+        state.out_u = ncb;
+        state.out_v = ncr;
+        return Ok((&state.out_y, &state.out_u, &state.out_v));
+    }
     let grain_settings = state.grain.take();
     if let Some(settings) = grain_settings {
         // The precision-domain band breaker runs on the delivered picture
@@ -477,10 +492,28 @@ fn pad_picture(
     let offset_x = (padded_width - width) / 2;
     let offset_y = (padded_height - height) / 2;
     let mut padded_luma = vec![16u8; padded_width * padded_height];
-    for row in 0..height {
-        let from = row * width;
-        let to = (row + offset_y) * padded_width + offset_x;
-        padded_luma[to..to + width].copy_from_slice(&luma[from..from + width]);
+    if height >= 256 {
+        let band = 32usize;
+        let bands = height.div_ceil(band);
+        let dst_ptr = compute::SyncPtr(padded_luma.as_mut_ptr());
+        compute::parallel_for(bands, |b| {
+            let y0 = b * band;
+            let y1 = (y0 + band).min(height);
+            for row in y0..y1 {
+                let from = row * width;
+                let to = (row + offset_y) * padded_width + offset_x;
+                // SAFETY: row bands [y0..y1) write disjoint rows in padded_luma.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(luma.as_ptr().add(from), dst_ptr.offset(to), width);
+                }
+            }
+        });
+    } else {
+        for row in 0..height {
+            let from = row * width;
+            let to = (row + offset_y) * padded_width + offset_x;
+            padded_luma[to..to + width].copy_from_slice(&luma[from..from + width]);
+        }
     }
     let chroma_width = padded_width / 2;
     let chroma_height = padded_height / 2;
@@ -490,11 +523,39 @@ fn pad_picture(
     let source_chroma_height = height / 2;
     let chroma_x = offset_x / 2;
     let chroma_y = offset_y / 2;
-    for row in 0..source_chroma_height {
-        let from = row * source_chroma_width;
-        let to = (row + chroma_y) * chroma_width + chroma_x;
-        padded_cb[to..to + source_chroma_width].copy_from_slice(&cb[from..from + source_chroma_width]);
-        padded_cr[to..to + source_chroma_width].copy_from_slice(&cr[from..from + source_chroma_width]);
+    if source_chroma_height >= 128 {
+        let band = 32usize;
+        let bands = source_chroma_height.div_ceil(band);
+        let cb_ptr = compute::SyncPtr(padded_cb.as_mut_ptr());
+        let cr_ptr = compute::SyncPtr(padded_cr.as_mut_ptr());
+        compute::parallel_for(bands, |b| {
+            let y0 = b * band;
+            let y1 = (y0 + band).min(source_chroma_height);
+            for row in y0..y1 {
+                let from = row * source_chroma_width;
+                let to = (row + chroma_y) * chroma_width + chroma_x;
+                // SAFETY: row bands [y0..y1) write disjoint rows in padded_cb/cr.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        cb.as_ptr().add(from),
+                        cb_ptr.offset(to),
+                        source_chroma_width,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        cr.as_ptr().add(from),
+                        cr_ptr.offset(to),
+                        source_chroma_width,
+                    );
+                }
+            }
+        });
+    } else {
+        for row in 0..source_chroma_height {
+            let from = row * source_chroma_width;
+            let to = (row + chroma_y) * chroma_width + chroma_x;
+            padded_cb[to..to + source_chroma_width].copy_from_slice(&cb[from..from + source_chroma_width]);
+            padded_cr[to..to + source_chroma_width].copy_from_slice(&cr[from..from + source_chroma_width]);
+        }
     }
     (padded_luma, padded_cb, padded_cr)
 }
@@ -1008,116 +1069,326 @@ request: &mut EncodeRequest) -> R<String> {
     let mut frame_index = 0u64;
     let mut pictures_written = 0u64;
 
-    'source: loop {
-        let item = match source_rx.recv() {
-            Ok(item) => item,
-            Err(_) => break 'source,
-        };
-        let mut progress_bytes = 0u64;
-        match item {
-            StreamItem::Error(message) => return Err(message),
-            StreamItem::Video {
-                y: luma,
-                cb,
-                cr,
-                width: source_width,
-                height: source_height,
-                bytes,
-            } => {
-                let (y, u, v) = prepare(
-                    &luma,
-                    &cb,
-                    &cr,
-                    source_width,
-                    source_height,
-                    scaled_width as usize,
-                    scaled_height as usize,
-                    pad,
-                    &topology,
-                    &request.cleanup,
-                    request.resampler,
-                    &mut state,
-                )?;
-                let keyframe = frame_index % 48 == 0;
-                let pts_us =
-                    (frame_index * 1_000_000 * u64::from(rate_den)) / u64::from(rate_num.max(1));
-                let (sample, _receipt) =
-                    encoder.encode_yuv420p(&topology, y, u, v, pts_us, keyframe);
-                writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
-                frame_index += 1;
-                pictures_written += 1;
-                progress_bytes = bytes;
-            }
-            StreamItem::Audio { data, bytes } => {
-                let Some(track) = audio_track else {
-                    continue;
-                };
-                audio_pending.extend_from_slice(&data);
-                progress_bytes = bytes;
-                if let Some((mp2_dec, aac_stream, out_rate, out_ch, pcm_buf)) =
-                    mp2_transcode.as_mut()
-                {
-                    let split = mp2::split_syncframes(&audio_pending);
-                    for frame in &split.frames {
-                        if let Some(file) = audio_file.as_mut() {
-                            use std::io::Write;
-                            file.write_all(frame)
-                                .map_err(|e| format!("Cannot write the sound track: {e}"))?;
+    if state.neural.is_some() {
+        // Overlap neural NPU super-resolution on the calling thread (which owns
+        // the thread-local QNN HTP session) with 10-core parallel CABAC H.264
+        // encoding and MP4 muxing on a dedicated scoped thread via a bounded
+        // 2-frame channel. At 1080p and 4K, H.264 encoding hides completely
+        // behind the Hexagon NPU frame window.
+        enum PreparedItem {
+            Video {
+                y: Vec<u8>,
+                u: Vec<u8>,
+                v: Vec<u8>,
+                pts_us: u64,
+                keyframe: bool,
+            },
+            Audio {
+                data: Vec<u8>,
+            },
+        }
+        let (enc_tx, enc_rx) = std::sync::mpsc::sync_channel::<PreparedItem>(2);
+        let pipeline_result: R<()> = std::thread::scope(|scope| {
+            let enc_ref = &mut encoder;
+            let writer_ref = &mut writer;
+            let mp2_ref = &mut mp2_transcode;
+            let audio_file_ref = &mut audio_file;
+            let audio_pending_ref = &mut audio_pending;
+            let topo_ref = &topology;
+            let encoder_handle = scope.spawn(move || -> R<()> {
+                while let Ok(item) = enc_rx.recv() {
+                    match item {
+                        PreparedItem::Video {
+                            y,
+                            u,
+                            v,
+                            pts_us,
+                            keyframe,
+                        } => {
+                            let (sample, _receipt) =
+                                enc_ref.encode_yuv420p(topo_ref, &y, &u, &v, pts_us, keyframe);
+                            writer_ref.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
                         }
-                        pcm_buf.clear();
-                        let info = mp2_dec.decode_frame(frame, pcm_buf)?;
-                        let in_ch = usize::from(info.channels).max(1);
-                        let mut pcm_i16 = Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
-                        for sample_frame in pcm_buf.chunks_exact(in_ch) {
-                            if in_ch == *out_ch {
-                                for &s in sample_frame {
-                                    pcm_i16.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                        PreparedItem::Audio { data } => {
+                            let Some(track) = audio_track else {
+                                continue;
+                            };
+                            audio_pending_ref.extend_from_slice(&data);
+                            if let Some((mp2_dec, aac_stream, out_rate, out_ch, pcm_buf)) =
+                                mp2_ref.as_mut()
+                            {
+                                let split = mp2::split_syncframes(audio_pending_ref);
+                                for frame in &split.frames {
+                                    if let Some(file) = audio_file_ref.as_mut() {
+                                        use std::io::Write;
+                                        file.write_all(frame).map_err(|e| {
+                                            format!("Cannot write the sound track: {e}")
+                                        })?;
+                                    }
+                                    pcm_buf.clear();
+                                    let info = mp2_dec.decode_frame(frame, pcm_buf)?;
+                                    let in_ch = usize::from(info.channels).max(1);
+                                    let mut pcm_i16 =
+                                        Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
+                                    for sample_frame in pcm_buf.chunks_exact(in_ch) {
+                                        if in_ch == *out_ch {
+                                            for &s in sample_frame {
+                                                pcm_i16.push(
+                                                    (s.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                                                );
+                                            }
+                                        } else if in_ch == 1 && *out_ch == 2 {
+                                            let v = (sample_frame[0].clamp(-1.0, 1.0) * 32767.0)
+                                                .round()
+                                                as i16;
+                                            pcm_i16.push(v);
+                                            pcm_i16.push(v);
+                                        } else {
+                                            let avg = sample_frame.iter().copied().sum::<f32>()
+                                                / in_ch as f32;
+                                            pcm_i16.push(
+                                                (avg.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                                            );
+                                        }
+                                    }
+                                    if info.sample_rate != *out_rate {
+                                        pcm_i16 = aac::resample_pcm_i16(
+                                            &pcm_i16,
+                                            *out_ch,
+                                            info.sample_rate,
+                                            *out_rate,
+                                        );
+                                    }
+                                    for encoded in aac_stream.push(&pcm_i16) {
+                                        writer_ref.set_audio_frame_samples(
+                                            track,
+                                            encoded.samples_per_channel,
+                                        );
+                                        writer_ref.write_audio_sample(track, &encoded.data)?;
+                                    }
                                 }
-                            } else if in_ch == 1 && *out_ch == 2 {
-                                let v = (sample_frame[0].clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                                pcm_i16.push(v);
-                                pcm_i16.push(v);
+                                if split.consumed > 0 {
+                                    audio_pending_ref.drain(..split.consumed);
+                                }
                             } else {
-                                let avg = sample_frame.iter().copied().sum::<f32>() / in_ch as f32;
-                                pcm_i16.push((avg.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                                let split = ac3::split_syncframes(audio_pending_ref);
+                                for frame in &split.frames {
+                                    writer_ref.set_audio_frame_samples(track, 1536);
+                                    writer_ref.write_audio_sample(track, frame)?;
+                                    if let Some(file) = audio_file_ref.as_mut() {
+                                        use std::io::Write;
+                                        file.write_all(frame).map_err(|e| {
+                                            format!("Cannot write the sound track: {e}")
+                                        })?;
+                                    }
+                                }
+                                if split.consumed > 0 {
+                                    audio_pending_ref.drain(..split.consumed);
+                                }
                             }
                         }
-                        if info.sample_rate != *out_rate {
-                            pcm_i16 = aac::resample_pcm_i16(
-                                &pcm_i16,
-                                *out_ch,
-                                info.sample_rate,
-                                *out_rate,
-                            );
-                        }
-                        for encoded in aac_stream.push(&pcm_i16) {
-                            writer.set_audio_frame_samples(track, encoded.samples_per_channel);
-                            writer.write_audio_sample(track, &encoded.data)?;
-                        }
                     }
-                    if split.consumed > 0 {
-                        audio_pending.drain(..split.consumed);
+                }
+                Ok(())
+            });
+
+            let mut prepare_err: Option<String> = None;
+            while let Ok(item) = source_rx.recv() {
+                let progress_bytes;
+                match item {
+                    StreamItem::Error(message) => {
+                        prepare_err = Some(message);
+                        break;
                     }
-                } else {
-                    let split = ac3::split_syncframes(&audio_pending);
-                    for frame in &split.frames {
-                        writer.set_audio_frame_samples(track, 1536);
-                        writer.write_audio_sample(track, frame)?;
-                        if let Some(file) = audio_file.as_mut() {
-                            use std::io::Write;
-                            file.write_all(frame)
-                                .map_err(|e| format!("Cannot write the sound track: {e}"))?;
+                    StreamItem::Video {
+                        y: luma,
+                        cb,
+                        cr,
+                        width: source_width,
+                        height: source_height,
+                        bytes,
+                    } => {
+                        match prepare(
+                            &luma,
+                            &cb,
+                            &cr,
+                            source_width,
+                            source_height,
+                            scaled_width as usize,
+                            scaled_height as usize,
+                            pad,
+                            &topology,
+                            &request.cleanup,
+                            request.resampler,
+                            &mut state,
+                        ) {
+                            Ok(_) => {}
+                            Err(e) => {
+                                prepare_err = Some(e);
+                                break;
+                            }
                         }
+                        let y = std::mem::take(&mut state.out_y);
+                        let u = std::mem::take(&mut state.out_u);
+                        let v = std::mem::take(&mut state.out_v);
+                        let keyframe = frame_index % 48 == 0;
+                        let pts_us = (frame_index * 1_000_000 * u64::from(rate_den))
+                            / u64::from(rate_num.max(1));
+                        if enc_tx
+                            .send(PreparedItem::Video {
+                                y,
+                                u,
+                                v,
+                                pts_us,
+                                keyframe,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        frame_index += 1;
+                        pictures_written += 1;
+                        progress_bytes = bytes;
                     }
-                    if split.consumed > 0 {
-                        audio_pending.drain(..split.consumed);
+                    StreamItem::Audio { data, bytes } => {
+                        if enc_tx.send(PreparedItem::Audio { data }).is_err() {
+                            break;
+                        }
+                        progress_bytes = bytes;
+                    }
+                }
+                if let Err(e) = request.progress(progress_bytes as f32 / total as f32) {
+                    prepare_err = Some(e);
+                    break;
+                }
+            }
+            drop(enc_tx);
+            let enc_result = encoder_handle
+                .join()
+                .map_err(|_| "The H.264 encoder thread stopped unexpectedly".to_string())?;
+            if let Some(err) = prepare_err {
+                return Err(err);
+            }
+            enc_result
+        });
+        pipeline_result?;
+    } else {
+        'source: loop {
+            let item = match source_rx.recv() {
+                Ok(item) => item,
+                Err(_) => break 'source,
+            };
+            let progress_bytes;
+            match item {
+                StreamItem::Error(message) => return Err(message),
+                StreamItem::Video {
+                    y: luma,
+                    cb,
+                    cr,
+                    width: source_width,
+                    height: source_height,
+                    bytes,
+                } => {
+                    let (y, u, v) = prepare(
+                        &luma,
+                        &cb,
+                        &cr,
+                        source_width,
+                        source_height,
+                        scaled_width as usize,
+                        scaled_height as usize,
+                        pad,
+                        &topology,
+                        &request.cleanup,
+                        request.resampler,
+                        &mut state,
+                    )?;
+                    let keyframe = frame_index % 48 == 0;
+                    let pts_us = (frame_index * 1_000_000 * u64::from(rate_den))
+                        / u64::from(rate_num.max(1));
+                    let (sample, _receipt) =
+                        encoder.encode_yuv420p(&topology, y, u, v, pts_us, keyframe);
+                    writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+                    frame_index += 1;
+                    pictures_written += 1;
+                    progress_bytes = bytes;
+                }
+                StreamItem::Audio { data, bytes } => {
+                    let Some(track) = audio_track else {
+                        continue;
+                    };
+                    audio_pending.extend_from_slice(&data);
+                    progress_bytes = bytes;
+                    if let Some((mp2_dec, aac_stream, out_rate, out_ch, pcm_buf)) =
+                        mp2_transcode.as_mut()
+                    {
+                        let split = mp2::split_syncframes(&audio_pending);
+                        for frame in &split.frames {
+                            if let Some(file) = audio_file.as_mut() {
+                                use std::io::Write;
+                                file.write_all(frame)
+                                    .map_err(|e| format!("Cannot write the sound track: {e}"))?;
+                            }
+                            pcm_buf.clear();
+                            let info = mp2_dec.decode_frame(frame, pcm_buf)?;
+                            let in_ch = usize::from(info.channels).max(1);
+                            let mut pcm_i16 =
+                                Vec::with_capacity((pcm_buf.len() / in_ch) * *out_ch);
+                            for sample_frame in pcm_buf.chunks_exact(in_ch) {
+                                if in_ch == *out_ch {
+                                    for &s in sample_frame {
+                                        pcm_i16.push(
+                                            (s.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                                        );
+                                    }
+                                } else if in_ch == 1 && *out_ch == 2 {
+                                    let v = (sample_frame[0].clamp(-1.0, 1.0) * 32767.0).round()
+                                        as i16;
+                                    pcm_i16.push(v);
+                                    pcm_i16.push(v);
+                                } else {
+                                    let avg = sample_frame.iter().copied().sum::<f32>()
+                                        / in_ch as f32;
+                                    pcm_i16.push(
+                                        (avg.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                                    );
+                                }
+                            }
+                            if info.sample_rate != *out_rate {
+                                pcm_i16 = aac::resample_pcm_i16(
+                                    &pcm_i16,
+                                    *out_ch,
+                                    info.sample_rate,
+                                    *out_rate,
+                                );
+                            }
+                            for encoded in aac_stream.push(&pcm_i16) {
+                                writer.set_audio_frame_samples(track, encoded.samples_per_channel);
+                                writer.write_audio_sample(track, &encoded.data)?;
+                            }
+                        }
+                        if split.consumed > 0 {
+                            audio_pending.drain(..split.consumed);
+                        }
+                    } else {
+                        let split = ac3::split_syncframes(&audio_pending);
+                        for frame in &split.frames {
+                            writer.set_audio_frame_samples(track, 1536);
+                            writer.write_audio_sample(track, frame)?;
+                            if let Some(file) = audio_file.as_mut() {
+                                use std::io::Write;
+                                file.write_all(frame)
+                                    .map_err(|e| format!("Cannot write the sound track: {e}"))?;
+                            }
+                        }
+                        if split.consumed > 0 {
+                            audio_pending.drain(..split.consumed);
+                        }
                     }
                 }
             }
+            request.progress(progress_bytes as f32 / total as f32)?;
         }
-
-        request.progress(progress_bytes as f32 / total as f32)?;
-
     }
 
     if producer.join().is_err() {

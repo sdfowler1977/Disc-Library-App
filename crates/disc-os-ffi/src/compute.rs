@@ -57,6 +57,18 @@ pub struct Report {
     pub direct_ml: Result<String, String>,
 }
 
+/// One convolution layer of a full model graph executed on the NPU.
+/// Weights are laid out `[out_c][in_c][3][3]`; `prelu` carries one slope per
+/// output channel when the layer is followed by a parametric ReLU.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelLayer<'a> {
+    pub weights: &'a [f32],
+    pub bias: &'a [f32],
+    pub prelu: Option<&'a [f32]>,
+    pub in_channels: usize,
+    pub out_channels: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub id: String,
@@ -654,6 +666,172 @@ pub fn convolve(
     {
         let _ = npu;
         Err("DirectML convolution requires Windows; use CPU fallback".into())
+    }
+}
+
+/// Return the last QNN HTP execution detail recorded on this thread, if any.
+pub fn last_npu_detail() -> Option<String> {
+    #[cfg(windows)]
+    {
+        NPU_DETAIL.with_borrow(|d| d.clone())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Return the precomputed 65,536-entry IEEE 754 binary16 -> f32 lookup table.
+pub fn f16_to_f32_lut() -> &'static [f32; 65536] {
+    half::from_f16_lut()
+}
+
+/// Execute an entire 3×3 convolution + bias + PReLU model as one NPU graph,
+/// reusing caller-owned FP16 input/output buffers to avoid per-frame large
+/// OS heap allocations across video frames.
+pub fn convolve_model_nhwc_f16_into(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    layers: &[ModelLayer],
+    input_channels: usize,
+    output_channels: usize,
+    model_key: [u64; 2],
+    input_buf: &mut Vec<u16>,
+    output_buf: &mut Vec<u16>,
+) -> Result<(), String> {
+    if layers.is_empty()
+        || width == 0
+        || height == 0
+        || input_channels == 0
+        || output_channels == 0
+        || pixels.len() != width * height * input_channels
+    {
+        return Err("model graph dimensions do not match input".into());
+    }
+    if layers[0].in_channels != input_channels
+        || layers[layers.len() - 1].out_channels != output_channels
+        || layers
+            .windows(2)
+            .any(|pair| pair[0].out_channels != pair[1].in_channels)
+    {
+        return Err("model graph layers do not form one channel chain".into());
+    }
+    if pixels.iter().any(|value| !value.is_finite()) {
+        return Err("model graph input contains non-finite values".into());
+    }
+    #[cfg(windows)]
+    {
+        let device = select_npu_for_dispatch()?;
+        let detail = npu_tiles::convolve_model_nhwc_f16_into(
+            pixels,
+            width,
+            height,
+            layers,
+            input_channels,
+            output_channels,
+            model_key,
+            input_buf,
+            output_buf,
+        )?;
+        NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            pixels,
+            width,
+            height,
+            layers,
+            input_channels,
+            output_channels,
+            model_key,
+            input_buf,
+            output_buf,
+        );
+        Err("no supported model graph NPU execution path".into())
+    }
+}
+
+/// Execute an entire 3×3 convolution + bias + PReLU model as one NPU graph,
+/// returning the raw NHWC binary16 output directly so callers can fuse
+/// PixelShuffle/unpack in one parallel pass without an intermediate CHW buffer.
+pub fn convolve_model_nhwc_f16(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    layers: &[ModelLayer],
+    input_channels: usize,
+    output_channels: usize,
+    model_key: [u64; 2],
+) -> Result<Vec<u16>, String> {
+    let mut input_buf = Vec::new();
+    let mut output_buf = Vec::new();
+    convolve_model_nhwc_f16_into(
+        pixels,
+        width,
+        height,
+        layers,
+        input_channels,
+        output_channels,
+        model_key,
+        &mut input_buf,
+        &mut output_buf,
+    )?;
+    Ok(output_buf)
+}
+
+/// Execute an entire 3×3 convolution + bias + PReLU model as one NPU graph.
+/// The input and output are signed planar CHW float slices; intermediate
+/// activations stay in the device graph instead of crossing the CPU boundary
+/// after every layer.
+pub fn convolve_model(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    layers: &[ModelLayer],
+    input_channels: usize,
+    output_channels: usize,
+    model_key: [u64; 2],
+) -> Result<Vec<f32>, String> {
+    if layers.is_empty()
+        || width == 0
+        || height == 0
+        || input_channels == 0
+        || output_channels == 0
+        || pixels.len() != width * height * input_channels
+    {
+        return Err("model graph dimensions do not match input".into());
+    }
+    if layers[0].in_channels != input_channels
+        || layers[layers.len() - 1].out_channels != output_channels
+        || layers.windows(2).any(|pair| pair[0].out_channels != pair[1].in_channels)
+    {
+        return Err("model graph layers do not form one channel chain".into());
+    }
+    if pixels.iter().any(|value| !value.is_finite()) {
+        return Err("model graph input contains non-finite values".into());
+    }
+    #[cfg(windows)]
+    {
+        let device = select_npu_for_dispatch()?;
+        let (values, detail) = npu_tiles::convolve_model(
+            pixels,
+            width,
+            height,
+            layers,
+            input_channels,
+            output_channels,
+            model_key,
+        )?;
+        NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
+        Ok(values)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pixels, width, height, layers, input_channels, output_channels, model_key);
+        Err("no supported model graph NPU execution path".into())
     }
 }
 

@@ -100,7 +100,7 @@ pub struct ModelReceipt {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ModelBackend { Cpu, Gpu, Npu, Dsp }
 impl ModelBackend {
-    fn selected() -> Self {
+    pub(crate) fn selected() -> Self {
         if !crate::accelerator::hardware_selected() { return Self::Cpu; }
         match crate::accelerator::status()["selected"].as_str() {
             Some("gpu") => Self::Gpu, Some("npu") => Self::Npu,
@@ -374,6 +374,39 @@ pub struct SrModel {
     /// The widest layer of the model: the number of channels the working set
     /// of one tile is sized from.
     channels: usize,
+    /// Deterministic 128-bit fingerprint of all layer shapes, weights, biases,
+    /// and PReLU slopes so fused NPU graphs cache safely per model.
+    model_key: [u64; 2],
+}
+
+fn compute_model_key(scale: usize, layers: &[ConvLayer]) -> [u64; 2] {
+    let mut h0: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h1: u64 = 0xaf63_dc4c_8601_ec8c;
+    let mix = |h0: &mut u64, h1: &mut u64, v: u64| {
+        *h0 = (*h0 ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        *h1 = (*h1 ^ v.rotate_left(29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    };
+    mix(&mut h0, &mut h1, scale as u64);
+    mix(&mut h0, &mut h1, layers.len() as u64);
+    for layer in layers {
+        mix(&mut h0, &mut h1, layer.in_c as u64);
+        mix(&mut h0, &mut h1, layer.out_c as u64);
+        for &w in &layer.weights {
+            mix(&mut h0, &mut h1, u64::from(w.to_bits()));
+        }
+        for &b in &layer.bias {
+            mix(&mut h0, &mut h1, u64::from(b.to_bits()));
+        }
+        if let Some(prelu) = &layer.prelu {
+            mix(&mut h0, &mut h1, prelu.len() as u64);
+            for &a in prelu {
+                mix(&mut h0, &mut h1, u64::from(a.to_bits()));
+            }
+        } else {
+            mix(&mut h0, &mut h1, 0xffff_ffff);
+        }
+    }
+    [h0, h1]
 }
 
 impl SrModel {
@@ -438,12 +471,14 @@ impl SrModel {
             return Err(format!("Invalid pixel shuffle factor {sq}"));
         }
         let channels = layers.iter().map(|l| l.out_c.max(l.in_c)).max().unwrap_or(1);
+        let model_key = compute_model_key(scale, &layers);
         Ok(Self {
             layers,
             scale,
             _in_channels: in_channels,
             out_channels,
             channels,
+            model_key,
         })
     }
 
@@ -538,6 +573,207 @@ impl SrModel {
                 w * h * 3
             ));
         }
+        let s = self.scale;
+        let sh = h * s;
+        let sw = w * s;
+        let options = crate::accelerator::options();
+        // When running a fused NPU model graph on SD/DVD frames (up to 768x680),
+        // running the whole frame as one graph avoids 36%+ halo recomputation,
+        // eliminates tile-boundary seams, compiles only one HTP graph, and reuses
+        // thread-local frame scratch buffers with zero per-frame VirtualAlloc overhead.
+        if selected == ModelBackend::Npu
+            && w.saturating_mul(h) <= 524_288
+            && !self.layers.is_empty()
+            && self.layers.last().map(|l| l.out_c) == Some(self.out_channels * s * s)
+        {
+            let device_used = std::sync::atomic::AtomicUsize::new(0);
+            let cpu_used = std::sync::atomic::AtomicUsize::new(0);
+            let device_errors = std::sync::Mutex::new(Vec::new());
+            let scope = disc_os_ffi::compute::npu_session_scope();
+            disc_os_ffi::compute::JOB_DEVICE.set(pinned.clone());
+
+            let out_rgb = SR_SCRATCH.with_borrow_mut(|scratch| -> R<Vec<u8>> {
+                ensure_f32_len(&mut scratch.in_chw, 3 * h * w);
+                let hw = h * w;
+                for y in 0..h {
+                    for ix in 0..w {
+                        let base = (y * w + ix) * 3;
+                        let px = y * w + ix;
+                        scratch.in_chw[px] = rgb[base] as f32 / 255.0;
+                        scratch.in_chw[hw + px] = rgb[base + 1] as f32 / 255.0;
+                        scratch.in_chw[2 * hw + px] = rgb[base + 2] as f32 / 255.0;
+                    }
+                }
+                let last_out = self.layers.last().unwrap().out_c;
+                let model_layers: Vec<disc_os_ffi::compute::ModelLayer<'_>> = self
+                    .layers
+                    .iter()
+                    .map(|layer| disc_os_ffi::compute::ModelLayer {
+                        weights: &layer.weights,
+                        bias: &layer.bias,
+                        prelu: layer.prelu.as_deref(),
+                        in_channels: layer.in_c,
+                        out_channels: layer.out_c,
+                    })
+                    .collect();
+                let fused_ok = disc_os_ffi::compute::convolve_model_nhwc_f16_into(
+                    &scratch.in_chw,
+                    w,
+                    h,
+                    &model_layers,
+                    self._in_channels,
+                    last_out,
+                    self.model_key,
+                    &mut scratch.npu_in_f16,
+                    &mut scratch.npu_out_f16,
+                )
+                .is_ok();
+                if fused_ok {
+                    device_used.fetch_add(self.layers.len(), std::sync::atomic::Ordering::Relaxed);
+                    ensure_f32_len(&mut scratch.shuffle_out, self.out_channels * sh * sw);
+                    let lut = disc_os_ffi::compute::f16_to_f32_lut();
+                    let s2 = s * s;
+                    let out_c = self.out_channels;
+                    let in_ref = scratch.in_chw.as_slice();
+                    let nhwc_ref = scratch.npu_out_f16.as_slice();
+                    let out_ptr =
+                        crate::media_pipeline::compute::SyncPtr(scratch.shuffle_out.as_mut_ptr());
+                    let run_rows = |y0: usize, y1: usize| {
+                        for y in y0..y1 {
+                            let row_in = y * w;
+                            for x in 0..w {
+                                let px = row_in + x;
+                                let base = px * last_out;
+                                for oc in 0..out_c {
+                                    let skip = in_ref[oc * hw + px];
+                                    let oc_off = oc * sh * sw;
+                                    let c_base = base + oc * s2;
+                                    for ry in 0..s {
+                                        let dst_row = oc_off + (y * s + ry) * sw + x * s;
+                                        let r_base = c_base + ry * s;
+                                        for rx in 0..s {
+                                            let v = lut[usize::from(nhwc_ref[r_base + rx])] + skip;
+                                            // SAFETY: row bands [y0*s..y1*s) are disjoint across tasks.
+                                            unsafe {
+                                                *out_ptr.offset(dst_row + rx) = v;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if h >= 32 {
+                        let band = 16usize;
+                        let bands = h.div_ceil(band);
+                        crate::media_pipeline::compute::parallel_for(bands, |b| {
+                            let y0 = b * band;
+                            let y1 = (y0 + band).min(h);
+                            run_rows(y0, y1);
+                        });
+                    } else {
+                        run_rows(0, h);
+                    }
+                } else {
+                    scratch.shuffle_out = self.forward_chw(
+                        &scratch.in_chw,
+                        h,
+                        w,
+                        execution,
+                        selected,
+                        &device_used,
+                        &cpu_used,
+                        &device_errors,
+                    );
+                }
+
+                let resized_slice: &[f32] = if sw == ow && sh == oh {
+                    &scratch.shuffle_out
+                } else {
+                    bicubic_resize_chw_into(
+                        &scratch.shuffle_out,
+                        3,
+                        sh,
+                        sw,
+                        oh,
+                        ow,
+                        &mut scratch.resize_tmp,
+                        &mut scratch.resize_dst,
+                    );
+                    &scratch.resize_dst
+                };
+
+                let mut out_rgb = vec![0u8; ow * oh * 3];
+                if oh >= 32 {
+                    let band = 16usize;
+                    let bands = oh.div_ceil(band);
+                    let out_ptr = crate::media_pipeline::compute::SyncPtr(out_rgb.as_mut_ptr());
+                    crate::media_pipeline::compute::parallel_for(bands, |b| {
+                        let y0 = b * band;
+                        let y1 = (y0 + band).min(oh);
+                        for y in y0..y1 {
+                            for ix in 0..ow {
+                                let base = (y * ow + ix) * 3;
+                                for ch in 0..3 {
+                                    let v =
+                                        (resized_slice[ch * oh * ow + y * ow + ix] * 255.0).round();
+                                    // SAFETY: row bands [y0..y1) are disjoint across tasks.
+                                    unsafe {
+                                        *out_ptr.offset(base + ch) = v.clamp(0.0, 255.0) as u8;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    for y in 0..oh {
+                        for ix in 0..ow {
+                            let base = (y * ow + ix) * 3;
+                            for ch in 0..3 {
+                                let v = (resized_slice[ch * oh * ow + y * ow + ix] * 255.0).round();
+                                out_rgb[base + ch] = v.clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                }
+                Ok(out_rgb)
+            })?;
+
+            scope
+                .close()
+                .map_err(|e| format!("NPU session close failed: {e}"))?;
+            let device_dispatches = device_used.load(std::sync::atomic::Ordering::Relaxed);
+            if pinned.is_some() {
+                let errors = device_errors
+                    .lock()
+                    .map_err(|_| "model error receipt lock poisoned")?;
+                if let Some(error) = errors.first() {
+                    return Err(format!("selected model device failed convolution: {error}"));
+                }
+            }
+            return Ok((
+                out_rgb,
+                ModelReceipt {
+                    backend: if device_dispatches == 0 {
+                        ModelBackend::Cpu
+                    } else {
+                        selected
+                    },
+                    device_dispatches,
+                    cpu_precision: execution,
+                    device_precision: if device_dispatches == 0 {
+                        None
+                    } else {
+                        Some("FP16")
+                    },
+                    cpu_dispatches: cpu_used.load(std::sync::atomic::Ordering::Relaxed),
+                    errors: device_errors
+                        .into_inner()
+                        .map_err(|_| "model error receipt lock poisoned")?,
+                },
+            ));
+        }
+
         let mut x = vec![0.0f32; 3 * h * w];
         for y in 0..h {
             for ix in 0..w {
@@ -547,11 +783,7 @@ impl SrModel {
                 x[2 * h * w + y * w + ix] = rgb[base + 2] as f32 / 255.0;
             }
         }
-        let s = self.scale;
-        let sh = h * s;
-        let sw = w * s;
         let mut y_out = vec![0.0f32; 3 * sh * sw];
-        let options = crate::accelerator::options();
         let tile = options.tile.max(1).min(w.max(h).max(1));
         let pad = options.halo.max(self.layers.len()).min(w.max(h));
 
@@ -578,64 +810,76 @@ impl SrModel {
         let device_used = std::sync::atomic::AtomicUsize::new(0);
         let cpu_used = std::sync::atomic::AtomicUsize::new(0);
         let device_errors = std::sync::Mutex::new(Vec::new());
-        let results: R<Vec<(usize, usize, usize, usize, Vec<f32>)>> = std::thread::scope(|scope| {
-            let chunk_size = (tiles.len() + max_workers - 1) / max_workers.max(1);
-            let mut handles = Vec::new();
-            for chunk in tiles.chunks(chunk_size.max(1)) {
-                let x_ref = &x;
-                let device_used = &device_used;
-                let cpu_used = &cpu_used;
-                let device_errors = &device_errors;
-                let device = pinned.clone();
-                handles.push(scope.spawn(move || {
-                    disc_os_ffi::compute::JOB_DEVICE.set(device);
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for &(j, i) in chunk {
-                        let a = j.saturating_sub(pad);
-                        let b = i.saturating_sub(pad);
-                        let c = (j + tile).min(h);
-                        let d = (i + tile).min(w);
-                        let c_pad = (c + pad).min(h);
-                        let d_pad = (d + pad).min(w);
-                        let th = c_pad - a;
-                        let tw = d_pad - b;
-                        let mut patch = vec![0.0f32; 3 * th * tw];
-                        for ch in 0..3 {
-                            for py in 0..th {
-                                let src_row = ch * h * w + (a + py) * w + b;
-                                let dst_row = ch * th * tw + py * tw;
-                                patch[dst_row..dst_row + tw]
-                                    .copy_from_slice(&x_ref[src_row..src_row + tw]);
-                            }
-                        }
-                        let out_patch = self.forward_chw(&patch, th, tw, execution, selected, device_used, cpu_used, device_errors);
-                        // Crop valid region
-                        let crop_h = (c - j) * s;
-                        let crop_w = (d - i) * s;
-                        let oy0 = (j - a) * s;
-                        let ox0 = (i - b) * s;
-                        let p_sw = tw * s;
-                        let p_sh = th * s;
-                        let mut cropped = vec![0.0f32; 3 * crop_h * crop_w];
-                        for ch in 0..3 {
-                            for py in 0..crop_h {
-                                let src_row = ch * p_sh * p_sw + (oy0 + py) * p_sw + ox0;
-                                let dst_row = ch * crop_h * crop_w + py * crop_w;
-                                cropped[dst_row..dst_row + crop_w]
-                                    .copy_from_slice(&out_patch[src_row..src_row + crop_w]);
-                            }
-                        }
-                        local.push((j * s, i * s, crop_h, crop_w, cropped));
+        let process_tiles = |chunk: &[(usize, usize)], device: Option<String>| {
+            disc_os_ffi::compute::JOB_DEVICE.set(device);
+            let mut local = Vec::with_capacity(chunk.len());
+            for &(j, i) in chunk {
+                let a = j.saturating_sub(pad);
+                let b = i.saturating_sub(pad);
+                let c = (j + tile).min(h);
+                let d = (i + tile).min(w);
+                let c_pad = (c + pad).min(h);
+                let d_pad = (d + pad).min(w);
+                let th = c_pad - a;
+                let tw = d_pad - b;
+                let mut patch = vec![0.0f32; 3 * th * tw];
+                for ch in 0..3 {
+                    for py in 0..th {
+                        let src_row = ch * h * w + (a + py) * w + b;
+                        let dst_row = ch * th * tw + py * tw;
+                        patch[dst_row..dst_row + tw]
+                            .copy_from_slice(&x[src_row..src_row + tw]);
                     }
-                    local
-                }));
+                }
+                let out_patch = self.forward_chw(&patch, th, tw, execution, selected, &device_used, &cpu_used, &device_errors);
+                // Crop valid region
+                let crop_h = (c - j) * s;
+                let crop_w = (d - i) * s;
+                let oy0 = (j - a) * s;
+                let ox0 = (i - b) * s;
+                let p_sw = tw * s;
+                let p_sh = th * s;
+                let mut cropped = vec![0.0f32; 3 * crop_h * crop_w];
+                for ch in 0..3 {
+                    for py in 0..crop_h {
+                        let src_row = ch * p_sh * p_sw + (oy0 + py) * p_sw + ox0;
+                        let dst_row = ch * crop_h * crop_w + py * crop_w;
+                        cropped[dst_row..dst_row + crop_w]
+                            .copy_from_slice(&out_patch[src_row..src_row + crop_w]);
+                    }
+                }
+                local.push((j * s, i * s, crop_h, crop_w, cropped));
             }
-            handles
-                .into_iter()
-                .map(|h| h.join().map_err(|_| "model upscale worker panicked".to_owned()))
-                .collect::<R<Vec<_>>>()
-                .map(|parts| parts.into_iter().flatten().collect())
-        });
+            local
+        };
+        let results: R<Vec<(usize, usize, usize, usize, Vec<f32>)>> =
+            if selected == ModelBackend::Npu {
+                // The HTP provider serves one thread-local session and compiles a
+                // graph per layer. Running the whole model on the calling thread
+                // inside one session scope keeps those compiled layer graphs alive
+                // across tiles and, when the engine holds its scope, across frames.
+                let scope = disc_os_ffi::compute::npu_session_scope();
+                let local = process_tiles(&tiles, pinned.clone());
+                scope
+                    .close()
+                    .map_err(|e| format!("NPU session close failed: {e}"))?;
+                Ok(local)
+            } else {
+                std::thread::scope(|scope| {
+                    let chunk_size = (tiles.len() + max_workers - 1) / max_workers.max(1);
+                    let mut handles = Vec::new();
+                    for chunk in tiles.chunks(chunk_size.max(1)) {
+                        let process_tiles = &process_tiles;
+                        let device = pinned.clone();
+                        handles.push(scope.spawn(move || process_tiles(chunk, device)));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().map_err(|_| "model upscale worker panicked".to_owned()))
+                        .collect::<R<Vec<_>>>()
+                        .map(|parts| parts.into_iter().flatten().collect())
+                })
+            };
 
         for (y0, x0, ch_h, ch_w, patch) in results? {
             for ch in 0..3 {
@@ -654,12 +898,35 @@ impl SrModel {
         };
 
         let mut out_rgb = vec![0u8; ow * oh * 3];
-        for y in 0..oh {
-            for ix in 0..ow {
-                let base = (y * ow + ix) * 3;
-                for ch in 0..3 {
-                    let v = (resized[ch * oh * ow + y * ow + ix] * 255.0).round();
-                    out_rgb[base + ch] = v.clamp(0.0, 255.0) as u8;
+        if oh >= 32 {
+            let band = 16usize;
+            let bands = oh.div_ceil(band);
+            let out_ptr = crate::media_pipeline::compute::SyncPtr(out_rgb.as_mut_ptr());
+            let resized_ref = &resized;
+            crate::media_pipeline::compute::parallel_for(bands, |b| {
+                let y0 = b * band;
+                let y1 = (y0 + band).min(oh);
+                for y in y0..y1 {
+                    for ix in 0..ow {
+                        let base = (y * ow + ix) * 3;
+                        for ch in 0..3 {
+                            let v = (resized_ref[ch * oh * ow + y * ow + ix] * 255.0).round();
+                            // SAFETY: row bands [y0..y1) are disjoint across tasks.
+                            unsafe {
+                                *out_ptr.offset(base + ch) = v.clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                }
+            });
+        } else {
+            for y in 0..oh {
+                for ix in 0..ow {
+                    let base = (y * ow + ix) * 3;
+                    for ch in 0..3 {
+                        let v = (resized[ch * oh * ow + y * ow + ix] * 255.0).round();
+                        out_rgb[base + ch] = v.clamp(0.0, 255.0) as u8;
+                    }
                 }
             }
         }
@@ -698,6 +965,82 @@ impl SrModel {
     }
 
     fn forward_chw(&self, input: &[f32], h: usize, w: usize, execution: Execution, selected: ModelBackend, device_used: &std::sync::atomic::AtomicUsize, cpu_used: &std::sync::atomic::AtomicUsize, device_errors: &std::sync::Mutex<Vec<String>>) -> Vec<f32> {
+        let s = self.scale;
+        let out_c = self.out_channels;
+        let sh = h * s;
+        let sw = w * s;
+        let last_out = self.layers.last().map(|l| l.out_c).unwrap_or(self.out_channels);
+
+        if selected == ModelBackend::Npu && !self.layers.is_empty() && last_out == out_c * s * s {
+            let model_layers: Vec<disc_os_ffi::compute::ModelLayer<'_>> = self
+                .layers
+                .iter()
+                .map(|layer| disc_os_ffi::compute::ModelLayer {
+                    weights: &layer.weights,
+                    bias: &layer.bias,
+                    prelu: layer.prelu.as_deref(),
+                    in_channels: layer.in_c,
+                    out_channels: layer.out_c,
+                })
+                .collect();
+            if let Ok(nhwc_f16) = disc_os_ffi::compute::convolve_model_nhwc_f16(
+                input,
+                w,
+                h,
+                &model_layers,
+                self._in_channels,
+                last_out,
+                self.model_key,
+            ) {
+                device_used.fetch_add(self.layers.len(), std::sync::atomic::Ordering::Relaxed);
+                // Fused NHWC FP16 LUT unpack + PixelShuffle(scale) + nearest-neighbor residual skip.
+                // Each pixel's 48 channels sit contiguously in L1 cache and write directly into
+                // the upscaled CHW planes with zero intermediate 66 MB CHW float buffer.
+                let lut = disc_os_ffi::compute::f16_to_f32_lut();
+                let mut out = vec![0.0f32; out_c * sh * sw];
+                let hw = h * w;
+                let s2 = s * s;
+                let out_ptr = crate::media_pipeline::compute::SyncPtr(out.as_mut_ptr());
+                let run_rows = |y0: usize, y1: usize| {
+                    for y in y0..y1 {
+                        let row_in = y * w;
+                        for x in 0..w {
+                            let px = row_in + x;
+                            let base = px * last_out;
+                            for oc in 0..out_c {
+                                let skip = input[oc * hw + px];
+                                let oc_off = oc * sh * sw;
+                                let c_base = base + oc * s2;
+                                for ry in 0..s {
+                                    let dst_row = oc_off + (y * s + ry) * sw + x * s;
+                                    let r_base = c_base + ry * s;
+                                    for rx in 0..s {
+                                        let v = lut[usize::from(nhwc_f16[r_base + rx])] + skip;
+                                        // SAFETY: row bands [y0*s..y1*s) are disjoint across tasks.
+                                        unsafe {
+                                            *out_ptr.offset(dst_row + rx) = v;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                if h >= 32 {
+                    let band = 16usize;
+                    let bands = h.div_ceil(band);
+                    crate::media_pipeline::compute::parallel_for(bands, |b| {
+                        let y0 = b * band;
+                        let y1 = (y0 + band).min(h);
+                        run_rows(y0, y1);
+                    });
+                } else {
+                    run_rows(0, h);
+                }
+                return out;
+            }
+        }
+
         let mut cur = input.to_vec();
         for layer in &self.layers {
             let cpu = || match execution {
@@ -728,23 +1071,52 @@ impl SrModel {
             };
         }
         // PixelShuffle(scale) + nearest-neighbor residual skip from input
-        let s = self.scale;
-        let out_c = self.out_channels;
-        let sh = h * s;
-        let sw = w * s;
         let mut out = vec![0.0f32; out_c * sh * sw];
-        for oc in 0..out_c {
-            for ry in 0..s {
-                for rx in 0..s {
-                    let ic = oc * s * s + ry * s + rx;
-                    let ic_plane = &cur[ic * h * w..(ic + 1) * h * w];
+        if h >= 32 {
+            let band = 16usize;
+            let bands = h.div_ceil(band);
+            let out_ptr = crate::media_pipeline::compute::SyncPtr(out.as_mut_ptr());
+            let cur_ref = &cur;
+            crate::media_pipeline::compute::parallel_for(bands, |b| {
+                let y0 = b * band;
+                let y1 = (y0 + band).min(h);
+                for oc in 0..out_c {
                     let in_plane = &input[oc * h * w..(oc + 1) * h * w];
-                    for y in 0..h {
-                        let oy = y * s + ry;
-                        for x in 0..w {
-                            let ox = x * s + rx;
-                            out[oc * sh * sw + oy * sw + ox] =
-                                ic_plane[y * w + x] + in_plane[y * w + x];
+                    for ry in 0..s {
+                        for rx in 0..s {
+                            let ic = oc * s * s + ry * s + rx;
+                            let ic_plane = &cur_ref[ic * h * w..(ic + 1) * h * w];
+                            for y in y0..y1 {
+                                let oy = y * s + ry;
+                                let row_off = oc * sh * sw + oy * sw;
+                                let in_row = y * w;
+                                for x in 0..w {
+                                    let ox = x * s + rx;
+                                    // SAFETY: row ranges [y0*s..y1*s) are disjoint across tasks.
+                                    unsafe {
+                                        *out_ptr.offset(row_off + ox) =
+                                            ic_plane[in_row + x] + in_plane[in_row + x];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        } else {
+            for oc in 0..out_c {
+                for ry in 0..s {
+                    for rx in 0..s {
+                        let ic = oc * s * s + ry * s + rx;
+                        let ic_plane = &cur[ic * h * w..(ic + 1) * h * w];
+                        let in_plane = &input[oc * h * w..(oc + 1) * h * w];
+                        for y in 0..h {
+                            let oy = y * s + ry;
+                            for x in 0..w {
+                                let ox = x * s + rx;
+                                out[oc * sh * sw + oy * sw + ox] =
+                                    ic_plane[y * w + x] + in_plane[y * w + x];
+                            }
                         }
                     }
                 }
@@ -1140,6 +1512,165 @@ pub(crate) fn bicubic_tile_chw(plane: &[f32], sw: usize, sh: usize, scale: usize
     dst
 }
 
+#[derive(Default)]
+struct SrFrameScratch {
+    in_chw: Vec<f32>,
+    npu_in_f16: Vec<u16>,
+    npu_out_f16: Vec<u16>,
+    shuffle_out: Vec<f32>,
+    resize_tmp: Vec<f32>,
+    resize_dst: Vec<f32>,
+}
+
+thread_local! {
+    static SR_SCRATCH: std::cell::RefCell<SrFrameScratch> =
+        std::cell::RefCell::new(SrFrameScratch::default());
+}
+
+fn ensure_f32_len(buf: &mut Vec<f32>, len: usize) {
+    if buf.len() != len {
+        buf.resize(len, 0.0);
+    }
+}
+
+fn bicubic_resize_chw_into(
+    src: &[f32],
+    channels: usize,
+    sh: usize,
+    sw: usize,
+    dh: usize,
+    dw: usize,
+    tmp: &mut Vec<f32>,
+    dst: &mut Vec<f32>,
+) {
+    ensure_f32_len(dst, channels * dh * dw);
+    if channels == 0 || sh == 0 || sw == 0 || dh == 0 || dw == 0 {
+        dst.fill(0.0);
+        return;
+    }
+    let sx_ratio = sw as f32 / dw as f32;
+    let sy_ratio = sh as f32 / dh as f32;
+    let build_taps = |src_len: usize, dst_len: usize, ratio: f32| -> Vec<([usize; 4], [f32; 4])> {
+        let max_idx = src_len as isize - 1;
+        let mut taps = Vec::with_capacity(dst_len);
+        for d in 0..dst_len {
+            let g = (d as f32 + 0.5) * ratio - 0.5;
+            let i = g.floor() as isize;
+            let mut idx = [0usize; 4];
+            let mut wt = [0.0f32; 4];
+            let mut wsum = 0.0f32;
+            for (slot, k) in (-1..=2).enumerate() {
+                idx[slot] = (i + k).clamp(0, max_idx) as usize;
+                let w = cubic_weight(g - (i + k) as f32);
+                wt[slot] = w;
+                wsum += w;
+            }
+            if wsum != 0.0 {
+                let inv = 1.0 / wsum;
+                for w in &mut wt {
+                    *w *= inv;
+                }
+            }
+            taps.push((idx, wt));
+        }
+        taps
+    };
+    let x_taps = build_taps(sw, dw, sx_ratio);
+    let y_taps = build_taps(sh, dh, sy_ratio);
+
+    ensure_f32_len(tmp, channels * sh * dw);
+    if sh >= 32 {
+        let band = 16usize;
+        let bands = sh.div_ceil(band);
+        let tmp_ptr = crate::media_pipeline::compute::SyncPtr(tmp.as_mut_ptr());
+        crate::media_pipeline::compute::parallel_for(bands, |b| {
+            let y0 = b * band;
+            let y1 = (y0 + band).min(sh);
+            for ch in 0..channels {
+                let s_plane = &src[ch * sh * sw..(ch + 1) * sh * sw];
+                let t_base = ch * sh * dw;
+                for y in y0..y1 {
+                    let s_row = &s_plane[y * sw..(y + 1) * sw];
+                    let t_row = t_base + y * dw;
+                    for (x, &(idx, wt)) in x_taps.iter().enumerate() {
+                        let sum = s_row[idx[0]] * wt[0]
+                            + s_row[idx[1]] * wt[1]
+                            + s_row[idx[2]] * wt[2]
+                            + s_row[idx[3]] * wt[3];
+                        // SAFETY: row bands [y0..y1) are disjoint across tasks.
+                        unsafe {
+                            *tmp_ptr.offset(t_row + x) = sum;
+                        }
+                    }
+                }
+            }
+        });
+    } else {
+        for ch in 0..channels {
+            let s_plane = &src[ch * sh * sw..(ch + 1) * sh * sw];
+            let t_plane = &mut tmp[ch * sh * dw..(ch + 1) * sh * dw];
+            for y in 0..sh {
+                let s_row = &s_plane[y * sw..(y + 1) * sw];
+                let t_row = &mut t_plane[y * dw..(y + 1) * dw];
+                for (x, &(idx, wt)) in x_taps.iter().enumerate() {
+                    t_row[x] = s_row[idx[0]] * wt[0]
+                        + s_row[idx[1]] * wt[1]
+                        + s_row[idx[2]] * wt[2]
+                        + s_row[idx[3]] * wt[3];
+                }
+            }
+        }
+    }
+
+    if dh >= 32 {
+        let band = 16usize;
+        let bands = dh.div_ceil(band);
+        let dst_ptr = crate::media_pipeline::compute::SyncPtr(dst.as_mut_ptr());
+        let tmp_ref = tmp.as_slice();
+        crate::media_pipeline::compute::parallel_for(bands, |b| {
+            let y0 = b * band;
+            let y1 = (y0 + band).min(dh);
+            for ch in 0..channels {
+                let t_plane = &tmp_ref[ch * sh * dw..(ch + 1) * sh * dw];
+                let d_base = ch * dh * dw;
+                for y in y0..y1 {
+                    let (idx, wt) = y_taps[y];
+                    let r0 = &t_plane[idx[0] * dw..(idx[0] + 1) * dw];
+                    let r1 = &t_plane[idx[1] * dw..(idx[1] + 1) * dw];
+                    let r2 = &t_plane[idx[2] * dw..(idx[2] + 1) * dw];
+                    let r3 = &t_plane[idx[3] * dw..(idx[3] + 1) * dw];
+                    let d_row = d_base + y * dw;
+                    let (w0, w1, w2, w3) = (wt[0], wt[1], wt[2], wt[3]);
+                    for x in 0..dw {
+                        let sum = r0[x] * w0 + r1[x] * w1 + r2[x] * w2 + r3[x] * w3;
+                        // SAFETY: row bands [y0..y1) are disjoint across tasks.
+                        unsafe {
+                            *dst_ptr.offset(d_row + x) = sum;
+                        }
+                    }
+                }
+            }
+        });
+    } else {
+        for ch in 0..channels {
+            let t_plane = &tmp[ch * sh * dw..(ch + 1) * sh * dw];
+            let d_plane = &mut dst[ch * dh * dw..(ch + 1) * dh * dw];
+            for y in 0..dh {
+                let (idx, wt) = y_taps[y];
+                let r0 = &t_plane[idx[0] * dw..(idx[0] + 1) * dw];
+                let r1 = &t_plane[idx[1] * dw..(idx[1] + 1) * dw];
+                let r2 = &t_plane[idx[2] * dw..(idx[2] + 1) * dw];
+                let r3 = &t_plane[idx[3] * dw..(idx[3] + 1) * dw];
+                let d_row = &mut d_plane[y * dw..(y + 1) * dw];
+                let (w0, w1, w2, w3) = (wt[0], wt[1], wt[2], wt[3]);
+                for x in 0..dw {
+                    d_row[x] = r0[x] * w0 + r1[x] * w1 + r2[x] * w2 + r3[x] * w3;
+                }
+            }
+        }
+    }
+}
+
 pub fn bicubic_resize_chw(
     src: &[f32],
     channels: usize,
@@ -1148,48 +1679,9 @@ pub fn bicubic_resize_chw(
     dh: usize,
     dw: usize,
 ) -> Vec<f32> {
-    let mut tmp = vec![0.0f32; channels * sh * dw];
-    let sx_ratio = sw as f32 / dw as f32;
-    let sy_ratio = sh as f32 / dh as f32;
-    for ch in 0..channels {
-        let s_plane = &src[ch * sh * sw..(ch + 1) * sh * sw];
-        let t_plane = &mut tmp[ch * sh * dw..(ch + 1) * sh * dw];
-        for y in 0..sh {
-            for x in 0..dw {
-                let gx = (x as f32 + 0.5) * sx_ratio - 0.5;
-                let ix = gx.floor() as isize;
-                let mut sum = 0.0f32;
-                let mut wsum = 0.0f32;
-                for k in -1..=2 {
-                    let px = (ix + k).clamp(0, sw as isize - 1) as usize;
-                    let wt = cubic_weight(gx - (ix + k) as f32);
-                    sum += s_plane[y * sw + px] * wt;
-                    wsum += wt;
-                }
-                t_plane[y * dw + x] = if wsum != 0.0 { sum / wsum } else { sum };
-            }
-        }
-    }
-    let mut dst = vec![0.0f32; channels * dh * dw];
-    for ch in 0..channels {
-        let t_plane = &tmp[ch * sh * dw..(ch + 1) * sh * dw];
-        let d_plane = &mut dst[ch * dh * dw..(ch + 1) * dh * dw];
-        for y in 0..dh {
-            let gy = (y as f32 + 0.5) * sy_ratio - 0.5;
-            let iy = gy.floor() as isize;
-            for x in 0..dw {
-                let mut sum = 0.0f32;
-                let mut wsum = 0.0f32;
-                for k in -1..=2 {
-                    let py = (iy + k).clamp(0, sh as isize - 1) as usize;
-                    let wt = cubic_weight(gy - (iy + k) as f32);
-                    sum += t_plane[py * dw + x] * wt;
-                    wsum += wt;
-                }
-                d_plane[y * dw + x] = if wsum != 0.0 { sum / wsum } else { sum };
-            }
-        }
-    }
+    let mut tmp = Vec::new();
+    let mut dst = Vec::new();
+    bicubic_resize_chw_into(src, channels, sh, sw, dh, dw, &mut tmp, &mut dst);
     dst
 }
 
@@ -1251,26 +1743,63 @@ impl TemporalAccumulator {
         let current = low_band(frame, w, h);
         let weights = motion_weights(&current, &self.band, w, h, self.strength);
         let blocks_x = w.div_ceil(MOTION_BLOCK);
+        let blocks_y = h.div_ceil(MOTION_BLOCK);
         let mut out = vec![0u8; frame.len()];
         let mut carried = vec![0u8; frame.len()];
-        for by in 0..h.div_ceil(MOTION_BLOCK) {
-            for bx in 0..blocks_x {
-                let alpha = weights[by * blocks_x + bx];
+        let plane = w * h;
+        if blocks_y >= 4 {
+            let out_ptr = crate::media_pipeline::compute::SyncPtr(out.as_mut_ptr());
+            let carried_ptr = crate::media_pipeline::compute::SyncPtr(carried.as_mut_ptr());
+            let band_ref = &self.band;
+            crate::media_pipeline::compute::parallel_for(blocks_y, |by| {
                 let y0 = by * MOTION_BLOCK;
                 let y1 = (y0 + MOTION_BLOCK).min(h);
-                let x0 = bx * MOTION_BLOCK;
-                let x1 = (x0 + MOTION_BLOCK).min(w);
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let p = y * w + x;
-                        for ch in 0..3 {
-                            let index = ch * w * h + p;
-                            let now = current[index] as f32;
-                            let before = self.band[index] as f32;
-                            let level = (now + alpha * (before - now)).round().clamp(0.0, 255.0);
-                            carried[index] = level as u8;
-                            let value = frame[p * 3 + ch] as f32 + (level - now);
-                            out[p * 3 + ch] = value.round().clamp(0.0, 255.0) as u8;
+                for bx in 0..blocks_x {
+                    let alpha = weights[by * blocks_x + bx];
+                    let x0 = bx * MOTION_BLOCK;
+                    let x1 = (x0 + MOTION_BLOCK).min(w);
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let p = y * w + x;
+                            for ch in 0..3 {
+                                let index = ch * plane + p;
+                                let now = current[index] as f32;
+                                let before = band_ref[index] as f32;
+                                let level =
+                                    (now + alpha * (before - now)).round().clamp(0.0, 255.0);
+                                let value = frame[p * 3 + ch] as f32 + (level - now);
+                                // SAFETY: block rows `by` cover disjoint y ranges [y0..y1).
+                                unsafe {
+                                    *carried_ptr.offset(index) = level as u8;
+                                    *out_ptr.offset(p * 3 + ch) =
+                                        value.round().clamp(0.0, 255.0) as u8;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        } else {
+            for by in 0..blocks_y {
+                for bx in 0..blocks_x {
+                    let alpha = weights[by * blocks_x + bx];
+                    let y0 = by * MOTION_BLOCK;
+                    let y1 = (y0 + MOTION_BLOCK).min(h);
+                    let x0 = bx * MOTION_BLOCK;
+                    let x1 = (x0 + MOTION_BLOCK).min(w);
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let p = y * w + x;
+                            for ch in 0..3 {
+                                let index = ch * plane + p;
+                                let now = current[index] as f32;
+                                let before = self.band[index] as f32;
+                                let level =
+                                    (now + alpha * (before - now)).round().clamp(0.0, 255.0);
+                                carried[index] = level as u8;
+                                let value = frame[p * 3 + ch] as f32 + (level - now);
+                                out[p * 3 + ch] = value.round().clamp(0.0, 255.0) as u8;
+                            }
                         }
                     }
                 }
@@ -1288,40 +1817,50 @@ fn low_band(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
     let plane = w * h;
     let mut out = vec![0u8; 3 * plane];
     const BAND: usize = 32;
-    let mut y0 = 0usize;
-    while y0 < h {
+    let bands = h.div_ceil(BAND);
+    let out_ptr = crate::media_pipeline::compute::SyncPtr(out.as_mut_ptr());
+    let run_band = |b: usize| {
+        let y0 = b * BAND;
         let y1 = (y0 + BAND).min(h);
+        let ha0 = y0.saturating_sub(1);
+        let ha1 = (y1 + 1).min(h);
+        let rows = ha1 - ha0;
+        let mut tmp = vec![0.0f32; rows * w];
         for ch in 0..3 {
-            // The horizontal pass over the band and the row above and below
-            // it.
-            let ha0 = y0.saturating_sub(1);
-            let ha1 = (y1 + 1).min(h);
-            let rows = ha1 - ha0;
-            let mut tmp = vec![0.0f32; rows * w];
             for y in ha0..ha1 {
                 let base = y * w;
+                let dst_row = &mut tmp[(y - ha0) * w..(y - ha0 + 1) * w];
                 for x in 0..w {
                     let left = x.saturating_sub(1);
                     let right = (x + 1).min(w - 1);
-                    tmp[(y - ha0) * w + x] = (frame[(base + left) * 3 + ch] as f32
+                    dst_row[x] = (frame[(base + left) * 3 + ch] as f32
                         + 2.0 * frame[(base + x) * 3 + ch] as f32
                         + frame[(base + right) * 3 + ch] as f32)
-                        / 4.0;
+                        * 0.25;
                 }
             }
-            // The vertical pass over the band.
             for y in y0..y1 {
                 let r = y - ha0;
                 let above = r.saturating_sub(1);
                 let below = (r + 1).min(rows - 1);
+                let out_row = ch * plane + y * w;
                 for x in 0..w {
                     let blurred = (tmp[above * w + x] + 2.0 * tmp[r * w + x] + tmp[below * w + x])
-                        / 4.0;
-                    out[ch * plane + y * w + x] = blurred.round().clamp(0.0, 255.0) as u8;
+                        * 0.25;
+                    // SAFETY: band `b` writes disjoint rows [y0..y1).
+                    unsafe {
+                        *out_ptr.offset(out_row + x) = blurred.round().clamp(0.0, 255.0) as u8;
+                    }
                 }
             }
         }
-        y0 = y1;
+    };
+    if bands >= 2 {
+        crate::media_pipeline::compute::parallel_for(bands, run_band);
+    } else {
+        for b in 0..bands {
+            run_band(b);
+        }
     }
     out
 }
@@ -3481,5 +4020,248 @@ mod tests {
         // A zero enlargement factor.
         let frames: Vec<&[u8]> = vec![frame.as_slice()];
         assert!(engine.upscale(None, &frames, 4, 4, 0).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires live Hexagon NPU hardware and general.safetensors"]
+    fn live_npu_fused_srvgg_matches_cpu_and_benchmarks_dvd_frame() {
+        let weights = std::env::var_os("DISC_SR_WEIGHTS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                let local = std::env::var_os("LOCALAPPDATA")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                local.join("Programs").join("Disc Library").join("general.safetensors")
+            });
+        let model = SrModel::load(&weights).expect("load general.safetensors");
+        assert_eq!(model.layers.len(), 34);
+        assert_eq!(model.scale, 4);
+
+        let model_layers: Vec<disc_os_ffi::compute::ModelLayer<'_>> = model
+            .layers
+            .iter()
+            .map(|layer| disc_os_ffi::compute::ModelLayer {
+                weights: &layer.weights,
+                bias: &layer.bias,
+                prelu: layer.prelu.as_deref(),
+                in_channels: layer.in_c,
+                out_channels: layer.out_c,
+            })
+            .collect();
+        let last_out = model.layers.last().unwrap().out_c;
+
+        // 1. Accuracy check on 64x64 patterned patch: fused NPU vs CPU FP32.
+        let (pw, ph) = (64usize, 64usize);
+        let patch_rgb = patterned_frame(pw, ph, 40);
+        let mut patch_chw = vec![0.0f32; 3 * pw * ph];
+        for y in 0..ph {
+            for x in 0..pw {
+                let base = (y * pw + x) * 3;
+                patch_chw[y * pw + x] = patch_rgb[base] as f32 / 255.0;
+                patch_chw[pw * ph + y * pw + x] = patch_rgb[base + 1] as f32 / 255.0;
+                patch_chw[2 * pw * ph + y * pw + x] = patch_rgb[base + 2] as f32 / 255.0;
+            }
+        }
+        let cpu_t0 = std::time::Instant::now();
+        let mut cpu_cur = patch_chw.clone();
+        for layer in &model.layers {
+            cpu_cur = conv3x3_winograd(&cpu_cur, layer, ph, pw);
+        }
+        let cpu_ms = cpu_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let scope = disc_os_ffi::compute::npu_session_scope();
+        let npu_compile_t0 = std::time::Instant::now();
+        let npu_cur = disc_os_ffi::compute::convolve_model(
+            &patch_chw,
+            pw,
+            ph,
+            &model_layers,
+            model._in_channels,
+            last_out,
+            model.model_key,
+        )
+        .expect("fused QNN HTP 34-layer execution must succeed");
+        let npu_compile_ms = npu_compile_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let npu_warm_t0 = std::time::Instant::now();
+        let _ = disc_os_ffi::compute::convolve_model(
+            &patch_chw,
+            pw,
+            ph,
+            &model_layers,
+            model._in_channels,
+            last_out,
+            model.model_key,
+        )
+        .expect("warm fused QNN HTP execution must succeed");
+        let npu_warm_ms = npu_warm_t0.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(npu_cur.len(), cpu_cur.len());
+        let mut max_abs = 0.0f32;
+        let mut mse = 0.0f64;
+        for (&a, &b) in cpu_cur.iter().zip(npu_cur.iter()) {
+            let d = (a - b).abs();
+            max_abs = max_abs.max(d);
+            mse += f64::from(d) * f64::from(d);
+        }
+        mse /= cpu_cur.len() as f64;
+        let psnr = if mse > 0.0 {
+            10.0 * (1.0f64 / mse).log10()
+        } else {
+            f64::INFINITY
+        };
+        eprintln!(
+            "[NPU 64x64] cpu_fp32={cpu_ms:.1}ms, npu_compile+run={npu_compile_ms:.1}ms, npu_warm={npu_warm_ms:.2}ms, max_abs={max_abs:.5}, psnr={psnr:.2}dB"
+        );
+        assert!(
+            psnr >= 35.0 && max_abs < 0.05,
+            "fused NPU diverged from CPU FP32: max_abs={max_abs}, psnr={psnr}"
+        );
+
+        // 2. Full 720x480 DVD frame benchmark: full-frame fused NPU vs tiled upscale_rgb24_report.
+        let (dw, dh) = (720usize, 480usize);
+        let dvd_rgb = patterned_frame(dw, dh, 40);
+        let mut dvd_chw = vec![0.0f32; 3 * dw * dh];
+        for y in 0..dh {
+            for x in 0..dw {
+                let base = (y * dw + x) * 3;
+                dvd_chw[y * dw + x] = dvd_rgb[base] as f32 / 255.0;
+                dvd_chw[dw * dh + y * dw + x] = dvd_rgb[base + 1] as f32 / 255.0;
+                dvd_chw[2 * dw * dh + y * dw + x] = dvd_rgb[base + 2] as f32 / 255.0;
+            }
+        }
+        let full_c0 = std::time::Instant::now();
+        let full_res = disc_os_ffi::compute::convolve_model_nhwc_f16(
+            &dvd_chw,
+            dw,
+            dh,
+            &model_layers,
+            model._in_channels,
+            last_out,
+            model.model_key,
+        );
+        let full_c_ms = full_c0.elapsed().as_secs_f64() * 1000.0;
+        match full_res {
+            Ok(_) => {
+                let detail = disc_os_ffi::compute::last_npu_detail().unwrap_or_default();
+                let full_w0 = std::time::Instant::now();
+                let iters = 5usize;
+                for _ in 0..iters {
+                    let _ = disc_os_ffi::compute::convolve_model_nhwc_f16(
+                        &dvd_chw,
+                        dw,
+                        dh,
+                        &model_layers,
+                        model._in_channels,
+                        last_out,
+                        model.model_key,
+                    )
+                    .unwrap();
+                }
+                let full_w_ms = full_w0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                eprintln!(
+                    "[NPU 720x480 FULL-FRAME NHWC_F16] compile+run={full_c_ms:.1}ms, warm={full_w_ms:.2}ms ({:.1} fps)\n  detail={detail}",
+                    1000.0 / full_w_ms
+                );
+            }
+            Err(e) => {
+                eprintln!("[NPU 720x480 FULL-FRAME] failed: {e}");
+            }
+        }
+
+        // 3. End-to-end SrModel::upscale_rgb24_report (720x480 -> 1440x1080).
+        let _ = crate::accelerator::configure("npu", 256, 16, 16.667);
+        let e2e_c0 = std::time::Instant::now();
+        let (out1, rec1) = model
+            .upscale_rgb24_report(&dvd_rgb, dw, dh, 1440, 1080)
+            .expect("e2e npu frame 1");
+        let e2e_c_ms = e2e_c0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(out1.len(), 1440 * 1080 * 3);
+        assert_eq!(rec1.backend, ModelBackend::Npu);
+        assert_eq!(rec1.cpu_dispatches, 0);
+        assert!(rec1.errors.is_empty(), "errors: {:?}", rec1.errors);
+        let e2e_w0 = std::time::Instant::now();
+        let iters = 5usize;
+        for _ in 0..iters {
+            let (_, rec) = model
+                .upscale_rgb24_report(&dvd_rgb, dw, dh, 1440, 1080)
+                .expect("e2e npu warm frame");
+            assert_eq!(rec.cpu_dispatches, 0);
+        }
+        let e2e_w_ms = e2e_w0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        eprintln!(
+            "[E2E FULL-FRAME 720x480->1440x1080] frame1={e2e_c_ms:.1}ms, warm={e2e_w_ms:.2}ms ({:.1} fps), dispatches={}",
+            1000.0 / e2e_w_ms,
+            rec1.device_dispatches
+        );
+
+        // 4. End-to-end 4K proof: 720x480 -> 2880x2160 (4:3 4K active) + 3840x2160 H.264 encode/decode!
+        let k4_t0 = std::time::Instant::now();
+        let (out_4k, rec_4k) = model
+            .upscale_rgb24_report(&dvd_rgb, dw, dh, 2880, 2160)
+            .expect("e2e npu 4k frame 1");
+        assert_eq!(out_4k.len(), 2880 * 2160 * 3);
+        assert_eq!(rec_4k.backend, ModelBackend::Npu);
+        assert_eq!(rec_4k.cpu_dispatches, 0);
+        let k4_warm_t0 = std::time::Instant::now();
+        let mut last_4k = out_4k;
+        for _ in 0..3 {
+            let (frame, rec) = model
+                .upscale_rgb24_report(&dvd_rgb, dw, dh, 2880, 2160)
+                .expect("e2e npu 4k warm");
+            assert_eq!(rec.cpu_dispatches, 0);
+            last_4k = frame;
+        }
+        let k4_sr_ms = k4_warm_t0.elapsed().as_secs_f64() * 1000.0 / 3.0;
+        let yuv_t0 = std::time::Instant::now();
+        let (y4, u4, v4) =
+            crate::media_pipeline::color::rgb24_to_yuv420p(&last_4k, 2880, 2160).expect("4k yuv");
+        let yuv_ms = yuv_t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Encode padded 3840x2160 4K frame with owned H.264 Level 5.1 encoder and verify decode!
+        let mut py = vec![16u8; 3840 * 2160];
+        let mut pu = vec![128u8; 1920 * 1080];
+        let mut pv = vec![128u8; 1920 * 1080];
+        for row in 0..2160 {
+            py[row * 3840 + 480..row * 3840 + 480 + 2880]
+                .copy_from_slice(&y4[row * 2880..(row + 1) * 2880]);
+        }
+        for row in 0..1080 {
+            pu[row * 1920 + 240..row * 1920 + 240 + 1440]
+                .copy_from_slice(&u4[row * 1440..(row + 1) * 1440]);
+            pv[row * 1920 + 240..row * 1920 + 240 + 1440]
+                .copy_from_slice(&v4[row * 1440..(row + 1) * 1440]);
+        }
+        let topo = crate::media_pipeline::compute::ComputeTopology::discover(
+            crate::media_pipeline::types::MemoryPolicy::Yolo,
+            false,
+        );
+        let mut enc_4k =
+            crate::media_pipeline::h264::RealH264Encoder::new(3840, 2160, 24, 60_000);
+        let enc_t0 = std::time::Instant::now();
+        let (idr_4k, _) = enc_4k.encode_yuv420p(&topo, &py, &pu, &pv, 0, true);
+        let idr_ms = enc_t0.elapsed().as_secs_f64() * 1000.0;
+        let enc_p0 = std::time::Instant::now();
+        let (p_4k, _) = enc_4k.encode_yuv420p(&topo, &py, &pu, &pv, 41_708, false);
+        let p_ms = enc_p0.elapsed().as_secs_f64() * 1000.0;
+        let mut dec_4k =
+            crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&enc_4k.avcc_record())
+                .expect("configure 4K H.264 decoder");
+        let dec_t0 = std::time::Instant::now();
+        dec_4k
+            .decode_avcc_sample_checked(&idr_4k.avcc_sample)
+            .expect("decode 4K IDR");
+        dec_4k
+            .decode_avcc_sample_checked(&p_4k.avcc_sample)
+            .expect("decode 4K P-frame");
+        let dec_ms = dec_t0.elapsed().as_secs_f64() * 1000.0 / 2.0;
+        eprintln!(
+            "[4K 720x480->3840x2160] total_init={:.1}ms, npu_4k_sr={k4_sr_ms:.2}ms ({:.1} fps), yuv={yuv_ms:.2}ms, h264_4k_idr={idr_ms:.2}ms, h264_4k_p={p_ms:.2}ms, h264_4k_verify_dec={dec_ms:.2}ms, idr_bytes={}, p_bytes={}",
+            k4_t0.elapsed().as_secs_f64() * 1000.0,
+            1000.0 / k4_sr_ms,
+            idr_4k.avcc_sample.len(),
+            p_4k.avcc_sample.len()
+        );
+        scope.close().expect("close NPU session scope");
     }
 }

@@ -109,6 +109,24 @@ struct JobCtx {
     /// one task by id, so a delayed thread can never make a fast one run two
     /// slices back to back.
     static_dispatch: bool,
+    /// Captures the first task panic payload so workers unwind cleanly without
+    /// leaving `remaining > 0` and deadlocking `wait_done()`.
+    panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+struct FinishGuard<'a>(&'a ThreadPool);
+
+impl Drop for FinishGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+fn record_panic(ctx: &JobCtx, payload: Box<dyn std::any::Any + Send>) {
+    let mut slot = ctx.panic.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(payload);
+    }
 }
 
 /// How many pause instructions a worker spins before parking. The media
@@ -213,6 +231,7 @@ impl ThreadPool {
             next: AtomicUsize::new(0),
             tasks,
             static_dispatch,
+            panic: Mutex::new(None),
         };
         self.ctx
             .store((&ctx as *const JobCtx) as usize, Ordering::Release);
@@ -220,22 +239,37 @@ impl ThreadPool {
         let next_generation = self.generation.load(Ordering::Relaxed).wrapping_add(1);
         self.generation.store(next_generation, Ordering::SeqCst);
         if self.sleepers.load(Ordering::SeqCst) > 0 {
-            let _guard = self.sleep_lock.lock().expect("sleep lock");
+            let _guard = self.sleep_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.sleep_cv.notify_all();
         }
-        if static_dispatch {
-            f(0);
-        } else {
-            loop {
-                let index = ctx.next.fetch_add(1, Ordering::Relaxed);
-                if index >= tasks {
-                    break;
+        {
+            let _finish_guard = FinishGuard(self);
+            let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if static_dispatch {
+                    f(0);
+                } else {
+                    loop {
+                        let index = ctx.next.fetch_add(1, Ordering::Relaxed);
+                        if index >= tasks {
+                            break;
+                        }
+                        f(index);
+                    }
                 }
-                f(index);
+            }));
+            if let Err(payload) = run_result {
+                record_panic(&ctx, payload);
             }
         }
-        self.finish();
         self.wait_done();
+        let panic_payload = ctx
+            .panic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -249,12 +283,15 @@ fn worker_loop(pool: Arc<ThreadPool>, worker_id: usize) {
             let mut spins = 0u32;
             while generation == seen_generation {
                 if spins & 0x3FF == 0 && start.elapsed() >= HOT_SPIN {
-                    let mut guard = pool.sleep_lock.lock().expect("sleep lock");
+                    let mut guard = pool.sleep_lock.lock().unwrap_or_else(|e| e.into_inner());
                     generation = pool.generation.load(Ordering::SeqCst);
                     if generation == seen_generation {
                         pool.sleepers.fetch_add(1, Ordering::SeqCst);
                         if pool.generation.load(Ordering::SeqCst) == seen_generation {
-                            guard = pool.sleep_cv.wait(guard).expect("sleep wait");
+                            guard = pool
+                                .sleep_cv
+                                .wait(guard)
+                                .unwrap_or_else(|e| e.into_inner());
                         }
                         pool.sleepers.fetch_sub(1, Ordering::SeqCst);
                         generation = pool.generation.load(Ordering::Acquire);
@@ -270,20 +307,25 @@ fn worker_loop(pool: Arc<ThreadPool>, worker_id: usize) {
         seen_generation = generation;
         let ctx_ptr = pool.ctx.load(Ordering::Acquire);
         let ctx = unsafe { &*(ctx_ptr as *const JobCtx) };
-        if ctx.static_dispatch {
-            if worker_id < ctx.tasks {
-                (ctx.f)(worker_id);
-            }
-        } else {
-            loop {
-                let index = ctx.next.fetch_add(1, Ordering::Relaxed);
-                if index >= ctx.tasks {
-                    break;
+        let _finish_guard = FinishGuard(&pool);
+        let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if ctx.static_dispatch {
+                if worker_id < ctx.tasks {
+                    (ctx.f)(worker_id);
                 }
-                (ctx.f)(index);
+            } else {
+                loop {
+                    let index = ctx.next.fetch_add(1, Ordering::Relaxed);
+                    if index >= ctx.tasks {
+                        break;
+                    }
+                    (ctx.f)(index);
+                }
             }
+        }));
+        if let Err(payload) = run_result {
+            record_panic(ctx, payload);
         }
-        pool.finish();
     }
 }
 
@@ -389,4 +431,30 @@ where
         elapsed_us: start.elapsed().as_micros() as u64,
     };
     (results, receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn parallel_for_recovers_after_task_panic() {
+        let caught = std::panic::catch_unwind(|| {
+            parallel_for(8, |index| {
+                if index == 3 {
+                    panic!("simulated worker panic");
+                }
+            });
+        });
+        assert!(caught.is_err(), "panic from worker must propagate to caller");
+
+        // Subsequent jobs on the same shared pool must still complete cleanly
+        // without deadlocking.
+        let sum = AtomicUsize::new(0);
+        parallel_for(16, |index| {
+            sum.fetch_add(index + 1, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), (16 * 17) / 2);
+    }
 }

@@ -31,6 +31,38 @@ pub fn encode(
     if q.grain() {
         cleanup.sharpen = 0.0;
     }
+    let weights = if h > info.size.1 {
+        crate::planner::optional_model_weights()
+    } else {
+        None
+    };
+    let extra = crate::overrides::load_extra_settings();
+    let ai_backend = crate::overrides::resolve_upscale_ai_backend(&extra).value;
+    let ai_denoise = crate::overrides::resolve_upscale_denoise(&extra).value;
+    let ai_sharpen = crate::overrides::resolve_upscale_sharpen(&extra).value;
+    let mut neural_engine: Option<crate::upscale_rust::Engine> = None;
+    let mut neural_plan: Option<crate::upscale_rust::Plan> = None;
+    let mut neural_fn = |rgb: &[u8], sw: usize, sh: usize, tw: usize, th: usize| -> R<Vec<u8>> {
+        let weights_path = weights
+            .as_deref()
+            .ok_or_else(|| "Built-in AI model weights are unavailable".to_string())?;
+        let plan = crate::upscale_rust::Plan::validate(sw as u64, sh as u64, tw as u64, th as u64)?;
+        if neural_plan != Some(plan) {
+            neural_engine = Some(crate::upscale_rust::Engine::open(
+                &ai_backend,
+                Some(weights_path),
+                plan,
+                ai_denoise,
+                ai_sharpen,
+            )?);
+            neural_plan = Some(plan);
+        }
+        neural_engine
+            .as_mut()
+            .ok_or_else(|| "The AI enhancement engine did not open".to_string())?
+            .upscale_frame(rgb)
+    };
+    let use_neural = weights.is_some();
     let mut request = crate::media_pipeline::EncodeRequest {
         source: input,
         output: out,
@@ -40,11 +72,15 @@ pub fn encode(
         chapters: Vec::new(),
         cleanup,
         target: None,
-        neural: None,
+        neural: if use_neural { Some(&mut neural_fn) } else { None },
         deinterlace: None,
-        resampler: crate::media_pipeline::scale::Resampler::Bicubic,
+        resampler: if q.grain() {
+            crate::media_pipeline::scale::Resampler::Bicubic
+        } else {
+            crate::media_pipeline::scale::Resampler::Lanczos
+        },
         frame_rate: None,
-        detail: detail && !q.grain(),
+        detail: detail && !q.grain() && !use_neural,
         // The clean-up debands on the grid of the source and the scale
         // quantises the picture again at the size it is delivered at, so the
         // grainy film choice runs the delivery-size deband, grain and dither
@@ -56,9 +92,15 @@ pub fn encode(
         progress: &mut progress,
     };
     crate::media_pipeline::encode(&mut request)?;
+    drop(request);
+    drop(neural_fn);
     let pictures = check(out, info, w, h)?;
+    let ai_suffix = neural_engine
+        .as_ref()
+        .map(|_| "  ·  AI enhanced")
+        .unwrap_or("");
     Ok(format!(
-        "{w} × {h}  ·  {}  ·  {} Mbps target  ·  Checked {pictures} frames  ·  in process",
+        "{w} × {h}  ·  {}  ·  {} Mbps target  ·  Checked {pictures} frames{ai_suffix}  ·  in process",
         TEXTURE_LABELS[q.texture_id],
         q.kbps(h, false) as f32 / 1000.,
     ))

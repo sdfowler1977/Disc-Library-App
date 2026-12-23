@@ -678,11 +678,12 @@ fn count(dims: &[u32]) -> Result<usize, String> {
     })
 }
 #[cfg(windows)]
-fn tensor(
-    name: &'static [u8],
+fn tensor_with_ptr(
+    name: *const c_char,
     kind: u32,
     ty: u32,
-    dims: &mut [u32],
+    rank: u32,
+    dims: *mut u32,
     data: Raw,
     bytes: u32,
 ) -> Tensor {
@@ -693,13 +694,13 @@ fn tensor(
         version: 1,
         descriptor: TensorDescriptor {
             id: 0,
-            name: name.as_ptr().cast(),
+            name,
             kind,
             format: 0,
             data_type: ty,
             quant,
-            rank: dims.len() as u32,
-            dims: dims.as_mut_ptr(),
+            rank,
+            dims,
             mem_type: 0,
             data,
             bytes,
@@ -708,9 +709,28 @@ fn tensor(
     }
 }
 #[cfg(windows)]
+fn tensor(
+    name: &[u8],
+    kind: u32,
+    ty: u32,
+    dims: &mut [u32],
+    data: Raw,
+    bytes: u32,
+) -> Tensor {
+    tensor_with_ptr(
+        name.as_ptr().cast(),
+        kind,
+        ty,
+        dims.len() as u32,
+        dims.as_mut_ptr(),
+        data,
+        bytes,
+    )
+}
+#[cfg(windows)]
 fn op(
-    name: &'static [u8],
-    kind: &'static [u8],
+    name: &[u8],
+    kind: &[u8],
     inputs: &mut [Tensor],
     outputs: &mut [Tensor],
     params: &mut [Param],
@@ -836,7 +856,74 @@ pub(super) fn execute(
     )
 }
 
-const MAX_SESSION_GRAPHS: usize = 16;
+#[cfg(windows)]
+pub(super) fn execute_model_into(
+    input: &[u16],
+    shape: [u32; 4],
+    layers: &[super::ModelLayer<'_>],
+    key: [u64; 2],
+    output: &mut Vec<u16>,
+) -> Result<String, String> {
+    if shape[0] != 1
+        || shape.iter().any(|&x| x == 0)
+        || layers.is_empty()
+        || shape[3] != u32::try_from(layers[0].in_channels).unwrap_or(0)
+        || layers
+            .windows(2)
+            .any(|pair| pair[0].out_channels != pair[1].in_channels)
+    {
+        return Err("invalid NPU model graph dimensions".into());
+    }
+    for (index, layer) in layers.iter().enumerate() {
+        let expected = layer
+            .out_channels
+            .checked_mul(layer.in_channels)
+            .and_then(|n| n.checked_mul(9))
+            .ok_or("NPU model filter size overflow")?;
+        if layer.weights.len() != expected
+            || layer.bias.len() != layer.out_channels
+            || layer
+                .prelu
+                .is_some_and(|alpha| alpha.len() != 1 && alpha.len() != layer.out_channels)
+        {
+            return Err(format!("NPU model layer {index} has invalid tensor lengths"));
+        }
+    }
+    if count(&shape)? != input.len() {
+        return Err("tensor length differs from shape".into());
+    }
+    let output_channels = u32::try_from(layers[layers.len() - 1].out_channels)
+        .map_err(|_| "NPU channels exceed u32")?;
+    let out_shape = [1, shape[1], shape[2], output_channels];
+    let output_len = count(&out_shape)?;
+    let bytes = |n: usize| -> Result<u32, String> {
+        u32::try_from(n.checked_mul(2).ok_or("byte length overflow")?)
+            .map_err(|_| "QNN buffer exceeds u32 bytes".into())
+    };
+    let plan = ModelPlan {
+        shape,
+        output_channels,
+        output_len,
+        input_bytes: bytes(input.len())?,
+        output_bytes: bytes(output_len)?,
+        key,
+    };
+    let need_prepare = session_scope_depth() == 0
+        || ACTIVE_SESSION.with_borrow(|slot| slot.is_none());
+    let mut prepared = if need_prepare {
+        Some(super::npu_package::prepare()?)
+    } else {
+        None
+    };
+    super::npu_lock::retry_on_contention(
+        super::npu_lock::HTP_MAX_RETRIES,
+        std::process::id(),
+        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        || execute_model_attempt(input, layers, &plan, &mut prepared, output),
+    )
+}
+
+const MAX_SESSION_GRAPHS: usize = 512;
 
 thread_local! {
     static SESSION_SCOPE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -947,6 +1034,27 @@ struct CompiledGraph {
     compile_trace: String,
 }
 
+#[cfg(windows)]
+struct ModelPlan {
+    shape: [u32; 4],
+    output_channels: u32,
+    output_len: usize,
+    input_bytes: u32,
+    output_bytes: u32,
+    key: [u64; 2],
+}
+
+#[cfg(windows)]
+struct FusedGraph {
+    shape: [u32; 4],
+    key: [u64; 2],
+    graph: Raw,
+    input_tensor: Tensor,
+    output_tensor: Tensor,
+    exec_out_dims: [u32; 4],
+    compile_trace: String,
+}
+
 /// Active Hexagon HTP session holding cross-process mutex ownership and QNN
 /// device/context handles for one bounded batch (probe or tiled frame).
 ///
@@ -956,6 +1064,7 @@ struct CompiledGraph {
 #[cfg(windows)]
 struct HtpSession {
     compiled: Vec<CompiledGraph>,
+    fused: Vec<FusedGraph>,
     next_graph_id: usize,
     fns: ProviderFns,
     trace_header: String,
@@ -1014,6 +1123,113 @@ fn execute_attempt(
 }
 
 #[cfg(windows)]
+fn execute_model_attempt(
+    input: &[u16],
+    layers: &[super::ModelLayer<'_>],
+    plan: &ModelPlan,
+    prepared: &mut Option<super::npu_package::PreparedProvider>,
+    output: &mut Vec<u16>,
+) -> Result<String, String> {
+    if session_scope_depth() > 0 {
+        let needs_open = ACTIVE_SESSION.with_borrow(|slot| slot.is_none());
+        if needs_open {
+            if prepared.is_none() {
+                *prepared = Some(super::npu_package::prepare()?);
+            }
+            let session = HtpSession::open(prepared.as_ref().unwrap())?;
+            ACTIVE_SESSION.with_borrow_mut(|slot| *slot = Some(session));
+        }
+        let result = ACTIVE_SESSION.with_borrow_mut(|slot| {
+            slot.as_mut()
+                .expect("active HTP session initialized")
+                .execute_model_plan(input, layers, plan, output)
+        });
+        if let Err(err) = &result {
+            if super::npu_lock::is_htp_contention_error(err) {
+                let _ = ACTIVE_SESSION.with_borrow_mut(Option::take);
+            }
+        }
+        result
+    } else {
+        if prepared.is_none() {
+            *prepared = Some(super::npu_package::prepare()?);
+        }
+        let mut session = HtpSession::open(prepared.as_ref().unwrap())?;
+        let exec_result = session.execute_model_plan(input, layers, plan, output);
+        let close_result = session.close();
+        match (exec_result, close_result) {
+            (Ok(mut trace), Ok(close_trace)) => {
+                trace.push_str(&close_trace);
+                Ok(trace)
+            }
+            (Err(err), _) => Err(err),
+            (Ok(_), Err(close_err)) => Err(close_err),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct FusedGraphArena {
+    names: Vec<std::ffi::CString>,
+    dims: Vec<Box<[u32]>>,
+    static_u16: Vec<Vec<u16>>,
+    static_u32: Vec<Vec<u32>>,
+}
+
+#[cfg(windows)]
+impl FusedGraphArena {
+    fn new() -> Self {
+        Self {
+            names: Vec::new(),
+            dims: Vec::new(),
+            static_u16: Vec::new(),
+            static_u32: Vec::new(),
+        }
+    }
+
+    fn push_name(&mut self, name: String) -> *const c_char {
+        let cstr = std::ffi::CString::new(name).expect("ASCII QNN identifier has no interior NUL");
+        let ptr = cstr.as_ptr();
+        self.names.push(cstr);
+        ptr
+    }
+
+    fn push_dims(&mut self, dims: &[u32]) -> (u32, *mut u32) {
+        let mut boxed: Box<[u32]> = dims.into();
+        let rank = boxed.len() as u32;
+        let ptr = boxed.as_mut_ptr();
+        self.dims.push(boxed);
+        (rank, ptr)
+    }
+
+    fn push_u16(&mut self, values: Vec<u16>) -> Result<(Raw, u32), String> {
+        let bytes = u32::try_from(
+            values
+                .len()
+                .checked_mul(2)
+                .ok_or("QNN FP16 static tensor byte overflow")?,
+        )
+        .map_err(|_| "QNN FP16 static tensor exceeds u32 bytes")?;
+        let ptr = values.as_ptr() as Raw;
+        self.static_u16.push(values);
+        Ok((ptr, bytes))
+    }
+
+    fn push_u32(&mut self, mut values: Vec<u32>) -> Result<(Raw, u32), String> {
+        let bytes = u32::try_from(
+            values
+                .len()
+                .checked_mul(4)
+                .ok_or("QNN U32 param tensor byte overflow")?,
+        )
+        .map_err(|_| "QNN U32 param tensor exceeds u32 bytes")?;
+        let ptr = values.as_mut_ptr().cast();
+        self.static_u32.push(values);
+        Ok((ptr, bytes))
+    }
+}
+
+#[cfg(windows)]
 impl HtpSession {
     fn open(prepared: &super::npu_package::PreparedProvider) -> Result<Self, String> {
         // Lock order invariant: acquire the cross-process HTP mutex FIRST, then
@@ -1028,6 +1244,7 @@ impl HtpSession {
         match opened {
             Ok((fns, trace_header, power, handles, library)) => Ok(Self {
                 compiled: Vec::new(),
+                fused: Vec::new(),
                 next_graph_id: 0,
                 fns,
                 trace_header,
@@ -1186,6 +1403,7 @@ impl HtpSession {
 
     fn reset_context(&mut self) -> Result<(), String> {
         self.compiled.clear();
+        self.fused.clear();
         let mut trace = self.trace_header.clone();
         if !self.handles.context.is_null() {
             // SAFETY: `context` was created by this provider and is freed once.
@@ -1473,19 +1691,537 @@ impl HtpSession {
         ) {
             return Ok(idx);
         }
-        if self.compiled.len() >= MAX_SESSION_GRAPHS {
+        if self.compiled.len() + self.fused.len() >= MAX_SESSION_GRAPHS {
             self.reset_context()?;
         }
         match self.compile_graph(filters, plan) {
             Ok(idx) => Ok(idx),
             Err(err)
-                if !self.compiled.is_empty()
+                if (!self.compiled.is_empty() || !self.fused.is_empty())
                     && !super::npu_lock::is_htp_contention_error(&err) =>
             {
                 self.reset_context()?;
                 self.compile_graph(filters, plan)
             }
             Err(err) => Err(err),
+        }
+    }
+
+    fn compile_fused_graph(
+        &mut self,
+        layers: &[super::ModelLayer<'_>],
+        plan: &ModelPlan,
+    ) -> Result<usize, String> {
+        let shape = plan.shape;
+        let h = shape[1];
+        let w = shape[2];
+        let out_shape = [1, h, w, plan.output_channels];
+
+        let graph_name = std::ffi::CString::new(format!("model_{}", self.next_graph_id))
+            .expect("ASCII graph identifier contains no interior NUL");
+        self.next_graph_id = self.next_graph_id.wrapping_add(1);
+
+        let mut compile_trace = String::new();
+        let mut fp16 = HtpConfig {
+            option: 2,
+            value: [0; 6],
+        };
+        fp16.value[0] = 1;
+        // QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION = 1;
+        // optimizationOption = { type = 1 (GRAPH_FINALIZE_OPTIMIZATION_FLAG), floatValue = 3.0 (O3) }.
+        let mut opt_o3 = HtpConfig {
+            option: 1,
+            value: [0; 6],
+        };
+        opt_o3.value[0] = 1u64 | (u64::from(3.0f32.to_bits()) << 32);
+        let configs_o3 = [
+            GraphConfig {
+                option: 0,
+                custom: (&mut fp16 as *mut HtpConfig).cast(),
+            },
+            GraphConfig {
+                option: 0,
+                custom: (&mut opt_o3 as *mut HtpConfig).cast(),
+            },
+        ];
+        let config_ptrs_o3 = [
+            &configs_o3[0] as *const GraphConfig,
+            &configs_o3[1] as *const GraphConfig,
+            null(),
+        ];
+        let mut graph = null_mut();
+        // SAFETY: context is live, fp16/opt_o3 and graph_name outlive the call,
+        // and config_ptrs_o3 is a NUL-terminated array of config pointers.
+        let mut created = unsafe {
+            (self.fns.graph_create)(
+                self.handles.context,
+                graph_name.as_ptr(),
+                config_ptrs_o3.as_ptr(),
+                &mut graph,
+            )
+        };
+        compile_trace.push_str(&format!("; graphCreate(fp16+O3)={created:#x}"));
+        if created != 0 {
+            let config_ptrs_fp16 = [&configs_o3[0] as *const GraphConfig, null()];
+            created = unsafe {
+                (self.fns.graph_create)(
+                    self.handles.context,
+                    graph_name.as_ptr(),
+                    config_ptrs_fp16.as_ptr(),
+                    &mut graph,
+                )
+            };
+            compile_trace.push_str(&format!("; graphCreate(fp16)={created:#x}"));
+        }
+        if created != 0 {
+            compile_trace
+                .push_str("; graphCreate custom config rejected; retrying with runtime defaults");
+            check(
+                "graphCreate",
+                unsafe {
+                    (self.fns.graph_create)(
+                        self.handles.context,
+                        graph_name.as_ptr(),
+                        null(),
+                        &mut graph,
+                    )
+                },
+                &mut compile_trace,
+            )?;
+        }
+        if graph.is_null() {
+            return Err(format!(
+                "{}{compile_trace}; graphCreate returned null handle",
+                self.trace_header
+            ));
+        }
+
+        let create_tensor = self.fns.create_tensor;
+        let add_node = self.fns.add_node;
+        let finalize = self.fns.finalize;
+
+        // Every tensor name, dimension slice, and static weight/bias/alpha/param
+        // buffer stays pinned at a stable heap address inside `arena` until
+        // after `graphFinalize` completes.
+        let mut arena = FusedGraphArena::new();
+
+        let (in_rank, in_dims_ptr) = arena.push_dims(&shape);
+        let in_name = arena.push_name("input".into());
+        let mut x = tensor_with_ptr(
+            in_name,
+            0,
+            0x216,
+            in_rank,
+            in_dims_ptr,
+            null_mut(),
+            plan.input_bytes,
+        );
+        let mut step_trace = String::new();
+        check(
+            "tensorCreateGraphTensor(input)",
+            unsafe { create_tensor(graph, &mut x) },
+            &mut step_trace,
+        )
+        .map_err(|e| format!("{}{compile_trace}{e}", self.trace_header))?;
+
+        let mut current = x;
+        for (idx, layer) in layers.iter().enumerate() {
+            let is_last = idx + 1 == layers.len();
+            let has_prelu = layer.prelu.is_some();
+            let in_c_u32 = u32::try_from(layer.in_channels)
+                .map_err(|_| "NPU layer input channels exceed u32")?;
+            let out_c_u32 = u32::try_from(layer.out_channels)
+                .map_err(|_| "NPU layer output channels exceed u32")?;
+
+            // Filter weights in QNN HWIO layout [3, 3, in_c, out_c].
+            let filter_u16 = super::npu_tiles::model_filters(
+                layer.weights,
+                layer.in_channels,
+                layer.out_channels,
+            )?;
+            let (w_ptr, w_bytes) = arena.push_u16(filter_u16)?;
+            let (w_rank, w_dims_ptr) = arena.push_dims(&[3, 3, in_c_u32, out_c_u32]);
+            let w_name = arena.push_name(format!("l{idx}_w"));
+            let mut w_tensor =
+                tensor_with_ptr(w_name, 4, 0x216, w_rank, w_dims_ptr, w_ptr, w_bytes);
+            step_trace.clear();
+            check(
+                &format!("tensorCreateGraphTensor(l{idx}_w)"),
+                unsafe { create_tensor(graph, &mut w_tensor) },
+                &mut step_trace,
+            )
+            .map_err(|e| format!("{}{compile_trace}{e}", self.trace_header))?;
+
+            // Bias tensor [out_c] as FP16.
+            let mut bias_u16 = Vec::with_capacity(layer.out_channels);
+            for &b in layer.bias {
+                bias_u16.push(super::npu_tiles::half_finite(b)?);
+            }
+            let (b_ptr, b_bytes) = arena.push_u16(bias_u16)?;
+            let (b_rank, b_dims_ptr) = arena.push_dims(&[out_c_u32]);
+            let b_name = arena.push_name(format!("l{idx}_b"));
+            let mut b_tensor =
+                tensor_with_ptr(b_name, 4, 0x216, b_rank, b_dims_ptr, b_ptr, b_bytes);
+            step_trace.clear();
+            check(
+                &format!("tensorCreateGraphTensor(l{idx}_b)"),
+                unsafe { create_tensor(graph, &mut b_tensor) },
+                &mut step_trace,
+            )
+            .map_err(|e| format!("{}{compile_trace}{e}", self.trace_header))?;
+
+            // Conv2d output tensor [1, H, W, out_c].
+            let conv_out_shape = [1, h, w, out_c_u32];
+            let conv_out_len = count(&conv_out_shape)?;
+            let conv_out_bytes = u32::try_from(
+                conv_out_len
+                    .checked_mul(2)
+                    .ok_or("QNN conv output byte overflow")?,
+            )
+            .map_err(|_| "QNN conv output exceeds u32 bytes")?;
+            let conv_is_final = is_last && !has_prelu;
+            let (co_rank, co_dims_ptr) = arena.push_dims(&conv_out_shape);
+            let co_name = arena.push_name(if conv_is_final {
+                "output".into()
+            } else {
+                format!("l{idx}_conv")
+            });
+            let mut conv_out = tensor_with_ptr(
+                co_name,
+                if conv_is_final { 1 } else { 3 },
+                0x216,
+                co_rank,
+                co_dims_ptr,
+                null_mut(),
+                conv_out_bytes,
+            );
+            step_trace.clear();
+            check(
+                &format!("tensorCreateGraphTensor(l{idx}_conv)"),
+                unsafe { create_tensor(graph, &mut conv_out) },
+                &mut step_trace,
+            )
+            .map_err(|e| format!("{}{compile_trace}{e}", self.trace_header))?;
+
+            // Conv2d params: stride=[1,1], pad_amount=[[1,1],[1,1]] (same-padding).
+            let (stride_ptr, stride_bytes) = arena.push_u32(vec![1, 1])?;
+            let (stride_rank, stride_dims_ptr) = arena.push_dims(&[2]);
+            let stride_name = arena.push_name(format!("l{idx}_stride"));
+            let stride_tensor = tensor_with_ptr(
+                stride_name,
+                4,
+                0x132,
+                stride_rank,
+                stride_dims_ptr,
+                stride_ptr,
+                stride_bytes,
+            );
+
+            let (pad_ptr, pad_bytes) = arena.push_u32(vec![1, 1, 1, 1])?;
+            let (pad_rank, pad_dims_ptr) = arena.push_dims(&[2, 2]);
+            let pad_name = arena.push_name(format!("l{idx}_pad"));
+            let pad_tensor = tensor_with_ptr(
+                pad_name,
+                4,
+                0x132,
+                pad_rank,
+                pad_dims_ptr,
+                pad_ptr,
+                pad_bytes,
+            );
+
+            let mut conv_params = [
+                Param {
+                    kind: 1,
+                    name: c"stride".as_ptr(),
+                    tensor: stride_tensor,
+                },
+                Param {
+                    kind: 1,
+                    name: c"pad_amount".as_ptr(),
+                    tensor: pad_tensor,
+                },
+            ];
+            for (pname, param) in ["stride", "pad_amount"]
+                .into_iter()
+                .zip(conv_params.iter_mut())
+            {
+                step_trace.clear();
+                check(
+                    &format!("tensorCreateGraphTensor(l{idx}_{pname})"),
+                    unsafe { create_tensor(graph, &mut param.tensor) },
+                    &mut step_trace,
+                )
+                .map_err(|e| format!("{}{compile_trace}{e}", self.trace_header))?;
+            }
+
+            let conv_op_name = arena.push_name(format!("l{idx}_conv_op"));
+            let mut conv_inputs = [current, w_tensor, b_tensor];
+            let mut conv_outputs = [conv_out];
+            step_trace.clear();
+            check(
+                &format!("graphAddNode(l{idx}_Conv2d)"),
+                unsafe {
+                    add_node(
+                        graph,
+                        OpConfig {
+                            version: 1,
+                            operation: Operation {
+                                name: conv_op_name,
+                                package: c"qti.aisw".as_ptr(),
+                                kind: c"Conv2d".as_ptr(),
+                                params_count: conv_params.len() as u32,
+                                params: conv_params.as_mut_ptr(),
+                                inputs_count: conv_inputs.len() as u32,
+                                inputs: conv_inputs.as_mut_ptr(),
+                                outputs_count: conv_outputs.len() as u32,
+                                outputs: conv_outputs.as_mut_ptr(),
+                            },
+                        },
+                    )
+                },
+                &mut step_trace,
+            )
+            .map_err(|e| format!("{}{compile_trace}{e}", self.trace_header))?;
+
+            if let Some(alpha) = layer.prelu {
+                let mut alpha_u16 = Vec::with_capacity(layer.out_channels);
+                if alpha.len() == 1 {
+                    let v = super::npu_tiles::half_finite(alpha[0])?;
+                    alpha_u16.resize(layer.out_channels, v);
+                } else {
+                    for &a in alpha {
+                        alpha_u16.push(super::npu_tiles::half_finite(a)?);
+                    }
+                }
+                let (a_ptr, a_bytes) = arena.push_u16(alpha_u16)?;
+                let (a_rank, a_dims_ptr) = arena.push_dims(&[out_c_u32]);
+                let a_name = arena.push_name(format!("l{idx}_alpha"));
+                let mut alpha_tensor =
+                    tensor_with_ptr(a_name, 4, 0x216, a_rank, a_dims_ptr, a_ptr, a_bytes);
+                step_trace.clear();
+                check(
+                    &format!("tensorCreateGraphTensor(l{idx}_alpha)"),
+                    unsafe { create_tensor(graph, &mut alpha_tensor) },
+                    &mut step_trace,
+                )
+                .map_err(|e| format!("{}{compile_trace}{e}", self.trace_header))?;
+
+                let (po_rank, po_dims_ptr) = arena.push_dims(&conv_out_shape);
+                let po_name = arena.push_name(if is_last {
+                    "output".into()
+                } else {
+                    format!("l{idx}_act")
+                });
+                let mut prelu_out = tensor_with_ptr(
+                    po_name,
+                    if is_last { 1 } else { 3 },
+                    0x216,
+                    po_rank,
+                    po_dims_ptr,
+                    null_mut(),
+                    conv_out_bytes,
+                );
+                step_trace.clear();
+                check(
+                    &format!("tensorCreateGraphTensor(l{idx}_act)"),
+                    unsafe { create_tensor(graph, &mut prelu_out) },
+                    &mut step_trace,
+                )
+                .map_err(|e| format!("{}{compile_trace}{e}", self.trace_header))?;
+
+                let prelu_op_name = arena.push_name(format!("l{idx}_prelu_op"));
+                let mut prelu_inputs = [conv_out, alpha_tensor];
+                let mut prelu_outputs = [prelu_out];
+                step_trace.clear();
+                check(
+                    &format!("graphAddNode(l{idx}_Prelu)"),
+                    unsafe {
+                        add_node(
+                            graph,
+                            OpConfig {
+                                version: 1,
+                                operation: Operation {
+                                    name: prelu_op_name,
+                                    package: c"qti.aisw".as_ptr(),
+                                    kind: c"Prelu".as_ptr(),
+                                    params_count: 0,
+                                    params: null_mut(),
+                                    inputs_count: prelu_inputs.len() as u32,
+                                    inputs: prelu_inputs.as_mut_ptr(),
+                                    outputs_count: prelu_outputs.len() as u32,
+                                    outputs: prelu_outputs.as_mut_ptr(),
+                                },
+                            },
+                        )
+                    },
+                    &mut step_trace,
+                )
+                .map_err(|e| format!("{}{compile_trace}{e}", self.trace_header))?;
+                current = prelu_out;
+            } else {
+                current = conv_out;
+            }
+        }
+
+        compile_trace.push_str(&format!("; fused_layers={}", layers.len()));
+        check(
+            "graphFinalize",
+            unsafe { finalize(graph, null_mut(), null_mut()) },
+            &mut compile_trace,
+        )
+        .map_err(|e| format!("{}{e}", self.trace_header))?;
+        drop(arena);
+
+        // Null out stack/arena pointers before caching the registered tensor descriptors.
+        x.descriptor.name = null();
+        x.descriptor.dims = null_mut();
+        x.descriptor.data = null_mut();
+        current.descriptor.name = null();
+        current.descriptor.dims = null_mut();
+        current.descriptor.data = null_mut();
+
+        self.fused.push(FusedGraph {
+            shape,
+            key: plan.key,
+            graph,
+            input_tensor: x,
+            output_tensor: current,
+            exec_out_dims: out_shape,
+            compile_trace,
+        });
+        Ok(self.fused.len() - 1)
+    }
+
+    fn ensure_fused_compiled(
+        &mut self,
+        layers: &[super::ModelLayer<'_>],
+        plan: &ModelPlan,
+    ) -> Result<usize, String> {
+        if let Some(idx) = self
+            .fused
+            .iter()
+            .position(|g| g.shape == plan.shape && g.key == plan.key)
+        {
+            return Ok(idx);
+        }
+        if self.compiled.len() + self.fused.len() >= MAX_SESSION_GRAPHS {
+            self.reset_context()?;
+        }
+        match self.compile_fused_graph(layers, plan) {
+            Ok(idx) => Ok(idx),
+            Err(err)
+                if (!self.compiled.is_empty() || !self.fused.is_empty())
+                    && !super::npu_lock::is_htp_contention_error(&err) =>
+            {
+                self.reset_context()?;
+                self.compile_fused_graph(layers, plan)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn execute_model_plan(
+        &mut self,
+        input: &[u16],
+        layers: &[super::ModelLayer<'_>],
+        plan: &ModelPlan,
+        output: &mut Vec<u16>,
+    ) -> Result<String, String> {
+        if output.len() != plan.output_len {
+            output.clear();
+            output
+                .try_reserve_exact(plan.output_len)
+                .map_err(|e| format!("output allocation failed: {e}"))?;
+            output.resize(plan.output_len, 0x7d01u16);
+        } else {
+            // Sentinel first and last elements detect an unexecuted write without
+            // zeroing 33 MB single-threaded on every reused frame buffer.
+            if let Some(first) = output.first_mut() {
+                *first = 0x7d01u16;
+            }
+            if let Some(last) = output.last_mut() {
+                *last = 0x7d01u16;
+            }
+        }
+
+        clear_session_errors();
+        let outcome = (|| -> Result<String, String> {
+            let idx = self.ensure_fused_compiled(layers, plan)?;
+            let fg = &self.fused[idx];
+            let mut in_dims = fg.shape;
+            let mut out_dims = fg.exec_out_dims;
+            let mut exec_in = fg.input_tensor;
+            exec_in.descriptor.name = c"input".as_ptr();
+            exec_in.descriptor.dims = in_dims.as_mut_ptr();
+            exec_in.descriptor.data = input.as_ptr() as Raw;
+            exec_in.descriptor.bytes = plan.input_bytes;
+            let mut exec_out = fg.output_tensor;
+            exec_out.descriptor.name = c"output".as_ptr();
+            exec_out.descriptor.dims = out_dims.as_mut_ptr();
+            exec_out.descriptor.data = output.as_mut_ptr().cast();
+            exec_out.descriptor.bytes = plan.output_bytes;
+
+            let mut trace = format!("{}{}", self.trace_header, fg.compile_trace);
+            // SAFETY: `fg.graph` is finalized in `self.handles.context`,
+            // `exec_in` and `exec_out` carry the registered IDs and live stack
+            // dimension arrays, and buffers match their checked byte lengths.
+            check(
+                "graphExecute",
+                unsafe {
+                    (self.fns.execute)(
+                        fg.graph,
+                        &exec_in,
+                        1,
+                        &mut exec_out,
+                        1,
+                        null_mut(),
+                        null_mut(),
+                    )
+                },
+                &mut trace,
+            )?;
+            // Vectorization-friendly finite check over all FP16 outputs.
+            let mut has_nonfinite = false;
+            for chunk in output.chunks_exact(8) {
+                let any = ((chunk[0] & 0x7c00) == 0x7c00)
+                    | ((chunk[1] & 0x7c00) == 0x7c00)
+                    | ((chunk[2] & 0x7c00) == 0x7c00)
+                    | ((chunk[3] & 0x7c00) == 0x7c00)
+                    | ((chunk[4] & 0x7c00) == 0x7c00)
+                    | ((chunk[5] & 0x7c00) == 0x7c00)
+                    | ((chunk[6] & 0x7c00) == 0x7c00)
+                    | ((chunk[7] & 0x7c00) == 0x7c00);
+                if any {
+                    has_nonfinite = true;
+                    break;
+                }
+            }
+            if !has_nonfinite {
+                for &bits in output.chunks_exact(8).remainder() {
+                    if (bits & 0x7c00) == 0x7c00 {
+                        has_nonfinite = true;
+                        break;
+                    }
+                }
+            }
+            if has_nonfinite {
+                if let Some((index, &bits)) = output
+                    .iter()
+                    .enumerate()
+                    .find(|(_, bits)| (**bits & 0x7c00) == 0x7c00)
+                {
+                    return Err(format!(
+                        "{trace}; graphExecute produced nonfinite FP16 at index {index}: {bits:#06x}"
+                    ));
+                }
+            }
+            Ok(trace)
+        })();
+        let captured = take_session_errors();
+        match outcome {
+            Ok(trace) => Ok(trace),
+            Err(error) => Err(attach_session_errors(error, &captured)),
         }
     }
 
@@ -1557,6 +2293,7 @@ impl HtpSession {
     fn close(mut self) -> Result<String, String> {
         clear_session_errors();
         self.compiled.clear();
+        self.fused.clear();
         drop(self.power.take());
         let mut close_trace = String::new();
         let result = self.handles.close(&mut close_trace);

@@ -596,6 +596,49 @@ fn cadence_rate(cadence: Cadence) -> (u32, u32) {
     }
 }
 
+/// Best-effort lookup for the built-in AI weights (used by non-DVD intake
+/// paths that also support software fallback in minimal test environments).
+pub(crate) fn optional_model_weights() -> Option<PathBuf> {
+    dvd_model_weights().ok()
+}
+
+/// The built-in AI weights for DVD conversion. A configured weights path wins;
+/// otherwise the copy bundled beside the executable is used. A missing model is
+/// an error rather than a silent drop to the software resampler, because the AI
+/// stage is part of the delivered picture.
+fn dvd_model_weights() -> R<PathBuf> {
+    let mut extra = crate::overrides::ExtraSettings::default();
+    if std::env::var_os("DISC_LIBRARY_DATA").is_none() {
+        if let Ok(text) = fs::read_to_string(crate::overrides::default_data_dir().join("settings")) {
+            extra.load_from_lines(text.lines().skip(16));
+        }
+    }
+    let resolved = crate::overrides::resolve_node_weights(&extra);
+    let bundled = std::env::current_exe().ok().and_then(|path| {
+        let beside = path.with_file_name("general.safetensors");
+        if beside.is_file() {
+            return Some(beside);
+        }
+        let parent = path
+            .parent()
+            .and_then(|dir| dir.parent())
+            .map(|dir| dir.join("general.safetensors"));
+        if parent.as_ref().is_some_and(|p| p.is_file()) {
+            return parent;
+        }
+        Some(beside)
+    });
+    let path = if matches!(resolved.source, crate::overrides::OverrideSource::Default) {
+        bundled.unwrap_or_else(|| PathBuf::from(resolved.value))
+    } else {
+        PathBuf::from(resolved.value)
+    };
+    if !path.is_file() {
+        return Err(format!("Built-in AI model weights are missing: {}", path.display()));
+    }
+    Ok(path)
+}
+
 fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String> {
     let (_, fps, frame_ms) = cadence.timing();
     let bytes=crate::playback::complete_read(job)?;
@@ -625,6 +668,24 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
         }
         Ok(())
     };
+    let weights=dvd_model_weights()?;
+    let extra=crate::overrides::load_extra_settings();
+    let ai_backend=crate::overrides::resolve_upscale_ai_backend(&extra).value;
+    let ai_denoise=crate::overrides::resolve_upscale_denoise(&extra).value;
+    let ai_sharpen=crate::overrides::resolve_upscale_sharpen(&extra).value;
+    let mut neural_engine:Option<crate::upscale_rust::Engine>=None;
+    let mut neural_plan:Option<crate::upscale_rust::Plan>=None;
+    let mut neural=|rgb:&[u8],sw:usize,sh:usize,tw:usize,th:usize|->R<Vec<u8>>{
+        let plan=crate::upscale_rust::Plan::validate(sw as u64,sh as u64,tw as u64,th as u64)?;
+        if neural_plan!=Some(plan){
+            neural_engine=Some(crate::upscale_rust::Engine::open(
+                &ai_backend,Some(&weights),plan,ai_denoise,ai_sharpen)?);
+            neural_plan=Some(plan);
+        }
+        neural_engine.as_mut()
+            .ok_or_else(||"The AI enhancement engine did not open".to_string())?
+            .upscale_frame(rgb)
+    };
     let mut request=crate::media_pipeline::EncodeRequest{
         source:&source_path,
         output:&output_path,
@@ -640,17 +701,22 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
         frame_rate:Some((numerator,denominator)),
         target:Some(plan.scaled),
         pad:Some(plan.output),
-        detail:!q.grain(),
+        // The AI model performs detail restoration and sharpening itself;
+        // running the separate planar detail filter first double-processes it.
+        detail:false,
         grain:None,
         audio_stream:Some(audio_pid),
         // The sound of a cut title sits in its own file, so it is carried
         // over by hand.
         audio_out:if elementary{None}else{Some(&audio_path)},
-        neural:None,
+        neural:Some(&mut neural),
         progress:&mut progress_report,
     };
     let report=crate::media_pipeline::encode(&mut request)
         .map_err(|e|{ if e.contains("damaged")||e.contains("corrupt"){format!("Damaged DVD picture or sound. Clean the disc and retry. {e}")}else{e} })?;
+    drop(request);
+    drop(neural);
+    let ai_report=neural_engine.as_ref().map(|engine|engine.describe()).unwrap_or_default();
     if elementary {
         // The cut title keeps its sound in the file the disc read left.
         fs::copy(job.join("program.ac3"),&audio_path).msg()?;
@@ -674,7 +740,7 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
         }
     }
     validate_dolby(job,idx)?;
-    let receipt = json!({"encoder":q.select_encoder(false).name(),"codec":q.select_encoder(false).codec(),"selection":idx,"frame_rate":fps,"source_bytes":bytes,"frames":frames,"video_ms":millis,"filter":vf,"audio":format!("0:i:0x{audio_pid:02x}")});
+    let receipt = json!({"encoder":q.select_encoder(false).name(),"codec":q.select_encoder(false).codec(),"selection":idx,"frame_rate":fps,"source_bytes":bytes,"frames":frames,"video_ms":millis,"filter":vf,"audio":format!("0:i:0x{audio_pid:02x}"),"ai":ai_report});
     save(&job.join("encoded.json"), &receipt.to_string())?;
     let _ = report;
     Ok(receipt.to_string())
