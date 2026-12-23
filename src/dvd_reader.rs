@@ -797,6 +797,9 @@ pub fn extract_from_source(
         });
 
         let mut reader_err: Option<String> = None;
+        let mut initial_probe_errors: usize = 0;
+        let mut window_errors: usize = 0;
+        let mut window_clean_sectors: usize = 0;
         // When probing a recovery jump (fast_dead_zone_bail), start with a
         // 1-sector probe so landing inside a wide dead zone avoids 4 wasted
         // multi-second bulk bisections, then jump straight to full bulk speed
@@ -829,6 +832,11 @@ pub fn extract_from_source(
                     Ok(n) if n > 0 => {
                         consecutive_skips = 0;
                         clean_since_error = clean_since_error.saturating_add(n);
+                        window_clean_sectors = window_clean_sectors.saturating_add(n);
+                        if window_clean_sectors >= 512 {
+                            window_errors = 0;
+                            window_clean_sectors = 0;
+                        }
                         if opts.fast_dead_zone_bail && current_bulk < max_bulk_cap {
                             // Graduated ramp (1 -> 16 -> 512) so an isolated
                             // readable sector inside a dead scratch zone does
@@ -859,6 +867,10 @@ pub fn extract_from_source(
                             // Exponential bisection (512 -> 128 -> 32 -> 8 -> 1) isolates a
                             // scratched sector in ~4 probes instead of hammering it 400x with
                             // repeated 1 MB reads.
+                            if processed_sectors < 2048 {
+                                initial_probe_errors += 1;
+                            }
+                            window_errors += 1;
                             current_bulk = (chunk_want / 4).max(1);
                         }
                         clean_since_error = 0;
@@ -893,6 +905,10 @@ pub fn extract_from_source(
                         }
                         if !got {
                             let _ = reader_recycle_tx.send(bulk_buf);
+                            if processed_sectors < 2048 {
+                                initial_probe_errors += 1;
+                            }
+                            window_errors += 1;
                             let skip_step = if opts.fast_dead_zone_bail
                                 && processed_sectors <= 32
                                 && consecutive_skips == 0
@@ -929,11 +945,18 @@ pub fn extract_from_source(
                             stats.skipped_sectors += skip_step as u64;
                             consecutive_skips += skip_step;
                             let dead_zone_hit = opts.fast_dead_zone_bail
-                                && processed_sectors <= 64
-                                && consecutive_skips >= 17;
-                            if dead_zone_hit || consecutive_skips > opts.max_consecutive_skips {
+                                && ((processed_sectors <= 64 && consecutive_skips >= 17)
+                                    || (processed_sectors < 2048
+                                        && (initial_probe_errors >= 4
+                                            || stats.skipped_sectors >= 64)));
+                            let patchy_crawl_hit =
+                                opts.fast_dead_zone_bail && window_errors >= 12;
+                            if dead_zone_hit
+                                || patchy_crawl_hit
+                                || consecutive_skips > opts.max_consecutive_skips
+                            {
                                 reader_err = Some(format!(
-                                    "Too many consecutive unreadable DVD sectors ({consecutive_skips}) at sector {sec}"
+                                    "Too many consecutive unreadable DVD sectors ({consecutive_skips}, {initial_probe_errors} probe errors) at sector {sec}"
                                 ));
                                 break 'cells;
                             }
@@ -1625,5 +1648,36 @@ mod tests {
                 speck.max_failed_count
             );
         }
+
+        // Verify a patchy dying-sector ring (where 2 out of every 3 sectors read
+        // cleanly and reset consecutive_skips, like VTS_03_5.VOB Chapter 19)
+        // bails cleanly after 4 CRC errors instead of crawling for days.
+        struct PatchyBandSource {
+            failed_calls: usize,
+        }
+        impl SectorSource for PatchyBandSource {
+            fn read_sectors(&mut self, sec: u64, count: usize, buf: &mut [u8]) -> io::Result<usize> {
+                let end = sec + count as u64;
+                if (sec..end).any(|s| s > 0 && s % 3 == 0) {
+                    self.failed_calls += 1;
+                    return Err(io::Error::from_raw_os_error(23));
+                }
+                for i in 0..count {
+                    buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]
+                        .copy_from_slice(&make_pack(0xE0, None, false));
+                }
+                Ok(count)
+            }
+        }
+        let mut patchy = PatchyBandSource { failed_calls: 0 };
+        let err = extract_from_source(&mut patchy, &pgc, &out_path, &opts, |_, _| Ok(()))
+            .expect_err("patchy dying-sector band must bail instead of crawling");
+        let _ = fs::remove_file(&out_path);
+        assert!(err.contains("Too many consecutive unreadable DVD sectors"), "{err}");
+        assert!(
+            patchy.failed_calls <= 8,
+            "patchy band must bail quickly, got {} failed calls",
+            patchy.failed_calls
+        );
     }
 }

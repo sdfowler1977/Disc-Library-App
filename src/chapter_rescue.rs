@@ -480,7 +480,8 @@ impl Job {
         for i in 1..parts.len().min(9) {
             let left = parts[i - 1].end;
             let right = parts[i].start;
-            if right.saturating_sub(left) < 2000 {
+            let gap = right.saturating_sub(left);
+            if gap < 2000 || gap > 90_000 {
                 continue;
             }
 
