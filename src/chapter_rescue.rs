@@ -736,7 +736,7 @@ impl Job {
                     && old["ai_gap_repair"] == true
                     && fs::read_to_string(decode)
                         .is_ok_and(|s| s.trim_end().ends_with("progress=end"))
-                    && media::probe(&path).is_ok_and(|v| {
+                    && crate::media_pipeline::source::probe(&path).is_ok_and(|v| {
                         (v.ticks / 10000).abs_diff(expected_cached_ms) <= 2500
                     })
                 {
@@ -960,7 +960,7 @@ impl Job {
                 "part-{i}-{src_len}-{w}x{h}-{part_bitrate_kbps}-{tier_tag}.mp4"
             ));
             if cached_part.is_file() {
-                if let Ok(info) = media::probe(&cached_part) {
+                if let Ok(info) = crate::media_pipeline::source::probe(&cached_part) {
                     let actual_ms = info.ticks / 10000;
                     if actual_ms > 0 && actual_ms.abs_diff(duration) <= tol {
                         self.event(
@@ -1047,7 +1047,7 @@ impl Job {
                 None => crate::media_pipeline::encode(&mut request).map(|_| ()),
             }?;
             self.check()?;
-            let info = media::probe(&output)?;
+            let info = crate::media_pipeline::source::probe(&output)?;
             let actual_ms = info.ticks / 10000;
             if actual_ms.abs_diff(duration) > tol {
                 return Err(format!(
@@ -1321,13 +1321,18 @@ impl Job {
                 crate::media_pipeline::analysis::count_decoded_frames(&temp).map(|_| ())
             },
         )?;
-        let info = media::probe(&temp)?;
+        let info = crate::media_pipeline::source::probe(&temp)?;
         if (info.ticks / 10000).abs_diff(total) > 2500
             || info.video != crate::media_pipeline::source::VIDEO_H264
             || (info.audio != crate::media_pipeline::source::AUDIO_AAC
                 && info.audio != crate::media_pipeline::source::AUDIO_AC3)
         {
-            return Err("Chapter review did not verify".into());
+            return Err(format!(
+                "Chapter review did not verify (ticks={}ms vs {total}ms, video=0x{:08x}, audio=0x{:08x})",
+                info.ticks / 10000,
+                info.video,
+                info.audio
+            ));
         }
         let name = format!(
             "Incomplete-{}-{stamp}.mp4",
