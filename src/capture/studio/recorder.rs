@@ -1848,6 +1848,14 @@ fn register_scene_sources(
                 )?;
                 session.registry_mut().register_srt(&id, source);
             }
+            SourceKind::NetworkStream if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                session
+                    .registry_mut()
+                    .register_network_stream(&id, &id, stop.clone())?;
+            }
             _ => {}
         }
     }
