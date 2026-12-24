@@ -232,6 +232,19 @@ pub fn cli(a: &[String]) -> R<String> {
     "--disc-plan"=>crate::series::inspect(Path::new(arg(2)?),arg(3)?),
     "--disc-log"=>crate::reliability::export().map(|p|p.display().to_string()),
  "--resume-chapters"=>crate::queue::resume_chapters(arg(2)?),
+ "--set-title" => {
+     let p = Path::new(arg(2)?);
+     let new_title = arg(3)?;
+     let prev = crate::media_pipeline::mp4::read_mp4_title(p).ok().flatten();
+     crate::media_pipeline::mp4::set_mp4_title(p, new_title)?;
+     let verified = crate::media_pipeline::mp4::read_mp4_title(p)?;
+     Ok(serde_json::json!({
+         "path": p.display().to_string(),
+         "previous_title": prev,
+         "title": verified,
+     })
+     .to_string())
+ }
  "--resume-queen"=>crate::queue::resume_queen(arg(2)?,arg(3)?),
  "--dvd-selection"=>crate::playback::preferred(Path::new(arg(2)?),arg(3)?.parse().map_err(|_|"Invalid title")?,arg(4)?.parse().map_err(|_|"Invalid track")?).map(|v|v.to_string()),
  "--check-dvd-read"=>crate::playback::check_reader(Path::new(arg(2)?)).map(|_|"DVD reader confirmed end of title".into()),
