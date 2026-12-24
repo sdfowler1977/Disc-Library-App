@@ -138,30 +138,30 @@ const PROFILE_H264_MAIN: i32 = 6;
 const PROFILE_HEVC_MAIN: i32 = 17;
 const PROFILE_HEVC_MAIN10: i32 = 18;
 const PROFILE_AV1_PROFILE0: i32 = 32;
-/// The entry point an encoder is driven through.
+/// The entry point an encoder is driven through (`VAEntrypointEncSlice` / `LP`).
 const ENTRY_POINT_ENCODE: i32 = 6;
+const ENTRY_POINT_ENCODE_LP: i32 = 8;
 /// The status that means the driver took the request.
 const STATUS_SUCCESS: i32 = 0;
-/// The attribute that names the picture format the encoder takes.
+/// `VAConfigAttribType` constants from `va/va.h`.
 const CONFIG_ATTRIB_RT_FORMAT: i32 = 0;
-/// The flag that asks the driver to fill the attribute's value in.
-const CONFIG_ATTRIB_GETTABLE: u32 = 0x0000_0001;
+const CONFIG_ATTRIB_RATE_CONTROL: i32 = 1;
+const CONFIG_ATTRIB_ENC_PACKED_HEADERS: i32 = 10;
 /// The picture format an encoder takes, eight bits a sample.
 const RT_FORMAT_YUV420: u32 = 0x0000_0001;
 /// The picture format an encoder takes, ten bits a sample.
 const RT_FORMAT_YUV420_10: u32 = 0x0000_0100;
+const VA_RC_CBR: u32 = 0x0000_0002;
+const VA_RC_VBR: u32 = 0x0000_0004;
+const VA_ENC_PACKED_HEADER_SEQUENCE: u32 = 0x0000_0001;
+const VA_ENC_PACKED_HEADER_PICTURE: u32 = 0x0000_0002;
 
-/// One attribute the driver library is asked about.
-///
-/// The layout is the one the driver library publishes: the attribute's kind,
-/// the flags that say how it may be used, the size of the value and the
-/// value itself.
+/// Exact 8-byte `VAConfigAttrib` layout from `va/va.h`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct VaConfigAttrib {
     kind: i32,
-    flags: u32,
-    size: u32,
-    value: *mut c_void,
+    value: u32,
 }
 
 type VaGetDisplay = unsafe extern "C" fn(fd: i32) -> P;
@@ -170,12 +170,21 @@ type VaCreateConfig = unsafe extern "C" fn(
     dpy: P,
     profile: i32,
     entrypoint: i32,
-    attribs: *const VaConfigAttrib,
+    attribs: *mut VaConfigAttrib,
     count: i32,
     config: *mut u32,
 ) -> i32;
 type VaDestroyConfig = unsafe extern "C" fn(dpy: P, config: u32) -> i32;
 type VaTerminate = unsafe extern "C" fn(dpy: P) -> i32;
+
+/// Open `libva.so.2` and locate `vaGetDisplayDRM` (in `libva-drm.so.2` or `libva.so.2`).
+fn open_va_libs() -> Option<(P, P)> {
+    let va = open("libva.so.2")?;
+    let get_display = open("libva-drm.so.2")
+        .and_then(|drm| lookup(drm, "vaGetDisplayDRM"))
+        .or_else(|| lookup(va, "vaGetDisplayDRM"))?;
+    Some((va, get_display))
+}
 
 /// The encoders the driver library offers.
 ///
@@ -185,11 +194,10 @@ type VaTerminate = unsafe extern "C" fn(dpy: P) -> i32;
 /// it was asked about. A machine with no driver library or no render node
 /// has no hardware encoder to find, and the answer is empty.
 fn driver_library_families() -> Vec<EncoderFamily> {
-    let Some(handle) = open("libva.so.2") else {
+    let Some((handle, get_display)) = open_va_libs() else {
         return Vec::new();
     };
-    let (Some(get_display), Some(initialize), Some(create), Some(destroy), Some(terminate)) = (
-        lookup(handle, "vaGetDisplayDRM"),
+    let (Some(initialize), Some(create), Some(destroy), Some(terminate)) = (
         lookup(handle, "vaInitialize"),
         lookup(handle, "vaCreateConfig"),
         lookup(handle, "vaDestroyConfig"),
@@ -234,25 +242,20 @@ fn driver_library_families() -> Vec<EncoderFamily> {
             (RT_FORMAT_YUV420_10, PixelFormat::P010),
         ] {
             let mut config = 0u32;
-            let attrib = VaConfigAttrib {
+            let mut attrib = VaConfigAttrib {
                 kind: CONFIG_ATTRIB_RT_FORMAT,
-                flags: CONFIG_ATTRIB_GETTABLE,
-                size: 4,
-                value: &render as *const u32 as *mut c_void,
+                value: render,
             };
-            // SAFETY: the display is live, the attribute list is live for the
-            // call and the configuration is written into a live variable.
-            let status = unsafe {
-                create(
-                    display,
-                    profile,
-                    ENTRY_POINT_ENCODE,
-                    &attrib,
-                    1,
-                    &mut config,
-                )
-            };
-            if status != STATUS_SUCCESS {
+            let mut created = false;
+            for ep in [ENTRY_POINT_ENCODE, ENTRY_POINT_ENCODE_LP] {
+                // SAFETY: the display is live, `attrib` is live, and `config` is writable.
+                let status = unsafe { create(display, profile, ep, &mut attrib, 1, &mut config) };
+                if status == STATUS_SUCCESS {
+                    created = true;
+                    break;
+                }
+            }
+            if !created {
                 continue;
             }
             families.push(EncoderFamily {
@@ -1565,6 +1568,1123 @@ impl Drop for NvencH264LiveEncoder {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live Linux VA-API (`libva.so.2` + `libva-drm.so.2`) H.264 / HEVC Encoder
+// (Intel Arc / Iris Xe / UHD & AMD Mesa RadeonSI RDNA2/3/4)
+// ---------------------------------------------------------------------------
+
+const VA_INVALID_ID: u32 = 0xFFFF_FFFF;
+const VA_INVALID_SURFACE: u32 = 0xFFFF_FFFF;
+const VA_PICTURE_H264_INVALID: u32 = 0x0000_0001;
+const VA_PICTURE_HEVC_INVALID: u32 = 0x0000_0001;
+
+const VA_BUF_ENC_CODED: i32 = 21;
+const VA_BUF_ENC_SEQ: i32 = 22;
+const VA_BUF_ENC_PIC: i32 = 23;
+const VA_BUF_ENC_SLICE: i32 = 24;
+const VA_BUF_ENC_PACKED_HDR_PARAM: i32 = 25;
+const VA_BUF_ENC_PACKED_HDR_DATA: i32 = 26;
+const VA_BUF_ENC_MISC: i32 = 27;
+
+const VA_MISC_FRAMERATE: i32 = 1;
+const VA_MISC_RATE_CONTROL: i32 = 2;
+
+const VA_SURFACE_ATTRIB_PIXEL_FORMAT: i32 = 0;
+const VA_SURFACE_ATTRIB_SETTABLE: u32 = 0x0000_0002;
+const VA_GENERIC_VALUE_TYPE_INTEGER: i32 = 1;
+const VA_FOURCC_NV12: u32 = u32::from_le_bytes(*b"NV12");
+const VA_FOURCC_P010: u32 = u32::from_le_bytes(*b"P010");
+
+#[repr(C)]
+struct VaGenericValue {
+    ty: i32,
+    val_i32: i32,
+    _pad: u64,
+}
+
+#[repr(C)]
+struct VaSurfaceAttrib {
+    ty: i32,
+    flags: u32,
+    value: VaGenericValue,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct VaImageFormat {
+    fourcc: u32,
+    byte_order: u32,
+    bits_per_pixel: u32,
+    depth: u32,
+    red_mask: u32,
+    green_mask: u32,
+    blue_mask: u32,
+    alpha_mask: u32,
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct VaImage {
+    image_id: u32,
+    format: VaImageFormat,
+    buf: u32,
+    width: u16,
+    height: u16,
+    data_size: u32,
+    num_planes: u32,
+    pitches: [u32; 3],
+    offsets: [u32; 3],
+    num_palette_entries: i32,
+    entry_bytes: i32,
+    component_order: [i8; 4],
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+struct VaCodedBufferSegment {
+    size: u32,
+    bit_offset: u32,
+    status: u32,
+    reserved: u32,
+    buf: P,
+    next: *mut VaCodedBufferSegment,
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+struct VaEncPackedHeaderParameterBuffer {
+    ty: u32,
+    bit_length: u32,
+    has_emulation_bytes: u8,
+    _pad: [u8; 3],
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+struct VaEncMiscRateControl {
+    misc_type: i32,
+    bits_per_second: u32,
+    target_percentage: u32,
+    window_size: u32,
+    initial_qp: u32,
+    min_qp: u32,
+    basic_unit_size: u32,
+    rc_flags: u32,
+    icq_quality_factor: u32,
+    max_qp: u32,
+    quality_factor: u32,
+    target_frame_size: u32,
+    va_reserved: [u32; 2],
+}
+
+#[repr(C)]
+struct VaEncMiscFrameRate {
+    misc_type: i32,
+    framerate: u32,
+    framerate_flags: u32,
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VaPictureH264 {
+    picture_id: u32,
+    frame_idx: u32,
+    flags: u32,
+    top_field_order_cnt: i32,
+    bottom_field_order_cnt: i32,
+    va_reserved: [u32; 4],
+}
+
+impl Default for VaPictureH264 {
+    fn default() -> Self {
+        Self {
+            picture_id: VA_INVALID_SURFACE,
+            frame_idx: 0,
+            flags: VA_PICTURE_H264_INVALID,
+            top_field_order_cnt: 0,
+            bottom_field_order_cnt: 0,
+            va_reserved: [0; 4],
+        }
+    }
+}
+
+#[repr(C)]
+struct VaEncSeqParamH264 {
+    seq_parameter_set_id: u8,
+    level_idc: u8,
+    _pad0: u16,
+    intra_period: u32,
+    intra_idr_period: u32,
+    ip_period: u32,
+    bits_per_second: u32,
+    max_num_ref_frames: u32,
+    picture_width_in_mbs: u16,
+    picture_height_in_mbs: u16,
+    seq_fields: u32,
+    bit_depth_luma_minus8: u8,
+    bit_depth_chroma_minus8: u8,
+    num_ref_frames_in_pic_order_cnt_cycle: u8,
+    _pad1: u8,
+    offset_for_non_ref_pic: i32,
+    offset_for_top_to_bottom_field: i32,
+    offset_for_ref_frame: [i32; 256],
+    frame_cropping_flag: u8,
+    _pad2: [u8; 3],
+    frame_crop_left_offset: u32,
+    frame_crop_right_offset: u32,
+    frame_crop_top_offset: u32,
+    frame_crop_bottom_offset: u32,
+    vui_parameters_present_flag: u8,
+    _pad3: [u8; 3],
+    vui_fields: u32,
+    aspect_ratio_info_present_flag: u8,
+    aspect_ratio_idc: u8,
+    sar_width: u16,
+    sar_height: u16,
+    _pad4: u16,
+    num_units_in_tick: u32,
+    time_scale: u32,
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+struct VaEncPicParamH264 {
+    curr_pic: VaPictureH264,
+    reference_frames: [VaPictureH264; 16],
+    coded_buf: u32,
+    pic_parameter_set_id: u8,
+    seq_parameter_set_id: u8,
+    last_picture: u8,
+    _pad0: u8,
+    frame_num: u16,
+    pic_init_qp: u8,
+    num_ref_idx_l0_active_minus1: u8,
+    num_ref_idx_l1_active_minus1: u8,
+    chroma_qp_index_offset: i8,
+    second_chroma_qp_index_offset: i8,
+    _pad1: u8,
+    pic_fields: u32,
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+struct VaEncSliceParamH264 {
+    macroblock_address: u32,
+    num_macroblocks: u32,
+    macroblock_info: u32,
+    slice_type: u8,
+    pic_parameter_set_id: u8,
+    idr_pic_id: u16,
+    pic_order_cnt_lsb: u16,
+    _pad0: u16,
+    delta_pic_order_cnt_bottom: i32,
+    delta_pic_order_cnt: [i32; 2],
+    direct_spatial_mv_pred_flag: u8,
+    num_ref_idx_active_override_flag: u8,
+    num_ref_idx_l0_active_minus1: u8,
+    num_ref_idx_l1_active_minus1: u8,
+    ref_pic_list0: [VaPictureH264; 32],
+    ref_pic_list1: [VaPictureH264; 32],
+    luma_log2_weight_denom: u8,
+    chroma_log2_weight_denom: u8,
+    luma_weight_l0_flag: u8,
+    _pad1: u8,
+    luma_weight_l0: [i16; 32],
+    luma_offset_l0: [i16; 32],
+    chroma_weight_l0_flag: u8,
+    _pad2: u8,
+    chroma_weight_l0: [[i16; 2]; 32],
+    chroma_offset_l0: [[i16; 2]; 32],
+    luma_weight_l1_flag: u8,
+    _pad3: u8,
+    luma_weight_l1: [i16; 32],
+    luma_offset_l1: [i16; 32],
+    chroma_weight_l1_flag: u8,
+    _pad4: u8,
+    chroma_weight_l1: [[i16; 2]; 32],
+    chroma_offset_l1: [[i16; 2]; 32],
+    cabac_init_idc: u8,
+    slice_qp_delta: i8,
+    disable_deblocking_filter_idc: u8,
+    slice_alpha_c0_offset_div2: i8,
+    slice_beta_offset_div2: i8,
+    _pad5: [u8; 3],
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VaPictureHevc {
+    picture_id: u32,
+    pic_order_cnt: i32,
+    flags: u32,
+    va_reserved: [u32; 4],
+}
+
+impl Default for VaPictureHevc {
+    fn default() -> Self {
+        Self {
+            picture_id: VA_INVALID_SURFACE,
+            pic_order_cnt: 0,
+            flags: VA_PICTURE_HEVC_INVALID,
+            va_reserved: [0; 4],
+        }
+    }
+}
+
+#[repr(C)]
+struct VaEncSeqParamHevc {
+    general_profile_idc: u8,
+    general_level_idc: u8,
+    general_tier_flag: u8,
+    _pad0: u8,
+    intra_period: u32,
+    intra_idr_period: u32,
+    ip_period: u32,
+    bits_per_second: u32,
+    pic_width_in_luma_samples: u16,
+    pic_height_in_luma_samples: u16,
+    seq_fields: u32,
+    log2_min_luma_coding_block_size_minus3: u8,
+    log2_diff_max_min_luma_coding_block_size: u8,
+    log2_min_transform_block_size_minus2: u8,
+    log2_diff_max_min_transform_block_size: u8,
+    max_transform_hierarchy_depth_inter: u8,
+    max_transform_hierarchy_depth_intra: u8,
+    pcm_sample_bit_depth_luma_minus1: u8,
+    pcm_sample_bit_depth_chroma_minus1: u8,
+    log2_min_pcm_luma_coding_block_size_minus3: u8,
+    log2_max_pcm_luma_coding_block_size_minus3: u8,
+    vui_parameters_present_flag: u8,
+    _pad1: u8,
+    vui_fields: u32,
+    aspect_ratio_idc: u8,
+    _pad2: u8,
+    sar_width: u16,
+    sar_height: u16,
+    _pad3: u16,
+    vui_num_units_in_tick: u32,
+    vui_time_scale: u32,
+    scc_fields: u32,
+    va_reserved: [u32; 7],
+}
+
+#[repr(C)]
+struct VaEncPicParamHevc {
+    decoded_curr_pic: VaPictureHevc,
+    reference_frames: [VaPictureHevc; 15],
+    coded_buf: u32,
+    collocated_ref_pic_index: u8,
+    last_picture: u8,
+    pic_init_qp: u8,
+    diff_cu_qp_delta_depth: u8,
+    pps_cb_qp_offset: i8,
+    pps_cr_qp_offset: i8,
+    num_tile_columns_minus1: u8,
+    num_tile_rows_minus1: u8,
+    column_width_minus1: [u8; 19],
+    row_height_minus1: [u8; 21],
+    log2_parallel_merge_level_minus2: u8,
+    ctu_max_bitsize_allowed: u8,
+    num_ref_idx_l0_default_active_minus1: u8,
+    num_ref_idx_l1_default_active_minus1: u8,
+    slice_pic_parameter_set_id: u8,
+    nal_unit_type: u8,
+    _pad0: [u8; 2],
+    pic_fields: u32,
+    hierarchical_level_plus1: u8,
+    _pad1: [u8; 3],
+    va_reserved: [u32; 7],
+}
+
+#[repr(C)]
+struct VaEncSliceParamHevc {
+    slice_segment_address: u32,
+    num_ctu_in_slice: u32,
+    slice_type: u8,
+    slice_pic_parameter_set_id: u8,
+    num_ref_idx_l0_active_minus1: u8,
+    num_ref_idx_l1_active_minus1: u8,
+    ref_pic_list0: [VaPictureHevc; 15],
+    ref_pic_list1: [VaPictureHevc; 15],
+    luma_log2_weight_denom: u8,
+    delta_chroma_log2_weight_denom: i8,
+    delta_luma_weight_l0: [i8; 15],
+    luma_offset_l0: [i8; 15],
+    delta_chroma_weight_l0: [[i8; 2]; 15],
+    chroma_offset_l0: [[i8; 2]; 15],
+    delta_luma_weight_l1: [i8; 15],
+    luma_offset_l1: [i8; 15],
+    delta_chroma_weight_l1: [[i8; 2]; 15],
+    chroma_offset_l1: [[i8; 2]; 15],
+    max_num_merge_cand: u8,
+    slice_qp_delta: i8,
+    slice_cb_qp_offset: i8,
+    slice_cr_qp_offset: i8,
+    slice_beta_offset_div2: i8,
+    slice_tc_offset_div2: i8,
+    slice_fields: u32,
+    pred_weight_table_bit_offset: u32,
+    pred_weight_table_bit_length: u32,
+    va_reserved: [u32; 6],
+}
+
+type VaCreateSurfaces = unsafe extern "C" fn(
+    dpy: P,
+    format: u32,
+    width: u32,
+    height: u32,
+    surfaces: *mut u32,
+    num_surfaces: u32,
+    attrib_list: *mut VaSurfaceAttrib,
+    num_attribs: u32,
+) -> i32;
+type VaDestroySurfaces = unsafe extern "C" fn(dpy: P, surfaces: *mut u32, num_surfaces: i32) -> i32;
+type VaCreateContext = unsafe extern "C" fn(
+    dpy: P,
+    config_id: u32,
+    picture_width: i32,
+    picture_height: i32,
+    flag: i32,
+    render_targets: *mut u32,
+    num_render_targets: i32,
+    context: *mut u32,
+) -> i32;
+type VaDestroyContext = unsafe extern "C" fn(dpy: P, context: u32) -> i32;
+type VaCreateBuffer = unsafe extern "C" fn(
+    dpy: P,
+    context: u32,
+    ty: i32,
+    size: u32,
+    num_elements: u32,
+    data: P,
+    buf_id: *mut u32,
+) -> i32;
+type VaDestroyBuffer = unsafe extern "C" fn(dpy: P, buf_id: u32) -> i32;
+type VaMapBuffer = unsafe extern "C" fn(dpy: P, buf_id: u32, pbuf: *mut P) -> i32;
+type VaUnmapBuffer = unsafe extern "C" fn(dpy: P, buf_id: u32) -> i32;
+type VaBeginPicture = unsafe extern "C" fn(dpy: P, context: u32, render_target: u32) -> i32;
+type VaRenderPicture =
+    unsafe extern "C" fn(dpy: P, context: u32, buffers: *mut u32, num_buffers: i32) -> i32;
+type VaEndPicture = unsafe extern "C" fn(dpy: P, context: u32) -> i32;
+type VaSyncSurface = unsafe extern "C" fn(dpy: P, render_target: u32) -> i32;
+type VaDeriveImage = unsafe extern "C" fn(dpy: P, surface: u32, image: *mut VaImage) -> i32;
+type VaDestroyImage = unsafe extern "C" fn(dpy: P, image: u32) -> i32;
+
+struct VaApi {
+    create_config: VaCreateConfig,
+    destroy_config: VaDestroyConfig,
+    create_surfaces: VaCreateSurfaces,
+    destroy_surfaces: VaDestroySurfaces,
+    create_context: VaCreateContext,
+    destroy_context: VaDestroyContext,
+    create_buffer: VaCreateBuffer,
+    destroy_buffer: VaDestroyBuffer,
+    map_buffer: VaMapBuffer,
+    unmap_buffer: VaUnmapBuffer,
+    begin_picture: VaBeginPicture,
+    render_picture: VaRenderPicture,
+    end_picture: VaEndPicture,
+    sync_surface: VaSyncSurface,
+    derive_image: VaDeriveImage,
+    destroy_image: VaDestroyImage,
+    terminate: VaTerminate,
+}
+
+/// Real-time hardware VA-API (`libva.so.2` + `libva-drm.so.2`) live encoder
+/// supporting H.264 Main (NV12) and HEVC Main (NV12) / Main 10 (P010) on Linux
+/// Intel Arc / Iris Xe / UHD and AMD Mesa RadeonSI GPUs.
+pub struct VaapiLiveVideoEncoder {
+    api: VaApi,
+    display: P,
+    config_id: u32,
+    context_id: u32,
+    surfaces: [u32; 3], // [0]=input, [1..2]=ping-pong reconstructed DPB surfaces
+    coded_buf: u32,
+    codec: VideoCodec,
+    pixel_format: PixelFormat,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
+    gop_frames: u32,
+    frame_idx: u32,
+    idr_pic_id: u16,
+    ref_slot: usize,
+    has_ref: bool,
+    bitrate_dirty: bool,
+    packer: crate::h264_annexb::LiveBitstreamPacker,
+    _drm_node: std::fs::File,
+}
+
+// SAFETY: VA-API display/context/surfaces are exclusively owned and driven by one encoder thread.
+unsafe impl Send for VaapiLiveVideoEncoder {}
+
+impl VaapiLiveVideoEncoder {
+    pub fn open_codec(
+        codec: VideoCodec,
+        pixel_format: PixelFormat,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        gop_frames: u32,
+    ) -> Result<Self, String> {
+        if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
+            return Err(format!("Invalid VA-API video dimensions: {width}x{height}"));
+        }
+        if codec == VideoCodec::Av1 {
+            return Err("VA-API live encoder currently targets H.264 and HEVC".into());
+        }
+        let (va_lib, get_display_sym) =
+            open_va_libs().ok_or("libva.so.2 / libva-drm.so.2 not present")?;
+        macro_rules! va_sym {
+            ($name:literal, $ty:ty) => {
+                unsafe {
+                    std::mem::transmute::<P, $ty>(
+                        lookup(va_lib, $name).ok_or(concat!("Missing VA-API symbol ", $name))?,
+                    )
+                }
+            };
+        }
+        let get_display: VaGetDisplay = unsafe { std::mem::transmute(get_display_sym) };
+        let initialize: VaInitialize = va_sym!("vaInitialize", VaInitialize);
+        let api = VaApi {
+            create_config: va_sym!("vaCreateConfig", VaCreateConfig),
+            destroy_config: va_sym!("vaDestroyConfig", VaDestroyConfig),
+            create_surfaces: va_sym!("vaCreateSurfaces", VaCreateSurfaces),
+            destroy_surfaces: va_sym!("vaDestroySurfaces", VaDestroySurfaces),
+            create_context: va_sym!("vaCreateContext", VaCreateContext),
+            destroy_context: va_sym!("vaDestroyContext", VaDestroyContext),
+            create_buffer: va_sym!("vaCreateBuffer", VaCreateBuffer),
+            destroy_buffer: va_sym!("vaDestroyBuffer", VaDestroyBuffer),
+            map_buffer: va_sym!("vaMapBuffer", VaMapBuffer),
+            unmap_buffer: va_sym!("vaUnmapBuffer", VaUnmapBuffer),
+            begin_picture: va_sym!("vaBeginPicture", VaBeginPicture),
+            render_picture: va_sym!("vaRenderPicture", VaRenderPicture),
+            end_picture: va_sym!("vaEndPicture", VaEndPicture),
+            sync_surface: va_sym!("vaSyncSurface", VaSyncSurface),
+            derive_image: va_sym!("vaDeriveImage", VaDeriveImage),
+            destroy_image: va_sym!("vaDestroyImage", VaDestroyImage),
+            terminate: va_sym!("vaTerminate", VaTerminate),
+        };
+        let drm_node = render_node().ok_or("No accessible /dev/dri/renderD* node for VA-API")?;
+        // SAFETY: `drm_node` stays open inside `Self` until after `vaTerminate`.
+        let display = unsafe { get_display(drm_node.as_raw_fd()) };
+        if display.is_null() {
+            return Err("vaGetDisplayDRM returned null".into());
+        }
+        let (mut major, mut minor) = (0, 0);
+        if unsafe { initialize(display, &mut major, &mut minor) } != STATUS_SUCCESS {
+            return Err("vaInitialize failed".into());
+        }
+
+        let (profile, rt_fmt, fourcc) = match (codec, pixel_format) {
+            (VideoCodec::H264, PixelFormat::Nv12) => {
+                (PROFILE_H264_MAIN, RT_FORMAT_YUV420, VA_FOURCC_NV12)
+            }
+            (VideoCodec::Hevc, PixelFormat::Nv12) => {
+                (PROFILE_HEVC_MAIN, RT_FORMAT_YUV420, VA_FOURCC_NV12)
+            }
+            (VideoCodec::Hevc, PixelFormat::P010) => {
+                (PROFILE_HEVC_MAIN10, RT_FORMAT_YUV420_10, VA_FOURCC_P010)
+            }
+            _ => {
+                unsafe { (api.terminate)(display) };
+                return Err(format!("Unsupported VA-API pair {codec:?}/{pixel_format:?}"));
+            }
+        };
+
+        let mut config_id = VA_INVALID_ID;
+        let mut attribs_cbr = [
+            VaConfigAttrib { kind: CONFIG_ATTRIB_RT_FORMAT, value: rt_fmt },
+            VaConfigAttrib { kind: CONFIG_ATTRIB_RATE_CONTROL, value: VA_RC_CBR },
+            VaConfigAttrib {
+                kind: CONFIG_ATTRIB_ENC_PACKED_HEADERS,
+                value: VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE,
+            },
+        ];
+        let mut attribs_vbr = [
+            VaConfigAttrib { kind: CONFIG_ATTRIB_RT_FORMAT, value: rt_fmt },
+            VaConfigAttrib { kind: CONFIG_ATTRIB_RATE_CONTROL, value: VA_RC_VBR },
+        ];
+        let mut cfg_ok = false;
+        'cfg: for ep in [ENTRY_POINT_ENCODE, ENTRY_POINT_ENCODE_LP] {
+            if unsafe { (api.create_config)(display, profile, ep, attribs_cbr.as_mut_ptr(), 3, &mut config_id) }
+                == STATUS_SUCCESS
+            {
+                cfg_ok = true;
+                break 'cfg;
+            }
+            if unsafe { (api.create_config)(display, profile, ep, attribs_vbr.as_mut_ptr(), 2, &mut config_id) }
+                == STATUS_SUCCESS
+            {
+                cfg_ok = true;
+                break 'cfg;
+            }
+        }
+        if !cfg_ok {
+            unsafe { (api.terminate)(display) };
+            return Err(format!("VA-API driver does not support {codec:?}/{pixel_format:?} encode"));
+        }
+
+        let mut surfaces = [VA_INVALID_SURFACE; 3];
+        let mut surf_attrib = VaSurfaceAttrib {
+            ty: VA_SURFACE_ATTRIB_PIXEL_FORMAT,
+            flags: VA_SURFACE_ATTRIB_SETTABLE,
+            value: VaGenericValue {
+                ty: VA_GENERIC_VALUE_TYPE_INTEGER,
+                val_i32: fourcc as i32,
+                _pad: 0,
+            },
+        };
+        if unsafe {
+            (api.create_surfaces)(
+                display,
+                rt_fmt,
+                width,
+                height,
+                surfaces.as_mut_ptr(),
+                3,
+                &mut surf_attrib,
+                1,
+            )
+        } != STATUS_SUCCESS
+        {
+            unsafe {
+                (api.destroy_config)(display, config_id);
+                (api.terminate)(display);
+            }
+            return Err("vaCreateSurfaces failed".into());
+        }
+
+        let mut context_id = VA_INVALID_ID;
+        if unsafe {
+            (api.create_context)(
+                display,
+                config_id,
+                width as i32,
+                height as i32,
+                1, // VA_PROGRESSIVE
+                surfaces.as_mut_ptr(),
+                3,
+                &mut context_id,
+            )
+        } != STATUS_SUCCESS
+        {
+            unsafe {
+                (api.destroy_surfaces)(display, surfaces.as_mut_ptr(), 3);
+                (api.destroy_config)(display, config_id);
+                (api.terminate)(display);
+            }
+            return Err("vaCreateContext failed".into());
+        }
+
+        let coded_size = (width.saturating_mul(height).saturating_mul(2)).max(262_144);
+        let mut coded_buf = VA_INVALID_ID;
+        if unsafe {
+            (api.create_buffer)(
+                display,
+                context_id,
+                VA_BUF_ENC_CODED,
+                coded_size,
+                1,
+                null_mut(),
+                &mut coded_buf,
+            )
+        } != STATUS_SUCCESS
+        {
+            unsafe {
+                (api.destroy_context)(display, context_id);
+                (api.destroy_surfaces)(display, surfaces.as_mut_ptr(), 3);
+                (api.destroy_config)(display, config_id);
+                (api.terminate)(display);
+            }
+            return Err("vaCreateBuffer(VAEncCodedBufferType) failed".into());
+        }
+
+        Ok(Self {
+            api,
+            display,
+            config_id,
+            context_id,
+            surfaces,
+            coded_buf,
+            codec,
+            pixel_format,
+            width,
+            height,
+            fps: fps.max(1),
+            bitrate_bps: bitrate_kbps.max(128).saturating_mul(1_000),
+            gop_frames: gop_frames.max(1),
+            frame_idx: 0,
+            idr_pic_id: 0,
+            ref_slot: 1,
+            has_ref: false,
+            bitrate_dirty: true,
+            packer: crate::h264_annexb::LiveBitstreamPacker::new(map_linux_live_codec(codec)),
+            _drm_node: drm_node,
+        })
+    }
+
+    pub fn friendly_name(&self) -> &'static str {
+        match (self.codec, self.pixel_format) {
+            (VideoCodec::H264, _) => "Linux VA-API H.264",
+            (VideoCodec::Hevc, PixelFormat::P010) => "Linux VA-API HEVC 10-bit",
+            (VideoCodec::Hevc, PixelFormat::Nv12) => "Linux VA-API HEVC",
+            (VideoCodec::Av1, _) => "Linux VA-API AV1",
+        }
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    pub fn pixel_format(&self) -> PixelFormat {
+        self.pixel_format
+    }
+
+    pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
+        self.bitrate_bps = bitrate_kbps.max(128).saturating_mul(1_000);
+        self.bitrate_dirty = true;
+        true
+    }
+
+    fn upload_surface(&self, surface: u32, pixels: &[u8]) -> Result<(), String> {
+        let mut image = VaImage::default();
+        // SAFETY: derive linear CPU-accessible image mapping for `surface`.
+        if unsafe { (self.api.derive_image)(self.display, surface, &mut image) } != STATUS_SUCCESS {
+            return Err("vaDeriveImage failed on input surface".into());
+        }
+        let mut base = null_mut();
+        let map_st = unsafe { (self.api.map_buffer)(self.display, image.buf, &mut base) };
+        if map_st != STATUS_SUCCESS || base.is_null() {
+            unsafe { (self.api.destroy_image)(self.display, image.image_id) };
+            return Err("vaMapBuffer failed on derived surface image".into());
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let bps = match self.pixel_format {
+            PixelFormat::Nv12 => 1usize,
+            PixelFormat::P010 => 2usize,
+        };
+        let row_bytes = w * bps;
+        let y_bytes = row_bytes * h;
+        let y_pitch = (image.pitches[0] as usize).max(row_bytes);
+        let uv_pitch = (image.pitches[1] as usize).max(row_bytes);
+        let y_off = image.offsets[0] as usize;
+        let uv_off = image.offsets[1] as usize;
+        // SAFETY: destination image offsets/pitches come directly from VA-API `VaImage`.
+        unsafe {
+            let dst = base as *mut u8;
+            for r in 0..h {
+                std::ptr::copy_nonoverlapping(
+                    pixels.as_ptr().add(r * row_bytes),
+                    dst.add(y_off + r * y_pitch),
+                    row_bytes,
+                );
+            }
+            for r in 0..(h / 2) {
+                std::ptr::copy_nonoverlapping(
+                    pixels.as_ptr().add(y_bytes + r * row_bytes),
+                    dst.add(uv_off + r * uv_pitch),
+                    row_bytes,
+                );
+            }
+            let _ = (self.api.unmap_buffer)(self.display, image.buf);
+            let _ = (self.api.destroy_image)(self.display, image.image_id);
+        }
+        Ok(())
+    }
+
+    fn create_param_buf<T>(&self, ty: i32, value: &T) -> Result<u32, String> {
+        let mut id = VA_INVALID_ID;
+        // SAFETY: `value` is a live `repr(C)` struct of exact `size_of::<T>()` bytes.
+        let st = unsafe {
+            (self.api.create_buffer)(
+                self.display,
+                self.context_id,
+                ty,
+                std::mem::size_of::<T>() as u32,
+                1,
+                (value as *const T) as P,
+                &mut id,
+            )
+        };
+        if st != STATUS_SUCCESS || id == VA_INVALID_ID {
+            Err(format!("vaCreateBuffer(type={ty}) failed ({st})"))
+        } else {
+            Ok(id)
+        }
+    }
+
+    fn push_packed_header(&self, bufs: &mut Vec<u32>, hdr_type: u32, data: &[u8]) -> Result<(), String> {
+        let param = VaEncPackedHeaderParameterBuffer {
+            ty: hdr_type,
+            bit_length: (data.len() as u32).saturating_mul(8),
+            has_emulation_bytes: 1,
+            _pad: [0; 3],
+            va_reserved: [0; 4],
+        };
+        bufs.push(self.create_param_buf(VA_BUF_ENC_PACKED_HDR_PARAM, &param)?);
+        let mut data_id = VA_INVALID_ID;
+        // SAFETY: `data` is a live Annex-B byte slice copied into VA-API driver memory.
+        let st = unsafe {
+            (self.api.create_buffer)(
+                self.display,
+                self.context_id,
+                VA_BUF_ENC_PACKED_HDR_DATA,
+                data.len() as u32,
+                1,
+                data.as_ptr() as P,
+                &mut data_id,
+            )
+        };
+        if st != STATUS_SUCCESS || data_id == VA_INVALID_ID {
+            return Err(format!("vaCreateBuffer(packed header data) failed ({st})"));
+        }
+        bufs.push(data_id);
+        Ok(())
+    }
+
+    pub fn encode_frame(
+        &mut self,
+        pixels: &[u8],
+        _pts_us: u64,
+        _dur_us: u64,
+        force_keyframe: bool,
+    ) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String> {
+        let bps = match self.pixel_format {
+            PixelFormat::Nv12 => 1usize,
+            PixelFormat::P010 => 2usize,
+        };
+        let expected = (self.width as usize) * (self.height as usize) * 3 / 2 * bps;
+        if pixels.len() != expected {
+            return Err(format!(
+                "VA-API {:?} size mismatch: got {}, expected {expected}",
+                self.pixel_format,
+                pixels.len()
+            ));
+        }
+
+        let input_surface = self.surfaces[0];
+        self.upload_surface(input_surface, pixels)?;
+
+        let is_idr = force_keyframe || !self.has_ref || (self.frame_idx % self.gop_frames == 0);
+        let curr_recon_slot = if self.ref_slot == 1 { 2 } else { 1 };
+        let curr_recon = self.surfaces[curr_recon_slot];
+        let prev_recon = self.surfaces[self.ref_slot];
+
+        let mut bufs: Vec<u32> = Vec::with_capacity(12);
+        let cleanup_bufs = |api: &VaApi, dpy: P, ids: &[u32]| {
+            for &id in ids {
+                if id != VA_INVALID_ID {
+                    unsafe { let _ = (api.destroy_buffer)(dpy, id); }
+                }
+            }
+        };
+
+        let submit_res = (|| -> Result<(), String> {
+            if self.bitrate_dirty || is_idr {
+                let rc = VaEncMiscRateControl {
+                    misc_type: VA_MISC_RATE_CONTROL,
+                    bits_per_second: self.bitrate_bps,
+                    target_percentage: 90,
+                    window_size: 1_000,
+                    initial_qp: 26,
+                    min_qp: 16,
+                    basic_unit_size: 0,
+                    rc_flags: 0,
+                    icq_quality_factor: 0,
+                    max_qp: 44,
+                    quality_factor: 0,
+                    target_frame_size: 0,
+                    va_reserved: [0; 2],
+                };
+                bufs.push(self.create_param_buf(VA_BUF_ENC_MISC, &rc)?);
+                let fr = VaEncMiscFrameRate {
+                    misc_type: VA_MISC_FRAMERATE,
+                    framerate: self.fps,
+                    framerate_flags: 0,
+                    va_reserved: [0; 4],
+                };
+                bufs.push(self.create_param_buf(VA_BUF_ENC_MISC, &fr)?);
+                self.bitrate_dirty = false;
+            }
+
+            if self.codec == VideoCodec::H264 {
+                let mb_w = self.width.div_ceil(16);
+                let mb_h = self.height.div_ceil(16);
+                let crop_r = (mb_w * 16).saturating_sub(self.width) / 2;
+                let crop_b = (mb_h * 16).saturating_sub(self.height) / 2;
+                let mb_rate = mb_w.saturating_mul(mb_h).saturating_mul(self.fps.max(1));
+                let level_idc: u8 = if mb_rate > 983_040 {
+                    52
+                } else if mb_rate > 522_240 {
+                    51
+                } else if mb_rate > 245_760 {
+                    42
+                } else {
+                    40
+                };
+                if is_idr {
+                    let sps_annex =
+                        crate::h264_annexb::build_vaapi_h264_sps_annex_b(self.width, self.height, self.fps);
+                    let pps_annex = crate::h264_annexb::build_vaapi_h264_pps_annex_b(26);
+                    self.push_packed_header(&mut bufs, VA_ENC_PACKED_HEADER_SEQUENCE, &sps_annex)?;
+                    self.push_packed_header(&mut bufs, VA_ENC_PACKED_HEADER_PICTURE, &pps_annex)?;
+
+                    let mut seq: VaEncSeqParamH264 = unsafe { std::mem::zeroed() };
+                    seq.level_idc = level_idc;
+                    seq.intra_period = self.gop_frames;
+                    seq.intra_idr_period = self.gop_frames;
+                    seq.ip_period = 1;
+                    seq.bits_per_second = self.bitrate_bps;
+                    seq.max_num_ref_frames = 1;
+                    seq.picture_width_in_mbs = mb_w as u16;
+                    seq.picture_height_in_mbs = mb_h as u16;
+                    // chroma_format_idc=1 | frame_mbs_only_flag=1 | direct_8x8_inference_flag=1 | pic_order_cnt_type=2
+                    seq.seq_fields = 1 | (1 << 2) | (1 << 4) | (2 << 10);
+                    seq.frame_cropping_flag = u8::from(crop_r > 0 || crop_b > 0);
+                    seq.frame_crop_right_offset = crop_r;
+                    seq.frame_crop_bottom_offset = crop_b;
+                    seq.vui_parameters_present_flag = 1;
+                    seq.vui_fields = 1 << 1; // timing_info_present_flag
+                    seq.num_units_in_tick = 1;
+                    seq.time_scale = self.fps.saturating_mul(2);
+                    bufs.push(self.create_param_buf(VA_BUF_ENC_SEQ, &seq)?);
+                }
+
+                let frame_num = if is_idr { 0 } else { (self.frame_idx % 16) as u16 };
+                let poc = (frame_num as i32) * 2;
+                let curr_pic = VaPictureH264 {
+                    picture_id: curr_recon,
+                    frame_idx: u32::from(frame_num),
+                    flags: 0,
+                    top_field_order_cnt: poc,
+                    bottom_field_order_cnt: poc,
+                    va_reserved: [0; 4],
+                };
+                let mut ref_frames = [VaPictureH264::default(); 16];
+                if !is_idr && self.has_ref {
+                    ref_frames[0] = VaPictureH264 {
+                        picture_id: prev_recon,
+                        frame_idx: u32::from(frame_num.wrapping_sub(1) & 0xF),
+                        flags: 0x0000_0008, // VA_PICTURE_H264_SHORT_TERM_REFERENCE
+                        top_field_order_cnt: poc.saturating_sub(2),
+                        bottom_field_order_cnt: poc.saturating_sub(2),
+                        va_reserved: [0; 4],
+                    };
+                }
+                let pic = VaEncPicParamH264 {
+                    curr_pic,
+                    reference_frames: ref_frames,
+                    coded_buf: self.coded_buf,
+                    pic_parameter_set_id: 0,
+                    seq_parameter_set_id: 0,
+                    last_picture: 0,
+                    _pad0: 0,
+                    frame_num,
+                    pic_init_qp: 26,
+                    num_ref_idx_l0_active_minus1: 0,
+                    num_ref_idx_l1_active_minus1: 0,
+                    chroma_qp_index_offset: 0,
+                    second_chroma_qp_index_offset: 0,
+                    _pad1: 0,
+                    // idr_pic_flag (bit0) | reference_pic_flag (bit1) | entropy_coding_mode_flag CABAC (bit2) | deblocking (bit5)
+                    pic_fields: u32::from(is_idr) | (1 << 1) | (1 << 2) | (1 << 5),
+                    va_reserved: [0; 4],
+                };
+                bufs.push(self.create_param_buf(VA_BUF_ENC_PIC, &pic)?);
+
+                let mut slice: VaEncSliceParamH264 = unsafe { std::mem::zeroed() };
+                slice.macroblock_address = 0;
+                slice.num_macroblocks = mb_w * mb_h;
+                slice.macroblock_info = VA_INVALID_ID;
+                slice.slice_type = if is_idr { 2 } else { 0 }; // 2=I, 0=P
+                slice.idr_pic_id = self.idr_pic_id;
+                slice.ref_pic_list0 = [VaPictureH264::default(); 32];
+                slice.ref_pic_list1 = [VaPictureH264::default(); 32];
+                if !is_idr && self.has_ref {
+                    slice.ref_pic_list0[0] = ref_frames[0];
+                }
+                bufs.push(self.create_param_buf(VA_BUF_ENC_SLICE, &slice)?);
+            } else {
+                // HEVC Main (8-bit NV12) / Main 10 (10-bit P010)
+                let main10 = self.pixel_format == PixelFormat::P010;
+                let aligned_w = (self.width + 15) & !15;
+                let aligned_h = (self.height + 15) & !15;
+                let level_idc: u8 = if self.width * self.height * self.fps > 125_000_000 {
+                    153
+                } else if self.width * self.height * self.fps > 62_500_000 {
+                    123
+                } else {
+                    120
+                };
+                if is_idr {
+                    let mut seq_hdr = crate::h264_annexb::build_vaapi_hevc_vps_annex_b(
+                        main10,
+                        self.width,
+                        self.height,
+                        self.fps,
+                    );
+                    seq_hdr.extend_from_slice(&crate::h264_annexb::build_vaapi_hevc_sps_annex_b(
+                        main10,
+                        self.width,
+                        self.height,
+                        self.fps,
+                    ));
+                    let pps_hdr = crate::h264_annexb::build_vaapi_hevc_pps_annex_b(26);
+                    self.push_packed_header(&mut bufs, VA_ENC_PACKED_HEADER_SEQUENCE, &seq_hdr)?;
+                    self.push_packed_header(&mut bufs, VA_ENC_PACKED_HEADER_PICTURE, &pps_hdr)?;
+
+                    let mut seq: VaEncSeqParamHevc = unsafe { std::mem::zeroed() };
+                    seq.general_profile_idc = if main10 { 2 } else { 1 };
+                    seq.general_level_idc = level_idc;
+                    seq.intra_period = self.gop_frames;
+                    seq.intra_idr_period = self.gop_frames;
+                    seq.ip_period = 1;
+                    seq.bits_per_second = self.bitrate_bps;
+                    seq.pic_width_in_luma_samples = aligned_w as u16;
+                    seq.pic_height_in_luma_samples = aligned_h as u16;
+                    let bd = if main10 { 2u32 } else { 0u32 };
+                    // chroma_format_idc=1 | bit_depth_luma_minus8 (bits 3..5) | bit_depth_chroma_minus8 (bits 6..8) | strong_intra_smoothing (bit 10)
+                    seq.seq_fields = 1 | (bd << 3) | (bd << 6) | (1 << 10);
+                    seq.log2_diff_max_min_luma_coding_block_size = 2; // 32x32 CTU
+                    seq.log2_diff_max_min_transform_block_size = 3;
+                    bufs.push(self.create_param_buf(VA_BUF_ENC_SEQ, &seq)?);
+                }
+
+                let poc = if is_idr { 0 } else { (self.frame_idx % 256) as i32 };
+                let curr_pic = VaPictureHevc {
+                    picture_id: curr_recon,
+                    pic_order_cnt: poc,
+                    flags: 0,
+                    va_reserved: [0; 4],
+                };
+                let mut ref_frames = [VaPictureHevc::default(); 15];
+                if !is_idr && self.has_ref {
+                    ref_frames[0] = VaPictureHevc {
+                        picture_id: prev_recon,
+                        pic_order_cnt: poc.saturating_sub(1),
+                        flags: 0x0000_0010, // VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE
+                        va_reserved: [0; 4],
+                    };
+                }
+                let mut pic: VaEncPicParamHevc = unsafe { std::mem::zeroed() };
+                pic.decoded_curr_pic = curr_pic;
+                pic.reference_frames = ref_frames;
+                pic.coded_buf = self.coded_buf;
+                pic.pic_init_qp = 26;
+                pic.nal_unit_type = if is_idr { 19 } else { 1 }; // IDR_W_RADL=19, TRAIL_R=1
+                // coding_type (1=I, 2=P) | reference_pic_flag (bit 2) | cu_qp_delta_enabled (bit 7)
+                pic.pic_fields = (if is_idr { 1 } else { 2 }) | (1 << 2) | (1 << 7);
+                bufs.push(self.create_param_buf(VA_BUF_ENC_PIC, &pic)?);
+
+                let ctu_w = aligned_w.div_ceil(32);
+                let ctu_h = aligned_h.div_ceil(32);
+                let mut slice: VaEncSliceParamHevc = unsafe { std::mem::zeroed() };
+                slice.slice_segment_address = 0;
+                slice.num_ctu_in_slice = ctu_w * ctu_h;
+                slice.slice_type = if is_idr { 2 } else { 1 }; // HEVC: 2=I, 1=P
+                slice.ref_pic_list0 = [VaPictureHevc::default(); 15];
+                slice.ref_pic_list1 = [VaPictureHevc::default(); 15];
+                if !is_idr && self.has_ref {
+                    slice.ref_pic_list0[0] = ref_frames[0];
+                }
+                slice.max_num_merge_cand = 5;
+                slice.slice_fields = 1; // last_slice_of_pic_flag
+                bufs.push(self.create_param_buf(VA_BUF_ENC_SLICE, &slice)?);
+            }
+
+            // SAFETY: vaBeginPicture -> vaRenderPicture -> vaEndPicture -> vaSyncSurface.
+            unsafe {
+                if (self.api.begin_picture)(self.display, self.context_id, input_surface) != STATUS_SUCCESS {
+                    return Err("vaBeginPicture failed".into());
+                }
+                if (self.api.render_picture)(
+                    self.display,
+                    self.context_id,
+                    bufs.as_mut_ptr(),
+                    bufs.len() as i32,
+                ) != STATUS_SUCCESS
+                {
+                    let _ = (self.api.end_picture)(self.display, self.context_id);
+                    return Err("vaRenderPicture failed".into());
+                }
+                if (self.api.end_picture)(self.display, self.context_id) != STATUS_SUCCESS {
+                    return Err("vaEndPicture failed".into());
+                }
+                if (self.api.sync_surface)(self.display, input_surface) != STATUS_SUCCESS {
+                    return Err("vaSyncSurface failed".into());
+                }
+            }
+            Ok(())
+        })();
+
+        cleanup_bufs(&self.api, self.display, &bufs);
+        submit_res?;
+
+        // Read compressed bitstream segments out of `self.coded_buf`.
+        let mut seg_ptr = null_mut();
+        if unsafe { (self.api.map_buffer)(self.display, self.coded_buf, &mut seg_ptr) } != STATUS_SUCCESS
+            || seg_ptr.is_null()
+        {
+            return Err("vaMapBuffer(coded_buf) failed".into());
+        }
+        let mut annex_b = Vec::new();
+        // SAFETY: iterate linked list of `VACodedBufferSegment` owned by VA-API until `vaUnmapBuffer`.
+        unsafe {
+            let mut cur = seg_ptr as *mut VaCodedBufferSegment;
+            while !cur.is_null() {
+                let seg = &*cur;
+                if !seg.buf.is_null() && seg.size > 0 {
+                    let slice = std::slice::from_raw_parts(seg.buf as *const u8, seg.size as usize);
+                    annex_b.extend_from_slice(slice);
+                }
+                cur = seg.next;
+            }
+            let _ = (self.api.unmap_buffer)(self.display, self.coded_buf);
+        }
+
+        if is_idr {
+            self.idr_pic_id = self.idr_pic_id.wrapping_add(1);
+            self.frame_idx = 1;
+        } else {
+            self.frame_idx = self.frame_idx.wrapping_add(1);
+        }
+        self.ref_slot = curr_recon_slot;
+        self.has_ref = true;
+
+        Ok(self.packer.pack(&annex_b).into_iter().collect())
+    }
+
+    pub fn flush_frames(&mut self) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String> {
+        Ok(Vec::new())
+    }
+}
+
+impl Drop for VaapiLiveVideoEncoder {
+    fn drop(&mut self) {
+        // SAFETY: destroy all VA-API resources in reverse creation order before `_drm_node` closes.
+        unsafe {
+            if self.coded_buf != VA_INVALID_ID {
+                let _ = (self.api.destroy_buffer)(self.display, self.coded_buf);
+            }
+            if self.context_id != VA_INVALID_ID {
+                let _ = (self.api.destroy_context)(self.display, self.context_id);
+            }
+            let _ = (self.api.destroy_surfaces)(self.display, self.surfaces.as_mut_ptr(), 3);
+            if self.config_id != VA_INVALID_ID {
+                let _ = (self.api.destroy_config)(self.display, self.config_id);
+            }
+            let _ = (self.api.terminate)(self.display);
+        }
+    }
+}
+
 #[cfg(test)]
 mod nvenc_abi_tests {
     use super::*;
@@ -1576,5 +2696,8 @@ mod nvenc_abi_tests {
         assert_eq!(size_of::<NvEncCodecConfig>(), 1792);
         assert_eq!(align_of::<NvEncCodecConfig>(), 8);
         assert_eq!(NVENCAPI_VERSION, 12);
+        assert_eq!(size_of::<VaConfigAttrib>(), 8);
+        assert_eq!(size_of::<VaPictureH264>(), 36);
+        assert_eq!(size_of::<VaPictureHevc>(), 28);
     }
 }

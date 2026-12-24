@@ -529,7 +529,7 @@ pub fn start_capture_with_container(
     };
     #[cfg(target_os = "linux")]
     let (mut x11_session, rect) = {
-        let mut session = cd::X11CaptureSession::open()?;
+        let mut session = cd::LinuxDisplaySession::open()?;
         let displays = crate::capture_select::list_displays();
         let windows = if framing.source.is_window() || source.id.starts_with("hwnd:") {
             crate::capture_select::list_windows()

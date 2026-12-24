@@ -1982,15 +1982,16 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
     settings.validate()?;
     use disc_os_ffi::capture_devices as cd;
     #[cfg(target_os = "linux")]
-    let mut x11_session = cd::X11CaptureSession::open()?;
+    let mut x11_session = cd::LinuxDisplaySession::open()?;
     let mut monitors = cd::enumerate_monitors();
     #[cfg(target_os = "linux")]
     if monitors.is_empty() {
         monitors.push(cd::MonitorInfo {
-            id: "monitor:x11-screen-0".to_string(),
+            id: "monitor:linux-screen-0".to_string(),
             index: 0,
             name: format!(
-                "X11 display ({}x{})",
+                "{} display ({}x{})",
+                x11_session.backend_label(),
                 x11_session.bounds().width,
                 x11_session.bounds().height
             ),

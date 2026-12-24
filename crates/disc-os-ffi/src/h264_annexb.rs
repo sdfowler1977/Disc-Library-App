@@ -718,9 +718,358 @@ pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
     nalus
 }
 
+// ---------------------------------------------------------------------------
+// Pure-Rust Annex-B Packed Parameter Set Builders (for Linux VA-API Encoders)
+// ---------------------------------------------------------------------------
+
+struct RbspWriter {
+    bytes: Vec<u8>,
+    cur: u8,
+    bits_in_cur: u8,
+}
+
+impl RbspWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::with_capacity(64),
+            cur: 0,
+            bits_in_cur: 0,
+        }
+    }
+
+    fn write_bits(&mut self, val: u32, count: u8) {
+        for i in (0..count).rev() {
+            let bit = ((val >> i) & 1) as u8;
+            self.cur = (self.cur << 1) | bit;
+            self.bits_in_cur += 1;
+            if self.bits_in_cur == 8 {
+                self.bytes.push(self.cur);
+                self.cur = 0;
+                self.bits_in_cur = 0;
+            }
+        }
+    }
+
+    fn write_bit(&mut self, b: bool) {
+        self.write_bits(u32::from(b), 1);
+    }
+
+    fn write_ue(&mut self, val: u32) {
+        let code_num = u64::from(val) + 1;
+        let bits = 64 - code_num.leading_zeros() as u8;
+        let leading_zeros = bits - 1;
+        for _ in 0..leading_zeros {
+            self.write_bit(false);
+        }
+        self.write_bits(code_num as u32, bits);
+    }
+
+    fn write_se(&mut self, val: i32) {
+        let mapped = if val <= 0 {
+            ((-val) as u32) * 2
+        } else {
+            (val as u32) * 2 - 1
+        };
+        self.write_ue(mapped);
+    }
+
+    fn finish_rbsp(mut self) -> Vec<u8> {
+        self.write_bit(true); // rbsp_stop_one_bit
+        if self.bits_in_cur > 0 {
+            self.cur <<= 8 - self.bits_in_cur;
+            self.bytes.push(self.cur);
+        }
+        // Insert H.264/HEVC emulation prevention bytes (`00 00 03`) before `00 00 00..03`.
+        let mut ebsp = Vec::with_capacity(self.bytes.len() + 8);
+        let mut zeros = 0u32;
+        for b in self.bytes {
+            if zeros >= 2 && b <= 3 {
+                ebsp.push(0x03);
+                zeros = 0;
+            }
+            ebsp.push(b);
+            if b == 0 {
+                zeros += 1;
+            } else {
+                zeros = 0;
+            }
+        }
+        ebsp
+    }
+}
+
+/// Build an ISO/IEC 14496-10 Annex-B H.264 Main Profile SPS NAL unit (`00 00 00 01 67 ...`)
+/// matching our VA-API low-latency IPPP encoder parameters.
+pub fn build_vaapi_h264_sps_annex_b(width: u32, height: u32, fps: u32) -> Vec<u8> {
+    let mb_w = width.div_ceil(16);
+    let mb_h = height.div_ceil(16);
+    let crop_r = (mb_w * 16).saturating_sub(width) / 2;
+    let crop_b = (mb_h * 16).saturating_sub(height) / 2;
+    let mb_rate = mb_w.saturating_mul(mb_h).saturating_mul(fps.max(1));
+    let level_idc = if mb_rate > 983_040 {
+        52u32 // Level 5.2 (4K60)
+    } else if mb_rate > 522_240 {
+        51u32 // Level 5.1 (4K30 / 1440p60)
+    } else if mb_rate > 245_760 {
+        42u32 // Level 4.2 (1080p60)
+    } else {
+        40u32 // Level 4.0 (1080p30)
+    };
+
+    let mut w = RbspWriter::new();
+    w.write_bits(77, 8); // profile_idc = Main (77)
+    w.write_bits(0x40, 8); // constraint_set1_flag = 1
+    w.write_bits(level_idc, 8);
+    w.write_ue(0); // seq_parameter_set_id = 0
+    w.write_ue(0); // log2_max_frame_num_minus4 = 0 (max_frame_num = 16)
+    w.write_ue(2); // pic_order_cnt_type = 2 (zero B-frame display order == decode order)
+    w.write_ue(1); // max_num_ref_frames = 1
+    w.write_bit(false); // gaps_in_frame_num_value_allowed_flag
+    w.write_ue(mb_w.saturating_sub(1));
+    w.write_ue(mb_h.saturating_sub(1));
+    w.write_bit(true); // frame_mbs_only_flag = 1
+    w.write_bit(true); // direct_8x8_inference_flag = 1
+    if crop_r > 0 || crop_b > 0 {
+        w.write_bit(true); // frame_cropping_flag
+        w.write_ue(0);
+        w.write_ue(crop_r);
+        w.write_ue(0);
+        w.write_ue(crop_b);
+    } else {
+        w.write_bit(false);
+    }
+    // VUI parameters carrying timing info (`num_units_in_tick = 1`, `time_scale = 2 * fps`)
+    w.write_bit(true); // vui_parameters_present_flag
+    w.write_bit(false); // aspect_ratio_info_present_flag
+    w.write_bit(false); // overscan_info_present_flag
+    w.write_bit(false); // video_signal_type_present_flag
+    w.write_bit(false); // chroma_loc_info_present_flag
+    w.write_bit(true); // timing_info_present_flag
+    w.write_bits(1, 32); // num_units_in_tick
+    w.write_bits(fps.max(1).saturating_mul(2), 32); // time_scale
+    w.write_bit(true); // fixed_frame_rate_flag
+    w.write_bit(false); // nal_hrd_parameters_present_flag
+    w.write_bit(false); // vcl_hrd_parameters_present_flag
+    w.write_bit(false); // pic_struct_present_flag
+    w.write_bit(false); // bitstream_restriction_flag
+
+    let rbsp = w.finish_rbsp();
+    let mut out = Vec::with_capacity(5 + rbsp.len());
+    out.extend_from_slice(&[0, 0, 0, 1, 0x67]);
+    out.extend_from_slice(&rbsp);
+    out
+}
+
+/// Build an ISO/IEC 14496-10 Annex-B H.264 CABAC PPS NAL unit (`00 00 00 01 68 ...`).
+pub fn build_vaapi_h264_pps_annex_b(init_qp: i32) -> Vec<u8> {
+    let mut w = RbspWriter::new();
+    w.write_ue(0); // pic_parameter_set_id = 0
+    w.write_ue(0); // seq_parameter_set_id = 0
+    w.write_bit(true); // entropy_coding_mode_flag = 1 (CABAC)
+    w.write_bit(false); // bottom_field_pic_order_in_frame_present_flag
+    w.write_ue(0); // num_slice_groups_minus1
+    w.write_ue(0); // num_ref_idx_l0_default_active_minus1
+    w.write_ue(0); // num_ref_idx_l1_default_active_minus1
+    w.write_bit(false); // weighted_pred_flag
+    w.write_bits(0, 2); // weighted_bipred_idc
+    w.write_se(init_qp.clamp(12, 51) - 26); // pic_init_qp_minus26
+    w.write_se(0); // pic_init_qs_minus26
+    w.write_se(0); // chroma_qp_index_offset
+    w.write_bit(true); // deblocking_filter_control_present_flag
+    w.write_bit(false); // constrained_intra_pred_flag
+    w.write_bit(false); // redundant_pic_cnt_present_flag
+
+    let rbsp = w.finish_rbsp();
+    let mut out = Vec::with_capacity(5 + rbsp.len());
+    out.extend_from_slice(&[0, 0, 0, 1, 0x68]);
+    out.extend_from_slice(&rbsp);
+    out
+}
+
+fn write_hevc_profile_tier_level(w: &mut RbspWriter, main10: bool, level_idc: u32) {
+    let profile_idc = if main10 { 2u32 } else { 1u32 };
+    w.write_bits(0, 2); // general_profile_space
+    w.write_bit(false); // general_tier_flag (Main tier)
+    w.write_bits(profile_idc, 5);
+    let compat_mask: u32 = if main10 { 1u32 << (31 - 2) } else { 1u32 << (31 - 1) };
+    w.write_bits(compat_mask, 32);
+    w.write_bit(true); // general_progressive_source_flag
+    w.write_bit(false); // general_interlaced_source_flag
+    w.write_bit(false); // general_non_packed_constraint_flag
+    w.write_bit(true); // general_frame_only_constraint_flag
+    // 44 reserved zero bits
+    w.write_bits(0, 22);
+    w.write_bits(0, 22);
+    w.write_bits(level_idc, 8);
+}
+
+/// Build an ISO/IEC 23008-2 Annex-B HEVC VPS NAL unit (`00 00 00 01 40 01 ...`).
+pub fn build_vaapi_hevc_vps_annex_b(main10: bool, width: u32, height: u32, fps: u32) -> Vec<u8> {
+    let level_idc = if width * height * fps.max(1) > 125_000_000 {
+        153u32 // Level 5.1
+    } else if width * height * fps.max(1) > 62_500_000 {
+        123u32 // Level 4.1
+    } else {
+        120u32 // Level 4.0
+    };
+    let mut w = RbspWriter::new();
+    w.write_bits(0, 4); // vps_video_parameter_set_id
+    w.write_bit(true); // vps_base_layer_internal_flag
+    w.write_bit(true); // vps_base_layer_available_flag
+    w.write_bits(0, 6); // vps_max_layers_minus1
+    w.write_bits(0, 3); // vps_max_sub_layers_minus1
+    w.write_bit(true); // vps_temporal_id_nesting_flag
+    w.write_bits(0xFFFF, 16); // vps_reserved_0xffff_16bits
+    write_hevc_profile_tier_level(&mut w, main10, level_idc);
+    w.write_bit(false); // vps_sub_layer_ordering_info_present_flag
+    w.write_ue(2); // vps_max_dec_pic_buffering_minus1[0]
+    w.write_ue(0); // vps_max_num_reorder_pics[0]
+    w.write_ue(0); // vps_max_latency_increase_plus1[0]
+    w.write_bits(0, 6); // vps_max_layer_id
+    w.write_ue(0); // vps_num_layer_sets_minus1
+    w.write_bit(false); // vps_timing_info_present_flag
+    w.write_bit(false); // vps_extension_flag
+
+    let rbsp = w.finish_rbsp();
+    let mut out = Vec::with_capacity(6 + rbsp.len());
+    out.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01]); // nal_unit_type = 32 (VPS)
+    out.extend_from_slice(&rbsp);
+    out
+}
+
+/// Build an ISO/IEC 23008-2 Annex-B HEVC SPS NAL unit (`00 00 00 01 42 01 ...`).
+pub fn build_vaapi_hevc_sps_annex_b(main10: bool, width: u32, height: u32, fps: u32) -> Vec<u8> {
+    let aligned_w = (width + 15) & !15;
+    let aligned_h = (height + 15) & !15;
+    let level_idc = if width * height * fps.max(1) > 125_000_000 {
+        153u32
+    } else if width * height * fps.max(1) > 62_500_000 {
+        123u32
+    } else {
+        120u32
+    };
+    let mut w = RbspWriter::new();
+    w.write_bits(0, 4); // sps_video_parameter_set_id
+    w.write_bits(0, 3); // sps_max_sub_layers_minus1
+    w.write_bit(true); // sps_temporal_id_nesting_flag
+    write_hevc_profile_tier_level(&mut w, main10, level_idc);
+    w.write_ue(0); // sps_seq_parameter_set_id
+    w.write_ue(1); // chroma_format_idc = 1 (4:2:0)
+    w.write_ue(aligned_w); // pic_width_in_luma_samples
+    w.write_ue(aligned_h); // pic_height_in_luma_samples
+    if aligned_w > width || aligned_h > height {
+        w.write_bit(true); // conformance_window_flag
+        w.write_ue(0);
+        w.write_ue((aligned_w - width) / 2);
+        w.write_ue(0);
+        w.write_ue((aligned_h - height) / 2);
+    } else {
+        w.write_bit(false);
+    }
+    let bd_minus8 = if main10 { 2u32 } else { 0u32 };
+    w.write_ue(bd_minus8); // bit_depth_luma_minus8
+    w.write_ue(bd_minus8); // bit_depth_chroma_minus8
+    w.write_ue(4); // log2_max_pic_order_cnt_lsb_minus4 (8-bit POC)
+    w.write_bit(false); // sps_sub_layer_ordering_info_present_flag
+    w.write_ue(2); // sps_max_dec_pic_buffering_minus1[0]
+    w.write_ue(0); // sps_max_num_reorder_pics[0]
+    w.write_ue(0); // sps_max_latency_increase_plus1[0]
+    w.write_ue(0); // log2_min_luma_coding_block_size_minus3 (8x8)
+    w.write_ue(2); // log2_diff_max_min_luma_coding_block_size (32x32 CTU)
+    w.write_ue(0); // log2_min_luma_transform_block_size_minus2 (4x4)
+    w.write_ue(3); // log2_diff_max_min_luma_transform_block_size (32x32)
+    w.write_ue(0); // max_transform_hierarchy_depth_inter
+    w.write_ue(0); // max_transform_hierarchy_depth_intra
+    w.write_bit(false); // scaling_list_enabled_flag
+    w.write_bit(false); // amp_enabled_flag
+    w.write_bit(false); // sample_adaptive_offset_enabled_flag
+    w.write_bit(false); // pcm_enabled_flag
+    w.write_ue(0); // num_short_term_ref_pic_sets
+    w.write_bit(false); // long_term_ref_pics_present_flag
+    w.write_bit(false); // sps_temporal_mvp_enabled_flag
+    w.write_bit(true); // strong_intra_smoothing_enabled_flag
+    w.write_bit(false); // vui_parameters_present_flag
+    w.write_bit(false); // sps_extension_present_flag
+
+    let rbsp = w.finish_rbsp();
+    let mut out = Vec::with_capacity(6 + rbsp.len());
+    out.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01]); // nal_unit_type = 33 (SPS)
+    out.extend_from_slice(&rbsp);
+    out
+}
+
+/// Build an ISO/IEC 23008-2 Annex-B HEVC PPS NAL unit (`00 00 00 01 44 01 ...`).
+pub fn build_vaapi_hevc_pps_annex_b(init_qp: i32) -> Vec<u8> {
+    let mut w = RbspWriter::new();
+    w.write_ue(0); // pps_pic_parameter_set_id
+    w.write_ue(0); // pps_seq_parameter_set_id
+    w.write_bit(false); // dependent_slice_segments_enabled_flag
+    w.write_bit(false); // output_flag_present_flag
+    w.write_bits(0, 3); // num_extra_slice_header_bits
+    w.write_bit(false); // sign_data_hiding_enabled_flag
+    w.write_bit(false); // cabac_init_present_flag
+    w.write_ue(0); // num_ref_idx_l0_default_active_minus1
+    w.write_ue(0); // num_ref_idx_l1_default_active_minus1
+    w.write_se(init_qp.clamp(12, 51) - 26); // init_qp_minus26
+    w.write_bit(false); // constrained_intra_pred_flag
+    w.write_bit(false); // transform_skip_enabled_flag
+    w.write_bit(true); // cu_qp_delta_enabled_flag
+    w.write_ue(0); // diff_cu_qp_delta_depth
+    w.write_se(0); // pps_cb_qp_offset
+    w.write_se(0); // pps_cr_qp_offset
+    w.write_bit(false); // pps_slice_chroma_qp_offsets_present_flag
+    w.write_bit(false); // weighted_pred_flag
+    w.write_bit(false); // weighted_bipred_flag
+    w.write_bit(false); // transquant_bypass_enabled_flag
+    w.write_bit(false); // tiles_enabled_flag
+    w.write_bit(false); // entropy_coding_sync_enabled_flag
+    w.write_bit(true); // pps_loop_filter_across_slices_enabled_flag
+    w.write_bit(false); // deblocking_filter_control_present_flag
+    w.write_bit(false); // pps_scaling_list_data_present_flag
+    w.write_bit(false); // lists_modification_present_flag
+    w.write_ue(0); // log2_parallel_merge_level_minus2
+    w.write_bit(false); // slice_segment_header_extension_present_flag
+    w.write_bit(false); // pps_extension_present_flag
+
+    let rbsp = w.finish_rbsp();
+    let mut out = Vec::with_capacity(6 + rbsp.len());
+    out.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01]); // nal_unit_type = 34 (PPS)
+    out.extend_from_slice(&rbsp);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vaapi_packed_h264_and_hevc_headers_roundtrip_into_avcc_and_hvcc() {
+        let mut h264_bs = build_vaapi_h264_sps_annex_b(1920, 1080, 60);
+        h264_bs.extend_from_slice(&build_vaapi_h264_pps_annex_b(26));
+        h264_bs.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84]);
+        let mut h264_packer = H264AnnexBPacker::new();
+        let h264_frame = h264_packer
+            .pack_annex_b(&h264_bs)
+            .expect("VA-API H.264 packed SPS+PPS+IDR must pack");
+        let avcc = h264_frame.avcc_record.expect("must emit avcC");
+        assert_eq!(avcc[0], 1);
+        assert_eq!(avcc[1], 77, "Main profile");
+        assert_eq!(avcc[3], 42, "Level 4.2 for 1080p60");
+
+        let mut hevc_bs = build_vaapi_hevc_vps_annex_b(true, 1920, 1080, 60);
+        hevc_bs.extend_from_slice(&build_vaapi_hevc_sps_annex_b(true, 1920, 1080, 60));
+        hevc_bs.extend_from_slice(&build_vaapi_hevc_pps_annex_b(26));
+        hevc_bs.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x01]);
+        let mut hevc_packer = HevcAnnexBPacker::new();
+        let hevc_frame = hevc_packer
+            .pack_annex_b(&hevc_bs)
+            .expect("VA-API HEVC Main10 packed VPS+SPS+PPS+IDR must pack");
+        let hvcc = hevc_frame.config_record.expect("must emit hvcC");
+        assert_eq!(hvcc[0], 1);
+        assert_eq!(hvcc[1] & 0x1F, 2, "Main 10 profile");
+        assert_eq!(hvcc[12], 123, "Level 4.1 for 1080p60");
+        assert_eq!(hvcc[22], 3, "VPS + SPS + PPS");
+    }
 
     #[test]
     fn packs_annex_b_sps_pps_and_idr_into_valid_avcc_and_sample() {
