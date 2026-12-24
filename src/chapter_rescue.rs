@@ -372,26 +372,58 @@ fn subsecond_gap_remains_visible() {
     assert_eq!(format_eta(840), "~14m left");
     assert_eq!(format_eta(8100), "~2h 15m left");
 }
-fn section_rate(path: &Path, pal: bool) -> &'static str {
-    if pal {
-        return "25";
-    }
-    let mut samples = Vec::new();
-    if let Ok(f) = File::open(path) {
-        let _ = f.take(12 * 1024 * 1024).read_to_end(&mut samples);
-    }
-    let (mut n, mut repeats) = (0usize, 0usize);
-    for w in samples.windows(8) {
-        if w[..4] == [0, 0, 1, 181] && w[4] >> 4 == 8 {
-            n += 1;
-            repeats += ((w[7] >> 1) & 1) as usize;
+/// Sample MPEG-2 picture coding extensions across up to 4 windows spanning the
+/// section (start, 1/3, 2/3, end) and return `(nominal_rate, has_interlaced)`.
+fn section_cadence(path: &Path, pal: bool) -> (&'static str, bool) {
+    let mut n = 0usize;
+    let mut repeats = 0usize;
+    let mut interlaced = 0usize;
+    if let Ok(mut f) = File::open(path) {
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        const WIN: u64 = 4 * 1024 * 1024;
+        let offsets: Vec<u64> = if len <= WIN * 4 {
+            vec![0]
+        } else {
+            vec![0, len / 3, (len * 2) / 3, len.saturating_sub(WIN)]
+        };
+        let chunk_len = if offsets.len() == 1 {
+            len.min(16 * 1024 * 1024) as usize
+        } else {
+            WIN as usize
+        };
+        let mut buf = vec![0u8; chunk_len];
+        for off in offsets {
+            if f.seek(SeekFrom::Start(off)).is_err() {
+                continue;
+            }
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                match f.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(k) => filled += k,
+                    Err(_) => break,
+                }
+            }
+            for w in buf[..filled].windows(9) {
+                if w[..4] == [0, 0, 1, 181] && w[4] >> 4 == 8 {
+                    n += 1;
+                    repeats += ((w[7] >> 1) & 1) as usize;
+                    if (w[8] >> 7) & 1 == 0 {
+                        interlaced += 1;
+                    }
+                }
+            }
         }
     }
-    if n > 0 && repeats * 4 <= n {
+    let has_interlaced = n > 0 && interlaced * 20 >= n;
+    let rate = if pal {
+        "25/1"
+    } else if n > 0 && repeats * 4 <= n {
         "30000/1001"
     } else {
         "24000/1001"
-    }
+    };
+    (rate, has_interlaced)
 }
 impl Job {
     pub(super) fn continue_movie(
@@ -840,8 +872,8 @@ impl Job {
         } else {
             (((u64::from(h) * 4 + 1) / 3) as u32) & !1
         };
-        let rate = section_rate(&parts[0].dir.join("feature.mpg"), pal);
-        let (rate_n, rate_d) = rate
+        let (bridge_rate, _) = section_cadence(&parts[0].dir.join("feature.mpg"), pal);
+        let (rate_n, rate_d) = bridge_rate
             .split_once('/')
             .and_then(|(n, d)| Some((n.parse::<u32>().ok()?, d.parse::<u32>().ok()?)))
             .unwrap_or((25, 1));
@@ -889,7 +921,8 @@ impl Job {
         let use_detail_recon = parallel_pool.is_none() && h > native_h && !q.grain();
 
         let mut elapsed = 0u64;
-        let render_started = Instant::now();
+        let mut reused_ms = 0u64;
+        let mut render_started = Instant::now();
         let parts_cache_dir = self.local().join("rendered-parts");
         let _ = fs::create_dir_all(&parts_cache_dir);
         let tier_tag = match resolved_tier {
@@ -944,21 +977,32 @@ impl Job {
                         written.push(cached_part);
                         written_ms.push(actual_ms);
                         elapsed += duration;
+                        reused_ms += duration;
+                        render_started = Instant::now();
                         continue;
                     }
                 }
                 let _ = fs::remove_file(&cached_part);
             }
+            let (part_rate, part_interlaced) = section_cadence(&input, pal);
+            let (part_rate_n, part_rate_d) = part_rate
+                .split_once('/')
+                .and_then(|(n, d)| Some((n.parse::<u32>().ok()?, d.parse::<u32>().ok()?)))
+                .unwrap_or((25, 1));
             let output = work.join(format!("part{i}.mp4"));
             let base_frac = 0.76 * elapsed as f32 / source_total.max(1) as f32;
             let weight = 0.76 * duration as f32 / source_total.max(1) as f32;
+            let remaining_work_ms = source_total.saturating_sub(reused_ms).max(1);
+            let work_base_ms = elapsed.saturating_sub(reused_ms);
             let mut render_report = |fraction: f32| -> R<()> {
                 self.check()?;
                 let overall = (base_frac + weight * fraction).clamp(0.0, 0.76);
-                let enc_frac = (overall / 0.76).clamp(0.0, 1.0);
-                let eta_tag = if enc_frac >= 0.01 {
+                let active_frac = ((work_base_ms as f64 + duration as f64 * fraction as f64)
+                    / remaining_work_ms as f64)
+                    .clamp(0.0, 1.0);
+                let eta_tag = if active_frac >= 0.01 {
                     let secs = render_started.elapsed().as_secs_f64();
-                    let rem = ((secs / enc_frac as f64) * (1.0 - enc_frac as f64)).round() as u64;
+                    let rem = ((secs / active_frac) * (1.0 - active_frac)).round() as u64;
                     format!(" · {}", format_eta(rem))
                 } else {
                     " · estimating time".into()
@@ -979,13 +1023,13 @@ impl Job {
                 tags: crate::media_pipeline::MediaTags::default(),
                 chapters: Vec::new(),
                 cleanup: Default::default(),
-                deinterlace: if rate == "24000/1001" {
-                    None
-                } else {
+                deinterlace: if part_interlaced || part_rate != "24000/1001" {
                     Some(crate::media_pipeline::deinterlace::Parity::Auto)
+                } else {
+                    None
                 },
                 resampler: crate::media_pipeline::scale::Resampler::Lanczos,
-                frame_rate: Some((rate_n, rate_d)),
+                frame_rate: Some((part_rate_n, part_rate_d)),
                 target: Some((w, h)),
                 detail: use_detail_recon,
                 grain: None,

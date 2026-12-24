@@ -387,6 +387,7 @@ pub struct DecodedFrame {
     pub cr: Vec<u8>,
     pub top_field_first: bool,
     pub repeat_first_field: bool,
+    pub progressive_frame: bool,
 }
 
 fn read_vlc_dc_size(br: &mut BitReader, luma: bool) -> Result<u8, String> {
@@ -1010,6 +1011,7 @@ struct Picture {
     table: bool,
     alternate: bool,
     repeat: bool,
+    progressive_frame: bool,
 }
 impl Picture {
     fn parse(data: &[u8]) -> VideoResult<Self> {
@@ -1050,7 +1052,8 @@ impl Picture {
         self.table = b.bit()? != 0;
         self.alternate = b.bit()? != 0;
         self.repeat = b.bit()? != 0;
-        b.skip(2)?;
+        let _chroma_420_type = b.bit()?;
+        self.progressive_frame = b.bit()? != 0;
         if b.bit()? != 0 {
             b.skip(20)?
         }
@@ -1853,6 +1856,7 @@ impl Decoder {
             cr: vec![0; w * h / 4],
             top_field_first: if p.field() { p.parity() == 0 } else { p.top },
             repeat_first_field: p.repeat,
+            progressive_frame: p.progressive_frame,
         });
         let refs = if p.kind == 3 {
             [self.previous.as_ref(), self.latest.as_ref()]
@@ -3131,6 +3135,7 @@ mod tests {
             cr: vec![128; 96 * 40],
             top_field_first: true,
             repeat_first_field: false,
+            progressive_frame: true,
         };
         let reconstruction = Reconstruction {
             seq: &seq,

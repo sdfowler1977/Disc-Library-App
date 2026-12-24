@@ -418,3 +418,21 @@ fn a_picture_the_layout_does_not_describe_is_handed_over_unchanged() {
     assert_eq!(u, cb, "the chroma is not touched");
     assert_eq!(v, cr, "the chroma is not touched");
 }
+
+#[test]
+fn mixed_ntsc_field_clock_produces_exact_zero_drift_durations() {
+    // Reproduce Pan's Labyrinth Section 2 cadence: 29.97i (2 fields/pic) followed
+    // by 23.976p soft-telecine (2,3,2,3 fields/pic).
+    let mut fields = Vec::new();
+    fields.extend(std::iter::repeat(2u8).take(120));
+    for i in 0..120 {
+        fields.push(if i % 2 == 0 { 2 } else { 3 });
+    }
+    let durs = super::build_mixed_ntsc_durations_120k(&fields);
+    assert_eq!(durs.len(), fields.len());
+    assert!(durs[..120].iter().all(|&d| d == 4004), "29.97 runs must be exact 4004 ticks");
+    assert!(durs[120..].iter().all(|&d| d == 5005), "23.976 soft-telecine runs must be exact 5005 ticks");
+    let total_ticks: u64 = durs.iter().map(|&d| u64::from(d)).sum();
+    let expected_ticks: u64 = fields.iter().map(|&f| u64::from(f) * 2002).sum();
+    assert_eq!(total_ticks, expected_ticks, "exact zero cumulative drift");
+}
