@@ -1057,6 +1057,8 @@ pub struct MfH264LiveEncoder {
     hardware: bool,
     friendly_name: String,
     packer: crate::h264_annexb::H264AnnexBPacker,
+    pending_need_input: usize,
+    emitted_any: bool,
     // Keep Session LAST so all COM objects release before MFShutdown/CoUninitialize.
     _session: Session,
 }
@@ -1359,6 +1361,8 @@ impl MfH264LiveEncoder {
             hardware: is_hw,
             friendly_name,
             packer: crate::h264_annexb::H264AnnexBPacker::new(),
+            pending_need_input: 0,
+            emitted_any: false,
         };
         enc.seed_sequence_header_from_output_type();
         enc.process_message(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)?;
@@ -1693,19 +1697,25 @@ impl MfH264LiveEncoder {
         }
         let mut frames = Vec::new();
         if self.events.is_some() {
-            // Async hardware MFT: wait for METransformNeedInput, draining any ready outputs first.
-            for _ in 0..64 {
-                let Some(met) = self.next_event_type(false)? else {
-                    break;
-                };
-                match met {
-                    ME_TRANSFORM_NEED_INPUT => break,
-                    ME_TRANSFORM_HAVE_OUTPUT => {
-                        if let Some(frame) = self.pull_one_output()? {
-                            frames.push(frame);
+            // Async hardware MFT: consume a saved METransformNeedInput token if already
+            // signaled, otherwise wait for METransformNeedInput while draining outputs.
+            if self.pending_need_input > 0 {
+                self.pending_need_input -= 1;
+            } else {
+                for _ in 0..64 {
+                    let Some(met) = self.next_event_type(false)? else {
+                        break;
+                    };
+                    match met {
+                        ME_TRANSFORM_NEED_INPUT => break,
+                        ME_TRANSFORM_HAVE_OUTPUT => {
+                            if let Some(frame) = self.pull_one_output()? {
+                                self.emitted_any = true;
+                                frames.push(frame);
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
@@ -1732,16 +1742,40 @@ impl MfH264LiveEncoder {
         ck(in_hr, "MFT ProcessInput")?;
 
         if self.events.is_some() {
-            // Non-blocking drain of any output events already signaled right after ProcessInput.
-            while let Some(met) = self.next_event_type(true)? {
-                if met == ME_TRANSFORM_HAVE_OUTPUT {
-                    if let Some(frame) = self.pull_one_output()? {
-                        frames.push(frame);
+            // Drain ready events without discarding METransformNeedInput tokens; on the
+            // very first frame or forced keyframe, wait briefly (<= 20ms) so zero-latency
+            // consumers (WHIP / RTMP / Replay Buffer) receive avcC + IDR immediately.
+            let wait_limit = if !self.emitted_any || force_keyframe {
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(20))
+            } else {
+                None
+            };
+            loop {
+                match self.next_event_type(true)? {
+                    Some(ME_TRANSFORM_HAVE_OUTPUT) => {
+                        if let Some(frame) = self.pull_one_output()? {
+                            self.emitted_any = true;
+                            frames.push(frame);
+                        }
+                    }
+                    Some(ME_TRANSFORM_NEED_INPUT) => {
+                        self.pending_need_input += 1;
+                    }
+                    Some(_) => {}
+                    None => {
+                        if frames.is_empty()
+                            && wait_limit.is_some_and(|d| std::time::Instant::now() < d)
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            continue;
+                        }
+                        break;
                     }
                 }
             }
         } else {
             while let Some(frame) = self.pull_one_output()? {
+                self.emitted_any = true;
                 frames.push(frame);
             }
         }

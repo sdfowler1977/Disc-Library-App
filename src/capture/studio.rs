@@ -37,6 +37,8 @@ pub mod compositor;
 pub mod encoder;
 #[path = "studio/stream.rs"]
 pub mod stream;
+#[path = "studio/whip.rs"]
+pub mod whip;
 #[path = "studio/sdi.rs"]
 pub mod sdi;
 #[path = "studio/effects.rs"]

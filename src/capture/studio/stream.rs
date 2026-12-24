@@ -53,7 +53,7 @@ impl StreamTracks {
     }
 }
 
-/// A parsed stream endpoint: rtmp, rtmps or srt with its connection details.
+/// A parsed stream endpoint: rtmp, rtmps, srt, or whip (RFC 9725 WebRTC ingest).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Endpoint {
     Rtmp {
@@ -74,12 +74,17 @@ pub enum Endpoint {
         stream_id: String,
         mode: Option<String>,
     },
+    Whip {
+        secure: bool,
+        host: String,
+        port: u16,
+        path: String,
+        bearer_token: Option<String>,
+    },
 }
 
 impl Endpoint {
-    /// Parse an rtmp, rtmps or srt address. The application and stream key
-    /// come from the path segments; the SRT stream id comes from the
-    /// `streamid` query parameter or, failing that, from a path segment.
+    /// Parse an rtmp, rtmps, srt, whip, whips, or HTTPS WHIP ingest address.
     pub fn parse(url: &str) -> R<Self> {
         let trimmed = url.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -89,9 +94,20 @@ impl Endpoint {
             ("rtmp", &trimmed["rtmp://".len()..])
         } else if lower.starts_with("srt://") {
             ("srt", &trimmed["srt://".len()..])
+        } else if lower.starts_with("whips://") {
+            ("whips", &trimmed["whips://".len()..])
+        } else if lower.starts_with("whip://") {
+            ("whip", &trimmed["whip://".len()..])
+        } else if lower.starts_with("https://")
+            && (lower.contains("/whip")
+                || lower.contains("/webrtc")
+                || lower.contains("/publish")
+                || lower.contains("/offer"))
+        {
+            ("whips", &trimmed["https://".len()..])
         } else {
             return Err(format!(
-                "The stream endpoint must be an rtmp, rtmps or srt address: {url}"
+                "The stream endpoint must be an rtmp, rtmps, srt, whip, or whips address: {url}"
             ));
         };
         let (authority, remainder) = match rest.find(|c| c == '/' || c == '?') {
@@ -99,6 +115,51 @@ impl Endpoint {
             None => (rest, ""),
         };
         match scheme {
+            "whip" | "whips" => {
+                let secure = scheme == "whips";
+                let default_port = if secure { 443 } else { 80 };
+                let (host, port) = split_host_port(authority, default_port)?;
+                let (raw_path, query) = match remainder.find('?') {
+                    Some(index) => (&remainder[..index], Some(&remainder[index + 1..])),
+                    None => (remainder, None),
+                };
+                let mut bearer_token = None;
+                let mut kept_query = Vec::new();
+                if let Some(q) = query {
+                    for pair in q.split('&') {
+                        if pair.is_empty() {
+                            continue;
+                        }
+                        if let Some((k, v)) = pair.split_once('=') {
+                            if (k.eq_ignore_ascii_case("token") || k.eq_ignore_ascii_case("bearer"))
+                                && !v.is_empty()
+                            {
+                                bearer_token = Some(v.to_owned());
+                                continue;
+                            }
+                        }
+                        kept_query.push(pair);
+                    }
+                }
+                let mut path = if raw_path.is_empty() {
+                    "/whip".to_owned()
+                } else if raw_path.starts_with('/') {
+                    raw_path.to_owned()
+                } else {
+                    format!("/{raw_path}")
+                };
+                if !kept_query.is_empty() {
+                    path.push('?');
+                    path.push_str(&kept_query.join("&"));
+                }
+                Ok(Endpoint::Whip {
+                    secure,
+                    host,
+                    port,
+                    path,
+                    bearer_token,
+                })
+            }
             "srt" => {
                 let (host, port) = split_host_port(authority, 9_710)?;
                 let (path_part, query) = match remainder.find('?') {
@@ -158,6 +219,8 @@ impl Endpoint {
             Endpoint::Rtmp { .. } => "rtmp",
             Endpoint::Rtmps { .. } => "rtmps",
             Endpoint::Srt { .. } => "srt",
+            Endpoint::Whip { secure: true, .. } => "whips",
+            Endpoint::Whip { secure: false, .. } => "whip",
         }
     }
 
@@ -166,6 +229,7 @@ impl Endpoint {
             Endpoint::Rtmp { host, .. } => host,
             Endpoint::Rtmps { host, .. } => host,
             Endpoint::Srt { host, .. } => host,
+            Endpoint::Whip { host, .. } => host,
         }
     }
 
@@ -174,6 +238,7 @@ impl Endpoint {
             Endpoint::Rtmp { port, .. } => *port,
             Endpoint::Rtmps { port, .. } => *port,
             Endpoint::Srt { port, .. } => *port,
+            Endpoint::Whip { port, .. } => *port,
         }
     }
 
@@ -182,7 +247,7 @@ impl Endpoint {
         match self {
             Endpoint::Rtmp { app, stream, .. } => Some((app, stream)),
             Endpoint::Rtmps { app, stream, .. } => Some((app, stream)),
-            Endpoint::Srt { .. } => None,
+            Endpoint::Srt { .. } | Endpoint::Whip { .. } => None,
         }
     }
 }
