@@ -1282,7 +1282,7 @@ impl App {
                     x + 16,
                     t + 396,
                     span - 32,
-                    "ITU-R BS.1770 / EBU R128 loudness mastering (-1.0 dBTP true-peak limiter)",
+                    "Broadcast EBU R128 loudness mastering (-1 dBTP true-peak limiter)",
                     13,
                     true,
                     CYAN,
