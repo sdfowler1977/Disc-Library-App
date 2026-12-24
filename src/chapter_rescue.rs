@@ -429,6 +429,7 @@ impl Job {
     pub(super) fn continue_movie(
         &mut self,
         tx: &Sender<Job>,
+        cfg: &Config,
         drive: &Drive,
         idx: &Value,
         source: &Path,
@@ -740,11 +741,24 @@ impl Job {
                         (v.ticks / 10000).abs_diff(expected_cached_ms) <= 2500
                     })
                 {
+                    let title = self.title();
+                    let _ = crate::media_pipeline::mp4::set_mp4_title(&path, &title);
+                    if !clean(&title).is_empty() {
+                        self.name = clean(&title);
+                    }
+                    if self
+                        .deliver(tx, cfg, &path, "Repaired DVD  ·  Saved to library")
+                        .is_ok()
+                    {
+                        let _ = fs::remove_file(&path);
+                        let _ = fs::remove_file(root.join("latest.txt"));
+                        return Ok(self.saved.clone());
+                    }
                     return Ok(path);
                 }
             }
         }
-        self.render_parts(tx, idx, &joined, limit)
+        self.render_parts(tx, cfg, idx, &joined, limit)
     }
     /// Run one step of the review, reporting how far it has come.
     ///
@@ -768,6 +782,7 @@ impl Job {
     fn render_parts(
         &mut self,
         tx: &Sender<Job>,
+        cfg: &Config,
         idx: &Value,
         parts: &[Part],
         limit: u64,
@@ -858,7 +873,6 @@ impl Job {
             source_total += p.end - p.start;
             pos = p.end;
         }
-        let cfg = Config::load();
         let wide = idx["wide"] == true;
         let pal = idx["pal"] == true;
         let native_h = if pal { 576u32 } else { 480u32 };
@@ -1295,11 +1309,10 @@ impl Job {
             0.04,
             |_report| {
                 let mut tags = crate::media_pipeline::MediaTags::default();
-                tags.title = if repaired_gaps > 0 {
-                    format!("{movie_title} (AI-Repaired Recovery)")
-                } else {
-                    "INCOMPLETE DVD RECOVERY".into()
-                };
+                // Always stamp the clean original movie title into the MP4 container
+                // metadata (never "INCOMPLETE DVD RECOVERY"), keeping physical gap
+                // notes cleanly in Chapter gaps.json / Recovery.txt.
+                tags.title = movie_title.clone();
                 crate::media_pipeline::mux::concat_with_tracks(
                     &concat_refs,
                     "Original Dolby Digital",
@@ -1334,20 +1347,14 @@ impl Job {
                 info.audio
             ));
         }
-        let name = format!(
-            "Incomplete-{}-{stamp}.mp4",
-            clean(&self.title()).chars().take(40).collect::<String>()
-        );
-        let out = root.join(&name);
         self.check()?;
-        publish(&temp, &out)?;
         save(&root.join(format!("{stamp}-Recovery.txt")), &report)?;
         save(
             &root.join("Chapter gaps.json"),
             &serde_json::to_string_pretty(&json!({
                 "gaps": gaps,
                 "segments": spans,
-                "incomplete": true,
+                "incomplete": !gaps.is_empty(),
                 "ai_gap_repair": true,
                 "repaired_gaps": repaired_gaps,
                 "total_ms": total
@@ -1355,19 +1362,38 @@ impl Job {
             .map_err(|e| e.to_string())?,
         )?;
         save(&root.join("Recovery.txt"), &report)?;
-        save(&root.join("latest.txt"), &name)?;
         if self.look_for_scenes(tx, &root).is_err() {
             self.check()?;
         }
-        crate::reliability::step(
-            self,
-            if repaired_gaps > 0 {
-                "chapter_review_ai_repaired"
-            } else {
-                "chapter_review"
-            },
-            "",
-        );
+
+        // Ensure the job's library filename uses the clean original movie title
+        // before delivering the completed repaired movie into the configured library.
+        let clean_movie_name = clean(&movie_title);
+        if !clean_movie_name.is_empty() {
+            self.name = clean_movie_name.clone();
+        }
+        let delivery_msg = if repaired_gaps > 0 && gaps.is_empty() {
+            format!(
+                "{} × {}  ·  AI-repaired ({repaired_gaps} gap{})  ·  Saved to library",
+                info.size.0,
+                info.size.1,
+                if repaired_gaps == 1 { "" } else { "s" }
+            )
+        } else if repaired_gaps > 0 {
+            format!(
+                "{} × {}  ·  Repaired ({repaired_gaps} AI gap{}, see Recovery.txt)  ·  Saved to library",
+                info.size.0,
+                info.size.1,
+                if repaired_gaps == 1 { "" } else { "s" }
+            )
+        } else {
+            format!(
+                "{} × {}  ·  Recovered playable chapters (see Recovery.txt)  ·  Saved to library",
+                info.size.0, info.size.1
+            )
+        };
+
+        // Clean up intermediate per-part render artifacts before library transfer.
         for i in 0..written.len() {
             let _ = fs::remove_file(work.join(format!("part{i}.mp4")));
             let _ = fs::remove_file(work.join(format!("feature{i}.mpg")));
@@ -1378,7 +1404,49 @@ impl Job {
         for (af, _, _) in &alt_audio_files {
             let _ = fs::remove_file(af);
         }
-        Ok(out)
+
+        // Deliver the completed repaired movie straight into the Movies library
+        // under the clean original title. If the library folder is temporarily
+        // offline/unreachable, keep the clean-titled movie safely in the recovery
+        // folder so no render work is ever lost.
+        match self.deliver(tx, cfg, &temp, &delivery_msg) {
+            Ok(()) => {
+                let _ = fs::remove_file(&temp);
+                let _ = fs::remove_file(root.join("latest.txt"));
+                // Remove any older Incomplete-*.mp4 preview files for this job so
+                // the user isn't left with stale multi-GB duplicates in Videos.
+                if let Ok(entries) = fs::read_dir(&root) {
+                    for entry in entries.flatten() {
+                        let fname = entry.file_name();
+                        let fname = fname.to_string_lossy();
+                        if fname.starts_with("Incomplete-") && fname.ends_with(".mp4") {
+                            let _ = fs::remove_file(entry.path());
+                        }
+                    }
+                }
+                crate::reliability::step(
+                    self,
+                    if repaired_gaps > 0 {
+                        "chapter_review_ai_repaired_delivered"
+                    } else {
+                        "chapter_review_delivered"
+                    },
+                    "",
+                );
+                Ok(self.saved.clone())
+            }
+            Err(deliver_err) => {
+                let fallback_name = format!("{}.mp4", clean(&self.title()));
+                let out = root.join(&fallback_name);
+                publish(&temp, &out)?;
+                save(&root.join("latest.txt"), &fallback_name)?;
+                crate::reliability::step(self, "chapter_review_delivery_deferred", &deliver_err);
+                Err(format!(
+                    "Repaired movie saved to {} (could not move to library folder: {deliver_err})",
+                    out.display()
+                ))
+            }
+        }
     }
 }
 pub fn resume_chapters(id: &str) -> R<String> {
@@ -1406,25 +1474,28 @@ pub fn resume_chapters(id: &str) -> R<String> {
             }
         }
     });
+    let cfg = Config::load();
     job.trigger = "retry";
     job.event(&tx, "Recovering", 0., "Recovering accessible chapters");
     job.persist()?;
-    crate::reliability::begin(&mut job, &Config::load(), true);
-    let result = job.continue_movie(&tx, &drive, &idx, &dir);
-    let note = match &result {
-        Ok(_) => "Incomplete DVD · Recovered with AI gap repair in Videos. Safe to eject.",
-        Err(e) => e.as_str(),
-    };
-    job.event(
-        &tx,
-        if job.check().is_err() {
-            "Stopped"
-        } else {
-            "Attention"
-        },
-        0.,
-        note,
-    );
+    crate::reliability::begin(&mut job, &cfg, true);
+    let result = job.continue_movie(&tx, &cfg, &drive, &idx, &dir);
+    if job.phase != "Saved" {
+        let note = match &result {
+            Ok(_) => "Repaired movie saved to library. Safe to eject.",
+            Err(e) => e.as_str(),
+        };
+        job.event(
+            &tx,
+            if job.check().is_err() {
+                "Stopped"
+            } else {
+                "Attention"
+            },
+            0.,
+            note,
+        );
+    }
     drop(tx);
     let _ = printer.join();
     job.persist()?;
@@ -1551,9 +1622,14 @@ fn verify_review_join() {
         },
     ];
     let (tx, _) = std::sync::mpsc::channel();
+    let cfg = Config {
+        dest: dir.display().to_string(),
+        ..Config::load()
+    };
     let out = j
         .render_parts(
             &tx,
+            &cfg,
             &json!({"audio_id":48512,"wide":true,"pal":false,"start_ms":[0,10000]}),
             &parts,
             11450,
@@ -1561,5 +1637,11 @@ fn verify_review_join() {
         .unwrap();
     assert!(media::probe(&out).unwrap().ticks > 24_000_000);
     assert_eq!(j.recovery_info().unwrap()["gaps"][0]["to_ms"], 10000);
-    assert!(j.saved.as_os_str().is_empty());
+    assert_eq!(j.saved, out);
+    assert_eq!(
+        crate::media_pipeline::mp4::read_mp4_title(&out)
+            .unwrap()
+            .as_deref(),
+        Some("Chapter review")
+    );
 }

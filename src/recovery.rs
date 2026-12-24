@@ -366,9 +366,10 @@ impl Job {
     pub(super) fn recovery_preview_path(&self) -> Option<PathBuf> {
         let p = self.recovery_folder().join("latest.txt");
         let name = fs::read_to_string(p).ok()?;
+        let name = name.trim();
         if !name.ends_with(".mp4")
-            || !name.starts_with("Incomplete-")
             || name.contains(['/', '\\', ':'])
+            || name.contains("..")
             || name.chars().any(char::is_control)
         {
             return None;
@@ -522,6 +523,7 @@ impl Job {
         // The pictures of the program stream are decoded and encoded in
         // process, so the copy holds the material that could be read. The
         // sound of the chosen track is carried across unchanged.
+        let salvage_title = self.title();
         let mut progress = |fraction: f32| {
             self.event(
                 tx,
@@ -537,7 +539,7 @@ impl Job {
             height: 0,
             bitrate_kbps: 3000,
             tags: crate::media_pipeline::MediaTags {
-                title: "INCOMPLETE DVD RECOVERY".into(),
+                title: salvage_title,
                 ..crate::media_pipeline::MediaTags::default()
             },
             chapters: Vec::new(),
@@ -587,6 +589,7 @@ impl Job {
     fn try_chapter_rescue(
         &mut self,
         tx: &Sender<Job>,
+        cfg: &Config,
         drive: &Drive,
         idx: &Value,
         job: &Path,
@@ -594,10 +597,17 @@ impl Job {
         if !job.join("read-failure.txt").is_file() {
             return None;
         }
-        match self.continue_movie(tx, drive, idx, job) {
-            Ok(_) => Some(Err(
-                "Incomplete DVD · Recovered with AI gap repair in Videos.".into(),
-            )),
+        match self.continue_movie(tx, cfg, drive, idx, job) {
+            Ok(saved_path) => {
+                if self.phase == "Saved" {
+                    Some(Ok(saved_path))
+                } else {
+                    Some(Err(format!(
+                        "Repaired movie saved to {}.",
+                        saved_path.display()
+                    )))
+                }
+            }
             Err(e) => {
                 if let Err(stop) = self.check() {
                     return Some(Err(stop));
@@ -611,6 +621,7 @@ impl Job {
     pub(super) fn queen_recovery(
         &mut self,
         tx: &Sender<Job>,
+        cfg: &Config,
         drive: &Drive,
         idx: &Value,
         job: &Path,
@@ -638,7 +649,7 @@ impl Job {
         let title = match crate::playback::sector_title(&drive.root, idx, &drive.key) {
             Ok(t) => t,
             Err(_) => {
-                if let Some(res) = self.try_chapter_rescue(tx, drive, idx, job) {
+                if let Some(res) = self.try_chapter_rescue(tx, cfg, drive, idx, job) {
                     return res;
                 }
                 return self.salvage(tx, &fallback, reason, audio);
@@ -649,7 +660,7 @@ impl Job {
         let path = match self.rescue(tx, &title, &drive.key, &dir, Some(drive)) {
             Ok(Some(path)) => path,
             Ok(None) => {
-                if let Some(res) = self.try_chapter_rescue(tx, drive, idx, job) {
+                if let Some(res) = self.try_chapter_rescue(tx, cfg, drive, idx, job) {
                     return res;
                 }
                 let path = dir
@@ -659,7 +670,7 @@ impl Job {
                 return self.salvage(tx, &path, &missing, audio);
             }
             Err(e) if e.contains("Protected") && file_count(&fallback) > 0 => {
-                if let Some(res) = self.try_chapter_rescue(tx, drive, idx, job) {
+                if let Some(res) = self.try_chapter_rescue(tx, cfg, drive, idx, job) {
                     return res;
                 }
                 return self.salvage(tx, &fallback, reason, audio);

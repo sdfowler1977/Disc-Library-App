@@ -1742,6 +1742,404 @@ pub fn read_chapters(path: &Path) -> R<Vec<MarkerSpan>> {
     Ok(chapters)
 }
 
+/// Read the embedded MP4 title (`moov/udta/meta/ilst/©nam/data`), if present.
+pub fn read_mp4_title(path: &Path) -> R<Option<String>> {
+    let moov_data = top_level_box(path, b"moov")?;
+    let Some(udta) = find_box(&moov_data, b"udta") else {
+        return Ok(None);
+    };
+    let Some(meta) = find_box(udta, b"meta") else {
+        return Ok(None);
+    };
+    if meta.len() < 4 {
+        return Ok(None);
+    }
+    let Some(ilst) = find_box(&meta[4..], b"ilst") else {
+        return Ok(None);
+    };
+    let Some(nam) = find_box(ilst, b"\xa9nam") else {
+        return Ok(None);
+    };
+    let Some(data) = find_box(nam, b"data") else {
+        return Ok(None);
+    };
+    // Apple iTunes `data` full-box payload: 4 bytes type/flags + 4 bytes locale + UTF-8 bytes.
+    if data.len() < 8 {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&data[8..]).trim().to_owned();
+    Ok((!text.is_empty()).then_some(text))
+}
+
+#[derive(Clone, Copy)]
+struct TopLevelAtom {
+    tag: [u8; 4],
+    pos: u64,
+    header_len: u64,
+    size: u64,
+}
+
+fn scan_top_level_atoms(file: &mut File, file_len: u64) -> R<Vec<TopLevelAtom>> {
+    let mut atoms = Vec::new();
+    let mut pos = 0u64;
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("Cannot seek MP4: {e}"))?;
+        let mut hdr = [0u8; 16];
+        let to_read = usize::try_from((file_len - pos).min(16)).unwrap_or(8);
+        file.read_exact(&mut hdr[..to_read])
+            .map_err(|e| format!("Cannot read MP4 header: {e}"))?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let tag = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (header_len, size) = if size32 == 1 {
+            if to_read < 16 {
+                return Err("Truncated 64-bit MP4 box header".into());
+            }
+            (
+                16u64,
+                u64::from_be_bytes([
+                    hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+                ]),
+            )
+        } else if size32 == 0 {
+            (8u64, file_len - pos)
+        } else {
+            (8u64, u64::from(size32))
+        };
+        if size < header_len || pos.checked_add(size).is_none_or(|end| end > file_len) {
+            return Err("Invalid MP4 box size".into());
+        }
+        atoms.push(TopLevelAtom {
+            tag,
+            pos,
+            header_len,
+            size,
+        });
+        pos += size;
+    }
+    Ok(atoms)
+}
+
+/// Rebuild `udta` replacing `meta/ilst/©nam` with `clean_title` while preserving
+/// `chpl` chapters, non-meta `udta` children, and non-provenance `ilst` items
+/// (automatically stripping forbidden provenance boxes such as `©too`).
+fn rebuild_udta_with_title(
+    existing_udta_body: Option<&[u8]>,
+    clean_title: &str,
+    hdlr_extra_nuls: usize,
+    free_pad_bytes: usize,
+) -> Vec<u8> {
+    let mut other_udta_children: Vec<Vec<u8>> = Vec::new();
+    let mut preserved_ilst_items: Vec<Vec<u8>> = Vec::new();
+    if let Some(udta_body) = existing_udta_body {
+        for (code, (start, end)) in boxes(udta_body) {
+            if &code == b"meta" {
+                let meta_body = &udta_body[start..end];
+                if meta_body.len() >= 4 {
+                    if let Some(ilst) = find_box(&meta_body[4..], b"ilst") {
+                        for (item_code, (is, ie)) in boxes(ilst) {
+                            if &item_code == b"\xa9nam"
+                                || super::metadata::FORBIDDEN_MP4_BOXES.contains(&&item_code)
+                            {
+                                continue;
+                            }
+                            preserved_ilst_items.push(box_wrap(&item_code, &ilst[is..ie]));
+                        }
+                    }
+                }
+            } else if &code == b"free" {
+                // Regenerated on demand below when matching exact length.
+            } else {
+                other_udta_children.push(box_wrap(&code, &udta_body[start..end]));
+            }
+        }
+    }
+
+    let mut ilst_body = Vec::new();
+    if !clean_title.is_empty() {
+        ilst_body.extend_from_slice(&ilst_text(b"\xa9nam", clean_title));
+    }
+    for item in preserved_ilst_items {
+        ilst_body.extend_from_slice(&item);
+    }
+    let ilst = box_wrap(b"ilst", &ilst_body);
+
+    let mut hdlr_body = Vec::with_capacity(25 + hdlr_extra_nuls);
+    hdlr_body.extend_from_slice(&0u32.to_be_bytes());
+    hdlr_body.extend_from_slice(b"mdir");
+    hdlr_body.extend_from_slice(&[0u8; 12]);
+    hdlr_body.push(0);
+    hdlr_body.resize(hdlr_body.len() + hdlr_extra_nuls, 0);
+    let hdlr = full_box(b"hdlr", 0, 0, &hdlr_body);
+
+    let mut meta_body = Vec::with_capacity(hdlr.len() + ilst.len());
+    meta_body.extend_from_slice(&hdlr);
+    meta_body.extend_from_slice(&ilst);
+    let meta = full_box(b"meta", 0, 0, &meta_body);
+
+    let mut udta_body = Vec::new();
+    for child in other_udta_children {
+        udta_body.extend_from_slice(&child);
+    }
+    udta_body.extend_from_slice(&meta);
+    if free_pad_bytes >= 8 {
+        let free_payload = vec![0u8; free_pad_bytes - 8];
+        udta_body.extend_from_slice(&box_wrap(b"free", &free_payload));
+    }
+    box_wrap(b"udta", &udta_body)
+}
+
+fn replace_moov_udta(moov_body: &[u8], new_udta: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(moov_body.len() + new_udta.len());
+    let mut replaced = false;
+    for (code, (start, end)) in boxes(moov_body) {
+        if &code == b"udta" {
+            if !replaced {
+                out.extend_from_slice(new_udta);
+                replaced = true;
+            }
+        } else {
+            out.extend_from_slice(&box_wrap(&code, &moov_body[start..end]));
+        }
+    }
+    if !replaced {
+        out.extend_from_slice(new_udta);
+    }
+    box_wrap(b"moov", &out)
+}
+
+/// Shift every `stco` / `co64` chunk offset inside `moov_body` by signed `delta`
+/// bytes (used only when a faststart `moov` has to grow and shift `mdat`).
+fn shift_moov_chunk_offsets(moov_box: &mut [u8], delta: i64) -> R<()> {
+    fn patch_recursive(buf: &mut [u8], delta: i64) -> R<()> {
+        let mut pos = 0usize;
+        while pos + 8 <= buf.len() {
+            let size32 = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+            let tag = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+            let (hdr, size) = if size32 == 1 {
+                if pos + 16 > buf.len() {
+                    break;
+                }
+                let s = u64::from_be_bytes([
+                    buf[pos + 8],
+                    buf[pos + 9],
+                    buf[pos + 10],
+                    buf[pos + 11],
+                    buf[pos + 12],
+                    buf[pos + 13],
+                    buf[pos + 14],
+                    buf[pos + 15],
+                ]) as usize;
+                (16usize, s)
+            } else if size32 == 0 {
+                (8usize, buf.len() - pos)
+            } else {
+                (8usize, size32 as usize)
+            };
+            if size < hdr || pos + size > buf.len() {
+                break;
+            }
+            let body = &mut buf[pos + hdr..pos + size];
+            if &tag == b"stco" && body.len() >= 8 {
+                let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+                for i in 0..count {
+                    let off = 8 + i * 4;
+                    if off + 4 > body.len() {
+                        break;
+                    }
+                    let old = i64::from(u32::from_be_bytes([
+                        body[off],
+                        body[off + 1],
+                        body[off + 2],
+                        body[off + 3],
+                    ]));
+                    let next = old.checked_add(delta).ok_or("MP4 stco offset overflow")?;
+                    let next32 = u32::try_from(next)
+                        .map_err(|_| "Faststart MP4 exceeds 32-bit stco offset limit".to_string())?;
+                    body[off..off + 4].copy_from_slice(&next32.to_be_bytes());
+                }
+            } else if &tag == b"co64" && body.len() >= 8 {
+                let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+                for i in 0..count {
+                    let off = 8 + i * 8;
+                    if off + 8 > body.len() {
+                        break;
+                    }
+                    let old = u64::from_be_bytes([
+                        body[off],
+                        body[off + 1],
+                        body[off + 2],
+                        body[off + 3],
+                        body[off + 4],
+                        body[off + 5],
+                        body[off + 6],
+                        body[off + 7],
+                    ]);
+                    let next = (old as i128) + i128::from(delta);
+                    let next64 = u64::try_from(next).map_err(|_| "MP4 co64 offset underflow")?;
+                    body[off..off + 8].copy_from_slice(&next64.to_be_bytes());
+                }
+            } else if matches!(
+                &tag,
+                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"dinf"
+            ) {
+                patch_recursive(body, delta)?;
+            }
+            pos += size;
+        }
+        Ok(())
+    }
+    patch_recursive(moov_box, delta)
+}
+
+/// Update the embedded MP4 title (`moov/udta/meta/ilst/©nam`) losslessly in
+/// pure Rust without re-encoding a single video or audio sample, and strip any
+/// forbidden provenance tags (`©too`, etc.) while preserving chapters (`chpl`).
+///
+/// Uses instant zero-copy in-place writes when `moov` is trailing (at EOF) or
+/// when faststart `moov` fits within its existing allocation (padding with a
+/// standard ISO BMFF `free` box or `hdlr` NUL bytes so `mdat` never moves);
+/// falls back to a streaming atomic rewrite with patched `stco`/`co64` offsets
+/// if a faststart `moov` must expand.
+pub fn set_mp4_title(path: &Path, new_title: &str) -> R<()> {
+    let clean_title = super::metadata::sanitize_text(new_title);
+    if clean_title.is_empty() {
+        return Err("MP4 title must not be empty".into());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("Cannot open MP4 for title update: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Cannot inspect MP4 metadata: {e}"))?
+        .len();
+    let atoms = scan_top_level_atoms(&mut file, file_len)?;
+    let moov_idx = atoms
+        .iter()
+        .position(|a| &a.tag == b"moov")
+        .ok_or("Not an MP4 file (missing moov box)")?;
+    let moov_atom = atoms[moov_idx];
+    let moov_body_len = usize::try_from(moov_atom.size - moov_atom.header_len)
+        .map_err(|_| "MP4 moov box too large".to_string())?;
+    let mut moov_body = vec![0u8; moov_body_len];
+    file.seek(SeekFrom::Start(moov_atom.pos + moov_atom.header_len))
+        .map_err(|e| format!("Cannot seek to MP4 moov: {e}"))?;
+    file.read_exact(&mut moov_body)
+        .map_err(|e| format!("Cannot read MP4 moov: {e}"))?;
+
+    let existing_udta = find_box(&moov_body, b"udta");
+    let base_udta = rebuild_udta_with_title(existing_udta, &clean_title, 0, 0);
+    let base_moov = replace_moov_udta(&moov_body, &base_udta);
+    let old_moov_len = usize::try_from(moov_atom.size)
+        .map_err(|_| "MP4 moov box exceeds address space".to_string())?;
+
+    // Fast path 1: `moov` is the last top-level atom (after `mdat`) — rewrite in place at EOF.
+    let moov_is_last = moov_idx + 1 == atoms.len()
+        || atoms[moov_idx + 1..].iter().all(|a| &a.tag == b"free");
+    if moov_is_last {
+        file.seek(SeekFrom::Start(moov_atom.pos))
+            .map_err(|e| format!("Cannot seek to trailing moov: {e}"))?;
+        file.write_all(&base_moov)
+            .map_err(|e| format!("Cannot write updated moov: {e}"))?;
+        file.set_len(moov_atom.pos + base_moov.len() as u64)
+            .map_err(|e| format!("Cannot resize MP4 after moov update: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("Cannot flush MP4 metadata update: {e}"))?;
+        return Ok(());
+    }
+
+    // Fast path 2: faststart `moov` before `mdat`, new `moov` <= existing `moov` (exact-size pad).
+    if base_moov.len() <= old_moov_len {
+        let delta = old_moov_len - base_moov.len();
+        let padded_udta = if delta == 0 {
+            base_udta
+        } else if delta >= 8 {
+            rebuild_udta_with_title(existing_udta, &clean_title, 0, delta)
+        } else {
+            // 1..=7 byte gap: absorb cleanly in `meta/hdlr`'s NUL-terminated name field.
+            rebuild_udta_with_title(existing_udta, &clean_title, delta, 0)
+        };
+        let padded_moov = replace_moov_udta(&moov_body, &padded_udta);
+        if padded_moov.len() != old_moov_len {
+            return Err("Internal error: faststart moov size pad mismatch".into());
+        }
+        file.seek(SeekFrom::Start(moov_atom.pos))
+            .map_err(|e| format!("Cannot seek to faststart moov: {e}"))?;
+        file.write_all(&padded_moov)
+            .map_err(|e| format!("Cannot write faststart moov: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("Cannot flush faststart moov: {e}"))?;
+        return Ok(());
+    }
+
+    // Fast path 3: adjacent top-level `free` box right after faststart `moov` absorbs expansion.
+    let grow = (base_moov.len() - old_moov_len) as u64;
+    if let Some(next_atom) = atoms.get(moov_idx + 1).filter(|a| &a.tag == b"free") {
+        if next_atom.size >= grow && (next_atom.size == grow || next_atom.size - grow >= 8) {
+            let rem = next_atom.size - grow;
+            file.seek(SeekFrom::Start(moov_atom.pos))
+                .map_err(|e| format!("Cannot seek to faststart moov: {e}"))?;
+            file.write_all(&base_moov)
+                .map_err(|e| format!("Cannot write expanded faststart moov: {e}"))?;
+            if rem >= 8 {
+                let free_hdr = box_wrap(b"free", &vec![0u8; (rem - 8) as usize]);
+                file.write_all(&free_hdr)
+                    .map_err(|e| format!("Cannot write trailing free pad: {e}"))?;
+            }
+            file.sync_all()
+                .map_err(|e| format!("Cannot flush faststart moov: {e}"))?;
+            return Ok(());
+        }
+    }
+
+    // Fallback: faststart `moov` must grow and shift `mdat` -> atomic temp-file rewrite.
+    drop(file);
+    let mut shifted_moov = base_moov;
+    shift_moov_chunk_offsets(&mut shifted_moov, grow as i64)?;
+    let tmp_path = scratch_path(path, "title-update");
+    {
+        let mut src = File::open(path).map_err(|e| format!("Cannot reopen MP4: {e}"))?;
+        let mut dst = File::create(&tmp_path)
+            .map_err(|e| format!("Cannot create temporary MP4 for title update: {e}"))?;
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
+        // Copy prefix before `moov` (e.g. `ftyp`).
+        let mut rem = moov_atom.pos;
+        while rem > 0 {
+            let want = usize::try_from(rem.min(buf.len() as u64)).unwrap_or(buf.len());
+            src.read_exact(&mut buf[..want])
+                .map_err(|e| format!("Cannot copy MP4 prefix: {e}"))?;
+            dst.write_all(&buf[..want])
+                .map_err(|e| format!("Cannot write MP4 prefix: {e}"))?;
+            rem -= want as u64;
+        }
+        // Write expanded `moov`.
+        dst.write_all(&shifted_moov)
+            .map_err(|e| format!("Cannot write shifted moov: {e}"))?;
+        // Copy remainder after old `moov` (`mdat`, etc.).
+        src.seek(SeekFrom::Start(moov_atom.pos + moov_atom.size))
+            .map_err(|e| format!("Cannot seek past old moov: {e}"))?;
+        loop {
+            let n = src
+                .read(&mut buf)
+                .map_err(|e| format!("Cannot stream MP4 media data: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])
+                .map_err(|e| format!("Cannot write MP4 media data: {e}"))?;
+        }
+        dst.sync_all()
+            .map_err(|e| format!("Cannot flush updated MP4: {e}"))?;
+    }
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("Cannot replace MP4 with updated title: {e}")
+    })?;
+    Ok(())
+}
+
 /// Read the track tables of an existing MP4 file.
 pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
     let moov_data = top_level_box(path, b"moov")?;
@@ -2684,6 +3082,96 @@ mod tests {
             let bytes = read_sample(&mut file, track, 0).expect("sample");
             assert!(bytes.iter().all(|&b| b == fill));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_mp4_title_updates_faststart_and_trailing_moov_losslessly_and_strips_provenance() {
+        let dir = scratch_dir("set-title");
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (64usize, 48usize);
+        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
+        let y = vec![110u8; w * h];
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+        let (sample, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, 0, true);
+
+        let initial_tags = MediaTags {
+            title: "INCOMPLETE DVD RECOVERY".into(),
+            ..MediaTags::default()
+        };
+        let chapters = vec![MarkerSpan {
+            start_ms: 0,
+            end_ms: 40,
+            kind: MarkerKind::Chapter,
+            label: "Opening".into(),
+        }];
+
+        // 1. Faststart MP4 (default Mp4Writer layout: ftyp -> moov -> mdat):
+        //    Case A: 8-byte shrink ("INCOMPLETE DVD RECOVERY" -> "Pan's Labyrinth") uses free box pad.
+        let fast = dir.join("fast.mp4");
+        let mut writer = Mp4Writer::create(&fast, w as u32, h as u32, 25, &initial_tags, &chapters)
+            .expect("writer");
+        writer.set_video_config(encoder.avcc_record());
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .expect("video");
+        writer.finish().expect("finish");
+        let len_before = std::fs::metadata(&fast).unwrap().len();
+        assert_eq!(
+            read_mp4_title(&fast).unwrap().as_deref(),
+            Some("INCOMPLETE DVD RECOVERY")
+        );
+
+        set_mp4_title(&fast, "Pan's Labyrinth").expect("faststart 8-byte shrink");
+        assert_eq!(std::fs::metadata(&fast).unwrap().len(), len_before, "mdat must not move");
+        assert_eq!(read_mp4_title(&fast).unwrap().as_deref(), Some("Pan's Labyrinth"));
+        assert_eq!(read_chapters(&fast).unwrap().len(), 1, "chapters must survive");
+        assert_eq!(crate::media_pipeline::analysis::count_decoded_frames(&fast).unwrap(), 1);
+
+        //    Case B: 3-byte shrink ("Pan's Labyrinth" -> "Iron Man 2!!") uses hdlr NUL pad.
+        set_mp4_title(&fast, "Iron Man 2!!").expect("faststart 3-byte shrink");
+        assert_eq!(std::fs::metadata(&fast).unwrap().len(), len_before, "mdat must not move");
+        assert_eq!(read_mp4_title(&fast).unwrap().as_deref(), Some("Iron Man 2!!"));
+        assert_eq!(crate::media_pipeline::analysis::count_decoded_frames(&fast).unwrap(), 1);
+
+        //    Case C: Expansion beyond initial moov size shifts stco/co64 cleanly.
+        let long_title = "Iron Man 2 Extended Director Cut Collector Edition Remaster";
+        set_mp4_title(&fast, long_title).expect("faststart expand");
+        assert_eq!(read_mp4_title(&fast).unwrap().as_deref(), Some(long_title));
+        assert_eq!(read_chapters(&fast).unwrap().len(), 1);
+        assert_eq!(crate::media_pipeline::analysis::count_decoded_frames(&fast).unwrap(), 1);
+
+        // 2. Trailing-moov MP4 (ftyp -> mdat -> moov, like legacy muxers with ©too provenance):
+        let trailing = dir.join("trailing.mp4");
+        {
+            let mut src = File::open(&fast).unwrap();
+            let src_len = src.metadata().unwrap().len();
+            let atoms = scan_top_level_atoms(&mut src, src_len).unwrap();
+            let ftyp = atoms.iter().find(|a| &a.tag == b"ftyp").unwrap();
+            let moov = atoms.iter().find(|a| &a.tag == b"moov").unwrap();
+            let mdat = atoms.iter().find(|a| &a.tag == b"mdat").unwrap();
+            let read_raw = |f: &mut File, a: TopLevelAtom| -> Vec<u8> {
+                let mut b = vec![0u8; a.size as usize];
+                f.seek(SeekFrom::Start(a.pos)).unwrap();
+                f.read_exact(&mut b).unwrap();
+                b
+            };
+            let ftyp_raw = read_raw(&mut src, *ftyp);
+            let mut moov_raw = read_raw(&mut src, *moov);
+            let mdat_raw = read_raw(&mut src, *mdat);
+            // Move mdat right after ftyp: shift chunk offsets by -(moov.size)
+            shift_moov_chunk_offsets(&mut moov_raw, -(moov.size as i64)).unwrap();
+            let mut dst = File::create(&trailing).unwrap();
+            dst.write_all(&ftyp_raw).unwrap();
+            dst.write_all(&mdat_raw).unwrap();
+            dst.write_all(&moov_raw).unwrap();
+        }
+        assert_eq!(crate::media_pipeline::analysis::count_decoded_frames(&trailing).unwrap(), 1);
+        set_mp4_title(&trailing, "Iron Man 2").expect("trailing moov update");
+        assert_eq!(read_mp4_title(&trailing).unwrap().as_deref(), Some("Iron Man 2"));
+        assert_eq!(crate::media_pipeline::analysis::count_decoded_frames(&trailing).unwrap(), 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

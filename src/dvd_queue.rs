@@ -291,7 +291,7 @@ impl Job {
         let mut retried_menu=false;
         let mut retried_program=false;
         let job = if let Some((dir,idx))=resume {
-            self.queen_recovery(tx,&drive,&idx,&dir,"Previous DVD read incomplete")?
+            self.queen_recovery(tx,cfg,&drive,&idx,&dir,"Previous DVD read incomplete")?
         } else {loop {
             self.check()?;
             let job = self.local().join(format!("play-{}", id()));
@@ -362,7 +362,7 @@ impl Job {
                             0.,
                             "Damage detected on DVD · Repairing & recovering readable chapters (takes extra time; do not rush)",
                         );
-                        break self.queen_recovery(tx, &drive, &selection, &job, &e)?;
+                        break self.queen_recovery(tx, cfg, &drive, &selection, &job, &e)?;
                     }
                     crate::reliability::step(self,"read_retry",&e);
                     // Keep the first readable prefix until another path succeeds.
@@ -388,12 +388,15 @@ impl Job {
                         0.,
                         "Damage detected on DVD · Repairing & recovering readable chapters (takes extra time; do not rush)",
                     );
-                    break self.queen_recovery(tx,&drive,&idx,&job,&e)?;
+                    break self.queen_recovery(tx,cfg,&drive,&idx,&job,&e)?;
                 }
                 Err(e) => return Err(e),
             }
         }};
         drop(permit);
+        if self.phase == "Saved" {
+            return Ok(());
+        }
         self.queen_finish_stage(tx, cfg, &job, false)
     }
     fn queen_read_stage(
