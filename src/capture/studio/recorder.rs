@@ -676,23 +676,7 @@ fn run(
         }
         destination_failures.push((redact_stream_url(target_url), dest_failure));
     }
-    if !endpoints.is_empty() {
-        if live_dests == endpoints.len() {
-            if live_dests == 1 {
-                backend.push_str("; streaming (H.264/AAC)");
-            } else {
-                backend.push_str(&format!("; simulcasting to {live_dests} destinations (H.264/AAC)"));
-            }
-        } else if live_dests > 0 {
-            backend.push_str(&format!(
-                "; simulcasting ({live_dests}/{} destinations live)",
-                endpoints.len()
-            ));
-        } else {
-            backend.push_str("; stream unavailable");
-        }
-    }
-
+    let mut live_encoder_label: Option<String> = None;
     if !program.0.is_empty() {
         let video = session.encoder_config();
         let encoded = EncodedStreamSink::new(
@@ -701,10 +685,31 @@ fn run(
             video.height as usize,
             settings.studio.fps,
             settings.studio.video_bitrate_kbps,
+            settings.studio.encoder,
             dynamic_stream_bitrate,
             stream_audio_override.clone(),
         );
+        live_encoder_label = Some(encoded.encoder_label().to_owned());
         session.add_sink(Box::new(encoded));
+    }
+    if !endpoints.is_empty() {
+        let enc_tag = live_encoder_label.as_deref().unwrap_or("H.264");
+        if live_dests == endpoints.len() {
+            if live_dests == 1 {
+                backend.push_str(&format!("; streaming ({enc_tag}/AAC)"));
+            } else {
+                backend.push_str(&format!(
+                    "; simulcasting to {live_dests} destinations ({enc_tag}/AAC)"
+                ));
+            }
+        } else if live_dests > 0 {
+            backend.push_str(&format!(
+                "; simulcasting ({live_dests}/{} destinations live, {enc_tag}/AAC)",
+                endpoints.len()
+            ));
+        } else {
+            backend.push_str("; stream unavailable");
+        }
     }
 
     // The frame rate is a runtime value: any positive rate works and the
@@ -1830,10 +1835,75 @@ impl PacketSink for ProgramOutputs {
     }
 }
 
+enum LiveVideoEncoder {
+    #[cfg(windows)]
+    HardwareMf(disc_os_ffi::media_mf::MfH264LiveEncoder),
+    #[cfg(target_os = "linux")]
+    HardwareNvenc(disc_os_ffi::media_linux::NvencH264LiveEncoder),
+    SoftwareCabac(crate::media_pipeline::h264::RealH264Encoder),
+}
+
+impl LiveVideoEncoder {
+    fn open(
+        width: usize,
+        height: usize,
+        fps: u32,
+        bitrate_kbps: u32,
+        preference: super::super::config::EncoderPreference,
+    ) -> Self {
+        let gop = fps.max(1).saturating_mul(2);
+        if preference != super::super::config::EncoderPreference::Software {
+            #[cfg(windows)]
+            if let Ok(hw) = disc_os_ffi::media_mf::MfH264LiveEncoder::open(
+                width as u32,
+                height as u32,
+                fps.max(1),
+                bitrate_kbps,
+                gop,
+                true,
+            ) {
+                return Self::HardwareMf(hw);
+            }
+            #[cfg(target_os = "linux")]
+            if let Ok(hw) = disc_os_ffi::media_linux::NvencH264LiveEncoder::open(
+                width as u32,
+                height as u32,
+                fps.max(1),
+                bitrate_kbps,
+                gop,
+            ) {
+                return Self::HardwareNvenc(hw);
+            }
+        }
+        Self::SoftwareCabac(crate::media_pipeline::h264::RealH264Encoder::new(
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+        ))
+    }
+
+    fn label(&self) -> String {
+        match self {
+            #[cfg(windows)]
+            Self::HardwareMf(hw) => format!("HW {}", hw.friendly_name()),
+            #[cfg(target_os = "linux")]
+            Self::HardwareNvenc(hw) => format!("HW {}", hw.friendly_name()),
+            Self::SoftwareCabac(_) => "Pure-Rust CABAC H.264".into(),
+        }
+    }
+
+    fn is_hardware(&self) -> bool {
+        !matches!(self, Self::SoftwareCabac(_))
+    }
+}
+
 struct EncodedStreamSink {
     inner: Box<dyn PacketSink>,
-    encoder: crate::media_pipeline::h264::RealH264Encoder,
+    encoder: LiveVideoEncoder,
+    encoder_label: String,
     topology: crate::media_pipeline::compute::ComputeTopology,
+    nv12: Vec<u8>,
     width: usize,
     height: usize,
     fps: u32,
@@ -1841,6 +1911,7 @@ struct EncodedStreamSink {
     active_bitrate_kbps: u32,
     dynamic_bitrate: bool,
     pending_bitrate_kbps: Option<u32>,
+    sent_avcc: bool,
     audio_override: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
@@ -1851,14 +1922,19 @@ impl EncodedStreamSink {
         height: usize,
         fps: u32,
         bitrate: u32,
+        preference: super::super::config::EncoderPreference,
         dynamic_bitrate: bool,
         audio_override: Arc<Mutex<Option<Vec<u8>>>>,
     ) -> Self {
         let safe_br = bitrate.max(128);
+        let encoder = LiveVideoEncoder::open(width, height, fps, safe_br, preference);
+        let encoder_label = encoder.label();
         Self {
             inner,
-            encoder: crate::media_pipeline::h264::RealH264Encoder::new(width, height, fps, safe_br),
+            encoder,
+            encoder_label,
             topology: crate::media_pipeline::active_topology(false),
+            nv12: vec![0u8; width * height * 3 / 2],
             width,
             height,
             fps: fps.max(1),
@@ -1866,8 +1942,55 @@ impl EncodedStreamSink {
             active_bitrate_kbps: safe_br,
             dynamic_bitrate,
             pending_bitrate_kbps: None,
+            sent_avcc: false,
             audio_override,
         }
+    }
+
+    fn encoder_label(&self) -> &str {
+        &self.encoder_label
+    }
+
+    fn emit_hw_frames(
+        &mut self,
+        frames: Vec<disc_os_ffi::h264_annexb::EncodedH264Frame>,
+        pts_ms: u64,
+    ) -> R<()> {
+        for frame in frames {
+            if frame.keyframe || !self.sent_avcc {
+                if let Some(avcc) = frame.avcc_record {
+                    self.inner.write_packet(&Packet {
+                        kind: super::encoder::PacketKind::Config,
+                        pts_ms,
+                        bytes: avcc,
+                    })?;
+                    self.sent_avcc = true;
+                }
+            }
+            self.inner.write_packet(&Packet {
+                kind: if frame.keyframe {
+                    super::encoder::PacketKind::KeyFrame
+                } else {
+                    super::encoder::PacketKind::DeltaFrame
+                },
+                pts_ms,
+                bytes: frame.avcc_sample,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn fallback_to_software(&mut self) {
+        self.encoder = LiveVideoEncoder::SoftwareCabac(
+            crate::media_pipeline::h264::RealH264Encoder::new(
+                self.width,
+                self.height,
+                self.fps,
+                self.active_bitrate_kbps,
+            ),
+        );
+        self.encoder_label = self.encoder.label();
+        self.sent_avcc = false;
     }
 }
 
@@ -1876,45 +1999,145 @@ impl PacketSink for EncodedStreamSink {
         match packet.kind {
             super::encoder::PacketKind::Config => Ok(()),
             super::encoder::PacketKind::KeyFrame | super::encoder::PacketKind::DeltaFrame => {
-                if packet.bytes.len() != self.width * self.height * 4 { return Err("Stream picture size differs from canvas".into()); }
+                if packet.bytes.len() != self.width * self.height * 4 {
+                    return Err("Stream picture size differs from canvas".into());
+                }
                 let mut force_key = matches!(packet.kind, super::encoder::PacketKind::KeyFrame);
                 if let Some(next_br) = self.pending_bitrate_kbps.take() {
                     if next_br != self.active_bitrate_kbps {
                         self.active_bitrate_kbps = next_br;
-                        self.encoder = crate::media_pipeline::h264::RealH264Encoder::new(
-                            self.width,
-                            self.height,
-                            self.fps,
-                            self.active_bitrate_kbps,
-                        );
+                        match &mut self.encoder {
+                            #[cfg(windows)]
+                            LiveVideoEncoder::HardwareMf(hw) => {
+                                let _ = hw.set_bitrate_kbps(next_br);
+                            }
+                            #[cfg(target_os = "linux")]
+                            LiveVideoEncoder::HardwareNvenc(hw) => {
+                                let _ = hw.set_bitrate_kbps(next_br);
+                            }
+                            LiveVideoEncoder::SoftwareCabac(sw) => {
+                                *sw = crate::media_pipeline::h264::RealH264Encoder::new(
+                                    self.width,
+                                    self.height,
+                                    self.fps,
+                                    self.active_bitrate_kbps,
+                                );
+                            }
+                        }
                         force_key = true;
                     }
                 }
                 let send_started = Instant::now();
-                let mut rgb = Vec::with_capacity(self.width * self.height * 3);
-                for pixel in packet.bytes.chunks_exact(4) { rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]); }
-                let (y, u, v) = crate::media_pipeline::color::rgb24_to_yuv420p(&rgb, self.width, self.height)?;
-                let (compressed, _) = self.encoder.encode_yuv420p(
-                    &self.topology,
-                    &y,
-                    &u,
-                    &v,
-                    packet.pts_ms.saturating_mul(1000),
-                    force_key,
-                );
-                if compressed.keyframe {
-                    self.inner.write_packet(&Packet { kind: super::encoder::PacketKind::Config,
-                        pts_ms: packet.pts_ms, bytes: self.encoder.avcc_record() })?;
-                }
-                let res = self.inner.write_packet(&Packet {
-                    kind: if compressed.keyframe {
-                        super::encoder::PacketKind::KeyFrame
-                    } else {
-                        super::encoder::PacketKind::DeltaFrame
-                    },
-                    pts_ms: packet.pts_ms,
-                    bytes: compressed.avcc_sample,
-                });
+                let res = if self.encoder.is_hardware() {
+                    crate::capture::bgra_to_nv12(
+                        &packet.bytes,
+                        self.width,
+                        self.height,
+                        &mut self.nv12,
+                    );
+                    let dur_hns = 10_000_000i64 / i64::from(self.fps.max(1));
+                    let pts_hns = (packet.pts_ms as i64).saturating_mul(10_000);
+                    let hw_out = match &mut self.encoder {
+                        #[cfg(windows)]
+                        LiveVideoEncoder::HardwareMf(hw) => {
+                            hw.encode_nv12(&self.nv12, pts_hns, dur_hns, force_key)
+                        }
+                        #[cfg(target_os = "linux")]
+                        LiveVideoEncoder::HardwareNvenc(hw) => {
+                            let dur_us = 1_000_000u64 / u64::from(self.fps.max(1));
+                            hw.encode_nv12(
+                                &self.nv12,
+                                packet.pts_ms.saturating_mul(1_000),
+                                dur_us,
+                                force_key,
+                            )
+                        }
+                        LiveVideoEncoder::SoftwareCabac(_) => unreachable!(),
+                    };
+                    match hw_out {
+                        Ok(frames) => self.emit_hw_frames(frames, packet.pts_ms),
+                        Err(_) => {
+                            // Seamless fallback to pure-Rust CABAC so a live stream never drops.
+                            self.fallback_to_software();
+                            force_key = true;
+                            let mut rgb = Vec::with_capacity(self.width * self.height * 3);
+                            for pixel in packet.bytes.chunks_exact(4) {
+                                rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+                            }
+                            let (y, u, v) = crate::media_pipeline::color::rgb24_to_yuv420p(
+                                &rgb,
+                                self.width,
+                                self.height,
+                            )?;
+                            let LiveVideoEncoder::SoftwareCabac(ref mut sw) = self.encoder else {
+                                unreachable!()
+                            };
+                            let (compressed, _) = sw.encode_yuv420p(
+                                &self.topology,
+                                &y,
+                                &u,
+                                &v,
+                                packet.pts_ms.saturating_mul(1000),
+                                force_key,
+                            );
+                            if compressed.keyframe {
+                                self.inner.write_packet(&Packet {
+                                    kind: super::encoder::PacketKind::Config,
+                                    pts_ms: packet.pts_ms,
+                                    bytes: sw.avcc_record(),
+                                })?;
+                                self.sent_avcc = true;
+                            }
+                            self.inner.write_packet(&Packet {
+                                kind: if compressed.keyframe {
+                                    super::encoder::PacketKind::KeyFrame
+                                } else {
+                                    super::encoder::PacketKind::DeltaFrame
+                                },
+                                pts_ms: packet.pts_ms,
+                                bytes: compressed.avcc_sample,
+                            })
+                        }
+                    }
+                } else {
+                    let mut rgb = Vec::with_capacity(self.width * self.height * 3);
+                    for pixel in packet.bytes.chunks_exact(4) {
+                        rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+                    }
+                    let (y, u, v) = crate::media_pipeline::color::rgb24_to_yuv420p(
+                        &rgb,
+                        self.width,
+                        self.height,
+                    )?;
+                    let LiveVideoEncoder::SoftwareCabac(ref mut sw) = self.encoder else {
+                        unreachable!()
+                    };
+                    let (compressed, _) = sw.encode_yuv420p(
+                        &self.topology,
+                        &y,
+                        &u,
+                        &v,
+                        packet.pts_ms.saturating_mul(1000),
+                        force_key,
+                    );
+                    if compressed.keyframe {
+                        self.inner.write_packet(&Packet {
+                            kind: super::encoder::PacketKind::Config,
+                            pts_ms: packet.pts_ms,
+                            bytes: sw.avcc_record(),
+                        })?;
+                        self.sent_avcc = true;
+                    }
+                    self.inner.write_packet(&Packet {
+                        kind: if compressed.keyframe {
+                            super::encoder::PacketKind::KeyFrame
+                        } else {
+                            super::encoder::PacketKind::DeltaFrame
+                        },
+                        pts_ms: packet.pts_ms,
+                        bytes: compressed.avcc_sample,
+                    })
+                };
                 if self.dynamic_bitrate {
                     let budget_ms = (1_000 / u64::from(self.fps.max(1))).max(4);
                     let elapsed_ms = send_started.elapsed().as_millis() as u64;
@@ -1945,7 +2168,19 @@ impl PacketSink for EncodedStreamSink {
             }
         }
     }
-    fn finish(&mut self) -> R<()> { self.inner.finish() }
+    fn finish(&mut self) -> R<()> {
+        let trailing = match &mut self.encoder {
+            #[cfg(windows)]
+            LiveVideoEncoder::HardwareMf(hw) => hw.flush().unwrap_or_default(),
+            #[cfg(target_os = "linux")]
+            LiveVideoEncoder::HardwareNvenc(hw) => hw.flush().unwrap_or_default(),
+            LiveVideoEncoder::SoftwareCabac(_) => Vec::new(),
+        };
+        if !trailing.is_empty() {
+            let _ = self.emit_hw_frames(trailing, 0);
+        }
+        self.inner.finish()
+    }
 }
 
 struct ReplaySink { ring: Arc<Mutex<ReplayBuffer>>, first: bool }
@@ -2791,6 +3026,7 @@ mod tests {
             32,
             30,
             800,
+            super::super::super::config::EncoderPreference::Software,
             false,
             Arc::new(Mutex::new(None)),
         );
@@ -2934,6 +3170,76 @@ mod tests {
         paused.store(false, Ordering::Relaxed);
         gate.write_packet(&key).unwrap(); // Resumes after commercial ad break
         gate.finish().unwrap();
+    }
+
+    #[test]
+    fn encoded_stream_sink_uses_hardware_and_software_encoders_cleanly() {
+        struct Collector {
+            packets: Arc<Mutex<Vec<(PacketKind, usize)>>>,
+            avcc: Arc<Mutex<Option<Vec<u8>>>>,
+        }
+        impl PacketSink for Collector {
+            fn write_packet(&mut self, packet: &Packet) -> R<()> {
+                if packet.kind == PacketKind::Config {
+                    *self.avcc.lock().unwrap() = Some(packet.bytes.clone());
+                }
+                self.packets.lock().unwrap().push((packet.kind, packet.bytes.len()));
+                Ok(())
+            }
+            fn finish(&mut self) -> R<()> {
+                Ok(())
+            }
+        }
+
+        for pref in [
+            super::super::super::config::EncoderPreference::Auto,
+            super::super::super::config::EncoderPreference::Software,
+        ] {
+            let packets = Arc::new(Mutex::new(Vec::new()));
+            let avcc = Arc::new(Mutex::new(None));
+            let mut sink = EncodedStreamSink::new(
+                Box::new(Collector {
+                    packets: packets.clone(),
+                    avcc: avcc.clone(),
+                }),
+                320,
+                180,
+                30,
+                2_000,
+                pref,
+                false,
+                Arc::new(Mutex::new(None)),
+            );
+            if pref == super::super::super::config::EncoderPreference::Software {
+                assert!(sink.encoder_label().contains("CABAC"));
+            }
+            let mut bgra = vec![0u8; 320 * 180 * 4];
+            for idx in 0..8u64 {
+                for px in bgra.chunks_exact_mut(4) {
+                    px[0] = (idx * 25) as u8;
+                    px[1] = 120;
+                    px[2] = 200u8.saturating_sub((idx * 15) as u8);
+                    px[3] = 255;
+                }
+                sink.write_packet(&Packet {
+                    kind: if idx == 0 { PacketKind::KeyFrame } else { PacketKind::DeltaFrame },
+                    pts_ms: idx * 33,
+                    bytes: bgra.clone(),
+                })
+                .unwrap();
+            }
+            sink.finish().unwrap();
+            let got = packets.lock().unwrap();
+            assert!(
+                got.iter().any(|(k, sz)| *k == PacketKind::KeyFrame && *sz > 16),
+                "pref={pref:?} label={} must emit keyframe",
+                sink.encoder_label()
+            );
+            assert!(
+                avcc.lock().unwrap().as_ref().is_some_and(|b| b.first() == Some(&1)),
+                "pref={pref:?} must emit valid avcC"
+            );
+        }
     }
 
     #[test]

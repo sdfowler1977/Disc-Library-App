@@ -56,6 +56,8 @@ extern "system" {
     fn MFShutdown() -> i32;
     fn MFCreateAttributes(p: *mut P, n: u32) -> i32;
     fn MFCreateMediaType(p: *mut P) -> i32;
+    fn MFCreateMemoryBuffer(max_len: u32, buf: *mut P) -> i32;
+    fn MFCreateSample(sample: *mut P) -> i32;
     fn MFTEnumEx(
         // GUID by value, unlike COM REFGUID. On ARM64 this occupies x0 and x1.
         category: G,
@@ -876,6 +878,921 @@ unsafe fn release_activations(activates: *mut P, count: u32) -> usize {
     found
 }
 
+// ---------------------------------------------------------------------------
+// Live Hardware-Accelerated Media Foundation H.264 MFT Encoder
+// ---------------------------------------------------------------------------
+
+const IID_IMFTRANSFORM: G = g(0xbf94c1215b054e6f8000ba598961414d);
+const IID_IMFMEDIAEVENTGENERATOR: G = g(0x2cd0bd52bcd54b89b62ceadc0c031e7d);
+const IID_ICODECAPI: G = g(0x901db4c731ce41a285dc8fa0bf41b8da);
+const MF_TRANSFORM_ASYNC: G = g(0xf81a699a649a497d8c7329f8fed6ad7a);
+const MF_TRANSFORM_ASYNC_UNLOCK: G = g(0xe5666d6b34224eb6a421da7db1f8e207);
+const MFT_FRIENDLY_NAME_ATTRIBUTE: G = g(0x314ffbae5b414c959c194e7d586face3);
+const MF_MT_MPEG2_PROFILE: G = g(0xad76a80b2d5c4e0bb37564e520137036);
+const MF_MT_MPEG_SEQUENCE_HEADER: G = g(0xab12d0c73b9e4641b7ba122c13954322);
+const CODECAPI_AV_LOW_LATENCY_MODE: G = g(0x9c27891aed7a40e188e8b22727a024ee);
+const CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE: G = g(0x1c0608e9370c47108a58cb6181c42423);
+const CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE: G = g(0xf722237421444815b550a37f8e12ee52);
+const CODECAPI_AV_ENC_MPV_GOP_SIZE: G = g(0x95f31b2695a441aa9303246a7fc6eef1);
+const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: G = g(0x398c1b988353475a9ef28f265d260345);
+
+const MFT_ENUM_FLAG_SYNCMFT: u32 = 0x0000_0001;
+const MFT_ENUM_FLAG_ASYNCMFT: u32 = 0x0000_0002;
+const MFT_ENUM_FLAG_HARDWARE: u32 = 0x0000_0004;
+const MFT_ENUM_FLAG_SORTANDFILTER: u32 = 0x0000_0040;
+
+const MFT_MESSAGE_COMMAND_DRAIN: u32 = 0x0000_0001;
+const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: u32 = 0x1000_0000;
+const MFT_MESSAGE_NOTIFY_END_STREAMING: u32 = 0x1000_0001;
+const MFT_MESSAGE_NOTIFY_END_OF_STREAM: u32 = 0x1000_0002;
+const MFT_MESSAGE_NOTIFY_START_OF_STREAM: u32 = 0x1000_0003;
+
+const ME_TRANSFORM_NEED_INPUT: u32 = 601;
+const ME_TRANSFORM_HAVE_OUTPUT: u32 = 602;
+const ME_TRANSFORM_DRAIN_COMPLETE: u32 = 603;
+const MF_EVENT_FLAG_NO_WAIT: u32 = 0x0000_0001;
+
+const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = 0xC00D_6D72u32 as i32;
+const MF_E_TRANSFORM_STREAM_CHANGE: i32 = 0xC00D_6D61u32 as i32;
+const MF_E_NO_EVENTS_AVAILABLE: i32 = 0xC00D_3E80u32 as i32;
+const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+
+const MFT_OUTPUT_STREAM_PROVIDES_SAMPLES: u32 = 0x0000_0100;
+const MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES: u32 = 0x0000_0200;
+
+#[repr(C)]
+#[derive(Default)]
+struct MftOutputStreamInfo {
+    flags: u32,
+    size: u32,
+    alignment: u32,
+}
+
+#[repr(C)]
+struct MftOutputDataBuffer {
+    stream_id: u32,
+    sample: P,
+    status: u32,
+    events: P,
+}
+
+#[repr(C)]
+struct ComVariant {
+    vt: u16,
+    w1: u16,
+    w2: u16,
+    w3: u16,
+    val: u64,
+    #[cfg(target_pointer_width = "64")]
+    pad: u64,
+}
+
+impl ComVariant {
+    fn u32(v: u32) -> Self {
+        Self {
+            vt: 19, // VT_UI4
+            w1: 0,
+            w2: 0,
+            w3: 0,
+            val: u64::from(v),
+            #[cfg(target_pointer_width = "64")]
+            pad: 0,
+        }
+    }
+
+    fn bool_true() -> Self {
+        Self {
+            vt: 11, // VT_BOOL
+            w1: 0,
+            w2: 0,
+            w3: 0,
+            val: 0xFFFF, // VARIANT_TRUE (-1)
+            #[cfg(target_pointer_width = "64")]
+            pad: 0,
+        }
+    }
+}
+
+struct RawCom(P);
+impl Drop for RawCom {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` holds one owned COM interface reference.
+            unsafe { release(self.0) };
+        }
+    }
+}
+
+unsafe fn com_qi(ptr: P, iid: &G) -> Option<RawCom> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut out = nil();
+    // SAFETY: slot 0 is IUnknown::QueryInterface on a live COM object.
+    let hr = unsafe {
+        let table = *ptr.cast::<*const P>();
+        let qi: unsafe extern "system" fn(P, *const G, *mut P) -> i32 = std::mem::transmute(*table);
+        qi(ptr, iid, &mut out)
+    };
+    if hr >= 0 && !out.is_null() {
+        Some(RawCom(out))
+    } else {
+        None
+    }
+}
+
+unsafe fn codec_api_set(api: &RawCom, param: &G, val: ComVariant) -> bool {
+    if api.0.is_null() {
+        return false;
+    }
+    // SAFETY: slot 9 on ICodecAPI is SetValue(const GUID*, VARIANT*).
+    let hr = unsafe {
+        let table = *api.0.cast::<*const P>();
+        let set_val: unsafe extern "system" fn(P, *const G, *const ComVariant) -> i32 =
+            std::mem::transmute(*table.add(9));
+        set_val(api.0, param, &val)
+    };
+    hr >= 0
+}
+
+unsafe fn attr_get_friendly_name(attr_ptr: P) -> Option<String> {
+    if attr_ptr.is_null() {
+        return None;
+    }
+    let mut wide: *mut u16 = std::ptr::null_mut();
+    let mut len: u32 = 0;
+    // SAFETY: slot 13 on IMFAttributes is GetAllocatedString.
+    let hr = unsafe {
+        let table = *attr_ptr.cast::<*const P>();
+        let get_str: unsafe extern "system" fn(P, *const G, *mut *mut u16, *mut u32) -> i32 =
+            std::mem::transmute(*table.add(13));
+        get_str(attr_ptr, &MFT_FRIENDLY_NAME_ATTRIBUTE, &mut wide, &mut len)
+    };
+    if hr < 0 || wide.is_null() {
+        return None;
+    }
+    // SAFETY: `wide` is a CoTaskMem-allocated UTF-16 buffer of `len` elements.
+    let slice = unsafe { std::slice::from_raw_parts(wide, len as usize) };
+    let text = String::from_utf16_lossy(slice).trim().to_owned();
+    // SAFETY: allocated by GetAllocatedString via CoTaskMemAlloc.
+    unsafe { CoTaskMemFree(wide) };
+    (!text.is_empty()).then_some(text)
+}
+
+/// Real-time low-latency Windows Media Foundation H.264 `IMFTransform` live
+/// encoder (supports Qualcomm VPU, NVIDIA NVENC, Intel QSV, AMD AMF hardware
+/// MFTs with full async event-generator handling, `ICodecAPI` dynamic bitrate
+/// and on-demand IDR keyframes, outputting AVCC + `avcC` frames directly).
+pub struct MfH264LiveEncoder {
+    events: Option<RawCom>,
+    codec_api: Option<RawCom>,
+    mft: RawCom,
+    activate: RawCom,
+    in_stream_id: u32,
+    out_stream_id: u32,
+    provides_samples: bool,
+    out_buf_size: u32,
+    width: u32,
+    height: u32,
+    hardware: bool,
+    friendly_name: String,
+    packer: crate::h264_annexb::H264AnnexBPacker,
+    // Keep Session LAST so all COM objects release before MFShutdown/CoUninitialize.
+    _session: Session,
+}
+
+impl MfH264LiveEncoder {
+    /// Open a live H.264 Media Foundation MFT encoder (`NV12` -> `H264`).
+    ///
+    /// When `hardware_only` is true, only verified hardware MFTs are accepted
+    /// so callers can decide whether to fall back to software MFT or pure-Rust
+    /// parallel CABAC encoding.
+    pub fn open(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        gop_frames: u32,
+        hardware_only: bool,
+    ) -> R<Self> {
+        if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
+            return Err(format!("Invalid live H.264 dimensions: {width}x{height}"));
+        }
+        let session = Session::new()?;
+        let attempts: &[(u32, bool)] = if hardware_only {
+            &[(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, true)]
+        } else {
+            &[
+                (MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, true),
+                (
+                    MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                    false,
+                ),
+            ]
+        };
+        let mut last_err = String::from("No Media Foundation H.264 encoder available");
+        for &(flags, is_hw) in attempts {
+            match Self::try_open_with_flags(
+                session.clone(),
+                flags,
+                is_hw,
+                width,
+                height,
+                fps.max(1),
+                bitrate_kbps.max(128),
+                gop_frames.max(1),
+            ) {
+                Ok(enc) => return Ok(enc),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_open_with_flags(
+        session: Session,
+        flags: u32,
+        is_hw: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        gop_frames: u32,
+    ) -> R<Self> {
+        let input = RegisterType {
+            major: VID,
+            subtype: kind(PixelFormat::Nv12.fourcc()),
+        };
+        let output = RegisterType {
+            major: VID,
+            subtype: kind(VideoCodec::H264.fourcc()),
+        };
+        let mut activates: *mut P = nil();
+        let mut count: u32 = 0;
+        // SAFETY: valid category, register types, and out pointers under live MF session.
+        let hr = unsafe {
+            MFTEnumEx(
+                VIDEO_ENCODER,
+                flags,
+                &input,
+                &output,
+                &mut activates,
+                &mut count,
+            )
+        };
+        ck(hr, "MFTEnumEx H.264")?;
+        if activates.is_null() || count == 0 {
+            if !activates.is_null() {
+                // SAFETY: free empty allocation returned by MFTEnumEx.
+                unsafe { CoTaskMemFree(activates.cast()) };
+            }
+            return Err("No matching H.264 Media Foundation MFT".into());
+        }
+        // Take ownership of every returned IMFActivate pointer so none leak on early return.
+        let mut owned_activates = Vec::with_capacity(count as usize);
+        for i in 0..count as usize {
+            // SAFETY: MFTEnumEx populated `count` slots.
+            let ptr = unsafe { *activates.add(i) };
+            if !ptr.is_null() {
+                owned_activates.push(RawCom(ptr));
+            }
+        }
+        // SAFETY: array itself is freed now that every IMFActivate is wrapped in RawCom.
+        unsafe { CoTaskMemFree(activates.cast()) };
+
+        let mut last_err = String::from("Could not activate H.264 MFT");
+        for activate in owned_activates {
+            match Self::init_activate(
+                session.clone(),
+                activate,
+                is_hw,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                gop_frames,
+            ) {
+                Ok(enc) => return Ok(enc),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init_activate(
+        session: Session,
+        activate: RawCom,
+        is_hw: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        gop_frames: u32,
+    ) -> R<Self> {
+        // SAFETY: `activate` is a live IMFActivate inheriting IMFAttributes.
+        let friendly_name = unsafe { attr_get_friendly_name(activate.0) }
+            .unwrap_or_else(|| if is_hw { "Hardware H.264 MFT".into() } else { "Software H.264 MFT".into() });
+
+        let mut mft_ptr = nil();
+        // SAFETY: slot 33 on IMFActivate is ActivateObject(REFIID, void**).
+        let hr = unsafe {
+            let table = *activate.0.cast::<*const P>();
+            let act_fn: unsafe extern "system" fn(P, *const G, *mut P) -> i32 =
+                std::mem::transmute(*table.add(33));
+            act_fn(activate.0, &IID_IMFTRANSFORM, &mut mft_ptr)
+        };
+        ck(hr, "ActivateObject IMFTransform")?;
+        if mft_ptr.is_null() {
+            return Err("ActivateObject returned null IMFTransform".into());
+        }
+        let mft = RawCom(mft_ptr);
+
+        // Unlock async MFTs (nearly all Windows hardware encoders are async MFTs).
+        let mut attr_ptr = nil();
+        // SAFETY: slot 8 on IMFTransform is GetAttributes(IMFAttributes**).
+        let attr_hr = unsafe {
+            let table = *mft.0.cast::<*const P>();
+            let get_attr: unsafe extern "system" fn(P, *mut P) -> i32 =
+                std::mem::transmute(*table.add(8));
+            get_attr(mft.0, &mut attr_ptr)
+        };
+        let mut events: Option<RawCom> = None;
+        if attr_hr >= 0 && !attr_ptr.is_null() {
+            let attrs = RawCom(attr_ptr);
+            let mut is_async: u32 = 0;
+            // SAFETY: slot 7 on IMFAttributes is GetUINT32.
+            let has_async = unsafe {
+                let table = *attrs.0.cast::<*const P>();
+                let get_u32: unsafe extern "system" fn(P, *const G, *mut u32) -> i32 =
+                    std::mem::transmute(*table.add(7));
+                get_u32(attrs.0, &MF_TRANSFORM_ASYNC, &mut is_async) >= 0 && is_async != 0
+            };
+            if has_async {
+                // SAFETY: slot 21 on IMFAttributes is SetUINT32.
+                let unlock_hr = unsafe {
+                    let table = *attrs.0.cast::<*const P>();
+                    let set_u32: unsafe extern "system" fn(P, *const G, u32) -> i32 =
+                        std::mem::transmute(*table.add(21));
+                    set_u32(attrs.0, &MF_TRANSFORM_ASYNC_UNLOCK, 1)
+                };
+                ck(unlock_hr, "Unlock async H.264 MFT")?;
+                // SAFETY: query IMFMediaEventGenerator on unlocked async MFT.
+                events = unsafe { com_qi(mft.0, &IID_IMFMEDIAEVENTGENERATOR) };
+                if events.is_none() {
+                    return Err("Async H.264 MFT missing IMFMediaEventGenerator".into());
+                }
+            }
+        }
+
+        // Resolve stream IDs (E_NOTIMPL means stream IDs are 0 and 0).
+        let (mut in_stream_id, mut out_stream_id) = (0u32, 0u32);
+        // SAFETY: slot 5 on IMFTransform is GetStreamIDs.
+        let id_hr = unsafe {
+            let table = *mft.0.cast::<*const P>();
+            let get_ids: unsafe extern "system" fn(P, u32, *mut u32, u32, *mut u32) -> i32 =
+                std::mem::transmute(*table.add(5));
+            get_ids(mft.0, 1, &mut in_stream_id, 1, &mut out_stream_id)
+        };
+        if id_hr != 0 && id_hr != E_NOTIMPL {
+            in_stream_id = 0;
+            out_stream_id = 0;
+        }
+
+        // Configure ICodecAPI for low-latency live streaming (best-effort per driver).
+        // SAFETY: query optional ICodecAPI on the live MFT.
+        let codec_api = unsafe { com_qi(mft.0, &IID_ICODECAPI) };
+        let bitrate_bps = bitrate_kbps.saturating_mul(1_000);
+        if let Some(ref api) = codec_api {
+            // SAFETY: `api` is a valid ICodecAPI handle.
+            unsafe {
+                let _ = codec_api_set(api, &CODECAPI_AV_LOW_LATENCY_MODE, ComVariant::bool_true());
+                let _ = codec_api_set(api, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, ComVariant::u32(0));
+                let _ = codec_api_set(api, &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, ComVariant::u32(bitrate_bps));
+                let _ = codec_api_set(api, &CODECAPI_AV_ENC_MPV_GOP_SIZE, ComVariant::u32(gop_frames));
+            }
+        }
+
+        // Output type MUST be set before input type on Windows H.264 MFTs.
+        let out_type = C::video_output_type(VideoCodec::H264)?;
+        out_type.geometry((width, height), (1, 1), (fps, 1))?;
+        out_type.u(AVERAGE_BITRATE, bitrate_bps)?;
+        out_type.u(KEYFRAME_SPACING, gop_frames)?;
+        // Try Main (77), then Baseline (66), then unconstrained output type.
+        let mut out_set_ok = false;
+        let mut last_out_hr = -1i32;
+        for profile_opt in [Some(77u32), Some(66u32), None] {
+            let candidate = C::video_output_type(VideoCodec::H264)?;
+            candidate.geometry((width, height), (1, 1), (fps, 1))?;
+            candidate.u(AVERAGE_BITRATE, bitrate_bps)?;
+            candidate.u(KEYFRAME_SPACING, gop_frames)?;
+            if let Some(prof) = profile_opt {
+                let _ = candidate.u(MF_MT_MPEG2_PROFILE, prof);
+            }
+            // SAFETY: slot 16 on IMFTransform is SetOutputType.
+            let hr = unsafe {
+                let table = *mft.0.cast::<*const P>();
+                let set_out: unsafe extern "system" fn(P, u32, P, u32) -> i32 =
+                    std::mem::transmute(*table.add(16));
+                set_out(mft.0, out_stream_id, candidate.0, 0)
+            };
+            last_out_hr = hr;
+            if hr >= 0 {
+                out_set_ok = true;
+                break;
+            }
+        }
+        drop(out_type);
+        if !out_set_ok {
+            return ck(last_out_hr, "SetOutputType H.264").map(|_| unreachable!());
+        }
+
+        let in_type = C::video_input_type(PixelFormat::Nv12, (width, height), (1, 1), (fps, 1))?;
+        // SAFETY: slot 15 on IMFTransform is SetInputType.
+        let in_hr = unsafe {
+            let table = *mft.0.cast::<*const P>();
+            let set_in: unsafe extern "system" fn(P, u32, P, u32) -> i32 =
+                std::mem::transmute(*table.add(15));
+            set_in(mft.0, in_stream_id, in_type.0, 0)
+        };
+        ck(in_hr, "SetInputType NV12")?;
+
+        // Re-apply ICodecAPI settings after media types (some hardware MFTs reset defaults on SetInputType).
+        if let Some(ref api) = codec_api {
+            // SAFETY: `api` is live.
+            unsafe {
+                let _ = codec_api_set(api, &CODECAPI_AV_LOW_LATENCY_MODE, ComVariant::bool_true());
+                let _ = codec_api_set(api, &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, ComVariant::u32(bitrate_bps));
+                let _ = codec_api_set(api, &CODECAPI_AV_ENC_MPV_GOP_SIZE, ComVariant::u32(gop_frames));
+            }
+        }
+
+        let mut out_info = MftOutputStreamInfo::default();
+        // SAFETY: slot 7 on IMFTransform is GetOutputStreamInfo.
+        let info_hr = unsafe {
+            let table = *mft.0.cast::<*const P>();
+            let get_info: unsafe extern "system" fn(P, u32, *mut MftOutputStreamInfo) -> i32 =
+                std::mem::transmute(*table.add(7));
+            get_info(mft.0, out_stream_id, &mut out_info)
+        };
+        ck(info_hr, "GetOutputStreamInfo")?;
+        let provides_samples = (out_info.flags
+            & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))
+            != 0;
+        let out_buf_size = out_info
+            .size
+            .max(width.saturating_mul(height).max(65_536));
+
+        let mut enc = Self {
+            _session: session,
+            mft,
+            activate,
+            events,
+            codec_api,
+            in_stream_id,
+            out_stream_id,
+            provides_samples,
+            out_buf_size,
+            width,
+            height,
+            hardware: is_hw,
+            friendly_name,
+            packer: crate::h264_annexb::H264AnnexBPacker::new(),
+        };
+        enc.seed_sequence_header_from_output_type();
+        enc.process_message(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)?;
+        enc.process_message(MFT_MESSAGE_NOTIFY_START_OF_STREAM)?;
+        Ok(enc)
+    }
+
+    pub fn friendly_name(&self) -> &str {
+        &self.friendly_name
+    }
+
+    pub fn is_hardware(&self) -> bool {
+        self.hardware
+    }
+
+    pub fn avcc_record(&self) -> Option<Vec<u8>> {
+        self.packer.avcc_record()
+    }
+
+    /// Dynamically adjust target bitrate while streaming without restarting the MFT.
+    pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
+        if let Some(ref api) = self.codec_api {
+            let bps = bitrate_kbps.max(128).saturating_mul(1_000);
+            // SAFETY: `api` is live for the lifetime of `self`.
+            unsafe { codec_api_set(api, &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, ComVariant::u32(bps)) }
+        } else {
+            false
+        }
+    }
+
+    fn process_message(&self, msg: u32) -> R<()> {
+        // SAFETY: slot 23 on IMFTransform is ProcessMessage(MFT_MESSAGE_TYPE, ULONG_PTR).
+        let hr = unsafe {
+            let table = *self.mft.0.cast::<*const P>();
+            let pm: unsafe extern "system" fn(P, u32, usize) -> i32 =
+                std::mem::transmute(*table.add(23));
+            pm(self.mft.0, msg, 0)
+        };
+        if hr == E_NOTIMPL {
+            Ok(())
+        } else {
+            ck(hr, "MFT ProcessMessage")
+        }
+    }
+
+    fn seed_sequence_header_from_output_type(&mut self) {
+        let mut ty_ptr = nil();
+        // SAFETY: slot 18 on IMFTransform is GetOutputCurrentType.
+        let hr = unsafe {
+            let table = *self.mft.0.cast::<*const P>();
+            let get_ty: unsafe extern "system" fn(P, u32, *mut P) -> i32 =
+                std::mem::transmute(*table.add(18));
+            get_ty(self.mft.0, self.out_stream_id, &mut ty_ptr)
+        };
+        if hr < 0 || ty_ptr.is_null() {
+            return;
+        }
+        let ty = RawCom(ty_ptr);
+        let mut blob_len: u32 = 0;
+        // SAFETY: slot 14 on IMFAttributes is GetBlobSize, slot 15 is GetBlob.
+        let got = unsafe {
+            let table = *ty.0.cast::<*const P>();
+            let get_size: unsafe extern "system" fn(P, *const G, *mut u32) -> i32 =
+                std::mem::transmute(*table.add(14));
+            if get_size(ty.0, &MF_MT_MPEG_SEQUENCE_HEADER, &mut blob_len) >= 0 && blob_len >= 8 {
+                let mut blob = vec![0u8; blob_len as usize];
+                let get_blob: unsafe extern "system" fn(P, *const G, *mut u8, u32, *mut u32) -> i32 =
+                    std::mem::transmute(*table.add(15));
+                if get_blob(
+                    ty.0,
+                    &MF_MT_MPEG_SEQUENCE_HEADER,
+                    blob.as_mut_ptr(),
+                    blob_len,
+                    &mut blob_len,
+                ) >= 0
+                {
+                    blob.truncate(blob_len as usize);
+                    Some(blob)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(blob) = got {
+            let _ = self.packer.pack_annex_b(&blob);
+        }
+    }
+
+    fn make_input_sample(&self, nv12: &[u8], pts_hns: i64, dur_hns: i64) -> R<RawCom> {
+        let mut buf_ptr = nil();
+        // SAFETY: valid buffer length and out pointer under live MF session.
+        ck(
+            unsafe { MFCreateMemoryBuffer(nv12.len() as u32, &mut buf_ptr) },
+            "MFCreateMemoryBuffer input",
+        )?;
+        let buf = RawCom(buf_ptr);
+        let mut raw_ptr: *mut u8 = std::ptr::null_mut();
+        let (mut max_len, mut cur_len) = (0u32, 0u32);
+        // SAFETY: slot 3 on IMFMediaBuffer is Lock, slot 4 is Unlock, slot 6 is SetCurrentLength.
+        unsafe {
+            let table = *buf.0.cast::<*const P>();
+            let lock: unsafe extern "system" fn(P, *mut *mut u8, *mut u32, *mut u32) -> i32 =
+                std::mem::transmute(*table.add(3));
+            ck(lock(buf.0, &mut raw_ptr, &mut max_len, &mut cur_len), "Lock input NV12")?;
+            if raw_ptr.is_null() || (max_len as usize) < nv12.len() {
+                let unlock: unsafe extern "system" fn(P) -> i32 = std::mem::transmute(*table.add(4));
+                let _ = unlock(buf.0);
+                return Err("Input NV12 buffer too small".into());
+            }
+            std::ptr::copy_nonoverlapping(nv12.as_ptr(), raw_ptr, nv12.len());
+            let unlock: unsafe extern "system" fn(P) -> i32 = std::mem::transmute(*table.add(4));
+            ck(unlock(buf.0), "Unlock input NV12")?;
+            let set_len: unsafe extern "system" fn(P, u32) -> i32 = std::mem::transmute(*table.add(6));
+            ck(set_len(buf.0, nv12.len() as u32), "SetCurrentLength input NV12")?;
+        }
+        let mut sample_ptr = nil();
+        // SAFETY: valid out pointer for MFCreateSample.
+        ck(unsafe { MFCreateSample(&mut sample_ptr) }, "MFCreateSample input")?;
+        let sample = RawCom(sample_ptr);
+        // SAFETY: IMFSample slots: 42 = AddBuffer, 36 = SetSampleTime, 38 = SetSampleDuration.
+        unsafe {
+            let table = *sample.0.cast::<*const P>();
+            let add_buf: unsafe extern "system" fn(P, P) -> i32 = std::mem::transmute(*table.add(42));
+            ck(add_buf(sample.0, buf.0), "AddBuffer input")?;
+            let set_ts: unsafe extern "system" fn(P, i64) -> i32 = std::mem::transmute(*table.add(36));
+            ck(set_ts(sample.0, pts_hns), "SetSampleTime input")?;
+            let set_dur: unsafe extern "system" fn(P, i64) -> i32 = std::mem::transmute(*table.add(38));
+            ck(set_dur(sample.0, dur_hns), "SetSampleDuration input")?;
+        }
+        Ok(sample)
+    }
+
+    fn pull_one_output(&mut self) -> R<Option<crate::h264_annexb::EncodedH264Frame>> {
+        for _retry in 0..2 {
+            let mut allocated_sample: Option<RawCom> = None;
+            let sample_ptr = if self.provides_samples {
+                nil()
+            } else {
+                let mut buf_ptr = nil();
+                // SAFETY: allocate output bitstream buffer sized by GetOutputStreamInfo.
+                ck(
+                    unsafe { MFCreateMemoryBuffer(self.out_buf_size, &mut buf_ptr) },
+                    "MFCreateMemoryBuffer out",
+                )?;
+                let buf = RawCom(buf_ptr);
+                let mut s_ptr = nil();
+                // SAFETY: allocate output sample container.
+                ck(unsafe { MFCreateSample(&mut s_ptr) }, "MFCreateSample out")?;
+                let sample = RawCom(s_ptr);
+                // SAFETY: slot 42 is IMFSample::AddBuffer.
+                unsafe {
+                    let table = *sample.0.cast::<*const P>();
+                    let add_buf: unsafe extern "system" fn(P, P) -> i32 =
+                        std::mem::transmute(*table.add(42));
+                    ck(add_buf(sample.0, buf.0), "AddBuffer out")?;
+                }
+                let raw = sample.0;
+                allocated_sample = Some(sample);
+                raw
+            };
+            let mut out_buf = MftOutputDataBuffer {
+                stream_id: self.out_stream_id,
+                sample: sample_ptr,
+                status: 0,
+                events: nil(),
+            };
+            let mut status: u32 = 0;
+            // SAFETY: slot 25 on IMFTransform is ProcessOutput.
+            let hr = unsafe {
+                let table = *self.mft.0.cast::<*const P>();
+                let proc_out: unsafe extern "system" fn(
+                    P,
+                    u32,
+                    u32,
+                    *mut MftOutputDataBuffer,
+                    *mut u32,
+                ) -> i32 = std::mem::transmute(*table.add(25));
+                proc_out(self.mft.0, 0, 1, &mut out_buf, &mut status)
+            };
+            if !out_buf.events.is_null() {
+                // SAFETY: release optional IMFCollection returned by ProcessOutput.
+                unsafe { release(out_buf.events) };
+            }
+            // If the MFT provided its own sample, wrap it in RawCom so it is always released.
+            let returned_sample = if self.provides_samples && !out_buf.sample.is_null() {
+                Some(RawCom(out_buf.sample))
+            } else {
+                allocated_sample
+            };
+            if hr == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                return Ok(None);
+            }
+            if hr == MF_E_TRANSFORM_STREAM_CHANGE {
+                self.handle_output_stream_change()?;
+                continue;
+            }
+            ck(hr, "MFT ProcessOutput")?;
+            let Some(sample) = returned_sample else {
+                return Ok(None);
+            };
+            let bytes = Self::read_sample_bytes(&sample)?;
+            return Ok(self.packer.pack_annex_b(&bytes));
+        }
+        Ok(None)
+    }
+
+    fn handle_output_stream_change(&mut self) -> R<()> {
+        let mut ty_ptr = nil();
+        // SAFETY: slot 14 on IMFTransform is GetOutputAvailableType.
+        let hr = unsafe {
+            let table = *self.mft.0.cast::<*const P>();
+            let get_ty: unsafe extern "system" fn(P, u32, u32, *mut P) -> i32 =
+                std::mem::transmute(*table.add(14));
+            get_ty(self.mft.0, self.out_stream_id, 0, &mut ty_ptr)
+        };
+        ck(hr, "GetOutputAvailableType after stream change")?;
+        if ty_ptr.is_null() {
+            return Err("Stream change offered no output type".into());
+        }
+        let ty = RawCom(ty_ptr);
+        // SAFETY: slot 16 on IMFTransform is SetOutputType.
+        let set_hr = unsafe {
+            let table = *self.mft.0.cast::<*const P>();
+            let set_ty: unsafe extern "system" fn(P, u32, P, u32) -> i32 =
+                std::mem::transmute(*table.add(16));
+            set_ty(self.mft.0, self.out_stream_id, ty.0, 0)
+        };
+        ck(set_hr, "SetOutputType after stream change")?;
+        let mut out_info = MftOutputStreamInfo::default();
+        // SAFETY: slot 7 on IMFTransform is GetOutputStreamInfo.
+        let info_hr = unsafe {
+            let table = *self.mft.0.cast::<*const P>();
+            let get_info: unsafe extern "system" fn(P, u32, *mut MftOutputStreamInfo) -> i32 =
+                std::mem::transmute(*table.add(7));
+            get_info(self.mft.0, self.out_stream_id, &mut out_info)
+        };
+        if info_hr >= 0 {
+            self.provides_samples = (out_info.flags
+                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))
+                != 0;
+            self.out_buf_size = out_info
+                .size
+                .max(self.width.saturating_mul(self.height).max(65_536));
+        }
+        self.seed_sequence_header_from_output_type();
+        Ok(())
+    }
+
+    fn read_sample_bytes(sample: &RawCom) -> R<Vec<u8>> {
+        let mut buf_ptr = nil();
+        // SAFETY: slot 41 on IMFSample is ConvertToContiguousBuffer.
+        let hr = unsafe {
+            let table = *sample.0.cast::<*const P>();
+            let to_buf: unsafe extern "system" fn(P, *mut P) -> i32 =
+                std::mem::transmute(*table.add(41));
+            to_buf(sample.0, &mut buf_ptr)
+        };
+        ck(hr, "ConvertToContiguousBuffer out")?;
+        if buf_ptr.is_null() {
+            return Ok(Vec::new());
+        }
+        let buf = RawCom(buf_ptr);
+        let mut raw_ptr: *mut u8 = std::ptr::null_mut();
+        let (mut max_len, mut cur_len) = (0u32, 0u32);
+        // SAFETY: slot 3 is Lock, slot 4 is Unlock.
+        unsafe {
+            let table = *buf.0.cast::<*const P>();
+            let lock: unsafe extern "system" fn(P, *mut *mut u8, *mut u32, *mut u32) -> i32 =
+                std::mem::transmute(*table.add(3));
+            ck(lock(buf.0, &mut raw_ptr, &mut max_len, &mut cur_len), "Lock out")?;
+            let out = if raw_ptr.is_null() || cur_len == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(raw_ptr, cur_len as usize).to_vec()
+            };
+            let unlock: unsafe extern "system" fn(P) -> i32 = std::mem::transmute(*table.add(4));
+            let _ = unlock(buf.0);
+            Ok(out)
+        }
+    }
+
+    fn next_event_type(&self, no_wait: bool) -> R<Option<u32>> {
+        let Some(ref ev_gen) = self.events else {
+            return Ok(None);
+        };
+        let mut ev_ptr = nil();
+        let flags = if no_wait { MF_EVENT_FLAG_NO_WAIT } else { 0 };
+        // SAFETY: slot 3 on IMFMediaEventGenerator is GetEvent.
+        let hr = unsafe {
+            let table = *ev_gen.0.cast::<*const P>();
+            let get_ev: unsafe extern "system" fn(P, u32, *mut P) -> i32 =
+                std::mem::transmute(*table.add(3));
+            get_ev(ev_gen.0, flags, &mut ev_ptr)
+        };
+        if hr == MF_E_NO_EVENTS_AVAILABLE {
+            return Ok(None);
+        }
+        ck(hr, "IMFMediaEventGenerator::GetEvent")?;
+        if ev_ptr.is_null() {
+            return Ok(None);
+        }
+        let ev = RawCom(ev_ptr);
+        let mut met: u32 = 0;
+        // SAFETY: slot 33 on IMFMediaEvent is GetType.
+        let ty_hr = unsafe {
+            let table = *ev.0.cast::<*const P>();
+            let get_ty: unsafe extern "system" fn(P, *mut u32) -> i32 =
+                std::mem::transmute(*table.add(33));
+            get_ty(ev.0, &mut met)
+        };
+        ck(ty_hr, "IMFMediaEvent::GetType")?;
+        Ok(Some(met))
+    }
+
+    /// Encode one NV12 frame (`width * height * 3 / 2` bytes) and return any
+    /// immediately available encoded AVCC H.264 frames.
+    pub fn encode_nv12(
+        &mut self,
+        nv12: &[u8],
+        pts_hns: i64,
+        dur_hns: i64,
+        force_keyframe: bool,
+    ) -> R<Vec<crate::h264_annexb::EncodedH264Frame>> {
+        let expected = PixelFormat::Nv12.bytes(self.width, self.height);
+        if nv12.len() != expected {
+            return Err(format!(
+                "NV12 frame length mismatch: got {}, expected {expected}",
+                nv12.len()
+            ));
+        }
+        let mut frames = Vec::new();
+        if self.events.is_some() {
+            // Async hardware MFT: wait for METransformNeedInput, draining any ready outputs first.
+            for _ in 0..64 {
+                let Some(met) = self.next_event_type(false)? else {
+                    break;
+                };
+                match met {
+                    ME_TRANSFORM_NEED_INPUT => break,
+                    ME_TRANSFORM_HAVE_OUTPUT => {
+                        if let Some(frame) = self.pull_one_output()? {
+                            frames.push(frame);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if force_keyframe {
+            if let Some(ref api) = self.codec_api {
+                // SAFETY: request an immediate IDR frame via ICodecAPI.
+                unsafe {
+                    let _ = codec_api_set(
+                        api,
+                        &CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME,
+                        ComVariant::u32(1),
+                    );
+                }
+            }
+        }
+        let sample = self.make_input_sample(nv12, pts_hns, dur_hns)?;
+        // SAFETY: slot 24 on IMFTransform is ProcessInput.
+        let in_hr = unsafe {
+            let table = *self.mft.0.cast::<*const P>();
+            let proc_in: unsafe extern "system" fn(P, u32, P, u32) -> i32 =
+                std::mem::transmute(*table.add(24));
+            proc_in(self.mft.0, self.in_stream_id, sample.0, 0)
+        };
+        ck(in_hr, "MFT ProcessInput")?;
+
+        if self.events.is_some() {
+            // Non-blocking drain of any output events already signaled right after ProcessInput.
+            while let Some(met) = self.next_event_type(true)? {
+                if met == ME_TRANSFORM_HAVE_OUTPUT {
+                    if let Some(frame) = self.pull_one_output()? {
+                        frames.push(frame);
+                    }
+                }
+            }
+        } else {
+            while let Some(frame) = self.pull_one_output()? {
+                frames.push(frame);
+            }
+        }
+        Ok(frames)
+    }
+
+    /// Drain all buffered frames from the hardware encoder on stream stop.
+    pub fn flush(&mut self) -> R<Vec<crate::h264_annexb::EncodedH264Frame>> {
+        let mut frames = Vec::new();
+        let _ = self.process_message(MFT_MESSAGE_NOTIFY_END_OF_STREAM);
+        let _ = self.process_message(MFT_MESSAGE_COMMAND_DRAIN);
+        if self.events.is_some() {
+            for _ in 0..64 {
+                match self.next_event_type(false)? {
+                    Some(ME_TRANSFORM_HAVE_OUTPUT) => {
+                        if let Some(frame) = self.pull_one_output()? {
+                            frames.push(frame);
+                        }
+                    }
+                    Some(ME_TRANSFORM_DRAIN_COMPLETE) | None => break,
+                    _ => {}
+                }
+            }
+        } else {
+            while let Some(frame) = self.pull_one_output()? {
+                frames.push(frame);
+            }
+        }
+        Ok(frames)
+    }
+}
+
+impl Drop for MfH264LiveEncoder {
+    fn drop(&mut self) {
+        let _ = self.process_message(MFT_MESSAGE_NOTIFY_END_STREAMING);
+        // Release event generator, codec API, and transform BEFORE ShutdownObject & Session teardown.
+        self.events = None;
+        self.codec_api = None;
+        self.mft = RawCom(nil());
+        // SAFETY: slot 34 on IMFActivate is ShutdownObject (releases HW session cleanly).
+        if !self.activate.0.is_null() {
+            unsafe {
+                let table = *self.activate.0.cast::<*const P>();
+                let shutdown: unsafe extern "system" fn(P) -> i32 =
+                    std::mem::transmute(*table.add(34));
+                let _ = shutdown(self.activate.0);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1025,5 +1942,73 @@ mod tests {
         // No hardware match is valid. A failed API call is a separate outcome.
         count(&session, HARDWARE_ONLY, VideoCodec::Hevc, PixelFormat::P010).unwrap();
         count(&session, 0, VideoCodec::H264, PixelFormat::Nv12).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_mf_h264_hardware_encoder_encodes_1080p_frames() {
+        let hw_available = hardware_encoder_available(VideoCodec::H264, PixelFormat::Nv12);
+        let mut enc = MfH264LiveEncoder::open(1920, 1080, 60, 6_000, 60, hw_available)
+            .expect("Media Foundation H.264 live encoder should open");
+        assert_eq!(enc.is_hardware(), hw_available);
+
+        let y_len = 1920usize * 1080usize;
+        let mut nv12 = vec![128u8; y_len + y_len / 2];
+        let dur_hns = 10_000_000i64 / 60;
+        let started = std::time::Instant::now();
+        let mut total_frames = 0usize;
+        let mut total_bytes = 0usize;
+        let mut keyframes = 0usize;
+        let mut seen_avcc = None;
+
+        for idx in 0..30u64 {
+            // Paint a moving horizontal gradient across luma so encoder runs real motion estimation.
+            let shift = (idx * 7) as u8;
+            for row in 0..1080usize {
+                let val = ((row / 6) as u8).wrapping_add(shift);
+                nv12[row * 1920..(row + 1) * 1920].fill(val);
+            }
+            let pts_hns = (idx as i64) * dur_hns;
+            let force_idr = idx == 0 || idx == 15;
+            let out = enc
+                .encode_nv12(&nv12, pts_hns, dur_hns, force_idr)
+                .expect("encode_nv12 should succeed");
+            for f in out {
+                total_frames += 1;
+                total_bytes += f.avcc_sample.len();
+                if f.keyframe {
+                    keyframes += 1;
+                }
+                if f.avcc_record.is_some() {
+                    seen_avcc = f.avcc_record;
+                }
+            }
+        }
+        for f in enc.flush().expect("flush should succeed") {
+            total_frames += 1;
+            total_bytes += f.avcc_sample.len();
+            if f.keyframe {
+                keyframes += 1;
+            }
+            if f.avcc_record.is_some() {
+                seen_avcc = f.avcc_record;
+            }
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[MF LIVE HW BENCH] encoder={:?} hw={} frames={} keyframes={} bytes={} elapsed={:.1}ms ({:.1} fps)",
+            enc.friendly_name(),
+            enc.is_hardware(),
+            total_frames,
+            keyframes,
+            total_bytes,
+            elapsed_ms,
+            (total_frames as f64) / (elapsed_ms / 1000.0).max(0.001)
+        );
+        assert!(total_frames >= 25, "expected ~30 encoded frames, got {total_frames}");
+        assert!(keyframes >= 1, "expected at least one IDR keyframe");
+        assert!(total_bytes > 2048, "expected real compressed bitstream bytes");
+        let avcc = seen_avcc.or_else(|| enc.avcc_record()).expect("must produce valid avcC");
+        assert_eq!(avcc[0], 1, "avcC configurationVersion must be 1");
     }
 }
