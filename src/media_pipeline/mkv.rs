@@ -357,8 +357,48 @@ impl MkvWriter {
         Ok(())
     }
 
-    pub fn finish(mut self, total_duration_ms: Option<u64>) -> R<()> {
+    pub fn finish(self, total_duration_ms: Option<u64>) -> R<()> {
+        self.finish_with_chapters(total_duration_ms, &[])
+    }
+
+    pub fn finish_with_chapters(
+        mut self,
+        total_duration_ms: Option<u64>,
+        chapters: &[super::types::MarkerSpan],
+    ) -> R<()> {
         self.flush_cluster()?;
+        let chapter_list: Vec<&super::types::MarkerSpan> = chapters
+            .iter()
+            .filter(|c| c.kind == super::types::MarkerKind::Chapter)
+            .collect();
+        if !chapter_list.is_empty() {
+            let mut edition_body = Vec::new();
+            edition_body.extend_from_slice(&elem_uint(0x45BC, 1)); // EditionUID
+            edition_body.extend_from_slice(&elem_uint(0x45DB, 1)); // EditionFlagDefault
+            for (idx, ch) in chapter_list.iter().enumerate() {
+                let mut atom = Vec::new();
+                atom.extend_from_slice(&elem_uint(0x73C4, (idx + 1) as u64)); // ChapterUID
+                atom.extend_from_slice(&elem_uint(0x91, ch.start_ms.saturating_mul(1_000_000))); // ChapterTimeStart (ns)
+                if ch.end_ms > ch.start_ms {
+                    atom.extend_from_slice(&elem_uint(0x92, ch.end_ms.saturating_mul(1_000_000))); // ChapterTimeEnd (ns)
+                }
+                let mut disp = Vec::new();
+                let name = if ch.label.trim().is_empty() {
+                    format!("Chapter {}", idx + 1)
+                } else {
+                    ch.label.clone()
+                };
+                disp.extend_from_slice(&elem_str(0x85, &name)); // ChapString
+                disp.extend_from_slice(&elem_str(0x437C, "und")); // ChapLanguage
+                atom.extend_from_slice(&elem_bytes(0x80, &disp)); // ChapterDisplay
+                edition_body.extend_from_slice(&elem_bytes(0xB6, &atom)); // ChapterAtom
+            }
+            let edition = elem_bytes(0x45B9, &edition_body); // EditionEntry
+            let chapters_elem = elem_bytes(0x1043_A770, &edition); // Chapters
+            self.writer
+                .write_all(&chapters_elem)
+                .map_err(|e| format!("Write MKV Chapters: {e}"))?;
+        }
         self.writer
             .flush()
             .map_err(|e| format!("Flush MKV writer: {e}"))?;
@@ -550,7 +590,6 @@ impl TsStreamKind {
 struct TsTrackMeta {
     pid: u16,
     kind: TsStreamKind,
-    language: [u8; 3],
     track_number: u64,
 }
 
@@ -619,6 +658,35 @@ pub fn remux_transport_to_mkv(
     height_hint: u32,
     fps_hint: (u32, u32),
     bits_per_channel: u8,
+    progress: impl FnMut(f32) -> R<()>,
+) -> R<(u64, u64)> {
+    remux_transport_to_mkv_with_chapters(
+        source,
+        output,
+        title,
+        colour,
+        width_hint,
+        height_hint,
+        fps_hint,
+        bits_per_channel,
+        &[],
+        progress,
+    )
+}
+
+/// Streams a Blu-ray `.m2ts` or MPEG-TS file directly into a lossless Matroska
+/// (`.mkv`) file with optional Blu-ray MPLS chapter markers (`Chapters 0x1043A770`).
+#[allow(clippy::too_many_arguments)]
+pub fn remux_transport_to_mkv_with_chapters(
+    source: &Path,
+    output: &Path,
+    title: &str,
+    colour: &Colour,
+    width_hint: u32,
+    height_hint: u32,
+    fps_hint: (u32, u32),
+    bits_per_channel: u8,
+    chapters: &[super::types::MarkerSpan],
     mut progress: impl FnMut(f32) -> R<()>,
 ) -> R<(u64, u64)> {
     let total_bytes = std::fs::metadata(source)
@@ -778,7 +846,6 @@ pub fn remux_transport_to_mkv(
         metas.push(TsTrackMeta {
             pid,
             kind,
-            language: lang,
             track_number,
         });
         let (mkv_kind, default_track, codec_private, name) = if kind.is_video() {
@@ -969,7 +1036,7 @@ pub fn remux_transport_to_mkv(
     }
 
     let dur_ms = mkv.max_ts_ms.saturating_add(default_dur_ns / 1_000_000);
-    mkv.finish(Some(dur_ms))?;
+    mkv.finish_with_chapters(Some(dur_ms), chapters)?;
     progress(1.0)?;
     Ok((video_frames, dur_ms))
 }
@@ -1066,7 +1133,8 @@ pub fn remux_mp4_to_mkv(
     }
     let frames = video.sizes.len() as u64;
     let dur_ms = mkv.max_ts_ms.saturating_add(default_dur_ns / 1_000_000);
-    mkv.finish(Some(dur_ms))?;
+    let chapters = mp4::read_chapters(source).unwrap_or_default();
+    mkv.finish_with_chapters(Some(dur_ms), &chapters)?;
     progress(1.0)?;
     Ok((frames, dur_ms))
 }
@@ -1094,6 +1162,7 @@ pub struct MkvDemuxTrack {
 pub struct MkvBlock {
     pub track_number: u64,
     pub pts_ms: u64,
+    pub duration_ms: Option<u64>,
     pub keyframe: bool,
     pub data: Vec<u8>,
 }
@@ -1101,6 +1170,7 @@ pub struct MkvBlock {
 pub struct MkvDemuxResult {
     pub tracks: Vec<MkvDemuxTrack>,
     pub blocks: Vec<MkvBlock>,
+    pub chapters: Vec<super::types::MarkerSpan>,
     pub duration_ms: u64,
 }
 
@@ -1309,18 +1379,108 @@ fn decode_mkv_block_header(
     Some(MkvBlock {
         track_number,
         pts_ms,
+        duration_ms: None,
         keyframe,
         data,
     })
 }
 
-/// Demuxes tracks and timed blocks from a Matroska (`.mkv`) file in pure Rust.
+fn parse_mkv_chapters(data: &[u8]) -> Vec<super::types::MarkerSpan> {
+    let mut chapters = Vec::new();
+    let mut pos = 0usize;
+    while let Some((id, after_id)) = read_vint_id_slice(data, pos) {
+        let Some((sz, start)) = read_vint_size_slice(data, after_id) else {
+            break;
+        };
+        let end = sz
+            .map(|s| start.saturating_add(s as usize).min(data.len()))
+            .unwrap_or(data.len());
+        if id == 0x45B9 {
+            // EditionEntry
+            let ed = &data[start..end];
+            let mut ep = 0usize;
+            while let Some((eid, aed)) = read_vint_id_slice(ed, ep) {
+                let Some((esz, estart)) = read_vint_size_slice(ed, aed) else {
+                    break;
+                };
+                let eend = esz
+                    .map(|s| estart.saturating_add(s as usize).min(ed.len()))
+                    .unwrap_or(ed.len());
+                if eid == 0xB6 {
+                    // ChapterAtom
+                    let atom = &ed[estart..eend];
+                    let mut ap = 0usize;
+                    let mut start_ms = 0u64;
+                    let mut end_ms = 0u64;
+                    let mut label = String::new();
+                    while let Some((aid, aa)) = read_vint_id_slice(atom, ap) {
+                        let Some((asz, astart)) = read_vint_size_slice(atom, aa) else {
+                            break;
+                        };
+                        let aend = asz
+                            .map(|s| astart.saturating_add(s as usize).min(atom.len()))
+                            .unwrap_or(atom.len());
+                        match aid {
+                            0x91 => start_ms = read_ebml_uint_slice(&atom[astart..aend]) / 1_000_000,
+                            0x92 => end_ms = read_ebml_uint_slice(&atom[astart..aend]) / 1_000_000,
+                            0x80 => {
+                                let disp = &atom[astart..aend];
+                                let mut dp = 0usize;
+                                while let Some((did, ad)) = read_vint_id_slice(disp, dp) {
+                                    let Some((dsz, dstart)) = read_vint_size_slice(disp, ad) else {
+                                        break;
+                                    };
+                                    let dend = dsz
+                                        .map(|s| dstart.saturating_add(s as usize).min(disp.len()))
+                                        .unwrap_or(disp.len());
+                                    if did == 0x85 && label.is_empty() {
+                                        label = String::from_utf8_lossy(&disp[dstart..dend])
+                                            .trim()
+                                            .to_owned();
+                                    }
+                                    dp = dend;
+                                }
+                            }
+                            _ => {}
+                        }
+                        ap = aend;
+                    }
+                    let idx = chapters.len() + 1;
+                    chapters.push(super::types::MarkerSpan {
+                        start_ms,
+                        end_ms,
+                        kind: super::types::MarkerKind::Chapter,
+                        label: if label.is_empty() {
+                            format!("Chapter {idx}")
+                        } else {
+                            label
+                        },
+                    });
+                }
+                ep = eend;
+            }
+            if !chapters.is_empty() {
+                break;
+            }
+        }
+        pos = end;
+    }
+    for i in 0..chapters.len().saturating_sub(1) {
+        if chapters[i].end_ms <= chapters[i].start_ms {
+            chapters[i].end_ms = chapters[i + 1].start_ms;
+        }
+    }
+    chapters
+}
+
+/// Demuxes tracks, timed blocks, and chapter markers from a Matroska (`.mkv`) file in pure Rust.
 pub fn read_mkv_media(path: &Path) -> R<MkvDemuxResult> {
     let bytes = std::fs::read(path).map_err(|e| format!("Read Matroska {}: {e}", path.display()))?;
     let mut timestamp_scale = 1_000_000u64;
     let mut duration_raw = 0f64;
     let mut tracks = Vec::new();
     let mut blocks = Vec::new();
+    let mut chapters = Vec::new();
 
     let mut pos = 0usize;
     while let Some((id, after_id)) = read_vint_id_slice(&bytes, pos) {
@@ -1395,9 +1555,11 @@ pub fn read_mkv_media(path: &Path) -> R<MkvDemuxResult> {
                                 }
                             }
                             0xA0 => {
-                                // BlockGroup -> extract Block (0xA1)
+                                // BlockGroup -> extract Block (0xA1) and optional BlockDuration (0x9B)
                                 let grp = &cluster[bdata..bend];
                                 let mut gp = 0usize;
+                                let mut blk_opt: Option<MkvBlock> = None;
+                                let mut blk_dur_ms: Option<u64> = None;
                                 while let Some((gid, ag)) = read_vint_id_slice(grp, gp) {
                                     let Some((gsz, gdata)) = read_vint_size_slice(grp, ag) else {
                                         break;
@@ -1406,21 +1568,30 @@ pub fn read_mkv_media(path: &Path) -> R<MkvDemuxResult> {
                                         .map(|s| gdata.saturating_add(s as usize).min(grp.len()))
                                         .unwrap_or(grp.len());
                                     if gid == 0xA1 {
-                                        if let Some(blk) = decode_mkv_block_header(
+                                        blk_opt = decode_mkv_block_header(
                                             &grp[gdata..gend],
                                             cluster_ts_ms,
                                             timestamp_scale,
-                                        ) {
-                                            blocks.push(blk);
-                                        }
+                                        );
+                                    } else if gid == 0x9B {
+                                        let raw_d = read_ebml_uint_slice(&grp[gdata..gend]);
+                                        blk_dur_ms =
+                                            Some(raw_d.saturating_mul(timestamp_scale) / 1_000_000);
                                     }
                                     gp = gend;
+                                }
+                                if let Some(mut blk) = blk_opt {
+                                    blk.duration_ms = blk_dur_ms;
+                                    blocks.push(blk);
                                 }
                             }
                             _ => {}
                         }
                         cp = bend;
                     }
+                }
+                0x1043_A770 => {
+                    chapters = parse_mkv_chapters(&bytes[cdata..cend]);
                 }
                 _ => {}
             }
@@ -1437,6 +1608,7 @@ pub fn read_mkv_media(path: &Path) -> R<MkvDemuxResult> {
     Ok(MkvDemuxResult {
         tracks,
         blocks,
+        chapters,
         duration_ms,
     })
 }
@@ -1468,7 +1640,7 @@ pub fn remux_mkv_to_mp4(
         video.height.max(16),
         fps,
         &super::metadata::playback_tags(tags),
-        &[],
+        &demuxed.chapters,
     )?;
     if !video.codec_private.is_empty() {
         writer.set_video_config(video.codec_private.clone());

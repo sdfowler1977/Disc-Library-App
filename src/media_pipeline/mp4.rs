@@ -1684,6 +1684,64 @@ fn top_level_box(path: &Path, wanted: &[u8; 4]) -> R<Vec<u8>> {
     Err("Not an MP4 file".into())
 }
 
+/// Read the Nero chapter markers (`moov/udta/chpl`) of an existing MP4 file.
+pub fn read_chapters(path: &Path) -> R<Vec<MarkerSpan>> {
+    let moov_data = top_level_box(path, b"moov")?;
+    let Some(udta) = find_box(&moov_data, b"udta") else {
+        return Ok(Vec::new());
+    };
+    let Some(chpl) = find_box(udta, b"chpl") else {
+        return Ok(Vec::new());
+    };
+    // Full box: 4 bytes version/flags + 4 bytes reserved + 1 byte count
+    if chpl.len() < 9 {
+        return Ok(Vec::new());
+    }
+    let count = usize::from(chpl[8]);
+    let mut pos = 9usize;
+    let mut chapters = Vec::with_capacity(count);
+    for idx in 0..count {
+        if pos + 9 > chpl.len() {
+            break;
+        }
+        let start_100ns = u64::from_be_bytes([
+            chpl[pos],
+            chpl[pos + 1],
+            chpl[pos + 2],
+            chpl[pos + 3],
+            chpl[pos + 4],
+            chpl[pos + 5],
+            chpl[pos + 6],
+            chpl[pos + 7],
+        ]);
+        let label_len = usize::from(chpl[pos + 8]);
+        pos += 9;
+        if pos + label_len > chpl.len() {
+            break;
+        }
+        let label = String::from_utf8_lossy(&chpl[pos..pos + label_len])
+            .trim()
+            .to_owned();
+        pos += label_len;
+        let start_ms = start_100ns / 10_000;
+        chapters.push(MarkerSpan {
+            start_ms,
+            end_ms: start_ms,
+            kind: MarkerKind::Chapter,
+            label: if label.is_empty() {
+                format!("Chapter {}", idx + 1)
+            } else {
+                label
+            },
+        });
+    }
+    for i in 0..chapters.len().saturating_sub(1) {
+        let next_start = chapters[i + 1].start_ms;
+        chapters[i].end_ms = next_start.max(chapters[i].start_ms);
+    }
+    Ok(chapters)
+}
+
 /// Read the track tables of an existing MP4 file.
 pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
     let moov_data = top_level_box(path, b"moov")?;

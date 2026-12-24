@@ -22,6 +22,52 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Metadata tags embedded into exported FLAC (`VORBIS_COMMENT`), WAV (`LIST/INFO`),
+/// and M4A/MP4/MOV (`ilst`) files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioTags {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub year: String,
+    pub track: Option<u32>,
+    pub track_total: Option<u32>,
+}
+
+impl AudioTags {
+    pub fn is_empty(&self) -> bool {
+        self.title.trim().is_empty()
+            && self.artist.trim().is_empty()
+            && self.album.trim().is_empty()
+            && self.year.trim().is_empty()
+            && self.track.is_none()
+    }
+}
+
+/// Optional 5-stage pure-Rust audio restoration preset (wired to `audio_restoration::RestorationRack`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioRestorePreset {
+    #[default]
+    Off,
+    /// Mains hum removal (60 Hz + harmonics) + decision-directed Wiener spectral denoise + de-esser.
+    Broadcast,
+    /// Full 5-stage archive cleanup: impulse de-click/de-pop + de-hum + Wiener spectral denoise + de-esser.
+    VinylTape,
+}
+
+impl AudioRestorePreset {
+    pub fn parse(raw: &str) -> R<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "none" => Ok(Self::Off),
+            "broadcast" | "clean" | "dialogue" => Ok(Self::Broadcast),
+            "tape" | "vinyl" | "vinyl_tape" | "vhs" | "archive" => Ok(Self::VinylTape),
+            other => Err(format!(
+                "Invalid --audio-restore preset {other:?}. Use off, broadcast, or tape"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConvertRequest {
     pub source: PathBuf,
@@ -45,6 +91,13 @@ pub struct ConvertRequest {
     /// Optional ITU-R BS.1770 / EBU R128 integrated loudness target in LUFS (e.g. `-16.0` or `-23.0`).
     /// When `Some`, applies owned loudness mastering + `-1.0 dBTP` look-ahead true-peak limiting.
     pub loudness_lufs: Option<f64>,
+    /// Optional 5-stage pure-Rust audio restoration preset (de-click, de-hum, Wiener denoise, de-ess).
+    pub audio_restore: AudioRestorePreset,
+    /// When true on an audio target (`.flac`, `.wav`, `.m4a`) and source has >= 2 chapters,
+    /// exports one tagged audio track per chapter into an album folder.
+    pub split_chapters: bool,
+    /// Metadata tags embedded into FLAC (`VORBIS_COMMENT`), WAV (`LIST/INFO`), and M4A.
+    pub tags: AudioTags,
 }
 
 impl ConvertRequest {
@@ -62,6 +115,9 @@ impl ConvertRequest {
             bit_depth: 16,
             audio_track: None,
             loudness_lufs: None,
+            audio_restore: AudioRestorePreset::Off,
+            split_chapters: false,
+            tags: AudioTags::default(),
         }
     }
 }
@@ -76,10 +132,11 @@ pub enum TargetFormat {
     Flac,
     M4a,
     Ac3,
+    Srt,
 }
 
 impl TargetFormat {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Mp4,
         Self::Mkv,
         Self::Mov,
@@ -87,6 +144,7 @@ impl TargetFormat {
         Self::Wav,
         Self::M4a,
         Self::Ac3,
+        Self::Srt,
     ];
 
     pub fn from_ext(ext: &str) -> R<Self> {
@@ -98,8 +156,9 @@ impl TargetFormat {
             "flac" => Ok(Self::Flac),
             "m4a" => Ok(Self::M4a),
             "ac3" => Ok(Self::Ac3),
+            "srt" => Ok(Self::Srt),
             other => Err(format!(
-                "Unsupported output format '.{other}'. Supported formats: .mp4, .m4v, .mov, .mkv, .wav, .flac, .m4a, .ac3"
+                "Unsupported output format '.{other}'. Supported formats: .mp4, .m4v, .mov, .mkv, .wav, .flac, .m4a, .ac3, .srt"
             )),
         }
     }
@@ -121,6 +180,7 @@ impl TargetFormat {
             Self::Flac => "flac",
             Self::M4a => "m4a",
             Self::Ac3 => "ac3",
+            Self::Srt => "srt",
         }
     }
 
@@ -133,11 +193,12 @@ impl TargetFormat {
             Self::Flac => "FLAC",
             Self::M4a => "M4A",
             Self::Ac3 => "AC-3",
+            Self::Srt => "SRT",
         }
     }
 
     pub fn is_audio_only(self) -> bool {
-        matches!(self, Self::Wav | Self::Flac | Self::M4a | Self::Ac3)
+        matches!(self, Self::Wav | Self::Flac | Self::M4a | Self::Ac3 | Self::Srt)
     }
 }
 
@@ -269,6 +330,9 @@ pub fn convert_file(
         }
     }
     let fmt = TargetFormat::from_path(&req.output)?;
+    if fmt == TargetFormat::Srt {
+        return extract_subtitles_srt(&req.source, &req.output, req.audio_track, progress);
+    }
     if fmt.is_audio_only() {
         return convert_audio_only(req, fmt, progress);
     }
@@ -723,15 +787,57 @@ fn decode_audio(audio: &ExtractedAudio) -> R<DecodedPcm> {
     }
 }
 
-/// Applies optional ITU-R BS.1770 / EBU R128 loudness normalization + look-ahead
-/// true-peak limiting (`-1.0 dBTP`) via our owned `audio_mastering` engine and
-/// quantizes cleanly to 16-bit or 24-bit signed integer PCM.
+/// Applies optional 5-stage pure-Rust audio restoration (`audio_restoration::RestorationRack`)
+/// and ITU-R BS.1770 / EBU R128 loudness normalization + look-ahead true-peak limiting
+/// (`-1.0 dBTP`) via our owned `audio_mastering` engine, then quantizes cleanly to 16/24-bit PCM.
 fn finalize_pcm(
-    decoded: DecodedPcm,
+    mut decoded: DecodedPcm,
     target_bits: u16,
     loudness_lufs: Option<f64>,
+    restore: AudioRestorePreset,
 ) -> R<(u32, u16, u16, Vec<i32>, Option<String>)> {
     let bits = if target_bits >= 24 { 24u16 } else { 16u16 };
+    let mut notes: Vec<String> = Vec::new();
+
+    if restore != AudioRestorePreset::Off {
+        let ch = usize::from(decoded.channels).max(1);
+        let frames = decoded.float_samples.len() / ch;
+        if frames >= 64 {
+            let mut program = crate::audio_restoration::AudioProgram::new(decoded.sample_rate, ch)?;
+            for c in 0..ch {
+                let mut plane = Vec::with_capacity(frames);
+                for f in 0..frames {
+                    plane.push(f64::from(decoded.float_samples[f * ch + c]));
+                }
+                program.set_channel(c, plane)?;
+            }
+            let mut settings = crate::audio_restoration::RestorationSettings::default();
+            settings.de_click.enabled = restore == AudioRestorePreset::VinylTape;
+            settings.de_hum.enabled = true;
+            settings.denoise.enabled = true;
+            settings.de_esser.enabled = true;
+            settings.leveler.enabled = false;
+            let mut rack = crate::audio_restoration::RestorationRack::new(settings)?;
+            let rep = rack.process(&mut program)?;
+            for c in 0..ch {
+                let plane = program.channel(c)?;
+                for f in 0..frames.min(plane.len()) {
+                    decoded.float_samples[f * ch + c] = plane[f] as f32;
+                }
+            }
+            decoded.native_i32 = None;
+            let mut rparts = Vec::new();
+            if rep.clicks_repaired + rep.pops_repaired > 0 {
+                rparts.push(format!("{} clicks/pops", rep.clicks_repaired + rep.pops_repaired));
+            }
+            if rep.hum_notches > 0 {
+                rparts.push(format!("{} hum notches", rep.hum_notches));
+            }
+            rparts.push("Wiener denoise".into());
+            notes.push(format!("Restored ({})", rparts.join(" · ")));
+        }
+    }
+
     if let Some(target_lufs) = loudness_lufs {
         let track = Soundtrack::new(
             decoded.sample_rate,
@@ -746,23 +852,24 @@ fn finalize_pcm(
         };
         let (mastered, report) = crate::audio_mastering::master(&track, &mreq)?;
         let samples = quantize_f32_to_pcm(&mastered.samples, bits);
-        let note = match report.after.integrated {
+        let mnote = match report.after.integrated {
             Some(lufs) => format!(
                 "EBU R128 {:.1} LUFS · TP {:.1} dBTP",
                 lufs, report.after.max_true_peak
             ),
             None => format!("EBU R128 mastered ({:+.1} dB)", report.gain),
         };
+        notes.push(mnote);
         return Ok((
             mastered.sample_rate,
             mastered.channels as u16,
             bits,
             samples,
-            Some(note),
+            (!notes.is_empty()).then(|| notes.join(" · ")),
         ));
     }
 
-    // No loudness processing: keep bit-exact integer samples whenever bit depths match!
+    // No loudness or restoration processing: keep bit-exact integer samples whenever bit depths match!
     if let Some(native) = decoded.native_i32 {
         let samples = if decoded.native_bits == bits {
             native
@@ -772,11 +879,23 @@ fn finalize_pcm(
             // 24-bit -> 16-bit with deterministic TPDF dither
             quantize_f32_to_pcm(&decoded.float_samples, 16)
         };
-        return Ok((decoded.sample_rate, decoded.channels, bits, samples, None));
+        return Ok((
+            decoded.sample_rate,
+            decoded.channels,
+            bits,
+            samples,
+            (!notes.is_empty()).then(|| notes.join(" · ")),
+        ));
     }
 
     let samples = quantize_f32_to_pcm(&decoded.float_samples, bits);
-    Ok((decoded.sample_rate, decoded.channels, bits, samples, None))
+    Ok((
+        decoded.sample_rate,
+        decoded.channels,
+        bits,
+        samples,
+        (!notes.is_empty()).then(|| notes.join(" · ")),
+    ))
 }
 
 fn quantize_f32_to_pcm(samples: &[f32], bits: u16) -> Vec<i32> {
@@ -812,6 +931,49 @@ fn quantize_f32_to_pcm(samples: &[f32], bits: u16) -> Vec<i32> {
 // 16-bit & 24-bit Hi-Res RIFF WAVE Reader & Writer
 // ---------------------------------------------------------------------------
 
+fn build_wav_info_chunk(tags: &AudioTags) -> Vec<u8> {
+    let mut pairs: Vec<(&[u8; 4], String)> = Vec::new();
+    if !tags.title.trim().is_empty() {
+        pairs.push((b"INAM", tags.title.trim().to_owned()));
+    }
+    if !tags.artist.trim().is_empty() {
+        pairs.push((b"IART", tags.artist.trim().to_owned()));
+    }
+    if !tags.album.trim().is_empty() {
+        pairs.push((b"IPRD", tags.album.trim().to_owned()));
+    }
+    if !tags.year.trim().is_empty() {
+        pairs.push((b"ICRD", tags.year.trim().to_owned()));
+    }
+    if let Some(t) = tags.track {
+        let txt = match tags.track_total {
+            Some(tot) if tot > 0 => format!("{t}/{tot}"),
+            _ => t.to_string(),
+        };
+        pairs.push((b"ITRK", txt));
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(b"INFO");
+    for (id, val) in pairs {
+        let mut z = val.into_bytes();
+        z.push(0);
+        body.extend_from_slice(id);
+        body.extend_from_slice(&(z.len() as u32).to_le_bytes());
+        body.extend_from_slice(&z);
+        if (z.len() & 1) == 1 {
+            body.push(0);
+        }
+    }
+    let mut chunk = Vec::with_capacity(8 + body.len());
+    chunk.extend_from_slice(b"LIST");
+    chunk.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    chunk.extend_from_slice(&body);
+    chunk
+}
+
 pub fn write_wav(
     path: &Path,
     sample_rate: u32,
@@ -819,17 +981,34 @@ pub fn write_wav(
     bit_depth: u16,
     pcm: &[i32],
 ) -> R<()> {
+    write_wav_with_tags(path, sample_rate, channels, bit_depth, pcm, None)
+}
+
+pub fn write_wav_with_tags(
+    path: &Path,
+    sample_rate: u32,
+    channels: u16,
+    bit_depth: u16,
+    pcm: &[i32],
+    tags: Option<&AudioTags>,
+) -> R<()> {
     let bps = if bit_depth >= 24 { 24u16 } else { 16u16 };
     let bytes_per_sample = usize::from(bps / 8);
     let data_bytes = u32::try_from(pcm.len() * bytes_per_sample)
         .map_err(|_| "WAV payload exceeds 4 GB RIFF limit; use .flac for long Hi-Res exports")?;
+    let data_pad = (data_bytes & 1) as u32;
+    let info_chunk = tags.map(build_wav_info_chunk).unwrap_or_default();
     let byte_rate = sample_rate
         .saturating_mul(u32::from(channels))
         .saturating_mul(bytes_per_sample as u32);
     let block_align = channels.saturating_mul(bytes_per_sample as u16);
+    let riff_size = 36u32
+        .saturating_add(data_bytes)
+        .saturating_add(data_pad)
+        .saturating_add(info_chunk.len() as u32);
     let mut f = File::create(path).map_err(|e| format!("Create WAV {}: {e}", path.display()))?;
     f.write_all(b"RIFF").map_err(|e| e.to_string())?;
-    f.write_all(&(36u32.saturating_add(data_bytes)).to_le_bytes())
+    f.write_all(&riff_size.to_le_bytes())
         .map_err(|e| e.to_string())?;
     f.write_all(b"WAVEfmt ").map_err(|e| e.to_string())?;
     f.write_all(&16u32.to_le_bytes()).map_err(|e| e.to_string())?;
@@ -855,6 +1034,12 @@ pub fn write_wav(
         }
     }
     f.write_all(&raw).map_err(|e| e.to_string())?;
+    if data_pad == 1 {
+        f.write_all(&[0u8]).map_err(|e| e.to_string())?;
+    }
+    if !info_chunk.is_empty() {
+        f.write_all(&info_chunk).map_err(|e| e.to_string())?;
+    }
     f.flush().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -1526,6 +1711,42 @@ fn build_flac_frame(
     frame
 }
 
+fn build_vorbis_comment_payload(tags: &AudioTags) -> Vec<u8> {
+    let mut fields: Vec<String> = Vec::new();
+    if !tags.title.trim().is_empty() {
+        fields.push(format!("TITLE={}", tags.title.trim()));
+    }
+    if !tags.artist.trim().is_empty() {
+        fields.push(format!("ARTIST={}", tags.artist.trim()));
+    }
+    if !tags.album.trim().is_empty() {
+        fields.push(format!("ALBUM={}", tags.album.trim()));
+    }
+    if !tags.year.trim().is_empty() {
+        fields.push(format!("DATE={}", tags.year.trim()));
+    }
+    if let Some(t) = tags.track {
+        fields.push(format!("TRACKNUMBER={t}"));
+    }
+    if let Some(tot) = tags.track_total {
+        fields.push(format!("TRACKTOTAL={tot}"));
+    }
+    if fields.is_empty() {
+        return Vec::new();
+    }
+    let vendor = b"Disc Library";
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    payload.extend_from_slice(vendor);
+    payload.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+    for f in fields {
+        let fb = f.as_bytes();
+        payload.extend_from_slice(&(fb.len() as u32).to_le_bytes());
+        payload.extend_from_slice(fb);
+    }
+    payload
+}
+
 /// Encodes interleaved 16-bit or 24-bit signed PCM into a standards-compliant
 /// RFC 9639 compressed lossless `.flac` byte stream using Fixed-LPC (0..=4),
 /// Mid-Side stereo decorrelation, adaptive Rice/Rice2 coding, STREAMINFO MD5,
@@ -1535,6 +1756,18 @@ pub fn encode_flac_bytes(
     channels: u16,
     bit_depth: u16,
     pcm: &[i32],
+) -> R<Vec<u8>> {
+    encode_flac_bytes_with_tags(sample_rate, channels, bit_depth, pcm, None)
+}
+
+/// Encodes interleaved 16-bit or 24-bit signed PCM into compressed lossless `.flac`
+/// with optional RFC 9639 `VORBIS_COMMENT` metadata tags (block type 4).
+pub fn encode_flac_bytes_with_tags(
+    sample_rate: u32,
+    channels: u16,
+    bit_depth: u16,
+    pcm: &[i32],
+    tags: Option<&AudioTags>,
 ) -> R<Vec<u8>> {
     let ch = (channels as usize).clamp(1, 8);
     let bps = if bit_depth >= 24 { 24u16 } else { 16u16 };
@@ -1635,9 +1868,12 @@ pub fn encode_flac_bytes(
     if min_frame_size == u32::MAX {
         min_frame_size = 0;
     }
-    let mut out = Vec::with_capacity(42 + frames_buf.len());
+    let vc_payload = tags.map(build_vorbis_comment_payload).unwrap_or_default();
+    let has_vc = !vc_payload.is_empty() && vc_payload.len() < 0xFF_FFFF;
+    let mut out = Vec::with_capacity(42 + vc_payload.len() + 4 + frames_buf.len());
     out.extend_from_slice(b"fLaC");
-    out.extend_from_slice(&[0x80, 0x00, 0x00, 34]); // LAST_METADATA_BLOCK | STREAMINFO
+    // Block 0 = STREAMINFO (last-block flag 0x80 only when no VORBIS_COMMENT follows)
+    out.extend_from_slice(&[if has_vc { 0x00 } else { 0x80 }, 0x00, 0x00, 34]);
     let mut si = [0u8; 34];
     let eff_min_bs = (total_samples as usize).clamp(16, block_size) as u16;
     si[0..2].copy_from_slice(&eff_min_bs.to_be_bytes());
@@ -1653,18 +1889,24 @@ pub fn encode_flac_bytes(
     si[14..18].copy_from_slice(&(total_samples as u32).to_be_bytes());
     si[18..34].copy_from_slice(&md5);
     out.extend_from_slice(&si);
+    if has_vc {
+        let len_b = (vc_payload.len() as u32).to_be_bytes();
+        out.extend_from_slice(&[0x84, len_b[1], len_b[2], len_b[3]]); // LAST | VORBIS_COMMENT (4)
+        out.extend_from_slice(&vc_payload);
+    }
     out.extend_from_slice(&frames_buf);
     Ok(out)
 }
 
-pub fn write_flac(
+pub fn write_flac_with_tags(
     path: &Path,
     sample_rate: u32,
     channels: u16,
     bit_depth: u16,
     pcm: &[i32],
+    tags: Option<&AudioTags>,
 ) -> R<usize> {
-    let bytes = encode_flac_bytes(sample_rate, channels, bit_depth, pcm)?;
+    let bytes = encode_flac_bytes_with_tags(sample_rate, channels, bit_depth, pcm, tags)?;
     fs::write(path, &bytes).map_err(|e| format!("Write FLAC {}: {e}", path.display()))?;
     Ok(bytes.len())
 }
@@ -2013,6 +2255,215 @@ fn decode_residual_bits(br: &mut BitReader, block_size: usize, order: usize) -> 
     Ok(residuals)
 }
 
+fn format_srt_timestamp(ms: u64) -> String {
+    let hrs = ms / 3_600_000;
+    let mins = (ms % 3_600_000) / 60_000;
+    let secs = (ms % 60_000) / 1_000;
+    let rem = ms % 1_000;
+    format!("{hrs:02}:{mins:02}:{secs:02},{rem:03}")
+}
+
+fn clean_ass_text(raw: &str) -> String {
+    // ASS dialogue blocks in MKV follow: ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+    let body = if raw.matches(',').count() >= 8 {
+        raw.splitn(9, ',').nth(8).unwrap_or(raw)
+    } else {
+        raw
+    };
+    let mut out = String::with_capacity(body.len());
+    let mut in_brace = false;
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '{' {
+            in_brace = true;
+        } else if ch == '}' {
+            in_brace = false;
+        } else if !in_brace {
+            if ch == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], 'N' | 'n') {
+                out.push('\n');
+                i += 1;
+            } else {
+                out.push(ch);
+            }
+        }
+        i += 1;
+    }
+    out.trim().to_owned()
+}
+
+fn extract_subtitles_srt(
+    source: &Path,
+    output: &Path,
+    track_index: Option<usize>,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<String> {
+    progress(0.1)?;
+    if source::detect(source)? != source::SourceKind::Matroska {
+        return Err("SRT text subtitle extraction currently supports Matroska (.mkv) text subtitle tracks (S_TEXT/UTF8, S_TEXT/ASS)".into());
+    }
+    let demux = mkv::read_mkv_media(source)?;
+    let text_subs: Vec<&mkv::MkvDemuxTrack> = demux
+        .tracks
+        .iter()
+        .filter(|t| {
+            t.track_type == 17
+                && (t.codec_id == "S_TEXT/UTF8"
+                    || t.codec_id == "S_TEXT/ASS"
+                    || t.codec_id == "S_TEXT/SSA")
+        })
+        .collect();
+    if text_subs.is_empty() {
+        return Err("Matroska file has no text subtitle tracks (S_TEXT/UTF8 or S_TEXT/ASS)".into());
+    }
+    let chosen = *text_subs
+        .get(track_index.unwrap_or(0))
+        .ok_or("Requested subtitle track index out of range")?;
+    let is_ass = chosen.codec_id != "S_TEXT/UTF8";
+    let mut cues: Vec<(u64, u64, String)> = Vec::new();
+    for blk in demux
+        .blocks
+        .iter()
+        .filter(|b| b.track_number == chosen.track_number)
+    {
+        let raw = String::from_utf8_lossy(&blk.data);
+        let txt = if is_ass {
+            clean_ass_text(&raw)
+        } else {
+            raw.trim().to_owned()
+        };
+        if txt.is_empty() {
+            continue;
+        }
+        let end_ms = blk.pts_ms.saturating_add(blk.duration_ms.unwrap_or(2500).max(500));
+        cues.push((blk.pts_ms, end_ms, txt));
+    }
+    if cues.is_empty() {
+        return Err("Selected subtitle track contains no text cues".into());
+    }
+    let mut srt = String::new();
+    for (idx, (start, end, txt)) in cues.iter().enumerate() {
+        srt.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            idx + 1,
+            format_srt_timestamp(*start),
+            format_srt_timestamp(*end),
+            txt
+        ));
+    }
+    fs::write(output, srt.as_bytes()).map_err(|e| format!("Write SRT {}: {e}", output.display()))?;
+    progress(1.0)?;
+    Ok(format!("SRT Subtitles · {} cue(s) extracted", cues.len()))
+}
+
+fn read_source_chapters(path: &Path) -> Vec<media_pipeline::types::MarkerSpan> {
+    match source::detect(path) {
+        Ok(source::SourceKind::Mp4) => mp4::read_chapters(path).unwrap_or_default(),
+        Ok(source::SourceKind::Matroska) => mkv::read_mkv_media(path)
+            .map(|m| m.chapters)
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn sanitize_filename_component(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '-',
+            c if c.is_control() => ' ',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "Track".into()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+fn write_m4a_from_pcm(
+    path: &Path,
+    src_sr: u32,
+    src_ch: u16,
+    pcm32: &[i32],
+    bitrate_kbps: u32,
+    tags: &AudioTags,
+) -> R<usize> {
+    let mut pcm: Vec<i16> = pcm32
+        .iter()
+        .map(|&s| s.clamp(-32_768, 32_767) as i16)
+        .collect();
+    let out_ch = if src_ch == 1 { 1u16 } else { 2u16 };
+    let out_sr = if matches!(src_sr, 32_000 | 44_100 | 48_000) {
+        src_sr
+    } else {
+        48_000
+    };
+    if src_ch != out_ch {
+        let sc = usize::from(src_ch).max(1);
+        let mut down = Vec::with_capacity((pcm.len() / sc) * usize::from(out_ch));
+        for fr in pcm.chunks_exact(sc) {
+            if out_ch == 2 {
+                down.push(fr[0]);
+                down.push(*fr.get(1).unwrap_or(&fr[0]));
+            } else {
+                down.push(fr[0]);
+            }
+        }
+        pcm = down;
+    }
+    if src_sr != out_sr {
+        pcm = aac::resample_pcm_i16(&pcm, usize::from(out_ch), src_sr, out_sr);
+    }
+    let frame_len = 1024 * usize::from(out_ch);
+    if pcm.len() % frame_len != 0 {
+        pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
+    }
+    let enc = aac::AacEncoder::new(out_sr, out_ch, bitrate_kbps.max(128));
+    let asc = enc.audio_specific_config();
+    let encoded: Vec<Vec<u8>> = enc
+        .encode_pcm(&pcm, 0)
+        .into_iter()
+        .map(|f| f.data)
+        .collect();
+    let mtags = media_pipeline::MediaTags {
+        title: tags.title.clone(),
+        show: (!tags.album.trim().is_empty()).then(|| tags.album.clone()),
+        ..Default::default()
+    };
+    let mut writer = mp4::Mp4Writer::create(
+        path,
+        16,
+        16,
+        1,
+        &media_pipeline::metadata::playback_tags(&mtags),
+        &[],
+    )?;
+    let aidx = writer.add_audio(mp4::AudioTrackSpec::aac("Audio", *b"eng", out_sr, out_ch, asc));
+    for s in &encoded {
+        writer.set_audio_frame_samples(aidx, 1024);
+        writer.write_audio_sample(aidx, s)?;
+    }
+    writer.finish()?;
+    Ok(encoded.len())
+}
+
+fn effective_tags(req: &ConvertRequest) -> AudioTags {
+    let mut t = req.tags.clone();
+    if t.title.trim().is_empty() {
+        t.title = req
+            .source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned();
+    }
+    t
+}
+
 fn convert_audio_only(
     req: &ConvertRequest,
     fmt: TargetFormat,
@@ -2021,6 +2472,88 @@ fn convert_audio_only(
     progress(0.1)?;
     let extracted = extract_audio_track(&req.source, req.audio_track)?;
     progress(0.35)?;
+    let base_tags = effective_tags(req);
+
+    // Chapter-split album export: split soundtrack into one tagged audio track per chapter!
+    if req.split_chapters && matches!(fmt, TargetFormat::Flac | TargetFormat::Wav | TargetFormat::M4a)
+    {
+        let chapters = read_source_chapters(&req.source);
+        if chapters.len() >= 2 {
+            let decoded = decode_audio(&extracted)?;
+            let target_bits = if fmt == TargetFormat::M4a {
+                16
+            } else {
+                req.bit_depth
+            };
+            let (sr, ch, bits, pcm, master_note) =
+                finalize_pcm(decoded, target_bits, req.loudness_lufs, req.audio_restore)?;
+            let out_dir = if req.output.extension().is_some() {
+                req.output
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(
+                        req.output
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("chapters"),
+                    )
+            } else {
+                req.output.clone()
+            };
+            fs::create_dir_all(&out_dir)
+                .map_err(|e| format!("Create chapter folder {}: {e}", out_dir.display()))?;
+            let total_frames = pcm.len() / usize::from(ch).max(1);
+            let ch_us = usize::from(ch).max(1);
+            let mut written = 0usize;
+            for (idx, chap) in chapters.iter().enumerate() {
+                let start_frame = ((chap.start_ms as u128 * u128::from(sr)) / 1000) as usize;
+                let end_frame = if chap.end_ms > chap.start_ms {
+                    (((chap.end_ms as u128 * u128::from(sr)) / 1000) as usize).min(total_frames)
+                } else {
+                    total_frames
+                };
+                if start_frame >= end_frame || end_frame > total_frames {
+                    continue;
+                }
+                let slice = &pcm[start_frame * ch_us..end_frame * ch_us];
+                let mut ctags = base_tags.clone();
+                if ctags.album.trim().is_empty() {
+                    ctags.album = base_tags.title.clone();
+                }
+                ctags.title = chap.label.clone();
+                ctags.track = Some((idx + 1) as u32);
+                ctags.track_total = Some(chapters.len() as u32);
+                let fname = format!(
+                    "{:02} - {}.{}",
+                    idx + 1,
+                    sanitize_filename_component(&chap.label),
+                    fmt.extension()
+                );
+                let track_path = out_dir.join(fname);
+                match fmt {
+                    TargetFormat::Flac => {
+                        write_flac_with_tags(&track_path, sr, ch, bits, slice, Some(&ctags))?;
+                    }
+                    TargetFormat::Wav => {
+                        write_wav_with_tags(&track_path, sr, ch, bits, slice, Some(&ctags))?;
+                    }
+                    TargetFormat::M4a => {
+                        write_m4a_from_pcm(&track_path, sr, ch, slice, req.audio_bitrate_kbps, &ctags)?;
+                    }
+                    _ => unreachable!(),
+                }
+                written += 1;
+                progress(0.45 + 0.55 * ((idx + 1) as f32 / chapters.len() as f32))?;
+            }
+            let extra = master_note.map(|m| format!(" · {m}")).unwrap_or_default();
+            return Ok(format!(
+                "Split {written} chapter track(s) ({} {bits}-bit) into {}{extra}",
+                fmt.label(),
+                out_dir.display()
+            ));
+        }
+    }
+
     match fmt {
         TargetFormat::Ac3 => match extracted {
             ExtractedAudio::Ac3(raw) => {
@@ -2040,9 +2573,10 @@ fn convert_audio_only(
             let decoded = decode_audio(&extracted)?;
             progress(0.6)?;
             let (sr, ch, bits, pcm, master_note) =
-                finalize_pcm(decoded, req.bit_depth, req.loudness_lufs)?;
+                finalize_pcm(decoded, req.bit_depth, req.loudness_lufs, req.audio_restore)?;
             progress(0.85)?;
-            write_wav(&req.output, sr, ch, bits, &pcm)?;
+            let tag_opt = (!base_tags.is_empty()).then_some(&base_tags);
+            write_wav_with_tags(&req.output, sr, ch, bits, &pcm, tag_opt)?;
             progress(1.0)?;
             let extra = master_note
                 .map(|m| format!(" · {m}"))
@@ -2053,9 +2587,10 @@ fn convert_audio_only(
             let decoded = decode_audio(&extracted)?;
             progress(0.55)?;
             let (sr, ch, bits, pcm, master_note) =
-                finalize_pcm(decoded, req.bit_depth, req.loudness_lufs)?;
+                finalize_pcm(decoded, req.bit_depth, req.loudness_lufs, req.audio_restore)?;
             progress(0.75)?;
-            let flac_len = write_flac(&req.output, sr, ch, bits, &pcm)?;
+            let tag_opt = (!base_tags.is_empty()).then_some(&base_tags);
+            let flac_len = write_flac_with_tags(&req.output, sr, ch, bits, &pcm, tag_opt)?;
             progress(1.0)?;
             let raw_bytes = (pcm.len() * usize::from(bits / 8)).max(1);
             let ratio_pct = (flac_len as f64 / raw_bytes as f64) * 100.0;
@@ -2067,79 +2602,66 @@ fn convert_audio_only(
             ))
         }
         TargetFormat::M4a => {
-            let (samples, sr, ch, asc, master_note) = match extracted {
+            let (frames_count, sr, ch, master_note) = match extracted {
                 ExtractedAudio::Aac {
                     samples,
                     sample_rate,
                     channels,
                     asc,
-                } if req.loudness_lufs.is_none() => (samples, sample_rate, channels, asc, None),
+                } if req.loudness_lufs.is_none()
+                    && req.audio_restore == AudioRestorePreset::Off =>
+                {
+                    progress(0.8)?;
+                    let mtags = media_pipeline::MediaTags {
+                        title: base_tags.title.clone(),
+                        show: (!base_tags.album.trim().is_empty())
+                            .then(|| base_tags.album.clone()),
+                        ..Default::default()
+                    };
+                    let mut writer = mp4::Mp4Writer::create(
+                        &req.output,
+                        16,
+                        16,
+                        1,
+                        &media_pipeline::metadata::playback_tags(&mtags),
+                        &[],
+                    )?;
+                    let aidx = writer.add_audio(mp4::AudioTrackSpec::aac(
+                        "Audio",
+                        *b"eng",
+                        sample_rate,
+                        channels,
+                        asc,
+                    ));
+                    for s in &samples {
+                        writer.set_audio_frame_samples(aidx, 1024);
+                        writer.write_audio_sample(aidx, s)?;
+                    }
+                    writer.finish()?;
+                    (samples.len(), sample_rate, channels, None)
+                }
                 other => {
                     let decoded = decode_audio(&other)?;
                     let (src_sr, src_ch, _bits, pcm32, mnote) =
-                        finalize_pcm(decoded, 16, req.loudness_lufs)?;
-                    let mut pcm: Vec<i16> = pcm32
-                        .into_iter()
-                        .map(|s| s.clamp(-32_768, 32_767) as i16)
-                        .collect();
-                    let out_ch = if src_ch == 1 { 1u16 } else { 2u16 };
-                    let out_sr = if matches!(src_sr, 32_000 | 44_100 | 48_000) {
-                        src_sr
-                    } else {
-                        48_000
-                    };
-                    if src_ch != out_ch {
-                        let sc = src_ch as usize;
-                        let mut down = Vec::with_capacity((pcm.len() / sc) * out_ch as usize);
-                        for fr in pcm.chunks_exact(sc) {
-                            if out_ch == 2 {
-                                down.push(fr[0]);
-                                down.push(*fr.get(1).unwrap_or(&fr[0]));
-                            } else {
-                                down.push(fr[0]);
-                            }
-                        }
-                        pcm = down;
-                    }
-                    if src_sr != out_sr {
-                        pcm = aac::resample_pcm_i16(&pcm, out_ch as usize, src_sr, out_sr);
-                    }
-                    let frame_len = 1024 * out_ch as usize;
-                    if pcm.len() % frame_len != 0 {
-                        pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
-                    }
-                    let enc = aac::AacEncoder::new(out_sr, out_ch, req.audio_bitrate_kbps.max(128));
-                    let asc = enc.audio_specific_config();
-                    let encoded: Vec<Vec<u8>> = enc
-                        .encode_pcm(&pcm, 0)
-                        .into_iter()
-                        .map(|f| f.data)
-                        .collect();
-                    (encoded, out_sr, out_ch, asc, mnote)
+                        finalize_pcm(decoded, 16, req.loudness_lufs, req.audio_restore)?;
+                    progress(0.8)?;
+                    let n = write_m4a_from_pcm(
+                        &req.output,
+                        src_sr,
+                        src_ch,
+                        &pcm32,
+                        req.audio_bitrate_kbps,
+                        &base_tags,
+                    )?;
+                    (n, src_sr, if src_ch == 1 { 1 } else { 2 }, mnote)
                 }
             };
-            progress(0.8)?;
-            let mut writer = mp4::Mp4Writer::create(
-                &req.output,
-                16,
-                16,
-                1,
-                &media_pipeline::metadata::playback_tags(&media_pipeline::MediaTags::default()),
-                &[],
-            )?;
-            let aidx = writer.add_audio(mp4::AudioTrackSpec::aac("Audio", *b"eng", sr, ch, asc));
-            for s in &samples {
-                writer.set_audio_frame_samples(aidx, 1024);
-                writer.write_audio_sample(aidx, s)?;
-            }
-            writer.finish()?;
             progress(1.0)?;
             let extra = master_note
                 .map(|m| format!(" · {m}"))
                 .unwrap_or_default();
             Ok(format!(
-                "M4A AAC-LC · {sr} Hz · {ch} ch · {} frames{extra}",
-                samples.len()
+                "M4A AAC-LC · {sr} Hz · {ch} ch · {frames_count} frames{extra}"
             ))
         }
         _ => unreachable!(),
@@ -2436,6 +2958,172 @@ mod tests {
         assert_eq!(report.failed, 0);
         assert!(batch_out.join("clip_a.flac").is_file());
         assert!(batch_out.join("clip_b.flac").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chapters_roundtrip_mp4_mkv_and_chapter_split_flac_tags_and_srt_and_audio_restore_e2e() {
+        let dir = media_pipeline::scratch_dir("file-convert", "chapters-tags-restore");
+        let ch_mp4 = dir.join("concert.mp4");
+        let chapters = vec![
+            media_pipeline::types::MarkerSpan {
+                start_ms: 0,
+                end_ms: 60,
+                kind: media_pipeline::types::MarkerKind::Chapter,
+                label: "Overture".into(),
+            },
+            media_pipeline::types::MarkerSpan {
+                start_ms: 60,
+                end_ms: 128,
+                kind: media_pipeline::types::MarkerKind::Chapter,
+                label: "Finale".into(),
+            },
+        ];
+        let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(64, 48, 24, 500));
+        let mut writer = mp4::Mp4Writer::create(
+            &ch_mp4,
+            64,
+            48,
+            24,
+            &media_pipeline::metadata::playback_tags(&media_pipeline::MediaTags {
+                title: "Live Concert".into(),
+                ..Default::default()
+            }),
+            &chapters,
+        )
+        .unwrap();
+        writer.set_video_config(enc.avcc_record());
+        let aidx = writer.add_audio(mp4::AudioTrackSpec::ac3("Main", *b"eng", 48_000, 2));
+        let topo = media_pipeline::compute::ComputeTopology::discover(
+            media_pipeline::types::MemoryPolicy::Standard,
+            false,
+        );
+        let ac3_frames = ac3::split_syncframes(&ac3::generate_ac3_stream(4, ac3::Ac3Role::Main)).frames;
+        for i in 0..4u64 {
+            let y = vec![(80 + i * 15) as u8; 64 * 48];
+            let c = vec![128u8; 64 * 48 / 4];
+            let (s, _) = enc.encode_yuv420p(&topo, &y, &c, &c, i * 41_667, i == 0);
+            writer.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
+            if let Some(af) = ac3_frames.get(i as usize) {
+                writer.set_audio_frame_samples(aidx, 1536);
+                writer.write_audio_sample(aidx, af).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+
+        // 1. Bidirectional Chapters: MP4 -> MKV -> MP4 preserves exact chapter names & timestamps!
+        let ch_mkv = dir.join("concert.mkv");
+        let mut req_mkv = ConvertRequest::new(ch_mp4.clone(), ch_mkv.clone());
+        req_mkv.lossless = true;
+        convert_file(&req_mkv, |_| Ok(())).expect("MP4 -> MKV chapters");
+        let demuxed = mkv::read_mkv_media(&ch_mkv).expect("demux MKV chapters");
+        assert_eq!(demuxed.chapters.len(), 2);
+        assert_eq!(demuxed.chapters[0].label, "Overture");
+        assert_eq!(demuxed.chapters[1].label, "Finale");
+        assert_eq!(demuxed.chapters[1].start_ms, 60);
+
+        let ch_mp4_rt = dir.join("concert_rt.mp4");
+        let mut req_rt = ConvertRequest::new(ch_mkv.clone(), ch_mp4_rt.clone());
+        req_rt.lossless = true;
+        convert_file(&req_rt, |_| Ok(())).expect("MKV -> MP4 chapters");
+        let rt_chapters = mp4::read_chapters(&ch_mp4_rt).expect("read MP4 chapters");
+        assert_eq!(rt_chapters.len(), 2);
+        assert_eq!(rt_chapters[0].label, "Overture");
+        assert_eq!(rt_chapters[1].label, "Finale");
+
+        // 2. Chapter-Split 24-bit FLAC Album Export with VORBIS_COMMENT metadata!
+        let album_out = dir.join("album.flac");
+        let mut req_split = ConvertRequest::new(ch_mkv.clone(), album_out);
+        req_split.split_chapters = true;
+        req_split.bit_depth = 24;
+        req_split.tags = AudioTags {
+            artist: "Orchestra".into(),
+            album: "Live Concert".into(),
+            year: "2026".into(),
+            ..Default::default()
+        };
+        let split_msg = convert_file(&req_split, |_| Ok(())).expect("chapter split FLAC");
+        assert!(split_msg.contains("Split 2 chapter track(s)"), "{split_msg}");
+        let t1 = dir.join("album").join("01 - Overture.flac");
+        let t2 = dir.join("album").join("02 - Finale.flac");
+        assert!(t1.is_file() && t2.is_file());
+        let t1_bytes = fs::read(&t1).unwrap();
+        assert!(t1_bytes.windows(14).any(|w| w == b"TITLE=Overture"));
+        assert!(t1_bytes.windows(16).any(|w| w == b"ARTIST=Orchestra"));
+        let (_, _, bps1, dec1) = decode_flac(&t1_bytes).expect("decode tagged 24-bit FLAC");
+        assert_eq!(bps1, 24);
+        assert!(!dec1.is_empty());
+
+        // 3. 5-Stage Pure-Rust Audio Restoration (Vinyl/Tape click + hum + Wiener denoise) + WAV LIST/INFO!
+        let noisy_wav = dir.join("noisy_vinyl.wav");
+        let sr = 48_000u32;
+        let frames = 24_000usize;
+        let mut noisy = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f64 / f64::from(sr);
+            let mut s = 0.25 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()
+                + 0.08 * (2.0 * std::f64::consts::PI * 60.0 * t).sin();
+            if i == 8000 || i == 16000 {
+                s = 0.95; // vinyl click impulse
+            }
+            let v = (s * 32_767.0).round() as i32;
+            noisy.push(v);
+            noisy.push(v);
+        }
+        write_wav(&noisy_wav, sr, 2, 16, &noisy).unwrap();
+        let clean_wav = dir.join("restored.wav");
+        let mut req_rest = ConvertRequest::new(noisy_wav, clean_wav.clone());
+        req_rest.audio_restore = AudioRestorePreset::VinylTape;
+        req_rest.loudness_lufs = Some(-16.0);
+        req_rest.tags.title = "Restored Master".into();
+        let rest_msg = convert_file(&req_rest, |_| Ok(())).expect("5-stage audio restore");
+        assert!(rest_msg.contains("Restored"), "{rest_msg}");
+        assert!(rest_msg.contains("EBU R128"), "{rest_msg}");
+        let raw_clean = fs::read(&clean_wav).unwrap();
+        assert!(raw_clean.windows(4).any(|w| w == b"INFO"));
+        assert!(raw_clean.windows(15).any(|w| w == b"Restored Master"));
+
+        // 4. Embedded Matroska S_TEXT/UTF8 -> SRT subtitle extraction!
+        let sub_mkv = dir.join("subtitled.mkv");
+        let specs = vec![
+            mkv::MkvTrackSpec {
+                track_number: 1,
+                codec_id: "V_MPEG4/ISO/AVC".into(),
+                codec_private: enc.avcc_record(),
+                language: *b"und",
+                name: "Video".into(),
+                default_track: true,
+                kind: mkv::MkvTrackKind::Video {
+                    width: 64,
+                    height: 48,
+                    default_duration_ns: 41_666_666,
+                    colour: profile::Colour::default(),
+                    bits_per_channel: 8,
+                },
+            },
+            mkv::MkvTrackSpec {
+                track_number: 2,
+                codec_id: "S_TEXT/UTF8".into(),
+                codec_private: Vec::new(),
+                language: *b"eng",
+                name: "English".into(),
+                default_track: true,
+                kind: mkv::MkvTrackKind::Subtitle,
+            },
+        ];
+        let mut mw = mkv::MkvWriter::create(&sub_mkv, "Sub Test", &specs).unwrap();
+        mw.write_block(1, 0, true, &[0, 0, 0, 2, 0x65, 0x88]).unwrap();
+        mw.write_block(2, 1_500, true, b"Hello pure-Rust subtitles!").unwrap();
+        mw.finish(Some(5_000)).unwrap();
+
+        let srt_out = dir.join("subs.srt");
+        let srt_msg = convert_file(&ConvertRequest::new(sub_mkv, srt_out.clone()), |_| Ok(()))
+            .expect("MKV -> SRT");
+        assert!(srt_msg.contains("1 cue(s)"), "{srt_msg}");
+        let srt_txt = fs::read_to_string(&srt_out).unwrap();
+        assert!(srt_txt.contains("00:00:01,500 -->"), "{srt_txt}");
+        assert!(srt_txt.contains("Hello pure-Rust subtitles!"), "{srt_txt}");
 
         let _ = fs::remove_dir_all(&dir);
     }
