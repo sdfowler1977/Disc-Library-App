@@ -2185,6 +2185,29 @@ pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
     Ok(track)
 }
 
+/// True when a buffer carries a complete MPEG audio frame near its head with
+/// a consistent following frame while more data remains.
+pub fn has_mpeg_frame(bytes: &[u8]) -> bool {
+    let start = skip_id3v2(bytes);
+    let limit = bytes.len().min(start.saturating_add(4096));
+    let mut pos = start;
+    while pos + 4 <= limit {
+        if let Some(h) = parse_header(bytes, pos) {
+            let next = pos + h.frame_bytes;
+            if next <= bytes.len()
+                && (next + 4 > bytes.len()
+                    || parse_header(bytes, next).is_some_and(|n| {
+                        n.layer == h.layer && n.sample_rate == h.sample_rate
+                    }))
+            {
+                return true;
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
 /// Verify that bytes form a real MPEG Layer III (`.mp3`) or Layer II (`.mp2`) stream.
 pub fn verify_mpeg_audio(bytes: &[u8], expected_layer: u8) -> Result<(), String> {
     let mut pos = skip_id3v2(bytes);

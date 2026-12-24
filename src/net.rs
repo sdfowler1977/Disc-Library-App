@@ -162,6 +162,30 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             props["output"] = json!({"type":"string"});
         }
         if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
+        if name == "audio_track_splitter" {
+            props["tags"] = json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "title":{"type":"string"},
+                    "artist":{"type":"string"},
+                    "album_artist":{"type":"string"},
+                    "album":{"type":"string"},
+                    "track_number":{"type":"integer","minimum":0,"maximum":65535},
+                    "track_total":{"type":"integer","minimum":0,"maximum":65535},
+                    "disc_number":{"type":"integer","minimum":0,"maximum":65535},
+                    "disc_total":{"type":"integer","minimum":0,"maximum":65535},
+                    "year":{"type":"integer","minimum":0,"maximum":65535},
+                    "genre":{"type":"string"},
+                    "comment":{"type":"string"}
+                }
+            });
+            for flat in ["title","artist","album_artist","album","track_number","track_total","disc_number","disc_total","year","genre","comment"] {
+                if let Some(map) = props.as_object_mut() {
+                    map.remove(flat);
+                }
+            }
+        }
         if matches!(
             name.as_str(),
             "network_delivery" | "memory_budget" | "library_catalog" | "workload_scheduler" | "accel_kernels"
@@ -190,6 +214,8 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                     "float" => json!({"type":"number"}),
                     "bool" => json!({"type":"boolean"}),
                     "secret" => json!({"type":"string","writeOnly":true}),
+                    "object" if !(name == "audio_track_splitter" && key == "tags") => json!({"type":"object"}),
+                    "object" => continue,
                     "list" => json!({"type":"array","items":{"type":"object"}}),
                     "choice" => json!({"type":"string","enum":parts.next().unwrap_or_default().split('|').collect::<Vec<_>>()}),
                     _ => json!({"type":"string"}),

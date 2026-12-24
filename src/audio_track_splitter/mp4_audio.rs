@@ -309,10 +309,23 @@ fn parse_sound_track(trak: &[u8], file: &[u8]) -> R<Option<ParsedSoundTrack>> {
             }
         }
         b"alac" => {
-            if entry_body.len() < 32 {
+            if entry_body.len() < 28 {
                 return Err("alac sample entry is truncated".into());
             }
-            alac_cookie = entry_body[8..32].to_vec();
+            let cookie = if let Some(child) = find_child_box(entry_body, 28, b"alac") {
+                if child.len() >= 28 {
+                    child[child.len() - 24..].to_vec()
+                } else if child.len() >= 24 {
+                    child[..24].to_vec()
+                } else {
+                    return Err("alac magic cookie is truncated".into());
+                }
+            } else if entry_body.len() >= 32 {
+                entry_body[8..32].to_vec()
+            } else {
+                return Err("alac magic cookie is missing".into());
+            };
+            alac_cookie = cookie;
             channels = usize::from(alac_cookie[9]);
             sample_rate = u32::from_be_bytes([
                 alac_cookie[20],
@@ -579,8 +592,19 @@ fn read_mp4_items(tags: &mut TrackTags, ilst: &[u8]) {
             if payload.len() < 4 {
                 continue;
             }
-            let number = u16::from_be_bytes([payload[0], payload[1]]);
-            let total = u16::from_be_bytes([payload[2], payload[3]]);
+            // The standard item layout prefixes two reserved bytes and the
+            // older short layout starts directly with the number.
+            let (number, total) = if payload.len() >= 8 {
+                (
+                    u16::from_be_bytes([payload[2], payload[3]]),
+                    u16::from_be_bytes([payload[4], payload[5]]),
+                )
+            } else {
+                (
+                    u16::from_be_bytes([payload[0], payload[1]]),
+                    u16::from_be_bytes([payload[2], payload[3]]),
+                )
+            };
             if fourcc == *b"trkn" {
                 if number != 0 {
                     tags.track_number = Some(number);
@@ -728,10 +752,12 @@ fn ilst_text(fourcc: &[u8; 4], text: &str) -> Vec<u8> {
 /// One number item: the position and the total a player reads for a track or
 /// a disc number.
 fn ilst_number(fourcc: &[u8; 4], number: u16, total: u16) -> Vec<u8> {
-    let mut data_body = Vec::with_capacity(8);
+    let mut data_body = Vec::with_capacity(12);
     data_body.extend_from_slice(&0u32.to_be_bytes());
+    data_body.extend_from_slice(&0u16.to_be_bytes());
     data_body.extend_from_slice(&number.to_be_bytes());
     data_body.extend_from_slice(&total.to_be_bytes());
+    data_body.extend_from_slice(&0u16.to_be_bytes());
     box_wrap(fourcc, &full_box(b"data", 0, 0, &data_body))
 }
 
@@ -886,7 +912,7 @@ pub fn write_m4a(
     // that size between its 32-bit and 64-bit forms, so both forms are
     // computed and the one that agrees with its own offset is used.
     let moov_len_with = |stco_len: usize, udta: &Option<Vec<u8>>| -> usize {
-        mvhd.len()
+        8 + mvhd.len()
             + 8
             + tkhd.len()
             + 8
@@ -903,7 +929,8 @@ pub fn write_m4a(
             + stco_len
             + udta.as_ref().map_or(0, |u| u.len())
     };
-    let stco32_len = 16usize;
+    // stco is 8 header + 4 version/flags + 4 entry count + 4 offset bytes.
+    let stco32_len = 20usize;
     let chunk32 = ftyp.len() as u64 + moov_len_with(stco32_len, &udta) as u64 + 8;
     let stco = if chunk32 <= u64::from(u32::MAX) {
         let mut body = Vec::with_capacity(8);
@@ -911,12 +938,13 @@ pub fn write_m4a(
         body.extend_from_slice(&(chunk32 as u32).to_be_bytes());
         full_box(b"stco", 0, 0, &body)
     } else {
-        // The 64-bit form is eight bytes longer, which moves the offset
-        // again; the offset still stays above the 32-bit limit, so the two
-        // facts agree without another pass.
+        // co64 is 4 bytes longer than stco for the same single entry, so the
+        // offset is recomputed against the wider box.
+        let co64_len = 24usize;
+        let chunk64 = ftyp.len() as u64 + moov_len_with(co64_len, &udta) as u64 + 8;
         let mut body = Vec::with_capacity(12);
         body.extend_from_slice(&1u32.to_be_bytes());
-        body.extend_from_slice(&(chunk32 + 8).to_be_bytes());
+        body.extend_from_slice(&chunk64.to_be_bytes());
         full_box(b"co64", 0, 0, &body)
     };
 
@@ -1050,7 +1078,17 @@ fn encode_alac(track: &PcmTrack) -> R<EncodedTrack> {
         .flat_map(|(bytes, _)| bytes.iter().copied())
         .collect();
     let media_duration = u64::try_from(track.frames()).map_err(|_| "ALAC frame overflow")?;
-    let sample_entry = box_wrap(b"alac", &cookie);
+    let mut entry_body = Vec::with_capacity(64);
+    entry_body.extend_from_slice(&[0u8; 6]);
+    entry_body.extend_from_slice(&1u16.to_be_bytes());
+    entry_body.extend_from_slice(&[0u8; 8]);
+    entry_body.extend_from_slice(&(track.channels as u16).to_be_bytes());
+    entry_body.extend_from_slice(&24u16.to_be_bytes());
+    entry_body.extend_from_slice(&0u16.to_be_bytes());
+    entry_body.extend_from_slice(&0u16.to_be_bytes());
+    entry_body.extend_from_slice(&(track.sample_rate.min(0xFFFF) << 16).to_be_bytes());
+    entry_body.extend_from_slice(&full_box(b"alac", 0, 0, &cookie));
+    let sample_entry = box_wrap(b"alac", &entry_body);
     let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
     stsd_body.extend_from_slice(&1u32.to_be_bytes());
     stsd_body.extend_from_slice(&sample_entry);

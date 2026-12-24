@@ -397,10 +397,9 @@ fn write_ics(bw: &mut AacBitWriter, qc: &QuantizedChannel, common_window: bool, 
         }
     }
 
-    // 3. pulse / tns / gain_control flags
-    bw.write_bit(false);
-    bw.write_bit(false);
-    bw.write_bit(false);
+    bw.write_bit(false); // pulse_data_present
+    bw.write_bit(false); // tns_data_present
+    bw.write_bit(false); // gain_control_data_present
 
     // 4. spectral_data (Codebook 11)
     for sfb in 0..max_sfb {
@@ -1322,7 +1321,8 @@ fn read_ics(
         TnsData::default()
     };
 
-    if br.take(1)? != 0 {
+    let gain_control = br.take(1)? != 0;
+    if gain_control && is_short {
         return Err("AAC SSR gain control is not supported".into());
     }
 

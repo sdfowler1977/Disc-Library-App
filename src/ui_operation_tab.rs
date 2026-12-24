@@ -24,8 +24,32 @@ fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
             _ => {}
         }
     }
+    if kind == "audio_track_splitter" && key == "fields" {
+        let mut expanded = Vec::with_capacity(items.len() + AUDIO_TRACK_SPLITTER_TAG_FIELDS.len());
+        for spec in items {
+            if spec == "tags:object" {
+                expanded.extend_from_slice(&AUDIO_TRACK_SPLITTER_TAG_FIELDS);
+            } else {
+                expanded.push(spec);
+            }
+        }
+        items = expanded;
+    }
     items
 }
+const AUDIO_TRACK_SPLITTER_TAG_FIELDS: [&str; 11] = [
+    "title:text",
+    "artist:text",
+    "album_artist:text",
+    "album:text",
+    "track_number:uint",
+    "track_total:uint",
+    "disc_number:uint",
+    "disc_total:uint",
+    "year:uint",
+    "genre:text",
+    "comment:text",
+];
 const MENU_FIELDS: [&str; 5] = [
     "state:choice:selected|activated|plain", "button:uint", "millis:uint",
     "menu_title:uint", "menu_number:uint",

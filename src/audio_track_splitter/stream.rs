@@ -177,20 +177,7 @@ pub fn detect_format(bytes: &[u8]) -> Option<InputFormat> {
 
 /// True when the head of a buffer opens with a plausible MPEG frame sync.
 fn looks_like_mpeg_frame(bytes: &[u8]) -> bool {
-    let limit = bytes.len().min(4096);
-    let mut pos = 0usize;
-    while pos + 4 <= limit {
-        if bytes[pos] == 0xFF && (bytes[pos + 1] & 0xE0) == 0xE0 {
-            let version_bits = (bytes[pos + 1] >> 3) & 0x03;
-            let layer_bits = (bytes[pos + 1] >> 1) & 0x03;
-            // Version 01 and layer 11 are the reserved values.
-            if version_bits != 1 && layer_bits != 3 {
-                return true;
-            }
-        }
-        pos += 1;
-    }
-    false
+    mpeg_audio::has_mpeg_frame(bytes)
 }
 
 /// Decode already-read bytes of a recognized format.
@@ -381,10 +368,10 @@ pub fn write_wav(track: &PcmTrack) -> R<Vec<u8>> {
     fmt.extend_from_slice(&track.sample_rate.to_le_bytes());
     fmt.extend_from_slice(&byte_rate.to_le_bytes());
     fmt.extend_from_slice(&block_align.to_le_bytes());
-    fmt.extend_from_slice(&bits.to_le_bytes());
+    fmt.extend_from_slice(&u16::from(bits).to_le_bytes());
     if extensible {
         fmt.extend_from_slice(&22u16.to_le_bytes()); // cbSize
-        fmt.extend_from_slice(&bits.to_le_bytes()); // valid bits
+        fmt.extend_from_slice(&u16::from(bits).to_le_bytes()); // valid bits
         fmt.extend_from_slice(&standard_channel_mask(channels).to_le_bytes());
         // Subformat GUID: PCM or float, the RIFF canonical form.
         let guid: [u8; 16] = [
@@ -459,10 +446,10 @@ fn write_wav_sample(out: &mut Vec<u8>, sample: f32, float: bool, bits: u8) {
 /// Render one decoded track into the bytes of the requested output format.
 ///
 /// `bitrate_kbps` of zero asks the codec for its default quality. The tags
-/// are written in the container's own tag form: ID3v2.4 for MP3 and MP2,
-/// Vorbis comments for FLAC, Ogg and Opus, and the MP4 item list for M4A. A
-/// WAV or AIFF output carries no tag block, because neither container has
-/// one. Every rendered buffer passes [`verify_rendered`] before it is
+/// are written in the container's own tag form: ID3v2.4 for MP3, MP2 and the
+/// AIFF ID3 chunk, Vorbis comments for FLAC, Ogg and Opus, and the MP4 item
+/// list for M4A. A WAV output carries no tag block. Every rendered buffer
+/// passes [`verify_rendered`] before it is
 /// returned, so a file that reaches disk is a file this operation has
 /// already read back structurally.
 pub fn render_output(
@@ -523,7 +510,11 @@ pub fn render_output(
                     "AIFF output carries 24-bit PCM or 32-bit float; the source is wider".into(),
                 );
             }
-            aiff::encode_aiff(track, track.float)
+            let encoded = aiff::encode_aiff(track, track.float)?;
+            match super::tags::build_id3v2(tags) {
+                Some(tag) => aiff::append_id3_chunk(encoded, &tag),
+                None => Ok(encoded),
+            }
         }
     }?;
     verify_rendered(format, track, &bytes)?;

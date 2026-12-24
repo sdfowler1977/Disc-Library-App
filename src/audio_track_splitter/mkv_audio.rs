@@ -33,8 +33,9 @@ const ID_SEGMENT: u64 = 0x1853_8067;
 const ID_TRACKS: u64 = 0x1654_AE6B;
 const ID_TRACK_ENTRY: u64 = 0xAE;
 const ID_CLUSTER: u64 = 0x1F43_B675;
-const ID_BLOCK: u64 = 0xA0;
-const ID_BLOCK_GROUP: u64 = 0xA1;
+const ID_BLOCK: u64 = 0xA3;
+const ID_BLOCK_GROUP: u64 = 0xA0;
+const ID_BLOCK_IN_GROUP: u64 = 0xA1;
 const ID_CODEC_SETTINGS: u64 = 0xE1;
 const ID_TRACK_NUMBER: u64 = 0xD7;
 const ID_TRACK_TYPE: u64 = 0x83;
@@ -53,8 +54,8 @@ fn vint_at(bytes: &[u8], pos: usize) -> Option<(u64, usize)> {
     if first == 0 {
         return None;
     }
-    let width = ((8 - first.leading_zeros()) as usize).saturating_sub(7);
-    if width == 0 || width > 8 || pos + width > bytes.len() {
+    let width = first.leading_zeros() as usize + 1;
+    if width > 8 || pos + width > bytes.len() {
         return None;
     }
     let mut value = 0u64;
@@ -127,10 +128,15 @@ fn walk(bytes: &[u8], base: usize, limit: usize) -> Vec<Elem> {
 
 /// The unsigned integer one element body carries.
 fn element_uint(bytes: &[u8], body: (usize, usize)) -> Option<u64> {
-    let (raw, _width) = vint_at(bytes, body.0)?;
-    let width = ((8 - raw.leading_zeros()) as usize).saturating_sub(7);
-    let _ = width;
-    Some(vint_value(raw, bytes[body.0].leading_ones() as usize))
+    let span = bytes.get(body.0..body.1)?;
+    if span.is_empty() || span.len() > 8 {
+        return None;
+    }
+    let mut value = 0u64;
+    for &byte in span {
+        value = (value << 8) | u64::from(byte);
+    }
+    Some(value)
 }
 
 /// The sample rate one element body carries, as a 32 or 64-bit float.
@@ -207,7 +213,7 @@ pub fn read_mkv_audio(bytes: &[u8]) -> R<MkvAudio> {
                 ID_BLOCK => collect_block(bytes, &block, audio.number, &mut packets),
                 ID_BLOCK_GROUP => {
                     let inner = walk(bytes, block.body.0, block.body.1);
-                    for child in inner.into_iter().filter(|e| e.id == ID_BLOCK) {
+                    for child in inner.into_iter().filter(|e| e.id == ID_BLOCK_IN_GROUP) {
                         collect_block(bytes, &child, audio.number, &mut packets);
                     }
                 }
@@ -331,70 +337,167 @@ fn collect_block(bytes: &[u8], block: &Elem, track_number: u64, packets: &mut Ve
     if vint_value(raw_number, width) != track_number {
         return;
     }
-    let Some((_, width)) = vint_at(payload, pos) else {
-        return;
-    };
-    pos += width;
+    // The relative block timecode is a fixed two-byte big-endian integer.
+    pos += 2;
     let Some(&flags) = payload.get(pos) else {
         return;
     };
     pos += 1;
-    match flags & 0x01 {
-        0 => packets.push(payload[pos..].to_vec()),
+    let lacing = (flags >> 1) & 0x03;
+    if lacing == 0 {
+        packets.push(payload[pos..].to_vec());
+        return;
+    }
+    let Some(&count_byte) = payload.get(pos) else {
+        return;
+    };
+    pos += 1;
+    let frames = usize::from(count_byte) + 1;
+    match lacing {
         1 => {
-            // Xiph lacing: every byte is the size of the next run, and a
-            // byte below 255 ends the packet list.
+            // Xiph lacing: one length list up front, then the joined frames.
+            let mut sizes = Vec::with_capacity(frames.saturating_sub(1));
+            for _ in 0..frames - 1 {
+                let mut size = 0usize;
+                loop {
+                    let Some(&run) = payload.get(pos) else {
+                        return;
+                    };
+                    pos += 1;
+                    size = size.saturating_add(usize::from(run));
+                    if run < 255 {
+                        break;
+                    }
+                }
+                sizes.push(size);
+            }
             let mut start = pos;
-            loop {
-                let Some(&run) = payload.get(pos) else {
-                    break;
+            for size in sizes {
+                let Some(end) = start.checked_add(size) else {
+                    return;
                 };
-                pos += 1;
-                let end = pos + usize::from(run);
                 if end > payload.len() {
-                    packets.push(payload[start..].to_vec());
                     return;
                 }
                 packets.push(payload[start..end].to_vec());
                 start = end;
-                if run < 255 {
-                    break;
-                }
             }
-            if start < payload.len() {
+            if start <= payload.len() {
                 packets.push(payload[start..].to_vec());
             }
         }
-        _ => {
-            // Fixed-size lacing: one size byte precedes every frame.
-            while pos < payload.len() {
-                let run = usize::from(payload[pos]);
-                pos += 1;
-                let end = pos + run;
-                if end > payload.len() {
-                    break;
-                }
-                packets.push(payload[pos..end].to_vec());
-                pos = end;
+        2 => {
+            // Fixed-size lacing splits the remaining bytes evenly.
+            let remaining = payload.len().saturating_sub(pos);
+            if frames == 0 || remaining % frames != 0 {
+                return;
+            }
+            let size = remaining / frames;
+            let mut start = pos;
+            for _ in 0..frames {
+                packets.push(payload[start..start + size].to_vec());
+                start += size;
             }
         }
+        3 => {
+            // EBML lacing: an unsigned first size, then signed deltas.
+            let Some((raw, width)) = vint_at(payload, pos) else {
+                return;
+            };
+            pos += width;
+            let mut sizes = Vec::with_capacity(frames);
+            let mut previous = vint_value(raw, width) as i64;
+            if previous < 0 {
+                return;
+            }
+            sizes.push(previous as usize);
+            for _ in 1..frames - 1 {
+                let Some((raw, width)) = vint_at(payload, pos) else {
+                    return;
+                };
+                pos += width;
+                let range_bits = 7 * width;
+                let bias = (1i64 << (range_bits - 1)) - 1;
+                let delta = vint_value(raw, width) as i64 - bias;
+                previous += delta;
+                if previous < 0 {
+                    return;
+                }
+                sizes.push(previous as usize);
+            }
+            let mut start = pos;
+            for size in sizes {
+                let Some(end) = start.checked_add(size) else {
+                    return;
+                };
+                if end > payload.len() {
+                    return;
+                }
+                packets.push(payload[start..end].to_vec());
+                start = end;
+            }
+            if start <= payload.len() {
+                packets.push(payload[start..].to_vec());
+            }
+        }
+        _ => {}
     }
+}
+
+/// Split Xiph-laced CodecPrivate bytes into their packets.
+fn xiph_lace_packets(data: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut pos = 0usize;
+    let count = usize::from(*data.get(pos)?) + 1;
+    pos += 1;
+    let mut sizes = Vec::with_capacity(count.saturating_sub(1));
+    for _ in 0..count - 1 {
+        let mut size = 0usize;
+        loop {
+            let &run = data.get(pos)?;
+            pos += 1;
+            size = size.checked_add(usize::from(run))?;
+            if run < 255 {
+                break;
+            }
+        }
+        sizes.push(size);
+    }
+    let mut out = Vec::with_capacity(count);
+    for size in sizes {
+        let end = pos.checked_add(size)?;
+        out.push(data.get(pos..end)?);
+        pos = end;
+    }
+    out.push(data.get(pos..)?);
+    Some(out)
 }
 
 /// Decode the collected packets of one Matroska audio track.
 fn decode_track(audio: &MkvTrackInfo, packets: &[Vec<u8>]) -> R<PcmTrack> {
     let mut track = match audio.codec.as_str() {
         "A_VORBIS" => {
-            if packets.len() < 4 {
-                return Err("Matroska Vorbis track carries no audio packets".into());
-            }
-            let mut track = ogg::decode_vorbis_packets(
-                &packets[0],
-                &packets[1],
-                &packets[2],
-                &packets[3..],
-                None,
-            )?;
+            let mut track = if let Some(headers) = xiph_lace_packets(&audio.codec_private)
+                .filter(|headers| headers.len() >= 3)
+            {
+                ogg::decode_vorbis_packets(
+                    headers[0],
+                    headers[1],
+                    headers[2],
+                    packets,
+                    None,
+                )?
+            } else {
+                if packets.len() < 4 {
+                    return Err("Matroska Vorbis track carries no audio packets".into());
+                }
+                ogg::decode_vorbis_packets(
+                    &packets[0],
+                    &packets[1],
+                    &packets[2],
+                    &packets[3..],
+                    None,
+                )?
+            };
             track.bit_depth = 16;
             Ok(track)
         }
@@ -402,7 +505,11 @@ fn decode_track(audio: &MkvTrackInfo, packets: &[Vec<u8>]) -> R<PcmTrack> {
             if packets.is_empty() {
                 return Err("Matroska Opus track carries no packets".into());
             }
-            opus::decode_opus_packets(&packets[0], &packets[1..], None)
+            if audio.codec_private.starts_with(b"OpusHead") {
+                opus::decode_opus_packets(&audio.codec_private, packets, None)
+            } else {
+                opus::decode_opus_packets(&packets[0], &packets[1..], None)
+            }
         }
         "A_FLAC" => {
             if audio.codec_private.is_empty() {

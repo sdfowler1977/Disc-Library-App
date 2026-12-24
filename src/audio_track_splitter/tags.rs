@@ -184,16 +184,14 @@ fn push_text_frame(out: &mut Vec<u8>, id: &[u8; 4], text: Option<&str>) {
         return;
     };
     let mut payload = Vec::with_capacity(1 + text.len());
-    payload.push(0x01);
+    payload.push(0x03);
     payload.extend_from_slice(text.as_bytes());
     push_frame(out, id, &payload);
 }
 
-/// Prepend an ID3v2.4 tag to the MPEG frames of one MP3 output.
-///
-/// When the record carries no tag the frames are returned untouched, so a
-/// tags-off split is byte-identical to the untagged encode.
-pub fn prepend_id3v2(mpeg: Vec<u8>, tags: &TrackTags) -> Vec<u8> {
+/// Build an ID3v2.4 tag block carrying the record's fields, or `None` when
+/// every field is unset.
+pub fn build_id3v2(tags: &TrackTags) -> Option<Vec<u8>> {
     let mut frames: Vec<u8> = Vec::new();
     push_text_frame(&mut frames, b"TIT2", tags.title.as_deref());
     push_text_frame(&mut frames, b"TPE1", tags.artist.as_deref());
@@ -221,23 +219,36 @@ pub fn prepend_id3v2(mpeg: Vec<u8>, tags: &TrackTags) -> Vec<u8> {
     push_text_frame(&mut frames, b"TCON", tags.genre.as_deref());
     if let Some(comment) = tags.comment.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         let mut payload = Vec::with_capacity(5 + comment.len());
-        payload.push(0x01);
+        payload.push(0x03);
         payload.extend_from_slice(b"eng");
         payload.push(0x00);
         payload.extend_from_slice(comment.as_bytes());
         push_frame(&mut frames, b"COMM", &payload);
     }
     if frames.is_empty() {
-        return mpeg;
+        return None;
     }
     let (body, unsynchronised) = unsynchronise_encode(&frames);
-    let mut out = Vec::with_capacity(10 + body.len() + mpeg.len());
+    let mut out = Vec::with_capacity(10 + body.len());
     out.extend_from_slice(b"ID3");
     out.push(0x04);
     out.push(0x00);
     out.push(if unsynchronised { 0x80 } else { 0x00 });
     out.extend_from_slice(&synchsafe(body.len() as u32));
     out.extend_from_slice(&body);
+    Some(out)
+}
+
+/// Prepend an ID3v2.4 tag to the MPEG frames of one MP3 output.
+///
+/// When the record carries no tag the frames are returned untouched, so a
+/// tags-off split is byte-identical to the untagged encode.
+pub fn prepend_id3v2(mpeg: Vec<u8>, tags: &TrackTags) -> Vec<u8> {
+    let Some(tag) = build_id3v2(tags) else {
+        return mpeg;
+    };
+    let mut out = Vec::with_capacity(tag.len() + mpeg.len());
+    out.extend_from_slice(&tag);
     out.extend_from_slice(&mpeg);
     out
 }
@@ -265,14 +276,20 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
     }
     let mut body = &bytes[10..10 + size];
     if flags & 0x40 != 0 {
-        // An extended header follows the tag header; skip past it.
+        // An extended header follows the tag header; its declared size
+        // includes its own size field from v2.4 on and excludes it in v2.3.
         if major == 2 {
             body = &body.get(4..)?;
-        } else {
-            let ext = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+        } else if major == 4 {
+            let ext = read_synchsafe(body.get(0..4)?) as usize;
             if ext >= 4 {
                 body = body.get(ext..)?;
             }
+        } else {
+            let ext = u32::from_be_bytes([
+                body[0], body[1], body[2], body[3],
+            ]) as usize;
+            body = body.get(4 + ext..)?;
         }
     }
     let unsynchronised;
@@ -345,24 +362,71 @@ fn decode_text_frame(id: &str, payload: &[u8]) -> Option<String> {
     }
     let encoding = payload[0];
     let mut body = &payload[1..];
-    if id == "COMM" && body.len() >= 4 {
+    let decoded = if id == "COMM" && body.len() >= 4 {
         body = &body[3..];
-        let wide = encoding == 0x02 || encoding == 0x03;
+        let wide = encoding == 0x01 || encoding == 0x02;
         if wide {
-            if body.len() >= 2 && body[0] == 0 && body[1] == 0 {
+            let mut little_endian = encoding == 0x01;
+            if body.len() >= 2
+                && ((body[0] == 0xff && body[1] == 0xfe)
+                    || (body[0] == 0xfe && body[1] == 0xff))
+            {
+                little_endian = body[0] == 0xff;
                 body = &body[2..];
             }
-        } else if body.first() == Some(&0) {
-            body = &body[1..];
+            let mut end = 0usize;
+            while end + 2 <= body.len() {
+                if body[end] == 0 && body[end + 1] == 0 {
+                    break;
+                }
+                end += 2;
+            }
+            if end + 2 <= body.len() {
+                body = &body[end + 2..];
+            } else {
+                return None;
+            }
+            decode_utf16(body, little_endian)
+        } else {
+            if let Some(end) = body.iter().position(|&byte| byte == 0) {
+                body = &body[end + 1..];
+            } else {
+                return None;
+            }
+            decode_encoding(encoding, body)?
         }
-    }
-    let decoded = decode_encoding(encoding, body)?;
+    } else {
+        decode_encoding(encoding, body)?
+    };
     let first = decoded.split('\0').next().unwrap_or("").trim();
     if first.is_empty() {
         None
     } else {
         Some(first.to_owned())
     }
+}
+
+/// Decode UTF-16 units with an optional byte-order mark overriding the
+/// declared byte order.
+fn decode_utf16(bytes: &[u8], default_little_endian: bool) -> String {
+    let (body, little_endian) = if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe {
+        (&bytes[2..], true)
+    } else if bytes.len() >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff {
+        (&bytes[2..], false)
+    } else {
+        (bytes, default_little_endian)
+    };
+    let units: Vec<u16> = body
+        .chunks_exact(2)
+        .map(|pair| {
+            if little_endian {
+                u16::from_le_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_be_bytes([pair[0], pair[1]])
+            }
+        })
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// Decode bytes under one of the four text encodings ID3 defines.
@@ -375,29 +439,9 @@ fn decode_encoding(encoding: u8, bytes: &[u8]) -> Option<String> {
             }
             Some(out)
         }
-        0x01 => Some(String::from_utf8_lossy(bytes).into_owned()),
-        0x02 | 0x03 => {
-            let little_endian = encoding == 0x03;
-            let body = if bytes.len() >= 2
-                && ((bytes[0] == 0xff && bytes[1] == 0xfe)
-                    || (bytes[0] == 0xfe && bytes[1] == 0xff))
-            {
-                &bytes[2..]
-            } else {
-                bytes
-            };
-            let units: Vec<u16> = body
-                .chunks_exact(2)
-                .map(|pair| {
-                    if little_endian {
-                        u16::from_le_bytes([pair[0], pair[1]])
-                    } else {
-                        u16::from_be_bytes([pair[0], pair[1]])
-                    }
-                })
-                .collect();
-            Some(String::from_utf16_lossy(&units))
-        }
+        0x01 => Some(decode_utf16(bytes, false)),
+        0x02 => Some(decode_utf16(bytes, false)),
+        0x03 => Some(String::from_utf8_lossy(bytes).into_owned()),
         _ => None,
     }
 }
@@ -417,6 +461,7 @@ fn apply_text_field(tags: &mut TrackTags, key: &str, value: &str) {
         "TPOS" => apply_position(tags, false, value),
         "TDRC" | "TYER" => tags.year = extract_year(value),
         "TCON" => tags.genre = Some(value.to_owned()),
+        "COMM" => tags.comment = Some(value.to_owned()),
         _ => {}
     }
 }
@@ -618,8 +663,39 @@ pub fn read_input_tags(format: super::stream::InputFormat, bytes: &[u8]) -> Trac
         super::stream::InputFormat::Mp4 => {
             super::mp4_audio::read_mp4_tags(bytes).unwrap_or_default()
         }
+        super::stream::InputFormat::Aiff => parse_aiff_tags(bytes).unwrap_or_default(),
         _ => TrackTags::default(),
     }
+}
+
+/// Read the ID3 chunk an AIFF/AIFC container carries, if one is there.
+pub fn parse_aiff_tags(bytes: &[u8]) -> Option<TrackTags> {
+    if bytes.len() < 12 || &bytes[0..4] != b"FORM" {
+        return None;
+    }
+    let form_size =
+        u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let limit = 8usize.saturating_add(form_size).min(bytes.len());
+    let mut pos = 12usize;
+    while pos + 8 <= limit {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_be_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        let end = pos.checked_add(size)?;
+        if end > bytes.len() {
+            break;
+        }
+        if id == b"ID3 " {
+            return parse_id3v2(&bytes[pos..end]);
+        }
+        pos = end + (size & 1);
+    }
+    None
 }
 
 /// Report the tag form of an output format, for the status surface.
@@ -630,9 +706,8 @@ pub fn tag_form(format: super::stream::OutputFormat) -> &'static str {
         | super::stream::OutputFormat::Ogg
         | super::stream::OutputFormat::Opus => "Vorbis comment",
         super::stream::OutputFormat::M4a | super::stream::OutputFormat::Alac => "MP4 item list",
-        super::stream::OutputFormat::Wav | super::stream::OutputFormat::Aiff => {
-            "none (container has no tag block)"
-        }
+        super::stream::OutputFormat::Aiff => "ID3 chunk",
+        super::stream::OutputFormat::Wav => "none (container has no tag block)",
         super::stream::OutputFormat::Source => "the source container's own tag form",
     }
 }

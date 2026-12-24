@@ -30,7 +30,7 @@ pub mod tags;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use audio_codecs::PcmTrack;
 use stream::{
@@ -217,8 +217,31 @@ pub fn operation(input: &Value) -> R<Value> {
 /// or a field of the wrong kind, is refused here before it can redirect a
 /// later run.
 pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
-    let _request: SplitRequest = serde_json::from_value(Value::Object(values.clone()))
+    let request: SplitRequest = serde_json::from_value(Value::Object(values.clone()))
         .map_err(|e| format!("audio_track_splitter: {e}"))?;
+    policy_from(&request)?;
+    if let Some(action) = request.action.as_deref() {
+        if !matches!(action, "analyze" | "split" | "tag" | "status") {
+            return Err(format!(
+                "audio_track_splitter: unknown action {action:?}; expected analyze, split, tag or status"
+            ));
+        }
+    }
+    if let Some(format) = request.output_format.as_deref() {
+        OutputFormat::from_option(format).map_err(|e| format!("audio_track_splitter: {e}"))?;
+    }
+    if let Some(template) = request.name_template.as_deref() {
+        render_name(template, 1, "title", "artist", "album")?;
+    }
+    if let Some(input) = request.input.as_deref() {
+        reject_parent_dir(Path::new(input))?;
+    }
+    if let Some(dir) = request.output_dir.as_deref() {
+        reject_parent_dir(Path::new(dir))?;
+    }
+    if let Some(output) = request.output.as_deref() {
+        reject_parent_dir(Path::new(output))?;
+    }
     Ok(())
 }
 
@@ -285,6 +308,7 @@ struct Loaded {
 /// truncated or corrupt part way through, and a file whose audio decodes to
 /// nothing are all refused here, before any output exists.
 fn load(path: &str) -> R<Loaded> {
+    reject_parent_dir(Path::new(path))?;
     let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {path}: {e}"))?;
     let format = detect_format(&bytes).ok_or_else(|| {
         format!("{path}: the file carries no audio signature this operation reads")
@@ -646,6 +670,122 @@ fn sanitize_name(name: &str) -> String {
     }
 }
 
+/// Refuse any path carrying a parent-directory component before it can
+/// escape the directory the caller asked for.
+fn reject_parent_dir(path: &Path) -> R<()> {
+    if path
+        .components()
+        .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(format!(
+            "audio_track_splitter: refusing the path {} because it contains '..'",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve one path to an absolute form without requiring the leaf to exist.
+fn resolved_path(path: &Path) -> R<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Cannot resolve the current directory: {e}"))?
+            .join(path)
+    };
+    let mut cleaned = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    let mut existing = cleaned.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for name in tail.iter().rev() {
+        resolved.push(name);
+    }
+    Ok(resolved)
+}
+
+/// Whether two paths resolve to the same file.
+fn resolves_to_same_file(first: &Path, second: &Path) -> bool {
+    match (resolved_path(first), resolved_path(second)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Refuse a destination that is a symlink, an existing file the caller did
+/// not ask to update in place, or the source file itself.
+fn ensure_writable_output(target: &Path, source: &Path, in_place: bool) -> R<()> {
+    reject_parent_dir(target)?;
+    match std::fs::symlink_metadata(target) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "audio_track_splitter: refusing to write through the symlink {}",
+                    target.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Cannot inspect {}: {error}", target.display())),
+    }
+    if !in_place && resolves_to_same_file(target, source) {
+        return Err(format!(
+            "audio_track_splitter: refusing to overwrite the source file {}",
+            source.display()
+        ));
+    }
+    if !in_place && std::fs::symlink_metadata(target).is_ok() {
+        return Err(format!(
+            "audio_track_splitter: refusing to overwrite the existing file {}",
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse an output directory that is a symlink or not a directory.
+fn ensure_output_dir(dir: &Path) -> R<()> {
+    reject_parent_dir(dir)?;
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "audio_track_splitter: refusing to write into the symlink {}",
+                    dir.display()
+                ));
+            }
+            if !metadata.is_dir() {
+                return Err(format!(
+                    "Cannot create {}: the path is not a directory",
+                    dir.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Cannot inspect {}: {error}", dir.display())),
+    }
+    Ok(())
+}
+
 /// Report the tracks of one input without writing any audio.
 fn analyze(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
     let path = request
@@ -732,6 +872,7 @@ fn split(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from(".")),
     };
+    ensure_output_dir(&out_dir)?;
 
     // Render every track before a single file is written, so a failure part
     // way through leaves no partial set behind.
@@ -782,6 +923,19 @@ fn split(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
         ));
     }
 
+    let source_path = Path::new(&loaded.path);
+    for (file_path, _, _) in &rendered {
+        ensure_writable_output(file_path, source_path, false)?;
+    }
+    let sheet_path = if request.track_sheet.unwrap_or(false) {
+        Some(out_dir.join(format!("{}.tracks.json", file_stem(&loaded.path))))
+    } else {
+        None
+    };
+    if let Some(sheet_path) = &sheet_path {
+        ensure_writable_output(sheet_path, source_path, false)?;
+    }
+
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
     for (file_path, bytes, _) in &rendered {
@@ -791,7 +945,7 @@ fn split(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
 
     // The optional track sheet names every file beside the boundaries it
     // was cut at, so a consumer can line the set up without re-analyzing.
-    let track_sheet = if request.track_sheet.unwrap_or(false) {
+    let track_sheet = if let Some(sheet_path) = sheet_path {
         let sheet = json!({
             "input": loaded.path,
             "format": out_format.name(),
@@ -799,7 +953,6 @@ fn split(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
             "channels": channels,
             "tracks": rendered.iter().map(|(_, _, receipt)| receipt.clone()).collect::<Vec<_>>(),
         });
-        let sheet_path = out_dir.join(format!("{}.tracks.json", file_stem(&loaded.path)));
         std::fs::write(
             &sheet_path,
             serde_json::to_vec_pretty(&sheet).map_err(|e| e.to_string())?,
@@ -839,10 +992,12 @@ fn strip_id3v2(bytes: &[u8]) -> R<Vec<u8>> {
 /// Write the tagged bytes to the request's output path or back over the
 /// input.
 fn write_target(input: &str, output: Option<&str>, bytes: &[u8]) -> R<String> {
-    let target = match output {
-        Some(path) if !path.trim().is_empty() => PathBuf::from(path),
-        _ => PathBuf::from(input),
+    let (target, in_place) = match output {
+        Some(path) if !path.trim().is_empty() => (PathBuf::from(path), false),
+        _ => (PathBuf::from(input), true),
     };
+    reject_parent_dir(&target)?;
+    ensure_writable_output(&target, Path::new(input), in_place)?;
     if let Some(parent) = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -862,7 +1017,8 @@ fn input_tag_form(format: InputFormat) -> &'static str {
         InputFormat::Flac => tag_form(OutputFormat::Flac),
         InputFormat::Ogg => tag_form(OutputFormat::Ogg),
         InputFormat::Mp4 => tag_form(OutputFormat::M4a),
-        InputFormat::Wav | InputFormat::Aiff | InputFormat::Mkv => tag_form(OutputFormat::Wav),
+        InputFormat::Aiff => tag_form(OutputFormat::Aiff),
+        InputFormat::Wav | InputFormat::Mkv => tag_form(OutputFormat::Wav),
     }
 }
 
@@ -879,6 +1035,10 @@ fn tag(request: &SplitRequest) -> R<Value> {
         .input
         .as_deref()
         .ok_or("audio_track_splitter: the tag action needs an input file")?;
+    reject_parent_dir(Path::new(path))?;
+    if let Some(output) = request.output.as_deref() {
+        reject_parent_dir(Path::new(output))?;
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {path}: {e}"))?;
     let format = detect_format(&bytes).ok_or_else(|| {
         format!("{path}: the file carries no audio signature this operation reads")
@@ -895,7 +1055,8 @@ fn tag(request: &SplitRequest) -> R<Value> {
         InputFormat::Flac => Some(audio_codecs::AudioFormat::Flac),
         InputFormat::Ogg => Some(audio_codecs::AudioFormat::Ogg),
         InputFormat::Mp4 => Some(audio_codecs::AudioFormat::M4a),
-        InputFormat::Wav | InputFormat::Aiff | InputFormat::Mkv => None,
+        InputFormat::Aiff => Some(audio_codecs::AudioFormat::Aiff),
+        InputFormat::Wav | InputFormat::Mkv => None,
     };
     if let (Some(output), Some(container)) = (&request.output, container) {
         let target = Path::new(output);
@@ -907,15 +1068,17 @@ fn tag(request: &SplitRequest) -> R<Value> {
 
     let mut tags = TrackTags::default();
     if write_tags {
-        tags = read_input_tags(format, &bytes);
         if let Some(explicit) = &request.tags {
-            tags.overlay(explicit);
+            tags = explicit.clone();
         }
+        let existing = read_input_tags(format, &bytes);
+        tags.overlay(&existing);
     }
 
     let written = match format {
         InputFormat::Mp3 => {
             let frames = strip_id3v2(&bytes)?;
+            audio_codecs::mpeg_audio::verify_mpeg_audio(&frames, 3)?;
             let out = tags::prepend_id3v2(frames, &tags);
             write_target(path, request.output.as_deref(), &out)?
         }
@@ -956,7 +1119,16 @@ fn tag(request: &SplitRequest) -> R<Value> {
             let out = mp4_audio::write_m4a(&track, &tags, codec, 0)?;
             write_target(path, request.output.as_deref(), &out)?
         }
-        InputFormat::Wav | InputFormat::Aiff | InputFormat::Mkv => {
+        InputFormat::Aiff => {
+            let track = audio_codecs::aiff::decode_aiff(&bytes)?;
+            let out = audio_codecs::aiff::encode_aiff(&track, track.float)?;
+            let out = match tags::build_id3v2(&tags) {
+                Some(tag) => audio_codecs::aiff::append_id3_chunk(out, &tag)?,
+                None => out,
+            };
+            write_target(path, request.output.as_deref(), &out)?
+        }
+        InputFormat::Wav | InputFormat::Mkv => {
             return Ok(json!({
                 "action": "tag",
                 "input": path,

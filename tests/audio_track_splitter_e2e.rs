@@ -1035,6 +1035,34 @@ fn served_rpc_runs_the_operation() {
         json!(["analyze", "split", "tag", "status"])
     );
     assert_eq!(schema["properties"]["input"]["type"], json!("string"));
+    assert_eq!(schema["properties"]["tags"]["type"], json!("object"));
+    assert_eq!(schema["properties"]["tags"]["additionalProperties"], json!(false));
+    assert_eq!(
+        schema["properties"]["tags"]["properties"]["title"]["type"],
+        json!("string")
+    );
+    assert_eq!(
+        schema["properties"]["tags"]["properties"]["track_number"]["type"],
+        json!("integer")
+    );
+    for flat in [
+        "title",
+        "artist",
+        "album_artist",
+        "album",
+        "track_number",
+        "track_total",
+        "disc_number",
+        "disc_total",
+        "year",
+        "genre",
+        "comment",
+    ] {
+        assert!(
+            schema["properties"].get(flat).is_none(),
+            "tag fields are nested under tags, not exposed flat: {flat}"
+        );
+    }
 
     // The direct form: action and input as sibling fields.
     let direct = server.call(
