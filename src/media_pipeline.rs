@@ -247,32 +247,51 @@ impl<'a> PictureState<'a> {
 /// after it is known.
 struct Pictures {
     deinterlacer: Option<deinterlace::Deinterlacer>,
+    pending_fields: Option<u8>,
 }
 
 impl Pictures {
     fn new(parity: Option<deinterlace::Parity>) -> Self {
         Self {
             deinterlacer: parity.map(deinterlace::Deinterlacer::new),
+            pending_fields: None,
         }
     }
 
     /// Give the pictures a decoded picture and take back the picture that is
-    /// ready to be encoded.
-    fn push(&mut self, picture: mpeg2::DecodedFrame) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize)> {
+    /// ready to be encoded, paired with its MPEG-2 field duration (`2` or `3`).
+    fn push(
+        &mut self,
+        picture: mpeg2::DecodedFrame,
+    ) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize, u8)> {
         let width = picture.width;
         let height = picture.height;
+        let fields = if picture.repeat_first_field { 3u8 } else { 2u8 };
         match &mut self.deinterlacer {
-            Some(deinterlacer) => deinterlacer
-                .push(
-                    picture.y,
-                    picture.cb,
-                    picture.cr,
-                    width,
-                    height,
-                    picture.top_field_first,
-                )
-                .map(|out| (out.y, out.cb, out.cr, out.width, out.height)),
-            None => Some((picture.y, picture.cb, picture.cr, width, height)),
+            Some(deinterlacer) => {
+                let prev_fields = self.pending_fields.replace(fields);
+                deinterlacer
+                    .push_adaptive(
+                        picture.y,
+                        picture.cb,
+                        picture.cr,
+                        width,
+                        height,
+                        picture.top_field_first,
+                        picture.progressive_frame,
+                    )
+                    .map(|out| {
+                        (
+                            out.y,
+                            out.cb,
+                            out.cr,
+                            out.width,
+                            out.height,
+                            prev_fields.unwrap_or(fields),
+                        )
+                    })
+            }
+            None => Some((picture.y, picture.cb, picture.cr, width, height, fields)),
         }
     }
 
@@ -281,12 +300,62 @@ impl Pictures {
     /// The held picture has no picture after it, so the deinterlacer rebuilds it
     /// against itself and returns it with both fields intact. Without this the
     /// final picture of every interlaced source would be dropped.
-    fn flush(&mut self) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize)> {
+    fn flush(&mut self) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize, u8)> {
+        let held_fields = self.pending_fields.take().unwrap_or(2);
         self.deinterlacer
             .as_mut()
             .and_then(|deinterlacer| deinterlacer.flush())
-            .map(|out| (out.y, out.cb, out.cr, out.width, out.height))
+            .map(|out| (out.y, out.cb, out.cr, out.width, out.height, held_fields))
     }
+}
+
+/// Build judder-free `120,000 Hz` per-picture durations from MPEG-2 field counts
+/// (`2` or `3` fields per picture at `60000/1001` fields/sec).
+///
+/// `120,000` is the exact LCM of `24000`, `30000`, and `60000`:
+/// - `29.97` frames (`2` fields) become exact `4004` ticks.
+/// - `23.976` soft-telecine frames (`2,3,2,3` fields) average to exact `5005` ticks.
+/// - Total sum equals `sum(fields) * 2002` with zero cumulative A/V drift.
+fn build_mixed_ntsc_durations_120k(fields: &[u8]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(fields.len());
+    for chunk in fields.chunks(12) {
+        let n = chunk.len() as u64;
+        let total_ticks: u64 = chunk.iter().map(|&f| u64::from(f.clamp(2, 3)) * 2002).sum();
+        let base = (total_ticks / n) as u32;
+        let rem = (total_ticks % n) as usize;
+        for idx in 0..chunk.len() {
+            out.push(if idx < rem { base + 1 } else { base });
+        }
+    }
+    out
+}
+
+/// Apply exact `120,000 Hz` variable `stts` durations when an NTSC MPEG-2
+/// program stream mixes `23.976p` soft-telecine and `29.97i/p` sections so
+/// playback matches the true DVD field clock and AC-3 soundtrack with zero drift.
+fn apply_mixed_ntsc_field_clock(
+    writer: &mut Mp4Writer,
+    rate_num: u32,
+    rate_den: u32,
+    frame_fields: &[u8],
+) -> R<bool> {
+    if rate_den != 1001 || !(rate_num == 24_000 || rate_num == 30_000) || frame_fields.is_empty() {
+        return Ok(false);
+    }
+    let total_fields: u64 = frame_fields
+        .iter()
+        .map(|&f| u64::from(f.clamp(2, 3)))
+        .sum();
+    let field_ms = (total_fields * 1001 + 30) / 60;
+    let cfr_ms = (frame_fields.len() as u64 * 1001 * 1000) / u64::from(rate_num);
+    if field_ms.abs_diff(cfr_ms) <= 1500 {
+        return Ok(false);
+    }
+    let durations = build_mixed_ntsc_durations_120k(frame_fields);
+    let nominal_delta = if rate_num == 30_000 { 4004 } else { 5005 };
+    writer.set_picture_rate(120_000, nominal_delta)?;
+    writer.set_video_durations(&durations)?;
+    Ok(true)
 }
 
 /// Clean up a decoded picture and bring it to the output size.
@@ -1106,6 +1175,7 @@ fn encode_program_stream(
             cr: Vec<u8>,
             width: usize,
             height: usize,
+            fields: u8,
             bytes: u64,
         },
         Audio {
@@ -1210,9 +1280,9 @@ fn encode_program_stream(
                                 }
                                 decoded_any = true;
                                 for picture in decoded {
-                                    if let Some((y, cb, cr, width, height)) = pictures.push(picture) {
+                                    if let Some((y, cb, cr, width, height, fields)) = pictures.push(picture) {
                                         if source_tx
-                                            .send(StreamItem::Video { y, cb, cr, width, height, bytes })
+                                            .send(StreamItem::Video { y, cb, cr, width, height, fields, bytes })
                                             .is_err()
                                         {
                                             return Ok(());
@@ -1237,9 +1307,9 @@ fn encode_program_stream(
                     }
                     decoded_any = true;
                     for picture in decoded {
-                        if let Some((y, cb, cr, width, height)) = pictures.push(picture) {
+                        if let Some((y, cb, cr, width, height, fields)) = pictures.push(picture) {
                             if source_tx
-                                .send(StreamItem::Video { y, cb, cr, width, height, bytes: last_bytes })
+                                .send(StreamItem::Video { y, cb, cr, width, height, fields, bytes: last_bytes })
                                 .is_err()
                             {
                                 return Ok(());
@@ -1247,9 +1317,9 @@ fn encode_program_stream(
                         }
                     }
                 }
-                if let Some((y, cb, cr, width, height)) = pictures.flush() {
+                if let Some((y, cb, cr, width, height, fields)) = pictures.flush() {
                     if source_tx
-                        .send(StreamItem::Video { y, cb, cr, width, height, bytes: last_bytes })
+                        .send(StreamItem::Video { y, cb, cr, width, height, fields, bytes: last_bytes })
                         .is_err()
                     {
                         return Ok(());
@@ -1271,6 +1341,7 @@ fn encode_program_stream(
     };
     let mut frame_index = 0u64;
     let mut pictures_written = 0u64;
+    let mut frame_fields: Vec<u8> = Vec::new();
 
     if let Some(pool) = neural_pool {
         // Heterogeneous 3-stage ordered pipeline (supporting both every-frame
@@ -1694,8 +1765,10 @@ fn encode_program_stream(
                         cr,
                         width: source_width,
                         height: source_height,
+                        fields,
                         bytes,
                     } => {
+                        frame_fields.push(fields);
                         let cleaned = cleanup::clean(
                             &effective_cleanup,
                             &luma,
@@ -2016,8 +2089,10 @@ fn encode_program_stream(
                         cr,
                         width: source_width,
                         height: source_height,
+                        fields,
                         bytes,
                     } => {
+                        frame_fields.push(fields);
                         match prepare(
                             &luma,
                             &cb,
@@ -2097,8 +2172,10 @@ fn encode_program_stream(
                     cr,
                     width: source_width,
                     height: source_height,
+                    fields,
                     bytes,
                 } => {
+                    frame_fields.push(fields);
                     let (y, u, v) = prepare(
                         &luma,
                         &cb,
@@ -2265,6 +2342,7 @@ fn encode_program_stream(
     if pictures_written == 0 {
         return Err("No pictures could be decoded from the source".into());
     }
+    let _ = apply_mixed_ntsc_field_clock(&mut writer, rate_num, rate_den, &frame_fields)?;
     writer.finish()?;
     request.progress(1.0)?;
     let audio_label = if audio_info.has_ac3 {
@@ -2323,6 +2401,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     let mut pictures = Pictures::new(request.deinterlace);
     let mut frame_index = 0u64;
     let mut pictures_written = 0u64;
+    let mut frame_fields: Vec<u8> = Vec::new();
     let mut file = std::fs::File::open(request.source).map_err(|e| format!("Cannot open the source: {e}"))?;
     let mut buffer = vec![0u8; 4 << 20];
     let total = file
@@ -2342,7 +2421,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     // after every read and once more after the stream is closed, so the tail
     // of the source is delivered with the rest of it.
     let mut drain = |reader: &mut Mpeg2Reader, end: bool| -> R<()> {
-        let mut ready: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize)> = Vec::new();
+        let mut ready: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize, u8)> = Vec::new();
         loop {
             let decoded = if end {
                 reader.next_pictures_eof_tolerant(pictures_written > 0 || !ready.is_empty())?
@@ -2363,7 +2442,8 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
                 ready.push(out);
             }
         }
-        for (luma, cb, cr, source_width, source_height) in ready {
+        for (luma, cb, cr, source_width, source_height, fields) in ready {
+            frame_fields.push(fields);
             let (y, u, v) = prepare(
                 &luma,
                 &cb,
@@ -2406,6 +2486,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     if pictures_written == 0 {
         return Err("No pictures could be decoded from the source".into());
     }
+    let _ = apply_mixed_ntsc_field_clock(&mut writer, rate_num, rate_den, &frame_fields)?;
     writer.finish()?;
     request.progress(1.0)?;
     Ok(format!(
@@ -2821,7 +2902,7 @@ fn encode_matroska_from(
         let mut pictures = Pictures::new(request.deinterlace);
         reader.push(&mpeg2_stream);
         reader.finish();
-        let mut ready: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize)> = Vec::new();
+        let mut ready: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize, u8)> = Vec::new();
         loop {
             let decoded = reader.next_pictures_eof_tolerant(true)?;
             if decoded.is_empty() {
@@ -2837,7 +2918,7 @@ fn encode_matroska_from(
             ready.push(out);
         }
         let n = ready.len().max(1);
-        for (i, (luma, cb, cr, sw, sh)) in ready.into_iter().enumerate() {
+        for (i, (luma, cb, cr, sw, sh, _fields)) in ready.into_iter().enumerate() {
             let (y, u, v) = prepare(
                 &luma,
                 &cb,

@@ -329,10 +329,14 @@ pub fn concat_with_tracks(
     output: &Path,
     tags: &MediaTags,
 ) -> R<String> {
-    let Some(first) = parts.first() else {
+    if parts.is_empty() {
         return Err("There are no parts to join".into());
-    };
-    let tracks = mp4::read_tracks(first)?;
+    }
+    let mut part_tracks_list: Vec<Vec<mp4::Mp4Track>> = Vec::with_capacity(parts.len());
+    for part in parts {
+        part_tracks_list.push(mp4::read_tracks(part)?);
+    }
+    let tracks = &part_tracks_list[0];
     let video = tracks
         .iter()
         .find(|t| t.is_video())
@@ -351,6 +355,41 @@ pub fn concat_with_tracks(
     } else {
         ((video.timescale + video.sample_delta / 2) / video.sample_delta.max(1)).max(1)
     };
+    // Detect whether all parts share a single uniform (timescale, sample_delta)
+    // or if any part uses mixed-cadence / distinct timescales (e.g. joining a
+    // 23.976p section with a mixed 29.97i + 23.976p section).
+    let mut all_uniform_same = true;
+    let mut all_divide_120k = true;
+    for pt in &part_tracks_list {
+        let pv = pt
+            .iter()
+            .find(|t| t.is_video())
+            .ok_or("A part has no picture track")?;
+        if pv.timescale == 0 || 120_000 % pv.timescale != 0 {
+            all_divide_120k = false;
+        }
+        let part_is_vfr = !pv.sample_durations.is_empty()
+            && pv.sample_durations.iter().any(|&d| d != video.sample_delta);
+        if pv.timescale != video.timescale || pv.sample_delta != video.sample_delta || part_is_vfr {
+            all_uniform_same = false;
+        }
+    }
+    let out_timescale = if all_uniform_same {
+        video.timescale
+    } else if all_divide_120k {
+        120_000u32
+    } else {
+        90_000u32
+    };
+    let out_nominal_delta = if all_uniform_same {
+        video.sample_delta
+    } else if video.timescale > 0 && video.sample_delta > 0 {
+        ((u64::from(video.sample_delta) * u64::from(out_timescale) + u64::from(video.timescale) / 2)
+            / u64::from(video.timescale))
+        .max(1) as u32
+    } else {
+        (out_timescale / fps.max(1)).max(1)
+    };
     let mut writer = Mp4Writer::create(
         output,
         video.width,
@@ -359,8 +398,8 @@ pub fn concat_with_tracks(
         &super::metadata::playback_tags(tags),
         &[],
     )?;
-    if video.timescale > 0 && video.sample_delta > 0 {
-        writer.set_picture_rate(video.timescale, video.sample_delta)?;
+    if out_timescale > 0 && out_nominal_delta > 0 {
+        writer.set_picture_rate(out_timescale, out_nominal_delta)?;
     }
     writer.set_video_config(video.avcc_record.clone());
     let sound_index = match sound {
@@ -387,8 +426,8 @@ pub fn concat_with_tracks(
     };
     let mut pictures = 0usize;
     let mut sounds = 0usize;
-    for part in parts {
-        let part_tracks = mp4::read_tracks(part)?;
+    let mut combined_video_durations: Vec<u32> = Vec::new();
+    for (part, part_tracks) in parts.iter().zip(part_tracks_list.iter()) {
         let part_video = part_tracks
             .iter()
             .find(|t| t.is_video())
@@ -399,12 +438,34 @@ pub fn concat_with_tracks(
         let part_sound = part_tracks.iter().find(|t| t.is_audio());
         let mut file = std::fs::File::open(part)
             .map_err(|e| format!("Cannot read the part: {e}"))?;
+        let part_scale = u64::from(part_video.timescale.max(1));
+        let mut src_ticks_acc = 0u64;
+        let mut dst_ticks_acc = 0u64;
         for index in 0..part_video.sizes.len() {
             let sample = mp4::read_sample(&mut file, part_video, index)?;
             let keyframe = part_video.sync_samples.is_empty()
                 || part_video.sync_samples.contains(&((index + 1) as u32));
             writer.write_video_sample(&sample, keyframe)?;
             pictures += 1;
+            if !all_uniform_same {
+                let d = part_video
+                    .sample_durations
+                    .get(index)
+                    .copied()
+                    .unwrap_or_else(|| part_video.sample_delta.max(1));
+                if u64::from(out_timescale) % part_scale == 0 {
+                    let mul = (u64::from(out_timescale) / part_scale) as u32;
+                    combined_video_durations.push(d.saturating_mul(mul).max(1));
+                } else {
+                    src_ticks_acc += u64::from(d);
+                    let target = ((u128::from(src_ticks_acc) * u128::from(out_timescale)
+                        + u128::from(part_scale) / 2)
+                        / u128::from(part_scale)) as u64;
+                    let step = target.saturating_sub(dst_ticks_acc).max(1);
+                    dst_ticks_acc += step;
+                    combined_video_durations.push(step.min(u64::from(u32::MAX)) as u32);
+                }
+            }
         }
         if let (Some(index), Some(track)) = (sound_index, part_sound) {
             let samples_per_frame = if track.is_ac3 {
@@ -419,6 +480,9 @@ pub fn concat_with_tracks(
                 sounds += 1;
             }
         }
+    }
+    if !all_uniform_same && !combined_video_durations.is_empty() {
+        writer.set_video_durations(&combined_video_durations)?;
     }
     for extra in extra_audio {
         let data = std::fs::read(extra.path)
@@ -669,5 +733,63 @@ mod tests {
         let expected = (u128::from(end) * 24_000 + 500_000) / 1_000_000;
         assert_eq!(total, expected, "durations must sum to the disc clock");
         assert!(durations.iter().all(|&d| (900..=1100).contains(&d)), "{durations:?}");
+    }
+
+    #[test]
+    fn concat_with_tracks_joins_cfr_24p_and_mixed_cadence_parts_with_exact_duration() {
+        let dir = scratch("mixed-concat");
+        let part0 = dir.join("part0.mp4");
+        let part1 = dir.join("part1.mp4");
+        let output = dir.join("joined.mp4");
+        let topo = crate::media_pipeline::compute::ComputeTopology::discover(
+            crate::media_pipeline::types::MemoryPolicy::Standard,
+            false,
+        );
+        let luma = vec![80u8; 64 * 32];
+        let chroma = vec![128u8; 64 * 32 / 4];
+
+        // Part 0: pure 24000/1001 CFR (12 frames = 12 * 1001 / 24000 = 0.5005s).
+        let mut enc0 = RealH264Encoder::with_config(H264EncoderConfig::new(64, 32, 24, 400));
+        let mut w0 = Mp4Writer::create(&part0, 64, 32, 24, &MediaTags::default(), &[]).unwrap();
+        w0.set_picture_rate(24_000, 1001).unwrap();
+        w0.set_video_config(enc0.avcc_record());
+        for i in 0..12u64 {
+            let (s, _) = enc0.encode_yuv420p(&topo, &luma, &chroma, &chroma, i * 41_708, i == 0);
+            w0.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
+        }
+        w0.finish().unwrap();
+
+        // Part 1: mixed 120,000 Hz (12 frames @ 4004 [29.97] + 12 frames @ 5005 [23.976]).
+        let mut enc1 = RealH264Encoder::with_config(H264EncoderConfig::new(64, 32, 30, 400));
+        let mut w1 = Mp4Writer::create(&part1, 64, 32, 30, &MediaTags::default(), &[]).unwrap();
+        w1.set_picture_rate(120_000, 4004).unwrap();
+        w1.set_video_config(enc1.avcc_record());
+        let mut durs1 = Vec::new();
+        for i in 0..24u64 {
+            let (s, _) = enc1.encode_yuv420p(&topo, &luma, &chroma, &chroma, i * 33_367, i == 0);
+            w1.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
+            durs1.push(if i < 12 { 4004 } else { 5005 });
+        }
+        w1.set_video_durations(&durs1).unwrap();
+        w1.finish().unwrap();
+
+        concat_with_tracks(
+            &[part0.as_path(), part1.as_path()],
+            "Original Dolby Digital",
+            *b"spa",
+            &[],
+            &[],
+            &output,
+            &MediaTags::default(),
+        )
+        .expect("mixed concat");
+
+        let tracks = mp4::read_tracks(&output).unwrap();
+        let vid = tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(vid.timescale, 120_000);
+        assert_eq!(vid.sizes.len(), 36);
+        let expected_ticks: u64 = 12 * 5005 + 12 * 4004 + 12 * 5005;
+        assert_eq!(vid.duration_ticks, expected_ticks);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
