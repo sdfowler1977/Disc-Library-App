@@ -36,7 +36,9 @@ use disc_os_ffi::encode_settings::{
 };
 use super::scene::{Layer, SourceSpec};
 use super::sources::{FrameSource, SourceKind, ColorSource};
-use super::stream::{Endpoint, RtmpStreamSink, SrtStreamSink, StreamTracks};
+use super::stream::{
+    Endpoint, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, SrtStreamSink, StreamTracks,
+};
 use super::StudioSession;
 use crate::replay_buffer::{ReplayBuffer, ReplayPacket, PacketKind as ReplayKind};
 
@@ -584,42 +586,87 @@ fn run(
         program.0.push(Box::new(ReplaySink { ring: replay, first: true }));
     }
 
-    // Replay and live output share one encoded program and one media clock.
-    let endpoint_text = settings.studio.stream_endpoint.trim().to_string();
-    let failure = Arc::new(Mutex::new(None));
-    if !endpoint_text.is_empty() {
-        let connected = (|| -> R<Box<dyn PacketSink>> {
-            let endpoint = Endpoint::parse(&endpoint_text)?;
-            let sink: Box<dyn PacketSink> = match &endpoint {
-                Endpoint::Srt { .. } => Box::new(SrtStreamSink::connect(
-                    &endpoint, StreamTracks::BOTH, Duration::from_secs(20))?),
-                _ => Box::new(RtmpStreamSink::connect(
-                    &endpoint, StreamTracks::AUDIO_ONLY, Duration::from_secs(10))?),
-            };
-            Ok(sink)
-        })();
-        match connected {
-            Ok(sink) => {
-                let sink = Box::new(ResilientSink { inner: sink, failure: failure.clone() });
-                if endpoint_text.to_ascii_lowercase().starts_with("srt://") {
-                    program.0.push(sink);
-                } else { session.add_sink(sink); }
-                backend.push_str("; streaming");
-            }
-            Err(reason) => {
-                *failure.lock().map_err(|_| "Stream status lock failed".to_string())? = Some(reason);
-                backend.push_str("; stream unavailable");
-            }
-        }
-    }
-
     let runtime_reg = crate::engine_cli::runtime_settings().ok();
     let audio_dsp = AudioMixDspConfig::from_registry(runtime_reg.as_ref());
     let dynamic_stream_bitrate = runtime_reg
         .as_ref()
         .and_then(|r| r.get_bool("stream.dynamic_bitrate").ok())
         .unwrap_or(false);
+    let extra_endpoints_raw = runtime_reg
+        .as_ref()
+        .and_then(|r| r.get_text("stream.extra_endpoints").ok())
+        .unwrap_or_default();
     let stream_audio_override: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+
+    // Replay and ALL live streaming outputs (RTMP, RTMPS, and SRT — including
+    // simultaneous multi-destination simulcast fan-out!) share one encoded H.264/AAC
+    // program and one media clock, with independent ResilientSink isolation per target.
+    let endpoint_text = settings.studio.stream_endpoint.trim().to_string();
+    let endpoints = collect_stream_endpoints(&endpoint_text, &extra_endpoints_raw);
+    let mut destination_failures: Vec<(String, Arc<Mutex<Option<String>>>)> = Vec::new();
+    let enc_cfg = *session.encoder_config();
+    let rtmp_meta = RtmpStreamMetadata {
+        width: enc_cfg.width,
+        height: enc_cfg.height,
+        fps: settings.studio.fps.max(1),
+        video_bitrate_kbps: settings.studio.video_bitrate_kbps,
+        audio_bitrate_kbps: settings.studio.audio_bitrate_kbps.max(64),
+    };
+    let mut live_dests = 0usize;
+    for target_url in &endpoints {
+        let dest_failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let connected = (|| -> R<Box<dyn PacketSink>> {
+            let endpoint = Endpoint::parse(target_url)?;
+            let sink: Box<dyn PacketSink> = match &endpoint {
+                Endpoint::Srt { .. } => Box::new(SrtStreamSink::connect(
+                    &endpoint,
+                    StreamTracks::BOTH,
+                    Duration::from_secs(20),
+                )?),
+                Endpoint::Rtmp { .. } | Endpoint::Rtmps { .. } => {
+                    Box::new(RtmpStreamSink::connect_with_metadata(
+                        &endpoint,
+                        StreamTracks::BOTH,
+                        rtmp_meta,
+                        RtmpAudioMode::AacLc,
+                        Duration::from_secs(10),
+                    )?)
+                }
+            };
+            Ok(sink)
+        })();
+        match connected {
+            Ok(sink) => {
+                program.0.push(Box::new(ResilientSink {
+                    inner: sink,
+                    failure: dest_failure.clone(),
+                }));
+                live_dests += 1;
+            }
+            Err(reason) => {
+                *dest_failure
+                    .lock()
+                    .map_err(|_| "Stream status lock failed".to_string())? = Some(reason);
+            }
+        }
+        destination_failures.push((redact_stream_url(target_url), dest_failure));
+    }
+    if !endpoints.is_empty() {
+        if live_dests == endpoints.len() {
+            if live_dests == 1 {
+                backend.push_str("; streaming (H.264/AAC)");
+            } else {
+                backend.push_str(&format!("; simulcasting to {live_dests} destinations (H.264/AAC)"));
+            }
+        } else if live_dests > 0 {
+            backend.push_str(&format!(
+                "; simulcasting ({live_dests}/{} destinations live)",
+                endpoints.len()
+            ));
+        } else {
+            backend.push_str("; stream unavailable");
+        }
+    }
 
     if !program.0.is_empty() {
         let video = session.encoder_config();
@@ -842,7 +889,18 @@ fn run(
     }
     session.finish()?;
 
-    let stream_failure = failure.lock().ok().and_then(|f| f.clone());
+    let failed_notes: Vec<String> = destination_failures
+        .iter()
+        .filter_map(|(label, slot)| {
+            let err = slot.lock().ok().and_then(|f| f.clone())?;
+            if destination_failures.len() == 1 {
+                Some(err)
+            } else {
+                Some(format!("{label}: {err}"))
+            }
+        })
+        .collect();
+    let stream_failure = (!failed_notes.is_empty()).then(|| failed_notes.join(" | "));
     if let Some(reason) = &stream_failure {
         backend.push_str(&format!("; the stream stopped: {reason}"));
     }
@@ -851,13 +909,41 @@ fn run(
         frames: count,
         duration_ms: start.elapsed().as_millis() as u64,
         backend,
-        stream: if endpoint_text.is_empty() {
+        stream: if endpoints.is_empty() {
             None
+        } else if endpoints.len() == 1 {
+            Some(endpoints[0].clone())
         } else {
-            Some(endpoint_text)
+            Some(endpoints.join("; "))
         },
         stream_failure,
     })
+}
+
+/// Collect primary + additional simulcast endpoints (separated by `;` or newline),
+/// deduplicated while preserving order.
+pub fn collect_stream_endpoints(primary: &str, extra: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in std::iter::once(primary).chain(extra.split(|c| c == ';' || c == '\n' || c == '\r')) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+/// Strip stream key from an endpoint URL for safe diagnostic reporting.
+fn redact_stream_url(url: &str) -> String {
+    if let Ok(ep) = Endpoint::parse(url) {
+        match ep {
+            Endpoint::Rtmp { host, port, app, .. } => format!("rtmp://{host}:{port}/{app}/***"),
+            Endpoint::Rtmps { host, port, app, .. } => format!("rtmps://{host}:{port}/{app}/***"),
+            Endpoint::Srt { host, port, .. } => format!("srt://{host}:{port}"),
+        }
+    } else {
+        "stream".into()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1618,18 +1704,32 @@ struct ResilientSink {
     failure: Arc<Mutex<Option<String>>>,
 }
 
+fn is_retryable_stream_error(error: &str) -> bool {
+    error.starts_with("SRT_RETRYABLE:") || error.starts_with("RTMP_RETRYABLE:")
+}
+
 impl PacketSink for ResilientSink {
     fn write_packet(&mut self, packet: &Packet) -> R<()> {
-        let broken = self.failure.lock().map(|f| f.as_deref().is_some_and(|error| !error.starts_with("SRT_RETRYABLE:"))).unwrap_or(true);
+        let broken = self
+            .failure
+            .lock()
+            .map(|f| f.as_deref().is_some_and(|error| !is_retryable_stream_error(error)))
+            .unwrap_or(true);
         if broken {
             return Ok(());
         }
         if let Err(e) = self.inner.write_packet(packet) {
-            if e.starts_with("SRT_RETRYABLE:") {
-                if let Ok(mut failure) = self.failure.lock() { *failure = Some(e); }
-            } else { self.keep(&e); }
+            if is_retryable_stream_error(&e) {
+                if let Ok(mut failure) = self.failure.lock() {
+                    *failure = Some(e);
+                }
+            } else {
+                self.keep(&e);
+            }
         } else if let Ok(mut failure) = self.failure.lock() {
-            if failure.as_deref().is_some_and(|error| error.starts_with("SRT_RETRYABLE:")) { *failure = None; }
+            if failure.as_deref().is_some_and(is_retryable_stream_error) {
+                *failure = None;
+            }
         }
         Ok(())
     }
@@ -2146,6 +2246,236 @@ mod tests {
         })
         .unwrap();
         assert_eq!(failure.lock().unwrap().as_ref().map(|e| e.as_str()), Some("The socket is gone"));
+    }
+
+    #[test]
+    fn collect_stream_endpoints_dedupes_and_redacts_stream_keys() {
+        let eps = collect_stream_endpoints(
+            "rtmps://a.rtmps.youtube.com/live2/secret-yt-key",
+            "rtmps://live.twitch.tv/app/secret-tw-key;\nrtmps://a.rtmps.youtube.com/live2/secret-yt-key\nsrt://127.0.0.1:9000",
+        );
+        assert_eq!(eps.len(), 3);
+        assert_eq!(
+            redact_stream_url(&eps[0]),
+            "rtmps://a.rtmps.youtube.com:443/live2/***"
+        );
+        assert_eq!(
+            redact_stream_url(&eps[1]),
+            "rtmps://live.twitch.tv:443/app/***"
+        );
+        assert!(!redact_stream_url(&eps[0]).contains("secret-yt-key"));
+        assert!(!redact_stream_url(&eps[1]).contains("secret-tw-key"));
+    }
+
+    #[test]
+    fn resilient_sink_recovers_from_rtmp_retryable_errors() {
+        struct Flaky(u32);
+        impl PacketSink for Flaky {
+            fn write_packet(&mut self, _packet: &Packet) -> R<()> {
+                self.0 += 1;
+                if self.0 == 1 {
+                    Err("RTMP_RETRYABLE: reconnect pending".into())
+                } else {
+                    Ok(())
+                }
+            }
+            fn finish(&mut self) -> R<()> {
+                Ok(())
+            }
+        }
+        let failure = Arc::new(Mutex::new(None));
+        let mut sink = ResilientSink {
+            inner: Box::new(Flaky(0)),
+            failure: failure.clone(),
+        };
+        let pkt = Packet {
+            kind: PacketKind::KeyFrame,
+            pts_ms: 0,
+            bytes: vec![0; 4],
+        };
+        sink.write_packet(&pkt).unwrap();
+        assert!(failure
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|e| e.starts_with("RTMP_RETRYABLE:")));
+        sink.write_packet(&pkt).unwrap();
+        assert!(
+            failure.lock().unwrap().is_none(),
+            "recovery must clear transient RTMP_RETRYABLE error"
+        );
+    }
+
+    #[test]
+    fn encoded_stream_sink_streams_decodable_h264_over_rtmp_and_simulcast_outputs() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use crate::media_pipeline::h264::BaselineH264Decoder;
+
+        // Spin up TWO independent loopback RTMP servers to prove simultaneous multi-destination fan-out!
+        fn spawn_rtmp_collector() -> (u16, std::thread::JoinHandle<Vec<(u8, Vec<u8>)>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut c0c1 = vec![0u8; 1_537];
+                s.read_exact(&mut c0c1).unwrap();
+                let s1 = vec![0x42u8; 1_536];
+                let mut resp = vec![3u8];
+                resp.extend_from_slice(&s1);
+                resp.extend_from_slice(&s1);
+                s.write_all(&resp).unwrap();
+                let mut c2 = vec![0u8; 1_536];
+                s.read_exact(&mut c2).unwrap();
+
+                let mut in_chunk = 128usize;
+                let mut collected = Vec::new();
+                loop {
+                    let mut b = [0u8; 1];
+                    if s.read_exact(&mut b).is_err() {
+                        break;
+                    }
+                    let fmt = b[0] >> 6;
+                    let mut hdr = vec![0u8; match fmt { 0 => 11, 1 => 7, 2 => 3, _ => 0 }];
+                    if !hdr.is_empty() && s.read_exact(&mut hdr).is_err() {
+                        break;
+                    }
+                    if fmt != 0 {
+                        continue;
+                    }
+                    let len = u32::from_be_bytes([0, hdr[3], hdr[4], hdr[5]]) as usize;
+                    let msg_type = hdr[6];
+                    let mut payload = Vec::with_capacity(len);
+                    while payload.len() < len {
+                        if !payload.is_empty() {
+                            let mut cont = [0u8; 1];
+                            if s.read_exact(&mut cont).is_err() {
+                                break;
+                            }
+                        }
+                        let want = (len - payload.len()).min(in_chunk);
+                        let mut blk = vec![0u8; want];
+                        s.read_exact(&mut blk).unwrap();
+                        payload.extend_from_slice(&blk);
+                    }
+                    if msg_type == super::super::stream::RTMP_MSG_SET_CHUNK_SIZE {
+                        in_chunk = u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize;
+                        continue;
+                    }
+                    if msg_type == super::super::stream::RTMP_MSG_COMMAND {
+                        let mut reply = super::super::stream::amf0_string("_result");
+                        reply.extend_from_slice(&super::super::stream::amf0_number(1.0));
+                        reply.extend_from_slice(&super::super::stream::amf0_null());
+                        reply.extend_from_slice(&super::super::stream::amf0_number(1.0));
+                        let out = super::super::stream::rtmp_chunk_message(
+                            3,
+                            0,
+                            super::super::stream::RTMP_MSG_COMMAND,
+                            0,
+                            128,
+                            &reply,
+                        )
+                        .unwrap();
+                        s.write_all(&out).unwrap();
+                        continue;
+                    }
+                    collected.push((msg_type, payload));
+                }
+                collected
+            });
+            (port, handle)
+        }
+
+        let (p1, srv1) = spawn_rtmp_collector();
+        let (p2, srv2) = spawn_rtmp_collector();
+        let ep1 = Endpoint::parse(&format!("rtmp://127.0.0.1:{p1}/live/dest1")).unwrap();
+        let ep2 = Endpoint::parse(&format!("rtmp://127.0.0.1:{p2}/live/dest2")).unwrap();
+        let meta = RtmpStreamMetadata {
+            width: 32,
+            height: 32,
+            fps: 30,
+            video_bitrate_kbps: 800,
+            audio_bitrate_kbps: 128,
+        };
+        let sink1 = RtmpStreamSink::connect_with_metadata(
+            &ep1,
+            StreamTracks::BOTH,
+            meta,
+            RtmpAudioMode::AacLc,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let sink2 = RtmpStreamSink::connect_with_metadata(
+            &ep2,
+            StreamTracks::BOTH,
+            meta,
+            RtmpAudioMode::AacLc,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let program = ProgramOutputs(vec![Box::new(sink1), Box::new(sink2)]);
+        let mut encoded = EncodedStreamSink::new(
+            Box::new(program),
+            32,
+            32,
+            30,
+            800,
+            false,
+            Arc::new(Mutex::new(None)),
+        );
+        // Feed 1 keyframe BGRA (32x32) + 1024 stereo PCM samples.
+        let mut bgra = vec![0u8; 32 * 32 * 4];
+        for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
+            px[0] = (i % 251) as u8;
+            px[1] = ((i * 3) % 251) as u8;
+            px[2] = ((i * 7) % 251) as u8;
+            px[3] = 255;
+        }
+        encoded
+            .write_packet(&Packet {
+                kind: PacketKind::KeyFrame,
+                pts_ms: 0,
+                bytes: bgra,
+            })
+            .unwrap();
+        let mut pcm = Vec::with_capacity(1024 * 4);
+        for i in 0..1024usize {
+            let v = ((i as f64 * 0.08).sin() * 10_000.0) as i16;
+            pcm.extend_from_slice(&v.to_le_bytes());
+            pcm.extend_from_slice(&v.to_le_bytes());
+        }
+        encoded
+            .write_packet(&Packet {
+                kind: PacketKind::Audio,
+                pts_ms: 0,
+                bytes: pcm,
+            })
+            .unwrap();
+        encoded.finish().unwrap();
+
+        for collected in [srv1.join().unwrap(), srv2.join().unwrap()] {
+            let avc_seq = collected
+                .iter()
+                .find(|(t, p)| *t == super::super::stream::RTMP_MSG_VIDEO && p.len() > 5 && p[0] == 0x17 && p[1] == 0x00)
+                .expect("AVC sequence header missing");
+            let avc_key = collected
+                .iter()
+                .find(|(t, p)| *t == super::super::stream::RTMP_MSG_VIDEO && p.len() > 5 && p[0] == 0x17 && p[1] == 0x01)
+                .expect("AVC keyframe missing");
+            let mut decoder = BaselineH264Decoder::from_avcc(&avc_seq.1[5..]).unwrap();
+            let decoded = decoder.decode_avcc_sample(&avc_key.1[5..]).unwrap();
+            assert_eq!((decoded.width, decoded.height), (32, 32));
+
+            let aac_seq = collected
+                .iter()
+                .find(|(t, p)| *t == super::super::stream::RTMP_MSG_AUDIO && p == &[0xAF, 0x00, 0x11, 0x90]);
+            assert!(aac_seq.is_some(), "AAC sequence header missing");
+            let aac_frame = collected
+                .iter()
+                .find(|(t, p)| *t == super::super::stream::RTMP_MSG_AUDIO && p.len() > 4 && p[0] == 0xAF && p[1] == 0x01);
+            assert!(aac_frame.is_some(), "AAC-LC frame missing");
+        }
     }
 
     #[test]
