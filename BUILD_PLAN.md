@@ -3,7 +3,7 @@
 > **READ THIS FIRST (FOR ALL AGENTS: GROK, DEEPSEEK, MINIMAX, CLAUDE, GEMINI):**
 > This file is the **single source of truth** for the current State-of-the-Art (SOTA) architecture, completed implementation progress, non-negotiable engineering rules, and remaining next-wave backlog in `sdfowler1977/Disc-Library-App`.
 >
-> **DO NOT REVERT, DOWNGRADE, OR RE-IMPLEMENT COMPLETED PRs (#1–#27).** Every item marked **[DONE]** below is implemented in pure Rust, verified by automated tests and/or live hardware benchmarks, and merged on `master`. Only replace a completed subsystem if replacing it with a strictly higher-quality, faster, or more standards-compliant pure-Rust SOTA upgrade.
+> **DO NOT REVERT, DOWNGRADE, OR RE-IMPLEMENT COMPLETED PRs (#1–#33).** Every item marked **[DONE]** below is implemented in pure Rust, verified by automated tests and/or live hardware benchmarks, and merged on `master`. Only replace a completed subsystem if replacing it with a strictly higher-quality, faster, or more standards-compliant pure-Rust SOTA upgrade.
 
 ---
 
@@ -12,7 +12,7 @@
 1. **100% Pure-Rust White-Room Engine — Zero Third-Party Runtime Binaries or Downloads**:
    - **Never** spawn, bundle, require, or download `ffmpeg`, `ffprobe`, `vlc`/`libvlc`, `obs`, `yt-dlp`, `python`/`python3`, `mp4box`, `mkvmerge`, or static third-party QNN/SDK DLL sets.
    - All `unsafe` FFI code is strictly isolated inside `crates/disc-os-ffi`. Product code under `src/` must contain **zero `unsafe` blocks**.
-   - OS-native hardware/driver APIs loaded dynamically or via system ABI are explicitly sanctioned inside `crates/disc-os-ffi`: Windows ML QNN EP (`QnnHtp.dll` dynamically discovered from OS AppModel packages), DirectML/D3D12/DXCore, Windows Media Foundation, DXGI/WGC/WASAPI, Windows Schannel/WinHTTP, Linux CUDA (`libcuda.so.1`), Linux NVENC (`libnvidia-encode.so.1`), VA-API (`libva.so.2`), Vulkan Video (`libvulkan.so.1`), PipeWire/PulseAudio (`libpulse-simple.so.0`), ALSA (`libasound.so.2`), X11/GTK3/Cairo/Pango, and system OpenSSL (`libssl`).
+   - OS-native hardware/driver APIs loaded dynamically or via system ABI are explicitly sanctioned inside `crates/disc-os-ffi`: Windows ML QNN EP (`QnnHtp.dll` dynamically discovered from OS AppModel packages), DirectML/D3D12/DXCore, Windows Media Foundation (`mfplat.dll`, `mfsensorgroup.dll`), D3D11 Video Processor / DXGI / WGC / WASAPI, Windows Schannel/WinHTTP, Linux CUDA (`libcuda.so.1`), Linux NVENC (`libnvidia-encode.so.1`), VA-API (`libva.so.2` / `libva-drm.so.2`), Vulkan Video (`libvulkan.so.1`), Wayland PipeWire (`libpipewire-0.3.so.0` + `xdg-desktop-portal` D-Bus), PipeWire/PulseAudio (`libpulse-simple.so.0`), ALSA (`libasound.so.2`), X11/GTK3/Cairo/Pango, and system OpenSSL (`libssl`).
 2. **Quality First, Speed Second — Never Lower Standards or Remove Features**:
    - **OBS Studio** and **Audials One** are the **minimum feature floor**, never the ceiling.
    - Standard/Basic Mode is **not** lower quality or missing features—it is **more automated and simpler to operate** while delivering the highest feasible quality/speed balance for the host hardware. Professional Mode exposes full fine-grained tuning across **both** Disc/File/VSR and Capture/Studio workflows.
@@ -28,14 +28,14 @@
 
 | Target Platform | Neural Super-Resolution / VSR | Live & File Video Encoding | Audio Capture & Output |
 |---|---|---|---|
-| **Snapdragon X Elite / X2 (Windows ARM64)** | Dynamic OS-installed **WinML QNN EP** (`v73` / `v79` / `v81` discovered at runtime via `HKCU` AppModel Packages, **zero bundled DLLs**); fused 34-layer FP16 HTP graph (`O3 + DLBC + max VTCM`) + **Temporal Neural VSR** (`49.37 fps`, `47.93 dB` on real `DUNE` frames) + **RecurrentMultiFrame** (`npu-sr` class); zero-loss active letterbox auto-crop; avoids NPU+iGPU LPDDR5X contention | **Windows Media Foundation Hardware H.264/HEVC MFT** (`MfH264LiveEncoder` live-benchmarked at **172.9 fps @ 1080p** on Qualcomm VPU!) + Pure-Rust parallel CABAC H.264 fallback | **WASAPI** Desktop Loopback (Track 1) + **WASAPI** Live Microphone (Track 2) + 5-stage live `RestorationRack` + ITU-R BS.1770-4 K-weighted LUFS |
-| **RTX 3090 / 4090 / 5090 (Windows x64 & Linux x86_64)** | **Windows**: persistent DirectML D3D12 graph (all discrete GPUs, zero per-frame allocs). **Linux**: `libcuda.so.1` `sm_50+` forward-compatible 16×16 shared-memory tiled PTX kernels (`conv3x3_bias_prelu`, `gemm_f32`, `deformable_align_f32`) with per-device multi-GPU cache (`GPU 0` + `GPU 1` concurrent). Auto-selects **Max AI / DeformableMamba / StreamingDiffusion (FlashVSR/InfVSR/STAR)** on 24 GB+ VRAM | **Linux**: dynamic **`libnvidia-encode.so.1` NVENC v12.0** (`NvencH264LiveEncoder`, `P4 + ULTRA_LOW_LATENCY`, live bitrate reconfig) + VA-API/Vulkan Video discovery. **Windows**: Media Foundation NVENC HW MFT. Automatic Pure-Rust CABAC fallback | **Windows**: WASAPI Desktop + Mic. **Linux**: runtime-loaded **PipeWire / PulseAudio (`libpulse-simple.so.0` `@DEFAULT_MONITOR@` / `@DEFAULT_SOURCE@`)** with **ALSA (`libasound.so.2`)** fallback |
-| **NVIDIA DGX Spark (GB10 ARM64 Linux, 128 GB UMA)** | `HardwareProfile` classifies GB10 UMA cleanly; runs Linux CUDA PTX + **StreamingDiffusion (480p → 4K)** & **DeformableMamba** with unified memory headroom protection | Linux NVENC v12.0 HW live encoding + Pure-Rust parallel CABAC H.264 | PipeWire / PulseAudio / ALSA live capture |
-| **CPU-Only / Legacy (Surface Pro 3, Laptops without dGPU/NPU, QNAP NAS)** | AVX2+FMA / ARM64 NEON Winograd CPU kernels + **Fast SOTA Restoration** (Detail Reconstruction + Lanczos-3 + BT.709 + parallel CAS + deblocked H.264) auto-selected by `Auto` mode | OS HW MFT / VA-API when present; Pure-Rust 10-core parallel CABAC H.264 fallback | WASAPI (Windows) / PipeWire-Pulse-ALSA (Linux) |
+| **Snapdragon X Elite / X2 (Windows ARM64)** | Dynamic OS-installed **WinML QNN EP** (`v73` / `v79` / `v81` discovered at runtime via `HKCU` AppModel Packages, **zero bundled DLLs**); fused 34-layer FP16 HTP graph (`O3 + DLBC + max VTCM`) + **Temporal Neural VSR** (`49.37 fps`, `47.93 dB` on real `DUNE` frames) + **RecurrentMultiFrame** (`npu-sr` class); zero-loss active letterbox auto-crop; avoids NPU+iGPU LPDDR5X contention | **Zero-Copy D3D11 WGC → `ID3D11VideoProcessor` → Windows Media Foundation HW H.264 / HEVC (8/10-bit) / AV1 MFT** (`MfLiveVideoEncoder` live-benchmarked at **151.1 fps @ 1080p** zero-copy GPU VRAM H.264, **145–226 fps** CPU-NV12 H.264, and **101–154 fps @ 1080p** HW AV1 on Qualcomm VPU!) + Pure-Rust parallel CABAC H.264 fallback | **WASAPI** Desktop Loopback (Track 1) + **WASAPI** Live Microphone (Track 2) + 5-stage live `RestorationRack` + ITU-R BS.1770-4 K-weighted LUFS + 48 kHz stereo Opus (CELT) WHIP + Windows Virtual Camera (`mfsensorgroup.dll` + shared-memory IPC) |
+| **RTX 3090 / 4090 / 5090 (Windows x64 & Linux x86_64)** | **Windows**: persistent DirectML D3D12 graph (all discrete GPUs, zero per-frame allocs). **Linux**: `libcuda.so.1` `sm_50+` forward-compatible 16×16 shared-memory tiled PTX kernels (`conv3x3_bias_prelu`, `gemm_f32`, `deformable_align_f32`) with per-device multi-GPU cache (`GPU 0` + `GPU 1` concurrent). Auto-selects **Max AI / DeformableMamba / StreamingDiffusion (FlashVSR/InfVSR/STAR)** on 24 GB+ VRAM | **Linux**: dynamic **`libnvidia-encode.so.1` NVENC v12.0** (`NvencLiveVideoEncoder` H.264/HEVC 8&10-bit/AV1, `P4 + ULTRA_LOW_LATENCY`, live bitrate reconfig) + **`VaapiLiveVideoEncoder`** (`libva.so.2`/`libva-drm.so.2` Intel/AMD H.264/HEVC) + Vulkan Video discovery. **Windows**: Zero-Copy D3D11 WGC + Media Foundation HW H.264/HEVC/AV1 MFT. Automatic Pure-Rust CABAC fallback | **Windows**: WASAPI Desktop + Mic + Windows Virtual Camera. **Linux**: Wayland PipeWire ScreenCast + X11 capture, runtime-loaded **PipeWire / PulseAudio (`libpulse-simple.so.0` `@DEFAULT_MONITOR@` / `@DEFAULT_SOURCE@`)** with **ALSA (`libasound.so.2`)** fallback + `v4l2loopback` |
+| **NVIDIA DGX Spark (GB10 ARM64 Linux, 128 GB UMA)** | `HardwareProfile` classifies GB10 UMA cleanly; runs Linux CUDA PTX + **StreamingDiffusion (480p → 4K)** & **DeformableMamba** with unified memory headroom protection | Linux NVENC v12.0 HW H.264/HEVC/AV1 live encoding + VA-API + Pure-Rust parallel CABAC H.264 | Wayland PipeWire ScreenCast / X11 + PipeWire / PulseAudio / ALSA live capture |
+| **CPU-Only / Legacy (Surface Pro 3, Laptops without dGPU/NPU, QNAP NAS)** | AVX2+FMA / ARM64 NEON Winograd CPU kernels + **Fast SOTA Restoration** (Detail Reconstruction + Lanczos-3 + BT.709 + parallel CAS + deblocked H.264) auto-selected by `Auto` mode | OS HW MFT / VA-API (`VaapiLiveVideoEncoder`) when present; Pure-Rust 10-core parallel CABAC H.264 fallback | WASAPI (Windows) / PipeWire-Pulse-ALSA (Linux) |
 
 ---
 
-## 3. Completed Implementation Progress Ledger (PR #1 – PR #27 — All Merged on `master`)
+## 3. Completed Implementation Progress Ledger (PR #1 – PR #33 — All Merged on `master`)
 
 ### A. Optical Disc Intake, Damaged-DVD Recovery & Blu-ray Engine
 - **[DONE — PR #1, #7, #8, #9, #10, #11, #12, #13, #14, #18, #19, #20, #24]** Pure-Rust DVD & Blu-ray Engine:
@@ -61,22 +61,31 @@
   - Full video container conversion & AI upscaling across `.mp4`, `.mkv`, `.mov`, `.m4v`, `.m2ts`, `.ts` with bidirectional chapter preservation (`moov/udta/chpl` ↔ Matroska `Chapters` ↔ Blu-ray MPLS) and `.srt` subtitle extraction.
   - Pure-Rust RFC 9639 compressed lossless **FLAC** encoder/decoder (16/24-bit Hi-Res, Fixed-LPC 0..=4, Mid-Side stereo, Rice/Rice2, STREAMINFO MD5, CRC-8/16, `VORBIS_COMMENT`), 16/24-bit WAV (`LIST/INFO`, 32f input), AAC-LC `.m4a` (up to 320 kbps), bit-exact `.ac3` extraction, chapter-split album export (`--split-chapters`), ITU-R BS.1770 / EBU R128 mastering (`-1.0 dBTP` true-peak limiter), 5-stage `audio_restoration::RestorationRack`, batch folder conversion, and native GUI + `--convert` CLI.
 
-### D. Dual-Mode Capture & Broadcast Studio (OBS-Exceeding)
-- **[DONE — PR #21, #22, #23, #25, #26, #27]** Unified Live Capture, Hardware Encoding & Broadcast Streaming:
-  - **Cross-Platform Live Audio (`crates/disc-os-ffi/src/{capture_win,audio_linux}.rs`, `src/capture/studio/recorder.rs`, `src/capture.rs`)**:
-    - Windows: **WASAPI** Desktop Loopback (Track 1) + Live Microphone (Track 2).
-    - Linux: runtime-loaded **PipeWire / PulseAudio (`libpulse-simple.so.0`)** (`@DEFAULT_MONITOR@` / `@DEFAULT_SOURCE@`) + **ALSA (`libasound.so.2`)** fallback with bounded latency ring buffer wired into both Studio and Direct Linux capture.
+### D. Dual-Mode Capture, Direct Stream Ingest & Broadcast Studio (OBS + Audials-Exceeding)
+- **[DONE — PR #21, #22, #23, #25, #26, #27, #29, #30, #31, #32, #33]** Unified Live Capture, Direct Stream Ingest, Hardware Multi-Codec Encoding & Broadcast Streaming:
+  - **Cross-Platform Live Display & Audio Capture (`crates/disc-os-ffi/src/{capture_win,wayland_pipewire,capture_devices,audio_linux,vcam_win}.rs`, `src/capture/studio/recorder.rs`, `src/capture.rs`)**:
+    - Windows Video & Virtual Camera: **Zero-Copy D3D11 WGC → `ID3D11VideoProcessor` (BGRA→NV12/P010) → Hardware MFT / `Mp4SinkWriter`** (`WgcZeroCopyPipeline`, `D3d11BgraToVideoProcessor`, `IMFDXGIDeviceManager` — **live-verified at 151.1 fps @ 1080p** zero-copy GPU VRAM encode on Qualcomm VPU!) with DXGI/CPU fallback; **Windows Virtual Camera Output** (`vcam_win.rs`: 64-byte `VcamSharedHeader`, double-buffered Win32 shared-memory IPC `Local\DiscLibraryVirtualCamera_v1` + `WindowsVirtualCameraReader`, plus live Windows 11 `mfsensorgroup.dll` `MFIsVirtualCameraTypeSupported` / `MFCreateVirtualCamera` lifecycle).
+    - Windows Audio: **WASAPI** Desktop Loopback (Track 1) + Live Microphone (Track 2).
+    - Linux Video & Virtual Camera: **Native Wayland PipeWire ScreenCast** (`wayland_pipewire.rs`: pure-Rust D-Bus 1.0 binary wire client + SASL `EXTERNAL` + `NEGOTIATE_UNIX_FD` + `SCM_RIGHTS` driving `org.freedesktop.portal.ScreenCast`, SPA Pod negotiation, dynamic `libpipewire-0.3.so.0` stream capture) seamlessly unified behind `LinuxDisplaySession` alongside X11 (`X11CaptureSession`) + `v4l2loopback` virtual camera.
+    - Linux Audio: runtime-loaded **PipeWire / PulseAudio (`libpulse-simple.so.0`)** (`@DEFAULT_MONITOR@` / `@DEFAULT_SOURCE@`) + **ALSA (`libasound.so.2`)** fallback with bounded latency ring buffer wired into both Studio and Direct Linux capture.
     - Real-time 5-stage streaming-safe `RestorationRack` (`audio.restoration_preset`), ITU-R BS.1770-4 / EBU R128 K-weighted momentary LUFS (`measure_k_weighted_lufs`), noise gate, EQ, compressor, true-peak limiter, per-track PPM meters, Solo/Mute, and VOD archive audio track routing.
-  - **Live Hardware-Accelerated Stream Encoding (`crates/disc-os-ffi/src/{media_mf,media_linux,h264_annexb}.rs`, `src/capture/studio/recorder.rs`)**:
-    - Windows: **`MfH264LiveEncoder`** (`IMFTransform` HW-first async/sync H.264 MFT, zero-latency Frame-0 drain, `ICodecAPI` live bitrate & IDR control; live-verified **172.9 fps @ 1080p** on Qualcomm VPU).
-    - Linux: **`NvencH264LiveEncoder`** (dynamic `libcuda.so.1` + `libnvidia-encode.so.1` NVENC v12.0 `P4 + ULTRA_LOW_LATENCY`, live bitrate reconfig) + `EncoderInterface::Nvenc` discovery.
+  - **Live Hardware-Accelerated Multi-Codec Stream Encoding (`crates/disc-os-ffi/src/{media_mf,media_linux,h264_annexb}.rs`, `src/capture/studio/recorder.rs`)**:
+    - Unified bitstream packing (`LiveVideoCodec`, `H264AnnexBPacker` → `avcC`, `HevcAnnexBPacker` → `hvcC`, `Av1ObuPacker` → `av1C`, `LiveBitstreamPacker`, plus packed Annex-B H.264/HEVC SPS/PPS/VPS header builders for VA-API).
+    - Windows: **`MfLiveVideoEncoder`** (`open_codec` & `open_codec_d3d11` HW-first H.264 / HEVC 8&10-bit / AV1 MFT, zero-latency Frame-0 drain, `ICodecAPI` live bitrate & IDR control; live-verified **151.1 fps @ 1080p** zero-copy D3D11 H.264, **145–226 fps** CPU-NV12 H.264, and **101–154 fps @ 1080p** HW AV1 with valid `av1C` on Qualcomm VPU).
+    - Linux: **`NvencLiveVideoEncoder`** (dynamic `libcuda.so.1` + `libnvidia-encode.so.1` NVENC v12.0 H.264 / HEVC 8&10-bit / AV1 `P4 + ULTRA_LOW_LATENCY`, live bitrate reconfig) + **`VaapiLiveVideoEncoder`** (dynamic `libva.so.2` + `libva-drm.so.2` Intel/AMD H.264 NV12 + HEVC NV12/P010 with exact 8-byte `VaConfigAttrib` ABI, prioritized behind NVENC before Pure-Rust CABAC).
     - Seamless zero-drop fallback to pure-Rust parallel CABAC `RealH264Encoder` on any HW failure or `EncoderPreference::Software`.
-  - **Broadcast Protocols & Multi-Destination Simulcast (`crates/disc-os-ffi/src/tls_http.rs`, `src/capture/studio/{stream,whip,recorder}.rs`)**:
+  - **Broadcast Protocols & Multi-Destination Simulcast (`crates/disc-os-ffi/src/tls_http.rs`, `src/media_pipeline/opus_celt.rs`, `src/capture/studio/{stream,whip,recorder}.rs`)**:
     - **OS-Native TLS 1.2/1.3 `TlsStream`** (Windows Schannel + Linux OpenSSL, SNI + System Root CA verification) & HTTP response headers (`Location`, `ETag`).
-    - **Adobe RTMP 1.0 / RTMPS / FLV v10.1 / Enhanced RTMP v2 (`hvc1`/`av01`)** with pure-Rust ISO/IEC 14496-3 **AAC-LC (`AacPcmStream`)** + `ReconnectController` auto-recovery.
+    - **Adobe RTMP 1.0 / RTMPS / FLV v10.1 / Enhanced RTMP v2 (`hvc1` / `av01`)** with AMF0 strict-array `fourCcList`, FourCC `videocodecid`, E-RTMP v2 packet types (`0x90`/`0x93`/`0xA3`/`0x91`/`0xA1`), pure-Rust ISO/IEC 14496-3 **AAC-LC (`AacPcmStream`)**, and `ReconnectController` auto-recovery (live HW AV1 → E-RTMP v2 loopback E2E verified).
     - **SRT** live sender & scene listener.
-    - **Pure-Rust WHIP (RFC 9725 WebRTC-HTTP Ingestion)** (`src/capture/studio/whip.rs`): RFC 9725 `POST`/`DELETE`, pure-Rust Jacobian NIST P-256 ECDHE/ECDSA + X.509v3, NIST SP 800-38D AES-128-GCM, RFC 6347 + RFC 5764 DTLS 1.2 (`use_srtp`), RFC 3711 SRTP (`AES_128_CM_HMAC_SHA1_80`, Appendix B.3 verified), RFC 5389/8445 STUN/ICE, RFC 6184 H.264 RTP (STAP-A + FU-A), and G.711 μ-law Audio RTP.
+    - **Pure-Rust WHIP (RFC 9725 WebRTC-HTTP Ingestion) + 48 kHz Stereo Opus (RFC 6716 CELT)** (`src/capture/studio/whip.rs`, `src/media_pipeline/opus_celt.rs`): RFC 9725 `POST`/`DELETE`, pure-Rust Jacobian NIST P-256 ECDHE/ECDSA + X.509v3, NIST SP 800-38D AES-128-GCM, RFC 6347 + RFC 5764 DTLS 1.2 (`use_srtp`), RFC 3711 SRTP (`AES_128_CM_HMAC_SHA1_80`, Appendix B.3 verified), RFC 5389/8445 STUN/ICE, RFC 6184 H.264 RTP (STAP-A + FU-A), and full-band 48 kHz stereo **Opus (`RFC 6716` CELT)** audio RTP with automatic G.711 μ-law (`PCMU`) fallback.
     - Simultaneous multi-destination simulcast (`stream.extra_endpoints`) with per-target `ResilientSink` isolation and stream-key/bearer-token redaction.
+  - **Pure-Rust Direct Stream Capture Engine (`src/stream_ingest.rs`, `src/main.rs` `--stream-ingest`)**:
+    - Pure-Rust HTTP/1.1 + redirect + chunked + OS-native HTTPS client (`disc_os_ffi::tls_http::send`).
+    - **HLS (RFC 8216)**: Master variant selection, VOD/live playlist poller, `#EXT-X-MAP` fMP4, pure-Rust FIPS-197 **AES-128-CBC** decryptor, `#EXT-X-DISCONTINUITY` episode auto-split, and DRM refusal (`SAMPLE-AES` / FairPlay / Widevine).
+    - **MPEG-DASH (ISO/IEC 23009-1)**: `<MPD>` parser (`<SegmentTemplate>` `$Number$`/`$Number%0Nd$`/`$Time$`/`$RepresentationID$`, `<SegmentTimeline>` with `r`, `<SegmentList>`, `<BaseURL>`, `<ContentProtection>` DRM refusal).
+    - **RTSP/RTP (RFC 2326 / RFC 6184 / RFC 2250)**: `OPTIONS`/`DESCRIBE`/`SETUP`/`PLAY`/`TEARDOWN` with SDP `sprop-parameter-sets` Base64 decode, interleaved TCP RTP, H.264 single-NAL/STAP-A/FU-A → Annex-B, and MPEG-TS RTP.
+    - **Direct MPEG-TS (HTTP/UDP) + DRM Black-Frame Guard + Shared Movies/TV Organizer**: 188-byte `0x47` sync, `TSC != 0` scrambled-stream rejection, `DrmBlackFrameGuard`, and automatic filing into `Movies/<Title>/` or `TV/<Show>/Season XX/` via `media_organizer`.
   - **Broadcast Video, Smart Automation & Pro Studio UI (`src/capture/studio.rs`, `src/capture.rs`, `src/ui_pro_workspace.rs`)**:
     - Unified `LiveVsrUpscaler` across Basic, Studio, and Direct Capture.
     - Live 16-bit `video_filters::FilterChain` grades (`video.filter_preset`) & cached 16-bit analytic `motion_graphics` lower-thirds (`video.overlay_lower_third`).
@@ -95,25 +104,26 @@
 | Single-frame SRVGG-only AI upscale | Unified pluggable VSR (`SRVGGNetCompact`, `RecurrentMultiFrame`, `DeformableMamba`, `StreamingDiffusion`) + Temporal Neural VSR |
 | Hardcoded Qwen-only AI planner | Provider-agnostic `ai_providers.rs` + optional non-blocking peer advisors |
 | Stamping `"INCOMPLETE DVD RECOVERY"` or saving repaired movies only as `Incomplete-*.mp4` | Clean `<Original Title>.mp4` delivered directly to `cfg.dest` with clean `©nam` metadata (`chapter_rescue.rs`, `mp4.rs`) |
-| Audio-only RTMP streaming or CPU-only live stream encoding | Full H.264/AAC RTMP/RTMPS/SRT/WHIP + simulcast powered by HW MF MFT / Linux NVENC with pure-Rust CABAC fallback |
+| Audio-only RTMP streaming or CPU-only live stream encoding | Full H.264/HEVC/AV1 + AAC-LC/Opus RTMP/RTMPS/E-RTMP v2/SRT/WHIP + simulcast powered by Zero-Copy D3D11 HW MF MFT / Linux NVENC / Linux VA-API with pure-Rust CABAC fallback |
+| X11-only Linux capture or CPU-readback Windows capture | Native Linux Wayland PipeWire ScreenCast + X11 (`LinuxDisplaySession`) and Windows Zero-Copy D3D11 WGC → `ID3D11VideoProcessor` → HW MFT/SinkWriter (`151.1 fps @ 1080p`) + Windows Virtual Camera |
 | Hard refusal of encrypted Blu-rays or PGS subtitles | Pure-Rust AACS/BD+ decryption (`aacs.rs`), lossless MKV+PGS (`mkv.rs`), PGS→VobSub (`pgs_subtitles.rs`) |
 | Blocking `accelerator::devices()` inside GUI `WM_PAINT` | Non-blocking `accelerator::cached_devices()` (`accelerator.rs`) |
 
 ---
 
-## 5. Remaining Next-Wave SOTA Roadmap (Pick Up Here!)
+## 5. Remaining Next-Wave SOTA Roadmap (Pick Up Here — Post-PR #33!)
 
-Future agents should pick up cleanly from these prioritized items (all strictly pure-Rust, additive, cross-platform):
+All five Wave-2 streaming/capture/codec milestones (Opus CELT WHIP, HW HEVC/AV1 + E-RTMP v2, Linux Wayland PipeWire ScreenCast + VA-API, Windows Zero-Copy D3D11 WGC + Virtual Camera, and Direct Stream Capture Engine HLS/DASH/RTSP/MPEG-TS) are now **[DONE]** in PRs #29–#33. Future agents should pick up cleanly from these next prioritized items (all strictly pure-Rust, additive, cross-platform):
 
-1. **Pure-Rust Opus Audio Encoder for WHIP (`src/capture/studio/whip.rs`)**:
-   - Upgrade WHIP audio from G.711 μ-law (`PCMU/8000`, currently shipped for universal compatibility) to full-band 48 kHz stereo **Opus (`RFC 6716` CELT mode)** alongside PCMU fallback so WebRTC broadcasts carry studio-quality stereo music/voice.
-2. **Hardware HEVC (H.265) & AV1 Live Streaming + Enhanced RTMP v2 / WHIP H.265/AV1**:
-   - Extend `MfH264LiveEncoder` (Windows) and `NvencH264LiveEncoder` (Linux) to support live **HEVC 10-bit** and **AV1** (`NV_ENC_CODEC_HEVC_GUID` / `NV_ENC_CODEC_AV1_GUID` on RTX 4090/5090/DGX Spark, MF HEVC/AV1 MFT on Windows) feeding Enhanced RTMP v2 (`flv_enhanced_video_payload` already implemented in `stream.rs`!) and local Hybrid MP4/MKV live recordings.
-3. **Linux Native Wayland PipeWire ScreenCast (`xdg-desktop-portal` D-Bus + `libpipewire-0.3.so.0` DMA-BUF) & VA-API Live H.264/HEVC Encode**:
-   - Add native Wayland screen/window capture alongside existing X11 (`X11CaptureSession`) and add VA-API (`libva.so.2`) live H.264/HEVC encoding for Linux AMD/Intel GPUs (complementing NVIDIA NVENC).
-4. **Windows Zero-Copy D3D11 WGC → Hardware MFT Texture Pipeline & Virtual Camera DirectShow/Media Foundation Output**:
-   - Feed `WgcFrameLease` D3D11 GPU textures directly into `MfH264LiveEncoder` / `Mp4SinkWriter` via `IMFDXGIDeviceManager` (zero CPU readback on 4K60 streaming), and expose Windows virtual camera output alongside Linux `v4l2loopback`.
-5. **Direct Stream Capture Engine (`HLS` / `DASH` / `RTSP` / `MPEG-TS` Pure-Rust Ingest + DRM Black-Frame Guard + Episode Auto-Split)**:
-   - Wire pure-Rust HLS/DASH/RTSP live stream recorder into the same packet/frame/clock IR and Movies/TV organizer for full Audials-exceeding web/IPTV capture.
-6. **Hardware Live-Matrix Verification & Packaging**:
+1. **WHIP HEVC (RFC 7798) & AV1 RTP Packetization + RTCP NACK / PLI / TWCC Congestion Control (`src/capture/studio/whip.rs`)**:
+   - Extend WHIP WebRTC streaming beyond H.264 + 48 kHz Opus to negotiate and packetize live hardware HEVC & AV1 feeds alongside real-time RTCP receiver feedback driving dynamic encoder bitrate adaptation.
+2. **Vulkan Video (`VK_KHR_video_encode_h264` / `h265`) & VA-API Live AV1 Encode (`crates/disc-os-ffi/src/media_linux.rs`)**:
+   - Add cross-vendor Vulkan Video live encoding and VA-API AV1 (`VAProfileAV1Profile0`) for Intel Arc and AMD RDNA3+ Linux hardware alongside existing NVENC v12.0 and VA-API H.264/HEVC encoders.
+3. **Direct Stream Capture GUI & Studio Network Source Integration (`src/stream_ingest.rs`, `src/library_ui.rs`, `src/capture/studio/sources.rs`)**:
+   - Wire the pure-Rust HLS/DASH/RTSP/MPEG-TS engine directly into the desktop Capture/Library GUI (URL intake dialog, live progress & episode auto-split queue cards, DRM alert banner) and as a live Studio Network Scene Source.
+4. **Windows Virtual Camera Signed In-Process `IMFMediaSource` Provider Registration (`crates/disc-os-ffi/src/vcam_win.rs`)**:
+   - Complement the live `mfsensorgroup.dll` `MFCreateVirtualCamera` lifecycle + shared-memory frame ring with an installable in-process COM `IMFMediaSource` server so Zoom, Teams, Discord, and browsers discover Disc Library's virtual camera natively with zero third-party drivers.
+5. **Blu-ray AACS `KEYDB.cfg` Management UI & Multi-Track Studio Replay Buffer (`src/aacs.rs`, `src/replay_buffer.rs`)**:
+   - Add an in-app `KEYDB.cfg` import/status panel for Blu-ray AACS/BD+ decryption and preserve multi-track (Desktop + Mic + VOD) audio streams inside instant Replay Buffer clips.
+6. **Hardware Live-Matrix Verification, Linux GTK3/Cairo Pro Studio Parity & QNAP NAS Packaging**:
    - Run full-movie & 4K60 live soak benchmarks on physical **dual RTX 3090 (`bodhi`)**, **RTX 4090/5090**, **NVIDIA DGX Spark GB10**, **Surface Pro 3**, and **QNAP NAS** Linux builds, and complete the unified Linux GTK3/Cairo Pro Studio GUI parity pass.

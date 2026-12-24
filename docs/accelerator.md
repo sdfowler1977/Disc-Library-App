@@ -1,6 +1,6 @@
 # Frame Accelerator & Unified Multi-Architecture VSR Runtime (Current SOTA)
 
-Updated: 2026-12-24 (PR #1 – PR #26 merged on `master`).
+Updated: 2026-12-24 (PR #1 – PR #33 merged on `master`).
 See **[../BUILD_PLAN.md](../BUILD_PLAN.md)** for the full workspace build plan and agent handoff rules.
 
 ## Unified Multi-Architecture Video Super-Resolution (`src/vsr_engine.rs`)
