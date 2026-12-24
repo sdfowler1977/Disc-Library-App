@@ -637,11 +637,8 @@ fn run(
     let endpoints = collect_stream_endpoints(&endpoint_text, &extra_endpoints_raw);
     let mut destination_failures: Vec<(String, Arc<Mutex<Option<String>>>)> = Vec::new();
     let enc_cfg = *session.encoder_config();
-    let any_whip = endpoints
-        .iter()
-        .any(|u| matches!(Endpoint::parse(u), Ok(Endpoint::Whip { .. })));
-    let requested_live_codec = if any_whip || (has_replay && endpoints.is_empty()) {
-        // WHIP (RFC 6184) and ReplayBuffer (avc1/avcC MP4) carry H.264.
+    let requested_live_codec = if has_replay {
+        // ReplayBuffer (avc1/avcC MP4) carries H.264; WHIP & E-RTMP v2 natively support H.264/HEVC/AV1.
         disc_os_ffi::h264_annexb::LiveVideoCodec::H264
     } else {
         parse_live_video_codec(&settings.studio.video_codec)
@@ -658,10 +655,11 @@ fn run(
     } else {
         None
     };
-    let active_rtmp_codec = live_encoder
+    let active_live_codec = live_encoder
         .as_ref()
-        .map(|e| RtmpVideoCodec::from_live_codec(e.codec()))
-        .unwrap_or(RtmpVideoCodec::H264);
+        .map(|e| e.codec())
+        .unwrap_or(disc_os_ffi::h264_annexb::LiveVideoCodec::H264);
+    let active_rtmp_codec = RtmpVideoCodec::from_live_codec(active_live_codec);
     let rtmp_meta = RtmpStreamMetadata {
         width: enc_cfg.width,
         height: enc_cfg.height,
@@ -670,6 +668,7 @@ fn run(
         audio_bitrate_kbps: settings.studio.audio_bitrate_kbps.max(64),
         video_codec: active_rtmp_codec,
     };
+    let whip_feedback = Arc::new(Mutex::new(super::whip::WhipEncoderFeedback::default()));
     let mut live_dests = 0usize;
     for target_url in &endpoints {
         let dest_failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -690,10 +689,13 @@ fn run(
                         Duration::from_secs(10),
                     )?)
                 }
-                Endpoint::Whip { .. } => Box::new(super::whip::WhipStreamSink::connect(
+                Endpoint::Whip { .. } => Box::new(super::whip::WhipStreamSink::connect_with_codec(
                     &endpoint,
                     StreamTracks::BOTH,
+                    active_live_codec,
+                    settings.studio.video_bitrate_kbps.max(128),
                     whip_bearer_token.as_deref(),
+                    whip_feedback.clone(),
                     Duration::from_secs(12),
                 )?),
             };
@@ -728,7 +730,7 @@ fn run(
                 requested_live_codec,
             )
         });
-        let encoded = EncodedStreamSink::with_encoder(
+        let encoded = EncodedStreamSink::with_encoder_and_feedback(
             Box::new(program),
             encoder,
             video.width as usize,
@@ -737,6 +739,7 @@ fn run(
             settings.studio.video_bitrate_kbps,
             dynamic_stream_bitrate,
             stream_audio_override.clone(),
+            Some(whip_feedback.clone()),
         );
         live_encoder_label = Some(encoded.encoder_label().to_owned());
         session.add_sink(Box::new(encoded));
@@ -2174,6 +2177,7 @@ struct EncodedStreamSink {
     pending_bitrate_kbps: Option<u32>,
     sent_config: bool,
     audio_override: Arc<Mutex<Option<Vec<u8>>>>,
+    whip_feedback: Option<Arc<Mutex<super::whip::WhipEncoderFeedback>>>,
 }
 
 impl EncodedStreamSink {
@@ -2212,6 +2216,31 @@ impl EncodedStreamSink {
         dynamic_bitrate: bool,
         audio_override: Arc<Mutex<Option<Vec<u8>>>>,
     ) -> Self {
+        Self::with_encoder_and_feedback(
+            inner,
+            encoder,
+            width,
+            height,
+            fps,
+            bitrate,
+            dynamic_bitrate,
+            audio_override,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_encoder_and_feedback(
+        inner: Box<dyn PacketSink>,
+        encoder: LiveVideoEncoder,
+        width: usize,
+        height: usize,
+        fps: u32,
+        bitrate: u32,
+        dynamic_bitrate: bool,
+        audio_override: Arc<Mutex<Option<Vec<u8>>>>,
+        whip_feedback: Option<Arc<Mutex<super::whip::WhipEncoderFeedback>>>,
+    ) -> Self {
         let safe_br = bitrate.max(128);
         let encoder_label = encoder.label();
         let buf_len = if encoder.is_p010() {
@@ -2234,6 +2263,7 @@ impl EncodedStreamSink {
             pending_bitrate_kbps: None,
             sent_config: false,
             audio_override,
+            whip_feedback,
         }
     }
 
@@ -2297,6 +2327,16 @@ impl PacketSink for EncodedStreamSink {
                     return Err("Stream picture size differs from canvas".into());
                 }
                 let mut force_key = matches!(packet.kind, super::encoder::PacketKind::KeyFrame);
+                if let Some(ref fb_arc) = self.whip_feedback {
+                    if let Ok(mut fb) = fb_arc.lock() {
+                        if fb.take_keyframe_request() {
+                            force_key = true;
+                        }
+                        if let Some(rtcp_br) = fb.take_target_bitrate_kbps() {
+                            self.pending_bitrate_kbps = Some(rtcp_br);
+                        }
+                    }
+                }
                 if let Some(next_br) = self.pending_bitrate_kbps.take() {
                     if next_br != self.active_bitrate_kbps {
                         self.active_bitrate_kbps = next_br;
