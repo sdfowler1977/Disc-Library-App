@@ -595,6 +595,7 @@ const NV_ENC_SUCCESS: i32 = 0;
 const NV_ENC_ERR_NEED_MORE_INPUT: i32 = 17;
 const NV_ENC_DEVICE_TYPE_CUDA: u32 = 1;
 const NV_ENC_BUFFER_FORMAT_NV12: u32 = 0x0000_0001;
+const NV_ENC_BUFFER_FORMAT_YUV420_10BIT: u32 = 0x0000_0100;
 const NV_ENC_PIC_STRUCT_FRAME: u32 = 0x01;
 const NV_ENC_PIC_FLAG_FORCEIDR: u32 = 0x02;
 const NV_ENC_PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x04;
@@ -641,6 +642,24 @@ const NV_ENC_H264_PROFILE_MAIN_GUID: NvGuid = NvGuid {
     d2: 0x67fe,
     d3: 0x4790,
     d4: [0x94, 0xd5, 0xc4, 0x72, 0x6d, 0x7b, 0x6e, 0x6d],
+};
+const NV_ENC_HEVC_PROFILE_MAIN_GUID: NvGuid = NvGuid {
+    d1: 0xb514c39a,
+    d2: 0xb55b,
+    d3: 0x40fa,
+    d4: [0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec],
+};
+const NV_ENC_HEVC_PROFILE_MAIN10_GUID: NvGuid = NvGuid {
+    d1: 0xfa4d2b6c,
+    d2: 0x3a5b,
+    d3: 0x411a,
+    d4: [0x80, 0x18, 0x0a, 0x3f, 0x5e, 0x3c, 0x9b, 0x55],
+};
+const NV_ENC_AV1_PROFILE_MAIN_GUID: NvGuid = NvGuid {
+    d1: 0x5f2a39f5,
+    d2: 0xf14e,
+    d3: 0x4f95,
+    d4: [0x9a, 0x9e, 0xb7, 0x6d, 0x56, 0x8f, 0xcf, 0x97],
 };
 
 #[repr(C)]
@@ -1086,9 +1105,10 @@ fn nvenc_families() -> Vec<EncoderFamily> {
     families
 }
 
-/// Live ultra-low-latency Linux NVIDIA NVENC H.264 hardware encoder (RTX 3090 /
-/// 4090 / 5090 / DGX Spark GB10) using runtime-loaded `libcuda.so.1` and
-/// `libnvidia-encode.so.1`.
+/// Live ultra-low-latency Linux NVIDIA NVENC hardware encoder supporting H.264
+/// (NV12), HEVC (8-bit NV12 & 10-bit P010), and AV1 (8-bit NV12 & 10-bit P010)
+/// on RTX 3090 / 4090 / 5090 / DGX Spark GB10 via runtime-loaded `libcuda.so.1`
+/// and `libnvidia-encode.so.1`.
 pub struct NvencH264LiveEncoder {
     api: NvEncodeApiFunctionList,
     encoder: P,
@@ -1096,12 +1116,25 @@ pub struct NvencH264LiveEncoder {
     bitstream_buf: P,
     encode_cfg: Box<NvEncConfig>,
     init_params: Box<NvEncInitParams>,
+    codec: VideoCodec,
+    pixel_format: PixelFormat,
     width: u32,
     height: u32,
     frame_idx: u32,
-    packer: crate::h264_annexb::H264AnnexBPacker,
+    packer: crate::h264_annexb::LiveBitstreamPacker,
     // Keep CUDA context LAST so NVENC buffers & encoder destroy before `cuCtxDestroy_v2`.
     _cuda: CudaCtxGuard,
+}
+
+/// Multi-codec Linux NVIDIA NVENC live hardware encoder (`H264`, `Hevc`, `Av1`).
+pub type NvencLiveVideoEncoder = NvencH264LiveEncoder;
+
+fn map_linux_live_codec(codec: VideoCodec) -> crate::h264_annexb::LiveVideoCodec {
+    match codec {
+        VideoCodec::H264 => crate::h264_annexb::LiveVideoCodec::H264,
+        VideoCodec::Hevc => crate::h264_annexb::LiveVideoCodec::Hevc,
+        VideoCodec::Av1 => crate::h264_annexb::LiveVideoCodec::Av1,
+    }
 }
 
 impl NvencH264LiveEncoder {
@@ -1112,8 +1145,28 @@ impl NvencH264LiveEncoder {
         bitrate_kbps: u32,
         gop_frames: u32,
     ) -> Result<Self, String> {
+        Self::open_codec(
+            VideoCodec::H264,
+            PixelFormat::Nv12,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            gop_frames,
+        )
+    }
+
+    pub fn open_codec(
+        codec: VideoCodec,
+        pixel_format: PixelFormat,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        gop_frames: u32,
+    ) -> Result<Self, String> {
         if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
-            return Err(format!("Invalid NVENC H.264 dimensions: {width}x{height}"));
+            return Err(format!("Invalid NVENC video dimensions: {width}x{height}"));
         }
         let (cuda, api, encoder) = open_cuda_and_nvenc()?;
         let cleanup_enc = |enc: P| {
@@ -1139,6 +1192,22 @@ impl NvencH264LiveEncoder {
             return Err("NVENC missing nvEncCreateBitstreamBuffer".into());
         };
 
+        let codec_guid = match codec {
+            VideoCodec::H264 => NV_ENC_CODEC_H264_GUID,
+            VideoCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
+            VideoCodec::Av1 => NV_ENC_CODEC_AV1_GUID,
+        };
+        let profile_guid = match (codec, pixel_format) {
+            (VideoCodec::H264, _) => NV_ENC_H264_PROFILE_MAIN_GUID,
+            (VideoCodec::Hevc, PixelFormat::P010) => NV_ENC_HEVC_PROFILE_MAIN10_GUID,
+            (VideoCodec::Hevc, PixelFormat::Nv12) => NV_ENC_HEVC_PROFILE_MAIN_GUID,
+            (VideoCodec::Av1, _) => NV_ENC_AV1_PROFILE_MAIN_GUID,
+        };
+        let buf_fmt = match pixel_format {
+            PixelFormat::Nv12 => NV_ENC_BUFFER_FORMAT_NV12,
+            PixelFormat::P010 => NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
+        };
+
         // SAFETY: zero-initialized preset struct populated by NVENC driver.
         let mut preset_cfg: NvEncPresetConfig = unsafe { std::mem::zeroed() };
         preset_cfg.version = nvenc_struct_ver(4) | (1u32 << 31);
@@ -1146,7 +1215,7 @@ impl NvencH264LiveEncoder {
         let st = unsafe {
             get_preset_ex(
                 encoder,
-                NV_ENC_CODEC_H264_GUID,
+                codec_guid,
                 NV_ENC_PRESET_P4_GUID,
                 NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
                 &mut preset_cfg,
@@ -1154,12 +1223,12 @@ impl NvencH264LiveEncoder {
         };
         if st != NV_ENC_SUCCESS {
             cleanup_enc(encoder);
-            return Err(format!("nvEncGetEncodePresetConfigEx failed ({st})"));
+            return Err(format!("nvEncGetEncodePresetConfigEx({codec:?}) failed ({st})"));
         }
 
         let mut encode_cfg = Box::new(preset_cfg.preset_cfg);
         encode_cfg.version = nvenc_struct_ver(8) | (1u32 << 31);
-        encode_cfg.profile_guid = NV_ENC_H264_PROFILE_MAIN_GUID;
+        encode_cfg.profile_guid = profile_guid;
         encode_cfg.gop_length = gop_frames.max(1);
         encode_cfg.frame_interval_p = 1; // IPPP zero-B-frame ultra-low-latency streaming
         encode_cfg.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
@@ -1170,15 +1239,36 @@ impl NvencH264LiveEncoder {
         encode_cfg.rc_params.max_bitrate = bps;
         encode_cfg.rc_params.vbv_buffer_size = bps / fps.max(1).min(60);
         encode_cfg.rc_params.vbv_initial_delay = encode_cfg.rc_params.vbv_buffer_size;
-        // Set zeroReorderDelay (bit 9) in rc_params.flags and repeatSPSPPS (bit 12) in H.264 config.
+        // Set zeroReorderDelay (bit 9) in rc_params.flags.
         encode_cfg.rc_params.flags |= 1 << 9;
-        encode_cfg.encode_codec_config.h264_flags |= 1 << 12; // repeatSPSPPS = 1
-        encode_cfg.encode_codec_config.h264_idr_period = gop_frames.max(1);
+        match codec {
+            VideoCodec::H264 => {
+                encode_cfg.encode_codec_config.h264_flags |= 1 << 12; // repeatSPSPPS = 1
+                encode_cfg.encode_codec_config.h264_idr_period = gop_frames.max(1);
+            }
+            VideoCodec::Hevc => {
+                // NV_ENC_CONFIG_HEVC: offset 16 (tail_u32[1]) flags bit 7 = repeatSPSPPS,
+                // offset 20 (tail_u32[2]) = idrPeriod, offset 44 (tail_u32[8]) = pixelBitDepthMinus8.
+                encode_cfg.encode_codec_config.tail_u32[1] |= 1 << 7;
+                encode_cfg.encode_codec_config.tail_u32[2] = gop_frames.max(1);
+                if pixel_format == PixelFormat::P010 {
+                    encode_cfg.encode_codec_config.tail_u32[8] = 2; // 10-bit Main10
+                }
+            }
+            VideoCodec::Av1 => {
+                // NV_ENC_CONFIG_AV1: offset 20 (tail_u32[2]) = idrPeriod,
+                // offset 16 (tail_u32[1]) bits 8..10 = inputPixelBitDepthMinus8, bits 11..13 = pixelBitDepthMinus8.
+                encode_cfg.encode_codec_config.tail_u32[2] = gop_frames.max(1);
+                if pixel_format == PixelFormat::P010 {
+                    encode_cfg.encode_codec_config.tail_u32[1] |= (2 << 8) | (2 << 11);
+                }
+            }
+        }
 
-        // SAFETY: zero-initialized init params configured for live NV12 H.264 encoding.
+        // SAFETY: zero-initialized init params configured for live encoding.
         let mut init_params: Box<NvEncInitParams> = Box::new(unsafe { std::mem::zeroed() });
         init_params.version = nvenc_struct_ver(5) | (1u32 << 31);
-        init_params.encode_guid = NV_ENC_CODEC_H264_GUID;
+        init_params.encode_guid = codec_guid;
         init_params.preset_guid = NV_ENC_PRESET_P4_GUID;
         init_params.encode_width = width;
         init_params.encode_height = height;
@@ -1196,19 +1286,19 @@ impl NvencH264LiveEncoder {
         let st = unsafe { init_enc(encoder, &mut *init_params) };
         if st != NV_ENC_SUCCESS {
             cleanup_enc(encoder);
-            return Err(format!("nvEncInitializeEncoder failed ({st})"));
+            return Err(format!("nvEncInitializeEncoder({codec:?}) failed ({st})"));
         }
 
-        // SAFETY: create NV12 input buffer and compressed bitstream buffer.
+        // SAFETY: create NV12/P010 input buffer and compressed bitstream buffer.
         let mut in_req: NvEncCreateInputBuffer = unsafe { std::mem::zeroed() };
         in_req.version = nvenc_struct_ver(1);
         in_req.width = width;
         in_req.height = height;
-        in_req.buffer_fmt = NV_ENC_BUFFER_FORMAT_NV12;
+        in_req.buffer_fmt = buf_fmt;
         let st = unsafe { create_in(encoder, &mut in_req) };
         if st != NV_ENC_SUCCESS || in_req.input_buffer.is_null() {
             cleanup_enc(encoder);
-            return Err(format!("nvEncCreateInputBuffer failed ({st})"));
+            return Err(format!("nvEncCreateInputBuffer({pixel_format:?}) failed ({st})"));
         }
 
         let mut bs_req: NvEncCreateBitstreamBuffer = unsafe { std::mem::zeroed() };
@@ -1229,20 +1319,40 @@ impl NvencH264LiveEncoder {
             bitstream_buf: bs_req.bitstream_buffer,
             encode_cfg,
             init_params,
+            codec,
+            pixel_format,
             width,
             height,
             frame_idx: 0,
-            packer: crate::h264_annexb::H264AnnexBPacker::new(),
+            packer: crate::h264_annexb::LiveBitstreamPacker::new(map_linux_live_codec(codec)),
             _cuda: cuda,
         })
     }
 
     pub fn friendly_name(&self) -> &'static str {
-        "NVIDIA NVENC H.264"
+        match (self.codec, self.pixel_format) {
+            (VideoCodec::H264, _) => "NVIDIA NVENC H.264",
+            (VideoCodec::Hevc, PixelFormat::P010) => "NVIDIA NVENC HEVC 10-bit",
+            (VideoCodec::Hevc, PixelFormat::Nv12) => "NVIDIA NVENC HEVC",
+            (VideoCodec::Av1, PixelFormat::P010) => "NVIDIA NVENC AV1 10-bit",
+            (VideoCodec::Av1, PixelFormat::Nv12) => "NVIDIA NVENC AV1",
+        }
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    pub fn pixel_format(&self) -> PixelFormat {
+        self.pixel_format
+    }
+
+    pub fn config_record(&self) -> Option<Vec<u8>> {
+        self.packer.config_record()
     }
 
     pub fn avcc_record(&self) -> Option<Vec<u8>> {
-        self.packer.avcc_record()
+        self.packer.config_record()
     }
 
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
@@ -1262,20 +1372,27 @@ impl NvencH264LiveEncoder {
         unsafe { reconf_fn(self.encoder, &mut req) == NV_ENC_SUCCESS }
     }
 
-    pub fn encode_nv12(
+    pub fn encode_frame(
         &mut self,
-        nv12: &[u8],
+        pixels: &[u8],
         pts_us: u64,
         dur_us: u64,
         force_keyframe: bool,
-    ) -> Result<Vec<crate::h264_annexb::EncodedH264Frame>, String> {
+    ) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String> {
         let w = self.width as usize;
         let h = self.height as usize;
-        let expected = w * h * 3 / 2;
-        if nv12.len() != expected {
+        let bytes_per_sample = match self.pixel_format {
+            PixelFormat::Nv12 => 1usize,
+            PixelFormat::P010 => 2usize,
+        };
+        let row_bytes = w * bytes_per_sample;
+        let y_bytes = row_bytes * h;
+        let expected = y_bytes + y_bytes / 2;
+        if pixels.len() != expected {
             return Err(format!(
-                "NVENC NV12 size mismatch: got {}, expected {expected}",
-                nv12.len()
+                "NVENC {:?} size mismatch: got {}, expected {expected}",
+                self.pixel_format,
+                pixels.len()
             ));
         }
         let lock_in = self
@@ -1299,7 +1416,7 @@ impl NvencH264LiveEncoder {
             .unlock_bitstream
             .ok_or("NVENC missing unlock_bitstream")?;
 
-        // SAFETY: lock NV12 surface, copy Y + UV rows with driver pitch, then unlock.
+        // SAFETY: lock NV12/P010 surface, copy Y + UV rows with driver pitch, then unlock.
         let mut lock_in_params: NvEncLockInputBuffer = unsafe { std::mem::zeroed() };
         lock_in_params.version = nvenc_struct_ver(1);
         lock_in_params.input_buffer = self.input_buf;
@@ -1307,24 +1424,24 @@ impl NvencH264LiveEncoder {
         if st != NV_ENC_SUCCESS || lock_in_params.buffer_data_ptr.is_null() {
             return Err(format!("nvEncLockInputBuffer failed ({st})"));
         }
-        let pitch = (lock_in_params.pitch as usize).max(w);
+        let pitch = (lock_in_params.pitch as usize).max(row_bytes);
         let dst_base = lock_in_params.buffer_data_ptr as *mut u8;
-        let y_src = &nv12[..w * h];
-        let uv_src = &nv12[w * h..];
+        let y_src = &pixels[..y_bytes];
+        let uv_src = &pixels[y_bytes..];
         unsafe {
             for row in 0..h {
                 std::ptr::copy_nonoverlapping(
-                    y_src.as_ptr().add(row * w),
+                    y_src.as_ptr().add(row * row_bytes),
                     dst_base.add(row * pitch),
-                    w,
+                    row_bytes,
                 );
             }
             let uv_base = dst_base.add(h * pitch);
             for row in 0..(h / 2) {
                 std::ptr::copy_nonoverlapping(
-                    uv_src.as_ptr().add(row * w),
+                    uv_src.as_ptr().add(row * row_bytes),
                     uv_base.add(row * pitch),
-                    w,
+                    row_bytes,
                 );
             }
             let _ = unlock_in(self.encoder, self.input_buf);
@@ -1347,7 +1464,10 @@ impl NvencH264LiveEncoder {
         pic.input_duration = dur_us;
         pic.input_buffer = self.input_buf;
         pic.output_bitstream = self.bitstream_buf;
-        pic.buffer_fmt = NV_ENC_BUFFER_FORMAT_NV12;
+        pic.buffer_fmt = match self.pixel_format {
+            PixelFormat::Nv12 => NV_ENC_BUFFER_FORMAT_NV12,
+            PixelFormat::P010 => NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
+        };
         pic.picture_struct = NV_ENC_PIC_STRUCT_FRAME;
 
         let st = unsafe { enc_pic(self.encoder, &mut pic) };
@@ -1382,10 +1502,30 @@ impl NvencH264LiveEncoder {
         // SAFETY: pair `nvEncLockBitstream` with `nvEncUnlockBitstream`.
         unsafe { let _ = unlock_bs(self.encoder, self.bitstream_buf); }
 
-        Ok(self.packer.pack_annex_b(&bytes).into_iter().collect())
+        Ok(self.packer.pack(&bytes).into_iter().collect())
     }
 
-    pub fn flush(&mut self) -> Result<Vec<crate::h264_annexb::EncodedH264Frame>, String> {
+    pub fn encode_nv12(
+        &mut self,
+        nv12: &[u8],
+        pts_us: u64,
+        dur_us: u64,
+        force_keyframe: bool,
+    ) -> Result<Vec<crate::h264_annexb::EncodedH264Frame>, String> {
+        self.encode_frame(nv12, pts_us, dur_us, force_keyframe)
+            .map(|frames| {
+                frames
+                    .into_iter()
+                    .map(|f| crate::h264_annexb::EncodedH264Frame {
+                        avcc_sample: f.sample,
+                        keyframe: f.keyframe,
+                        avcc_record: f.config_record,
+                    })
+                    .collect()
+            })
+    }
+
+    pub fn flush_frames(&mut self) -> Result<Vec<crate::h264_annexb::EncodedVideoFrame>, String> {
         if let Some(enc_pic) = self.api.encode_picture {
             // SAFETY: notify NVENC of end-of-stream before teardown.
             let mut eos: NvEncPicParams = unsafe { std::mem::zeroed() };
@@ -1393,6 +1533,11 @@ impl NvencH264LiveEncoder {
             eos.encode_pic_flags = NV_ENC_PIC_FLAG_EOS;
             unsafe { let _ = enc_pic(self.encoder, &mut eos); }
         }
+        Ok(Vec::new())
+    }
+
+    pub fn flush(&mut self) -> Result<Vec<crate::h264_annexb::EncodedH264Frame>, String> {
+        let _ = self.flush_frames()?;
         Ok(Vec::new())
     }
 }

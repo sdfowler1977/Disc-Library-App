@@ -376,6 +376,49 @@ pub fn bgra_to_nv12(bgra: &[u8], w: usize, h: usize, nv12: &mut [u8]) {
     }
 }
 
+/// Convert BGRA8888 (top-down, `w*h*4`) to 10-bit P010 (`w*h*3` bytes: Y plane of
+/// `w*h` little-endian `u16` + interleaved UV plane of `w*h/2` little-endian `u16`,
+/// BT.709 limited-range 10-bit values packed into the upper 10 bits `val << 6`).
+pub fn bgra_to_p010(bgra: &[u8], w: usize, h: usize, p010: &mut [u8]) {
+    let y_bytes = w * h * 2;
+    let (y_plane, uv_plane) = p010.split_at_mut(y_bytes);
+    for y in 0..h {
+        let row = y * w * 4;
+        let y_row = y * w * 2;
+        for x in 0..w {
+            let p = row + x * 4;
+            let b = bgra[p] as i32;
+            let g = bgra[p + 1] as i32;
+            let r = bgra[p + 2] as i32;
+            let y10 = (((748 * r + 2516 * g + 254 * b + 512) >> 10) + 64).clamp(64, 940) as u16;
+            let le = (y10 << 6).to_le_bytes();
+            y_plane[y_row + x * 2] = le[0];
+            y_plane[y_row + x * 2 + 1] = le[1];
+        }
+        if y % 2 == 0 {
+            let uv_row = (y / 2) * w * 2;
+            let row2 = (y + 1).min(h - 1) * w * 4;
+            for x in (0..w).step_by(2) {
+                let p00 = row + x * 4;
+                let p01 = row + (x + 1).min(w - 1) * 4;
+                let p10 = row2 + x * 4;
+                let p11 = row2 + (x + 1).min(w - 1) * 4;
+                let b = (bgra[p00] as i32 + bgra[p01] as i32 + bgra[p10] as i32 + bgra[p11] as i32) >> 2;
+                let g = (bgra[p00 + 1] as i32 + bgra[p01 + 1] as i32 + bgra[p10 + 1] as i32 + bgra[p11 + 1] as i32) >> 2;
+                let r = (bgra[p00 + 2] as i32 + bgra[p01 + 2] as i32 + bgra[p10 + 2] as i32 + bgra[p11 + 2] as i32) >> 2;
+                let u10 = (((-412 * r - 1388 * g + 1800 * b + 512) >> 10) + 512).clamp(64, 960) as u16;
+                let v10 = (((1800 * r - 1635 * g - 165 * b + 512) >> 10) + 512).clamp(64, 960) as u16;
+                let u_le = (u10 << 6).to_le_bytes();
+                let v_le = (v10 << 6).to_le_bytes();
+                uv_plane[uv_row + x * 2] = u_le[0];
+                uv_plane[uv_row + x * 2 + 1] = u_le[1];
+                uv_plane[uv_row + x * 2 + 2] = v_le[0];
+                uv_plane[uv_row + x * 2 + 3] = v_le[1];
+            }
+        }
+    }
+}
+
 /// Linearly resample interleaved 16-bit stereo PCM from src_rate Hz to dst_rate Hz.
 pub fn resample_stereo_i16(src: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
     if src.len() < 2 || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
