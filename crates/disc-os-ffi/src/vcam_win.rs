@@ -45,6 +45,7 @@ pub struct WindowsVirtualCameraCapabilities {
     pub mf_virtual_camera_api_present: bool,
     pub software_camera_supported: bool,
     pub registered_source_clsid: Option<String>,
+    pub registered_provider_dll: Option<String>,
     pub shared_mapping_name: String,
 }
 
@@ -129,14 +130,21 @@ mod win_impl {
         } else {
             (false, false)
         };
+        let registered_provider_dll = crate::vcam_com::registered_vcam_dll_path();
         let registered_source_clsid = std::env::var("DISC_LIBRARY_VCAM_CLSID")
             .ok()
             .map(|s| s.trim().to_owned())
-            .filter(|s| s.starts_with('{') && s.ends_with('}'));
+            .filter(|s| s.starts_with('{') && s.ends_with('}'))
+            .or_else(|| {
+                registered_provider_dll
+                    .as_ref()
+                    .map(|_| crate::vcam_com::VCAM_PROVIDER_CLSID_STR.to_owned())
+            });
         WindowsVirtualCameraCapabilities {
             mf_virtual_camera_api_present: api_present,
             software_camera_supported: sw_supported,
             registered_source_clsid,
+            registered_provider_dll,
             shared_mapping_name: VCAM_DEFAULT_MAPPING.to_owned(),
         }
     }
@@ -445,17 +453,20 @@ mod win_impl {
         }
 
         pub fn read_latest(&self) -> Option<(u32, u32, u64, Vec<u8>)> {
+            self.read_latest_frame()
+                .map(|(hdr, out)| (hdr.width, hdr.height, hdr.pts_ms, out))
+        }
+
+        pub fn read_latest_frame(&self) -> Option<(VcamSharedHeader, Vec<u8>)> {
             for _ in 0..8 {
-                let hdr = unsafe { &*(self.view as *const VcamSharedHeader) };
-                let seq_atomic = unsafe { &*(std::ptr::addr_of!(hdr.seq) as *const AtomicU64) };
+                let hdr_ref = unsafe { &*(self.view as *const VcamSharedHeader) };
+                let seq_atomic = unsafe { &*(std::ptr::addr_of!(hdr_ref.seq) as *const AtomicU64) };
                 let s1 = seq_atomic.load(Ordering::Acquire);
                 if s1 == 0 || (s1 & 1) == 1 {
                     continue;
                 }
+                let hdr = *hdr_ref;
                 let slot = (hdr.active_slot as usize) & 1;
-                let w = hdr.width;
-                let h = hdr.height;
-                let pts = hdr.pts_ms;
                 let bytes = (hdr.frame_bytes as usize).min(self.slot_capacity);
                 let off = std::mem::size_of::<VcamSharedHeader>() + slot * self.slot_capacity;
                 let mut out = vec![0u8; bytes];
@@ -465,7 +476,7 @@ mod win_impl {
                 }
                 let s2 = seq_atomic.load(Ordering::Acquire);
                 if s1 == s2 {
-                    return Some((w, h, pts, out));
+                    return Some((hdr, out));
                 }
             }
             None
@@ -488,6 +499,17 @@ mod win_impl {
 pub use win_impl::{
     probe_windows_virtual_camera, WindowsVirtualCamera, WindowsVirtualCameraReader,
 };
+
+#[cfg(not(windows))]
+pub fn probe_windows_virtual_camera() -> WindowsVirtualCameraCapabilities {
+    WindowsVirtualCameraCapabilities {
+        mf_virtual_camera_api_present: false,
+        software_camera_supported: false,
+        registered_source_clsid: None,
+        registered_provider_dll: None,
+        shared_mapping_name: VCAM_DEFAULT_MAPPING.to_owned(),
+    }
+}
 
 #[cfg(test)]
 mod tests {

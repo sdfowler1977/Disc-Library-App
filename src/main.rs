@@ -173,6 +173,55 @@ fn main() {
         }
         return;
     }
+    if a.get(1).is_some_and(|s| s == "--vcam-status") {
+        let caps = disc_os_ffi::vcam_win::probe_windows_virtual_camera();
+        let json = serde_json::json!({
+            "mf_virtual_camera_api_present": caps.mf_virtual_camera_api_present,
+            "software_camera_supported": caps.software_camera_supported,
+            "provider_clsid": disc_os_ffi::vcam_com::VCAM_PROVIDER_CLSID_STR,
+            "registered_source_clsid": caps.registered_source_clsid,
+            "registered_provider_dll": caps.registered_provider_dll,
+            "shared_mapping_name": caps.shared_mapping_name,
+        });
+        println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--vcam-register") {
+        let dll_path = a
+            .get(2)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("disc_vcam_source.dll")))
+                    .unwrap_or_else(|| std::path::PathBuf::from("disc_vcam_source.dll"))
+            });
+        match disc_os_ffi::vcam_com::register_vcam_com_server(&dll_path) {
+            Ok(()) => println!(
+                "Registered {} -> {}",
+                disc_os_ffi::vcam_com::VCAM_PROVIDER_CLSID_STR,
+                dll_path.display()
+            ),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--vcam-unregister") {
+        match disc_os_ffi::vcam_com::unregister_vcam_com_server() {
+            Ok(()) => println!(
+                "Unregistered {}",
+                disc_os_ffi::vcam_com::VCAM_PROVIDER_CLSID_STR
+            ),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
     if a.get(1).is_some_and(|s| s == "--legacy-intake") {
         println!("{}", legacy_intake::cli(&a).unwrap_or_default());
         return;
