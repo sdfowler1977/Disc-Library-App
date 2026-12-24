@@ -3636,6 +3636,18 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["sample_peak", "true_peak", "lufs_momentary"],
         ),
         (
+            "audio.restoration_preset",
+            "Live 5-stage broadcast audio restoration",
+            "off",
+            &["off", "voice", "broadcast", "vinyl_tape", "aggressive"],
+        ),
+        (
+            "video.filter_preset",
+            "Live 16-bit broadcast video filter grade",
+            "none",
+            &["none", "cinema_warm", "broadcast_crisp", "noir", "hdr_punch", "vintage_film"],
+        ),
+        (
             "video.downscale_filter",
             "Canvas downscale filter",
             "lanczos",
@@ -3865,6 +3877,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.compressor_enabled", "Audio downward compressor", false),
         ("audio.limiter_enabled", "Master true-peak limiter", true),
         ("audio.eq_enabled", "Parametric channel equalizer", false),
+        ("capture.auto_skip_ads", "Automatically pause recording during detected commercials", false),
+        ("capture.auto_chapter_markers", "Automatically log chapter markers on scene/content shifts", true),
         ("nle.timecode_drop_frame", "Drop-frame timecode counting", false),
         ("nle.hdr_metadata_passthrough", "Preserve HDR mastering metadata", true),
         ("nle.write_nclx_colr_atom", "Write NCLX color and aspect atoms", true),
@@ -3988,6 +4002,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("hotkeys.mute_master", "Hotkey: Mute master bus", "Ctrl+Shift+M"),
         ("automation.playbook_dir", "Playbook scripts folder", ""),
         ("automation.startup_playbook", "Playbook to run on start", ""),
+        ("video.overlay_lower_third", "Live motion-graphics lower-third banner (Headline | Subtitle)", ""),
         ("nle.timecode_start", "Recording start timecode", "01:00:00:00"),
         ("disc.preferred_languages", "Preferred audio and subtitle languages", "eng"),
         (

@@ -415,7 +415,20 @@ impl App {
         let quick_x = left + pipe_w + gap;
         let quick_w = full_w - pipe_w - gap;
 
-        let pb = c.dock_pane(left, bot_y, pipe_w, bottom_h, "UPSCALE · RESTORE · DISC PIPELINE", "", SOFT);
+        let vsr_arch = self
+            .studio_settings
+            .get_text("upscale.vsr_architecture")
+            .unwrap_or_else(|_| "auto".into());
+        let live_vsr_on = self
+            .studio_settings
+            .get_bool("upscale.capture_live_vsr")
+            .unwrap_or(true);
+        let vsr_badge = format!(
+            "VSR {} · LIVE {}",
+            vsr_arch.replace('_', " ").to_uppercase(),
+            if live_vsr_on { "ON" } else { "OFF" }
+        );
+        let pb = c.dock_pane(left, bot_y, pipe_w, bottom_h, "UPSCALE · RESTORE · DISC PIPELINE", &vsr_badge, CYAN);
         let px = left + 10;
         let piw = pipe_w - 20;
         let mode = if self.edit.queen {
@@ -975,16 +988,28 @@ impl App {
         let fy = y + h - foot_h + 2;
         let eq = self.studio_settings.get_bool("audio.eq_enabled").unwrap_or(false);
         let lim = self.studio_settings.get_bool("audio.limiter_enabled").unwrap_or(true);
+        let ar = self
+            .studio_settings
+            .get_text("audio.restoration_preset")
+            .unwrap_or_else(|_| "off".into());
+        let ar_lbl = match ar.as_str() {
+            "voice" => "FX:Voice",
+            "broadcast" => "FX:Bcast",
+            "vinyl_tape" => "FX:Tape",
+            "aggressive" => "FX:Max",
+            _ => "FX:Off",
+        };
         c.txt(
             ix,
             fy + 6,
-            (iw - 142).max(50),
-            &format!("{track_count} ch · EQ {} · Lim {}", if eq { "On" } else { "Off" }, if lim { "On" } else { "Off" }),
+            (iw - 208).max(36),
+            &format!("{track_count}ch · EQ{} · Lim{}", if eq { "+" } else { "-" }, if lim { "+" } else { "-" }),
             11,
             false,
             MUTED,
         );
-        self.btn(c, ix + iw - 134, fy, 74, 24, "cfg:open_audio", "Filters", 0);
+        self.btn(c, ix + iw - 202, fy, 74, 24, "pro:cycle_audio_restore", ar_lbl, if ar != "off" { 2 } else { 0 });
+        self.btn(c, ix + iw - 124, fy, 64, 24, "cfg:open_audio", "Audio", 0);
         self.btn(c, ix + iw - 56, fy, 26, 24, if self.pro_mixer_page > 0 { "pro:mix_prev" } else { "" }, "<", 0);
         self.btn(c, ix + iw - 26, fy, 26, 24, if self.pro_mixer_page + 1 < pages { "pro:mix_next" } else { "" }, ">", 0);
     }
@@ -1263,7 +1288,78 @@ impl App {
             if chapters { 2 } else { 0 },
         );
 
+        let filter_preset = self
+            .studio_settings
+            .get_text("video.filter_preset")
+            .unwrap_or_else(|_| "none".into());
+        let lower_third_on = !self
+            .studio_settings
+            .get_text("video.overlay_lower_third")
+            .unwrap_or_default()
+            .trim()
+            .is_empty();
+        let ad_skip = self
+            .studio_settings
+            .get_bool("capture.auto_skip_ads")
+            .unwrap_or(false);
+        let live_vsr = self
+            .studio_settings
+            .get_bool("upscale.capture_live_vsr")
+            .unwrap_or(true);
+
         let r5 = y + h - 38;
+        // Row 5 (when vertical space permits): Live 16-bit Video Filter Grade + Motion-Graphics Lower-Third + Ad Skip + Live VSR
+        let r5_fx = body + 228;
+        if r5_fx + 44 <= r5 {
+            c.txt(ix, r5_fx, half, "Live 16-bit video filter grade", 12, true, WHITE);
+            self.seg_row(
+                c,
+                ix,
+                r5_fx + 18,
+                half,
+                24,
+                &[
+                    ("pro:set:video.filter_preset:none", "None", filter_preset == "none"),
+                    ("pro:set:video.filter_preset:cinema_warm", "Warm", filter_preset == "cinema_warm"),
+                    ("pro:set:video.filter_preset:broadcast_crisp", "Crisp", filter_preset == "broadcast_crisp"),
+                    ("pro:set:video.filter_preset:noir", "Noir", filter_preset == "noir"),
+                    ("pro:set:video.filter_preset:hdr_punch", "HDR+", filter_preset == "hdr_punch"),
+                ],
+            );
+            c.txt(ix + half + 12, r5_fx, half, "Live overlays, Ad Auto-Skip & VSR", 12, true, WHITE);
+            let tb3 = (half - 8) / 3;
+            self.btn(
+                c,
+                ix + half + 12,
+                r5_fx + 18,
+                tb3,
+                24,
+                "pro:toggle_lower_third",
+                if lower_third_on { "Lower-3rd: On" } else { "Lower-3rd: Off" },
+                if lower_third_on { 2 } else { 0 },
+            );
+            self.btn(
+                c,
+                ix + half + 12 + tb3 + 4,
+                r5_fx + 18,
+                tb3,
+                24,
+                if ad_skip { "pro:set:capture.auto_skip_ads:false" } else { "pro:set:capture.auto_skip_ads:true" },
+                if ad_skip { "Ad Skip: On" } else { "Ad Skip: Off" },
+                if ad_skip { 2 } else { 0 },
+            );
+            self.btn(
+                c,
+                ix + half + 12 + (tb3 + 4) * 2,
+                r5_fx + 18,
+                half - (tb3 + 4) * 2,
+                24,
+                if live_vsr { "pro:set:upscale.capture_live_vsr:false" } else { "pro:set:upscale.capture_live_vsr:true" },
+                if live_vsr { "Live VSR: On" } else { "Live VSR: Off" },
+                if live_vsr { 2 } else { 0 },
+            );
+        }
+
         self.btn(c, ix, r5, 210, 28, "cfg:open_nle", "All NLE & Color Settings", 1);
         self.btn(c, ix + 218, r5, 190, 28, "operations_page", "Open Timeline / Operations", 0);
     }
@@ -1463,6 +1559,32 @@ impl App {
                     };
                 }
                 Some(res)
+            }
+            "pro:cycle_audio_restore" => {
+                let cur = self
+                    .studio_settings
+                    .get_text("audio.restoration_preset")
+                    .unwrap_or_else(|_| "off".into());
+                let next = match cur.as_str() {
+                    "off" => "voice",
+                    "voice" => "broadcast",
+                    "broadcast" => "vinyl_tape",
+                    "vinyl_tape" => "aggressive",
+                    _ => "off",
+                };
+                Some(self.apply_studio_json_setting("audio.restoration_preset", next))
+            }
+            "pro:toggle_lower_third" => {
+                let cur = self
+                    .studio_settings
+                    .get_text("video.overlay_lower_third")
+                    .unwrap_or_default();
+                let next = if cur.trim().is_empty() {
+                    "LIVE BROADCAST | Disc Library Studio"
+                } else {
+                    ""
+                };
+                Some(self.apply_studio_json_setting("video.overlay_lower_third", next))
             }
             "pro:export" => Some(self.mcp.studio_export_bundle().map(|v| {
                 let path = v["exported"].as_str().unwrap_or("studio-export.json");

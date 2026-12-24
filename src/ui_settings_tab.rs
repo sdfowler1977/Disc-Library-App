@@ -536,7 +536,7 @@ impl App {
                 );
             }
             let um_desc = match self.edit.extra.upscale_mode.as_str() {
-                "fast" => "SOTA Detail Recon + Lanczos-3 + CAS + BT.709 (~18-25 min / 1.5h movie).",
+                "fast" => "SOTA Detail Recon + Lanczos-3 + CAS + Rec 709 (~18-25m per 90m film).",
                 "temporal_ai" => "Multi-Frame Recurrent / Temporal Neural VSR (~30-45m NPU, live on RTX/Spark).",
                 "deep_ai" => "Studio Max VSR: Deform+Mamba / FlashVSR 1-Step on RTX/Spark, full neural on NPU.",
                 _ => "Auto: Recurrent NPU-VSR on Hexagon, Deform+Mamba / FlashVSR on RTX/Spark, Fast on CPU.",

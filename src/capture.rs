@@ -538,8 +538,22 @@ pub fn start_capture_with_container(
             rect.width, rect.height
         ));
     }
-    let w = rect.width as usize;
-    let h = rect.height as usize;
+    let grab_w = rect.width as usize;
+    let grab_h = rect.height as usize;
+    let live_vsr_enabled = registry
+        .and_then(|r| r.get_bool("upscale.capture_live_vsr").ok())
+        .unwrap_or(true);
+    let upscale_target = live_vsr_enabled
+        .then(|| crate::screen_capture::config::EngineSettings::load().basic.upscale_target)
+        .flatten();
+    let (w, h, use_live_vsr) = match crate::screen_capture::upscale::plan_dimensions(
+        rect.width,
+        rect.height,
+        upscale_target,
+    )? {
+        Some((uw, uh)) => (uw as usize, uh as usize, true),
+        None => (grab_w, grab_h, false),
+    };
     let fps = video.fps.max(1);
     let kbps = (video.bitrate_bps / 1_000).max(64) as u32;
     let audio_fmt = audio.first().map(|a| (a.sample_rate.max(8_000), (a.channels as usize).clamp(1, 6)));
@@ -580,11 +594,28 @@ pub fn start_capture_with_container(
         let mut audio_emitted = 0u64;
         let (a_rate, a_ch) = audio_fmt.unwrap_or((0, 0));
 
+        let mut live_vsr = use_live_vsr.then(|| {
+            crate::screen_capture::upscale::LiveVsrUpscaler::from_runtime(None)
+        });
         let mut grab_fitted = |pts_ms: u64| -> R<Vec<u8>> {
             #[cfg(target_os = "linux")]
             let (gw, gh, bgra) = x11_session.capture_region_bgra(rect)?;
             #[cfg(not(target_os = "linux"))]
             let (gw, gh, bgra) = cd::capture_region_bgra(rect)?;
+            if let Some(ref mut vsr) = live_vsr {
+                let frame = crate::screen_capture::frame::Frame::from_bgra(
+                    gw as u32,
+                    gh as u32,
+                    pts_ms,
+                    bgra,
+                )?;
+                let up = vsr.upscale_frame(&frame, upscale_target)?;
+                if up.width as usize == w && up.height as usize == h {
+                    return Ok(up.bgra);
+                }
+                let fitted = crate::screen_capture::basic::fit_to_encoder(&up, w as u32, h as u32)?;
+                return Ok(fitted.bgra);
+            }
             if gw == w && gh == h {
                 Ok(bgra)
             } else {
@@ -811,8 +842,22 @@ pub fn start_capture_with_framing_and_container(
         let (gw, gh, _) = cd::capture_region_bgra(grab)?;
         disc_os_ffi::capture_devices::validate_framebuffer_coverage(grab, gw, gh, allow_partial_clip)?;
     }
-    let w = planned.output_width as usize;
-    let h = planned.output_height as usize;
+    let grab_w = planned.output_width as usize;
+    let grab_h = planned.output_height as usize;
+    let live_vsr_enabled = registry
+        .and_then(|r| r.get_bool("upscale.capture_live_vsr").ok())
+        .unwrap_or(true);
+    let upscale_target = live_vsr_enabled
+        .then(|| crate::screen_capture::config::EngineSettings::load().basic.upscale_target)
+        .flatten();
+    let (w, h, use_live_vsr) = match crate::screen_capture::upscale::plan_dimensions(
+        planned.output_width,
+        planned.output_height,
+        upscale_target,
+    )? {
+        Some((uw, uh)) => (uw as usize, uh as usize, true),
+        None => (grab_w, grab_h, false),
+    };
     let out = crate::container_recording::with_container_extension(&out, container);
 
     if container != crate::container_recording::RecordingContainer::Mp4 {
@@ -843,22 +888,49 @@ pub fn start_capture_with_framing_and_container(
         let out_c = out.clone();
         let worker = thread::spawn(move || -> R<CaptureSummary> {
             let wasapi = ffi::WasapiLoopback::open();
+            let mut raw_bgra = vec![0u8; grab_w * grab_h * 4];
             let mut bgra = vec![0u8; w * h * 4];
-            let grab_into = |bgra: &mut [u8]| -> R<()> {
-                if let Some(grab) = custom_grab {
-                    let (gw, gh, raw) = cd::capture_region_bgra(grab)?;
-                    let copy_w = w.min(gw);
-                    let copy_h = h.min(gh);
-                    for row in 0..copy_h {
-                        let src_start = row * gw * 4;
-                        let dst_start = row * w * 4;
-                        bgra[dst_start..dst_start + copy_w * 4]
-                            .copy_from_slice(&raw[src_start..src_start + copy_w * 4]);
+            let mut live_vsr = use_live_vsr.then(|| {
+                crate::screen_capture::upscale::LiveVsrUpscaler::from_runtime(None)
+            });
+            let mut grab_into = |bgra_dst: &mut Vec<u8>, pts_ms: u64| -> R<()> {
+                let (tw, th) = if live_vsr.is_some() { (grab_w, grab_h) } else { (w, h) };
+                {
+                    let target: &mut [u8] = if live_vsr.is_some() {
+                        &mut raw_bgra
+                    } else {
+                        bgra_dst.as_mut_slice()
+                    };
+                    if let Some(grab) = custom_grab {
+                        let (gw, gh, raw) = cd::capture_region_bgra(grab)?;
+                        let copy_w = tw.min(gw);
+                        let copy_h = th.min(gh);
+                        for row in 0..copy_h {
+                            let src_start = row * gw * 4;
+                            let dst_start = row * tw * 4;
+                            target[dst_start..dst_start + copy_w * 4]
+                                .copy_from_slice(&raw[src_start..src_start + copy_w * 4]);
+                        }
+                    } else {
+                        ffi::capture_window_bgra(hwnd, tw as i32, th as i32, target)?;
                     }
-                    Ok(())
-                } else {
-                    ffi::capture_window_bgra(hwnd, w as i32, h as i32, bgra)
                 }
+                if let Some(ref mut vsr) = live_vsr {
+                    let frame = crate::screen_capture::frame::Frame::from_bgra(
+                        grab_w as u32,
+                        grab_h as u32,
+                        pts_ms,
+                        raw_bgra.clone(),
+                    )?;
+                    let up = vsr.upscale_frame(&frame, upscale_target)?;
+                    if up.width as usize == w && up.height as usize == h {
+                        *bgra_dst = up.bgra;
+                    } else {
+                        let fitted = crate::screen_capture::basic::fit_to_encoder(&up, w as u32, h as u32)?;
+                        *bgra_dst = fitted.bgra;
+                    }
+                }
+                Ok(())
             };
             let min_frame_us = ((1_000_000 * fps_den) / fps_num).max(1_000) as u64;
             let min_frame_ns = ((1_000_000_000 * fps_den) / fps_num).max(1_000_000);
@@ -882,7 +954,7 @@ pub fn start_capture_with_framing_and_container(
                             frames_c.store(v_idx, Ordering::Relaxed);
                         }
                     }
-                    grab_into(&mut bgra)?;
+                    grab_into(&mut bgra, capture_elapsed.as_millis() as u64)?;
                     sink.push_bgra(&bgra)?;
                     if let Some(ref wa) = wasapi {
                         let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
@@ -895,7 +967,7 @@ pub fn start_capture_with_framing_and_container(
                 }
                 let final_elapsed = start_time.elapsed();
                 if v_idx == 0 {
-                    grab_into(&mut bgra)?;
+                    grab_into(&mut bgra, 0)?;
                     sink.push_bgra(&bgra)?;
                     v_idx = 1;
                     frames_c.store(1, Ordering::Relaxed);
@@ -922,7 +994,7 @@ pub fn start_capture_with_framing_and_container(
                         elapsed.as_micros() as u64
                     };
                     last_capture_ns = elapsed.as_nanos();
-                    grab_into(&mut bgra)?;
+                    grab_into(&mut bgra, capture_pts_us / 1_000)?;
                     if let Some(ref wa) = wasapi {
                         let pcm = wa.read_stereo_48k_pcm(resample_stereo_i16);
                         if !pcm.is_empty() {
@@ -940,7 +1012,7 @@ pub fn start_capture_with_framing_and_container(
                 }
                 let end_us = start_time.elapsed().as_micros() as u64;
                 if pending.is_none() {
-                    grab_into(&mut bgra)?;
+                    grab_into(&mut bgra, 0)?;
                     pending = Some((bgra.clone(), 0));
                 }
                 if let Some((last_bgra, last_pts_us)) = pending {
@@ -1009,7 +1081,11 @@ pub fn start_capture_with_framing_and_container(
         sink.configure_audio_tracks(&audio)?;
         sink.begin_writing()?;
 
+        let mut raw_bgra = vec![0u8; grab_w * grab_h * 4];
         let mut bgra = vec![0u8; w * h * 4];
+        let mut live_vsr = use_live_vsr.then(|| {
+            crate::screen_capture::upscale::LiveVsrUpscaler::from_runtime(None)
+        });
         let mut nv12 = vec![0u8; w * h * 3 / 2];
         let frame_dur_hns: i64 = video.frame_duration_hns();
         let frame_interval = Duration::from_nanos(1_000_000_000 / fps as u64);
@@ -1024,32 +1100,36 @@ pub fn start_capture_with_framing_and_container(
 
         // Prime first frame via DXGI before loop so static screens still produce a real frame immediately
         if let Some(ref mut d) = dxgi {
-            if let Ok(true) = d.acquire_bgra(100, w, h, &mut bgra) {
+            let prime_dst = if live_vsr.is_some() { &mut raw_bgra } else { &mut bgra };
+            let (pw, ph) = if live_vsr.is_some() { (grab_w, grab_h) } else { (w, h) };
+            if let Ok(true) = d.acquire_bgra(100, pw, ph, prime_dst) {
                 have_frame = true;
             }
         }
 
         while !stop_c.load(Ordering::Relaxed) {
             let tick = Instant::now();
+            let grab_dst = if live_vsr.is_some() { &mut raw_bgra } else { &mut bgra };
+            let (tw, th) = if live_vsr.is_some() { (grab_w, grab_h) } else { (w, h) };
 
             if let Some(grab) = custom_grab {
                 let (gw, gh, raw) = cd::capture_region_bgra(grab)?;
-                let copy_w = w.min(gw);
-                let copy_h = h.min(gh);
+                let copy_w = tw.min(gw);
+                let copy_h = th.min(gh);
                 for row in 0..copy_h {
                     let src_start = row * gw * 4;
-                    let dst_start = row * w * 4;
-                    bgra[dst_start..dst_start + copy_w * 4]
+                    let dst_start = row * tw * 4;
+                    grab_dst[dst_start..dst_start + copy_w * 4]
                         .copy_from_slice(&raw[src_start..src_start + copy_w * 4]);
                 }
             } else if let Some(ref mut d) = dxgi {
-                match d.acquire_bgra(timeout_ms, w, h, &mut bgra) {
+                match d.acquire_bgra(timeout_ms, tw, th, grab_dst) {
                     Ok(true) => {
                         have_frame = true;
                     }
                     Ok(false) => {
                         if !have_frame {
-                            let _ = ffi::capture_window_bgra(hwnd, w as i32, h as i32, &mut bgra);
+                            let _ = ffi::capture_window_bgra(hwnd, tw as i32, th as i32, grab_dst);
                             have_frame = true;
                         }
                     }
@@ -1063,7 +1143,24 @@ pub fn start_capture_with_framing_and_container(
                     Err(_) => {}
                 }
             } else {
-                ffi::capture_window_bgra(hwnd, w as i32, h as i32, &mut bgra)?;
+                ffi::capture_window_bgra(hwnd, tw as i32, th as i32, grab_dst)?;
+            }
+
+            if let Some(ref mut vsr) = live_vsr {
+                let pts_ms = start_time.elapsed().as_millis() as u64;
+                let frame = crate::screen_capture::frame::Frame::from_bgra(
+                    grab_w as u32,
+                    grab_h as u32,
+                    pts_ms,
+                    raw_bgra.clone(),
+                )?;
+                let up = vsr.upscale_frame(&frame, upscale_target)?;
+                if up.width as usize == w && up.height as usize == h {
+                    bgra = up.bgra;
+                } else {
+                    let fitted = crate::screen_capture::basic::fit_to_encoder(&up, w as u32, h as u32)?;
+                    bgra = fitted.bgra;
+                }
             }
 
             // A constant frame rate recording stamps each picture from its

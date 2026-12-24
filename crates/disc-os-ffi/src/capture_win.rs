@@ -1356,6 +1356,173 @@ impl Drop for WasapiLoopback {
     }
 }
 
+/// Real Windows WASAPI default microphone capture (`eCapture` endpoint, shared mode,
+/// resampled to 48 kHz stereo i16 PCM with automatic mono-to-stereo duplication).
+pub struct WasapiMicCapture {
+    client: Com,
+    capture: Com,
+    channels: u16,
+    sample_rate: u32,
+    bits: u16,
+    is_float: bool,
+}
+
+impl WasapiMicCapture {
+    /// Open the system default capture (microphone) endpoint, trying `eCommunications`
+    /// first and falling back to `eConsole`. Returns `None` cleanly if no microphone
+    /// hardware is attached or permissions are denied.
+    pub fn open() -> Option<Self> {
+        let mut enumerator = Com::default();
+        // SAFETY: CoCreateInstance takes a class GUID, scalar clsctx, interface GUID and out pointer.
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
+                0,
+                23,
+                &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
+                &mut enumerator.0 as *mut P as *mut H,
+            )
+        };
+        if hr < 0 || enumerator.0.is_null() {
+            return None;
+        }
+        // EDataFlow::eCapture = 1; try ERole::eCommunications (2) then ERole::eConsole (0).
+        let mut device = Com::default();
+        if vcall!(enumerator, 4, u32 => 1, u32 => 2, *mut P => &mut device.0) < 0
+            || device.0.is_null()
+        {
+            device = Com::default();
+            if vcall!(enumerator, 4, u32 => 1, u32 => 0, *mut P => &mut device.0) < 0
+                || device.0.is_null()
+            {
+                return None;
+            }
+        }
+        let mut client = Com::default();
+        if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0)
+            < 0
+        {
+            return None;
+        }
+        let mut fmt_ptr: P = nil();
+        if vcall!(client, 8, *mut P => &mut fmt_ptr) < 0 || fmt_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: fmt_ptr points to a CoTaskMemAlloc'd WAVEFORMATEX freed immediately after Initialize.
+        let (channels, sample_rate, bits, is_float) = unsafe {
+            let w = &*(fmt_ptr as *const WaveFormatEx);
+            let is_f = w.format_tag == 3 || (w.format_tag == 0xFFFE && w.bits_per_sample == 32);
+            (w.channels, w.samples_per_sec, w.bits_per_sample, is_f)
+        };
+        // streamFlags = 0 (direct microphone capture, NOT loopback).
+        let init_hr = vcall!(
+            client,
+            3,
+            u32 => AUDCLNT_SHAREMODE_SHARED,
+            u32 => 0u32,
+            i64 => 10_000_000,
+            i64 => 0,
+            P => fmt_ptr,
+            P => nil()
+        );
+        // SAFETY: fmt_ptr was allocated by GetMixFormat via CoTaskMemAlloc.
+        unsafe { CoTaskMemFree(fmt_ptr as *mut u16) };
+        if init_hr < 0 {
+            return None;
+        }
+        let mut capture = Com::default();
+        if vcall!(client, 14, *const G => &IID_IAUDIO_CAPTURE_CLIENT, *mut P => &mut capture.0) < 0
+        {
+            return None;
+        }
+        if vcall!(client, 10) < 0 {
+            return None;
+        }
+        Some(Self {
+            client,
+            capture,
+            channels,
+            sample_rate,
+            bits,
+            is_float,
+        })
+    }
+
+    /// Drain available WASAPI microphone audio and return stereo 16-bit PCM resampled to 48 kHz.
+    pub fn read_stereo_48k_pcm(
+        &self,
+        resample_stereo_i16: fn(&[i16], u32, u32) -> Vec<i16>,
+    ) -> Vec<u8> {
+        let mut stereo_src: Vec<i16> = Vec::new();
+        loop {
+            let mut pkt_len = 0u32;
+            if vcall!(self.capture, 5, *mut u32 => &mut pkt_len) < 0 || pkt_len == 0 {
+                break;
+            }
+            let mut data_ptr: P = nil();
+            let mut num_frames = 0u32;
+            let mut flags = 0u32;
+            let mut dev_pos = 0u64;
+            let mut qpc_pos = 0u64;
+            let hr = vcall!(
+                self.capture,
+                3,
+                *mut P => &mut data_ptr,
+                *mut u32 => &mut num_frames,
+                *mut u32 => &mut flags,
+                *mut u64 => &mut dev_pos,
+                *mut u64 => &mut qpc_pos
+            );
+            if hr < 0 {
+                break;
+            }
+            let silent = (flags & 2) != 0 || data_ptr.is_null();
+            let ch = self.channels.max(1) as usize;
+            if silent {
+                stereo_src.resize(stereo_src.len() + num_frames as usize * 2, 0i16);
+            } else if self.is_float && self.bits == 32 {
+                // SAFETY: data_ptr points at num_frames * ch contiguous f32 samples for this packet.
+                let floats = unsafe {
+                    std::slice::from_raw_parts(data_ptr as *const f32, num_frames as usize * ch)
+                };
+                for f in 0..num_frames as usize {
+                    let l = (floats[f * ch].clamp(-1.0, 1.0) * 32767.0) as i16;
+                    let r = (floats[f * ch + (1.min(ch - 1))].clamp(-1.0, 1.0) * 32767.0) as i16;
+                    stereo_src.push(l);
+                    stereo_src.push(r);
+                }
+            } else if self.bits == 16 {
+                // SAFETY: data_ptr points at num_frames * ch contiguous i16 samples for this packet.
+                let samples = unsafe {
+                    std::slice::from_raw_parts(data_ptr as *const i16, num_frames as usize * ch)
+                };
+                for f in 0..num_frames as usize {
+                    let l = samples[f * ch];
+                    let r = samples[f * ch + (1.min(ch - 1))];
+                    stereo_src.push(l);
+                    stereo_src.push(r);
+                }
+            }
+            let _ = vcall!(self.capture, 4, u32 => num_frames);
+        }
+        if stereo_src.is_empty() {
+            return Vec::new();
+        }
+        let resampled = resample_stereo_i16(&stereo_src, self.sample_rate, 48_000);
+        let mut out = Vec::with_capacity(resampled.len() * 2);
+        for s in resampled {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+}
+
+impl Drop for WasapiMicCapture {
+    fn drop(&mut self) {
+        let _ = vcall!(self.client, 11);
+    }
+}
+
 fn set_u32(t: &Com, k: G, v: u32) -> R<()> {
     ck(vcall!(t, 21, *const G => &k, u32 => v), "MF SetUINT32")
 }
