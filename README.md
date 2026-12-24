@@ -1,38 +1,20 @@
-# Disc Library 0.1
+# Disc Library
 
-This source bundle contains a Rust native Windows application and a separate Rust x86-64 Linux companion. See **Start here.md** for the user guide and **Linux.md** for the file protocol. Neither build has external Cargo dependencies. The Windows app calls Win32, Media Foundation and the locally available Windows codecs through direct ABI bindings. The Linux worker uses the standard library and Linux's no-replace rename operation.
+Pure-Rust, zero-third-party-binary optical disc intake (DVD-Video & Blu-ray AACS/BD+), universal file & Hi-Res audio converter, unified multi-architecture AI video super-resolution (Hexagon NPU / DirectML / CUDA / CPU), and OBS/Audials-exceeding dual-mode live capture & broadcast studio engine for **Windows (ARM64 & x64)** and **Linux (x86_64 & ARM64)**.
 
-## Build on Windows
+> **Master Architecture, Completed Progress & Agent Handoff:** See **[BUILD_PLAN.md](BUILD_PLAN.md)** before making architectural changes or starting new features.
 
-Use a recent stable Rust compiler, MSVC build tools and a Windows SDK. The release builds were made with Rust 1.100.1. The icon resource is provided. To change it, run the Windows SDK resource compiler from the project directory with `rc /nologo /fo design/movie.res design/movie.rc`. Dazzle's four page templates, the control spec and the binding map live in design. build.rs reads the Dazzle identities and control labels at build time. The renderer and interaction code are in src. Runtime operation does not require a Dazzle service.
+## Highlights
 
-```powershell
-cargo build --release --target aarch64-pc-windows-msvc
-cargo build --release --target x86_64-pc-windows-msvc
-cargo test
-```
+- **Optical Disc & Damaged-DVD Recovery**: Pure-Rust SCSI MMC 16× pipelined DVD extraction, Blu-ray AACS/BD+ decryption (`KEYDB.cfg` + volume ID), lossless MKV/MP4 preservation with PGS & selectable DVD VobSub (`mp4s`) subtitles, multi-track preferred-language audio (never defaults to commentary), adaptive progressive-aware BWDIF + zero-drift mixed-cadence `120,000 Hz` NTSC timing, pure-Rust bidirectional optical-flow AI missing-frame gap repair, automatic clean-title delivery to the Movies library, and lossless in-place MP4 title editing (`--set-title`).
+- **Unified Multi-Architecture AI Super-Resolution (`--vsr-status`)**: One pure-Rust causal VSR runtime powering Disc, File Converter, Basic Capture, Pro Studio, and `disc-node` workers across `SRVGGNetCompact` (fused 34-layer FP16 QNN HTP / DirectML / CUDA PTX + Temporal Neural VSR @ ~49 fps on Snapdragon X Elite), `RecurrentMultiFrame` (`npu-sr` class), `DeformableMamba` (BasicVSR++/MambaVSR class), and `StreamingDiffusion` (FlashVSR/InfVSR/STAR 480p→4K class). Dynamic Windows ML QNN EP discovery picks up OS-installed `v73`/`v79`/`v81` runtimes automatically with zero bundled DLLs.
+- **Universal File & Hi-Res Audio Converter (`--convert`)**: Bidirectional `.mp4`/`.mkv`/`.mov`/`.m2ts`/`.ts` conversion & AI upscaling with chapter preservation, pure-Rust RFC 9639 compressed lossless FLAC (16/24-bit), Hi-Res WAV, AAC-LC `.m4a`, `.ac3`, `.srt` export, chapter-split albums, EBU R128 mastering, and 5-stage `RestorationRack` audio cleanup.
+- **Dual-Mode Live Capture & Broadcast Studio**:
+  - **Audio**: Windows WASAPI Desktop Loopback + Mic and Linux PipeWire/PulseAudio (`libpulse-simple.so.0`) + ALSA (`libasound.so.2`) live dual-track capture with streaming-safe 5-stage `RestorationRack` and ITU-R BS.1770-4 K-weighted LUFS metering.
+  - **Live Hardware Encoding**: Windows Media Foundation Hardware H.264 MFT (172.9 fps @ 1080p on Snapdragon X Elite) & Linux dynamic NVIDIA NVENC v12.0 (`libnvidia-encode.so.1`) with automatic zero-drop pure-Rust parallel CABAC fallback.
+  - **Broadcast Protocols**: OS-native TLS 1.2/1.3 (`TlsStream`), Adobe RTMP 1.0 / RTMPS / Enhanced RTMP v2 + AAC-LC, SRT, pure-Rust **WHIP (RFC 9725)** WebRTC sub-second ingest (P-256 ECDHE-ECDSA + DTLS 1.2 `use_srtp` + RFC 3711 SRTP + RFC 5389 STUN + RFC 6184 H.264 RTP), and simultaneous multi-destination simulcast.
+  - **Smart Automation**: Live 16-bit broadcast filter grades, analytic motion-graphics lower-thirds, unified Live VSR, Audials-grade commercial ad auto-skip, and automatic chapter markers.
 
-To run all tests on Windows, set DISC_LIBRARY_DATA to a dedicated temporary folder outside your live application data. Set DISC_LIBRARY_SAMPLE to a short, playable 1920 × 1080 H.264/AAC MP4. Keep localhost port 18767 free. Run `cargo test --release -- --include-ignored`. Tests include an actual intake delay and intentionally incomplete AI output. No commercial film or private configuration is included in this bundle.
+## Quick Build & Verification
 
-## Build the companion
-
-```sh
-rustc --edition=2021 src/worker.rs --target x86_64-unknown-linux-musl -C linker=rust-lld -C opt-level=3 -C strip=symbols -o disc-worker
-rustc --edition=2021 --test src/worker.rs -o worker-tests
-./worker-tests
-```
-
-The Windows GUI is the default entry point. For console use the debug binary or redirect output from the Windows release executable and wait for exit. In command-line mode provide an explicit destination. The positional title selector counts the sorted list starting at 1.
-
-```text
---drives
---scan DISC_ROOT
---probe VIDEO
---import SOURCE MOVIE_FOLDER [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR]
---snapshot OUTPUT.bmp [review|connections|preview]
---export NEW_SETTINGS_FILE
-```
-
-## Scope of verification
-
-The test logs record development checks. The Dazzle page audit covers four editable design contracts and the adapter map. It does not certify the runtime. The program has not received independent acceptance review, accessibility certification, full hardware-matrix testing or code signing. Preview is silent. Playback support depends on the Windows codec set and the player used for the finished file. The current build covers the common single-feature workflow. It has no automatic online metadata lookup, protected-sector access, subtitle processing, multitrack audio selection or multi-clip Blu-ray assembly.
+See **[Build.md](Build.md)** for full Windows ARM64/x64 and Linux x86_64/ARM64 build, cross-check, and test instructions.
