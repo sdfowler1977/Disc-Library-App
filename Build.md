@@ -13,16 +13,18 @@ See **[BUILD_PLAN.md](BUILD_PLAN.md)** for the full State-of-the-Art architectur
 ## Release Builds (Stripped ThinLTO)
 
 ```powershell
-# Windows ARM64 (Snapdragon X Elite / X2)
+# Windows ARM64 (Snapdragon X Elite / X2) + Windows Virtual Camera COM Provider DLL
 cargo build --release --bins
+cargo build --release --manifest-path crates/disc-vcam-source/Cargo.toml
 
 # Windows x64 cross-check / build
 cargo check --bins --target x86_64-pc-windows-msvc
 cargo build --release --target x86_64-pc-windows-msvc --bins
 
-# Linux x86_64 cross-check / build
+# Linux x86_64 / aarch64 (DGX Spark / QNAP) cross-check / build
 cargo check --bins --target x86_64-unknown-linux-gnu
 cargo build --release --target x86_64-unknown-linux-gnu --bins
+# On Linux hosts: ./packaging/linux/build-release.sh  or  ./packaging/qnap/build-qpkg.sh
 ```
 
 ## Verification Suites
@@ -52,8 +54,14 @@ cargo test --bin disc-library "vsr_engine"
 --drives                                      List optical drives and mounted discs
 --scan DISC_ROOT                              Inspect DVD / Blu-ray structure
 --probe VIDEO                                 Pure-Rust container/stream probe
+--hw-verify [--quick]                         Cross-platform live hardware matrix & VSR/H.264/AAC smoke verification
 --vsr-status                                  Inspect active HardwareProfile & VSR architecture routing
 --accel-probe                                 Probe DXCore/DirectML/WinML QNN/CUDA accelerators
+--vcam-status                                 Inspect Windows Virtual Camera COM & MFCreateVirtualCamera readiness
+--vcam-register [DLL_PATH]                    Register per-user HKCU COM server for disc_vcam_source.dll (zero admin)
+--vcam-unregister                             Remove per-user HKCU COM registration for disc_vcam_source.dll
+--aacs-status [KEYDB_PATH]                    Inspect Blu-ray AACS KEYDB.cfg & BD+ readiness
+--aacs-import PATH_TO_KEYDB.CFG               Validate and install KEYDB.cfg atomically for Blu-ray AACS decryption
 --convert INPUT OUTPUT [options]              Universal pure-Rust video/FLAC/WAV/M4A/AC3/SRT converter
 --stream-ingest URL --out DIR --title NAME    Pure-Rust HLS / MPEG-DASH / RTSP / MPEG-TS direct stream capture
 --set-title VIDEO.mp4 "Clean Movie Title"     Losslessly update MP4 ©nam title metadata in place

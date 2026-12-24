@@ -1,6 +1,6 @@
 # Frame Accelerator & Unified Multi-Architecture VSR Runtime (Current SOTA)
 
-Updated: 2026-12-24 (PR #1 – PR #33 merged on `master`).
+Updated: 2026-12-24 (PR #1 – PR #40 merged on `master`).
 See **[../BUILD_PLAN.md](../BUILD_PLAN.md)** for the full workspace build plan and agent handoff rules.
 
 ## Unified Multi-Architecture Video Super-Resolution (`src/vsr_engine.rs`)
@@ -33,6 +33,7 @@ Disc Library runs **one causal 0-lookahead pure-Rust VSR runtime** shared identi
 ## Command Line & Diagnostics
 
 ```text
+--hw-verify [--quick]
 --vsr-status
 --accel-probe [--accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID]
 --accel-bench INPUT.ppm --out DIRECTORY [--scale N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]
