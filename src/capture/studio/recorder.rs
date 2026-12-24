@@ -601,6 +601,7 @@ fn run(
     }));
     let mut program = ProgramOutputs(Vec::new());
     let has_replay = replay.is_some();
+    let replay_aux = replay.clone();
     if let Some(replay) = replay {
         program.0.push(Box::new(ReplaySink { ring: replay, first: true }));
     }
@@ -867,7 +868,7 @@ fn run(
             }
         }
         let (loopback_chunk, mic_chunk) = audio.read_inputs();
-        let (chunk, stream_chunk_override, measured_tracks) = mix_scene_audio(
+        let mixed = mix_scene_audio(
             &mut session,
             pts,
             loopback_chunk,
@@ -877,14 +878,17 @@ fn run(
             &audio_dsp,
             &mut audio_dsp_state,
         )?;
+        let chunk = mixed.program;
+        let vod_replay_bytes = mixed.stream_override.as_ref().map(|c| {
+            let mut bytes = Vec::with_capacity(c.samples.len() * 2);
+            for &s in &c.samples {
+                bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            bytes
+        });
+        let measured_tracks = mixed.measured;
         if let Ok(mut guard) = stream_audio_override.lock() {
-            *guard = stream_chunk_override.map(|c| {
-                let mut bytes = Vec::with_capacity(c.samples.len() * 2);
-                for s in c.samples {
-                    bytes.extend_from_slice(&s.to_le_bytes());
-                }
-                bytes
-            });
+            *guard = vod_replay_bytes.clone();
         }
         // Update measured per-track audio meter levels with configured decay (0.0 when silent).
         let decay = audio_dsp.meter_decay_factor;
@@ -909,6 +913,37 @@ fn run(
         }
 
         let frame = session.step(pts, chunk.as_ref())?;
+        // Feed isolated auxiliary audio tracks (Track 1: Microphone, Track 2: VOD Clean,
+        // Track 3: Desktop Audio) into the shared ReplayBuffer after session.step so
+        // Track 0 (Program Mix) and all isolated tracks stay frame-accurate in one MP4.
+        if let Some(ref replay_ring) = replay_aux {
+            let has_aux = mixed.isolated_mic.is_some() || vod_replay_bytes.is_some();
+            if has_aux {
+                if let Ok(mut ring) = replay_ring.lock() {
+                    if let Some(ref mic_iso) = mixed.isolated_mic {
+                        let _ = ring.push(ReplayPacket {
+                            kind: ReplayKind::AudioAux(1),
+                            pts_ms: pts,
+                            bytes: super::encoder::audio_packet_bytes(mic_iso),
+                        });
+                    }
+                    if let Some(ref vod_bytes) = vod_replay_bytes {
+                        let _ = ring.push(ReplayPacket {
+                            kind: ReplayKind::AudioAux(2),
+                            pts_ms: pts,
+                            bytes: vod_bytes.clone(),
+                        });
+                    }
+                    if let Some(ref desk_iso) = mixed.isolated_desktop {
+                        let _ = ring.push(ReplayPacket {
+                            kind: ReplayKind::AudioAux(3),
+                            pts_ms: pts,
+                            bytes: super::encoder::audio_packet_bytes(desk_iso),
+                        });
+                    }
+                }
+            }
+        }
         if vcam_enabled {
             if let Some(ref mut vc) = vcam_ring {
                 let mut rgba = Vec::with_capacity(frame.canvas.bgra.len());
@@ -1444,6 +1479,27 @@ fn apply_live_audio_restoration(samples: &mut [f64], preset: &str) {
     }
 }
 
+struct MixedSceneAudio {
+    program: Option<AudioChunk>,
+    stream_override: Option<AudioChunk>,
+    isolated_mic: Option<AudioChunk>,
+    isolated_desktop: Option<AudioChunk>,
+    measured: std::collections::BTreeMap<u64, (f32, f32)>,
+}
+
+fn scale_pcm_chunk(audio: &AudioChunk, level: f64) -> AudioChunk {
+    let samples = audio
+        .samples
+        .iter()
+        .map(|&s| (f64::from(s) * level).round().clamp(-32768.0, 32767.0) as i16)
+        .collect();
+    AudioChunk {
+        sample_rate: audio.sample_rate,
+        channels: audio.channels,
+        samples,
+    }
+}
+
 fn mix_scene_audio(
     session: &mut StudioSession,
     pts_ms: u64,
@@ -1453,11 +1509,7 @@ fn mix_scene_audio(
     solo_tracks: &std::collections::BTreeSet<u64>,
     dsp: &AudioMixDspConfig,
     dsp_state: &mut AudioMixDspState,
-) -> R<(
-    Option<AudioChunk>,
-    Option<AudioChunk>,
-    std::collections::BTreeMap<u64, (f32, f32)>,
-)> {
+) -> R<MixedSceneAudio> {
     let any_solo = !solo_tracks.is_empty();
     let any_input_solo = solo_tracks.iter().any(|&t| t >= 2);
     let track_allowed = |track: u64| -> bool {
@@ -1497,6 +1549,8 @@ fn mix_scene_audio(
     let mut samples = Vec::<f64>::new();
     let need_separate_stream = dsp.stream_audio_track > 1 || dsp.vod_track_enabled;
     let mut stream_samples = Vec::<f64>::new();
+    let mut isolated_desktop: Option<AudioChunk> = None;
+    let mut isolated_mic: Option<AudioChunk> = None;
     let add_to = |buf: &mut Vec<f64>, audio: &AudioChunk, level: f64| -> R<()> {
         if audio.sample_rate != 48_000 || audio.channels != 2 {
             return Err("Scene audio source must provide stereo PCM at 48 kHz".into());
@@ -1521,13 +1575,19 @@ fn mix_scene_audio(
         if need_separate_stream && dsp.stream_audio_track == 1 {
             add_to(&mut stream_samples, &audio, loop_gain)?;
         }
+        if loop_gain > 0.0 {
+            isolated_desktop = Some(scale_pcm_chunk(&audio, loop_gain));
+        }
     }
-    // Track 2: Live OS Microphone / Aux 1 capture (`WasapiMicCapture` on Windows).
+    // Track 2: Live OS Microphone / Aux 1 capture (`WasapiMicCapture` on Windows, PipeWire/ALSA on Linux).
     let mut next_scene_track_id = 2u64;
     if let Some(mic_audio) = mic_input {
         let mic_gain = gain(2);
         measured.insert(2, measure_pcm_meter(&mic_audio.samples, mic_gain, &dsp.meter_type));
         add_to(&mut samples, &mic_audio, mic_gain)?;
+        if mic_gain > 0.0 {
+            isolated_mic = Some(scale_pcm_chunk(&mic_audio, mic_gain));
+        }
         if need_separate_stream {
             let include_in_stream = if dsp.stream_audio_track > 1 {
                 dsp.stream_audio_track == 2
@@ -1567,7 +1627,13 @@ fn mix_scene_audio(
         }
     }
     if samples.is_empty() {
-        return Ok((None, None, measured));
+        return Ok(MixedSceneAudio {
+            program: None,
+            stream_override: None,
+            isolated_mic,
+            isolated_desktop,
+            measured,
+        });
     }
     let master = if dsp.enabled_tracks.as_ref().is_some_and(|set| !set.contains(&1)) {
         0.0
@@ -1645,15 +1711,17 @@ fn mix_scene_audio(
             .collect(),
     });
     measured.insert(1, measure_pcm_meter(&out_samples, 1.0, &dsp.meter_type));
-    Ok((
-        Some(AudioChunk {
+    Ok(MixedSceneAudio {
+        program: Some(AudioChunk {
             sample_rate: 48_000,
             channels: 2,
             samples: out_samples,
         }),
-        stream_out,
+        stream_override: stream_out,
+        isolated_mic,
+        isolated_desktop,
         measured,
-    ))
+    })
 }
 
 pub fn parse_color_source_bgra(id: &str) -> [u8; 4] {
@@ -3552,7 +3620,7 @@ mod tests {
             channels: 2,
             samples: mic_samples,
         };
-        let (mixed, _, meters) = mix_scene_audio(
+        let result = mix_scene_audio(
             &mut session,
             0,
             None,
@@ -3563,7 +3631,9 @@ mod tests {
             &mut state,
         )
         .unwrap();
-        let mixed = mixed.expect("mic audio must produce mixed output");
+        let mixed = result.program.expect("mic audio must produce mixed output");
+        assert!(result.isolated_mic.is_some(), "isolated mic track must be captured for multi-track replay");
+        let meters = result.measured;
         assert!(meters.get(&2).is_some_and(|&(lvl, _)| lvl > 0.05), "Track 2 meter must measure live mic");
         assert!(meters.get(&1).is_some_and(|&(lvl, _)| lvl > 0.05), "Master Track 1 meter must reflect mix");
 

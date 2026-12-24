@@ -222,6 +222,51 @@ fn main() {
         }
         return;
     }
+    if a.get(1).is_some_and(|s| s == "--aacs-status") {
+        let st = aacs::keydb_status(a.get(2).map(String::as_str));
+        let json = serde_json::json!({
+            "ready": st.ready(),
+            "primary_path": st.primary_path.map(|p| p.display().to_string()),
+            "default_install_path": st.default_install_path.display().to_string(),
+            "found_paths": st.found_paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "total_discs": st.total_discs,
+            "unit_key_discs": st.unit_key_discs,
+            "vuk_discs": st.vuk_discs,
+            "media_key_discs": st.media_key_discs,
+            "processing_keys": st.processing_keys,
+            "bdplus_tables": st.bdplus_tables,
+        });
+        println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--aacs-import") {
+        let Some(src) = a.get(2) else {
+            eprintln!("Usage: disc-library --aacs-import <path-to-KEYDB.cfg>");
+            std::process::exit(1);
+        };
+        match aacs::import_keydb(std::path::Path::new(src)) {
+            Ok(st) => {
+                let json = serde_json::json!({
+                    "imported": true,
+                    "ready": st.ready(),
+                    "installed_path": st.default_install_path.display().to_string(),
+                    "primary_path": st.primary_path.map(|p| p.display().to_string()),
+                    "total_discs": st.total_discs,
+                    "unit_key_discs": st.unit_key_discs,
+                    "vuk_discs": st.vuk_discs,
+                    "media_key_discs": st.media_key_discs,
+                    "processing_keys": st.processing_keys,
+                    "bdplus_tables": st.bdplus_tables,
+                });
+                println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if a.get(1).is_some_and(|s| s == "--legacy-intake") {
         println!("{}", legacy_intake::cli(&a).unwrap_or_default());
         return;

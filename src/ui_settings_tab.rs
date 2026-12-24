@@ -830,8 +830,79 @@ impl App {
         self.btn(c, ix + search_w + 8, body + 6, 74, 26, "cfg:search_clear", "Clear", 0);
         self.btn(c, ix + search_w + 88, body + 6, (iw - search_w - 88).max(110), 26, "cfg:reset_overrides", "Reset overrides", 0);
 
+        // Blu-ray AACS KEYDB.cfg & BD+ Manager strip on Tab 4 (Disc, Tape & Compute).
+        let mut rows_y = body + 40;
+        if self.settings_tab == 4 {
+            let custom_keydb = self
+                .studio_settings
+                .get_text("disc.aacs_keydb_path")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            if self.aacs_status.is_none() {
+                self.aacs_status = Some(crate::aacs::keydb_status(custom_keydb.as_deref()));
+            }
+            let st = self.aacs_status.as_ref().unwrap();
+            let bar_y = body + 38;
+            let bar_h = 46;
+            c.panel(
+                ix,
+                bar_y,
+                iw,
+                bar_h,
+                6,
+                FIELD,
+                if st.ready() { GREEN } else { AMBER },
+            );
+            let title_line = if st.ready() {
+                format!(
+                    "Blu-ray AACS Key Database · Ready ({} discs · {} unit keys · {} VUK · {} PK · {} BD+)",
+                    st.total_discs,
+                    st.unit_key_discs,
+                    st.vuk_discs,
+                    st.processing_keys,
+                    st.bdplus_tables,
+                )
+            } else {
+                "Blu-ray AACS Key Database · Not installed (import KEYDB.cfg for encrypted Blu-ray)".into()
+            };
+            let sub_line = match &st.primary_path {
+                Some(p) => format!("Active file: {}", p.display()),
+                None => format!("Install path: {}", st.default_install_path.display()),
+            };
+            c.txt(
+                ix + 10,
+                bar_y + 6,
+                iw - 256,
+                &title_line,
+                12,
+                true,
+                if st.ready() { GREEN } else { AMBER },
+            );
+            c.txt(ix + 10, bar_y + 24, iw - 256, &sub_line, 11, false, SOFT);
+            self.btn(
+                c,
+                ix + iw - 242,
+                bar_y + 9,
+                156,
+                28,
+                "cfg:aacs_import",
+                "Import KEYDB.cfg...",
+                if st.ready() { 2 } else { 1 },
+            );
+            self.btn(
+                c,
+                ix + iw - 80,
+                bar_y + 9,
+                72,
+                28,
+                "cfg:aacs_refresh",
+                "Refresh",
+                0,
+            );
+            rows_y = bar_y + bar_h + 8;
+        }
+
         // Paged editable rows
-        let rows_y = body + 40;
         let foot_h = 34;
         let row_h = 36;
         let per_page = ((y + h - foot_h - rows_y) / row_h).max(1) as usize;
@@ -1156,6 +1227,46 @@ impl App {
                 self.settings_editing = Some(("@search".into(), self.settings_search.clone()));
                 self.all = true;
                 return Some(Ok(()));
+            }
+            "cfg:aacs_refresh" => {
+                let custom = self
+                    .studio_settings
+                    .get_text("disc.aacs_keydb_path")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty());
+                let st = crate::aacs::keydb_status(custom.as_deref());
+                let msg = if st.ready() {
+                    format!(
+                        "Blu-ray AACS ready: {} discs ({} unit keys, {} VUK, {} PK).",
+                        st.total_discs, st.unit_key_discs, st.vuk_discs, st.processing_keys
+                    )
+                } else {
+                    format!(
+                        "No KEYDB.cfg found yet (default folder: {}).",
+                        st.default_install_path.display()
+                    )
+                };
+                self.aacs_status = Some(st);
+                self.status = msg;
+                return Some(Ok(()));
+            }
+            "cfg:aacs_import" => {
+                let Some(picked) = crate::native::pick(self.win, false, "Select Blu-ray AACS KEYDB.cfg") else {
+                    return Some(Ok(()));
+                };
+                match crate::aacs::import_keydb(&picked) {
+                    Ok(st) => {
+                        let installed = st.default_install_path.display().to_string();
+                        let _ = self.apply_studio_json_setting("disc.aacs_keydb_path", &installed);
+                        self.status = format!(
+                            "Imported KEYDB.cfg ({} discs, {} processing keys) to {installed}.",
+                            st.total_discs, st.processing_keys
+                        );
+                        self.aacs_status = Some(st);
+                        return Some(Ok(()));
+                    }
+                    Err(e) => return Some(Err(e)),
+                }
             }
             "cfg:search_clear" => {
                 self.settings_search.clear();

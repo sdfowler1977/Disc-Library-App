@@ -543,6 +543,181 @@ impl KeyDb {
     }
 }
 
+/// Default per-user installation path for `KEYDB.cfg`.
+pub fn default_keydb_install_path() -> PathBuf {
+    crate::overrides::default_data_dir()
+        .join("aacs")
+        .join("KEYDB.cfg")
+}
+
+/// Summary of discovered Blu-ray AACS `KEYDB.cfg` files and BD+ patch tables.
+#[derive(Debug, Clone, Default)]
+pub struct KeyDbStatus {
+    pub found_paths: Vec<PathBuf>,
+    pub primary_path: Option<PathBuf>,
+    pub default_install_path: PathBuf,
+    pub total_discs: usize,
+    pub unit_key_discs: usize,
+    pub vuk_discs: usize,
+    pub media_key_discs: usize,
+    pub processing_keys: usize,
+    pub bdplus_tables: usize,
+}
+
+impl KeyDbStatus {
+    pub fn ready(&self) -> bool {
+        self.total_discs > 0 || self.processing_keys > 0
+    }
+}
+
+fn count_bdplus_tables_in(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("convtab") || ext.eq_ignore_ascii_case("bin")
+                    })
+        })
+        .count()
+}
+
+/// Inspect all `KEYDB.cfg` search locations and return aggregated Blu-ray AACS readiness.
+pub fn keydb_status(custom_path: Option<&str>) -> KeyDbStatus {
+    let configured = custom_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(load_configured_keydb_path);
+    let mut status = KeyDbStatus {
+        default_install_path: default_keydb_install_path(),
+        ..Default::default()
+    };
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut merged = KeyDb::default();
+    for path in keydb_search_paths(configured.as_deref()) {
+        if !path.is_file() {
+            continue;
+        }
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen.iter().any(|p| p == &canon) {
+            continue;
+        }
+        seen.push(canon);
+        if status.primary_path.is_none() {
+            status.primary_path = Some(path.clone());
+        }
+        status.found_paths.push(path.clone());
+        if let Ok(bytes) = fs::read(&path) {
+            let text = String::from_utf8_lossy(&bytes);
+            let parsed = KeyDb::parse(&text);
+            for (disc_id, entry) in parsed.discs {
+                let dst = merged.discs.entry(disc_id).or_default();
+                if dst.title.is_empty() && !entry.title.is_empty() {
+                    dst.title = entry.title;
+                }
+                for (idx, uk) in entry.unit_keys {
+                    if !dst.unit_keys.iter().any(|(k, _)| *k == idx) {
+                        dst.unit_keys.push((idx, uk));
+                    }
+                }
+                if dst.vuk.is_none() {
+                    dst.vuk = entry.vuk;
+                }
+                if dst.media_key.is_none() {
+                    dst.media_key = entry.media_key;
+                }
+                if dst.volume_id.is_none() {
+                    dst.volume_id = entry.volume_id;
+                }
+            }
+            for pk in parsed.processing_keys {
+                if !merged.processing_keys.contains(&pk) {
+                    merged.processing_keys.push(pk);
+                }
+            }
+        }
+    }
+    status.total_discs = merged.discs.len();
+    status.unit_key_discs = merged
+        .discs
+        .values()
+        .filter(|e| !e.unit_keys.is_empty())
+        .count();
+    status.vuk_discs = merged.discs.values().filter(|e| e.vuk.is_some()).count();
+    status.media_key_discs = merged
+        .discs
+        .values()
+        .filter(|e| e.media_key.is_some())
+        .count();
+    status.processing_keys = merged.processing_keys.len();
+
+    let mut bdplus_dirs = vec![crate::overrides::default_data_dir().join("aacs").join("bdplus")];
+    if let Some(parent) = status.primary_path.as_deref().and_then(Path::parent) {
+        let sibling = parent.join("bdplus");
+        if !bdplus_dirs.iter().any(|d| d == &sibling) {
+            bdplus_dirs.push(sibling);
+        }
+    }
+    for dir in bdplus_dirs {
+        status.bdplus_tables += count_bdplus_tables_in(&dir);
+    }
+    status
+}
+
+/// Validate and atomically install a user-provided `KEYDB.cfg` into `dest`.
+pub fn import_keydb_to(source: &Path, dest: &Path) -> R<KeyDbStatus> {
+    if !source.is_file() {
+        return Err(format!("KEYDB file not found: {}", source.display()));
+    }
+    let meta = fs::metadata(source).map_err(|e| format!("Cannot read KEYDB metadata: {e}"))?;
+    if meta.len() == 0 {
+        return Err("Selected KEYDB.cfg file is empty.".into());
+    }
+    if meta.len() > 64 * 1024 * 1024 {
+        return Err("Selected KEYDB.cfg exceeds the 64 MiB safety limit.".into());
+    }
+    let bytes = fs::read(source).map_err(|e| format!("Cannot read KEYDB.cfg: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let parsed = KeyDb::parse(&text);
+    if parsed.discs.is_empty() && parsed.processing_keys.is_empty() {
+        return Err(
+            "Selected file is not a valid AACS KEYDB.cfg (0 disc keys and 0 processing keys found)."
+                .into(),
+        );
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create AACS directory {}: {e}", parent.display()))?;
+    }
+    let same_file = fs::canonicalize(source)
+        .ok()
+        .zip(fs::canonicalize(dest).ok())
+        .is_some_and(|(a, b)| a == b);
+    if !same_file {
+        let tmp = dest.with_extension("cfg.tmp");
+        fs::write(&tmp, &bytes).map_err(|e| format!("Cannot write temporary KEYDB.cfg: {e}"))?;
+        if let Err(err) = fs::rename(&tmp, dest) {
+            let _ = fs::remove_file(dest);
+            fs::rename(&tmp, dest)
+                .map_err(|e2| format!("Cannot install KEYDB.cfg ({err}; retry: {e2})"))?;
+        }
+    }
+    Ok(keydb_status(dest.to_str()))
+}
+
+/// Validate and install a user-provided `KEYDB.cfg` into the default per-user AACS folder.
+pub fn import_keydb(source: &Path) -> R<KeyDbStatus> {
+    let dest = default_keydb_install_path();
+    import_keydb_to(source, &dest)
+}
+
 /// Candidate `KEYDB.cfg` locations checked in priority order.
 pub fn keydb_search_paths(custom_path: Option<&str>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -979,6 +1154,39 @@ mod tests {
         let was_enc = dec.decrypt_aligned_unit(0, &mut enc_unit).expect("decrypt aligned unit");
         assert!(was_enc);
         assert_eq!(enc_unit, plain_unit);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keydb_import_validates_installs_and_reports_status() {
+        let dir = crate::media_pipeline::scratch_dir("aacs", "keydb_import");
+        let src = dir.join("source_KEYDB.cfg");
+        let dst = dir.join("installed").join("KEYDB.cfg");
+        let bdplus_dir = dir.join("installed").join("bdplus");
+        fs::create_dir_all(&bdplus_dir).unwrap();
+        fs::write(bdplus_dir.join("ABCDEF.convtab"), b"BDP1\x00\x00\x00\x00\x00\x00\x00\x00").unwrap();
+
+        let bad = dir.join("not_a_keydb.txt");
+        fs::write(&bad, "just some plain text without keys\n").unwrap();
+        assert!(import_keydb_to(&bad, &dst).is_err());
+
+        let sample = "\
+| PK | 0x00112233445566778899AABBCCDDEEFF
+0x0123456789ABCDEF0123456789ABCDEF01234567 = Movie One | V | 0x112233445566778899AABBCCDDEEFF00 | U | 1-0xAABBCCDDEEFF00112233445566778899
+0xFEDCBA9876543210FEDCBA9876543210FEDCBA98 = Movie Two | M | 0x102030405060708090A0B0C0D0E0F001 | I | 0x0102030405060708090A0B0C0D0E0F10
+";
+        fs::write(&src, sample).unwrap();
+        let status = import_keydb_to(&src, &dst).expect("import valid KEYDB.cfg");
+        assert!(dst.is_file());
+        assert!(status.ready());
+        assert_eq!(status.primary_path.as_deref(), Some(dst.as_path()));
+        assert!(status.total_discs >= 2);
+        assert!(status.unit_key_discs >= 1);
+        assert!(status.vuk_discs >= 1);
+        assert!(status.media_key_discs >= 1);
+        assert!(status.processing_keys >= 1);
+        assert!(status.bdplus_tables >= 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
