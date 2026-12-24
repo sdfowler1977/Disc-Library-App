@@ -29,6 +29,7 @@ pub mod mp2;
 pub mod mp4;
 pub mod mpeg2;
 pub mod mux;
+pub mod opus_celt;
 pub mod picture_clock;
 pub mod profile;
 pub mod ps;
