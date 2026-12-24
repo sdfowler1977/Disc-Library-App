@@ -621,11 +621,16 @@ fn run(
         .as_ref()
         .and_then(|r| r.get_text("stream.extra_endpoints").ok())
         .unwrap_or_default();
+    let whip_bearer_token = runtime_reg
+        .as_ref()
+        .and_then(|r| r.get_text("stream.whip_bearer_token").ok())
+        .filter(|s| !s.trim().is_empty());
     let stream_audio_override: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
 
-    // Replay and ALL live streaming outputs (RTMP, RTMPS, and SRT — including
-    // simultaneous multi-destination simulcast fan-out!) share one encoded H.264/AAC
-    // program and one media clock, with independent ResilientSink isolation per target.
+    // Replay and ALL live streaming outputs (RTMP, RTMPS, SRT, and WHIP —
+    // including simultaneous multi-destination simulcast fan-out!) share one
+    // hardware-accelerated H.264/Audio program and one media clock, with
+    // independent ResilientSink isolation per target.
     let endpoint_text = settings.studio.stream_endpoint.trim().to_string();
     let endpoints = collect_stream_endpoints(&endpoint_text, &extra_endpoints_raw);
     let mut destination_failures: Vec<(String, Arc<Mutex<Option<String>>>)> = Vec::new();
@@ -657,6 +662,12 @@ fn run(
                         Duration::from_secs(10),
                     )?)
                 }
+                Endpoint::Whip { .. } => Box::new(super::whip::WhipStreamSink::connect(
+                    &endpoint,
+                    StreamTracks::BOTH,
+                    whip_bearer_token.as_deref(),
+                    Duration::from_secs(12),
+                )?),
             };
             Ok(sink)
         })();
@@ -1060,13 +1071,18 @@ pub fn collect_stream_endpoints(primary: &str, extra: &str) -> Vec<String> {
     out
 }
 
-/// Strip stream key from an endpoint URL for safe diagnostic reporting.
+/// Strip stream key or WHIP bearer token from an endpoint URL for safe diagnostic reporting.
 fn redact_stream_url(url: &str) -> String {
     if let Ok(ep) = Endpoint::parse(url) {
         match ep {
             Endpoint::Rtmp { host, port, app, .. } => format!("rtmp://{host}:{port}/{app}/***"),
             Endpoint::Rtmps { host, port, app, .. } => format!("rtmps://{host}:{port}/{app}/***"),
             Endpoint::Srt { host, port, .. } => format!("srt://{host}:{port}"),
+            Endpoint::Whip { secure, host, port, path, .. } => {
+                let clean_path = path.split('?').next().unwrap_or("/whip");
+                let scheme = if secure { "whips" } else { "whip" };
+                format!("{scheme}://{host}:{port}{clean_path}")
+            }
         }
     } else {
         "stream".into()

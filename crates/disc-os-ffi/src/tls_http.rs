@@ -38,8 +38,20 @@ pub struct Request<'a> {
 pub struct Reply {
     /// The HTTP status code.
     pub code: u16,
+    /// HTTP response headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
     /// The response body.
     pub body: Vec<u8>,
+}
+
+impl Reply {
+    /// Look up the first response header matching `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 /// Whether this build can open an encrypted connection.
@@ -852,6 +864,7 @@ mod winhttp {
     const DISABLE_COOKIES: u32 = 0x0000_0001;
     const DISABLE_REDIRECTS: u32 = 0x0000_0002;
     const QUERY_STATUS_CODE: u32 = 19;
+    const QUERY_RAW_HEADERS_CRLF: u32 = 22;
     const QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
     const READ_BLOCK: usize = 16 * 1024;
 
@@ -1072,6 +1085,46 @@ mod winhttp {
             return Err(failed("The peer answer carried no status"));
         }
 
+        let mut resp_headers: Vec<(String, String)> = Vec::new();
+        let mut raw_hdr_bytes = 0u32;
+        // SAFETY: size probe for WINHTTP_QUERY_RAW_HEADERS_CRLF.
+        unsafe {
+            let _ = WinHttpQueryHeaders(
+                request_handle.0,
+                QUERY_RAW_HEADERS_CRLF,
+                ptr::null(),
+                ptr::null_mut(),
+                &mut raw_hdr_bytes,
+                ptr::null_mut(),
+            );
+        }
+        if raw_hdr_bytes > 0 && raw_hdr_bytes <= 64 * 1024 {
+            let mut wide_buf = vec![0u16; (raw_hdr_bytes as usize + 1) / 2];
+            // SAFETY: `wide_buf` holds at least `raw_hdr_bytes` bytes.
+            if unsafe {
+                WinHttpQueryHeaders(
+                    request_handle.0,
+                    QUERY_RAW_HEADERS_CRLF,
+                    ptr::null(),
+                    wide_buf.as_mut_ptr().cast(),
+                    &mut raw_hdr_bytes,
+                    ptr::null_mut(),
+                )
+            } != 0
+            {
+                let units = (raw_hdr_bytes as usize / 2).min(wide_buf.len());
+                let text = String::from_utf16_lossy(&wide_buf[..units]);
+                for line in text.split("\r\n").skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let key = k.trim();
+                        if !key.is_empty() {
+                            resp_headers.push((key.to_owned(), v.trim().to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+
         let mut body = Vec::new();
         let mut block = [0u8; READ_BLOCK];
         while body.len() < request.max_reply {
@@ -1107,6 +1160,7 @@ mod winhttp {
         }
         Ok(Reply {
             code: u16::try_from(code).unwrap_or(0),
+            headers: resp_headers,
             body,
         })
     }
@@ -1333,7 +1387,22 @@ mod system_tls {
                     }
                 }
             };
-            Ok(Reply { code, body })
+            let mut resp_headers = Vec::new();
+            if let Ok(head_text) = std::str::from_utf8(&raw[..head_end]) {
+                for line in head_text.split("\r\n").skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let key = k.trim();
+                        if !key.is_empty() {
+                            resp_headers.push((key.to_owned(), v.trim().to_owned()));
+                        }
+                    }
+                }
+            }
+            Ok(Reply {
+                code,
+                headers: resp_headers,
+                body,
+            })
         }
 
         /// Read one block of answer data, stopping at the size limit.
