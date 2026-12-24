@@ -2314,6 +2314,48 @@ pub fn capture_region_bgra(rect: CaptureRect) -> R<(usize, usize, Vec<u8>)> {
 #[cfg(target_os = "linux")]
 pub use platform::X11CaptureSession;
 
+/// Unified Linux persistent display capture session: prefers native Wayland
+/// PipeWire ScreenCast (`xdg-desktop-portal` + `libpipewire-0.3.so.0`) when
+/// running under Wayland, and falls back seamlessly to `X11CaptureSession`.
+#[cfg(target_os = "linux")]
+pub enum LinuxDisplaySession {
+    WaylandPipeWire(crate::wayland_pipewire::WaylandPipeWireSession),
+    X11(platform::X11CaptureSession),
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxDisplaySession {
+    pub fn open() -> R<Self> {
+        if crate::wayland_pipewire::is_wayland_session() {
+            if let Ok(pw) = crate::wayland_pipewire::WaylandPipeWireSession::open() {
+                return Ok(Self::WaylandPipeWire(pw));
+            }
+        }
+        Ok(Self::X11(platform::X11CaptureSession::open()?))
+    }
+
+    pub fn backend_label(&self) -> &'static str {
+        match self {
+            Self::WaylandPipeWire(_) => "Wayland PipeWire ScreenCast",
+            Self::X11(_) => "X11",
+        }
+    }
+
+    pub fn capture_region_bgra(&mut self, rect: CaptureRect) -> R<(usize, usize, Vec<u8>)> {
+        match self {
+            Self::WaylandPipeWire(pw) => pw.capture_region_bgra(rect),
+            Self::X11(x11) => x11.capture_region_bgra(rect),
+        }
+    }
+
+    pub fn bounds(&self) -> CaptureRect {
+        match self {
+            Self::WaylandPipeWire(pw) => pw.bounds(),
+            Self::X11(x11) => x11.bounds(),
+        }
+    }
+}
+
 /// Hold the system and display awake for the lifetime of a recording.
 pub fn set_keep_awake(enable: bool) -> bool {
     #[cfg(windows)]
