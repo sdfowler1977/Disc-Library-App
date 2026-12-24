@@ -25,5 +25,6 @@ pub mod wayland_pipewire;
 pub mod media_mf;
 #[cfg(target_os = "linux")]
 pub mod media_linux;
+pub mod vulkan_video;
 #[cfg(windows)]
 pub mod capture_win;

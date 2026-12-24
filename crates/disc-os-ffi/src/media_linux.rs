@@ -1931,6 +1931,73 @@ struct VaEncSliceParamHevc {
     va_reserved: [u32; 6],
 }
 
+#[repr(C)]
+struct VaEncSeqParamAv1 {
+    seq_profile: u8,
+    seq_level_idx: u8,
+    seq_tier: u8,
+    hierarchical_flag: u8,
+    intra_period: u32,
+    ip_period: u32,
+    bits_per_second: u32,
+    seq_fields: u32,
+    order_hint_bits_minus_1: u8,
+    _pad0: [u8; 3],
+    va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+struct VaEncPicParamAv1 {
+    frame_width_minus_1: u16,
+    frame_height_minus_1: u16,
+    reconstructed_frame: u32,
+    coded_buf: u32,
+    reference_frames: [u32; 8],
+    ref_frame_ctrl_l0: u32,
+    ref_frame_ctrl_l1: u32,
+    primary_ref_frame: u8,
+    order_hint: u8,
+    refresh_frame_flags: u8,
+    ref_frame_idx: [u8; 7],
+    _pad0: [u8; 2],
+    picture_flags: u32,
+    tile_cols: u8,
+    tile_rows: u8,
+    width_in_sbs_minus_1: [u16; 63],
+    height_in_sbs_minus_1: [u16; 63],
+    base_qindex: u8,
+    y_dc_delta_q: i8,
+    u_dc_delta_q: i8,
+    u_ac_delta_q: i8,
+    v_dc_delta_q: i8,
+    v_ac_delta_q: i8,
+    min_base_qindex: u8,
+    max_base_qindex: u8,
+    qmatrix_flags: u32,
+    mode_control_flags: u32,
+    loop_filter_flags: u32,
+    filter_level: [u8; 2],
+    filter_level_u: u8,
+    filter_level_v: u8,
+    cdef_bits: u8,
+    cdef_damping_minus_3: u8,
+    cdef_y_strengths: [u8; 8],
+    cdef_uv_strengths: [u8; 8],
+    tile_group_obu_hdr_info: u32,
+    number_skip_frames: u8,
+    _pad1: [u8; 3],
+    skip_frames_reduced_size: i32,
+    va_reserved: [u32; 8],
+}
+
+#[repr(C)]
+struct VaEncTileGroupAv1 {
+    tg_start: u8,
+    tg_end: u8,
+    _pad0: [u8; 2],
+    va_reserved: [u32; 4],
+}
+
 type VaCreateSurfaces = unsafe extern "C" fn(
     dpy: P,
     format: u32,
@@ -2035,9 +2102,6 @@ impl VaapiLiveVideoEncoder {
         if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
             return Err(format!("Invalid VA-API video dimensions: {width}x{height}"));
         }
-        if codec == VideoCodec::Av1 {
-            return Err("VA-API live encoder currently targets H.264 and HEVC".into());
-        }
         let (va_lib, get_display_sym) =
             open_va_libs().ok_or("libva.so.2 / libva-drm.so.2 not present")?;
         macro_rules! va_sym {
@@ -2090,6 +2154,12 @@ impl VaapiLiveVideoEncoder {
             }
             (VideoCodec::Hevc, PixelFormat::P010) => {
                 (PROFILE_HEVC_MAIN10, RT_FORMAT_YUV420_10, VA_FOURCC_P010)
+            }
+            (VideoCodec::Av1, PixelFormat::Nv12) => {
+                (PROFILE_AV1_PROFILE0, RT_FORMAT_YUV420, VA_FOURCC_NV12)
+            }
+            (VideoCodec::Av1, PixelFormat::P010) => {
+                (PROFILE_AV1_PROFILE0, RT_FORMAT_YUV420_10, VA_FOURCC_P010)
             }
             _ => {
                 unsafe { (api.terminate)(display) };
@@ -2234,7 +2304,8 @@ impl VaapiLiveVideoEncoder {
             (VideoCodec::H264, _) => "Linux VA-API H.264",
             (VideoCodec::Hevc, PixelFormat::P010) => "Linux VA-API HEVC 10-bit",
             (VideoCodec::Hevc, PixelFormat::Nv12) => "Linux VA-API HEVC",
-            (VideoCodec::Av1, _) => "Linux VA-API AV1",
+            (VideoCodec::Av1, PixelFormat::P010) => "Linux VA-API AV1 10-bit",
+            (VideoCodec::Av1, PixelFormat::Nv12) => "Linux VA-API AV1",
         }
     }
 
@@ -2511,7 +2582,7 @@ impl VaapiLiveVideoEncoder {
                     slice.ref_pic_list0[0] = ref_frames[0];
                 }
                 bufs.push(self.create_param_buf(VA_BUF_ENC_SLICE, &slice)?);
-            } else {
+            } else if self.codec == VideoCodec::Hevc {
                 // HEVC Main (8-bit NV12) / Main 10 (10-bit P010)
                 let main10 = self.pixel_format == PixelFormat::P010;
                 let aligned_w = (self.width + 15) & !15;
@@ -2597,6 +2668,88 @@ impl VaapiLiveVideoEncoder {
                 slice.max_num_merge_cand = 5;
                 slice.slice_fields = 1; // last_slice_of_pic_flag
                 bufs.push(self.create_param_buf(VA_BUF_ENC_SLICE, &slice)?);
+            } else if self.codec == VideoCodec::Av1 {
+                // AV1 Profile 0 (8-bit NV12 / 10-bit P010) for Intel Arc & AMD RDNA3+
+                let main10 = self.pixel_format == PixelFormat::P010;
+                let order_hint = if is_idr { 0u8 } else { (self.frame_idx & 0x7F) as u8 };
+                let refresh_flags: u8 = if is_idr { 0xFF } else { 0x01 };
+                let pixels_per_sec =
+                    u64::from(self.width) * u64::from(self.height) * u64::from(self.fps.max(1));
+                let seq_level_idx: u8 = if pixels_per_sec > 267_386_880 {
+                    13
+                } else if pixels_per_sec > 133_693_440 {
+                    12
+                } else if pixels_per_sec > 66_846_720 {
+                    9
+                } else {
+                    8
+                };
+                if is_idr {
+                    let seq_obu = crate::h264_annexb::build_vaapi_av1_seq_header_obu(
+                        main10,
+                        self.width,
+                        self.height,
+                        self.fps,
+                    );
+                    self.push_packed_header(&mut bufs, VA_ENC_PACKED_HEADER_SEQUENCE, &seq_obu)?;
+                    let mut seq: VaEncSeqParamAv1 = unsafe { std::mem::zeroed() };
+                    seq.seq_profile = 0; // Main 4:2:0 8/10-bit
+                    seq.seq_level_idx = seq_level_idx;
+                    seq.seq_tier = 0;
+                    seq.intra_period = self.gop_frames;
+                    seq.ip_period = 1;
+                    seq.bits_per_second = self.bitrate_bps;
+                    // enable_order_hint (bit 3) | enable_cdef (bit 10)
+                    seq.seq_fields = (1 << 3) | (1 << 10);
+                    seq.order_hint_bits_minus_1 = 6;
+                    bufs.push(self.create_param_buf(VA_BUF_ENC_SEQ, &seq)?);
+                }
+                let fh_obu = crate::h264_annexb::build_vaapi_av1_frame_header_obu(
+                    is_idr,
+                    order_hint,
+                    refresh_flags,
+                    100,
+                );
+                self.push_packed_header(&mut bufs, VA_ENC_PACKED_HEADER_PICTURE, &fh_obu)?;
+
+                let mut pic: VaEncPicParamAv1 = unsafe { std::mem::zeroed() };
+                pic.frame_width_minus_1 = self.width.saturating_sub(1) as u16;
+                pic.frame_height_minus_1 = self.height.saturating_sub(1) as u16;
+                pic.reconstructed_frame = curr_recon;
+                pic.coded_buf = self.coded_buf;
+                pic.reference_frames = [VA_INVALID_SURFACE; 8];
+                if !is_idr && self.has_ref {
+                    pic.reference_frames[0] = prev_recon;
+                    pic.ref_frame_ctrl_l0 = 1; // LAST_FRAME -> slot 0
+                }
+                pic.primary_ref_frame = 7; // PRIMARY_REF_NONE
+                pic.order_hint = order_hint;
+                pic.refresh_frame_flags = refresh_flags;
+                // frame_type (bits 0..1: 0=KEY, 1=INTER) | show_frame (bit 5)
+                pic.picture_flags = (if is_idr { 0 } else { 1 }) | (1 << 5);
+                pic.tile_cols = 1;
+                pic.tile_rows = 1;
+                pic.width_in_sbs_minus_1[0] = self.width.div_ceil(64).saturating_sub(1) as u16;
+                pic.height_in_sbs_minus_1[0] = self.height.div_ceil(64).saturating_sub(1) as u16;
+                pic.base_qindex = 100;
+                pic.min_base_qindex = 20;
+                pic.max_base_qindex = 220;
+                pic.filter_level = [12, 12];
+                pic.filter_level_u = 6;
+                pic.filter_level_v = 6;
+                pic.cdef_damping_minus_3 = 2;
+                pic.cdef_y_strengths[0] = 4 << 2;
+                pic.cdef_uv_strengths[0] = 2 << 2;
+                pic.tile_group_obu_hdr_info = 1 << 1; // obu_has_size_field = 1
+                bufs.push(self.create_param_buf(VA_BUF_ENC_PIC, &pic)?);
+
+                let tg = VaEncTileGroupAv1 {
+                    tg_start: 0,
+                    tg_end: 0,
+                    _pad0: [0; 2],
+                    va_reserved: [0; 4],
+                };
+                bufs.push(self.create_param_buf(VA_BUF_ENC_SLICE, &tg)?);
             }
 
             // SAFETY: vaBeginPicture -> vaRenderPicture -> vaEndPicture -> vaSyncSurface.
@@ -2699,5 +2852,7 @@ mod nvenc_abi_tests {
         assert_eq!(size_of::<VaConfigAttrib>(), 8);
         assert_eq!(size_of::<VaPictureH264>(), 36);
         assert_eq!(size_of::<VaPictureHevc>(), 28);
+        assert_eq!(size_of::<VaEncSeqParamAv1>(), 40);
+        assert_eq!(size_of::<VaEncTileGroupAv1>(), 20);
     }
 }

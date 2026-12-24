@@ -1038,6 +1038,186 @@ pub fn build_vaapi_hevc_pps_annex_b(init_qp: i32) -> Vec<u8> {
     out
 }
 
+fn write_obu_leb128(out: &mut Vec<u8>, mut val: usize) {
+    loop {
+        let mut b = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+/// Finish an AV1 OBU payload (trailing_one_bit + zero-pad to byte boundary, NO H.264 EPB).
+fn finish_av1_obu_bits(mut w: RbspWriter) -> Vec<u8> {
+    w.write_bit(true);
+    if w.bits_in_cur > 0 {
+        w.cur <<= 8 - w.bits_in_cur;
+        w.bytes.push(w.cur);
+    }
+    w.bytes
+}
+
+fn av1_level_idx(width: u32, height: u32, fps: u32) -> u32 {
+    let pixels_per_sec = u64::from(width) * u64::from(height) * u64::from(fps.max(1));
+    if pixels_per_sec > 267_386_880 {
+        13 // Level 5.1 (4K60)
+    } else if pixels_per_sec > 133_693_440 {
+        12 // Level 5.0 (4K30)
+    } else if pixels_per_sec > 66_846_720 {
+        9 // Level 4.1 (1080p60)
+    } else {
+        8 // Level 4.0 (1080p30)
+    }
+}
+
+/// Build an AOMedia AV1 `OBU_SEQUENCE_HEADER` (`0x0A` + LEB128 size + payload)
+/// matching our Linux VA-API `VAProfileAV1Profile0` low-latency IPPP encoder.
+pub fn build_vaapi_av1_seq_header_obu(
+    main10: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Vec<u8> {
+    let w_val = width.max(16);
+    let h_val = height.max(16);
+    let w_bits = (32 - (w_val - 1).leading_zeros()).clamp(1, 16);
+    let h_bits = (32 - (h_val - 1).leading_zeros()).clamp(1, 16);
+    let lvl = av1_level_idx(w_val, h_val, fps);
+
+    let mut w = RbspWriter::new();
+    w.write_bits(0, 3); // seq_profile = 0 (Main 4:2:0 8/10-bit)
+    w.write_bit(false); // still_picture = 0
+    w.write_bit(false); // reduced_still_picture_header = 0
+    w.write_bit(false); // timing_info_present_flag = 0
+    w.write_bit(false); // initial_display_delay_present_flag = 0
+    w.write_bits(0, 5); // operating_points_cnt_minus_1 = 0
+    w.write_bits(0, 12); // operating_point_idc[0] = 0
+    w.write_bits(lvl, 5); // seq_level_idx[0]
+    if lvl > 7 {
+        w.write_bit(false); // seq_tier[0] = 0 (Main tier)
+    }
+    w.write_bits(w_bits - 1, 4); // frame_width_bits_minus_1
+    w.write_bits(h_bits - 1, 4); // frame_height_bits_minus_1
+    w.write_bits(w_val - 1, w_bits as u8);
+    w.write_bits(h_val - 1, h_bits as u8);
+    w.write_bit(false); // frame_id_numbers_present_flag = 0
+    w.write_bit(false); // use_128x128_superblock = 0 (64x64 SB for universal Intel/AMD LP)
+    w.write_bit(false); // enable_filter_intra = 0
+    w.write_bit(false); // enable_intra_edge_filter = 0
+    w.write_bit(false); // enable_interintra_compound = 0
+    w.write_bit(false); // enable_masked_compound = 0
+    w.write_bit(false); // enable_warped_motion = 0
+    w.write_bit(false); // enable_dual_filter = 0
+    w.write_bit(true); // enable_order_hint = 1
+    w.write_bit(false); // enable_jnt_comp = 0
+    w.write_bit(false); // enable_ref_frame_mvs = 0
+    w.write_bit(false); // seq_choose_screen_content_tools = 0
+    w.write_bit(false); // seq_force_screen_content_tools = 0
+    w.write_bits(6, 3); // order_hint_bits_minus_1 = 6 (7-bit order hint)
+    w.write_bit(false); // enable_superres = 0
+    w.write_bit(true); // enable_cdef = 1
+    w.write_bit(false); // enable_restoration = 0
+    // color_config():
+    w.write_bit(main10); // high_bitdepth (0=8-bit, 1=10-bit)
+    w.write_bit(false); // mono_chrome = 0
+    w.write_bit(true); // color_description_present_flag = 1
+    w.write_bits(1, 8); // color_primaries = CP_BT_709
+    w.write_bits(1, 8); // transfer_characteristics = TC_BT_709
+    w.write_bits(1, 8); // matrix_coefficients = MC_BT_709
+    w.write_bit(false); // color_range = 0 (TV/limited)
+    w.write_bits(0, 2); // chroma_sample_position = CSP_UNKNOWN
+    w.write_bit(false); // separate_uv_delta_q = 0
+    w.write_bit(false); // film_grain_params_present = 0
+
+    let payload = finish_av1_obu_bits(w);
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.push(0x0A); // OBU_SEQUENCE_HEADER (type=1), obu_has_size_field=1
+    write_obu_leb128(&mut out, payload.len());
+    out.extend_from_slice(&payload);
+    out
+}
+
+/// Build an uncompressed AOMedia AV1 `OBU_FRAME_HEADER` (`0x1A` + LEB128 size)
+/// paired with `VAEncPictureParameterBufferAV1` for VA-API live IPPP encoding.
+pub fn build_vaapi_av1_frame_header_obu(
+    keyframe: bool,
+    order_hint: u8,
+    refresh_frame_flags: u8,
+    base_q_idx: u8,
+) -> Vec<u8> {
+    let mut w = RbspWriter::new();
+    w.write_bit(false); // show_existing_frame = 0
+    w.write_bits(if keyframe { 0 } else { 1 }, 2); // KEY_FRAME=0, INTER_FRAME=1
+    w.write_bit(true); // show_frame = 1
+    if !keyframe {
+        w.write_bit(false); // error_resilient_mode = 0
+    }
+    w.write_bit(false); // disable_cdf_update = 0
+    w.write_bit(false); // frame_size_override_flag = 0
+    w.write_bits(u32::from(order_hint & 0x7F), 7); // 7-bit order_hint
+    if !keyframe {
+        w.write_bits(7, 3); // primary_ref_frame = PRIMARY_REF_NONE
+        w.write_bits(u32::from(refresh_frame_flags), 8);
+        // ref_frame_idx[0..7] -> slot 0
+        for _ in 0..7 {
+            w.write_bits(0, 3);
+        }
+        w.write_bit(false); // allow_high_precision_mv = 0
+        w.write_bit(false); // is_filter_switchable = 0
+        w.write_bits(0, 2); // interpolation_filter = EIGHTTAP
+        w.write_bit(false); // is_motion_mode_switchable = 0
+    }
+    w.write_bit(false); // disable_frame_end_update_cdf = 0
+    // tile_info(): uniform 1x1 tile
+    w.write_bit(true); // uniform_tile_spacing_flag
+    w.write_bit(false); // no extra tile cols
+    w.write_bit(false); // no extra tile rows
+    // quantization_params():
+    w.write_bits(u32::from(base_q_idx), 8);
+    w.write_bit(false); // diff_uv_delta = 0 (y_dc_delta)
+    w.write_bit(false); // u_dc_delta
+    w.write_bit(false); // u_ac_delta
+    w.write_bit(false); // using_qmatrix = 0
+    // segmentation_params():
+    w.write_bit(false); // segmentation_enabled = 0
+    // delta_q_params():
+    if base_q_idx > 0 {
+        w.write_bit(false); // delta_q_present = 0
+    }
+    // loop_filter_params():
+    w.write_bits(12, 6); // loop_filter_level[0]
+    w.write_bits(12, 6); // loop_filter_level[1]
+    w.write_bits(6, 6); // loop_filter_level[2]
+    w.write_bits(6, 6); // loop_filter_level[3]
+    w.write_bits(0, 3); // loop_filter_sharpness
+    w.write_bit(false); // loop_filter_delta_enabled
+    // cdef_params():
+    w.write_bits(2, 2); // cdef_damping_minus_3 = 2
+    w.write_bits(0, 2); // cdef_bits = 0 (1 strength)
+    w.write_bits(4, 4); // cdef_y_pri_strength[0]
+    w.write_bits(0, 2); // cdef_y_sec_strength[0]
+    w.write_bits(2, 4); // cdef_uv_pri_strength[0]
+    w.write_bits(0, 2); // cdef_uv_sec_strength[0]
+    // tx_mode():
+    w.write_bit(false); // TX_MODE_LARGEST
+    if !keyframe {
+        w.write_bit(false); // reference_select = SINGLE_REFERENCE
+    }
+    w.write_bit(false); // reduced_tx_set = 0
+
+    let payload = finish_av1_obu_bits(w);
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.push(0x1A); // OBU_FRAME_HEADER (type=3), obu_has_size_field=1
+    write_obu_leb128(&mut out, payload.len());
+    out.extend_from_slice(&payload);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1148,5 +1328,30 @@ mod tests {
         assert_eq!(av1c[1], 0x08, "profile=0, level=8 (4.0)");
         assert_eq!(&av1c[4..], &seq_obu);
         assert_eq!(frame.sample.len(), seq_obu.len() + frame_obu.len());
+    }
+
+    #[test]
+    fn vaapi_packed_av1_seq_and_frame_header_roundtrip_into_av1c() {
+        let seq_8 = build_vaapi_av1_seq_header_obu(false, 1920, 1080, 60);
+        let fh_key = build_vaapi_av1_frame_header_obu(true, 0, 0xFF, 100);
+        let mut bs = seq_8.clone();
+        bs.extend_from_slice(&fh_key);
+        let mut packer = Av1ObuPacker::new();
+        let f8 = packer.pack_obu_stream(&bs).expect("VA-API AV1 8-bit must pack");
+        assert!(f8.keyframe);
+        let av1c8 = f8.config_record.expect("must emit av1C");
+        assert_eq!(av1c8[0], 0x81);
+        assert_eq!(av1c8[1], 9, "Profile 0, Level 4.1 (9) for 1080p60");
+        assert_eq!(av1c8[2] & 0x40, 0, "8-bit high_bitdepth=0");
+
+        let seq_10 = build_vaapi_av1_seq_header_obu(true, 3840, 2160, 60);
+        let mut bs10 = seq_10;
+        bs10.extend_from_slice(&fh_key);
+        let mut packer10 = Av1ObuPacker::new();
+        let f10 = packer10.pack_obu_stream(&bs10).expect("VA-API AV1 10-bit must pack");
+        let av1c10 = f10.config_record.expect("must emit 10-bit av1C");
+        assert_eq!(av1c10[0], 0x81);
+        assert_eq!(av1c10[1], 13, "Profile 0, Level 5.1 (13) for 4K60");
+        assert_ne!(av1c10[2] & 0x40, 0, "10-bit high_bitdepth=1");
     }
 }
