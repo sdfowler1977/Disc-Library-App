@@ -163,6 +163,16 @@ fn main() {
         println!("{}", file_intake::cli(&a).unwrap_or_default());
         return;
     }
+    if a.get(1).is_some_and(|s| s == "--stream-ingest") {
+        match disc_library::stream_ingest::cli(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
     if a.get(1).is_some_and(|s| s == "--legacy-intake") {
         println!("{}", legacy_intake::cli(&a).unwrap_or_default());
         return;
