@@ -1936,6 +1936,8 @@ enum LiveVideoEncoder {
     #[cfg(target_os = "linux")]
     HardwareNvenc(disc_os_ffi::media_linux::NvencLiveVideoEncoder),
     #[cfg(target_os = "linux")]
+    HardwareVulkan(disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder),
+    #[cfg(target_os = "linux")]
     HardwareVaapi(disc_os_ffi::media_linux::VaapiLiveVideoEncoder),
     SoftwareCabac(crate::media_pipeline::h264::RealH264Encoder),
 }
@@ -2032,6 +2034,19 @@ impl LiveVideoEncoder {
                     }
                 }
                 for &(vc, pf) in candidates {
+                    if let Ok(hw) = disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder::open_codec(
+                        vc,
+                        pf,
+                        width as u32,
+                        height as u32,
+                        fps.max(1),
+                        bitrate_kbps,
+                        gop,
+                    ) {
+                        return Self::HardwareVulkan(hw);
+                    }
+                }
+                for &(vc, pf) in candidates {
                     if let Ok(hw) = VaapiLiveVideoEncoder::open_codec(
                         vc,
                         pf,
@@ -2081,6 +2096,18 @@ impl LiveVideoEncoder {
                 }
             },
             #[cfg(target_os = "linux")]
+            Self::HardwareVulkan(hw) => match hw.codec() {
+                disc_os_ffi::media_linux::VideoCodec::H264 => {
+                    disc_os_ffi::h264_annexb::LiveVideoCodec::H264
+                }
+                disc_os_ffi::media_linux::VideoCodec::Hevc => {
+                    disc_os_ffi::h264_annexb::LiveVideoCodec::Hevc
+                }
+                disc_os_ffi::media_linux::VideoCodec::Av1 => {
+                    disc_os_ffi::h264_annexb::LiveVideoCodec::Av1
+                }
+            },
+            #[cfg(target_os = "linux")]
             Self::HardwareVaapi(hw) => match hw.codec() {
                 disc_os_ffi::media_linux::VideoCodec::H264 => {
                     disc_os_ffi::h264_annexb::LiveVideoCodec::H264
@@ -2107,6 +2134,10 @@ impl LiveVideoEncoder {
                 hw.pixel_format() == disc_os_ffi::media_linux::PixelFormat::P010
             }
             #[cfg(target_os = "linux")]
+            Self::HardwareVulkan(hw) => {
+                hw.pixel_format() == disc_os_ffi::media_linux::PixelFormat::P010
+            }
+            #[cfg(target_os = "linux")]
             Self::HardwareVaapi(hw) => {
                 hw.pixel_format() == disc_os_ffi::media_linux::PixelFormat::P010
             }
@@ -2127,6 +2158,20 @@ impl LiveVideoEncoder {
             }
             #[cfg(target_os = "linux")]
             Self::HardwareNvenc(hw) => {
+                let depth = if hw.pixel_format() == disc_os_ffi::media_linux::PixelFormat::P010 {
+                    " 10-bit"
+                } else {
+                    ""
+                };
+                let codec_name = match hw.codec() {
+                    disc_os_ffi::media_linux::VideoCodec::H264 => "H.264",
+                    disc_os_ffi::media_linux::VideoCodec::Hevc => "HEVC",
+                    disc_os_ffi::media_linux::VideoCodec::Av1 => "AV1",
+                };
+                format!("HW {} ({codec_name}{depth})", hw.friendly_name())
+            }
+            #[cfg(target_os = "linux")]
+            Self::HardwareVulkan(hw) => {
                 let depth = if hw.pixel_format() == disc_os_ffi::media_linux::PixelFormat::P010 {
                     " 10-bit"
                 } else {
@@ -2350,6 +2395,10 @@ impl PacketSink for EncodedStreamSink {
                                 let _ = hw.set_bitrate_kbps(next_br);
                             }
                             #[cfg(target_os = "linux")]
+                            LiveVideoEncoder::HardwareVulkan(hw) => {
+                                let _ = hw.set_bitrate_kbps(next_br);
+                            }
+                            #[cfg(target_os = "linux")]
                             LiveVideoEncoder::HardwareVaapi(hw) => {
                                 let _ = hw.set_bitrate_kbps(next_br);
                             }
@@ -2398,6 +2447,16 @@ impl PacketSink for EncodedStreamSink {
                         }
                         #[cfg(target_os = "linux")]
                         LiveVideoEncoder::HardwareNvenc(hw) => {
+                            let dur_us = 1_000_000u64 / u64::from(self.fps.max(1));
+                            hw.encode_frame(
+                                &self.pixel_buf,
+                                packet.pts_ms.saturating_mul(1_000),
+                                dur_us,
+                                force_key,
+                            )
+                        }
+                        #[cfg(target_os = "linux")]
+                        LiveVideoEncoder::HardwareVulkan(hw) => {
                             let dur_us = 1_000_000u64 / u64::from(self.fps.max(1));
                             hw.encode_frame(
                                 &self.pixel_buf,
@@ -2545,6 +2604,8 @@ impl PacketSink for EncodedStreamSink {
             LiveVideoEncoder::HardwareMf(hw) => hw.flush_frames().unwrap_or_default(),
             #[cfg(target_os = "linux")]
             LiveVideoEncoder::HardwareNvenc(hw) => hw.flush_frames().unwrap_or_default(),
+            #[cfg(target_os = "linux")]
+            LiveVideoEncoder::HardwareVulkan(hw) => hw.flush_frames().unwrap_or_default(),
             #[cfg(target_os = "linux")]
             LiveVideoEncoder::HardwareVaapi(hw) => hw.flush_frames().unwrap_or_default(),
             LiveVideoEncoder::SoftwareCabac(_) => Vec::new(),
