@@ -180,6 +180,30 @@ impl Job {
                         "Keeping original video and audio in MP4"
                     },
                 );
+                let bd_chapters: Vec<crate::media_pipeline::types::MarkerSpan> = self
+                    .options
+                    .get(self.pick)
+                    .and_then(|t| t.edition.as_ref())
+                    .map(|ed| {
+                        ed.chapters
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &ms)| {
+                                let end_ms = ed
+                                    .chapters
+                                    .get(i + 1)
+                                    .copied()
+                                    .unwrap_or(ed.duration_ms);
+                                crate::media_pipeline::types::MarkerSpan {
+                                    start_ms: ms,
+                                    end_ms,
+                                    kind: crate::media_pipeline::types::MarkerKind::Chapter,
+                                    label: format!("Chapter {}", i + 1),
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let mut progress = |fraction: f32| -> R<()> {
                     self.check()?;
                     self.event(
@@ -217,7 +241,7 @@ impl Job {
                     };
                     match kind {
                         crate::media_pipeline::source::SourceKind::TransportStream => {
-                            crate::media_pipeline::mkv::remux_transport_to_mkv(
+                            crate::media_pipeline::mkv::remux_transport_to_mkv_with_chapters(
                                 &input,
                                 &local,
                                 &title_name,
@@ -226,6 +250,7 @@ impl Job {
                                 height,
                                 fps,
                                 bits,
+                                &bd_chapters,
                                 progress,
                             )?;
                         }

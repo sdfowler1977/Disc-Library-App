@@ -2392,13 +2392,18 @@ fn encode_movie(
     crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut enc_cfg);
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
     let tags = metadata::playback_tags(&request.tags);
+    let src_chapters = if request.chapters.is_empty() {
+        mp4::read_chapters(request.source).unwrap_or_default()
+    } else {
+        request.chapters.clone()
+    };
     let mut writer = Mp4Writer::create(
         request.output,
         width,
         height,
         fps,
         &tags,
-        &request.chapters,
+        &src_chapters,
     )?;
     writer.set_picture_rate(video.timescale, video.sample_delta)?;
     writer.set_video_config(encoder.avcc_record());
@@ -2593,13 +2598,18 @@ fn encode_matroska_from(
     crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut enc_cfg);
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
     let tags = metadata::playback_tags(&request.tags);
+    let chapters = if request.chapters.is_empty() {
+        &demuxed.chapters
+    } else {
+        &request.chapters
+    };
     let mut writer = Mp4Writer::create(
         request.output,
         width,
         height,
         fps,
         &tags,
-        &request.chapters,
+        chapters,
     )?;
     writer.set_video_config(encoder.avcc_record());
 
@@ -2913,13 +2923,18 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
     };
     let (width, height) = output_size(request, (video.width, video.height))?;
     let tags = metadata::playback_tags(&request.tags);
+    let src_chapters = if request.chapters.is_empty() {
+        mp4::read_chapters(request.source).unwrap_or_default()
+    } else {
+        request.chapters.clone()
+    };
     let mut writer = Mp4Writer::create(
         request.output,
         width,
         height,
         fps,
         &tags,
-        &request.chapters,
+        &src_chapters,
     )?;
     writer.set_video_config(video.avcc_record.clone());
     let audio_track = audio.map(|track| {

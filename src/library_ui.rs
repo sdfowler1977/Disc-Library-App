@@ -122,6 +122,8 @@ struct Librarian {
     convert_upscale_mode: usize,
     convert_bit_depth: u16,
     convert_loudness: usize,
+    convert_restore: usize,
+    convert_split_chapters: bool,
     convert_audio_track: usize,
     convert_aac_kbps: u32,
     convert_pct: f32,
@@ -540,6 +542,12 @@ impl App {
                         2 => Some(-23.0),
                         _ => None,
                     };
+                    req.audio_restore = match self.lib.convert_restore {
+                        1 => crate::file_convert::AudioRestorePreset::Broadcast,
+                        2 => crate::file_convert::AudioRestorePreset::VinylTape,
+                        _ => crate::file_convert::AudioRestorePreset::Off,
+                    };
+                    req.split_chapters = self.lib.convert_split_chapters;
                     req.quality = self.cfg.quality;
                     let (tx, rx) = mpsc::channel();
                     self.lib.convert_job = Some(rx);
@@ -608,6 +616,14 @@ impl App {
                     if let Ok(mode) = k["convert-lufs:".len()..].parse::<usize>() {
                         self.lib.convert_loudness = mode.min(2);
                     }
+                }
+                _ if k.starts_with("convert-restore:") => {
+                    if let Ok(mode) = k["convert-restore:".len()..].parse::<usize>() {
+                        self.lib.convert_restore = mode.min(2);
+                    }
+                }
+                "convert-split-chapters" => {
+                    self.lib.convert_split_chapters = !self.lib.convert_split_chapters;
                 }
                 _ => {}
             }
@@ -1247,6 +1263,20 @@ impl App {
                         if aac_kbps == kbps { 2 } else { 0 },
                     );
                 }
+                self.btn(
+                    c,
+                    x + 674,
+                    t + 348,
+                    214,
+                    34,
+                    "lib:convert-split-chapters",
+                    if self.lib.convert_split_chapters {
+                        "Split by chapters · On"
+                    } else {
+                        "Split by chapters · Off"
+                    },
+                    if self.lib.convert_split_chapters { 2 } else { 0 },
+                );
 
                 c.txt(
                     x + 16,
@@ -1280,23 +1310,57 @@ impl App {
                 c.txt(
                     x + 16,
                     t + 468,
-                    span - 32,
-                    "Source audio track (multi-track video)",
+                    195,
+                    "Source audio / sub track",
                     13,
                     true,
                     CYAN,
                 );
                 self.btn(c, x + 16, t + 492, 42, 32, "lib:convert-track-prev", "-", 0);
                 c.txt(
-                    x + 68,
+                    x + 66,
                     t + 498,
-                    110,
+                    82,
                     &format!("Track {}", self.lib.convert_audio_track + 1),
                     15,
                     true,
                     WHITE,
                 );
-                self.btn(c, x + 184, t + 492, 42, 32, "lib:convert-track-next", "+", 0);
+                self.btn(c, x + 154, t + 492, 42, 32, "lib:convert-track-next", "+", 0);
+
+                c.txt(
+                    x + 216,
+                    t + 468,
+                    span - 232,
+                    "5-stage audio restoration (de-click · de-hum · Wiener denoise)",
+                    13,
+                    true,
+                    CYAN,
+                );
+                for (i, (w_btn, lbl)) in [
+                    (140i32, "Restore: Off"),
+                    (164, "Broadcast Clean"),
+                    (156, "Vinyl / Tape"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let bx = match i {
+                        0 => x + 216,
+                        1 => x + 366,
+                        _ => x + 540,
+                    };
+                    self.btn(
+                        c,
+                        bx,
+                        t + 492,
+                        *w_btn,
+                        32,
+                        &format!("lib:convert-restore:{i}"),
+                        lbl,
+                        if self.lib.convert_restore == i { 2 } else { 0 },
+                    );
+                }
             }
 
             c.panel(x, t + 552, span, 10, 4, FIELD, LINE);

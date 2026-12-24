@@ -261,6 +261,14 @@ pub fn cli(a: &[String]) -> R<String> {
              req.loudness_lufs=Some(val.parse::<f64>().map_err(|_|"Invalid --loudness LUFS value (e.g. -16, -23, or off)")?);
          }
      }
+     if let Some(i)=a.iter().position(|s|s=="--audio-restore") {
+         req.audio_restore=crate::file_convert::AudioRestorePreset::parse(arg(i+1)?)?;
+     }
+     req.split_chapters=a.iter().any(|s|s=="--split-chapters");
+     if let Some(i)=a.iter().position(|s|s=="--title") { req.tags.title=arg(i+1)?.to_owned(); }
+     if let Some(i)=a.iter().position(|s|s=="--artist") { req.tags.artist=arg(i+1)?.to_owned(); }
+     if let Some(i)=a.iter().position(|s|s=="--album") { req.tags.album=arg(i+1)?.to_owned(); }
+     if let Some(i)=a.iter().position(|s|s=="--year") { req.tags.year=arg(i+1)?.to_owned(); }
      req.quality.cli(a)?;
      if src.is_dir() {
          let fmt_str = a.iter().position(|s|s=="--format").map(|i| arg(i+1)).transpose()?.unwrap_or("mkv");
