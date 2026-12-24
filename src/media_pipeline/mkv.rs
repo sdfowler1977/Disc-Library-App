@@ -1071,6 +1071,554 @@ pub fn remux_mp4_to_mkv(
     Ok((frames, dur_ms))
 }
 
+// ---------------------------------------------------------------------------
+// Pure-Rust Matroska (.mkv) Demuxer & Lossless .mkv/.m2ts -> .mp4 Remuxers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct MkvDemuxTrack {
+    pub track_number: u64,
+    pub track_type: u64, // 1=video, 2=audio, 17=subtitle
+    pub codec_id: String,
+    pub codec_private: Vec<u8>,
+    pub language: [u8; 3],
+    pub name: String,
+    pub default_duration_ns: u64,
+    pub width: u32,
+    pub height: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct MkvBlock {
+    pub track_number: u64,
+    pub pts_ms: u64,
+    pub keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+pub struct MkvDemuxResult {
+    pub tracks: Vec<MkvDemuxTrack>,
+    pub blocks: Vec<MkvBlock>,
+    pub duration_ms: u64,
+}
+
+fn read_vint_id_slice(buf: &[u8], pos: usize) -> Option<(u32, usize)> {
+    let first = *buf.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 4 || pos + len > buf.len() {
+        return None;
+    }
+    let mut id = 0u32;
+    for &b in &buf[pos..pos + len] {
+        id = (id << 8) | u32::from(b);
+    }
+    Some((id, pos + len))
+}
+
+fn read_vint_size_slice(buf: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
+    let first = *buf.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 8 || pos + len > buf.len() {
+        return None;
+    }
+    let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
+    let mut val = u64::from(first & mask);
+    let mut all_ones = (first & mask) == mask;
+    for &b in &buf[pos + 1..pos + len] {
+        val = (val << 8) | u64::from(b);
+        if b != 0xFF {
+            all_ones = false;
+        }
+    }
+    Some((if all_ones { None } else { Some(val) }, pos + len))
+}
+
+fn read_ebml_uint_slice(bytes: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for &b in bytes.iter().take(8) {
+        v = (v << 8) | u64::from(b);
+    }
+    v
+}
+
+fn read_ebml_f64_slice(bytes: &[u8]) -> f64 {
+    match bytes.len() {
+        8 => f64::from_be_bytes(bytes.try_into().unwrap_or([0; 8])),
+        4 => f64::from(f32::from_be_bytes(bytes.try_into().unwrap_or([0; 4]))),
+        _ => 0.0,
+    }
+}
+
+fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some((id, after_id)) = read_vint_id_slice(tracks_payload, pos) {
+        let Some((sz, data_start)) = read_vint_size_slice(tracks_payload, after_id) else {
+            break;
+        };
+        let end = sz
+            .map(|s| data_start.saturating_add(s as usize).min(tracks_payload.len()))
+            .unwrap_or(tracks_payload.len());
+        if id == 0xAE {
+            let entry = &tracks_payload[data_start..end];
+            let mut tr = MkvDemuxTrack {
+                track_number: 0,
+                track_type: 0,
+                codec_id: String::new(),
+                codec_private: Vec::new(),
+                language: *b"und",
+                name: String::new(),
+                default_duration_ns: 0,
+                width: 0,
+                height: 0,
+                sample_rate: 48_000,
+                channels: 2,
+            };
+            let mut ep = 0usize;
+            while let Some((eid, after_eid)) = read_vint_id_slice(entry, ep) {
+                let Some((esz, edata)) = read_vint_size_slice(entry, after_eid) else {
+                    break;
+                };
+                let eend = esz
+                    .map(|s| edata.saturating_add(s as usize).min(entry.len()))
+                    .unwrap_or(entry.len());
+                let body = &entry[edata..eend];
+                match eid {
+                    0xD7 => tr.track_number = read_ebml_uint_slice(body),
+                    0x83 => tr.track_type = read_ebml_uint_slice(body),
+                    0x86 => tr.codec_id = String::from_utf8_lossy(body).into_owned(),
+                    0x63A2 => tr.codec_private = body.to_vec(),
+                    0x22B59C if body.len() >= 3 => {
+                        tr.language = [body[0], body[1], body[2]];
+                    }
+                    0x536E => tr.name = String::from_utf8_lossy(body).into_owned(),
+                    0x23E383 => tr.default_duration_ns = read_ebml_uint_slice(body),
+                    0xE0 => {
+                        let mut vp = 0usize;
+                        while let Some((vid, av)) = read_vint_id_slice(body, vp) {
+                            let Some((vs, vd)) = read_vint_size_slice(body, av) else {
+                                break;
+                            };
+                            let ve = vs
+                                .map(|s| vd.saturating_add(s as usize).min(body.len()))
+                                .unwrap_or(body.len());
+                            match vid {
+                                0xB0 => tr.width = read_ebml_uint_slice(&body[vd..ve]) as u32,
+                                0xBA => tr.height = read_ebml_uint_slice(&body[vd..ve]) as u32,
+                                _ => {}
+                            }
+                            vp = ve;
+                        }
+                    }
+                    0xE1 => {
+                        let mut ap = 0usize;
+                        while let Some((aid, aa)) = read_vint_id_slice(body, ap) {
+                            let Some((asz, ad)) = read_vint_size_slice(body, aa) else {
+                                break;
+                            };
+                            let ae = asz
+                                .map(|s| ad.saturating_add(s as usize).min(body.len()))
+                                .unwrap_or(body.len());
+                            match aid {
+                                0xB5 => {
+                                    tr.sample_rate =
+                                        read_ebml_f64_slice(&body[ad..ae]).round() as u32
+                                }
+                                0x9F => tr.channels = read_ebml_uint_slice(&body[ad..ae]) as u16,
+                                _ => {}
+                            }
+                            ap = ae;
+                        }
+                    }
+                    _ => {}
+                }
+                ep = eend;
+            }
+            if tr.track_number > 0 {
+                out.push(tr);
+            }
+        }
+        pos = end;
+    }
+    out
+}
+
+fn decode_mkv_block_header(
+    block_bytes: &[u8],
+    cluster_ts_ms: u64,
+    timestamp_scale: u64,
+) -> Option<MkvBlock> {
+    let (Some(track_number), after_track) = read_vint_size_slice(block_bytes, 0)? else {
+        return None;
+    };
+    if after_track + 3 > block_bytes.len() {
+        return None;
+    }
+    let rel_ts = i16::from_be_bytes([block_bytes[after_track], block_bytes[after_track + 1]]);
+    let flags = block_bytes[after_track + 2];
+    let keyframe = (flags & 0x80) != 0;
+    let lacing = (flags >> 1) & 3;
+    let payload_start = after_track + 3;
+    let data = if lacing == 0 {
+        block_bytes[payload_start..].to_vec()
+    } else {
+        // Basic Xiph / fixed / EBML lacing support: concatenate unlaced frames.
+        let count = (*block_bytes.get(payload_start)? as usize) + 1;
+        let mut p = payload_start + 1;
+        match lacing {
+            2 => block_bytes[p..].to_vec(), // fixed-size lacing
+            1 => {
+                let mut sizes = Vec::with_capacity(count);
+                for _ in 0..count - 1 {
+                    let mut s = 0usize;
+                    while let Some(&b) = block_bytes.get(p) {
+                        p += 1;
+                        s += usize::from(b);
+                        if b < 255 {
+                            break;
+                        }
+                    }
+                    sizes.push(s);
+                }
+                block_bytes.get(p..).unwrap_or(&[]).to_vec()
+            }
+            _ => {
+                // EBML lacing: skip size deltas and return concatenated frames.
+                if let Some((Some(_first), next)) = read_vint_size_slice(block_bytes, p) {
+                    p = next;
+                    for _ in 1..count - 1 {
+                        if let Some((_, next2)) = read_vint_size_slice(block_bytes, p) {
+                            p = next2;
+                        }
+                    }
+                }
+                block_bytes.get(p..).unwrap_or(&[]).to_vec()
+            }
+        }
+    };
+    let scaled_rel = (rel_ts as i64 * timestamp_scale as i64) / 1_000_000;
+    let pts_ms = (cluster_ts_ms as i64 + scaled_rel).max(0) as u64;
+    Some(MkvBlock {
+        track_number,
+        pts_ms,
+        keyframe,
+        data,
+    })
+}
+
+/// Demuxes tracks and timed blocks from a Matroska (`.mkv`) file in pure Rust.
+pub fn read_mkv_media(path: &Path) -> R<MkvDemuxResult> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Read Matroska {}: {e}", path.display()))?;
+    let mut timestamp_scale = 1_000_000u64;
+    let mut duration_raw = 0f64;
+    let mut tracks = Vec::new();
+    let mut blocks = Vec::new();
+
+    let mut pos = 0usize;
+    while let Some((id, after_id)) = read_vint_id_slice(&bytes, pos) {
+        let Some((sz, data_start)) = read_vint_size_slice(&bytes, after_id) else {
+            break;
+        };
+        let end = sz
+            .map(|s| data_start.saturating_add(s as usize).min(bytes.len()))
+            .unwrap_or(bytes.len());
+        if id != 0x1853_8067 {
+            pos = end;
+            continue;
+        }
+        let mut child = data_start;
+        while child < end {
+            let Some((cid, after_cid)) = read_vint_id_slice(&bytes, child) else {
+                break;
+            };
+            let Some((csz, cdata)) = read_vint_size_slice(&bytes, after_cid) else {
+                break;
+            };
+            let cend = csz
+                .map(|s| cdata.saturating_add(s as usize).min(end))
+                .unwrap_or(end);
+            match cid {
+                0x1549_A966 => {
+                    let info = &bytes[cdata..cend];
+                    let mut ip = 0usize;
+                    while let Some((iid, ai)) = read_vint_id_slice(info, ip) {
+                        let Some((isz, idata)) = read_vint_size_slice(info, ai) else {
+                            break;
+                        };
+                        let iend = isz
+                            .map(|s| idata.saturating_add(s as usize).min(info.len()))
+                            .unwrap_or(info.len());
+                        match iid {
+                            0x2AD7_B1 => {
+                                timestamp_scale = read_ebml_uint_slice(&info[idata..iend]).max(1)
+                            }
+                            0x4489 => duration_raw = read_ebml_f64_slice(&info[idata..iend]),
+                            _ => {}
+                        }
+                        ip = iend;
+                    }
+                }
+                0x1654_AE6B => {
+                    tracks = parse_mkv_track_entries(&bytes[cdata..cend]);
+                }
+                0x1F43_B675 => {
+                    let cluster = &bytes[cdata..cend];
+                    let mut cp = 0usize;
+                    let mut cluster_ts_ms = 0u64;
+                    while let Some((bid, ab)) = read_vint_id_slice(cluster, cp) {
+                        let Some((bsz, bdata)) = read_vint_size_slice(cluster, ab) else {
+                            break;
+                        };
+                        let bend = bsz
+                            .map(|s| bdata.saturating_add(s as usize).min(cluster.len()))
+                            .unwrap_or(cluster.len());
+                        match bid {
+                            0xE7 => {
+                                let raw_ts = read_ebml_uint_slice(&cluster[bdata..bend]);
+                                cluster_ts_ms = (raw_ts.saturating_mul(timestamp_scale)) / 1_000_000;
+                            }
+                            0xA3 | 0xA1 => {
+                                if let Some(blk) = decode_mkv_block_header(
+                                    &cluster[bdata..bend],
+                                    cluster_ts_ms,
+                                    timestamp_scale,
+                                ) {
+                                    blocks.push(blk);
+                                }
+                            }
+                            0xA0 => {
+                                // BlockGroup -> extract Block (0xA1)
+                                let grp = &cluster[bdata..bend];
+                                let mut gp = 0usize;
+                                while let Some((gid, ag)) = read_vint_id_slice(grp, gp) {
+                                    let Some((gsz, gdata)) = read_vint_size_slice(grp, ag) else {
+                                        break;
+                                    };
+                                    let gend = gsz
+                                        .map(|s| gdata.saturating_add(s as usize).min(grp.len()))
+                                        .unwrap_or(grp.len());
+                                    if gid == 0xA1 {
+                                        if let Some(blk) = decode_mkv_block_header(
+                                            &grp[gdata..gend],
+                                            cluster_ts_ms,
+                                            timestamp_scale,
+                                        ) {
+                                            blocks.push(blk);
+                                        }
+                                    }
+                                    gp = gend;
+                                }
+                            }
+                            _ => {}
+                        }
+                        cp = bend;
+                    }
+                }
+                _ => {}
+            }
+            child = cend;
+        }
+        break;
+    }
+
+    let duration_ms = if duration_raw > 0.0 {
+        (duration_raw * timestamp_scale as f64 / 1_000_000.0).round() as u64
+    } else {
+        blocks.iter().map(|b| b.pts_ms).max().unwrap_or(0)
+    };
+    Ok(MkvDemuxResult {
+        tracks,
+        blocks,
+        duration_ms,
+    })
+}
+
+/// Losslessly remuxes a Matroska (`.mkv`) file holding H.264 video + AC-3/AAC
+/// audio into an `.mp4` (or `.mov`) container, automatically converting any
+/// Blu-ray `S_HDMV/PGS` subtitle tracks into selectable DVD VobSub (`mp4s`) tracks.
+pub fn remux_mkv_to_mp4(
+    source: &Path,
+    output: &Path,
+    tags: &super::MediaTags,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<String> {
+    let demuxed = read_mkv_media(source)?;
+    let video = demuxed
+        .tracks
+        .iter()
+        .find(|t| t.track_type == 1 && t.codec_id.starts_with("V_MPEG4/ISO/AVC"))
+        .ok_or("Lossless MKV -> MP4 remux requires an H.264 (AVC) video track")?;
+    let fps = if video.default_duration_ns > 0 {
+        ((1_000_000_000u64 + video.default_duration_ns / 2) / video.default_duration_ns)
+            .clamp(1, 120) as u32
+    } else {
+        24
+    };
+    let mut writer = mp4::Mp4Writer::create(
+        output,
+        video.width.max(16),
+        video.height.max(16),
+        fps,
+        &super::metadata::playback_tags(tags),
+        &[],
+    )?;
+    if !video.codec_private.is_empty() {
+        writer.set_video_config(video.codec_private.clone());
+    }
+
+    let mut audio_map: BTreeMap<u64, (usize, bool)> = BTreeMap::new();
+    for tr in demuxed.tracks.iter().filter(|t| t.track_type == 2) {
+        if tr.codec_id == "A_AC3" {
+            let idx = writer.add_audio(mp4::AudioTrackSpec::ac3(
+                if tr.name.is_empty() { "Dolby Digital" } else { &tr.name },
+                tr.language,
+                tr.sample_rate.max(1),
+                tr.channels.max(1),
+            ));
+            audio_map.insert(tr.track_number, (idx, true));
+        } else if tr.codec_id.starts_with("A_AAC") {
+            let asc = if tr.codec_private.len() >= 2 {
+                [tr.codec_private[0], tr.codec_private[1]]
+            } else {
+                [0x11, 0x90]
+            };
+            let idx = writer.add_audio(mp4::AudioTrackSpec::aac(
+                if tr.name.is_empty() { "AAC" } else { &tr.name },
+                tr.language,
+                tr.sample_rate.max(1),
+                tr.channels.max(1),
+                asc,
+            ));
+            audio_map.insert(tr.track_number, (idx, false));
+        }
+    }
+
+    let mut pgs_tracks: BTreeMap<u64, Vec<crate::pgs_subtitles::PgsDisplaySet>> = BTreeMap::new();
+    for tr in demuxed
+        .tracks
+        .iter()
+        .filter(|t| t.track_type == 17 && t.codec_id == "S_HDMV/PGS")
+    {
+        pgs_tracks.insert(tr.track_number, Vec::new());
+    }
+
+    let total = demuxed.blocks.len().max(1);
+    let mut pictures = 0u64;
+    let mut sounds = 0u64;
+    for (i, blk) in demuxed.blocks.into_iter().enumerate() {
+        if blk.track_number == video.track_number {
+            writer.write_video_sample(&blk.data, blk.keyframe)?;
+            pictures += 1;
+        } else if let Some(&(aidx, is_ac3)) = audio_map.get(&blk.track_number) {
+            if is_ac3 {
+                let split = super::ac3::split_syncframes(&blk.data);
+                if split.frames.is_empty() {
+                    writer.set_audio_frame_samples(aidx, 1536);
+                    writer.write_audio_sample(aidx, &blk.data)?;
+                    sounds += 1;
+                } else {
+                    for f in &split.frames {
+                        writer.set_audio_frame_samples(aidx, 1536);
+                        writer.write_audio_sample(aidx, f)?;
+                        sounds += 1;
+                    }
+                }
+            } else {
+                writer.set_audio_frame_samples(aidx, 1024);
+                writer.write_audio_sample(aidx, &blk.data)?;
+                sounds += 1;
+            }
+        } else if let Some(sets) = pgs_tracks.get_mut(&blk.track_number) {
+            sets.push(crate::pgs_subtitles::PgsDisplaySet {
+                pts_ms: blk.pts_ms,
+                raw_segments: blk.data,
+            });
+        }
+        if i % 256 == 0 {
+            progress(i as f32 / total as f32)?;
+        }
+    }
+
+    // Convert any embedded Blu-ray PGS subtitles to selectable VobSub (mp4s) tracks!
+    for tr in demuxed
+        .tracks
+        .iter()
+        .filter(|t| t.track_type == 17 && t.codec_id == "S_HDMV/PGS")
+    {
+        if let Some(sets) = pgs_tracks.get(&tr.track_number) {
+            let sub = crate::pgs_subtitles::pgs_track_to_vobsub(
+                if tr.name.is_empty() {
+                    "Blu-ray PGS".into()
+                } else {
+                    tr.name.clone()
+                },
+                tr.language,
+                false,
+                sets,
+            );
+            if !sub.samples.is_empty() {
+                let sidx = writer.add_subtitle(mp4::SubtitleTrackSpec {
+                    name: sub.name,
+                    language_iso639_2: sub.language,
+                    width: sub.width,
+                    height: sub.height,
+                    palette_yuv: sub.palette_yuv,
+                    enabled: sub.enabled,
+                });
+                for cue in &sub.samples {
+                    writer.write_subtitle_sample(sidx, cue.pts_ms, cue.duration_ms, &cue.data)?;
+                }
+            }
+        }
+    }
+
+    if pictures == 0 {
+        return Err("MKV source contained no H.264 video frames".into());
+    }
+    writer.finish()?;
+    progress(1.0)?;
+    Ok(format!(
+        "{} × {}  ·  {pictures} pictures, {sounds} audio frames  ·  lossless MKV -> MP4",
+        video.width, video.height
+    ))
+}
+
+/// Losslessly remuxes a Blu-ray `.m2ts` / `.ts` file (H.264 + AC-3/AAC + PGS)
+/// into an `.mp4` container (converting PGS subtitles to VobSub `mp4s`).
+pub fn remux_transport_to_mp4(
+    source: &Path,
+    output: &Path,
+    tags: &super::MediaTags,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<String> {
+    let tmp_mkv = output.with_extension("remux-stage.mkv");
+    let info = super::source::probe(source)?;
+    let res = (|| -> R<String> {
+        remux_transport_to_mkv(
+            source,
+            &tmp_mkv,
+            &tags.title,
+            &Colour::default(),
+            info.size.0,
+            info.size.1,
+            info.fps,
+            8,
+            |f| progress(f * 0.5),
+        )?;
+        remux_mkv_to_mp4(&tmp_mkv, output, tags, |f| progress(0.5 + f * 0.5))
+    })();
+    let _ = std::fs::remove_file(&tmp_mkv);
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

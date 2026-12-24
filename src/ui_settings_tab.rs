@@ -560,6 +560,9 @@ impl App {
             c.txt(x2, lb2 + 20, sw2, &format!("File: {path_str}"), 11, false, MUTED);
 
             // Live quick-toggle summary rows reading & editing real `studio.json` keys
+            // (all existing controls preserved alongside new Disc Format & Auto-repair toggles).
+            let cur_container = self.studio_settings.get_text("output.container").unwrap_or_else(|_| "mp4".into());
+            let cur_timing = self.studio_settings.get_text("nle.frame_timing").unwrap_or_else(|_| "cfr".into());
             let cur_disc_fmt = self.studio_settings.get_text("disc.output_container").unwrap_or_else(|_| "auto".into());
             let cur_auto_repair = self.studio_settings.get_bool("disc.auto_damage_recovery").unwrap_or(true);
             let cur_space = self.studio_settings.get_text("video.color_space").unwrap_or_else(|_| "rec709".into());
@@ -568,32 +571,43 @@ impl App {
             let cur_tbc = self.studio_settings.get_bool("vhs.tbc_enabled").unwrap_or(false);
 
             let qrow_y = lb2 + 38;
+            let qw3 = (sw2 - 12) / 3;
             let qw = (sw2 - 8) / 2;
             self.btn(
                 c,
                 x2,
                 qrow_y,
-                qw,
+                qw3,
                 25,
-                "cfg:cycle:disc.output_container",
-                &format!("Disc Format: {}", cur_disc_fmt.to_uppercase()),
-                if cur_disc_fmt == "mkv" { 2 } else { 0 },
+                "cfg:cycle:output.container",
+                &format!("Cap: {}", cur_container.replace('_', " ").to_uppercase()),
+                0,
             );
             self.btn(
                 c,
-                x2 + qw + 8,
+                x2 + qw3 + 6,
                 qrow_y,
-                qw,
+                qw3,
                 25,
-                "cfg:toggle:disc.auto_damage_recovery",
-                &format!("Auto-repair DVDs: {}", if cur_auto_repair { "On" } else { "Off" }),
-                if cur_auto_repair { 2 } else { 0 },
+                "cfg:cycle:nle.frame_timing",
+                &format!("NLE: {}", cur_timing.to_uppercase()),
+                0,
+            );
+            self.btn(
+                c,
+                x2 + (qw3 + 6) * 2,
+                qrow_y,
+                sw2 - (qw3 + 6) * 2,
+                25,
+                "cfg:cycle:disc.output_container",
+                &format!("Disc: {}", cur_disc_fmt.to_uppercase()),
+                if cur_disc_fmt == "mkv" { 2 } else { 0 },
             );
             self.btn(
                 c,
                 x2,
                 qrow_y + 30,
-                qw,
+                qw3,
                 25,
                 "cfg:cycle:video.color_space",
                 &format!("Color: {}", cur_space.replace('_', " ").to_uppercase()),
@@ -601,13 +615,23 @@ impl App {
             );
             self.btn(
                 c,
-                x2 + qw + 8,
+                x2 + qw3 + 6,
                 qrow_y + 30,
-                qw,
+                qw3,
                 25,
                 "cfg:cycle:pro.layout",
-                &format!("Pro Layout: {}", cur_layout.replace('_', " ")),
+                &format!("Pro: {}", cur_layout.replace('_', " ")),
                 0,
+            );
+            self.btn(
+                c,
+                x2 + (qw3 + 6) * 2,
+                qrow_y + 30,
+                sw2 - (qw3 + 6) * 2,
+                25,
+                "cfg:toggle:disc.auto_damage_recovery",
+                &format!("Repair: {}", if cur_auto_repair { "On" } else { "Off" }),
+                if cur_auto_repair { 2 } else { 0 },
             );
 
             let qrow3_y = qrow_y + 60;

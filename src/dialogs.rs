@@ -431,6 +431,7 @@ impl App {
             if j.phase == "Saved" && j.saved.is_file() {
                 let dx = if j.id.starts_with("folder:") { x + 144 } else { x + 288 };
                 self.btn(c, dx, t + 341, 134, 36, "delete_saved_file", "Delete file", 4);
+                self.btn(c, dx + 144, t + 341, 122, 36, "convert_job", "Convert…", 2);
             }
         }
         if self.cfg.queen && j.drive.as_ref().is_some_and(|d|d.kind=="DVD") && (can || Self::can_take_over(&j)){
@@ -1233,6 +1234,30 @@ impl App {
                     self.lib.extensions_draft.pop();
                 } else if !ch.is_control() {
                     self.lib.extensions_draft.push(ch);
+                }
+            }
+            return;
+        }
+        if self.page == Page::Library && self.lib.convert_view && !self.lib.field.is_empty() {
+            let target = match self.lib.field.as_str() {
+                "convert-src" => Some(&mut self.lib.convert_src),
+                "convert-out" => Some(&mut self.lib.convert_out),
+                _ => None,
+            };
+            if let Some(field) = target {
+                if self.all {
+                    field.clear();
+                    self.all = false;
+                }
+                for ch in s.chars() {
+                    if ch == '\u{8}' {
+                        field.pop();
+                    } else if !ch.is_control() && field.len() < 1024 {
+                        field.push(ch);
+                    }
+                }
+                if self.lib.field == "convert-src" {
+                    self.sync_convert_output();
                 }
             }
             return;
@@ -2671,6 +2696,19 @@ impl App {
                 if let Some(d) = self.drive().cloned() {
                     self.seen.insert(d.root.display().to_string() + &d.key);
                     self.add(d.root.clone(), Some(d))
+                }
+            }
+            "open_converter" => {
+                self.open_converter_with(None);
+            }
+            "convert_job" => {
+                if let Some(idx) = self.index() {
+                    let path = self.jobs[idx].saved.clone();
+                    if path.is_file() {
+                        self.open_converter_with(Some(path));
+                    } else {
+                        return Err("Saved file is no longer on disk.".into());
+                    }
                 }
             }
             "folder" | "file" => {

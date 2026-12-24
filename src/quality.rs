@@ -1,9 +1,6 @@
 //! Quality and restoration choices are independent. Do all cleanup on the
 //! source pixel grid, before resizing, with the same settings across a shot.
-use crate::{
-    disc::{Io, R},
-    media,
-};
+use crate::{disc::R, media};
 use std::path::Path;
 pub use crate::restoration::*;
 /// Encode a source into an MP4 file with the in-process pipeline.
@@ -18,6 +15,21 @@ pub fn encode(
     height: u32,
     q: Quality,
     detail: bool,
+    progress: impl FnMut(f32) -> R<()>,
+) -> R<String> {
+    encode_with_upscale_mode(input, out, info, height, q, detail, None, progress)
+}
+
+/// Encode a source into an MP4 file with an optional explicit AI upscale mode
+/// override (`fast`, `temporal_ai`, `deep_ai`, or `auto`).
+pub fn encode_with_upscale_mode(
+    input: &Path,
+    out: &Path,
+    info: &media::Info,
+    height: u32,
+    q: Quality,
+    detail: bool,
+    upscale_mode_override: Option<&str>,
     mut progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
     let (w, h) = media::target(info, height)?;
@@ -32,11 +44,22 @@ pub fn encode(
         cleanup.sharpen = 0.0;
     }
     let extra = crate::overrides::load_extra_settings();
-    let upscale_mode_cfg = crate::overrides::resolve_upscale_mode(&extra).value;
-    let hw_workers = crate::sr_engine::ModelBackend::parallel_workers();
+    let upscale_mode_cfg = upscale_mode_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::overrides::resolve_upscale_mode(&extra).value);
+    let upscaling = h > info.size.1 || w > info.size.0;
+    let hw_workers = if upscaling
+        && !upscale_mode_cfg.eq_ignore_ascii_case("fast")
+        && !upscale_mode_cfg.eq_ignore_ascii_case("fast_sota")
+    {
+        crate::sr_engine::ModelBackend::parallel_workers()
+    } else {
+        Vec::new()
+    };
     let resolved_tier =
         crate::temporal_vsr::resolve_effective_mode(&upscale_mode_cfg, &hw_workers);
-    let upscaling = h > info.size.1 || w > info.size.0;
     let weights = if upscaling && resolved_tier != crate::temporal_vsr::ResolvedUpscaleMode::Fast {
         crate::temporal_vsr::ProTuning::load_active()
             .weights_path
