@@ -593,6 +593,19 @@ pub fn start_capture_with_container(
         let mut count = 0u64;
         let mut audio_emitted = 0u64;
         let (a_rate, a_ch) = audio_fmt.unwrap_or((0, 0));
+        #[cfg(target_os = "linux")]
+        let linux_audio = (a_rate > 0 && a_ch > 0)
+            .then(disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback)
+            .flatten();
+        #[cfg(target_os = "linux")]
+        let mut audio_fifo: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
+        #[cfg(target_os = "linux")]
+        let audio_backend_label = linux_audio
+            .as_ref()
+            .map(|a| format!(" + {} Audio", a.backend().label()))
+            .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let audio_backend_label = String::new();
 
         let mut live_vsr = use_live_vsr.then(|| {
             crate::screen_capture::upscale::LiveVsrUpscaler::from_runtime(None)
@@ -630,13 +643,50 @@ pub fn start_capture_with_container(
             }
         };
 
-        let emit_audio_to = |sink: &mut crate::container_recording::ContainerMediaSink,
-                             audio_emitted: &mut u64,
-                             target_frames: u64| -> R<()> {
+        let mut emit_audio_to = |sink: &mut crate::container_recording::ContainerMediaSink,
+                                 audio_emitted: &mut u64,
+                                 target_frames: u64| -> R<()> {
             if a_rate > 0 && a_ch > 0 && target_frames > *audio_emitted {
                 let delta = (target_frames - *audio_emitted) as usize;
-                let silence = vec![0.0f32; delta * a_ch];
-                sink.push_audio(&silence)?;
+                let needed = delta * a_ch;
+                #[cfg(target_os = "linux")]
+                if let Some(ref cap) = linux_audio {
+                    let bytes = cap.read_stereo_48k_pcm();
+                    if !bytes.is_empty() {
+                        let raw_stereo: Vec<i16> = bytes
+                            .chunks_exact(2)
+                            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        let resampled = if a_rate == 48_000 {
+                            raw_stereo
+                        } else {
+                            resample_stereo_i16(&raw_stereo, 48_000, a_rate)
+                        };
+                        for pair in resampled.chunks_exact(2) {
+                            let l = f32::from(pair[0]) / 32768.0;
+                            let r = f32::from(pair[1]) / 32768.0;
+                            if a_ch == 1 {
+                                audio_fifo.push_back(0.5 * (l + r));
+                            } else {
+                                audio_fifo.push_back(l);
+                                audio_fifo.push_back(r);
+                                for _ in 2..a_ch {
+                                    audio_fifo.push_back(0.0);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut block = Vec::with_capacity(needed);
+                #[cfg(target_os = "linux")]
+                {
+                    let take = needed.min(audio_fifo.len());
+                    block.extend(audio_fifo.drain(..take));
+                }
+                if block.len() < needed {
+                    block.resize(needed, 0.0f32);
+                }
+                sink.push_audio(&block)?;
                 *audio_emitted = target_frames;
             }
             Ok(())
@@ -733,7 +783,11 @@ pub fn start_capture_with_container(
             output: out_worker,
             frames: count,
             duration_ms: start_time.elapsed().as_millis() as u64,
-            backend: format!("X11 Display Capture + Owned Rust {}", container.label()),
+            backend: format!(
+                "X11 Display Capture{} + Owned Rust {}",
+                audio_backend_label,
+                container.label()
+            ),
         })
     });
 
