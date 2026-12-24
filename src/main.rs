@@ -78,6 +78,7 @@ mod hdr_color;
 mod hdr_dynamic_meta;
 mod hdr_gainmap;
 mod hw_encoder_tuning;
+mod hw_matrix;
 mod reliability;
 #[cfg(windows)] mod media;
 #[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
@@ -169,6 +170,17 @@ fn main() {
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--hw-verify") {
+        let quick = a.iter().any(|s| s == "--quick");
+        match hw_matrix::run_hw_verify(quick) {
+            Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
             }
         }
         return;

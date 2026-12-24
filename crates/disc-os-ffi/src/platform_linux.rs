@@ -67,6 +67,7 @@ api!(xlib,
  XCreateSimpleWindow(d:P,parent:H,x:i32,y:i32,w:u32,h:u32,b:u32,bc:usize,bg:usize)->H;
  XSetWMNormalHints(d:P,w:H,hints:*const i32)->i32;
  XStoreName(d:P,w:H,name:*const i8)->i32;XSelectInput(d:P,w:H,bits:H)->i32;
+ XChangeProperty(d:P,w:H,property:H,prop_type:H,format:i32,mode:i32,data:*const u8,nelements:i32)->i32;
  XInternAtom(d:P,name:*const i8,only:i32)->H;XSetWMProtocols(d:P,w:H,a:*mut H,n:i32)->i32;
  XMapWindow(d:P,w:H)->i32;XDestroyWindow(d:P,w:H)->i32;XFlush(d:P)->i32;
  XCreateFontCursor(d:P,shape:u32)->H;XDefineCursor(d:P,w:H,c:H)->i32;
@@ -166,6 +167,11 @@ pub fn safe_XStoreName(d:P, w:H, name:*const i8) -> i32 {
 pub fn safe_XSelectInput(d:P, w:H, bits:H) -> i32 {
     // SAFETY: arguments are forwarded unchanged from the original XSelectInput call sites; callers pass handles and buffers valid for the call.
     unsafe { XSelectInput(d,w,bits) }
+}
+/// Safe wrapper for XChangeProperty (xlib).
+pub fn safe_XChangeProperty(d:P, w:H, property:H, prop_type:H, format:i32, mode:i32, data:*const u8, nelements:i32) -> i32 {
+    // SAFETY: arguments are forwarded unchanged; callers pass a valid display/window and a byte slice of length at least nelements*(format/8).
+    unsafe { XChangeProperty(d, w, property, prop_type, format, mode, data, nelements) }
 }
 /// Safe wrapper for XInternAtom (xlib).
 pub fn safe_XInternAtom(d:P, name:*const i8, only:i32) -> H {

@@ -195,6 +195,53 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         down = None
                     }
                 }
+                0x020A => {
+                    // Mouse wheel scroll (Windows WM_MOUSEWHEEL & Linux X11 Button4/Button5).
+                    let delta = ((msg.wp >> 16) as u16) as i16;
+                    let scroll_down = delta < 0;
+                    if a.pb_open {
+                        if scroll_down {
+                            a.pb_scroll = a.pb_scroll.saturating_add(1);
+                        } else {
+                            a.pb_scroll = a.pb_scroll.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.hk_open {
+                        if scroll_down {
+                            a.hk_scroll = a.hk_scroll.saturating_add(1);
+                        } else {
+                            a.hk_scroll = a.hk_scroll.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.page == Page::Settings && a.settings_tab > 0 {
+                        if scroll_down {
+                            a.settings_page = a.settings_page.saturating_add(1);
+                        } else {
+                            a.settings_page = a.settings_page.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.page == Page::Main {
+                        if scroll_down {
+                            a.offset = a.offset.saturating_add(1);
+                        } else {
+                            a.offset = a.offset.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.page == Page::Capture {
+                        if a.hover.0 < 380 {
+                            if scroll_down {
+                                a.pro_scene_page = a.pro_scene_page.saturating_add(1);
+                            } else {
+                                a.pro_scene_page = a.pro_scene_page.saturating_sub(1);
+                            }
+                        } else if scroll_down {
+                            a.pro_mixer_page = a.pro_mixer_page.saturating_add(1);
+                        } else {
+                            a.pro_mixer_page = a.pro_mixer_page.saturating_sub(1);
+                        }
+                        dirty = true;
+                    }
+                }
                 0x0312 => {
                     if let Some(ref ev) = key_event_from_msg(&msg) {
                         if a.dispatch_platform_hotkey_with_focus(ev, window_is_focused(win)) {

@@ -74,9 +74,15 @@ fn create(title: &str, hidden: bool, menu: bool) -> Result<(H, f32), String> {
         let d = s.d;
         let sc = ffi::safe_XDefaultScreen(d);
         let (sw, sh) = (ffi::safe_XDisplayWidth(d, sc), ffi::safe_XDisplayHeight(d, sc));
-        let (mw, mh) = if menu { (760., 612.) } else { (1200., 750.) };
-        let scale = (((sw - 30) as f32 / mw).min((sh - 82) as f32 / mh))
-            .clamp(0.4, if menu { 1.25 } else { 1.0 });
+        let (mw, mh) = if menu { (760., 612.) } else { (1240., 818.) };
+        let env_scale = std::env::var("GDK_SCALE")
+            .ok()
+            .or_else(|| std::env::var("QT_SCALE_FACTOR").ok())
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.5 && *v <= 3.0)
+            .unwrap_or_else(|| if sw >= 2560 && sh >= 1440 { 1.25 } else { 1.0 });
+        let fit = ((sw - 40) as f32 / mw).min((sh - 84) as f32 / mh);
+        let scale = fit.min(env_scale).clamp(0.4, if menu { 1.5 } else { 2.0 });
         let (w, h) = ((mw * scale).round() as i32, (mh * scale).round() as i32);
         let win = ffi::safe_XCreateSimpleWindow(
             d,
@@ -94,12 +100,33 @@ fn create(title: &str, hidden: bool, menu: bool) -> Result<(H, f32), String> {
         s.focused = true;
         s.delete = ffi::safe_XInternAtom(d, c"WM_DELETE_WINDOW".as_ptr(), 0);
         ffi::safe_XSetWMProtocols(d, win, &mut s.delete, 1);
-        ffi::safe_XStoreName(d, win, cs(title).as_ptr());
+        let title_cs = cs(title);
+        ffi::safe_XStoreName(d, win, title_cs.as_ptr());
+        // Set UTF-8 _NET_WM_NAME and WM_CLASS so X11/Wayland docks & taskbars group properly.
+        let net_wm_name = ffi::safe_XInternAtom(d, c"_NET_WM_NAME".as_ptr(), 0);
+        let utf8_string = ffi::safe_XInternAtom(d, c"UTF8_STRING".as_ptr(), 0);
+        if net_wm_name != 0 && utf8_string != 0 {
+            let bytes = title.as_bytes();
+            ffi::safe_XChangeProperty(d, win, net_wm_name, utf8_string, 8, 0, bytes.as_ptr(), bytes.len() as i32);
+        }
+        let wm_class = ffi::safe_XInternAtom(d, c"WM_CLASS".as_ptr(), 0);
+        let string_atom = ffi::safe_XInternAtom(d, c"STRING".as_ptr(), 0);
+        if wm_class != 0 && string_atom != 0 {
+            let cls = b"disc-library\0DiscLibrary\0";
+            ffi::safe_XChangeProperty(d, win, wm_class, string_atom, 8, 0, cls.as_ptr(), cls.len() as i32);
+        }
         ffi::safe_XSelectInput(d, win, 1 | 2 | 4 | 8 | 64 | 32768 | 131072 | 2097152);
         if menu {
             let mut hints = [0i32; 20];
             hints[0] = 16 | 32;
             hints[6..10].copy_from_slice(&[w, h, w, h]);
+            ffi::safe_XSetWMNormalHints(d, win, hints.as_ptr());
+        } else {
+            // Set PMinSize (960x600) so resizing preserves Pro Studio dock proportions.
+            let mut hints = [0i32; 20];
+            hints[0] = 16; // PMinSize
+            hints[6] = 960.min(w);
+            hints[7] = 600.min(h);
             ffi::safe_XSetWMNormalHints(d, win, hints.as_ptr());
         }
         s.hand = ffi::safe_XCreateFontCursor(d, 60);
@@ -377,15 +404,25 @@ pub fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
                     continue;
                 }
                 4 | 5 | 6 => {
-                    if e[0] as i32 != 6 && (e[10] >> 32) as i32 != 1 {
-                        continue;
+                    let ev_type = e[0] as i32;
+                    let button = (e[10] >> 32) as i32;
+                    if ev_type == 4 && (button == 4 || button == 5) {
+                        // Translate X11 mouse wheel (Button4=up, Button5=down) to Win32 WM_MOUSEWHEEL (0x020A).
+                        let wheel_delta: i16 = if button == 4 { 120 } else { -120 };
+                        m.id = 0x020A;
+                        m.wp = ((wheel_delta as u16) as usize) << 16;
+                        m.lp = ((e[8] & 0xffff) | ((e[8] >> 16) & 0xffff0000)) as isize;
+                    } else {
+                        if ev_type != 6 && button != 1 {
+                            continue;
+                        }
+                        m.id = match ev_type {
+                            4 => 0x201,
+                            5 => 0x202,
+                            _ => 0x200,
+                        };
+                        m.lp = ((e[8] & 0xffff) | ((e[8] >> 16) & 0xffff0000)) as isize;
                     }
-                    m.id = match e[0] as i32 {
-                        4 => 0x201,
-                        5 => 0x202,
-                        _ => 0x200,
-                    };
-                    m.lp = ((e[8] & 0xffff) | ((e[8] >> 16) & 0xffff0000)) as isize;
                 }
                 12 => m.id = 15,
                 22 => m.id = 5,
@@ -584,9 +621,9 @@ impl Canvas {
             ffi::safe_cairo_surface_mark_dirty(self.surface);
             let layout = ffi::safe_pango_cairo_create_layout(self.cr);
             let font = ffi::safe_pango_font_description_from_string(if bold {
-                c"Sans Bold".as_ptr()
+                c"Inter, Noto Sans, Liberation Sans, Sans Bold".as_ptr()
             } else {
-                c"Sans".as_ptr()
+                c"Inter, Noto Sans, Liberation Sans, Sans".as_ptr()
             });
             ffi::safe_pango_font_description_set_absolute_size(font, self.px(size).max(1) as f64 * 960.);
             ffi::safe_pango_layout_set_font_description(layout, font);
@@ -628,6 +665,17 @@ pub fn get_client_rect(w: H) -> Rect {
     let mut r = Rect::default();
     GetClientRect(w, &mut r);
     r
+}
+pub fn post_key_message(hwnd: H, key: usize) -> bool {
+    state(|s| {
+        s.pending.push_back(Msg {
+            hwnd,
+            id: 0x100,
+            wp: key,
+            lp: 0,
+        });
+    });
+    true
 }
 
 fn vk_to_key_token(vk: usize) -> Option<String> {
