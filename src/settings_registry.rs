@@ -3968,6 +3968,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     let studio_texts: &[(&str, &str, &str)] = &[
         ("stream.service", "Streaming service preset", "Custom"),
         ("stream.server", "Stream ingest URL", ""),
+        ("stream.extra_endpoints", "Additional simulcast endpoints (semicolon-separated RTMP/RTMPS/SRT URLs)", ""),
         ("stream.key_ref", "Stream key secret reference", ""),
         ("stream.bind_ip", "Outgoing network bind IP", ""),
         ("output.filename_template", "Recording filename pattern", "%Y-%m-%d_%H-%M-%S"),

@@ -187,6 +187,14 @@ impl AacPcmStream {
         Self { encoder, pending: Vec::new(), previous, frame_index: 0 }
     }
 
+    pub fn audio_specific_config(&self) -> [u8; 2] {
+        self.encoder.audio_specific_config()
+    }
+
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.encoder.bitrate_kbps
+    }
+
     pub fn push(&mut self, samples: &[i16]) -> Vec<EncodedAudioFrame> {
         self.pending.extend_from_slice(samples);
         let stride = 1024 * usize::from(self.encoder.channels);

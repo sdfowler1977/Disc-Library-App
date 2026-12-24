@@ -64,6 +64,781 @@ pub fn send(request: &Request<'_>) -> Result<Reply, String> {
     }
 }
 
+/// An OS-native TLS 1.2/1.3 client stream over TCP with SNI and system Root CA
+/// verification (Schannel on Windows, system `libssl` on Linux). Used for
+/// encrypted live streaming protocols such as `rtmps://`.
+pub struct TlsStream {
+    #[cfg(windows)]
+    inner: win_schannel::SchannelStream,
+    #[cfg(target_os = "linux")]
+    inner: system_tls::LinuxTlsStream,
+    #[cfg(not(any(windows, target_os = "linux")))]
+    _unsupported: (),
+}
+
+impl TlsStream {
+    /// Open a TCP connection to `host:port` and complete a verified TLS
+    /// handshake using the operating system's native TLS stack and trust store.
+    pub fn connect(
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        low_latency: bool,
+    ) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                inner: win_schannel::SchannelStream::connect(host, port, timeout, low_latency)?,
+            })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Self {
+                inner: system_tls::LinuxTlsStream::connect(host, port, timeout, low_latency)?,
+            })
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (host, port, timeout, low_latency);
+            Err("Native TLS stream is not available in this build".into())
+        }
+    }
+
+    /// Gracefully send a TLS close_notify and shut down the send half of the
+    /// underlying TCP connection.
+    pub fn shutdown(&mut self) {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.inner.shutdown();
+        }
+    }
+}
+
+impl std::io::Read for TlsStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.inner.read(buf)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = buf;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Native TLS stream is not available in this build",
+            ))
+        }
+    }
+}
+
+impl std::io::Write for TlsStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.inner.write(buf)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = buf;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Native TLS stream is not available in this build",
+            ))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.inner.flush()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_schannel {
+    use std::ffi::c_void;
+    use std::io::{self, Read, Write};
+    use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+    use std::ptr;
+    use std::time::Duration;
+
+    type SecurityStatus = i32;
+
+    const SEC_E_OK: SecurityStatus = 0;
+    const SEC_I_CONTINUE_NEEDED: SecurityStatus = 0x0009_0312;
+    const SEC_I_COMPLETE_NEEDED: SecurityStatus = 0x0009_0313;
+    const SEC_I_COMPLETE_AND_CONTINUE: SecurityStatus = 0x0009_0314;
+    const SEC_I_CONTEXT_EXPIRED: SecurityStatus = 0x0009_0317;
+    const SEC_I_RENEGOTIATE: SecurityStatus = 0x0009_0321;
+    const SEC_E_INCOMPLETE_MESSAGE: SecurityStatus = 0x8009_0318u32 as i32;
+
+    const SECPKG_CRED_OUTBOUND: u32 = 2;
+    const SECURITY_NATIVE_DREP: u32 = 0x0000_0010;
+    const SECPKG_ATTR_STREAM_SIZES: u32 = 4;
+
+    const SCHANNEL_CRED_VERSION: u32 = 4;
+    const SCH_CRED_NO_DEFAULT_CREDS: u32 = 0x0000_0010;
+    const SCH_CRED_AUTO_CRED_VALIDATION: u32 = 0x0000_0020;
+    const SCH_USE_STRONG_CRYPTO: u32 = 0x0040_0000;
+    const SCHANNEL_SHUTDOWN: u32 = 1;
+
+    const ISC_REQ_REPLAY_DETECT: u32 = 0x0000_0004;
+    const ISC_REQ_SEQUENCE_DETECT: u32 = 0x0000_0008;
+    const ISC_REQ_CONFIDENTIALITY: u32 = 0x0000_0010;
+    const ISC_REQ_ALLOC_MEMORY: u32 = 0x0000_0100;
+    const ISC_REQ_EXTENDED_ERROR: u32 = 0x0000_4000;
+    const ISC_REQ_STREAM: u32 = 0x0000_8000;
+
+    const SECBUFFER_VERSION: u32 = 0;
+    const SECBUFFER_EMPTY: u32 = 0;
+    const SECBUFFER_DATA: u32 = 1;
+    const SECBUFFER_TOKEN: u32 = 2;
+    const SECBUFFER_EXTRA: u32 = 5;
+    const SECBUFFER_STREAM_TRAILER: u32 = 6;
+    const SECBUFFER_STREAM_HEADER: u32 = 7;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SecHandle {
+        dw_lower: usize,
+        dw_upper: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SecBuffer {
+        cb_buffer: u32,
+        buffer_type: u32,
+        pv_buffer: *mut c_void,
+    }
+
+    impl SecBuffer {
+        const fn empty() -> Self {
+            Self {
+                cb_buffer: 0,
+                buffer_type: SECBUFFER_EMPTY,
+                pv_buffer: ptr::null_mut(),
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct SecBufferDesc {
+        ul_version: u32,
+        c_buffers: u32,
+        p_buffers: *mut SecBuffer,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SecPkgContextStreamSizes {
+        cb_header: u32,
+        cb_trailer: u32,
+        cb_maximum_message: u32,
+        c_buffers: u32,
+        cb_block_size: u32,
+    }
+
+    #[repr(C)]
+    struct SchannelCred {
+        dw_version: u32,
+        c_creds: u32,
+        pa_cred: *const c_void,
+        h_root_store: *const c_void,
+        c_mappers: u32,
+        aph_mappers: *const c_void,
+        c_supported_algs: u32,
+        palg_supported_algs: *const u32,
+        grbit_enabled_protocols: u32,
+        dw_minimum_cipher_strength: u32,
+        dw_maximum_cipher_strength: u32,
+        dw_session_lifespan: u32,
+        dw_flags: u32,
+        dw_cred_format: u32,
+    }
+
+    #[link(name = "secur32")]
+    extern "system" {
+        fn AcquireCredentialsHandleW(
+            principal: *const u16,
+            package: *const u16,
+            credential_use: u32,
+            logon_id: *const c_void,
+            auth_data: *mut c_void,
+            get_key_fn: *const c_void,
+            get_key_arg: *const c_void,
+            credential: *mut SecHandle,
+            expiry: *mut i64,
+        ) -> SecurityStatus;
+
+        fn InitializeSecurityContextW(
+            credential: *mut SecHandle,
+            context: *mut SecHandle,
+            target_name: *const u16,
+            context_req: u32,
+            reserved1: u32,
+            target_data_rep: u32,
+            input: *mut SecBufferDesc,
+            reserved2: u32,
+            new_context: *mut SecHandle,
+            output: *mut SecBufferDesc,
+            context_attr: *mut u32,
+            expiry: *mut i64,
+        ) -> SecurityStatus;
+
+        fn CompleteAuthToken(
+            context: *mut SecHandle,
+            token: *mut SecBufferDesc,
+        ) -> SecurityStatus;
+
+        fn QueryContextAttributesW(
+            context: *mut SecHandle,
+            attribute: u32,
+            buffer: *mut c_void,
+        ) -> SecurityStatus;
+
+        fn EncryptMessage(
+            context: *mut SecHandle,
+            f_qop: u32,
+            message: *mut SecBufferDesc,
+            message_seq_no: u32,
+        ) -> SecurityStatus;
+
+        fn DecryptMessage(
+            context: *mut SecHandle,
+            message: *mut SecBufferDesc,
+            message_seq_no: u32,
+            pf_qop: *mut u32,
+        ) -> SecurityStatus;
+
+        fn ApplyControlToken(
+            context: *mut SecHandle,
+            input: *mut SecBufferDesc,
+        ) -> SecurityStatus;
+
+        fn FreeContextBuffer(context_buffer: *mut c_void) -> SecurityStatus;
+        fn DeleteSecurityContext(context: *mut SecHandle) -> SecurityStatus;
+        fn FreeCredentialsHandle(credential: *mut SecHandle) -> SecurityStatus;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) struct SchannelStream {
+        socket: TcpStream,
+        cred: SecHandle,
+        ctx: SecHandle,
+        has_ctx: bool,
+        sizes: SecPkgContextStreamSizes,
+        enc_in: Vec<u8>,
+        dec_out: Vec<u8>,
+        dec_pos: usize,
+        eof: bool,
+        target_wide: Vec<u16>,
+    }
+
+    impl SchannelStream {
+        pub(super) fn connect(
+            host: &str,
+            port: u16,
+            timeout: Duration,
+            low_latency: bool,
+        ) -> Result<Self, String> {
+            let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+            let addr = (clean_host, port)
+                .to_socket_addrs()
+                .map_err(|e| format!("Could not resolve {host}:{port}: {e}"))?
+                .next()
+                .ok_or_else(|| format!("The TLS endpoint {host}:{port} resolved to nothing"))?;
+            let socket = TcpStream::connect_timeout(&addr, timeout)
+                .map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+            let _ = socket.set_nodelay(low_latency);
+            socket
+                .set_read_timeout(Some(timeout))
+                .map_err(|e| format!("Could not set TLS read timeout: {e}"))?;
+            socket
+                .set_write_timeout(Some(timeout))
+                .map_err(|e| format!("Could not set TLS write timeout: {e}"))?;
+
+            let pkg = wide("Microsoft Unified Security Protocol Provider");
+            let mut cred_data = SchannelCred {
+                dw_version: SCHANNEL_CRED_VERSION,
+                c_creds: 0,
+                pa_cred: ptr::null(),
+                h_root_store: ptr::null(),
+                c_mappers: 0,
+                aph_mappers: ptr::null(),
+                c_supported_algs: 0,
+                palg_supported_algs: ptr::null(),
+                grbit_enabled_protocols: 0, // OS default (TLS 1.2 + TLS 1.3)
+                dw_minimum_cipher_strength: 0,
+                dw_maximum_cipher_strength: 0,
+                dw_session_lifespan: 0,
+                dw_flags: SCH_CRED_NO_DEFAULT_CREDS
+                    | SCH_CRED_AUTO_CRED_VALIDATION
+                    | SCH_USE_STRONG_CRYPTO,
+                dw_cred_format: 0,
+            };
+            let mut cred = SecHandle::default();
+            let mut expiry = 0i64;
+            // SAFETY: SchannelCred layout matches Windows SDK schannel.h; package is NUL-terminated UTF-16.
+            let status = unsafe {
+                AcquireCredentialsHandleW(
+                    ptr::null(),
+                    pkg.as_ptr(),
+                    SECPKG_CRED_OUTBOUND,
+                    ptr::null(),
+                    (&mut cred_data as *mut SchannelCred).cast(),
+                    ptr::null(),
+                    ptr::null(),
+                    &mut cred,
+                    &mut expiry,
+                )
+            };
+            if status != SEC_E_OK {
+                return Err(format!(
+                    "Windows Schannel credential init failed (0x{:08X})",
+                    status as u32
+                ));
+            }
+
+            let mut stream = Self {
+                socket,
+                cred,
+                ctx: SecHandle::default(),
+                has_ctx: false,
+                sizes: SecPkgContextStreamSizes::default(),
+                enc_in: Vec::with_capacity(16 * 1024),
+                dec_out: Vec::new(),
+                dec_pos: 0,
+                eof: false,
+                target_wide: wide(clean_host),
+            };
+            stream.handshake(true)?;
+            stream.query_sizes()?;
+            Ok(stream)
+        }
+
+        fn handshake(&mut self, initial: bool) -> Result<(), String> {
+            let flags = ISC_REQ_SEQUENCE_DETECT
+                | ISC_REQ_REPLAY_DETECT
+                | ISC_REQ_CONFIDENTIALITY
+                | ISC_REQ_EXTENDED_ERROR
+                | ISC_REQ_ALLOC_MEMORY
+                | ISC_REQ_STREAM;
+            let mut first = initial;
+            loop {
+                let mut out_bufs = [SecBuffer {
+                    cb_buffer: 0,
+                    buffer_type: SECBUFFER_TOKEN,
+                    pv_buffer: ptr::null_mut(),
+                }];
+                let mut out_desc = SecBufferDesc {
+                    ul_version: SECBUFFER_VERSION,
+                    c_buffers: 1,
+                    p_buffers: out_bufs.as_mut_ptr(),
+                };
+                let mut in_bufs = [
+                    SecBuffer {
+                        cb_buffer: self.enc_in.len() as u32,
+                        buffer_type: SECBUFFER_TOKEN,
+                        pv_buffer: if self.enc_in.is_empty() {
+                            ptr::null_mut()
+                        } else {
+                            self.enc_in.as_mut_ptr().cast()
+                        },
+                    },
+                    SecBuffer::empty(),
+                ];
+                let mut in_desc = SecBufferDesc {
+                    ul_version: SECBUFFER_VERSION,
+                    c_buffers: 2,
+                    p_buffers: in_bufs.as_mut_ptr(),
+                };
+                let mut attrs = 0u32;
+                let mut expiry = 0i64;
+                let (ctx_in, in_ptr) = if first {
+                    (ptr::null_mut(), ptr::null_mut())
+                } else {
+                    (&mut self.ctx as *mut SecHandle, &mut in_desc as *mut SecBufferDesc)
+                };
+                // SAFETY: handles and descriptor arrays remain live for the duration of the call.
+                let status = unsafe {
+                    InitializeSecurityContextW(
+                        &mut self.cred,
+                        ctx_in,
+                        self.target_wide.as_ptr(),
+                        flags,
+                        0,
+                        SECURITY_NATIVE_DREP,
+                        in_ptr,
+                        0,
+                        &mut self.ctx,
+                        &mut out_desc,
+                        &mut attrs,
+                        &mut expiry,
+                    )
+                };
+                if first && (status == SEC_E_OK || status == SEC_I_CONTINUE_NEEDED) {
+                    self.has_ctx = true;
+                    first = false;
+                }
+                if status == SEC_I_COMPLETE_NEEDED || status == SEC_I_COMPLETE_AND_CONTINUE {
+                    // SAFETY: self.ctx is established and out_desc is valid.
+                    unsafe {
+                        let _ = CompleteAuthToken(&mut self.ctx, &mut out_desc);
+                    }
+                }
+                if !out_bufs[0].pv_buffer.is_null() && out_bufs[0].cb_buffer > 0 {
+                    // SAFETY: Schannel allocated cb_buffer bytes at pv_buffer.
+                    let token = unsafe {
+                        std::slice::from_raw_parts(
+                            out_bufs[0].pv_buffer.cast::<u8>(),
+                            out_bufs[0].cb_buffer as usize,
+                        )
+                    };
+                    let write_res = self.socket.write_all(token);
+                    // SAFETY: buffer came from ISC_REQ_ALLOC_MEMORY.
+                    unsafe {
+                        FreeContextBuffer(out_bufs[0].pv_buffer);
+                    }
+                    write_res.map_err(|e| format!("TLS handshake write failed: {e}"))?;
+                } else if !out_bufs[0].pv_buffer.is_null() {
+                    unsafe {
+                        FreeContextBuffer(out_bufs[0].pv_buffer);
+                    }
+                }
+
+                if status == SEC_E_INCOMPLETE_MESSAGE {
+                    self.read_more_encrypted()?;
+                    continue;
+                }
+
+                // Retain any trailing unconsumed TLS bytes in self.enc_in.
+                if !first {
+                    if in_bufs[1].buffer_type == SECBUFFER_EXTRA && in_bufs[1].cb_buffer > 0 {
+                        let extra = in_bufs[1].cb_buffer as usize;
+                        let keep_from = self.enc_in.len().saturating_sub(extra);
+                        self.enc_in.drain(..keep_from);
+                    } else {
+                        self.enc_in.clear();
+                    }
+                }
+
+                match status {
+                    SEC_E_OK => return Ok(()),
+                    SEC_I_CONTINUE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE => {
+                        if self.enc_in.is_empty() {
+                            self.read_more_encrypted()?;
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Windows Schannel TLS handshake failed (0x{:08X})",
+                            status as u32
+                        ));
+                    }
+                }
+            }
+        }
+
+        fn query_sizes(&mut self) -> Result<(), String> {
+            // SAFETY: self.ctx is an active Schannel context and self.sizes matches SecPkgContext_StreamSizes.
+            let status = unsafe {
+                QueryContextAttributesW(
+                    &mut self.ctx,
+                    SECPKG_ATTR_STREAM_SIZES,
+                    (&mut self.sizes as *mut SecPkgContextStreamSizes).cast(),
+                )
+            };
+            if status != SEC_E_OK {
+                return Err(format!(
+                    "Schannel QueryContextAttributesW failed (0x{:08X})",
+                    status as u32
+                ));
+            }
+            Ok(())
+        }
+
+        fn read_more_encrypted(&mut self) -> Result<usize, String> {
+            let mut tmp = [0u8; 16 * 1024];
+            let n = self
+                .socket
+                .read(&mut tmp)
+                .map_err(|e| format!("TLS socket read failed: {e}"))?;
+            if n == 0 {
+                return Err("TLS peer closed connection during handshake".into());
+            }
+            self.enc_in.extend_from_slice(&tmp[..n]);
+            Ok(n)
+        }
+
+        pub(super) fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                if self.dec_pos < self.dec_out.len() {
+                    let avail = self.dec_out.len() - self.dec_pos;
+                    let n = avail.min(buf.len());
+                    buf[..n].copy_from_slice(&self.dec_out[self.dec_pos..self.dec_pos + n]);
+                    self.dec_pos += n;
+                    if self.dec_pos == self.dec_out.len() {
+                        self.dec_out.clear();
+                        self.dec_pos = 0;
+                    }
+                    return Ok(n);
+                }
+                if self.eof {
+                    return Ok(0);
+                }
+                if self.enc_in.is_empty() {
+                    let mut tmp = [0u8; 16 * 1024];
+                    let n = self.socket.read(&mut tmp)?;
+                    if n == 0 {
+                        self.eof = true;
+                        return Ok(0);
+                    }
+                    self.enc_in.extend_from_slice(&tmp[..n]);
+                }
+
+                let mut bufs = [
+                    SecBuffer {
+                        cb_buffer: self.enc_in.len() as u32,
+                        buffer_type: SECBUFFER_DATA,
+                        pv_buffer: self.enc_in.as_mut_ptr().cast(),
+                    },
+                    SecBuffer::empty(),
+                    SecBuffer::empty(),
+                    SecBuffer::empty(),
+                ];
+                let mut desc = SecBufferDesc {
+                    ul_version: SECBUFFER_VERSION,
+                    c_buffers: 4,
+                    p_buffers: bufs.as_mut_ptr(),
+                };
+                // SAFETY: self.ctx is valid and bufs[0] points inside self.enc_in for its exact length.
+                let status = unsafe { DecryptMessage(&mut self.ctx, &mut desc, 0, ptr::null_mut()) };
+                match status {
+                    SEC_E_OK => {
+                        let mut extra_len = 0usize;
+                        let mut data_slice: Option<(usize, usize)> = None;
+                        let base = self.enc_in.as_ptr() as usize;
+                        for b in &bufs {
+                            if b.buffer_type == SECBUFFER_DATA && b.cb_buffer > 0 && !b.pv_buffer.is_null() {
+                                let off = (b.pv_buffer as usize).saturating_sub(base);
+                                let len = b.cb_buffer as usize;
+                                if off + len <= self.enc_in.len() {
+                                    data_slice = Some((off, len));
+                                }
+                            } else if b.buffer_type == SECBUFFER_EXTRA && b.cb_buffer > 0 {
+                                extra_len = b.cb_buffer as usize;
+                            }
+                        }
+                        if let Some((off, len)) = data_slice {
+                            self.dec_out.clear();
+                            self.dec_pos = 0;
+                            self.dec_out.extend_from_slice(&self.enc_in[off..off + len]);
+                        }
+                        if extra_len > 0 && extra_len <= self.enc_in.len() {
+                            let drain_to = self.enc_in.len() - extra_len;
+                            self.enc_in.drain(..drain_to);
+                        } else {
+                            self.enc_in.clear();
+                        }
+                    }
+                    SEC_E_INCOMPLETE_MESSAGE => {
+                        let mut tmp = [0u8; 16 * 1024];
+                        let n = self.socket.read(&mut tmp)?;
+                        if n == 0 {
+                            self.eof = true;
+                            return Ok(0);
+                        }
+                        self.enc_in.extend_from_slice(&tmp[..n]);
+                    }
+                    SEC_I_CONTEXT_EXPIRED => {
+                        self.enc_in.clear();
+                        self.eof = true;
+                        return Ok(0);
+                    }
+                    SEC_I_RENEGOTIATE => {
+                        let mut extra_len = 0usize;
+                        for b in &bufs {
+                            if b.buffer_type == SECBUFFER_EXTRA && b.cb_buffer > 0 {
+                                extra_len = b.cb_buffer as usize;
+                            }
+                        }
+                        if extra_len > 0 && extra_len <= self.enc_in.len() {
+                            let drain_to = self.enc_in.len() - extra_len;
+                            self.enc_in.drain(..drain_to);
+                        } else {
+                            self.enc_in.clear();
+                        }
+                        self.handshake(false)
+                            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                        self.query_sizes()
+                            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            format!("Schannel DecryptMessage failed (0x{:08X})", status as u32),
+                        ));
+                    }
+                }
+            }
+        }
+
+        pub(super) fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let max_msg = (self.sizes.cb_maximum_message as usize).max(1);
+            let hdr = self.sizes.cb_header as usize;
+            let trl = self.sizes.cb_trailer as usize;
+            let chunk = &buf[..buf.len().min(max_msg)];
+            let mut wire = vec![0u8; hdr + chunk.len() + trl];
+            wire[hdr..hdr + chunk.len()].copy_from_slice(chunk);
+            let mut bufs = [
+                SecBuffer {
+                    cb_buffer: hdr as u32,
+                    buffer_type: SECBUFFER_STREAM_HEADER,
+                    pv_buffer: wire.as_mut_ptr().cast(),
+                },
+                SecBuffer {
+                    cb_buffer: chunk.len() as u32,
+                    buffer_type: SECBUFFER_DATA,
+                    pv_buffer: unsafe { wire.as_mut_ptr().add(hdr).cast() },
+                },
+                SecBuffer {
+                    cb_buffer: trl as u32,
+                    buffer_type: SECBUFFER_STREAM_TRAILER,
+                    pv_buffer: unsafe { wire.as_mut_ptr().add(hdr + chunk.len()).cast() },
+                },
+                SecBuffer::empty(),
+            ];
+            let mut desc = SecBufferDesc {
+                ul_version: SECBUFFER_VERSION,
+                c_buffers: 4,
+                p_buffers: bufs.as_mut_ptr(),
+            };
+            // SAFETY: self.ctx is valid and bufs point into disjoint slices of wire.
+            let status = unsafe { EncryptMessage(&mut self.ctx, 0, &mut desc, 0) };
+            if status != SEC_E_OK {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("Schannel EncryptMessage failed (0x{:08X})", status as u32),
+                ));
+            }
+            let total =
+                bufs[0].cb_buffer as usize + bufs[1].cb_buffer as usize + bufs[2].cb_buffer as usize;
+            self.socket.write_all(&wire[..total])?;
+            Ok(chunk.len())
+        }
+
+        pub(super) fn flush(&mut self) -> io::Result<()> {
+            self.socket.flush()
+        }
+
+        pub(super) fn shutdown(&mut self) {
+            if self.has_ctx {
+                let mut shut = SCHANNEL_SHUTDOWN;
+                let mut in_buf = [SecBuffer {
+                    cb_buffer: std::mem::size_of::<u32>() as u32,
+                    buffer_type: SECBUFFER_TOKEN,
+                    pv_buffer: (&mut shut as *mut u32).cast(),
+                }];
+                let mut in_desc = SecBufferDesc {
+                    ul_version: SECBUFFER_VERSION,
+                    c_buffers: 1,
+                    p_buffers: in_buf.as_mut_ptr(),
+                };
+                // SAFETY: self.ctx is valid and in_desc points to a 4-byte SCHANNEL_SHUTDOWN token.
+                unsafe {
+                    if ApplyControlToken(&mut self.ctx, &mut in_desc) == SEC_E_OK {
+                        let mut out_buf = [SecBuffer {
+                            cb_buffer: 0,
+                            buffer_type: SECBUFFER_TOKEN,
+                            pv_buffer: ptr::null_mut(),
+                        }];
+                        let mut out_desc = SecBufferDesc {
+                            ul_version: SECBUFFER_VERSION,
+                            c_buffers: 1,
+                            p_buffers: out_buf.as_mut_ptr(),
+                        };
+                        let mut attrs = 0u32;
+                        let mut expiry = 0i64;
+                        let _ = InitializeSecurityContextW(
+                            &mut self.cred,
+                            &mut self.ctx,
+                            self.target_wide.as_ptr(),
+                            ISC_REQ_SEQUENCE_DETECT
+                                | ISC_REQ_REPLAY_DETECT
+                                | ISC_REQ_CONFIDENTIALITY
+                                | ISC_REQ_ALLOC_MEMORY
+                                | ISC_REQ_STREAM,
+                            0,
+                            SECURITY_NATIVE_DREP,
+                            ptr::null_mut(),
+                            0,
+                            &mut self.ctx,
+                            &mut out_desc,
+                            &mut attrs,
+                            &mut expiry,
+                        );
+                        if !out_buf[0].pv_buffer.is_null() {
+                            if out_buf[0].cb_buffer > 0 {
+                                let slice = std::slice::from_raw_parts(
+                                    out_buf[0].pv_buffer.cast::<u8>(),
+                                    out_buf[0].cb_buffer as usize,
+                                );
+                                let _ = self.socket.write_all(slice);
+                            }
+                            FreeContextBuffer(out_buf[0].pv_buffer);
+                        }
+                    }
+                }
+            }
+            let _ = self.socket.shutdown(Shutdown::Write);
+        }
+    }
+
+    impl Drop for SchannelStream {
+        fn drop(&mut self) {
+            unsafe {
+                if self.has_ctx {
+                    DeleteSecurityContext(&mut self.ctx);
+                    self.has_ctx = false;
+                }
+                FreeCredentialsHandle(&mut self.cred);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn schannel_abi_layouts_match_win64_sdk() {
+            assert_eq!(std::mem::size_of::<SecPkgContextStreamSizes>(), 20);
+            #[cfg(target_pointer_width = "64")]
+            {
+                assert_eq!(std::mem::size_of::<SecHandle>(), 16);
+                assert_eq!(std::mem::size_of::<SecBuffer>(), 16);
+                assert_eq!(std::mem::size_of::<SecBufferDesc>(), 16);
+                assert_eq!(std::mem::size_of::<SchannelCred>(), 80);
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 mod winhttp {
     use super::{Reply, Request};
@@ -376,6 +1151,7 @@ mod system_tls {
         fn SSL_CTX_free(context: *mut c_void);
         fn SSL_new(context: *mut c_void) -> *mut c_void;
         fn SSL_set_fd(ssl: *mut c_void, descriptor: i32) -> i32;
+        fn SSL_set1_host(ssl: *mut c_void, hostname: *const std::ffi::c_char) -> i32;
         fn SSL_ctrl(ssl: *mut c_void, command: i32, value: isize, argument: *mut c_void) -> isize;
         fn SSL_connect(ssl: *mut c_void) -> i32;
         fn SSL_read(ssl: *mut c_void, buffer: *mut u8, count: i32) -> i32;
@@ -404,7 +1180,12 @@ mod system_tls {
 
     impl Connection {
         fn open(socket: &TcpStream, request: &Request<'_>) -> Result<Connection, String> {
-            let host = CString::new(request.host).map_err(|_| "The endpoint host is not valid")?;
+            Self::open_host(socket, request.host)
+        }
+
+        fn open_host(socket: &TcpStream, host_name: &str) -> Result<Connection, String> {
+            let clean_host = host_name.trim_start_matches('[').trim_end_matches(']');
+            let host = CString::new(clean_host).map_err(|_| "The endpoint host is not valid")?;
             // SAFETY: the method table is a static table owned by the TLS library.
             let method = unsafe { TLS_client_method() };
             // SAFETY: the method table outlives the context built from it.
@@ -448,7 +1229,7 @@ mod system_tls {
                 return Err("The encrypted connection could not be prepared".into());
             }
             // SAFETY: the connection is live and the host is a NUL-terminated
-            // C string; the name type is a constant.
+            // C string; enforce both SNI and certificate hostname matching.
             unsafe {
                 SSL_ctrl(
                     ssl,
@@ -456,6 +1237,7 @@ mod system_tls {
                     TLSEXT_NAMETYPE_HOST_NAME as isize,
                     host.as_ptr().cast_mut().cast(),
                 );
+                let _ = SSL_set1_host(ssl, host.as_ptr());
             }
             // SAFETY: the connection is bound to a live descriptor.
             let established = unsafe { SSL_connect(ssl) };
@@ -576,6 +1358,75 @@ mod system_tls {
                 SSL_free(self.ssl);
                 SSL_CTX_free(self.context);
             }
+        }
+    }
+
+    pub(super) struct LinuxTlsStream {
+        // Declared first so Connection drops (SSL_shutdown/SSL_free) BEFORE TcpStream closes its fd.
+        conn: Option<Connection>,
+        socket: TcpStream,
+    }
+
+    // SAFETY: LinuxTlsStream owns its SSL_CTX, SSL, and TcpStream exclusively and
+    // never shares raw OpenSSL handles across threads concurrently.
+    unsafe impl Send for LinuxTlsStream {}
+
+    impl LinuxTlsStream {
+        pub(super) fn connect(
+            host: &str,
+            port: u16,
+            timeout: std::time::Duration,
+            low_latency: bool,
+        ) -> Result<Self, String> {
+            let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+            let addr = (clean_host, port)
+                .to_socket_addrs()
+                .map_err(|e| format!("Could not resolve {host}:{port}: {e}"))?
+                .next()
+                .ok_or_else(|| format!("The TLS endpoint {host}:{port} resolved to nothing"))?;
+            let socket = TcpStream::connect_timeout(&addr, timeout)
+                .map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+            let _ = socket.set_nodelay(low_latency);
+            socket
+                .set_read_timeout(Some(timeout))
+                .map_err(|e| format!("Could not set TLS read timeout: {e}"))?;
+            socket
+                .set_write_timeout(Some(timeout))
+                .map_err(|e| format!("Could not set TLS write timeout: {e}"))?;
+            let conn = Connection::open_host(&socket, clean_host)?;
+            Ok(Self {
+                conn: Some(conn),
+                socket,
+            })
+        }
+
+        pub(super) fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(ref conn) = self.conn else {
+                return Ok(0);
+            };
+            conn.read(buf)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+        }
+
+        pub(super) fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let Some(ref conn) = self.conn else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "TLS connection is closed",
+                ));
+            };
+            conn.write(buf)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            Ok(buf.len())
+        }
+
+        pub(super) fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn shutdown(&mut self) {
+            self.conn.take();
+            let _ = self.socket.shutdown(std::net::Shutdown::Write);
         }
     }
 
