@@ -1995,6 +1995,7 @@ pub struct Mpeg2Reader {
     decoder: Decoder,
     eof: bool,
     scan: usize,
+    decoded_any: bool,
 }
 impl Mpeg2Reader {
     pub fn new() -> Self {
@@ -2010,6 +2011,17 @@ impl Mpeg2Reader {
         self.eof = true
     }
     pub fn next_pictures(&mut self) -> VideoResult<Vec<DecodedFrame>> {
+        self.next_pictures_eof_tolerant(false)
+    }
+
+    /// Like [`Self::next_pictures`], but when `allow_eof_truncation` is true and
+    /// [`Self::finish`] has been called, a truncated trailing packet right at EOF
+    /// (common when a damaged DVD section stops at a physical disc scratch) flushes
+    /// any buffered complete reference frame and finishes cleanly instead of failing.
+    pub fn next_pictures_eof_tolerant(
+        &mut self,
+        allow_eof_truncation: bool,
+    ) -> VideoResult<Vec<DecodedFrame>> {
         // Decide once, before scanning pictures. Already demultiplexed video
         // must never be reclassified at an arbitrary input chunk boundary.
         if matches!(self.input, StreamInput::Unknown) {
@@ -2027,9 +2039,13 @@ impl Mpeg2Reader {
         }
         if let StreamInput::Program { packets, video_id } = &mut self.input {
             if let Err(error) = video_payloads(packets, video_id, &mut self.buffer, self.eof) {
-                // Do not replay a partially appended packet batch on the next call.
-                *self = Self::default();
-                return Err(error);
+                if allow_eof_truncation && self.eof && self.decoded_any {
+                    packets.clear();
+                } else {
+                    // Do not replay a partially appended packet batch on the next call.
+                    *self = Self::default();
+                    return Err(error);
+                }
             }
         }
         let mut out = Vec::new();
@@ -2041,6 +2057,10 @@ impl Mpeg2Reader {
                 if skip == 0 {
                     if self.eof {
                         if buf == [0, 0, 1] {
+                            if allow_eof_truncation && (self.decoded_any || !out.is_empty()) {
+                                consumed = self.buffer.len();
+                                break;
+                            }
                             return Err("truncated start code".into());
                         }
                         consumed = self.buffer.len()
@@ -2072,6 +2092,18 @@ impl Mpeg2Reader {
             }
             self.scan = 0;
             if let Err(e) = self.decoder.packet(&buf[..end], &mut out) {
+                let is_eof_tail = allow_eof_truncation
+                    && self.eof
+                    && (self.decoded_any || !out.is_empty())
+                    && consumed + end >= self.buffer.len();
+                let is_truncation = e.contains("unexpected end of MPEG-2 stream")
+                    || e.contains("next bits unavailable at EOF")
+                    || e.contains("truncated");
+                if is_eof_tail && is_truncation {
+                    eprintln!("Warning: ignoring truncated trailing MPEG-2 picture at EOF ({e})");
+                    consumed = self.buffer.len();
+                    break;
+                }
                 self.buffer.drain(..consumed + end);
                 self.decoder = Decoder::default();
                 return Err(e);
@@ -2080,7 +2112,14 @@ impl Mpeg2Reader {
         }
         self.buffer.drain(..consumed);
         if self.eof && self.buffer.is_empty() {
-            self.decoder.flush(&mut out)?
+            if allow_eof_truncation && (self.decoded_any || !out.is_empty()) {
+                let _ = self.decoder.flush(&mut out);
+            } else {
+                self.decoder.flush(&mut out)?;
+            }
+        }
+        if !out.is_empty() {
+            self.decoded_any = true;
         }
         Ok(out)
     }
@@ -2918,6 +2957,54 @@ mod tests {
             reader.finish();
             assert_eq!(reader.next_pictures().unwrap().len(), 3);
         }
+    }
+
+    #[test]
+    fn eof_tolerant_reader_flushes_clean_frames_before_truncated_tail() {
+        let es = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64,
+            height: 48,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 5,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 120,
+        });
+        // Cut the final picture mid-slice (simulating a damaged DVD stopping at a scratch).
+        let cut = &es[..es.len().saturating_sub(16)];
+
+        let mut strict = Mpeg2Reader::new();
+        strict.push(cut);
+        strict.finish();
+        let mut saw_err = false;
+        loop {
+            match strict.next_pictures() {
+                Ok(v) if v.is_empty() => break,
+                Ok(_) => {}
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err, "strict next_pictures() must still report truncated EOF picture");
+
+        let mut tolerant = Mpeg2Reader::new();
+        tolerant.push(cut);
+        tolerant.finish();
+        let mut recovered = Vec::new();
+        loop {
+            let batch = tolerant.next_pictures_eof_tolerant(true).unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            recovered.extend(batch);
+        }
+        assert!(
+            recovered.len() >= 4,
+            "EOF-tolerant reader must preserve all clean frames before trailing scratch, got {}",
+            recovered.len()
+        );
     }
 
     #[test]
