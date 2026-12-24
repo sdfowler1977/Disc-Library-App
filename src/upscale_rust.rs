@@ -1002,6 +1002,29 @@ impl ParallelNeuralPool {
         Ok(())
     }
 
+    /// Synchronous single-frame neural upscale using the primary accelerator
+    /// worker, active letterbox crop, grain mode, temporal stabilisation, and
+    /// post-sharpen — used by container transcoders (`.mp4`, `.mov`, `.mkv`, `.m2ts`).
+    pub(crate) fn upscale_frame_ordered(
+        &self,
+        rgb: &[u8],
+        sw: usize,
+        sh: usize,
+        ow: usize,
+        oh: usize,
+        temporal: &mut sr_engine::TemporalAccumulator,
+    ) -> R<Vec<u8>> {
+        let (backend, dev) = self
+            .workers
+            .first()
+            .ok_or_else(|| "No neural accelerator workers available".to_string())?;
+        let raw = self.run_worker_frame(rgb, sw, sh, ow, oh, *backend, dev.as_deref())?;
+        let out = self.finalize_worker_frame(raw, ow, oh)?;
+        let mut out = temporal.accumulate(&out, ow, oh);
+        self.post_sharpen(&mut out, ow, oh)?;
+        Ok(out)
+    }
+
     pub fn describe(&self, sw: usize, sh: usize, ow: usize, oh: usize) -> String {
         let names: Vec<String> = self
             .workers

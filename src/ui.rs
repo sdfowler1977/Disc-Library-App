@@ -392,7 +392,7 @@ impl App {
         self.page == Page::Operations
             || self.page == Page::Batch
             || (self.page == Page::Library
-                && (self.lib.formats_view || self.lib.library_view)
+                && (self.lib.formats_view || self.lib.library_view || self.lib.convert_view)
                 && !self.lib.field.is_empty())
             || (self.page == Page::Settings
                 && (self.accelerator_editing.is_some() || self.settings_editing.is_some()))
@@ -894,6 +894,10 @@ impl App {
     fn locked(&self, key: &str) -> bool {
         let allow_library_catalog = key == "lib:library"
             || key.starts_with("lib:library-")
+            || key == "lib:convert"
+            || key.starts_with("lib:convert-")
+            || (self.lib.convert_view
+                && matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out"))
             || (self.lib.library_view
                 && matches!(key, "lib:edit:library-dest" | "lib:prev" | "lib:next"));
         if key.starts_with("lib:")
@@ -1417,6 +1421,16 @@ impl App {
             38,
             "folder",
             design::DISC_FOLDER,
+            0,
+        );
+        self.btn(
+            c,
+            ax + 414,
+            top + 158,
+            130,
+            38,
+            "open_converter",
+            "Convert file",
             0,
         );
         let yy = top + 236;

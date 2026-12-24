@@ -69,6 +69,7 @@ mod disc;
 mod bdmv_reader;
 mod disc_identity;
 mod file_intake;
+mod file_convert;
 #[allow(dead_code)]
 mod hevc_av1;
 #[allow(dead_code)]

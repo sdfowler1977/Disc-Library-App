@@ -41,6 +41,7 @@ pub mod types;
 #[cfg(test)]
 mod tests;
 
+#[allow(unused_imports)]
 pub use source::{probe, SourceKind};
 pub use types::{MarkerSpan, MediaTags};
 
@@ -769,10 +770,29 @@ fn encode_with_pool_inner(
     let kind = source::detect(request.source)?;
     match kind {
         SourceKind::ProgramStream => encode_program_stream(request, pool),
-        SourceKind::TransportStream => Err("Transport source requires the picture and sound footage pipeline".into()),
+        SourceKind::TransportStream => encode_transport_stream(request, pool),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
-        SourceKind::Mp4 => remux_mp4(request),
-        SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
+        SourceKind::Mp4 => {
+            let needs_transcode = request.neural.is_some()
+                || pool.is_some()
+                || request.detail
+                || request.grain.is_some()
+                || request.cleanup != cleanup::Cleanup::default()
+                || request.pad.is_some()
+                || mp4::read_tracks(request.source).ok().is_some_and(|tracks| {
+                    tracks.iter().find(|t| t.is_video()).is_some_and(|v| {
+                        output_size(request, (v.width, v.height))
+                            .is_ok_and(|out| out != (v.width & !1, v.height & !1))
+                    })
+                });
+            if needs_transcode {
+                encode_movie(request, pool)
+            } else {
+                remux_mp4(request)
+            }
+        }
+        SourceKind::Matroska => encode_matroska(request, pool),
+        SourceKind::Avi | SourceKind::Asf => {
             Err("This container holds video that cannot be decoded in process".into())
         }
         SourceKind::Ac3Elementary => Err("The source has no video".into()),
@@ -788,15 +808,66 @@ fn encode_with_pool_inner(
     }
 }
 
-/// Copy a finished movie into a new file without changing it.
+/// Copy a finished movie into a new container without re-encoding.
 ///
-/// The samples are carried across unchanged, so nothing is re-encoded and no
-/// generation loss is added. The soundtrack is copied as it stands, so it
-/// stays bit exact.
+/// Supports `.mp4`/`.mov` ↔ `.mkv` and Blu-ray `.m2ts`/`.ts` → `.mkv`/`.mp4`
+/// (preserving Blu-ray `S_HDMV/PGS` bit-for-bit in `.mkv` or converting to
+/// selectable DVD VobSub `mp4s` in `.mp4`).
 pub fn remux(request: &mut EncodeRequest) -> R<String> {
     let kind = source::detect(request.source)?;
+    let out_is_mkv = request
+        .output
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
+    if out_is_mkv {
+        let title = request.tags.title.clone();
+        return match kind {
+            SourceKind::Mp4 => {
+                let (frames, _) = mkv::remux_mp4_to_mkv(
+                    request.source,
+                    request.output,
+                    &title,
+                    &profile::Colour::default(),
+                    |f| request.progress(f),
+                )?;
+                Ok(format!("{frames} pictures  ·  lossless MP4 -> MKV"))
+            }
+            SourceKind::TransportStream => {
+                let info = source::probe(request.source)?;
+                let (frames, _) = mkv::remux_transport_to_mkv(
+                    request.source,
+                    request.output,
+                    &title,
+                    &profile::Colour::default(),
+                    info.size.0,
+                    info.size.1,
+                    info.fps,
+                    8,
+                    |f| request.progress(f),
+                )?;
+                Ok(format!("{frames} pictures  ·  lossless TS -> MKV"))
+            }
+            SourceKind::Matroska => {
+                std::fs::copy(request.source, request.output)
+                    .map_err(|e| format!("Copy MKV: {e}"))?;
+                request.progress(1.0)?;
+                Ok("Lossless MKV copy".into())
+            }
+            _ => Err("This container cannot be carried into MKV in process".into()),
+        };
+    }
     match kind {
         SourceKind::Mp4 => remux_mp4(request),
+        SourceKind::Matroska => {
+            let tags = request.tags.clone();
+            mkv::remux_mkv_to_mp4(request.source, request.output, &tags, |f| request.progress(f))
+        }
+        SourceKind::TransportStream => {
+            let tags = request.tags.clone();
+            mkv::remux_transport_to_mp4(request.source, request.output, &tags, |f| {
+                request.progress(f)
+            })
+        }
         _ => Err("This container cannot be carried into MP4 in process".into()),
     }
 }
@@ -825,11 +896,12 @@ fn transcode_with_pool_inner(
 ) -> R<String> {
     let kind = source::detect(request.source)?;
     match kind {
-        SourceKind::Mp4 => encode_movie(request),
+        SourceKind::Mp4 => encode_movie(request, pool),
+        SourceKind::Matroska => encode_matroska(request, pool),
         SourceKind::ProgramStream => encode_program_stream(request, pool),
-        SourceKind::TransportStream => Err("Transport source requires the picture and sound footage pipeline".into()),
+        SourceKind::TransportStream => encode_transport_stream(request, pool),
         SourceKind::Mpeg2Elementary => encode_mpeg2_elementary(request),
-        SourceKind::Matroska | SourceKind::Avi | SourceKind::Asf => {
+        SourceKind::Avi | SourceKind::Asf => {
             Err("This container holds video that cannot be decoded in process".into())
         }
         SourceKind::Ac3Elementary => Err("The source has no video".into()),
@@ -2286,7 +2358,10 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
 /// The pictures are decoded with the owned decoder, cleaned up and encoded
 /// again at the size the request names. The soundtrack is copied into the
 /// finished file as it stands, so it stays bit exact.
-fn encode_movie(request: &mut EncodeRequest) -> R<String> {
+fn encode_movie(
+    request: &mut EncodeRequest,
+    pool: Option<&crate::upscale_rust::ParallelNeuralPool>,
+) -> R<String> {
     let tracks = mp4::read_tracks(request.source)?;
     let video = tracks
         .iter()
@@ -2363,7 +2438,24 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
     });
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot read the movie: {e}"))?;
-    let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
+    let mut pool_temporal = pool.map(|p| p.new_temporal());
+    let mut pool_fn = |rgb: &[u8], sw: usize, sh: usize, tw: usize, th: usize| -> R<Vec<u8>> {
+        let p = pool.ok_or_else(|| "Neural pool unavailable".to_string())?;
+        let t = pool_temporal
+            .as_mut()
+            .ok_or_else(|| "Temporal state unavailable".to_string())?;
+        p.upscale_frame_ordered(rgb, sw, sh, tw, th, t)
+    };
+    let explicit_neural = request.neural.take();
+    let neural_cb: Option<&mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>> =
+        if let Some(cb) = explicit_neural {
+            Some(cb)
+        } else if pool.is_some() {
+            Some(&mut pool_fn)
+        } else {
+            None
+        };
+    let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb);
     let total = video.sizes.len().max(1) as f32;
     let mut pictures_written = 0u64;
     let cleanup = request.cleanup;
@@ -2452,6 +2544,350 @@ fn encode_movie(request: &mut EncodeRequest) -> R<String> {
     Ok(format!(
         "{width} × {height}   ·   H.264   ·   {pictures_written} pictures"
     ))
+}
+
+/// Transcode/upscale a Matroska (`.mkv`) file (H.264 or MPEG-2 video + AC-3/AAC/MP2 audio
+/// + optional Blu-ray PGS subtitles) through cleanup, `ParallelNeuralPool`, and H.264 encoding.
+fn encode_matroska(
+    request: &mut EncodeRequest,
+    pool: Option<&crate::upscale_rust::ParallelNeuralPool>,
+) -> R<String> {
+    let source_path = request.source.to_path_buf();
+    encode_matroska_from(&source_path, request, pool)
+}
+
+fn encode_matroska_from(
+    source_path: &Path,
+    request: &mut EncodeRequest,
+    pool: Option<&crate::upscale_rust::ParallelNeuralPool>,
+) -> R<String> {
+    let demuxed = mkv::read_mkv_media(source_path)?;
+    let video = demuxed
+        .tracks
+        .iter()
+        .find(|t| t.track_type == 1)
+        .ok_or("Matroska source has no video track")?;
+    let is_h264 = video.codec_id.starts_with("V_MPEG4/ISO/AVC");
+    let is_mpeg2 = video.codec_id.starts_with("V_MPEG2");
+    if !is_h264 && !is_mpeg2 {
+        return Err(format!(
+            "Matroska video codec {} cannot be re-encoded in process; use lossless MKV preservation",
+            video.codec_id
+        ));
+    }
+    let fps = if video.default_duration_ns > 0 {
+        ((1_000_000_000u64 + video.default_duration_ns / 2) / video.default_duration_ns)
+            .clamp(1, 120) as u32
+    } else {
+        24
+    };
+    let (scaled_width, scaled_height) = output_size(request, (video.width.max(16), video.height.max(16)))?;
+    let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
+    let topology = active_topology(false);
+    let mut enc_cfg = H264EncoderConfig::new(
+        width as usize,
+        height as usize,
+        fps,
+        request.bitrate_kbps,
+    );
+    crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut enc_cfg);
+    let mut encoder = RealH264Encoder::with_config(enc_cfg);
+    let tags = metadata::playback_tags(&request.tags);
+    let mut writer = Mp4Writer::create(
+        request.output,
+        width,
+        height,
+        fps,
+        &tags,
+        &request.chapters,
+    )?;
+    writer.set_video_config(encoder.avcc_record());
+
+    // Preserve AC-3 and AAC audio tracks directly; transcode MP2 audio to AAC-LC.
+    let mut audio_map: std::collections::BTreeMap<u64, (usize, String)> =
+        std::collections::BTreeMap::new();
+    let mut mp2_buffers: std::collections::BTreeMap<u64, (usize, u32, u16, Vec<u8>)> =
+        std::collections::BTreeMap::new();
+    for tr in demuxed.tracks.iter().filter(|t| t.track_type == 2) {
+        if tr.codec_id == "A_AC3" {
+            let idx = writer.add_audio(AudioTrackSpec::ac3(
+                if tr.name.is_empty() { "Dolby Digital" } else { &tr.name },
+                tr.language,
+                tr.sample_rate.max(1),
+                tr.channels.max(1),
+            ));
+            audio_map.insert(tr.track_number, (idx, "ac3".into()));
+        } else if tr.codec_id.starts_with("A_AAC") {
+            let asc = if tr.codec_private.len() >= 2 {
+                [tr.codec_private[0], tr.codec_private[1]]
+            } else {
+                [0x11, 0x90]
+            };
+            let idx = writer.add_audio(AudioTrackSpec::aac(
+                if tr.name.is_empty() { "AAC" } else { &tr.name },
+                tr.language,
+                tr.sample_rate.max(1),
+                tr.channels.max(1),
+                asc,
+            ));
+            audio_map.insert(tr.track_number, (idx, "aac".into()));
+        } else if tr.codec_id == "A_MPEG/L2" || tr.codec_id == "A_MPEG/L1" {
+            let out_ch = if tr.channels == 1 { 1 } else { 2 };
+            let out_rate = if matches!(tr.sample_rate, 32_000 | 44_100 | 48_000) {
+                tr.sample_rate
+            } else {
+                48_000
+            };
+            let enc = aac::AacEncoder::new(out_rate, out_ch, 192);
+            let idx = writer.add_audio(AudioTrackSpec::aac(
+                if tr.name.is_empty() { "Stereo" } else { &tr.name },
+                tr.language,
+                out_rate,
+                out_ch,
+                enc.audio_specific_config(),
+            ));
+            mp2_buffers.insert(tr.track_number, (idx, out_rate, out_ch, Vec::new()));
+        }
+    }
+
+    let mut pgs_tracks: std::collections::BTreeMap<u64, Vec<crate::pgs_subtitles::PgsDisplaySet>> =
+        std::collections::BTreeMap::new();
+    for tr in demuxed
+        .tracks
+        .iter()
+        .filter(|t| t.track_type == 17 && t.codec_id == "S_HDMV/PGS")
+    {
+        pgs_tracks.insert(tr.track_number, Vec::new());
+    }
+
+    let mut pool_temporal = pool.map(|p| p.new_temporal());
+    let mut pool_fn = |rgb: &[u8], sw: usize, sh: usize, tw: usize, th: usize| -> R<Vec<u8>> {
+        let p = pool.ok_or_else(|| "Neural pool unavailable".to_string())?;
+        let t = pool_temporal
+            .as_mut()
+            .ok_or_else(|| "Temporal state unavailable".to_string())?;
+        p.upscale_frame_ordered(rgb, sw, sh, tw, th, t)
+    };
+    let explicit_neural = request.neural.take();
+    let neural_cb: Option<&mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>> =
+        if let Some(cb) = explicit_neural {
+            Some(cb)
+        } else if pool.is_some() {
+            Some(&mut pool_fn)
+        } else {
+            None
+        };
+    let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb);
+    let cleanup = request.cleanup;
+    let resampler = request.resampler;
+
+    let mut h264_dec = if is_h264 {
+        Some(h264::BaselineH264Decoder::from_avcc(&video.codec_private)?)
+    } else {
+        None
+    };
+    let mut mpeg2_stream = Vec::new();
+    let total_blocks = demuxed.blocks.len().max(1);
+    let mut pictures_written = 0u64;
+
+    for (bi, blk) in demuxed.blocks.into_iter().enumerate() {
+        if blk.track_number == video.track_number {
+            if let Some(dec) = h264_dec.as_mut() {
+                let frame = dec.decode_avcc_sample(&blk.data)?;
+                let (y, u, v) = prepare(
+                    &frame.y,
+                    &frame.u,
+                    &frame.v,
+                    frame.width,
+                    frame.height,
+                    scaled_width as usize,
+                    scaled_height as usize,
+                    pad,
+                    &topology,
+                    &cleanup,
+                    resampler,
+                    &mut state,
+                )?;
+                let keyframe = pictures_written % 48 == 0;
+                let pts_us = pictures_written * 1_000_000 / u64::from(fps.max(1));
+                let (encoded, _) =
+                    encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
+                writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
+                pictures_written += 1;
+            } else {
+                mpeg2_stream.extend_from_slice(&blk.data);
+            }
+        } else if let Some((aidx, kind)) = audio_map.get(&blk.track_number) {
+            if kind == "ac3" {
+                let split = ac3::split_syncframes(&blk.data);
+                if split.frames.is_empty() {
+                    writer.set_audio_frame_samples(*aidx, 1536);
+                    writer.write_audio_sample(*aidx, &blk.data)?;
+                } else {
+                    for f in &split.frames {
+                        writer.set_audio_frame_samples(*aidx, 1536);
+                        writer.write_audio_sample(*aidx, f)?;
+                    }
+                }
+            } else {
+                writer.set_audio_frame_samples(*aidx, 1024);
+                writer.write_audio_sample(*aidx, &blk.data)?;
+            }
+        } else if let Some((_, _, _, buf)) = mp2_buffers.get_mut(&blk.track_number) {
+            buf.extend_from_slice(&blk.data);
+        } else if let Some(sets) = pgs_tracks.get_mut(&blk.track_number) {
+            sets.push(crate::pgs_subtitles::PgsDisplaySet {
+                pts_ms: blk.pts_ms,
+                raw_segments: blk.data,
+            });
+        }
+        if bi % 32 == 0 {
+            request.progress((bi as f32 / total_blocks as f32) * 0.95)?;
+        }
+    }
+
+    if is_mpeg2 && !mpeg2_stream.is_empty() {
+        let mut reader = Mpeg2Reader::new();
+        let mut pictures = Pictures::new(request.deinterlace);
+        reader.push(&mpeg2_stream);
+        reader.finish();
+        let mut ready: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize)> = Vec::new();
+        loop {
+            let decoded = reader.next_pictures()?;
+            if decoded.is_empty() {
+                break;
+            }
+            for picture in decoded {
+                if let Some(out) = pictures.push(picture) {
+                    ready.push(out);
+                }
+            }
+        }
+        if let Some(out) = pictures.flush() {
+            ready.push(out);
+        }
+        let n = ready.len().max(1);
+        for (i, (luma, cb, cr, sw, sh)) in ready.into_iter().enumerate() {
+            let (y, u, v) = prepare(
+                &luma,
+                &cb,
+                &cr,
+                sw,
+                sh,
+                scaled_width as usize,
+                scaled_height as usize,
+                pad,
+                &topology,
+                &cleanup,
+                resampler,
+                &mut state,
+            )?;
+            let keyframe = pictures_written % 48 == 0;
+            let pts_us = pictures_written * 1_000_000 / u64::from(fps.max(1));
+            let (encoded, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
+            writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
+            pictures_written += 1;
+            if i % 8 == 0 {
+                request.progress(i as f32 / n as f32)?;
+            }
+        }
+    }
+
+    // Flush transcoded MP2 -> AAC tracks.
+    for (_tnum, (aidx, out_rate, out_ch, bytes)) in mp2_buffers {
+        if bytes.is_empty() {
+            continue;
+        }
+        if let Ok(decoded) = mp2::decode_pcm(&bytes) {
+            let ch = usize::from(out_ch).max(1);
+            let mut pcm_i16 = Vec::with_capacity((decoded.samples.len() / decoded.channels.max(1)) * ch);
+            for frame in decoded.samples.chunks_exact(decoded.channels.max(1)) {
+                for c in 0..ch {
+                    let s = frame[c.min(frame.len() - 1)];
+                    pcm_i16.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                }
+            }
+            if decoded.sample_rate != out_rate {
+                pcm_i16 = aac::resample_pcm_i16(&pcm_i16, ch, decoded.sample_rate, out_rate);
+            }
+            let frame_len = 1024 * ch;
+            if pcm_i16.len() % frame_len != 0 {
+                pcm_i16.resize(pcm_i16.len().div_ceil(frame_len) * frame_len, 0);
+            }
+            let aac_enc = aac::AacEncoder::new(out_rate, out_ch, 192);
+            for sample in aac_enc.encode_pcm(&pcm_i16, 0) {
+                writer.set_audio_frame_samples(aidx, sample.samples_per_channel);
+                writer.write_audio_sample(aidx, &sample.data)?;
+            }
+        }
+    }
+
+    // Carry any Blu-ray PGS subtitles into selectable MP4 VobSub tracks.
+    for tr in demuxed
+        .tracks
+        .iter()
+        .filter(|t| t.track_type == 17 && t.codec_id == "S_HDMV/PGS")
+    {
+        if let Some(sets) = pgs_tracks.get(&tr.track_number) {
+            let sub = crate::pgs_subtitles::pgs_track_to_vobsub(
+                if tr.name.is_empty() { "Blu-ray PGS".into() } else { tr.name.clone() },
+                tr.language,
+                false,
+                sets,
+            );
+            if !sub.samples.is_empty() {
+                let sidx = writer.add_subtitle(mp4::SubtitleTrackSpec {
+                    name: sub.name,
+                    language_iso639_2: sub.language,
+                    width: sub.width,
+                    height: sub.height,
+                    palette_yuv: sub.palette_yuv,
+                    enabled: sub.enabled,
+                });
+                for cue in &sub.samples {
+                    writer.write_subtitle_sample(sidx, cue.pts_ms, cue.duration_ms, &cue.data)?;
+                }
+            }
+        }
+    }
+
+    if pictures_written == 0 {
+        return Err("No pictures could be decoded from the Matroska source".into());
+    }
+    writer.finish()?;
+    request.progress(1.0)?;
+    Ok(format!(
+        "{width} × {height}   ·   H.264   ·   {pictures_written} pictures"
+    ))
+}
+
+/// Transcode/upscale a Blu-ray `.m2ts` or broadcast `.ts` transport stream
+/// through streaming MKV staging + `encode_matroska_from` (supporting H.264/MPEG-2,
+/// AC-3/AAC/MP2, PGS subtitles, and `ParallelNeuralPool` AI upscaling).
+fn encode_transport_stream(
+    request: &mut EncodeRequest,
+    pool: Option<&crate::upscale_rust::ParallelNeuralPool>,
+) -> R<String> {
+    let stage_mkv = request.output.with_extension("ts-stage.mkv");
+    let info = source::probe(request.source)?;
+    let title = request.tags.title.clone();
+    let stage_res = mkv::remux_transport_to_mkv(
+        request.source,
+        &stage_mkv,
+        &title,
+        &profile::Colour::default(),
+        info.size.0,
+        info.size.1,
+        info.fps,
+        8,
+        |f| request.progress(f * 0.15),
+    );
+    let res = match stage_res {
+        Ok(_) => encode_matroska_from(&stage_mkv, request, pool),
+        Err(e) => Err(e),
+    };
+    let _ = std::fs::remove_file(&stage_mkv);
+    res
 }
 
 /// Copy an MP4 file into a new one with playback-only metadata.

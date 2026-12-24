@@ -853,7 +853,14 @@ impl Job {
         // instead of dropping back to blurry 480p Spline.
         let extra = crate::overrides::load_extra_settings();
         let upscale_mode_cfg = crate::overrides::resolve_upscale_mode(&extra).value;
-        let hw_workers = crate::sr_engine::ModelBackend::parallel_workers();
+        let hw_workers = if h > native_h
+            && !upscale_mode_cfg.eq_ignore_ascii_case("fast")
+            && !upscale_mode_cfg.eq_ignore_ascii_case("fast_sota")
+        {
+            crate::sr_engine::ModelBackend::parallel_workers()
+        } else {
+            Vec::new()
+        };
         let resolved_tier =
             crate::temporal_vsr::resolve_effective_mode(&upscale_mode_cfg, &hw_workers);
         let ai_backend = crate::overrides::resolve_upscale_ai_backend(&extra).value;

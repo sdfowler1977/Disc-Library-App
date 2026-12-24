@@ -230,6 +230,58 @@ pub fn cli(a: &[String]) -> R<String> {
      }
  },
  "--scan"=>Ok(scan(Path::new(arg(2)?))?.iter().map(|j|j.summary()).collect::<Vec<_>>().join("\n")),
+ "--convert"=>{
+     let src=std::path::absolute(arg(2)?).msg()?;
+     let dst=std::path::absolute(arg(3)?).msg()?;
+     let mut req=crate::file_convert::ConvertRequest::new(src.clone(),dst.clone());
+     req.lossless=a.iter().any(|s|s=="--lossless");
+     req.detail=a.iter().any(|s|s=="--detail");
+     req.allow_downscale=a.iter().any(|s|s=="--allow-downscale");
+     if let Some(i)=a.iter().position(|s|s=="--height") {
+         req.height=arg(i+1)?.parse::<u32>().map_err(|_|"Invalid --height value")?;
+     }
+     if let Some(i)=a.iter().position(|s|s=="--upscale-mode") {
+         req.upscale_mode=Some(arg(i+1)?.to_owned());
+     }
+     if let Some(i)=a.iter().position(|s|s=="--bit-depth") {
+         let bits=arg(i+1)?.parse::<u16>().map_err(|_|"Invalid --bit-depth value (use 16 or 24)")?;
+         if bits != 16 && bits != 24 { return Err("--bit-depth must be 16 or 24".into()); }
+         req.bit_depth=bits;
+     }
+     if let Some(i)=a.iter().position(|s|s=="--audio-bitrate") {
+         req.audio_bitrate_kbps=arg(i+1)?.parse::<u32>().map_err(|_|"Invalid --audio-bitrate value")?;
+     }
+     if let Some(i)=a.iter().position(|s|s=="--audio-track") {
+         let track_1=arg(i+1)?.parse::<usize>().map_err(|_|"Invalid --audio-track value (start at 1)")?;
+         req.audio_track=Some(track_1.checked_sub(1).ok_or("--audio-track starts at 1")?);
+     }
+     if let Some(i)=a.iter().position(|s|s=="--loudness") {
+         let val=arg(i+1)?;
+         if !val.eq_ignore_ascii_case("off") {
+             req.loudness_lufs=Some(val.parse::<f64>().map_err(|_|"Invalid --loudness LUFS value (e.g. -16, -23, or off)")?);
+         }
+     }
+     req.quality.cli(a)?;
+     if src.is_dir() {
+         let fmt_str = a.iter().position(|s|s=="--format").map(|i| arg(i+1)).transpose()?.unwrap_or("mkv");
+         let fmt = crate::file_convert::TargetFormat::from_ext(fmt_str)?;
+         let report = crate::file_convert::convert_batch(&src, &dst, fmt, &req, |f, msg| {
+             eprintln!("Converting {:.0}%  {msg}", f * 100.0);
+             Ok(())
+         })?;
+         Ok(serde_json::json!({
+             "converted": report.converted,
+             "failed": report.failed,
+             "outputs": report.outputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+             "errors": report.errors,
+         }).to_string())
+     } else {
+         crate::file_convert::convert_file(&req,|f|{
+             eprintln!("Converting {:.0}%",f*100.0);
+             Ok(())
+         })
+     }
+ },
  "--import"=>{
  let src=std::path::absolute(arg(2)?).msg()?;let dest=std::path::absolute(arg(3)?).msg()?;
  let mut cfg=Config::load();cfg.dest=dest.display().to_string();cfg.height=match a.get(4).map(String::as_str){Some("2160")=>2160,Some("source")=>0,_=>1080};cfg.eject=false;

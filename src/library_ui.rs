@@ -92,6 +92,11 @@ fn wrap_catalog_rows(
     wrapped
 }
 
+enum ConvertEvent {
+    Progress(f32, String),
+    Done(R<String>),
+}
+
 #[derive(Default)]
 struct Librarian {
     settings: Option<Shelves>,
@@ -108,12 +113,81 @@ struct Librarian {
     catalog_view: bool,
     formats_view: bool,
     library_view: bool,
+    convert_view: bool,
+    convert_src: String,
+    convert_out: String,
+    convert_format: usize,
+    convert_lossless: bool,
+    convert_height: u32,
+    convert_upscale_mode: usize,
+    convert_bit_depth: u16,
+    convert_loudness: usize,
+    convert_audio_track: usize,
+    convert_aac_kbps: u32,
+    convert_pct: f32,
+    convert_job: Option<Receiver<ConvertEvent>>,
     extensions_draft: String,
     probe_content: bool,
     catalog_json: DiscPlan,
     library_json: DiscPlan,
 }
 impl App {
+    fn sync_convert_output(&mut self) {
+        let src_str = self.lib.convert_src.trim();
+        if src_str.is_empty() {
+            return;
+        }
+        let src = PathBuf::from(src_str);
+        let fmt = crate::file_convert::TargetFormat::ALL
+            [self.lib.convert_format.min(crate::file_convert::TargetFormat::ALL.len() - 1)];
+        let out = if src.is_dir() {
+            let name = src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("batch");
+            src.with_file_name(format!("{name}-{}", fmt.extension()))
+        } else {
+            let candidate = src.with_extension(fmt.extension());
+            if candidate == src {
+                let stem = src
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("converted");
+                src.with_file_name(format!("{stem}-converted.{}", fmt.extension()))
+            } else {
+                candidate
+            }
+        };
+        self.lib.convert_out = out.display().to_string();
+    }
+
+    fn open_converter_with(&mut self, source: Option<PathBuf>) {
+        self.page = Page::Library;
+        if self.lib.settings.is_none() && !self.cfg.dest.trim().is_empty() {
+            self.lib.settings = Some(Shelves::load(std::path::Path::new(&self.cfg.dest)));
+        }
+        self.lib.convert_view = true;
+        self.lib.library_view = false;
+        self.lib.catalog_view = false;
+        self.lib.formats_view = false;
+        self.lib.seasons = None;
+        self.lib.field.clear();
+        if self.lib.convert_bit_depth == 0 {
+            self.lib.convert_bit_depth = 16;
+        }
+        if self.lib.convert_aac_kbps == 0 {
+            self.lib.convert_aac_kbps = 256;
+        }
+        if let Some(path) = source {
+            self.lib.convert_src = path.display().to_string();
+            self.sync_convert_output();
+            self.lib.note = "Choose a target format and click Convert now.".into();
+        } else if self.lib.note.is_empty() {
+            self.lib.note =
+                "Pick a video, audio file, or batch folder to convert in pure Rust.".into();
+        }
+    }
+
     fn poll_library(&mut self) -> bool {
         let mut change = false;
         if let Some(rx) = &self.lib.waiting {
@@ -148,6 +222,43 @@ impl App {
                     change = true;
                 }
             }
+        }
+        let mut convert_done = false;
+        if let Some(rx) = &self.lib.convert_job {
+            loop {
+                match rx.try_recv() {
+                    Ok(ConvertEvent::Progress(pct, msg)) => {
+                        self.lib.convert_pct = pct.clamp(0.0, 1.0);
+                        self.lib.note = msg;
+                        change = true;
+                    }
+                    Ok(ConvertEvent::Done(Ok(summary))) => {
+                        self.lib.convert_pct = 1.0;
+                        self.lib.note = format!("Done · {summary}");
+                        self.status = format!("Conversion complete: {summary}");
+                        convert_done = true;
+                        change = true;
+                        break;
+                    }
+                    Ok(ConvertEvent::Done(Err(err))) => {
+                        self.lib.convert_pct = 0.0;
+                        self.lib.note = format!("Error: {err}");
+                        self.status = format!("Conversion failed: {err}");
+                        convert_done = true;
+                        change = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        convert_done = true;
+                        change = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if convert_done {
+            self.lib.convert_job = None;
         }
         change
     }
@@ -348,6 +459,164 @@ impl App {
                 ..Default::default()
             };
             return self.library_worker("scan");
+        }
+        if k == "convert" || k.starts_with("convert-") {
+            match k {
+                "convert" => {
+                    self.open_converter_with(None);
+                }
+                "convert-back" => {
+                    self.lib.convert_view = false;
+                    self.lib.field.clear();
+                    self.lib.note.clear();
+                }
+                "convert-pick-file" => {
+                    if let Some(p) =
+                        pick(self.win, false, "Select a video or audio file to convert")
+                    {
+                        self.lib.convert_src = p.display().to_string();
+                        self.sync_convert_output();
+                        self.lib.note = "Source selected. Choose options and click Convert now.".into();
+                    }
+                }
+                "convert-pick-folder" => {
+                    if let Some(p) = pick(self.win, true, "Select a folder for batch conversion") {
+                        self.lib.convert_src = p.display().to_string();
+                        self.sync_convert_output();
+                        self.lib.note =
+                            "Batch folder selected. All supported media inside will be converted."
+                                .into();
+                    }
+                }
+                "convert-mode:lossless" => {
+                    self.lib.convert_lossless = true;
+                    self.lib.convert_height = 0;
+                }
+                "convert-mode:ai" => {
+                    self.lib.convert_lossless = false;
+                }
+                "convert-track-prev" => {
+                    self.lib.convert_audio_track = self.lib.convert_audio_track.saturating_sub(1);
+                }
+                "convert-track-next" => {
+                    self.lib.convert_audio_track = (self.lib.convert_audio_track + 1).min(15);
+                }
+                "convert-run" => {
+                    if self.lib.convert_job.is_some() {
+                        return Err("A conversion is already running.".into());
+                    }
+                    let src_text = self.lib.convert_src.trim().to_owned();
+                    let out_text = self.lib.convert_out.trim().to_owned();
+                    if src_text.is_empty() || out_text.is_empty() {
+                        return Err("Choose both a source path and an output path first.".into());
+                    }
+                    let src = PathBuf::from(&src_text);
+                    let out = PathBuf::from(&out_text);
+                    let fmt = crate::file_convert::TargetFormat::ALL[self
+                        .lib
+                        .convert_format
+                        .min(crate::file_convert::TargetFormat::ALL.len() - 1)];
+                    let mut req = crate::file_convert::ConvertRequest::new(src.clone(), out.clone());
+                    req.lossless = self.lib.convert_lossless && !fmt.is_audio_only();
+                    req.height = if req.lossless { 0 } else { self.lib.convert_height };
+                    req.upscale_mode = Some(
+                        match self.lib.convert_upscale_mode {
+                            1 => "fast",
+                            2 => "temporal_ai",
+                            3 => "deep_ai",
+                            _ => "auto",
+                        }
+                        .to_owned(),
+                    );
+                    req.bit_depth = if self.lib.convert_bit_depth >= 24 { 24 } else { 16 };
+                    req.audio_bitrate_kbps = if self.lib.convert_aac_kbps >= 128 {
+                        self.lib.convert_aac_kbps
+                    } else {
+                        256
+                    };
+                    req.audio_track = Some(self.lib.convert_audio_track);
+                    req.loudness_lufs = match self.lib.convert_loudness {
+                        1 => Some(-16.0),
+                        2 => Some(-23.0),
+                        _ => None,
+                    };
+                    req.quality = self.cfg.quality;
+                    let (tx, rx) = mpsc::channel();
+                    self.lib.convert_job = Some(rx);
+                    self.lib.convert_pct = 0.0;
+                    self.lib.note = "Starting conversion…".into();
+                    thread::spawn(move || {
+                        let res = if src.is_dir() {
+                            let tx_p = tx.clone();
+                            crate::file_convert::convert_batch(&src, &out, fmt, &req, move |f, msg| {
+                                let _ = tx_p.send(ConvertEvent::Progress(f, msg));
+                                Ok(())
+                            })
+                            .map(|rep| {
+                                format!(
+                                    "Batch finished: {} converted, {} failed -> {}",
+                                    rep.converted,
+                                    rep.failed,
+                                    out.display()
+                                )
+                            })
+                        } else {
+                            let tx_p = tx.clone();
+                            crate::file_convert::convert_file(&req, move |f| {
+                                let _ = tx_p.send(ConvertEvent::Progress(
+                                    f,
+                                    format!("Converting… {:.0}%", f * 100.0),
+                                ));
+                                Ok(())
+                            })
+                        };
+                        let _ = tx.send(ConvertEvent::Done(res));
+                    });
+                }
+                _ if k.starts_with("convert-fmt:") => {
+                    if let Ok(idx) = k["convert-fmt:".len()..].parse::<usize>() {
+                        if idx < crate::file_convert::TargetFormat::ALL.len() {
+                            self.lib.convert_format = idx;
+                            self.sync_convert_output();
+                        }
+                    }
+                }
+                _ if k.starts_with("convert-res:") => {
+                    if let Ok(h) = k["convert-res:".len()..].parse::<u32>() {
+                        self.lib.convert_height = h;
+                        if h > 0 {
+                            self.lib.convert_lossless = false;
+                        }
+                    }
+                }
+                _ if k.starts_with("convert-tier:") => {
+                    if let Ok(tier) = k["convert-tier:".len()..].parse::<usize>() {
+                        self.lib.convert_upscale_mode = tier.min(3);
+                    }
+                }
+                _ if k.starts_with("convert-bits:") => {
+                    if let Ok(b) = k["convert-bits:".len()..].parse::<u16>() {
+                        self.lib.convert_bit_depth = if b >= 24 { 24 } else { 16 };
+                    }
+                }
+                _ if k.starts_with("convert-aac:") => {
+                    if let Ok(kbps) = k["convert-aac:".len()..].parse::<u32>() {
+                        self.lib.convert_aac_kbps = kbps.clamp(128, 320);
+                    }
+                }
+                _ if k.starts_with("convert-lufs:") => {
+                    if let Ok(mode) = k["convert-lufs:".len()..].parse::<usize>() {
+                        self.lib.convert_loudness = mode.min(2);
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if self.lib.convert_view && matches!(k, "edit:convert-src" | "edit:convert-out") {
+            self.lib.field = k[5..].into();
+            self.all = true;
+            return Ok(());
         }
         if k == "library" || k.starts_with("library-") {
             match k {
@@ -777,6 +1046,281 @@ impl App {
         let right = x + span;
         let bottom = t + sh;
         let batch = self.page == Page::Batch;
+        if self.lib.convert_view {
+            c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
+            c.txt(
+                x,
+                t + 19,
+                span - 120,
+                "Universal File & Audio Converter",
+                24,
+                true,
+                WHITE,
+            );
+            self.btn(c, right - 96, t + 17, 96, 34, "lib:convert-back", "Back", 0);
+            c.txt(
+                x,
+                t + 58,
+                span,
+                "Pure-Rust lossless remux, AI 1080p/2K/4K/8K upscale, 24-bit compressed FLAC/WAV & EBU R128 mastering.",
+                14,
+                false,
+                SOFT,
+            );
+
+            c.txt(x, t + 90, span, "Source file or batch folder", 13, true, CYAN);
+            let src_text = self.lib.convert_src.clone();
+            self.disc_field(
+                c,
+                x,
+                t + 112,
+                span - 266,
+                "convert-src",
+                &src_text,
+                "Pick a video/audio file (.mp4, .mkv, .m2ts, .vob, .wav, .flac) or folder…",
+            );
+            self.btn(
+                c,
+                right - 256,
+                t + 112,
+                120,
+                34,
+                "lib:convert-pick-file",
+                "Pick file…",
+                0,
+            );
+            self.btn(
+                c,
+                right - 128,
+                t + 112,
+                128,
+                34,
+                "lib:convert-pick-folder",
+                "Pick folder…",
+                0,
+            );
+
+            c.txt(x, t + 160, span, "Output file or batch folder", 13, true, CYAN);
+            let out_text = self.lib.convert_out.clone();
+            self.disc_field(
+                c,
+                x,
+                t + 182,
+                span,
+                "convert-out",
+                &out_text,
+                "Output path updates automatically when you pick a target format",
+            );
+
+            c.txt(x, t + 232, span, "Target format", 13, true, CYAN);
+            let fmt_count = crate::file_convert::TargetFormat::ALL.len() as i32;
+            let gap = 8;
+            let fw = (span - gap * (fmt_count - 1)) / fmt_count;
+            let cur_fmt_idx = self
+                .lib
+                .convert_format
+                .min(crate::file_convert::TargetFormat::ALL.len() - 1);
+            for (i, fmt) in crate::file_convert::TargetFormat::ALL.iter().enumerate() {
+                let fx = x + i as i32 * (fw + gap);
+                self.btn(
+                    c,
+                    fx,
+                    t + 256,
+                    fw,
+                    36,
+                    &format!("lib:convert-fmt:{i}"),
+                    fmt.label(),
+                    if i == cur_fmt_idx { 2 } else { 0 },
+                );
+            }
+
+            let cur_fmt = crate::file_convert::TargetFormat::ALL[cur_fmt_idx];
+            c.panel(x, t + 310, span, 226, 10, FIELD, LINE);
+            if !cur_fmt.is_audio_only() {
+                c.txt(x + 16, t + 324, span - 32, "Video conversion mode", 13, true, CYAN);
+                self.btn(
+                    c,
+                    x + 16,
+                    t + 348,
+                    250,
+                    34,
+                    "lib:convert-mode:lossless",
+                    "Lossless remux (Bit-exact)",
+                    if self.lib.convert_lossless { 2 } else { 0 },
+                );
+                self.btn(
+                    c,
+                    x + 276,
+                    t + 348,
+                    240,
+                    34,
+                    "lib:convert-mode:ai",
+                    "AI upscale & restore",
+                    if !self.lib.convert_lossless { 2 } else { 0 },
+                );
+
+                c.txt(
+                    x + 16,
+                    t + 396,
+                    span - 32,
+                    "Resolution floor (never downgrades higher-resolution sources)",
+                    13,
+                    true,
+                    CYAN,
+                );
+                for (i, &(h_val, lbl)) in [
+                    (0u32, "Source"),
+                    (1080, "1080p"),
+                    (1440, "2K (1440p)"),
+                    (2160, "4K (2160p)"),
+                    (4320, "8K (4320p)"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let selected = !self.lib.convert_lossless && self.lib.convert_height == h_val;
+                    self.btn(
+                        c,
+                        x + 16 + i as i32 * 138,
+                        t + 420,
+                        128,
+                        34,
+                        &format!("lib:convert-res:{h_val}"),
+                        lbl,
+                        if selected { 2 } else { 0 },
+                    );
+                }
+
+                c.txt(x + 16, t + 468, span - 32, "AI enhancement tier", 13, true, CYAN);
+                for (i, lbl) in ["Auto", "Fast SOTA", "Temporal AI", "Max AI"]
+                    .iter()
+                    .enumerate()
+                {
+                    self.btn(
+                        c,
+                        x + 16 + i as i32 * 174,
+                        t + 492,
+                        164,
+                        34,
+                        &format!("lib:convert-tier:{i}"),
+                        lbl,
+                        if self.lib.convert_upscale_mode == i { 2 } else { 0 },
+                    );
+                }
+            } else {
+                let bits = if self.lib.convert_bit_depth >= 24 { 24 } else { 16 };
+                let aac_kbps = if self.lib.convert_aac_kbps >= 128 {
+                    self.lib.convert_aac_kbps
+                } else {
+                    256
+                };
+                c.txt(x + 16, t + 324, span - 32, "Audio precision & bitrate", 13, true, CYAN);
+                self.btn(
+                    c,
+                    x + 16,
+                    t + 348,
+                    136,
+                    34,
+                    "lib:convert-bits:16",
+                    "16-bit CD",
+                    if bits == 16 { 2 } else { 0 },
+                );
+                self.btn(
+                    c,
+                    x + 162,
+                    t + 348,
+                    150,
+                    34,
+                    "lib:convert-bits:24",
+                    "24-bit Hi-Res",
+                    if bits == 24 { 2 } else { 0 },
+                );
+                for (i, &kbps) in [192u32, 256, 320].iter().enumerate() {
+                    self.btn(
+                        c,
+                        x + 332 + i as i32 * 112,
+                        t + 348,
+                        104,
+                        34,
+                        &format!("lib:convert-aac:{kbps}"),
+                        &format!("AAC {kbps}k"),
+                        if aac_kbps == kbps { 2 } else { 0 },
+                    );
+                }
+
+                c.txt(
+                    x + 16,
+                    t + 396,
+                    span - 32,
+                    "ITU-R BS.1770 / EBU R128 loudness mastering (-1.0 dBTP true-peak limiter)",
+                    13,
+                    true,
+                    CYAN,
+                );
+                for (i, lbl) in [
+                    "Original (Bit-exact)",
+                    "-16 LUFS Streaming",
+                    "-23 LUFS Broadcast",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    self.btn(
+                        c,
+                        x + 16 + i as i32 * 218,
+                        t + 420,
+                        208,
+                        34,
+                        &format!("lib:convert-lufs:{i}"),
+                        lbl,
+                        if self.lib.convert_loudness == i { 2 } else { 0 },
+                    );
+                }
+
+                c.txt(
+                    x + 16,
+                    t + 468,
+                    span - 32,
+                    "Source audio track (multi-track video)",
+                    13,
+                    true,
+                    CYAN,
+                );
+                self.btn(c, x + 16, t + 492, 42, 32, "lib:convert-track-prev", "-", 0);
+                c.txt(
+                    x + 68,
+                    t + 498,
+                    110,
+                    &format!("Track {}", self.lib.convert_audio_track + 1),
+                    15,
+                    true,
+                    WHITE,
+                );
+                self.btn(c, x + 184, t + 492, 42, 32, "lib:convert-track-next", "+", 0);
+            }
+
+            c.panel(x, t + 552, span, 10, 4, FIELD, LINE);
+            if self.lib.convert_pct > 0.0 {
+                let fill_w = ((span - 2) as f32 * self.lib.convert_pct.clamp(0.0, 1.0)) as i32;
+                if fill_w > 0 {
+                    c.fill_rect(x + 1, t + 553, fill_w, 8, CYAN);
+                }
+            }
+            c.txt(x, t + 572, span, &self.lib.note, 14, false, AMBER);
+
+            let busy = self.lib.convert_job.is_some();
+            self.btn(
+                c,
+                right - 180,
+                bottom - 58,
+                180,
+                38,
+                if busy { "" } else { "lib:convert-run" },
+                if busy { "Converting…" } else { "Convert now" },
+                1,
+            );
+            return;
+        }
         if self.lib.formats_view {
             let fmt_decl = crate::dazzle_catalog_widgets::library_formats_widget();
             c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
@@ -1655,35 +2199,35 @@ impl App {
                 c,
                 x,
                 t + 121,
-                238,
+                210,
                 36,
                 "lib:group",
                 if s.group {
-                    "Group new sequels  ·  On"
+                    "Group sequels  ·  On"
                 } else {
-                    "Group new sequels  ·  Off"
+                    "Group sequels  ·  Off"
                 },
                 if s.group { 2 } else { 0 },
             );
             self.btn(
                 c,
-                x + 249,
+                x + 218,
                 t + 121,
-                260,
+                224,
                 36,
                 "lib:review",
                 if s.review {
-                    "DVD titles  ·  Always review"
+                    "DVD titles  ·  Review"
                 } else {
-                    "DVD titles  ·  Automatic"
+                    "DVD titles  ·  Auto"
                 },
                 if s.review { 2 } else { 0 },
             );
             self.btn(
                 c,
-                x + 518,
+                x + 450,
                 t + 121,
-                110,
+                94,
                 36,
                 "lib:catalog",
                 "Catalog",
@@ -1691,9 +2235,9 @@ impl App {
             );
             self.btn(
                 c,
-                x + 636,
+                x + 552,
                 t + 121,
-                110,
+                94,
                 36,
                 "lib:formats",
                 "Formats",
@@ -1701,9 +2245,19 @@ impl App {
             );
             self.btn(
                 c,
-                right - 152,
+                x + 654,
                 t + 121,
-                152,
+                104,
+                36,
+                "lib:convert",
+                "Convert",
+                2,
+            );
+            self.btn(
+                c,
+                right - 132,
+                t + 121,
+                132,
                 36,
                 "lib:queen",
                 "Ask AI",
@@ -2199,4 +2753,95 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
         assert!(joined.contains("keeps 2 file(s)"), "{joined}");
         assert!(joined.contains("proven by digest"), "{joined}");
     }
+}
+
+#[test]
+fn universal_file_converter_gui_layout_and_e2e() {
+    let _env_lock = crate::overrides::test_env_lock();
+    let data = crate::overrides::TestDataDir::new("gui-file-converter-e2e");
+    let mut app = App::new(start(true));
+
+    // Create a real 24-bit WAV source so GUI converter runs 100% end-to-end without NPU contention.
+    let src_wav = data.path.join("master_src.wav");
+    let sr = 48_000u32;
+    let frames = 24_000usize; // 0.5s stereo
+    let mut pcm = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let t = i as f64 / f64::from(sr);
+        let s = (0.05 * (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 8_388_607.0).round() as i32;
+        pcm.push(s);
+        pcm.push(s);
+    }
+    crate::file_convert::write_wav(&src_wav, sr, 2, 24, &pcm).unwrap();
+
+    // Main page exposes Convert file button and opens converter cleanly with zero overlap.
+    let mut main_c = Canvas::new(1200, 750);
+    app.draw(&mut main_c);
+    assert!(
+        app.hits.iter().any(|h| h.action == "open_converter"),
+        "Main page must expose Convert file action"
+    );
+    app.action("open_converter").unwrap();
+    assert!(app.page == Page::Library && app.lib.convert_view);
+
+    // Verify clean zero-overlap layout across all viewports for BOTH Video (MKV) and Audio (FLAC) panels.
+    for fmt_idx in [1usize, 3usize] {
+        app.action(&format!("lib:convert-fmt:{fmt_idx}")).unwrap();
+        for (w, h) in [(920, 610), (1200, 750), (1600, 1100), (1920, 1080)] {
+            let mut c = Canvas::new(w, h);
+            app.draw(&mut c);
+            assert!(!app.hits.is_empty());
+            for (i, r) in app.hits.iter().enumerate() {
+                assert!(r.w >= 24 && r.h >= 24, "tiny hit {}", r.action);
+                assert!(
+                    r.x >= 0 && r.y >= 0 && c.px(r.x + r.w) <= w && c.px(r.y + r.h) <= h,
+                    "out-of-bounds hit {} at {w}x{h}",
+                    r.action
+                );
+                for b in &app.hits[i + 1..] {
+                    assert!(
+                        r.x + r.w <= b.x
+                            || b.x + b.w <= r.x
+                            || r.y + r.h <= b.y
+                            || b.y + b.h <= r.y,
+                        "converter overlap at {w}x{h} (fmt {fmt_idx}): {} vs {}",
+                        r.action,
+                        b.action
+                    );
+                }
+            }
+        }
+    }
+
+    // Run real GUI conversion: 24-bit WAV -> 24-bit compressed FLAC @ -16 LUFS EBU R128!
+    app.lib.convert_src = src_wav.display().to_string();
+    app.action("lib:convert-fmt:3").unwrap(); // FLAC
+    app.action("lib:convert-bits:24").unwrap();
+    app.action("lib:convert-lufs:1").unwrap(); // -16 LUFS
+    let expected_flac = PathBuf::from(&app.lib.convert_out);
+    assert_eq!(
+        expected_flac.extension().and_then(|e| e.to_str()),
+        Some("flac")
+    );
+    app.action("lib:convert-run").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app.lib.convert_job.is_some() && Instant::now() < deadline {
+        app.poll();
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        app.lib.convert_job.is_none(),
+        "GUI conversion timed out: {}",
+        app.lib.note
+    );
+    assert!(
+        app.lib.note.starts_with("Done"),
+        "GUI conversion failed: {}",
+        app.lib.note
+    );
+    assert!(expected_flac.is_file(), "FLAC output missing");
+    let (dsr, dch, dbps, dec) =
+        crate::file_convert::decode_flac(&fs::read(&expected_flac).unwrap()).unwrap();
+    assert_eq!((dsr, dch, dbps), (48_000, 2, 24));
+    assert_eq!(dec.len(), frames * 2);
 }

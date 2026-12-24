@@ -790,6 +790,44 @@ impl Job {
         self.check()?;
         let mut src = local.clone();
         let mut msg = note;
+        // Honour user's selected Disc Format = MKV for local File Library / converted renders too.
+        let mut converted_mkv: Option<PathBuf> = None;
+        if !cfg.remote && configured_output_container() == "mkv" {
+            let mkv_local = dir.join(format!("render-{}.mkv", id()));
+            let title_name = self.name.clone();
+            let mut mkv_progress = |f: f32| -> R<()> {
+                self.check()?;
+                self.event(tx, "Converting", f, "Packaging converted video into MKV");
+                Ok(())
+            };
+            let mut remux_req = crate::media_pipeline::EncodeRequest {
+                source: &local,
+                output: &mkv_local,
+                height: 0,
+                bitrate_kbps: 0,
+                tags: crate::media_pipeline::MediaTags {
+                    title: title_name,
+                    ..Default::default()
+                },
+                chapters: Vec::new(),
+                cleanup: Default::default(),
+                deinterlace: None,
+                resampler: crate::media_pipeline::scale::Resampler::Lanczos,
+                frame_rate: None,
+                target: None,
+                pad: None,
+                detail: false,
+                grain: None,
+                audio_stream: None,
+                audio_out: None,
+                neural: None,
+                progress: &mut mkv_progress,
+            };
+            crate::media_pipeline::remux(&mut remux_req)?;
+            src = mkv_local.clone();
+            converted_mkv = Some(mkv_local);
+            msg = format!("{msg}  ·  MKV");
+        }
         if cfg.remote {
             let expected = media::target(&info, effective_height)?;
             if cfg.ai == "@paired" {
@@ -884,6 +922,9 @@ impl Job {
         if cfg.remote && cfg.ai == "@paired" && src.parent() == Some(&dir) {
             let _ = fs::remove_file(&src);
             let _ = fs::remove_file(src.with_extension("transfer"));
+        }
+        if let Some(mkv_path) = converted_mkv {
+            let _ = fs::remove_file(mkv_path);
         }
         let _ = fs::remove_file(local);
         if !editing { let _ = fs::remove_file(receipt); }
