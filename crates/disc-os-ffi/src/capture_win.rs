@@ -65,6 +65,9 @@ const HZ: G = g(0x5faeeae702904c319e8ac534f68d9dba);
 const BITS: G = g(0xf2deb57f40fa4764aa33ed4f2d1ff669);
 const BYTES: G = g(0x1aab75c8cfef451cab95ac034b8e1731);
 const HW: G = g(0xa634a91c822b41b9a4944de4643612b0);
+const MF_SINK_WRITER_D3D_MANAGER: G = g(0xec822da2e1e94b29a0d8563c719f5269);
+const IID_ID3D10_MULTITHREAD: G = g(0x9b7e4e00342c4106a19f4f2704f689f0);
+const IID_IMF2DBUFFER: G = g(0x7dc9d5f99ed944ec9bbf0600bb589fbb);
 const VID: G = kind(0x73646976);
 const AUD: G = kind(0x73647561);
 const PCM: G = kind(1);
@@ -316,6 +319,14 @@ extern "system" {
     fn MFCreateMediaType(p: *mut P) -> i32;
     fn MFCreateSample(p: *mut P) -> i32;
     fn MFCreateMemoryBuffer(max_len: u32, p: *mut P) -> i32;
+    fn MFCreateDXGIDeviceManager(reset_token: *mut u32, device_manager: *mut P) -> i32;
+    fn MFCreateDXGISurfaceBuffer(
+        riid: *const G,
+        punk_surface: P,
+        subresource_index: u32,
+        bottom_up_when_linear: i32,
+        buffer: *mut P,
+    ) -> i32;
 }
 #[link(name = "mfreadwrite")]
 extern "system" {
@@ -1657,6 +1668,7 @@ impl Drop for MfSession {
 pub struct Mp4SinkWriter {
     attr: Com,
     writer: Com,
+    dxgi_manager: Com,
     v_stream: u32,
     a_streams: Vec<u32>,
 }
@@ -1671,11 +1683,57 @@ impl Mp4SinkWriter {
     pub fn create() -> R<Self> {
         let mut attr = Com::default();
         // SAFETY: attr.0 is a valid out pointer for the new attributes object.
-        ck(unsafe { MFCreateAttributes(&mut attr.0, 2) }, "MFCreateAttributes")?;
-        Ok(Self { attr, writer: Com::default(), v_stream: 0, a_streams: Vec::new() })
+        ck(unsafe { MFCreateAttributes(&mut attr.0, 4) }, "MFCreateAttributes")?;
+        Ok(Self {
+            attr,
+            writer: Com::default(),
+            dxgi_manager: Com::default(),
+            v_stream: 0,
+            a_streams: Vec::new(),
+        })
     }
     pub fn enable_hardware_transforms(&self) -> R<()> {
         set_u32(&self.attr, HW, 1)
+    }
+    /// Bind a live `ID3D11Device*` (e.g. from `WgcSession::device_raw()`) via
+    /// `IMFDXGIDeviceManager` + `MF_SINK_WRITER_D3D_MANAGER` BEFORE `open_url`,
+    /// enabling zero-copy GPU `ID3D11Texture2D` writes via `write_video_d3d11_texture`.
+    ///
+    /// # Safety
+    /// `d3d11_device` must be a live `ID3D11Device*` valid for the lifetime of this writer.
+    pub unsafe fn attach_d3d11_device(&mut self, d3d11_device: P) -> R<()> {
+        if d3d11_device.is_null() {
+            return Err("Null ID3D11Device for Mp4SinkWriter".into());
+        }
+        // Enable D3D11 multithread protection before sharing with Media Foundation
+        // without wrapping borrowed `d3d11_device` in an owning `Com`.
+        let mut mt = Com::default();
+        let qi_hr = {
+            let vtbl = *(d3d11_device as *const *const P);
+            let qi: unsafe extern "system" fn(P, *const G, *mut P) -> i32 =
+                std::mem::transmute(*vtbl);
+            qi(d3d11_device, &IID_ID3D10_MULTITHREAD, &mut mt.0)
+        };
+        if qi_hr >= 0 && !mt.0.is_null() {
+            let _ = vcall!(mt, 5, i32 => 1);
+        }
+        let mut token: u32 = 0;
+        let mut mgr = Com::default();
+        ck(
+            MFCreateDXGIDeviceManager(&mut token, &mut mgr.0),
+            "MFCreateDXGIDeviceManager(SinkWriter)",
+        )?;
+        ck(
+            vcall!(mgr, 7, P => d3d11_device, u32 => token),
+            "IMFDXGIDeviceManager::ResetDevice(SinkWriter)",
+        )?;
+        // IMFAttributes::SetUnknown is slot 27.
+        ck(
+            vcall!(self.attr, 27, *const G => &MF_SINK_WRITER_D3D_MANAGER, P => mgr.0),
+            "SetUnknown MF_SINK_WRITER_D3D_MANAGER",
+        )?;
+        self.dxgi_manager = mgr;
+        Ok(())
     }
     pub fn open_url(&mut self, out: &std::path::Path) -> R<()> {
         let wide = wide_path(out);
@@ -1825,6 +1883,38 @@ impl Mp4SinkWriter {
         let sample = Self::sample_from_bytes(picture, ts, dur, "v")?;
         ck(vcall!(self.writer, 6, u32 => self.v_stream, P => sample.0), "WriteSample v")
     }
+    /// Zero-copy GPU video frame write: wraps an NV12/P010 `ID3D11Texture2D*`
+    /// directly via `MFCreateDXGISurfaceBuffer` and submits it to the hardware
+    /// SinkWriter without copying pixels to CPU RAM.
+    ///
+    /// # Safety
+    /// `nv12_texture` must be a live `ID3D11Texture2D*` on the device bound via `attach_d3d11_device`.
+    pub unsafe fn write_video_d3d11_texture(&self, nv12_texture: P, ts: i64, dur: i64) -> R<()> {
+        if nv12_texture.is_null() {
+            return Err("Null NV12 D3D11 texture".into());
+        }
+        let mut buf = Com::default();
+        ck(
+            MFCreateDXGISurfaceBuffer(&IID_ID3D11_TEXTURE2D, nv12_texture, 0, 0, &mut buf.0),
+            "MFCreateDXGISurfaceBuffer(SinkWriter)",
+        )?;
+        let mut buf2d = Com::default();
+        if vcall!(buf, 0, *const G => &IID_IMF2DBUFFER, *mut P => &mut buf2d.0) >= 0 && !buf2d.0.is_null() {
+            let mut contig: u32 = 0;
+            if vcall!(buf2d, 7, *mut u32 => &mut contig) >= 0 && contig > 0 {
+                let _ = vcall!(buf, 6, u32 => contig);
+            }
+        }
+        let mut sample = Com::default();
+        ck(MFCreateSample(&mut sample.0), "MFCreateSample DXGI SinkWriter")?;
+        ck(vcall!(sample, 42, P => buf.0), "AddBuffer DXGI SinkWriter")?;
+        ck(vcall!(sample, 36, i64 => ts), "SetSampleTime DXGI SinkWriter")?;
+        ck(vcall!(sample, 38, i64 => dur), "SetSampleDuration DXGI SinkWriter")?;
+        ck(
+            vcall!(self.writer, 6, u32 => self.v_stream, P => sample.0),
+            "WriteSample DXGI v",
+        )
+    }
     /// Write one block of captured PCM to every audio track.
     ///
     /// The same audio feeds every track; each track's own encoder holds it at
@@ -1841,6 +1931,102 @@ impl Mp4SinkWriter {
     }
     pub fn finalize(&self) -> R<()> {
         ck(vcall!(self.writer, 11), "Finalize capture MP4")
+    }
+}
+
+/// Safe zero-copy Windows Graphics Capture -> GPU `ID3D11VideoProcessor`
+/// (BGRA -> NV12/P010 in VRAM) -> Hardware Media Foundation `Mp4SinkWriter`
+/// or `MfLiveVideoEncoder` pipeline (zero `unsafe` required by callers in `src/`).
+pub struct WgcZeroCopyPipeline {
+    wgc: WgcSession,
+    processor: crate::media_mf::D3d11BgraToVideoProcessor,
+    last_lease: Option<WgcFrameLease>,
+}
+
+impl WgcZeroCopyPipeline {
+    /// Open WGC on `hwnd` (0 = primary, `-i` = display `i`, `>0` = window),
+    /// bind `sink_writer` to the WGC D3D11 device via `IMFDXGIDeviceManager`,
+    /// and prepare the GPU `ID3D11VideoProcessor` for `(dst_w, dst_h)`.
+    pub fn open_for_sink_writer(
+        hwnd: H,
+        sink_writer: &mut Mp4SinkWriter,
+        dst_w: u32,
+        dst_h: u32,
+        fps: u32,
+        pixel_format: crate::media_mf::PixelFormat,
+    ) -> R<Self> {
+        let wgc = WgcSession::open(hwnd)?;
+        let src_w = wgc.width() as u32;
+        let src_h = wgc.height() as u32;
+        // SAFETY: `wgc.device_raw()` is a live ID3D11Device kept alive by `self.wgc`.
+        let processor = unsafe {
+            crate::media_mf::D3d11BgraToVideoProcessor::new(
+                wgc.device_raw(),
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                fps.max(1),
+                pixel_format,
+            )?
+        };
+        // SAFETY: bind `sink_writer` to `wgc`'s D3D11 device before `open_url`.
+        unsafe { sink_writer.attach_d3d11_device(wgc.device_raw())? };
+        Ok(Self {
+            wgc,
+            processor,
+            last_lease: None,
+        })
+    }
+
+    /// Capture the next WGC GPU texture (or reuse the latest GPU texture when the
+    /// desktop is static), convert BGRA -> NV12/P010 in VRAM, and submit zero-copy
+    /// directly to `sink_writer`. Returns `Ok(true)` if a GPU frame was written,
+    /// or `Ok(false)` before the very first WGC frame arrives.
+    pub fn write_next_to_sink_writer(
+        &mut self,
+        sink_writer: &Mp4SinkWriter,
+        ts_hns: i64,
+        dur_hns: i64,
+    ) -> R<bool> {
+        if let Some(fresh) = self.wgc.try_next_frame()? {
+            self.last_lease = Some(fresh);
+        }
+        let Some(ref lease) = self.last_lease else {
+            return Ok(false);
+        };
+        // SAFETY: `lease.texture_raw()` is GPU-resident on `self.wgc`'s device while `last_lease` is held.
+        let nv12_tex = unsafe { self.processor.convert_bgra_texture(lease.texture_raw())? };
+        // SAFETY: `nv12_tex` is GPU-resident on the device bound to `sink_writer`.
+        unsafe { sink_writer.write_video_d3d11_texture(nv12_tex, ts_hns, dur_hns)? };
+        Ok(true)
+    }
+
+    /// Open a zero-copy hardware live encoder (`MfLiveVideoEncoder`) sharing this
+    /// WGC session's `ID3D11Device` via `IMFDXGIDeviceManager`.
+    pub fn open_live_encoder(
+        &self,
+        codec: crate::media_mf::VideoCodec,
+        pixel_format: crate::media_mf::PixelFormat,
+        dst_w: u32,
+        dst_h: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        gop_frames: u32,
+    ) -> R<crate::media_mf::MfLiveVideoEncoder> {
+        // SAFETY: `self.wgc.device_raw()` is a live ID3D11Device; `open_codec_d3d11` AddRefs it.
+        unsafe {
+            crate::media_mf::MfLiveVideoEncoder::open_codec_d3d11(
+                self.wgc.device_raw(),
+                codec,
+                pixel_format,
+                dst_w,
+                dst_h,
+                fps,
+                bitrate_kbps,
+                gop_frames,
+            )
+        }
     }
 }
 

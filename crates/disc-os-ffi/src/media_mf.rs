@@ -910,6 +910,8 @@ const IID_IMFMEDIAEVENTGENERATOR: G = g(0x2cd0bd52bcd54b89b62ceadc0c031e7d);
 const IID_ICODECAPI: G = g(0x901db4c731ce41a285dc8fa0bf41b8da);
 const IID_ID3D10_MULTITHREAD: G = g(0x9b7e4e00342c4106a19f4f2704f689f0);
 const IID_ID3D11_TEXTURE2D: G = g(0x6f15aaf2d2084e899ab4489535d34f9c);
+const IID_ID3D11_VIDEO_DEVICE: G = g(0x10ec4d5b975a4689b9e4d0aac30fe333);
+const IID_ID3D11_VIDEO_CONTEXT: G = g(0x61f21c453c0e4a749cea67100d9ad5e4);
 const IID_IMF2DBUFFER: G = g(0x7dc9d5f99ed944ec9bbf0600bb589fbb);
 const MF_TRANSFORM_ASYNC: G = g(0xf81a699a649a497d8c7329f8fed6ad7a);
 const MF_TRANSFORM_ASYNC_UNLOCK: G = g(0xe5666d6b34224eb6a421da7db1f8e207);
@@ -1043,6 +1045,289 @@ struct MfD3d11SubresourceData {
     p_sys_mem: *const u8,
     sys_mem_pitch: u32,
     sys_mem_slice_pitch: u32,
+}
+
+#[repr(C)]
+struct D3d11VideoProcessorContentDesc {
+    input_frame_format: u32,
+    input_fps_num: u32,
+    input_fps_den: u32,
+    input_width: u32,
+    input_height: u32,
+    output_fps_num: u32,
+    output_fps_den: u32,
+    output_width: u32,
+    output_height: u32,
+    usage: u32,
+}
+
+#[repr(C)]
+struct D3d11VideoProcessorInputViewDesc {
+    fourcc: u32,
+    view_dimension: u32,
+    mip_slice: u32,
+    array_slice: u32,
+}
+
+#[repr(C)]
+struct D3d11VideoProcessorOutputViewDesc {
+    view_dimension: u32,
+    mip_slice: u32,
+    first_array_slice: u32,
+    array_size: u32,
+}
+
+#[repr(C)]
+struct D3d11VideoProcessorStream {
+    enable: i32,
+    output_index: u32,
+    input_frame_or_field: u32,
+    past_frames: u32,
+    future_frames: u32,
+    pp_past_surfaces: P,
+    p_input_surface: P,
+    pp_future_surfaces: P,
+    pp_past_surfaces_right: P,
+    p_input_surface_right: P,
+    pp_future_surfaces_right: P,
+}
+
+/// Hardware GPU BGRA (`DXGI_FORMAT_B8G8R8A8_UNORM`) -> NV12 / P010 color-space
+/// converter & scaler powered by `ID3D11VideoDevice` + `ID3D11VideoContext::VideoProcessorBlt`.
+/// Keeps WGC / DXGI frames 100% in GPU VRAM with zero CPU staging readback.
+pub struct D3d11BgraToVideoProcessor {
+    video_device: RawCom,
+    video_context: RawCom,
+    enumerator: RawCom,
+    processor: RawCom,
+    out_texture: RawCom,
+    out_view: RawCom,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    pixel_format: PixelFormat,
+    frame_index: u32,
+}
+
+impl D3d11BgraToVideoProcessor {
+    /// Create a GPU video processor bound to `d3d11_device` (`ID3D11Device*`).
+    ///
+    /// # Safety
+    /// `d3d11_device` must be a live `ID3D11Device*` created with video/BGRA support.
+    pub unsafe fn new(
+        d3d11_device: P,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        fps: u32,
+        pixel_format: PixelFormat,
+    ) -> R<Self> {
+        if d3d11_device.is_null() {
+            return Err("Null ID3D11Device for D3D11VideoProcessor".into());
+        }
+        let video_device = com_qi(d3d11_device, &IID_ID3D11_VIDEO_DEVICE)
+            .ok_or("D3D11 device does not expose ID3D11VideoDevice")?;
+        // ID3D11Device::GetImmediateContext is slot 40.
+        let mut ctx_ptr = nil();
+        let dev_tbl = *d3d11_device.cast::<*const P>();
+        let get_ctx: unsafe extern "system" fn(P, *mut P) = std::mem::transmute(*dev_tbl.add(40));
+        get_ctx(d3d11_device, &mut ctx_ptr);
+        if ctx_ptr.is_null() {
+            return Err("ID3D11Device::GetImmediateContext returned null".into());
+        }
+        let ctx = RawCom(ctx_ptr);
+        let video_context = com_qi(ctx.0, &IID_ID3D11_VIDEO_CONTEXT)
+            .ok_or("D3D11 context does not expose ID3D11VideoContext")?;
+
+        let content_desc = D3d11VideoProcessorContentDesc {
+            input_frame_format: 0, // D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE
+            input_fps_num: fps.max(1),
+            input_fps_den: 1,
+            input_width: src_w,
+            input_height: src_h,
+            output_fps_num: fps.max(1),
+            output_fps_den: 1,
+            output_width: dst_w,
+            output_height: dst_h,
+            usage: 2, // D3D11_VIDEO_USAGE_OPTIMAL_SPEED
+        };
+        let mut enum_ptr = nil();
+        let vd_tbl = *video_device.0.cast::<*const P>();
+        // slot 10: ID3D11VideoDevice::CreateVideoProcessorEnumerator
+        let create_enum: unsafe extern "system" fn(
+            P,
+            *const D3d11VideoProcessorContentDesc,
+            *mut P,
+        ) -> i32 = std::mem::transmute(*vd_tbl.add(10));
+        ck(
+            create_enum(video_device.0, &content_desc, &mut enum_ptr),
+            "CreateVideoProcessorEnumerator",
+        )?;
+        let enumerator = RawCom(enum_ptr);
+
+        let mut proc_ptr = nil();
+        // slot 4: ID3D11VideoDevice::CreateVideoProcessor
+        let create_proc: unsafe extern "system" fn(P, P, u32, *mut P) -> i32 =
+            std::mem::transmute(*vd_tbl.add(4));
+        ck(
+            create_proc(video_device.0, enumerator.0, 0, &mut proc_ptr),
+            "CreateVideoProcessor",
+        )?;
+        let processor = RawCom(proc_ptr);
+
+        let dxgi_format = match pixel_format {
+            PixelFormat::Nv12 => 103u32, // DXGI_FORMAT_NV12
+            PixelFormat::P010 => 104u32, // DXGI_FORMAT_P010
+        };
+        let tex_desc = MfD3d11Texture2DDesc {
+            width: dst_w,
+            height: dst_h,
+            mip_levels: 1,
+            array_size: 1,
+            format: dxgi_format,
+            sample_count: 1,
+            sample_quality: 0,
+            usage: 0,           // D3D11_USAGE_DEFAULT
+            bind_flags: 0x0020, // D3D11_BIND_RENDER_TARGET (required for VideoProcessorOutputView)
+            cpu_access_flags: 0,
+            misc_flags: 0,
+        };
+        let mut out_tex_ptr = nil();
+        // slot 5: ID3D11Device::CreateTexture2D
+        let create_tex: unsafe extern "system" fn(
+            P,
+            *const MfD3d11Texture2DDesc,
+            *const MfD3d11SubresourceData,
+            *mut P,
+        ) -> i32 = std::mem::transmute(*dev_tbl.add(5));
+        ck(
+            create_tex(d3d11_device, &tex_desc, std::ptr::null(), &mut out_tex_ptr),
+            "CreateTexture2D(VideoProcessor output NV12/P010)",
+        )?;
+        let out_texture = RawCom(out_tex_ptr);
+
+        let ov_desc = D3d11VideoProcessorOutputViewDesc {
+            view_dimension: 1, // D3D11_VPOV_DIMENSION_TEXTURE2D
+            mip_slice: 0,
+            first_array_slice: 0,
+            array_size: 0,
+        };
+        let mut ov_ptr = nil();
+        // slot 9: ID3D11VideoDevice::CreateVideoProcessorOutputView
+        let create_ov: unsafe extern "system" fn(
+            P,
+            P,
+            P,
+            *const D3d11VideoProcessorOutputViewDesc,
+            *mut P,
+        ) -> i32 = std::mem::transmute(*vd_tbl.add(9));
+        ck(
+            create_ov(video_device.0, out_texture.0, enumerator.0, &ov_desc, &mut ov_ptr),
+            "CreateVideoProcessorOutputView",
+        )?;
+        let out_view = RawCom(ov_ptr);
+
+        Ok(Self {
+            video_device,
+            video_context,
+            enumerator,
+            processor,
+            out_texture,
+            out_view,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            pixel_format,
+            frame_index: 0,
+        })
+    }
+
+    /// Convert a GPU-resident `B8G8R8A8_UNORM` `ID3D11Texture2D` directly into
+    /// this processor's GPU NV12/P010 output `ID3D11Texture2D` via hardware
+    /// `VideoProcessorBlt`, returning the raw output `ID3D11Texture2D*`.
+    ///
+    /// # Safety
+    /// `bgra_texture` must be a live `ID3D11Texture2D*` on the same D3D11 device.
+    pub unsafe fn convert_bgra_texture(&mut self, bgra_texture: P) -> R<P> {
+        if bgra_texture.is_null() {
+            return Err("Null input BGRA texture".into());
+        }
+        let iv_desc = D3d11VideoProcessorInputViewDesc {
+            fourcc: 0,
+            view_dimension: 1, // D3D11_VPIV_DIMENSION_TEXTURE2D
+            mip_slice: 0,
+            array_slice: 0,
+        };
+        let mut iv_ptr = nil();
+        let vd_tbl = *self.video_device.0.cast::<*const P>();
+        // slot 8: ID3D11VideoDevice::CreateVideoProcessorInputView
+        let create_iv: unsafe extern "system" fn(
+            P,
+            P,
+            P,
+            *const D3d11VideoProcessorInputViewDesc,
+            *mut P,
+        ) -> i32 = std::mem::transmute(*vd_tbl.add(8));
+        ck(
+            create_iv(
+                self.video_device.0,
+                bgra_texture,
+                self.enumerator.0,
+                &iv_desc,
+                &mut iv_ptr,
+            ),
+            "CreateVideoProcessorInputView",
+        )?;
+        let in_view = RawCom(iv_ptr);
+
+        let stream = D3d11VideoProcessorStream {
+            enable: 1,
+            output_index: 0,
+            input_frame_or_field: 0,
+            past_frames: 0,
+            future_frames: 0,
+            pp_past_surfaces: nil(),
+            p_input_surface: in_view.0,
+            pp_future_surfaces: nil(),
+            pp_past_surfaces_right: nil(),
+            p_input_surface_right: nil(),
+            pp_future_surfaces_right: nil(),
+        };
+        let vc_tbl = *self.video_context.0.cast::<*const P>();
+        // slot 53: ID3D11VideoContext::VideoProcessorBlt
+        let blt: unsafe extern "system" fn(
+            P,
+            P,
+            P,
+            u32,
+            u32,
+            *const D3d11VideoProcessorStream,
+        ) -> i32 = std::mem::transmute(*vc_tbl.add(53));
+        ck(
+            blt(
+                self.video_context.0,
+                self.processor.0,
+                self.out_view.0,
+                self.frame_index,
+                1,
+                &stream,
+            ),
+            "ID3D11VideoContext::VideoProcessorBlt",
+        )?;
+        self.frame_index = self.frame_index.wrapping_add(1);
+        Ok(self.out_texture.0)
+    }
+
+    pub fn matches(&self, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32, pf: PixelFormat) -> bool {
+        self.src_w == src_w
+            && self.src_h == src_h
+            && self.dst_w == dst_w
+            && self.dst_h == dst_h
+            && self.pixel_format == pf
+    }
 }
 
 /// Owned D3D11 device + immediate context + `IMFDXGIDeviceManager` bound via
@@ -1301,6 +1586,7 @@ pub struct MfH264LiveEncoder {
     codec_api: Option<RawCom>,
     mft: RawCom,
     activate: RawCom,
+    video_proc: Option<D3d11BgraToVideoProcessor>,
     d3d11_bridge: Option<MfD3d11Bridge>,
     in_stream_id: u32,
     out_stream_id: u32,
@@ -1310,6 +1596,7 @@ pub struct MfH264LiveEncoder {
     pixel_format: PixelFormat,
     width: u32,
     height: u32,
+    fps: u32,
     hardware: bool,
     d3d11_aware: bool,
     friendly_name: String,
@@ -1755,6 +2042,7 @@ impl MfH264LiveEncoder {
             _session: session,
             mft,
             activate,
+            video_proc: None,
             d3d11_bridge,
             events,
             codec_api,
@@ -1766,6 +2054,7 @@ impl MfH264LiveEncoder {
             pixel_format,
             width,
             height,
+            fps,
             hardware: is_hw,
             d3d11_aware,
             friendly_name,
@@ -1793,6 +2082,13 @@ impl MfH264LiveEncoder {
 
     pub fn is_d3d11_aware(&self) -> bool {
         self.d3d11_aware
+    }
+
+    /// Raw `ID3D11Device*` bound to this encoder's `IMFDXGIDeviceManager`, if active.
+    pub fn d3d11_device_raw(&self) -> P {
+        self.d3d11_bridge
+            .as_ref()
+            .map_or(nil(), |b| b.device.0)
     }
 
     pub fn codec(&self) -> VideoCodec {
@@ -1949,6 +2245,49 @@ impl MfH264LiveEncoder {
     ) -> R<Vec<crate::h264_annexb::EncodedVideoFrame>> {
         let sample = MfD3d11Bridge::make_dxgi_sample(texture_ptr, pts_hns, dur_hns)?;
         self.encode_sample(sample, force_keyframe)
+    }
+
+    /// True zero-copy Windows Graphics Capture -> GPU `ID3D11VideoProcessor`
+    /// (BGRA -> NV12/P010 in VRAM) -> Hardware Media Foundation MFT encode.
+    ///
+    /// # Safety
+    /// `bgra_texture` must be a live `DXGI_FORMAT_B8G8R8A8_UNORM` `ID3D11Texture2D*`
+    /// on the same D3D11 device bound to this encoder via `open_codec_d3d11`.
+    pub unsafe fn encode_bgra_d3d11_texture(
+        &mut self,
+        bgra_texture: P,
+        src_w: u32,
+        src_h: u32,
+        pts_hns: i64,
+        dur_hns: i64,
+        force_keyframe: bool,
+    ) -> R<Vec<crate::h264_annexb::EncodedVideoFrame>> {
+        let device_ptr = self
+            .d3d11_bridge
+            .as_ref()
+            .ok_or("Encoder was not opened with open_codec_d3d11")?
+            .device
+            .0;
+        let need_new = self.video_proc.as_ref().is_none_or(|vp| {
+            !vp.matches(src_w, src_h, self.width, self.height, self.pixel_format)
+        });
+        if need_new {
+            self.video_proc = Some(D3d11BgraToVideoProcessor::new(
+                device_ptr,
+                src_w,
+                src_h,
+                self.width,
+                self.height,
+                self.fps,
+                self.pixel_format,
+            )?);
+        }
+        let nv12_tex = self
+            .video_proc
+            .as_mut()
+            .unwrap()
+            .convert_bgra_texture(bgra_texture)?;
+        self.encode_d3d11_texture(nv12_tex, pts_hns, dur_hns, force_keyframe)
     }
 
     fn pull_one_output(&mut self) -> R<Option<crate::h264_annexb::EncodedVideoFrame>> {
@@ -2367,6 +2706,7 @@ impl Drop for MfH264LiveEncoder {
                 let _ = shutdown(self.activate.0);
             }
         }
+        self.video_proc = None;
         self.d3d11_bridge = None;
     }
 }
@@ -2755,5 +3095,130 @@ mod tests {
         assert!(bytes > 1024, "expected real AV1 OBU bytes");
         let av1c = seen_av1c.or_else(|| enc.config_record()).expect("must produce valid av1C");
         assert_eq!(av1c[0], 0x81, "av1C marker+version must be 0x81");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_mf_zerocopy_d3d11_bgra_video_processor_to_hw_encoder_1080p() {
+        if !hardware_encoder_available(VideoCodec::H264, PixelFormat::Nv12) {
+            return;
+        }
+        // Open hardware H.264 MFT bound to a dedicated D3D11 device via IMFDXGIDeviceManager.
+        let mut enc = unsafe {
+            MfLiveVideoEncoder::open_codec_d3d11(
+                nil(),
+                VideoCodec::H264,
+                PixelFormat::Nv12,
+                1920,
+                1080,
+                60,
+                8_000,
+                60,
+            )
+        }
+        .expect("D3D11 zero-copy MF H.264 encoder should open");
+        if !enc.is_d3d11_active() {
+            return;
+        }
+        let dev = enc.d3d11_device_raw();
+        assert!(!dev.is_null());
+
+        // Create a real GPU-resident BGRA8 texture (identical format to WgcFrameLease::texture_raw()).
+        let mut bgra = vec![0u8; 1920 * 1080 * 4];
+        for row in 0..1080usize {
+            let v = (row * 255 / 1080) as u8;
+            for col in 0..1920usize {
+                let p = (row * 1920 + col) * 4;
+                bgra[p] = v;
+                bgra[p + 1] = (col % 256) as u8;
+                bgra[p + 2] = 255 - v;
+                bgra[p + 3] = 255;
+            }
+        }
+        let desc = MfD3d11Texture2DDesc {
+            width: 1920,
+            height: 1080,
+            mip_levels: 1,
+            array_size: 1,
+            format: 87, // DXGI_FORMAT_B8G8R8A8_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            usage: 0,
+            bind_flags: 0x0008 | 0x0020, // SHADER_RESOURCE | RENDER_TARGET
+            cpu_access_flags: 0,
+            misc_flags: 0,
+        };
+        let init = MfD3d11SubresourceData {
+            p_sys_mem: bgra.as_ptr(),
+            sys_mem_pitch: 1920 * 4,
+            sys_mem_slice_pitch: bgra.len() as u32,
+        };
+        let mut bgra_tex_ptr = nil();
+        let hr = unsafe {
+            let tbl = *dev.cast::<*const P>();
+            let create_tex: unsafe extern "system" fn(
+                P,
+                *const MfD3d11Texture2DDesc,
+                *const MfD3d11SubresourceData,
+                *mut P,
+            ) -> i32 = std::mem::transmute(*tbl.add(5));
+            create_tex(dev, &desc, &init, &mut bgra_tex_ptr)
+        };
+        ck(hr, "CreateTexture2D(BGRA test source)").unwrap();
+        let bgra_tex = RawCom(bgra_tex_ptr);
+
+        let dur_hns = 10_000_000i64 / 60;
+        let started = std::time::Instant::now();
+        let mut frames = 0usize;
+        let mut keyframes = 0usize;
+        let mut bytes = 0usize;
+        let mut seen_avcc = None;
+        for idx in 0..30u64 {
+            let out = unsafe {
+                enc.encode_bgra_d3d11_texture(
+                    bgra_tex.0,
+                    1920,
+                    1080,
+                    (idx as i64) * dur_hns,
+                    dur_hns,
+                    idx == 0,
+                )
+            }
+            .expect("zero-copy GPU VideoProcessorBlt -> HW MFT encode should succeed");
+            for f in out {
+                frames += 1;
+                bytes += f.sample.len();
+                if f.keyframe {
+                    keyframes += 1;
+                }
+                if f.config_record.is_some() {
+                    seen_avcc = f.config_record;
+                }
+            }
+        }
+        for f in enc.flush_frames().unwrap() {
+            frames += 1;
+            bytes += f.sample.len();
+            if f.keyframe {
+                keyframes += 1;
+            }
+            if f.config_record.is_some() {
+                seen_avcc = f.config_record;
+            }
+        }
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[MF ZERO-COPY D3D11 BENCH] encoder={:?} frames={} keyframes={} bytes={} elapsed={:.1}ms ({:.1} fps)",
+            enc.friendly_name(),
+            frames,
+            keyframes,
+            bytes,
+            ms,
+            (frames as f64) / (ms / 1000.0).max(0.001)
+        );
+        assert!(frames >= 25, "expected ~30 zero-copy GPU frames, got {frames}");
+        assert!(keyframes >= 1, "expected at least one IDR keyframe");
+        assert!(bytes > 2048, "expected compressed H.264 bytes");
+        assert_eq!(seen_avcc.or_else(|| enc.config_record()).unwrap()[0], 1);
     }
 }
