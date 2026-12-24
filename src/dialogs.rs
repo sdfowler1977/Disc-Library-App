@@ -1262,6 +1262,32 @@ impl App {
             }
             return;
         }
+        if self.page == Page::Library && self.lib.stream_view && !self.lib.field.is_empty() {
+            let target = match self.lib.field.as_str() {
+                "stream-url" => Some(&mut self.lib.stream_url),
+                "stream-title" => Some(&mut self.lib.stream_title),
+                "stream-out" => Some(&mut self.lib.stream_out),
+                _ => None,
+            };
+            if let Some(buf) = target {
+                if self.all {
+                    buf.clear();
+                    self.all = false;
+                }
+                match s {
+                    "\u{8}" => {
+                        buf.pop();
+                    }
+                    "\r" => {
+                        self.lib.field.clear();
+                    }
+                    _ => {
+                        buf.push_str(s);
+                    }
+                }
+            }
+            return;
+        }
         if self.page == Page::Library && self.lib.library_view && !self.lib.field.is_empty() {
             self.batch_text(s);
             return;
@@ -2700,6 +2726,9 @@ impl App {
             }
             "open_converter" => {
                 self.open_converter_with(None);
+            }
+            "open_stream_capture" => {
+                self.open_stream_capture();
             }
             "convert_job" => {
                 if let Some(idx) = self.index() {

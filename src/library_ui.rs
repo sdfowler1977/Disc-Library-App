@@ -97,6 +97,16 @@ enum ConvertEvent {
     Done(R<String>),
 }
 
+enum StreamUiEvent {
+    Progress {
+        segments: usize,
+        bytes: u64,
+        episodes: usize,
+        note: String,
+    },
+    Done(R<disc_library::stream_ingest::StreamIngestSummary>),
+}
+
 #[derive(Default)]
 struct Librarian {
     settings: Option<Shelves>,
@@ -128,6 +138,18 @@ struct Librarian {
     convert_aac_kbps: u32,
     convert_pct: f32,
     convert_job: Option<Receiver<ConvertEvent>>,
+    stream_view: bool,
+    stream_url: String,
+    stream_title: String,
+    stream_out: String,
+    stream_max_height: u32,
+    stream_episode_split: bool,
+    stream_stop: Arc<AtomicBool>,
+    stream_job: Option<Receiver<StreamUiEvent>>,
+    stream_segments: usize,
+    stream_bytes: u64,
+    stream_episodes: usize,
+    stream_outputs: Vec<PathBuf>,
     extensions_draft: String,
     probe_content: bool,
     catalog_json: DiscPlan,
@@ -169,6 +191,7 @@ impl App {
             self.lib.settings = Some(Shelves::load(std::path::Path::new(&self.cfg.dest)));
         }
         self.lib.convert_view = true;
+        self.lib.stream_view = false;
         self.lib.library_view = false;
         self.lib.catalog_view = false;
         self.lib.formats_view = false;
@@ -187,6 +210,33 @@ impl App {
         } else if self.lib.note.is_empty() {
             self.lib.note =
                 "Pick a video, audio file, or batch folder to convert in pure Rust.".into();
+        }
+    }
+
+    fn open_stream_capture(&mut self) {
+        self.page = Page::Library;
+        if self.lib.settings.is_none() && !self.cfg.dest.trim().is_empty() {
+            self.lib.settings = Some(Shelves::load(std::path::Path::new(&self.cfg.dest)));
+        }
+        self.lib.stream_view = true;
+        self.lib.convert_view = false;
+        self.lib.library_view = false;
+        self.lib.catalog_view = false;
+        self.lib.formats_view = false;
+        self.lib.seasons = None;
+        self.lib.field.clear();
+        if self.lib.stream_out.trim().is_empty() && !self.cfg.dest.trim().is_empty() {
+            self.lib.stream_out = self.cfg.dest.clone();
+        }
+        if self.lib.stream_title.trim().is_empty() {
+            self.lib.stream_title = "Stream Capture".into();
+        }
+        if !self.lib.stream_episode_split && self.lib.stream_segments == 0 {
+            self.lib.stream_episode_split = true;
+        }
+        if self.lib.note.is_empty() {
+            self.lib.note =
+                "Paste an HLS (.m3u8), MPEG-DASH (.mpd), RTSP, or MPEG-TS URL to capture directly in pure Rust.".into();
         }
     }
 
@@ -261,6 +311,59 @@ impl App {
         }
         if convert_done {
             self.lib.convert_job = None;
+        }
+        let mut stream_done = false;
+        if let Some(rx) = &self.lib.stream_job {
+            loop {
+                match rx.try_recv() {
+                    Ok(StreamUiEvent::Progress {
+                        segments,
+                        bytes,
+                        episodes,
+                        note,
+                    }) => {
+                        self.lib.stream_segments = segments;
+                        self.lib.stream_bytes = bytes;
+                        self.lib.stream_episodes = episodes;
+                        self.lib.note = note;
+                        change = true;
+                    }
+                    Ok(StreamUiEvent::Done(Ok(summary))) => {
+                        self.lib.stream_segments = summary.segments_captured;
+                        self.lib.stream_bytes = summary.bytes_written;
+                        self.lib.stream_episodes = summary.episodes_split;
+                        self.lib.stream_outputs = summary.output_files.clone();
+                        let note = format!(
+                            "Done · {} · {} segment(s) · {:.2} MiB · {} file(s)",
+                            summary.protocol.label(),
+                            summary.segments_captured,
+                            summary.bytes_written as f64 / (1024.0 * 1024.0),
+                            summary.output_files.len()
+                        );
+                        self.lib.note = note.clone();
+                        self.status = format!("Stream capture complete: {note}");
+                        stream_done = true;
+                        change = true;
+                        break;
+                    }
+                    Ok(StreamUiEvent::Done(Err(err))) => {
+                        self.lib.note = format!("Blocked / Error: {err}");
+                        self.status = format!("Stream capture stopped: {err}");
+                        stream_done = true;
+                        change = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        stream_done = true;
+                        change = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if stream_done {
+            self.lib.stream_job = None;
         }
         change
     }
@@ -630,6 +733,100 @@ impl App {
             return Ok(());
         }
         if self.lib.convert_view && matches!(k, "edit:convert-src" | "edit:convert-out") {
+            self.lib.field = k[5..].into();
+            self.all = true;
+            return Ok(());
+        }
+        if k == "stream" || k.starts_with("stream-") {
+            match k {
+                "stream" => {
+                    self.open_stream_capture();
+                }
+                "stream-back" => {
+                    self.lib.stream_view = false;
+                    self.lib.field.clear();
+                    self.lib.note.clear();
+                }
+                "stream-pick-out" => {
+                    if let Some(p) = pick(self.win, true, "Select destination library folder") {
+                        self.lib.stream_out = p.display().to_string();
+                    }
+                }
+                "stream-split" => {
+                    self.lib.stream_episode_split = !self.lib.stream_episode_split;
+                }
+                "stream-stop" => {
+                    self.lib.stream_stop.store(true, Ordering::Relaxed);
+                    self.lib.note = "Stopping stream capture cleanly…".into();
+                }
+                "stream-run" => {
+                    if self.lib.stream_job.is_some() {
+                        return Err("A stream capture is already running.".into());
+                    }
+                    let url = self.lib.stream_url.trim().to_owned();
+                    let out_str = self.lib.stream_out.trim().to_owned();
+                    let title = self.lib.stream_title.trim().to_owned();
+                    if url.is_empty() {
+                        return Err("Enter an HLS, MPEG-DASH, RTSP, or MPEG-TS stream URL first.".into());
+                    }
+                    let _ = disc_library::stream_ingest::StreamProtocol::detect(&url)?;
+                    let lib_root = if out_str.is_empty() {
+                        PathBuf::from(&self.cfg.dest)
+                    } else {
+                        PathBuf::from(&out_str)
+                    };
+                    if lib_root.as_os_str().is_empty() {
+                        return Err("Choose a destination library folder first.".into());
+                    }
+                    let mut cfg = disc_library::stream_ingest::StreamIngestConfig::new(
+                        lib_root,
+                        if title.is_empty() {
+                            "Stream Capture".to_owned()
+                        } else {
+                            title
+                        },
+                    );
+                    cfg.max_height = (self.lib.stream_max_height > 0).then_some(self.lib.stream_max_height);
+                    cfg.episode_auto_split = self.lib.stream_episode_split;
+                    let stop = Arc::new(AtomicBool::new(false));
+                    self.lib.stream_stop = stop.clone();
+                    self.lib.stream_segments = 0;
+                    self.lib.stream_bytes = 0;
+                    self.lib.stream_episodes = 0;
+                    self.lib.stream_outputs.clear();
+                    let (tx, rx) = mpsc::channel();
+                    self.lib.stream_job = Some(rx);
+                    self.lib.note = "Starting direct stream capture…".into();
+                    thread::spawn(move || {
+                        let tx_p = tx.clone();
+                        let res = disc_library::stream_ingest::capture_stream_with_progress(
+                            &url,
+                            &cfg,
+                            &stop,
+                            move |p| {
+                                let _ = tx_p.send(StreamUiEvent::Progress {
+                                    segments: p.segments_captured,
+                                    bytes: p.bytes_written,
+                                    episodes: p.episodes_split,
+                                    note: p.note.clone(),
+                                });
+                            },
+                        );
+                        let _ = tx.send(StreamUiEvent::Done(res));
+                    });
+                }
+                _ if k.starts_with("stream-res:") => {
+                    if let Ok(h) = k["stream-res:".len()..].parse::<u32>() {
+                        self.lib.stream_max_height = h;
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if self.lib.stream_view
+            && matches!(k, "edit:stream-url" | "edit:stream-title" | "edit:stream-out")
+        {
             self.lib.field = k[5..].into();
             self.all = true;
             return Ok(());
@@ -1381,6 +1578,203 @@ impl App {
                 38,
                 if busy { "" } else { "lib:convert-run" },
                 if busy { "Converting…" } else { "Convert now" },
+                1,
+            );
+            return;
+        }
+        if self.lib.stream_view {
+            c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
+            c.txt(
+                x,
+                t + 19,
+                span - 120,
+                "Direct Stream Capture (HLS · DASH · RTSP · MPEG-TS)",
+                24,
+                true,
+                WHITE,
+            );
+            self.btn(c, right - 96, t + 17, 96, 34, "lib:stream-back", "Back", 0);
+            c.txt(
+                x,
+                t + 58,
+                span,
+                "Pure-Rust network stream ingest with AES-128-CBC decrypt, DRM blackout guard, episode auto-split & Movies/TV organizer.",
+                14,
+                false,
+                SOFT,
+            );
+
+            let proto_badge = match disc_library::stream_ingest::StreamProtocol::detect(&self.lib.stream_url) {
+                Ok(p) => format!("Detected: {}", p.label()),
+                Err(_) => "Paste http(s)://…m3u8, .mpd, rtsp://, or udp:// URL".into(),
+            };
+            c.txt(x, t + 90, 260, "Stream URL", 13, true, CYAN);
+            c.txt(x + 270, t + 90, span - 270, &proto_badge, 13, false, GREEN);
+            let url_text = self.lib.stream_url.clone();
+            self.disc_field(
+                c,
+                x,
+                t + 112,
+                span,
+                "stream-url",
+                &url_text,
+                "https://example.com/live/master.m3u8  or  rtsp://camera/stream",
+            );
+
+            c.txt(
+                x,
+                t + 160,
+                span,
+                "Title (auto-files TV S01E01 into TV/<Show>/Season 01/ or Movies/<Title>/)",
+                13,
+                true,
+                CYAN,
+            );
+            let title_text = self.lib.stream_title.clone();
+            self.disc_field(
+                c,
+                x,
+                t + 182,
+                span,
+                "stream-title",
+                &title_text,
+                "Show Name S01E01  or  Movie Title (2024)",
+            );
+
+            c.txt(x, t + 230, span, "Destination library folder", 13, true, CYAN);
+            let out_text = self.lib.stream_out.clone();
+            self.disc_field(
+                c,
+                x,
+                t + 252,
+                span - 140,
+                "stream-out",
+                &out_text,
+                "Movies / TV library root folder…",
+            );
+            self.btn(
+                c,
+                right - 130,
+                t + 252,
+                130,
+                34,
+                "lib:stream-pick-out",
+                "Pick folder…",
+                0,
+            );
+
+            c.panel(x, t + 306, span, 152, 10, FIELD, LINE);
+            c.txt(x + 16, t + 320, span - 32, "Maximum variant quality", 13, true, CYAN);
+            for (i, &(h_val, lbl)) in [
+                (0u32, "Best Available"),
+                (2160, "4K (2160p)"),
+                (1080, "1080p"),
+                (720, "720p"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                self.btn(
+                    c,
+                    x + 16 + i as i32 * 168,
+                    t + 344,
+                    158,
+                    34,
+                    &format!("lib:stream-res:{h_val}"),
+                    lbl,
+                    if self.lib.stream_max_height == h_val { 2 } else { 0 },
+                );
+            }
+            self.btn(
+                c,
+                x + 16,
+                t + 394,
+                286,
+                36,
+                "lib:stream-split",
+                if self.lib.stream_episode_split {
+                    "Auto-split episodes on discontinuity · On"
+                } else {
+                    "Auto-split episodes on discontinuity · Off"
+                },
+                if self.lib.stream_episode_split { 2 } else { 0 },
+            );
+            c.txt(
+                x + 318,
+                t + 402,
+                span - 334,
+                "DRM Black-Frame & Encryption Guard: Active (refuses Widevine/FairPlay/PlayReady)",
+                13,
+                true,
+                GREEN,
+            );
+
+            // Live organized destination preview + captured outputs list
+            let preview_root = if self.lib.stream_out.trim().is_empty() {
+                PathBuf::from(&self.cfg.dest)
+            } else {
+                PathBuf::from(self.lib.stream_out.trim())
+            };
+            let preview_path = disc_library::stream_ingest::plan_organized_output(
+                &preview_root,
+                if self.lib.stream_title.trim().is_empty() {
+                    "Stream Capture"
+                } else {
+                    self.lib.stream_title.trim()
+                },
+                0,
+                "ts",
+            );
+            c.txt(
+                x,
+                t + 474,
+                span,
+                &format!("Target path preview: {}", preview_path.display()),
+                13,
+                false,
+                SOFT,
+            );
+            if !self.lib.stream_outputs.is_empty() {
+                let first_two: Vec<String> = self
+                    .lib
+                    .stream_outputs
+                    .iter()
+                    .take(2)
+                    .map(|p| p.display().to_string())
+                    .collect();
+                c.txt(
+                    x,
+                    t + 500,
+                    span,
+                    &format!("Saved ({}): {}", self.lib.stream_outputs.len(), first_two.join("  |  ")),
+                    13,
+                    false,
+                    CYAN,
+                );
+            }
+            c.txt(x, t + 536, span, &self.lib.note, 14, false, AMBER);
+
+            let busy = self.lib.stream_job.is_some();
+            if busy {
+                self.btn(
+                    c,
+                    right - 350,
+                    bottom - 58,
+                    156,
+                    38,
+                    "lib:stream-stop",
+                    "Stop capture",
+                    0,
+                );
+            }
+            self.btn(
+                c,
+                right - 180,
+                bottom - 58,
+                180,
+                38,
+                if busy { "" } else { "lib:stream-run" },
+                if busy { "Capturing…" } else { "Start capture" },
                 1,
             );
             return;
@@ -2263,35 +2657,35 @@ impl App {
                 c,
                 x,
                 t + 121,
-                210,
+                178,
                 36,
                 "lib:group",
                 if s.group {
-                    "Group sequels  ·  On"
+                    "Group sequels · On"
                 } else {
-                    "Group sequels  ·  Off"
+                    "Group sequels · Off"
                 },
                 if s.group { 2 } else { 0 },
             );
             self.btn(
                 c,
-                x + 218,
+                x + 186,
                 t + 121,
-                224,
+                186,
                 36,
                 "lib:review",
                 if s.review {
-                    "DVD titles  ·  Review"
+                    "DVD titles · Review"
                 } else {
-                    "DVD titles  ·  Auto"
+                    "DVD titles · Auto"
                 },
                 if s.review { 2 } else { 0 },
             );
             self.btn(
                 c,
-                x + 450,
+                x + 380,
                 t + 121,
-                94,
+                88,
                 36,
                 "lib:catalog",
                 "Catalog",
@@ -2299,9 +2693,9 @@ impl App {
             );
             self.btn(
                 c,
-                x + 552,
+                x + 476,
                 t + 121,
-                94,
+                88,
                 36,
                 "lib:formats",
                 "Formats",
@@ -2309,9 +2703,9 @@ impl App {
             );
             self.btn(
                 c,
-                x + 654,
+                x + 572,
                 t + 121,
-                104,
+                94,
                 36,
                 "lib:convert",
                 "Convert",
@@ -2319,9 +2713,19 @@ impl App {
             );
             self.btn(
                 c,
-                right - 132,
+                x + 674,
                 t + 121,
-                132,
+                104,
+                36,
+                "lib:stream",
+                "Stream URL",
+                2,
+            );
+            self.btn(
+                c,
+                right - 118,
+                t + 121,
+                118,
                 36,
                 "lib:queen",
                 "Ask AI",
@@ -2908,4 +3312,113 @@ fn universal_file_converter_gui_layout_and_e2e() {
         crate::file_convert::decode_flac(&fs::read(&expected_flac).unwrap()).unwrap();
     assert_eq!((dsr, dch, dbps), (48_000, 2, 24));
     assert_eq!(dec.len(), frames * 2);
+}
+
+#[test]
+fn direct_stream_capture_gui_opens_and_captures_live_hls_into_organized_library() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "disc-lib-stream-gui-e2e-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::create_dir_all(&tmp);
+
+    // Local loopback HLS VOD server serving a 1-segment clear MPEG-TS episode.
+    let localhost = std::net::Ipv4Addr::LOCALHOST;
+    let listener = TcpListener::bind((localhost, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_thread = thread::spawn(move || {
+        let mut ts_seg = vec![0u8; 188 * 2];
+        ts_seg[0] = 0x47;
+        ts_seg[1] = 0x41;
+        ts_seg[2] = 0x00;
+        ts_seg[3] = 0x10;
+        ts_seg[188] = 0x47;
+        ts_seg[189] = 0x01;
+        ts_seg[190] = 0x00;
+        ts_seg[191] = 0x11;
+        let playlist: &[u8] =
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n";
+        for _ in 0..2 {
+            let Ok((mut s, _)) = listener.accept() else {
+                break;
+            };
+            let mut req = [0u8; 2048];
+            let n = s.read(&mut req).unwrap_or(0);
+            let head = String::from_utf8_lossy(&req[..n]);
+            let (ct, body): (&str, &[u8]) = if head.contains("GET /seg0.ts") {
+                ("video/mp2t", &ts_seg)
+            } else {
+                ("application/vnd.apple.mpegurl", playlist)
+            };
+            let http_ver = ["HTTP/1", "1"].join(".");
+            let resp = format!(
+                "{http_ver} 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.write_all(body);
+        }
+    });
+
+    let mut app = App::new(0);
+    let mut canvas = Canvas::new(1200, 760);
+    app.draw(&mut canvas);
+    assert!(
+        app.hits.iter().any(|h| h.action == "open_stream_capture"),
+        "Main page must expose Stream URL action"
+    );
+
+    app.action("open_stream_capture").unwrap();
+    assert!(app.page == Page::Library);
+    assert!(app.lib.stream_view);
+    app.draw(&mut canvas);
+    // Verify zero overlapping hitboxes inside Direct Stream Capture view.
+    for i in 0..app.hits.len() {
+        for j in (i + 1)..app.hits.len() {
+            let a = &app.hits[i];
+            let b = &app.hits[j];
+            let overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+            assert!(
+                !overlap,
+                "Overlapping Direct Stream UI hitboxes: '{}' and '{}'",
+                a.action, b.action
+            );
+        }
+    }
+
+    app.lib.stream_url = format!("http://{localhost}:{port}/live.m3u8");
+    app.lib.stream_title = "Cosmos S01E01".into();
+    app.lib.stream_out = tmp.display().to_string();
+    app.action("lib:stream-res:1080").unwrap();
+    app.action("lib:stream-run").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.lib.stream_job.is_some() && Instant::now() < deadline {
+        app.poll();
+        thread::sleep(Duration::from_millis(20));
+    }
+    srv_thread.join().unwrap();
+    assert!(app.lib.stream_job.is_none(), "Stream GUI job timed out");
+    assert!(
+        app.lib.note.starts_with("Done"),
+        "Stream GUI capture failed: {}",
+        app.lib.note
+    );
+    assert_eq!(app.lib.stream_outputs.len(), 1);
+    assert!(app.lib.stream_outputs[0].is_file());
+    assert!(
+        app.lib.stream_outputs[0]
+            .display()
+            .to_string()
+            .contains("Season 01"),
+        "TV stream must organize into Season 01 folder: {:?}",
+        app.lib.stream_outputs[0]
+    );
+    let _ = fs::remove_dir_all(&tmp);
 }

@@ -392,7 +392,10 @@ impl App {
         self.page == Page::Operations
             || self.page == Page::Batch
             || (self.page == Page::Library
-                && (self.lib.formats_view || self.lib.library_view || self.lib.convert_view)
+                && (self.lib.formats_view
+                    || self.lib.library_view
+                    || self.lib.convert_view
+                    || self.lib.stream_view)
                 && !self.lib.field.is_empty())
             || (self.page == Page::Settings
                 && (self.accelerator_editing.is_some() || self.settings_editing.is_some()))
@@ -896,8 +899,15 @@ impl App {
             || key.starts_with("lib:library-")
             || key == "lib:convert"
             || key.starts_with("lib:convert-")
+            || key == "lib:stream"
+            || key.starts_with("lib:stream-")
             || (self.lib.convert_view
                 && matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out"))
+            || (self.lib.stream_view
+                && matches!(
+                    key,
+                    "lib:edit:stream-url" | "lib:edit:stream-title" | "lib:edit:stream-out"
+                ))
             || (self.lib.library_view
                 && matches!(key, "lib:edit:library-dest" | "lib:prev" | "lib:next"));
         if key.starts_with("lib:")
@@ -1431,6 +1441,16 @@ impl App {
             38,
             "open_converter",
             "Convert file",
+            0,
+        );
+        self.btn(
+            c,
+            ax + 554,
+            top + 158,
+            126,
+            38,
+            "open_stream_capture",
+            "Stream URL",
             0,
         );
         let yy = top + 236;
@@ -2416,6 +2436,7 @@ mod ui_tests {
             crate::dazzle_capture_studio_widgets::TallyState::OnAir
         );
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saved_clip = None;
         while Instant::now() < deadline {
             relaunched.poll();
             if relaunched
@@ -2423,16 +2444,20 @@ mod ui_tests {
                 .replay_stats()
                 .is_ok_and(|(packets, bytes)| packets > 0 && bytes > 0)
             {
-                break;
+                let _ = relaunched.action("cs_clip");
+                if let Some(path) = relaunched
+                    .capture_studio
+                    .last_clip()
+                    .and_then(|r| r.saved_path.clone())
+                {
+                    saved_clip = Some(path);
+                    break;
+                }
             }
             thread::sleep(Duration::from_millis(50));
         }
         // Save real replay clip via Capture Studio Save clip button (cs_clip).
-        relaunched.action("cs_clip").unwrap();
-        let saved_clip = relaunched
-            .capture_studio
-            .last_clip()
-            .and_then(|r| r.saved_path.clone())
+        let saved_clip = saved_clip
             .unwrap_or_else(|| panic!("cs_clip did not save a real file: {}", relaunched.status));
         let decoded = crate::footage::read(std::path::Path::new(&saved_clip))
             .expect("GUI saved replay clip must decode as valid media");

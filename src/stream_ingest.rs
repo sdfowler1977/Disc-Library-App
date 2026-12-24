@@ -1871,6 +1871,16 @@ fn ingest_rtsp(
     })
 }
 
+/// Progress snapshot emitted during direct network stream capture.
+#[derive(Clone, Debug)]
+pub struct StreamProgress {
+    pub protocol: StreamProtocol,
+    pub segments_captured: usize,
+    pub bytes_written: u64,
+    pub episodes_split: usize,
+    pub note: String,
+}
+
 /// Execute a direct network stream capture (`HLS`, `DASH`, `RTSP`, or `MPEG-TS`)
 /// and write organized output files into `config.library_root`.
 pub fn capture_stream(
@@ -1885,6 +1895,133 @@ pub fn capture_stream(
         StreamProtocol::MpegTsHttp => ingest_mpegts_http(url, config, stop),
         StreamProtocol::MpegTsUdp => ingest_mpegts_udp(url, config, stop),
     }
+}
+
+/// Execute a direct network stream capture while reporting protocol & completion
+/// progress to the desktop GUI or headless caller.
+pub fn capture_stream_with_progress(
+    url: &str,
+    config: &StreamIngestConfig,
+    stop: &AtomicBool,
+    mut on_progress: impl FnMut(&StreamProgress),
+) -> R<StreamIngestSummary> {
+    let protocol = StreamProtocol::detect(url)?;
+    on_progress(&StreamProgress {
+        protocol,
+        segments_captured: 0,
+        bytes_written: 0,
+        episodes_split: 0,
+        note: format!("Connecting ({})…", protocol.label()),
+    });
+    let summary = capture_stream(url, config, stop)?;
+    on_progress(&StreamProgress {
+        protocol: summary.protocol,
+        segments_captured: summary.segments_captured,
+        bytes_written: summary.bytes_written,
+        episodes_split: summary.episodes_split,
+        note: format!(
+            "Captured {} segment(s), {:.2} MiB ({} file(s))",
+            summary.segments_captured,
+            summary.bytes_written as f64 / (1024.0 * 1024.0),
+            summary.output_files.len()
+        ),
+    });
+    Ok(summary)
+}
+
+/// Extract elementary H.264 Annex-B bytes from a 188-byte MPEG-TS payload
+/// (used by Studio `SourceKind::NetworkStream` to decode live TS/HLS feeds).
+pub fn extract_h264_annex_b_from_mpegts(ts_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let Some(first_sync) = ts_bytes.iter().position(|&b| b == 0x47) else {
+        return out;
+    };
+    let mut pmt_pid: Option<u16> = None;
+    let mut h264_pid: Option<u16> = None;
+    let mut off = first_sync;
+    while off + 188 <= ts_bytes.len() {
+        if ts_bytes[off] != 0x47 {
+            off += 1;
+            continue;
+        }
+        let pkt = &ts_bytes[off..off + 188];
+        off += 188;
+        let pusi = (pkt[1] & 0x40) != 0;
+        let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
+        let afc = (pkt[3] >> 4) & 0x03;
+        if afc == 0 || afc == 2 {
+            continue;
+        }
+        let mut pos = 4usize;
+        if afc == 3 {
+            let af_len = pkt[4] as usize;
+            pos = 5 + af_len;
+        }
+        if pos >= 188 {
+            continue;
+        }
+        let payload = &pkt[pos..];
+        if pid == 0 && pusi && payload.len() >= 13 {
+            // PAT -> find first program PMT PID
+            let ptr = payload[0] as usize;
+            let s = 1 + ptr;
+            if s + 12 <= payload.len() && payload[s] == 0x00 {
+                let mut entry = s + 8;
+                while entry + 4 <= payload.len() {
+                    let prog = u16::from_be_bytes([payload[entry], payload[entry + 1]]);
+                    let candidate =
+                        (((payload[entry + 2] & 0x1F) as u16) << 8) | (payload[entry + 3] as u16);
+                    if prog != 0 {
+                        pmt_pid = Some(candidate);
+                        break;
+                    }
+                    entry += 4;
+                }
+            }
+        } else if Some(pid) == pmt_pid && pusi && payload.len() >= 14 {
+            // PMT -> locate H.264 stream_type 0x1B
+            let ptr = payload[0] as usize;
+            let s = 1 + ptr;
+            if s + 12 <= payload.len() && payload[s] == 0x02 {
+                let sec_len =
+                    ((((payload[s + 1] & 0x0F) as usize) << 8) | (payload[s + 2] as usize))
+                        .min(payload.len().saturating_sub(s + 3));
+                let sec_end = (s + 3 + sec_len).saturating_sub(4);
+                let prog_info_len =
+                    (((payload[s + 10] & 0x0F) as usize) << 8) | (payload[s + 11] as usize);
+                let mut cur = s + 12 + prog_info_len;
+                while cur + 5 <= sec_end {
+                    let st = payload[cur];
+                    let es_pid =
+                        (((payload[cur + 1] & 0x1F) as u16) << 8) | (payload[cur + 2] as u16);
+                    let es_info_len =
+                        (((payload[cur + 3] & 0x0F) as usize) << 8) | (payload[cur + 4] as usize);
+                    if st == 0x1B {
+                        h264_pid = Some(es_pid);
+                        break;
+                    }
+                    cur += 5 + es_info_len;
+                }
+            }
+        } else if Some(pid) == h264_pid || (h264_pid.is_none() && pid >= 0x0100 && pid < 0x1FFF) {
+            if pusi && payload.len() >= 9 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1 {
+                let sid = payload[3];
+                if (0xE0..=0xEF).contains(&sid) {
+                    if h264_pid.is_none() {
+                        h264_pid = Some(pid);
+                    }
+                    let hdr_len = payload[8] as usize;
+                    let es_start = 9 + hdr_len;
+                    if es_start < payload.len() {
+                        out.extend_from_slice(&payload[es_start..]);
+                    }
+                }
+            } else if Some(pid) == h264_pid {
+                out.extend_from_slice(payload);
+            }
+        }
+    }
+    out
 }
 
 /// CLI entrypoint (`disc-library --stream-ingest <url> --out <dir> --title <name>`).
