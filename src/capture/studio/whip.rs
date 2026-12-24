@@ -17,17 +17,25 @@
 //!    handshake (including `HelloVerifyRequest` cookies and retransmits) and
 //!    derives client/server SRTP master keys & salts via TLS 1.2 PRF
 //!    (`"EXTRACTOR-dtls_srtp"`).
-//! 5. **RFC 3711 SRTP (`AES_128_CM_HMAC_SHA1_80`)**: Encrypts RTP payloads via
-//!    AES-128-ICM and appends 80-bit HMAC-SHA1 authentication tags.
-//! 6. **RFC 6184 H.264 RTP, RFC 7587 Opus (48 kHz Stereo CELT) RTP & RFC 3550
-//!    G.711 μ-law (PCMU) Fallback**: Single NALU, STAP-A parameter sets, FU-A
-//!    fragmentation at 1,200-byte MTU, pure-Rust RFC 6716 48 kHz stereo Opus CELT
-//!    (preferred), and automatic 8 kHz μ-law fallback if the server only accepts PCMU.
+//! 5. **RFC 3711 SRTP & SRTCP (`AES_128_CM_HMAC_SHA1_80`)**: Encrypts RTP and
+//!    RTCP payloads via AES-128-ICM and appends 80-bit HMAC-SHA1 authentication tags.
+//! 6. **Multi-Codec Video RTP (RFC 6184 H.264, RFC 7798 HEVC/H.265, AOMedia AV1),
+//!    RFC 7587 Opus (48 kHz Stereo CELT) & G.711 μ-law (PCMU) Fallback**: Single
+//!    NALU, STAP-A / HEVC AP parameter sets, FU-A / HEVC FU / AV1 OBU `Z/Y/W/N`
+//!    fragmentation at 1,200-byte MTU, RFC 8285 TWCC one-byte header extensions,
+//!    pure-Rust RFC 6716 48 kHz stereo Opus CELT (preferred), and automatic 8 kHz
+//!    μ-law fallback.
+//! 7. **RTCP Feedback & Congestion Control (RFC 4585 / RFC 5104 / TWCC / REMB)**:
+//!    512-packet SRTP NACK retransmission ring, instant PLI/FIR keyframe triggers,
+//!    and Receiver Report / REMB / Transport-Wide CC AIMD dynamic bitrate control.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use disc_os_ffi::h264_annexb::LiveVideoCodec;
 use sha2::{Digest, Sha256};
 
 use crate::aacs::{sha1, Aes128};
@@ -806,17 +814,22 @@ pub(crate) fn cert_sha256_fingerprint(cert_der: &[u8]) -> String {
 // 4. Pure-Rust RFC 3711 SRTP (AES_128_CM_HMAC_SHA1_80)
 // ============================================================================
 
-/// RFC 3711 §4.3.1 SRTP session keys derived from a 16-byte master key and
-/// 14-byte master salt (`SRTP_AES128_CM_HMAC_SHA1_80`).
+/// RFC 3711 §4.3.1 SRTP & SRTCP session keys derived from a 16-byte master key
+/// and 14-byte master salt (`SRTP_AES128_CM_HMAC_SHA1_80`).
 #[derive(Clone)]
 pub(crate) struct SrtpContext {
     enc_aes: Aes128,
     pub(crate) enc_key: [u8; 16],
     pub(crate) auth_key: [u8; 20],
     pub(crate) salt: [u8; 14],
+    srtcp_enc_aes: Aes128,
+    pub(crate) srtcp_enc_key: [u8; 16],
+    pub(crate) srtcp_auth_key: [u8; 20],
+    pub(crate) srtcp_salt: [u8; 14],
     roc: u32,
     highest_seq: u16,
     initialized: bool,
+    srtcp_index: u32,
 }
 
 impl SrtpContext {
@@ -844,14 +857,25 @@ impl SrtpContext {
         enc_key.copy_from_slice(&prf(0x00, 16));
         auth_key.copy_from_slice(&prf(0x01, 20));
         salt.copy_from_slice(&prf(0x02, 14));
+        let mut srtcp_enc_key = [0u8; 16];
+        let mut srtcp_auth_key = [0u8; 20];
+        let mut srtcp_salt = [0u8; 14];
+        srtcp_enc_key.copy_from_slice(&prf(0x03, 16));
+        srtcp_auth_key.copy_from_slice(&prf(0x04, 20));
+        srtcp_salt.copy_from_slice(&prf(0x05, 14));
         Self {
             enc_aes: Aes128::new(&enc_key),
             enc_key,
             auth_key,
             salt,
+            srtcp_enc_aes: Aes128::new(&srtcp_enc_key),
+            srtcp_enc_key,
+            srtcp_auth_key,
+            srtcp_salt,
             roc: 0,
             highest_seq: 0,
             initialized: false,
+            srtcp_index: 0,
         }
     }
 
@@ -868,6 +892,89 @@ impl SrtpContext {
             iv[8 + i] ^= idx_b[2 + i];
         }
         iv
+    }
+
+    fn compute_srtcp_iv(&self, ssrc: u32, srtcp_index: u32) -> [u8; 16] {
+        let mut iv = [0u8; 16];
+        iv[..14].copy_from_slice(&self.srtcp_salt);
+        let ssrc_b = ssrc.to_be_bytes();
+        for i in 0..4 {
+            iv[4 + i] ^= ssrc_b[i];
+        }
+        let idx_b = (u64::from(srtcp_index & 0x7FFF_FFFF)).to_be_bytes();
+        for i in 0..6 {
+            iv[8 + i] ^= idx_b[2 + i];
+        }
+        iv
+    }
+
+    /// Protect an RTCP packet into an RFC 3711 §3.4 SRTCP packet (clear 8-byte
+    /// header + encrypted payload + E|index(32b) + 10-byte HMAC-SHA1-80 tag).
+    pub(crate) fn protect_rtcp(&mut self, rtcp: &[u8]) -> R<Vec<u8>> {
+        if rtcp.len() < 8 {
+            return Err("RTCP packet shorter than 8 bytes".into());
+        }
+        let ssrc = u32::from_be_bytes([rtcp[4], rtcp[5], rtcp[6], rtcp[7]]);
+        let idx = self.srtcp_index & 0x7FFF_FFFF;
+        self.srtcp_index = self.srtcp_index.wrapping_add(1) & 0x7FFF_FFFF;
+        let mut iv = self.compute_srtcp_iv(ssrc, idx);
+
+        let mut out = Vec::with_capacity(rtcp.len() + 14);
+        out.extend_from_slice(&rtcp[..8]);
+        let mut ctr: u16 = 0;
+        for chunk in rtcp[8..].chunks(16) {
+            iv[14..16].copy_from_slice(&ctr.to_be_bytes());
+            let ks = self.srtcp_enc_aes.encrypt_block(&iv);
+            for i in 0..chunk.len() {
+                out.push(chunk[i] ^ ks[i]);
+            }
+            ctr = ctr.wrapping_add(1);
+        }
+        let e_idx = 0x8000_0000u32 | idx;
+        out.extend_from_slice(&e_idx.to_be_bytes());
+        let tag = hmac_sha1(&self.srtcp_auth_key, &out);
+        out.extend_from_slice(&tag[..10]);
+        Ok(out)
+    }
+
+    /// Authenticate and decrypt an RFC 3711 §3.4 SRTCP packet back to plaintext RTCP.
+    pub(crate) fn unprotect_rtcp(&self, srtcp: &[u8]) -> R<Vec<u8>> {
+        if srtcp.len() < 22 {
+            return Err("SRTCP packet too short".into());
+        }
+        let auth_len = srtcp.len() - 10;
+        let auth_body = &srtcp[..auth_len];
+        let tag_in = &srtcp[auth_len..];
+        let expected = hmac_sha1(&self.srtcp_auth_key, auth_body);
+        if &expected[..10] != tag_in {
+            return Err("SRTCP HMAC-SHA1-80 tag mismatch".into());
+        }
+        let e_idx = u32::from_be_bytes([
+            auth_body[auth_len - 4],
+            auth_body[auth_len - 3],
+            auth_body[auth_len - 2],
+            auth_body[auth_len - 1],
+        ]);
+        let encrypted = (e_idx & 0x8000_0000) != 0;
+        let idx = e_idx & 0x7FFF_FFFF;
+        let raw = &auth_body[..auth_len - 4];
+        if !encrypted {
+            return Ok(raw.to_vec());
+        }
+        let ssrc = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let mut iv = self.compute_srtcp_iv(ssrc, idx);
+        let mut out = Vec::with_capacity(raw.len());
+        out.extend_from_slice(&raw[..8]);
+        let mut ctr: u16 = 0;
+        for chunk in raw[8..].chunks(16) {
+            iv[14..16].copy_from_slice(&ctr.to_be_bytes());
+            let ks = self.srtcp_enc_aes.encrypt_block(&iv);
+            for i in 0..chunk.len() {
+                out.push(chunk[i] ^ ks[i]);
+            }
+            ctr = ctr.wrapping_add(1);
+        }
+        Ok(out)
     }
 
     fn rtp_header_len(pkt: &[u8]) -> R<usize> {
@@ -1676,8 +1783,37 @@ fn run_dtls12_srtp_client_handshake(
 }
 
 // ============================================================================
-// 7. WebRTC SDP Offer Builder & Answer Parser
+// 7. WebRTC SDP Offer Builder & Answer Parser (H.264 / HEVC / AV1 + Opus + RTCP-FB)
 // ============================================================================
+
+const TWCC_EXT_URI: &str =
+    "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+const DEFAULT_TWCC_EXT_ID: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WhipVideoCodec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl WhipVideoCodec {
+    pub(crate) fn from_live_codec(codec: LiveVideoCodec) -> Self {
+        match codec {
+            LiveVideoCodec::H264 => Self::H264,
+            LiveVideoCodec::Hevc => Self::Hevc,
+            LiveVideoCodec::Av1 => Self::Av1,
+        }
+    }
+
+    pub(crate) fn to_live_codec(self) -> LiveVideoCodec {
+        match self {
+            Self::H264 => LiveVideoCodec::H264,
+            Self::Hevc => LiveVideoCodec::Hevc,
+            Self::Av1 => LiveVideoCodec::Av1,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WhipAudioCodec {
@@ -1694,8 +1830,18 @@ pub(crate) struct WhipSdpAnswer {
     pub(crate) remote_fingerprint: Option<String>,
     pub(crate) remote_addr: SocketAddr,
     pub(crate) video_pt: u8,
+    pub(crate) video_codec: WhipVideoCodec,
     pub(crate) audio_pt: u8,
     pub(crate) audio_codec: WhipAudioCodec,
+    pub(crate) twcc_ext_id: Option<u8>,
+}
+
+fn push_video_rtcp_fb(sdp: &mut String, pt: u8) {
+    sdp.push_str(&format!("a=rtcp-fb:{pt} nack\r\n"));
+    sdp.push_str(&format!("a=rtcp-fb:{pt} nack pli\r\n"));
+    sdp.push_str(&format!("a=rtcp-fb:{pt} ccm fir\r\n"));
+    sdp.push_str(&format!("a=rtcp-fb:{pt} goog-remb\r\n"));
+    sdp.push_str(&format!("a=rtcp-fb:{pt} transport-cc\r\n"));
 }
 
 fn build_whip_sdp_offer(
@@ -1705,9 +1851,10 @@ fn build_whip_sdp_offer(
     vid_ssrc: u32,
     aud_ssrc: u32,
     tracks: StreamTracks,
+    preferred_video: WhipVideoCodec,
     audio_bitrate_kbps: u32,
 ) -> String {
-    let mut sdp = String::with_capacity(1280);
+    let mut sdp = String::with_capacity(2048);
     let session_id = u64::from(vid_ssrc) * 1_000_003 + u64::from(aud_ssrc);
     sdp.push_str("v=0\r\n");
     sdp.push_str(&format!("o=- {session_id} 2 IN IP4 127.0.0.1\r\n"));
@@ -1722,7 +1869,12 @@ fn build_whip_sdp_offer(
     sdp.push_str("a=msid-semantic: WMS disclib\r\n");
 
     if tracks.video {
-        sdp.push_str("m=video 9 UDP/TLS/RTP/SAVPF 96\r\n");
+        let pt_list = match preferred_video {
+            WhipVideoCodec::Av1 => "98 97 96",
+            WhipVideoCodec::Hevc => "97 96 98",
+            WhipVideoCodec::H264 => "96 97 98",
+        };
+        sdp.push_str(&format!("m=video 9 UDP/TLS/RTP/SAVPF {pt_list}\r\n"));
         sdp.push_str("c=IN IP4 0.0.0.0\r\n");
         sdp.push_str("a=rtcp:9 IN IP4 0.0.0.0\r\n");
         sdp.push_str(&format!("a=ice-ufrag:{ufrag}\r\n"));
@@ -1733,8 +1885,21 @@ fn build_whip_sdp_offer(
         sdp.push_str("a=mid:0\r\n");
         sdp.push_str("a=sendonly\r\n");
         sdp.push_str("a=rtcp-mux\r\n");
+        sdp.push_str(&format!("a=extmap:{DEFAULT_TWCC_EXT_ID} {TWCC_EXT_URI}\r\n"));
+        // 96: H.264 (RFC 6184)
         sdp.push_str("a=rtpmap:96 H264/90000\r\n");
-        sdp.push_str("a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n");
+        sdp.push_str(
+            "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n",
+        );
+        push_video_rtcp_fb(&mut sdp, 96);
+        // 97: HEVC / H.265 (RFC 7798)
+        sdp.push_str("a=rtpmap:97 H265/90000\r\n");
+        sdp.push_str("a=fmtp:97 profile-id=1;tier-flag=0;level-id=120\r\n");
+        push_video_rtcp_fb(&mut sdp, 97);
+        // 98: AV1 (AOMedia AV1 RTP)
+        sdp.push_str("a=rtpmap:98 AV1/90000\r\n");
+        sdp.push_str("a=fmtp:98 profile=0;level-idx=8;tier=0\r\n");
+        push_video_rtcp_fb(&mut sdp, 98);
         sdp.push_str(&format!("a=ssrc:{vid_ssrc} cname:disclib\r\n"));
         sdp.push_str(&format!("a=ssrc:{vid_ssrc} msid:disclib video0\r\n"));
     }
@@ -1751,6 +1916,7 @@ fn build_whip_sdp_offer(
         sdp.push_str("a=mid:1\r\n");
         sdp.push_str("a=sendonly\r\n");
         sdp.push_str("a=rtcp-mux\r\n");
+        sdp.push_str(&format!("a=extmap:{DEFAULT_TWCC_EXT_ID} {TWCC_EXT_URI}\r\n"));
         sdp.push_str("a=rtpmap:111 opus/48000/2\r\n");
         sdp.push_str(&format!(
             "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate={max_bps}\r\n"
@@ -1762,13 +1928,20 @@ fn build_whip_sdp_offer(
     sdp
 }
 
-pub(crate) fn parse_whip_sdp_answer(sdp: &str, fallback_host: &str) -> R<WhipSdpAnswer> {
+pub(crate) fn parse_whip_sdp_answer(
+    sdp: &str,
+    fallback_host: &str,
+    preferred_video: WhipVideoCodec,
+) -> R<WhipSdpAnswer> {
     let mut remote_ufrag = String::new();
     let mut remote_pwd = String::new();
     let mut remote_fingerprint: Option<String> = None;
-    let mut video_pt = 96u8;
+    let mut h264_pt: Option<u8> = None;
+    let mut hevc_pt: Option<u8> = None;
+    let mut av1_pt: Option<u8> = None;
     let mut opus_pt: Option<u8> = None;
     let mut pcmu_pt: Option<u8> = None;
+    let mut twcc_ext_id: Option<u8> = None;
     let mut c_ip: Option<String> = None;
     let mut m_port: Option<u16> = None;
     let mut candidate_addrs: Vec<SocketAddr> = Vec::new();
@@ -1803,21 +1976,41 @@ pub(crate) fn parse_whip_sdp_answer(sdp: &str, fallback_host: &str) -> R<WhipSdp
             if remote_fingerprint.is_none() {
                 remote_fingerprint = Some(val.trim().to_owned());
             }
+        } else if let Some(val) = line.strip_prefix("a=extmap:") {
+            // a=extmap:<id>[/<dir>] <uri>
+            let mut toks = val.split_whitespace();
+            if let (Some(id_tok), Some(uri)) = (toks.next(), toks.next()) {
+                if uri.contains("transport-wide-cc") {
+                    let id_str = id_tok.split('/').next().unwrap_or("");
+                    if let Ok(id) = id_str.parse::<u8>() {
+                        if (1..=14).contains(&id) && twcc_ext_id.is_none() {
+                            twcc_ext_id = Some(id);
+                        }
+                    }
+                }
+            }
         } else if let Some(val) = line.strip_prefix("a=rtpmap:") {
             if let Some((pt_str, codec)) = val.split_once(' ') {
                 if let Ok(pt) = pt_str.trim().parse::<u8>() {
                     let lc = codec.to_ascii_lowercase();
-                    if current_media == "video" && lc.starts_with("h264/") {
-                        video_pt = pt;
-                    } else if current_media == "audio" && lc.starts_with("opus/48000") {
-                        opus_pt = Some(pt);
-                    } else if current_media == "audio" && lc.starts_with("pcmu/") {
-                        pcmu_pt = Some(pt);
+                    if current_media == "video" {
+                        if lc.starts_with("h264/") {
+                            h264_pt.get_or_insert(pt);
+                        } else if lc.starts_with("h265/") || lc.starts_with("hevc/") {
+                            hevc_pt.get_or_insert(pt);
+                        } else if lc.starts_with("av1/") {
+                            av1_pt.get_or_insert(pt);
+                        }
+                    } else if current_media == "audio" {
+                        if lc.starts_with("opus/48000") {
+                            opus_pt.get_or_insert(pt);
+                        } else if lc.starts_with("pcmu/") {
+                            pcmu_pt.get_or_insert(pt);
+                        }
                     }
                 }
             }
         } else if let Some(val) = line.strip_prefix("a=candidate:") {
-            // a=candidate:<foundation> <component> <proto> <priority> <ip> <port> typ <type> ...
             let tokens: Vec<&str> = val.split_whitespace().collect();
             if tokens.len() >= 6 && tokens[2].eq_ignore_ascii_case("udp") {
                 if let Ok(port) = tokens[5].parse::<u16>() {
@@ -1851,6 +2044,25 @@ pub(crate) fn parse_whip_sdp_answer(sdp: &str, fallback_host: &str) -> R<WhipSdp
         return Err("WHIP SDP answer contained no UDP ICE candidate".into());
     };
 
+    // Match the preferred codec if accepted by the WHIP server; otherwise pick any accepted codec.
+    let (video_codec, video_pt) = match preferred_video {
+        WhipVideoCodec::Av1 => av1_pt
+            .map(|pt| (WhipVideoCodec::Av1, pt))
+            .or_else(|| hevc_pt.map(|pt| (WhipVideoCodec::Hevc, pt)))
+            .or_else(|| h264_pt.map(|pt| (WhipVideoCodec::H264, pt)))
+            .unwrap_or((WhipVideoCodec::H264, 96)),
+        WhipVideoCodec::Hevc => hevc_pt
+            .map(|pt| (WhipVideoCodec::Hevc, pt))
+            .or_else(|| h264_pt.map(|pt| (WhipVideoCodec::H264, pt)))
+            .or_else(|| av1_pt.map(|pt| (WhipVideoCodec::Av1, pt)))
+            .unwrap_or((WhipVideoCodec::H264, 96)),
+        WhipVideoCodec::H264 => h264_pt
+            .map(|pt| (WhipVideoCodec::H264, pt))
+            .or_else(|| hevc_pt.map(|pt| (WhipVideoCodec::Hevc, pt)))
+            .or_else(|| av1_pt.map(|pt| (WhipVideoCodec::Av1, pt)))
+            .unwrap_or((WhipVideoCodec::H264, 96)),
+    };
+
     let (audio_codec, audio_pt) = if let Some(pt) = opus_pt {
         (WhipAudioCodec::Opus, pt)
     } else {
@@ -1863,13 +2075,15 @@ pub(crate) fn parse_whip_sdp_answer(sdp: &str, fallback_host: &str) -> R<WhipSdp
         remote_fingerprint,
         remote_addr,
         video_pt,
+        video_codec,
         audio_pt,
         audio_codec,
+        twcc_ext_id,
     })
 }
 
 // ============================================================================
-// 8. RFC 6184 H.264 RTP Packetizer + RFC 3550 G.711 μ-law Audio Packetizer
+// 8. Multi-Codec RTP Packetizers (H.264 RFC 6184, HEVC RFC 7798, AV1 RTP) + Audio
 // ============================================================================
 
 const RTP_MAX_PAYLOAD: usize = 1_200;
@@ -1882,12 +2096,34 @@ fn build_rtp_packet(
     ssrc: u32,
     payload: &[u8],
 ) -> Vec<u8> {
-    let mut pkt = Vec::with_capacity(12 + payload.len());
-    pkt.push(0x80); // V=2, P=0, X=0, CC=0
+    build_rtp_packet_with_twcc(pt, marker, seq, timestamp, ssrc, None, payload)
+}
+
+fn build_rtp_packet_with_twcc(
+    pt: u8,
+    marker: bool,
+    seq: u16,
+    timestamp: u32,
+    ssrc: u32,
+    twcc: Option<(u8, u16)>,
+    payload: &[u8],
+) -> Vec<u8> {
+    let ext_bytes = if twcc.is_some() { 8 } else { 0 };
+    let mut pkt = Vec::with_capacity(12 + ext_bytes + payload.len());
+    // V=2, P=0, X=(1 if TWCC ext), CC=0
+    pkt.push(if twcc.is_some() { 0x90 } else { 0x80 });
     pkt.push((pt & 0x7F) | if marker { 0x80 } else { 0x00 });
     pkt.extend_from_slice(&seq.to_be_bytes());
     pkt.extend_from_slice(&timestamp.to_be_bytes());
     pkt.extend_from_slice(&ssrc.to_be_bytes());
+    if let Some((ext_id, twcc_seq)) = twcc {
+        // RFC 8285 one-byte header extension (profile 0xBEDE, length = 1 32-bit word)
+        pkt.extend_from_slice(&[0xBE, 0xDE, 0x00, 0x01]);
+        // (ext_id << 4) | (len - 1 = 1 -> 2 bytes of transport-wide seq), 1 padding byte
+        pkt.push(((ext_id & 0x0F) << 4) | 0x01);
+        pkt.extend_from_slice(&twcc_seq.to_be_bytes());
+        pkt.push(0x00);
+    }
     pkt.extend_from_slice(payload);
     pkt
 }
@@ -2028,6 +2264,630 @@ pub(crate) fn packetize_h264_rtp(
         }
     }
     pkts
+}
+
+/// Extract VPS / SPS / PPS NAL units from an ISO/IEC 14496-15 §8.3.3.1 `hvcC` record.
+pub(crate) fn parse_hvcc_vps_sps_pps(hvcc: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if hvcc.len() < 23 || hvcc[0] != 1 {
+        return None;
+    }
+    let num_arrays = hvcc[22] as usize;
+    let mut off = 23usize;
+    let mut params = Vec::new();
+    for _ in 0..num_arrays {
+        if off + 3 > hvcc.len() {
+            break;
+        }
+        let nal_type = hvcc[off] & 0x3F;
+        let num_nalus = u16::from_be_bytes([hvcc[off + 1], hvcc[off + 2]]) as usize;
+        off += 3;
+        for _ in 0..num_nalus {
+            if off + 2 > hvcc.len() {
+                return (!params.is_empty()).then_some(params);
+            }
+            let len = u16::from_be_bytes([hvcc[off], hvcc[off + 1]]) as usize;
+            off += 2;
+            if off + len > hvcc.len() {
+                return (!params.is_empty()).then_some(params);
+            }
+            if matches!(nal_type, 32..=34) && len >= 2 {
+                params.push(hvcc[off..off + len].to_vec());
+            }
+            off += len;
+        }
+    }
+    (!params.is_empty()).then_some(params)
+}
+
+/// Packetize one HVCC (4-byte length-prefixed) HEVC/H.265 frame into RFC 7798
+/// RTP packets (AP type 48 for VPS/SPS/PPS on keyframes + Single NAL or FU
+/// type 49 fragmentation at 1,200 B MTU).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn packetize_hevc_rtp(
+    hvcc_sample: &[u8],
+    vps_sps_pps: Option<&[Vec<u8>]>,
+    keyframe: bool,
+    pt: u8,
+    ts_90khz: u32,
+    ssrc: u32,
+    seq: &mut u16,
+    mut next_twcc: impl FnMut() -> Option<(u8, u16)>,
+) -> Vec<Vec<u8>> {
+    let mut pkts = Vec::new();
+    if keyframe {
+        if let Some(params) = vps_sps_pps {
+            if !params.is_empty() {
+                let ap_len = 2 + params.iter().map(|n| 2 + n.len()).sum::<usize>();
+                if ap_len <= RTP_MAX_PAYLOAD {
+                    let mut ap = Vec::with_capacity(ap_len);
+                    // RFC 7798 §4.4.2 AP PayloadHdr: F=0, Type=48 (0x60), LayerId=0, TID=1
+                    ap.push(48u8 << 1);
+                    ap.push(1u8);
+                    for n in params {
+                        ap.extend_from_slice(&(n.len() as u16).to_be_bytes());
+                        ap.extend_from_slice(n);
+                    }
+                    pkts.push(build_rtp_packet_with_twcc(
+                        pt,
+                        false,
+                        *seq,
+                        ts_90khz,
+                        ssrc,
+                        next_twcc(),
+                        &ap,
+                    ));
+                    *seq = seq.wrapping_add(1);
+                } else {
+                    for n in params {
+                        pkts.push(build_rtp_packet_with_twcc(
+                            pt,
+                            false,
+                            *seq,
+                            ts_90khz,
+                            ssrc,
+                            next_twcc(),
+                            n,
+                        ));
+                        *seq = seq.wrapping_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    let nalus = split_avcc_nalus(hvcc_sample);
+    for (idx, nalu) in nalus.iter().enumerate() {
+        if nalu.len() < 2 {
+            continue;
+        }
+        let is_last_nalu = idx + 1 == nalus.len();
+        if nalu.len() <= RTP_MAX_PAYLOAD {
+            pkts.push(build_rtp_packet_with_twcc(
+                pt,
+                is_last_nalu,
+                *seq,
+                ts_90khz,
+                ssrc,
+                next_twcc(),
+                nalu,
+            ));
+            *seq = seq.wrapping_add(1);
+        } else {
+            // RFC 7798 §4.4.3 Fragmentation Unit (FU, NAL type 49)
+            let nal_type = (nalu[0] >> 1) & 0x3F;
+            let payload_hdr0 = (nalu[0] & 0x81) | (49u8 << 1);
+            let payload_hdr1 = nalu[1];
+            let body = &nalu[2..];
+            let max_frag = RTP_MAX_PAYLOAD - 3;
+            let mut off = 0usize;
+            while off < body.len() {
+                let end = (off + max_frag).min(body.len());
+                let is_start = off == 0;
+                let is_end = end == body.len();
+                let mut fu_hdr = nal_type;
+                if is_start {
+                    fu_hdr |= 0x80; // S bit
+                }
+                if is_end {
+                    fu_hdr |= 0x40; // E bit
+                }
+                let mut payload = Vec::with_capacity(3 + (end - off));
+                payload.push(payload_hdr0);
+                payload.push(payload_hdr1);
+                payload.push(fu_hdr);
+                payload.extend_from_slice(&body[off..end]);
+                pkts.push(build_rtp_packet_with_twcc(
+                    pt,
+                    is_last_nalu && is_end,
+                    *seq,
+                    ts_90khz,
+                    ssrc,
+                    next_twcc(),
+                    &payload,
+                ));
+                *seq = seq.wrapping_add(1);
+                off = end;
+            }
+        }
+    }
+    pkts
+}
+
+fn read_leb128(data: &[u8]) -> Option<(usize, usize)> {
+    let mut val = 0usize;
+    for (i, &b) in data.iter().take(8).enumerate() {
+        val |= ((b & 0x7F) as usize) << (i * 7);
+        if (b & 0x80) == 0 {
+            return Some((val, i + 1));
+        }
+    }
+    None
+}
+
+fn write_leb128(out: &mut Vec<u8>, mut val: usize) {
+    loop {
+        let mut b = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+/// Parse an AV1 OBU bitstream into RTP-ready OBU elements (dropping
+/// `OBU_TEMPORAL_DELIMITER` type 2 and clearing `obu_has_size_field` per
+/// AOMedia AV1 RTP Payload Format §5).
+fn extract_av1_rtp_obus(bitstream: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off < bitstream.len() {
+        let hdr = bitstream[off];
+        let obu_type = (hdr >> 3) & 0x0F;
+        let has_ext = (hdr & 0x04) != 0;
+        let has_size = (hdr & 0x02) != 0;
+        let mut cursor = off + 1;
+        let ext_byte = if has_ext {
+            if cursor >= bitstream.len() {
+                break;
+            }
+            let e = bitstream[cursor];
+            cursor += 1;
+            Some(e)
+        } else {
+            None
+        };
+        let payload_len = if has_size {
+            match read_leb128(&bitstream[cursor..]) {
+                Some((len, consumed)) => {
+                    cursor += consumed;
+                    len
+                }
+                None => break,
+            }
+        } else {
+            bitstream.len().saturating_sub(cursor)
+        };
+        let end = cursor.saturating_add(payload_len).min(bitstream.len());
+        let payload = &bitstream[cursor..end];
+        off = end;
+        // Drop OBU_TEMPORAL_DELIMITER (type 2) and OBU_PADDING (type 15) on the wire.
+        if obu_type == 2 || obu_type == 15 {
+            continue;
+        }
+        let mut elem = Vec::with_capacity(2 + payload.len());
+        // Clear obu_has_size_field (bit 1) per AV1 RTP spec §5.
+        elem.push(hdr & !0x02);
+        if let Some(ext) = ext_byte {
+            elem.push(ext);
+        }
+        elem.extend_from_slice(payload);
+        out.push((obu_type, elem));
+    }
+    out
+}
+
+/// Packetize one AV1 temporal unit (raw OBU sequence) into AOMedia AV1 RTP
+/// packets with exact `Z/Y/W/N` aggregation header and LEB128 OBU sizes at
+/// 1,200-byte MTU.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn packetize_av1_rtp(
+    obu_sample: &[u8],
+    seq_hdr_obu: Option<&[u8]>,
+    keyframe: bool,
+    pt: u8,
+    ts_90khz: u32,
+    ssrc: u32,
+    seq: &mut u16,
+    mut next_twcc: impl FnMut() -> Option<(u8, u16)>,
+) -> Vec<Vec<u8>> {
+    let mut obus = extract_av1_rtp_obus(obu_sample);
+    let has_seq_hdr = obus.iter().any(|(t, _)| *t == 1);
+    if keyframe && !has_seq_hdr {
+        if let Some(sh_raw) = seq_hdr_obu {
+            let mut prefix = extract_av1_rtp_obus(sh_raw);
+            prefix.append(&mut obus);
+            obus = prefix;
+        }
+    }
+    if obus.is_empty() {
+        return Vec::new();
+    }
+
+    let mut pkts = Vec::new();
+    let mut is_first_pkt_of_cvs = keyframe && obus.iter().any(|(t, _)| *t == 1);
+    let max_body = RTP_MAX_PAYLOAD - 1;
+
+    let mut idx = 0usize;
+    while idx < obus.len() {
+        let (_, ref cur) = obus[idx];
+        if cur.len() > max_body {
+            // Fragment oversized OBU across packets with W=1 (no size prefix needed).
+            let is_last_obu = idx + 1 == obus.len();
+            let mut off = 0usize;
+            while off < cur.len() {
+                let end = (off + max_body).min(cur.len());
+                let z = if off > 0 { 0x80 } else { 0x00 };
+                let y = if end < cur.len() { 0x40 } else { 0x00 };
+                let w = 0x10; // W = 1 element
+                let n = if is_first_pkt_of_cvs { 0x08 } else { 0x00 };
+                is_first_pkt_of_cvs = false;
+                let mut payload = Vec::with_capacity(1 + (end - off));
+                payload.push(z | y | w | n);
+                payload.extend_from_slice(&cur[off..end]);
+                pkts.push(build_rtp_packet_with_twcc(
+                    pt,
+                    is_last_obu && end == cur.len(),
+                    *seq,
+                    ts_90khz,
+                    ssrc,
+                    next_twcc(),
+                    &payload,
+                ));
+                *seq = seq.wrapping_add(1);
+                off = end;
+            }
+            idx += 1;
+        } else {
+            // Pack as many whole OBUs as fit into this single RTP packet (up to 3 for compact W=1..3,
+            // or W=0 with explicit LEB128 size on every OBU when packing >3 tiny OBUs).
+            let mut group: Vec<&[u8]> = Vec::new();
+            let mut used = 0usize;
+            while idx < obus.len() {
+                let cand = obus[idx].1.as_slice();
+                let mut size_prefix = Vec::new();
+                write_leb128(&mut size_prefix, cand.len());
+                let projected = if group.is_empty() {
+                    cand.len()
+                } else {
+                    used + size_prefix.len() + cand.len() + 2
+                };
+                if !group.is_empty() && (projected > max_body || group.len() >= 3) {
+                    break;
+                }
+                if !group.is_empty() {
+                    // Reserve LEB128 size for the previous element when appending another.
+                    let mut prev_len_b = Vec::new();
+                    write_leb128(&mut prev_len_b, group.last().unwrap().len());
+                    used += prev_len_b.len();
+                }
+                used += cand.len();
+                group.push(cand);
+                idx += 1;
+            }
+            let w_val = (group.len().min(3) as u8) << 4;
+            let n = if is_first_pkt_of_cvs { 0x08 } else { 0x00 };
+            is_first_pkt_of_cvs = false;
+            let mut payload = Vec::with_capacity(1 + used + 8);
+            payload.push(w_val | n); // Z=0, Y=0
+            for (g_idx, elem) in group.iter().enumerate() {
+                if g_idx + 1 < group.len() {
+                    write_leb128(&mut payload, elem.len());
+                }
+                payload.extend_from_slice(elem);
+            }
+            let is_last = idx == obus.len();
+            pkts.push(build_rtp_packet_with_twcc(
+                pt,
+                is_last,
+                *seq,
+                ts_90khz,
+                ssrc,
+                next_twcc(),
+                &payload,
+            ));
+            *seq = seq.wrapping_add(1);
+        }
+    }
+    pkts
+}
+
+/// Extract the Sequence Header OBU from an ISO/IEC 14496-15 / AV1-ISOBMFF `av1C`
+/// box (`configOBUs` start at byte 4).
+pub(crate) fn parse_av1c_seq_header(av1c: &[u8]) -> Option<Vec<u8>> {
+    if av1c.len() <= 4 || (av1c[0] & 0x80) == 0 {
+        return None;
+    }
+    Some(av1c[4..].to_vec())
+}
+
+// ============================================================================
+// 8b. RTCP Feedback (NACK / PLI / FIR / REMB / TWCC) + GCC/AIMD Bitrate Control
+// ============================================================================
+
+const RTCP_PT_SR: u8 = 200;
+const RTCP_PT_RR: u8 = 201;
+const RTCP_PT_RTPFB: u8 = 205;
+const RTCP_PT_PSFB: u8 = 206;
+
+const RTCP_RTPFB_NACK: u8 = 1;
+const RTCP_RTPFB_TWCC: u8 = 15;
+const RTCP_PSFB_PLI: u8 = 1;
+const RTCP_PSFB_FIR: u8 = 4;
+const RTCP_PSFB_AFB: u8 = 15;
+
+/// Shared feedback channel from `WhipStreamSink` (RTCP receiver) back into
+/// `EncodedStreamSink` (hardware/software live encoder).
+#[derive(Clone, Debug, Default)]
+pub struct WhipEncoderFeedback {
+    pub keyframe_requested: bool,
+    pub target_bitrate_kbps: Option<u32>,
+    pub nack_retransmits: u64,
+    pub pli_fir_count: u64,
+    pub twcc_reports: u64,
+    pub last_loss_percent: f32,
+}
+
+impl WhipEncoderFeedback {
+    pub fn take_keyframe_request(&mut self) -> bool {
+        let was = self.keyframe_requested;
+        self.keyframe_requested = false;
+        was
+    }
+
+    pub fn take_target_bitrate_kbps(&mut self) -> Option<u32> {
+        self.target_bitrate_kbps.take()
+    }
+}
+
+/// Parsed RTCP control events from one compound RTCP datagram.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct RtcpFeedbackEvents {
+    pub(crate) nack_seqs: Vec<u16>,
+    pub(crate) keyframe_requested: bool,
+    pub(crate) remb_bps: Option<u64>,
+    pub(crate) rr_fraction_lost: Option<u8>,
+    pub(crate) twcc_received: u32,
+    pub(crate) twcc_total: u32,
+}
+
+pub(crate) fn is_rtcp_packet(pkt: &[u8]) -> bool {
+    pkt.len() >= 8 && (pkt[0] & 0xC0) == 0x80 && (192..=223).contains(&pkt[1])
+}
+
+/// Build an RFC 3550 §6.4.1 RTCP Sender Report (`PT=200`, 28 bytes).
+pub(crate) fn build_rtcp_sender_report(
+    ssrc: u32,
+    rtp_ts: u32,
+    pkt_count: u32,
+    octet_count: u32,
+) -> Vec<u8> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    // NTP epoch offset 1900 -> 1970 = 2_208_988_800 s
+    let ntp_sec = now.as_secs().wrapping_add(2_208_988_800) as u32;
+    let ntp_frac = (((u64::from(now.subsec_nanos())) << 32) / 1_000_000_000) as u32;
+    let mut sr = Vec::with_capacity(28);
+    sr.push(0x80); // V=2, P=0, RC=0
+    sr.push(RTCP_PT_SR);
+    sr.extend_from_slice(&6u16.to_be_bytes()); // length = 6 32-bit words (28 bytes total)
+    sr.extend_from_slice(&ssrc.to_be_bytes());
+    sr.extend_from_slice(&ntp_sec.to_be_bytes());
+    sr.extend_from_slice(&ntp_frac.to_be_bytes());
+    sr.extend_from_slice(&rtp_ts.to_be_bytes());
+    sr.extend_from_slice(&pkt_count.to_be_bytes());
+    sr.extend_from_slice(&octet_count.to_be_bytes());
+    sr
+}
+
+/// Parse an RFC 3550 / RFC 4585 / RFC 5104 / REMB / TWCC compound RTCP packet.
+pub(crate) fn parse_rtcp_compound(compound: &[u8]) -> RtcpFeedbackEvents {
+    let mut events = RtcpFeedbackEvents::default();
+    let mut off = 0usize;
+    while off + 4 <= compound.len() {
+        let v = compound[off] >> 6;
+        if v != 2 {
+            break;
+        }
+        let rc_or_fmt = compound[off] & 0x1F;
+        let pt = compound[off + 1];
+        let words = u16::from_be_bytes([compound[off + 2], compound[off + 3]]) as usize;
+        let pkt_len = (words + 1) * 4;
+        if off + pkt_len > compound.len() || pkt_len < 8 {
+            break;
+        }
+        let pkt = &compound[off..off + pkt_len];
+        off += pkt_len;
+
+        match pt {
+            RTCP_PT_RR => {
+                // Header (8 bytes) + RC report blocks (24 bytes each).
+                if rc_or_fmt >= 1 && pkt.len() >= 32 {
+                    let frac = pkt[12];
+                    events.rr_fraction_lost = Some(
+                        events
+                            .rr_fraction_lost
+                            .map_or(frac, |prev| prev.max(frac)),
+                    );
+                }
+            }
+            RTCP_PT_RTPFB => {
+                if pkt.len() < 12 {
+                    continue;
+                }
+                let fci = &pkt[12..];
+                match rc_or_fmt {
+                    RTCP_RTPFB_NACK => {
+                        for chunk in fci.chunks_exact(4) {
+                            let pid = u16::from_be_bytes([chunk[0], chunk[1]]);
+                            let blp = u16::from_be_bytes([chunk[2], chunk[3]]);
+                            events.nack_seqs.push(pid);
+                            for bit in 0..16u16 {
+                                if (blp & (1u16 << bit)) != 0 {
+                                    events.nack_seqs.push(pid.wrapping_add(1 + bit));
+                                }
+                            }
+                        }
+                    }
+                    RTCP_RTPFB_TWCC => {
+                        // draft-holmer-rmcat-transport-wide-cc-extensions §3.1:
+                        // base_seq(2) | packet_status_count(2) | ref_time(3) | fb_pkt_count(1) | chunks...
+                        if fci.len() >= 8 {
+                            let status_count = u16::from_be_bytes([fci[2], fci[3]]) as u32;
+                            let mut remaining = status_count;
+                            let mut pos = 8usize;
+                            while remaining > 0 && pos + 2 <= fci.len() {
+                                let chunk = u16::from_be_bytes([fci[pos], fci[pos + 1]]);
+                                pos += 2;
+                                if (chunk & 0x8000) == 0 {
+                                    // Run Length Chunk: T=0 | S(2) | RunLength(13)
+                                    let symbol = (chunk >> 13) & 0x03;
+                                    let run = u32::from(chunk & 0x1FFF).min(remaining);
+                                    events.twcc_total += run;
+                                    if symbol == 1 || symbol == 2 {
+                                        events.twcc_received += run;
+                                    }
+                                    remaining -= run;
+                                } else {
+                                    // Status Vector Chunk: T=1 | S(1) | symbols(14 bits)
+                                    let two_bit = (chunk & 0x4000) != 0;
+                                    if !two_bit {
+                                        let count = 14u32.min(remaining);
+                                        for i in 0..count {
+                                            let bit = (chunk >> (13 - i)) & 1;
+                                            events.twcc_total += 1;
+                                            if bit != 0 {
+                                                events.twcc_received += 1;
+                                            }
+                                        }
+                                        remaining -= count;
+                                    } else {
+                                        let count = 7u32.min(remaining);
+                                        for i in 0..count {
+                                            let sym = (chunk >> (12 - i * 2)) & 0x03;
+                                            events.twcc_total += 1;
+                                            if sym == 1 || sym == 2 {
+                                                events.twcc_received += 1;
+                                            }
+                                        }
+                                        remaining -= count;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            RTCP_PT_PSFB => {
+                match rc_or_fmt {
+                    RTCP_PSFB_PLI | RTCP_PSFB_FIR => {
+                        events.keyframe_requested = true;
+                    }
+                    RTCP_PSFB_AFB => {
+                        // draft-alvestrand-rmcat-remb: 12-byte header + "REMB"(4) + num_ssrc(1) + br_exp(6b)|br_mantissa(18b)
+                        if pkt.len() >= 20 && &pkt[12..16] == b"REMB" {
+                            let exp = (pkt[17] >> 2) as u32;
+                            let mantissa = (u64::from(pkt[17] & 0x03) << 16)
+                                | (u64::from(pkt[18]) << 8)
+                                | u64::from(pkt[19]);
+                            let bps = mantissa.checked_shl(exp.min(40)).unwrap_or(u64::MAX);
+                            if bps > 0 {
+                                events.remb_bps = Some(bps);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    events
+}
+
+/// Smooth GCC/AIMD congestion controller reacting to RTCP RR, TWCC, and REMB.
+#[derive(Clone, Debug)]
+pub(crate) struct WhipCongestionController {
+    min_kbps: u32,
+    max_kbps: u32,
+    current_kbps: u32,
+    remb_cap_kbps: Option<u32>,
+    last_loss_ratio: f32,
+}
+
+impl WhipCongestionController {
+    pub(crate) fn new(initial_kbps: u32) -> Self {
+        let max_kbps = initial_kbps.max(400);
+        let min_kbps = (max_kbps / 5).max(300).min(max_kbps);
+        Self {
+            min_kbps,
+            max_kbps,
+            current_kbps: max_kbps,
+            remb_cap_kbps: None,
+            last_loss_ratio: 0.0,
+        }
+    }
+
+    pub(crate) fn current_kbps(&self) -> u32 {
+        self.current_kbps
+    }
+
+    pub(crate) fn apply_feedback(&mut self, events: &RtcpFeedbackEvents) -> Option<u32> {
+        let prev = self.current_kbps;
+
+        if let Some(bps) = events.remb_bps {
+            let remb_kbps = ((bps / 1_000) as u32).clamp(self.min_kbps, self.max_kbps);
+            self.remb_cap_kbps = Some(remb_kbps);
+            if remb_kbps < self.current_kbps {
+                self.current_kbps = remb_kbps;
+            }
+        }
+
+        let loss_ratio = if events.twcc_total >= 4 {
+            let lost = events.twcc_total.saturating_sub(events.twcc_received);
+            Some(lost as f32 / events.twcc_total as f32)
+        } else {
+            events.rr_fraction_lost.map(|f| f as f32 / 256.0)
+        };
+
+        if let Some(loss) = loss_ratio {
+            self.last_loss_ratio = loss;
+            if loss > 0.05 {
+                // Multiplicative decrease proportional to loss (at least 12% step-down).
+                let factor = (1.0 - 0.5 * loss).min(0.88).max(0.5);
+                self.current_kbps = ((self.current_kbps as f32 * factor).round() as u32)
+                    .clamp(self.min_kbps, self.max_kbps);
+            } else if loss < 0.02 {
+                // Additive increase (+5% or +200 kbps), bounded by max & REMB ceiling.
+                let step = (self.current_kbps / 20).max(150);
+                let cap = self
+                    .remb_cap_kbps
+                    .map_or(self.max_kbps, |r| r.min(self.max_kbps));
+                self.current_kbps = self.current_kbps.saturating_add(step).min(cap);
+            }
+        }
+
+        if self.current_kbps != prev {
+            Some(self.current_kbps)
+        } else {
+            None
+        }
+    }
 }
 
 /// ITU-T G.711 μ-law encoder (linear 16-bit PCM -> 8-bit μ-law sample).
@@ -2236,25 +3096,42 @@ fn resolve_whip_delete_target(
     (base_secure, base_host.to_owned(), base_port, path)
 }
 
-/// Live WHIP (RFC 9725) WebRTC streaming sink carrying SRTP-encrypted H.264
-/// video + studio-grade 48 kHz stereo Opus CELT (with automatic G.711 μ-law
-/// fallback) at sub-second glass-to-glass latency.
+/// Live WHIP (RFC 9725) WebRTC streaming sink carrying SRTP-encrypted H.264 /
+/// HEVC (RFC 7798) / AV1 (AOMedia RTP) video + studio-grade 48 kHz stereo Opus
+/// CELT (with automatic G.711 μ-law fallback) and live RTCP NACK / PLI / FIR /
+/// REMB / TWCC feedback at sub-second glass-to-glass latency.
 pub struct WhipStreamSink {
     socket: UdpSocket,
     remote: SocketAddr,
+    local_pwd: String,
     tracks: StreamTracks,
-    srtp: SrtpContext,
+    srtp_tx: SrtpContext,
+    srtp_rx: SrtpContext,
     video_pt: u8,
+    video_codec: WhipVideoCodec,
     audio_pt: u8,
     audio_codec: WhipAudioCodec,
+    twcc_ext_id: Option<u8>,
+    twcc_seq: u16,
     video_ssrc: u32,
     audio_ssrc: u32,
     video_seq: u16,
     audio_seq: u16,
     audio_ts: u32,
+    last_video_ts_90khz: u32,
+    video_pkts_sent: u32,
+    video_octets_sent: u32,
+    last_sr_sent: Instant,
     opus_encoder: OpusCeltEncoder,
     audio_ulaw_buf: Vec<u8>,
     sps_pps: Option<(Vec<u8>, Vec<u8>)>,
+    hevc_params: Option<Vec<Vec<u8>>>,
+    av1_seq_hdr: Option<Vec<u8>>,
+    /// Bounded 512-packet ring of recently transmitted protected video SRTP
+    /// packets `(rtp_seq, protected_bytes)` for instant RFC 4585 NACK resend.
+    video_rtx_ring: VecDeque<(u16, Vec<u8>)>,
+    congestion: WhipCongestionController,
+    feedback: Arc<Mutex<WhipEncoderFeedback>>,
     // RFC 9725 teardown info (`DELETE <Location>` on `finish()`).
     delete_target: Option<(bool, String, u16, String)>,
     bearer_token: Option<String>,
@@ -2270,12 +3147,35 @@ fn configured_whip_audio_bitrate_kbps() -> u32 {
 }
 
 impl WhipStreamSink {
-    /// Negotiate a live WHIP session (RFC 9725 POST -> STUN ICE -> DTLS 1.2
-    /// `use_srtp` -> SRTP ready) against a real WHIP server.
+    /// Negotiate a live WHIP session (H.264 default, full RTCP/SRTCP feedback).
     pub fn connect(
         endpoint: &Endpoint,
         tracks: StreamTracks,
         fallback_bearer: Option<&str>,
+        timeout: Duration,
+    ) -> R<Self> {
+        Self::connect_with_codec(
+            endpoint,
+            tracks,
+            LiveVideoCodec::H264,
+            6_000,
+            fallback_bearer,
+            Arc::new(Mutex::new(WhipEncoderFeedback::default())),
+            timeout,
+        )
+    }
+
+    /// Negotiate a live multi-codec WHIP session (H.264, HEVC RFC 7798, or AV1
+    /// RTP) with shared RTCP NACK/PLI/REMB/TWCC congestion feedback wired back
+    /// into the live encoder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_codec(
+        endpoint: &Endpoint,
+        tracks: StreamTracks,
+        preferred_video: LiveVideoCodec,
+        initial_video_bitrate_kbps: u32,
+        fallback_bearer: Option<&str>,
+        feedback: Arc<Mutex<WhipEncoderFeedback>>,
         timeout: Duration,
     ) -> R<Self> {
         let Endpoint::Whip {
@@ -2303,6 +3203,7 @@ impl WhipStreamSink {
         let video_ssrc = u32::from_be_bytes([ssrc_bytes[0], ssrc_bytes[1], ssrc_bytes[2], ssrc_bytes[3]]).max(1);
         let audio_ssrc = u32::from_be_bytes([ssrc_bytes[4], ssrc_bytes[5], ssrc_bytes[6], ssrc_bytes[7]]).max(2);
         let audio_bitrate_kbps = configured_whip_audio_bitrate_kbps();
+        let pref_vid = WhipVideoCodec::from_live_codec(preferred_video);
 
         let offer = build_whip_sdp_offer(
             &local_ufrag,
@@ -2311,6 +3212,7 @@ impl WhipStreamSink {
             video_ssrc,
             audio_ssrc,
             tracks,
+            pref_vid,
             audio_bitrate_kbps,
         );
         let answer_http = whip_http_request(
@@ -2334,7 +3236,7 @@ impl WhipStreamSink {
             .location
             .as_deref()
             .map(|loc| resolve_whip_delete_target(*secure, host, *port, loc));
-        let sdp_ans = parse_whip_sdp_answer(&answer_http.body, host)?;
+        let sdp_ans = parse_whip_sdp_answer(&answer_http.body, host, pref_vid)?;
 
         let bind_addr = if sdp_ans.remote_addr.is_ipv6() {
             "[::]:0"
@@ -2393,24 +3295,40 @@ impl WhipStreamSink {
             sdp_ans.remote_fingerprint.as_deref(),
             timeout,
         )?;
-        let srtp = SrtpContext::derive(&srtp_keys.client_write_key, &srtp_keys.client_write_salt);
+        let _ = socket.set_nonblocking(true);
+        let srtp_tx = SrtpContext::derive(&srtp_keys.client_write_key, &srtp_keys.client_write_salt);
+        let srtp_rx = SrtpContext::derive(&srtp_keys.server_write_key, &srtp_keys.server_write_salt);
 
         Ok(Self {
             socket,
             remote: sdp_ans.remote_addr,
+            local_pwd,
             tracks,
-            srtp,
+            srtp_tx,
+            srtp_rx,
             video_pt: sdp_ans.video_pt,
+            video_codec: sdp_ans.video_codec,
             audio_pt: sdp_ans.audio_pt,
             audio_codec: sdp_ans.audio_codec,
+            twcc_ext_id: sdp_ans.twcc_ext_id,
+            twcc_seq: 1,
             video_ssrc,
             audio_ssrc,
             video_seq: 1,
             audio_seq: 1,
             audio_ts: 0,
+            last_video_ts_90khz: 0,
+            video_pkts_sent: 0,
+            video_octets_sent: 0,
+            last_sr_sent: Instant::now(),
             opus_encoder: OpusCeltEncoder::new(audio_bitrate_kbps),
             audio_ulaw_buf: Vec::with_capacity(320),
             sps_pps: None,
+            hevc_params: None,
+            av1_seq_hdr: None,
+            video_rtx_ring: VecDeque::with_capacity(512),
+            congestion: WhipCongestionController::new(initial_video_bitrate_kbps),
+            feedback,
             delete_target,
             bearer_token: token,
             finished: false,
@@ -2422,44 +3340,218 @@ impl WhipStreamSink {
         self.audio_codec
     }
 
-    fn send_rtp(&mut self, rtp: &[u8]) -> R<()> {
-        let protected = self.srtp.protect_rtp(rtp)?;
+    /// Negotiated video codec for this WHIP session (`H264`, `Hevc`, or `Av1`).
+    pub(crate) fn video_codec(&self) -> WhipVideoCodec {
+        self.video_codec
+    }
+
+    /// Shared RTCP congestion/PLI feedback handle.
+    pub(crate) fn feedback_handle(&self) -> Arc<Mutex<WhipEncoderFeedback>> {
+        self.feedback.clone()
+    }
+
+    fn next_twcc(&mut self) -> Option<(u8, u16)> {
+        let id = self.twcc_ext_id?;
+        let seq = self.twcc_seq;
+        self.twcc_seq = self.twcc_seq.wrapping_add(1);
+        Some((id, seq))
+    }
+
+    fn send_video_rtp(&mut self, rtp: &[u8]) -> R<()> {
+        let seq = u16::from_be_bytes([rtp[2], rtp[3]]);
+        let protected = self.srtp_tx.protect_rtp(rtp)?;
         self.socket
             .send_to(&protected, self.remote)
-            .map_err(|e| format!("WHIP SRTP send failed: {e}"))?;
+            .map_err(|e| format!("WHIP SRTP video send failed: {e}"))?;
+        self.video_pkts_sent = self.video_pkts_sent.wrapping_add(1);
+        self.video_octets_sent = self
+            .video_octets_sent
+            .wrapping_add(rtp.len().saturating_sub(12) as u32);
+        if self.video_rtx_ring.len() >= 512 {
+            self.video_rtx_ring.pop_front();
+        }
+        self.video_rtx_ring.push_back((seq, protected));
         Ok(())
+    }
+
+    fn send_audio_rtp(&mut self, rtp: &[u8]) -> R<()> {
+        let protected = self.srtp_tx.protect_rtp(rtp)?;
+        self.socket
+            .send_to(&protected, self.remote)
+            .map_err(|e| format!("WHIP SRTP audio send failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Drain incoming UDP STUN consent checks and SRTCP feedback (NACK, PLI,
+    /// FIR, RR, REMB, TWCC) without blocking media transmission.
+    pub(crate) fn poll_rtcp_feedback(&mut self) {
+        let mut rx = [0u8; 2048];
+        for _ in 0..32 {
+            match self.socket.recv_from(&mut rx) {
+                Ok((n, from)) => {
+                    let pkt = &rx[..n];
+                    if is_stun_packet(pkt) {
+                        let msg_type = u16::from_be_bytes([pkt[0], pkt[1]]);
+                        if msg_type == STUN_BINDING_REQUEST {
+                            let mut tx_id = [0u8; 12];
+                            tx_id.copy_from_slice(&pkt[8..20]);
+                            let resp = build_stun_binding_response(&tx_id, from, &self.local_pwd);
+                            let _ = self.socket.send_to(&resp, from);
+                        }
+                        continue;
+                    }
+                    if is_rtcp_packet(pkt) {
+                        let Ok(plain) = self.srtp_rx.unprotect_rtcp(pkt) else {
+                            continue;
+                        };
+                        let events = parse_rtcp_compound(&plain);
+                        let mut retransmits = 0u64;
+                        for seq in &events.nack_seqs {
+                            if let Some((_, cached)) =
+                                self.video_rtx_ring.iter().rev().find(|(s, _)| s == seq)
+                            {
+                                let _ = self.socket.send_to(cached, self.remote);
+                                retransmits += 1;
+                            }
+                        }
+                        let new_br = self.congestion.apply_feedback(&events);
+                        if let Ok(mut fb) = self.feedback.lock() {
+                            if events.keyframe_requested {
+                                fb.keyframe_requested = true;
+                                fb.pli_fir_count += 1;
+                            }
+                            if let Some(br) = new_br {
+                                fb.target_bitrate_kbps = Some(br);
+                            }
+                            fb.nack_retransmits += retransmits;
+                            if events.twcc_total > 0 {
+                                fb.twcc_reports += 1;
+                            }
+                            fb.last_loss_percent = self.congestion.last_loss_ratio * 100.0;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        // Periodically transmit an RFC 3550 SRTCP Sender Report every 2 seconds.
+        if self.video_pkts_sent > 0 && self.last_sr_sent.elapsed() >= Duration::from_secs(2) {
+            let sr = build_rtcp_sender_report(
+                self.video_ssrc,
+                self.last_video_ts_90khz,
+                self.video_pkts_sent,
+                self.video_octets_sent,
+            );
+            if let Ok(srtcp) = self.srtp_tx.protect_rtcp(&sr) {
+                let _ = self.socket.send_to(&srtcp, self.remote);
+            }
+            self.last_sr_sent = Instant::now();
+        }
     }
 }
 
 impl PacketSink for WhipStreamSink {
     fn write_packet(&mut self, packet: &Packet) -> R<()> {
+        self.poll_rtcp_feedback();
         if !self.tracks.carries(packet.kind) {
             return Ok(());
         }
         match packet.kind {
             PacketKind::Config => {
-                if let Some((sps, pps)) = parse_avcc_sps_pps(&packet.bytes) {
-                    self.sps_pps = Some((sps, pps));
+                match self.video_codec {
+                    WhipVideoCodec::H264 => {
+                        if let Some((sps, pps)) = parse_avcc_sps_pps(&packet.bytes) {
+                            self.sps_pps = Some((sps, pps));
+                        }
+                    }
+                    WhipVideoCodec::Hevc => {
+                        if let Some(params) = parse_hvcc_vps_sps_pps(&packet.bytes) {
+                            self.hevc_params = Some(params);
+                        }
+                    }
+                    WhipVideoCodec::Av1 => {
+                        if let Some(seq_hdr) = parse_av1c_seq_header(&packet.bytes) {
+                            self.av1_seq_hdr = Some(seq_hdr);
+                        }
+                    }
                 }
                 Ok(())
             }
             PacketKind::KeyFrame | PacketKind::DeltaFrame => {
                 let ts_90khz = ((u128::from(packet.pts_ms) * 90) & 0xFFFF_FFFF) as u32;
-                let sps_pps_ref = self
-                    .sps_pps
-                    .as_ref()
-                    .map(|(s, p)| (s.as_slice(), p.as_slice()));
-                let rtp_pkts = packetize_h264_rtp(
-                    &packet.bytes,
-                    sps_pps_ref,
-                    packet.kind == PacketKind::KeyFrame,
-                    self.video_pt,
-                    ts_90khz,
-                    self.video_ssrc,
-                    &mut self.video_seq,
-                );
+                self.last_video_ts_90khz = ts_90khz;
+                let keyframe = packet.kind == PacketKind::KeyFrame;
+                let twcc_id = self.twcc_ext_id;
+                let mut twcc_seq = self.twcc_seq;
+                let mut next_twcc = || -> Option<(u8, u16)> {
+                    let id = twcc_id?;
+                    let cur = twcc_seq;
+                    twcc_seq = twcc_seq.wrapping_add(1);
+                    Some((id, cur))
+                };
+                let rtp_pkts = match self.video_codec {
+                    WhipVideoCodec::H264 => {
+                        let sps_pps_ref = self
+                            .sps_pps
+                            .as_ref()
+                            .map(|(s, p)| (s.as_slice(), p.as_slice()));
+                        let raw_pkts = packetize_h264_rtp(
+                            &packet.bytes,
+                            sps_pps_ref,
+                            keyframe,
+                            self.video_pt,
+                            ts_90khz,
+                            self.video_ssrc,
+                            &mut self.video_seq,
+                        );
+                        if let Some(id) = twcc_id {
+                            raw_pkts
+                                .into_iter()
+                                .map(|p| {
+                                    let seq = u16::from_be_bytes([p[2], p[3]]);
+                                    let marker = (p[1] & 0x80) != 0;
+                                    let cur = twcc_seq;
+                                    twcc_seq = twcc_seq.wrapping_add(1);
+                                    build_rtp_packet_with_twcc(
+                                        self.video_pt,
+                                        marker,
+                                        seq,
+                                        ts_90khz,
+                                        self.video_ssrc,
+                                        Some((id, cur)),
+                                        &p[12..],
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            raw_pkts
+                        }
+                    }
+                    WhipVideoCodec::Hevc => packetize_hevc_rtp(
+                        &packet.bytes,
+                        self.hevc_params.as_deref(),
+                        keyframe,
+                        self.video_pt,
+                        ts_90khz,
+                        self.video_ssrc,
+                        &mut self.video_seq,
+                        &mut next_twcc,
+                    ),
+                    WhipVideoCodec::Av1 => packetize_av1_rtp(
+                        &packet.bytes,
+                        self.av1_seq_hdr.as_deref(),
+                        keyframe,
+                        self.video_pt,
+                        ts_90khz,
+                        self.video_ssrc,
+                        &mut self.video_seq,
+                        &mut next_twcc,
+                    ),
+                };
+                self.twcc_seq = twcc_seq;
                 for rtp in rtp_pkts {
-                    self.send_rtp(&rtp)?;
+                    self.send_video_rtp(&rtp)?;
                 }
                 Ok(())
             }
@@ -2468,17 +3560,19 @@ impl PacketSink for WhipStreamSink {
                     // RFC 7587: 48 kHz RTP clock, 20 ms (960 stereo samples) per Opus packet.
                     let packets = self.opus_encoder.push_i16_le(&packet.bytes)?;
                     for opus_pkt in packets {
-                        let rtp = build_rtp_packet(
+                        let twcc = self.next_twcc();
+                        let rtp = build_rtp_packet_with_twcc(
                             self.audio_pt,
                             false,
                             self.audio_seq,
                             self.audio_ts,
                             self.audio_ssrc,
+                            twcc,
                             &opus_pkt,
                         );
                         self.audio_seq = self.audio_seq.wrapping_add(1);
                         self.audio_ts = self.audio_ts.wrapping_add(OPUS_FRAME_SAMPLES as u32);
-                        self.send_rtp(&rtp)?;
+                        self.send_audio_rtp(&rtp)?;
                     }
                     Ok(())
                 }
@@ -2497,17 +3591,19 @@ impl PacketSink for WhipStreamSink {
                     // Emit standard 20 ms G.711 μ-law RTP packets (160 samples @ 8 kHz).
                     while self.audio_ulaw_buf.len() >= 160 {
                         let payload: Vec<u8> = self.audio_ulaw_buf.drain(..160).collect();
-                        let rtp = build_rtp_packet(
+                        let twcc = self.next_twcc();
+                        let rtp = build_rtp_packet_with_twcc(
                             self.audio_pt,
                             false,
                             self.audio_seq,
                             self.audio_ts,
                             self.audio_ssrc,
+                            twcc,
                             &payload,
                         );
                         self.audio_seq = self.audio_seq.wrapping_add(1);
                         self.audio_ts = self.audio_ts.wrapping_add(160);
-                        self.send_rtp(&rtp)?;
+                        self.send_audio_rtp(&rtp)?;
                     }
                     Ok(())
                 }
@@ -3259,5 +4355,518 @@ mod tests {
             / d1.len() as f64)
             .sqrt();
         assert!(rms > 3_000.0, "Decoded Opus stereo audio must carry strong tone energy, got RMS {rms:.1}");
+    }
+
+    #[test]
+    fn rfc7798_hevc_rtp_packetizer_handles_ap_and_fu_fragmentation() {
+        let vps = vec![32u8 << 1, 1, 0xAA, 0xBB];
+        let sps = vec![33u8 << 1, 1, 0x11, 0x22, 0x33];
+        let pps = vec![34u8 << 1, 1, 0xCC, 0xDD];
+        // Build minimal ISO/IEC 14496-15 hvcC record with 3 NALU arrays.
+        let mut hvcc = vec![0u8; 23];
+        hvcc[0] = 1;
+        hvcc[22] = 3;
+        for (nal_t, nalu) in [(32u8, &vps), (33u8, &sps), (34u8, &pps)] {
+            hvcc.push(0x80 | nal_t);
+            hvcc.extend_from_slice(&1u16.to_be_bytes());
+            hvcc.extend_from_slice(&(nalu.len() as u16).to_be_bytes());
+            hvcc.extend_from_slice(nalu);
+        }
+        let params = parse_hvcc_vps_sps_pps(&hvcc).expect("valid hvcC");
+        assert_eq!(params.len(), 3);
+
+        // Oversized IDR_W_RADL (NAL type 19) requiring 3 FU fragments.
+        let mut big_idr = vec![19u8 << 1, 1];
+        big_idr.extend((0..2_800u32).map(|i| (i & 0xFF) as u8));
+        let mut hvcc_sample = Vec::new();
+        hvcc_sample.extend_from_slice(&(big_idr.len() as u32).to_be_bytes());
+        hvcc_sample.extend_from_slice(&big_idr);
+
+        let mut seq = 50u16;
+        let mut twcc = 1u16;
+        let pkts = packetize_hevc_rtp(
+            &hvcc_sample,
+            Some(&params),
+            true,
+            97,
+            90_000,
+            0xCAFE_BABE,
+            &mut seq,
+            || {
+                let s = twcc;
+                twcc += 1;
+                Some((3, s))
+            },
+        );
+        assert!(pkts.len() >= 4, "expected AP + >=3 HEVC FU packets");
+        // Verify RFC 8285 TWCC extension header present on every packet (X bit set, 20-byte header).
+        assert_eq!(pkts[0][0] & 0x10, 0x10);
+        assert_eq!(&pkts[0][12..16], &[0xBE, 0xDE, 0x00, 0x01]);
+        assert_eq!((pkts[0][20] >> 1) & 0x3F, 48, "first packet is RFC 7798 AP");
+
+        let mut reassembled = Vec::new();
+        for (idx, p) in pkts[1..].iter().enumerate() {
+            let pay = &p[20..];
+            assert_eq!((pay[0] >> 1) & 0x3F, 49, "FU NAL type 49");
+            let fu_hdr = pay[2];
+            if idx == 0 {
+                assert_ne!(fu_hdr & 0x80, 0, "S bit set");
+                let orig0 = (pay[0] & 0x81) | ((fu_hdr & 0x3F) << 1);
+                reassembled.push(orig0);
+                reassembled.push(pay[1]);
+            }
+            if idx + 1 == pkts[1..].len() {
+                assert_ne!(fu_hdr & 0x40, 0, "E bit set");
+                assert_ne!(p[1] & 0x80, 0, "RTP marker set");
+            }
+            reassembled.extend_from_slice(&pay[3..]);
+        }
+        assert_eq!(reassembled, big_idr);
+    }
+
+    #[test]
+    fn aomedia_av1_rtp_packetizer_handles_zywn_aggregation_and_fragmentation() {
+        // Temporal delimiter (type 2, size 0) -> must be dropped on RTP wire.
+        let mut sample = vec![(2u8 << 3) | 0x02, 0x00];
+        // Sequence Header OBU (type 1, has_size=1, 4 payload bytes)
+        sample.extend_from_slice(&[(1u8 << 3) | 0x02, 4, 0x10, 0x20, 0x30, 0x40]);
+        // Oversized Frame OBU (type 6, has_size=1, 2,500 payload bytes)
+        let frame_body: Vec<u8> = (0..2_500u32).map(|i| ((i * 7) & 0xFF) as u8).collect();
+        sample.push((6u8 << 3) | 0x02);
+        write_leb128(&mut sample, frame_body.len());
+        sample.extend_from_slice(&frame_body);
+
+        let mut seq = 1u16;
+        let pkts = packetize_av1_rtp(&sample, None, true, 98, 90_000, 999, &mut seq, || None);
+        assert!(pkts.len() >= 4, "expected seq_hdr packet + >=3 fragmented frame packets");
+        // Packet 0: Sequence Header OBU with N=1 (new CVS), Z=0, Y=0, W=1, obu_has_size_field cleared!
+        let aggr0 = pkts[0][12];
+        assert_eq!(aggr0 & 0xC8, 0x08, "CVS start must set N=1, Z=0, Y=0");
+        assert_eq!(pkts[0][13], 1u8 << 3, "obu_has_size_field must be cleared per AV1 RTP spec");
+        assert_eq!(&pkts[0][14..], &[0x10, 0x20, 0x30, 0x40]);
+
+        // Reassemble fragmented Frame OBU across remaining packets.
+        let mut rebuilt = Vec::new();
+        for (i, p) in pkts[1..].iter().enumerate() {
+            let aggr = p[12];
+            if i == 0 {
+                assert_eq!(aggr & 0xC0, 0x40, "first fragment Z=0 Y=1");
+            } else if i + 1 == pkts[1..].len() {
+                assert_eq!(aggr & 0xC0, 0x80, "last fragment Z=1 Y=0");
+                assert_ne!(p[1] & 0x80, 0, "RTP marker set on last fragment");
+            } else {
+                assert_eq!(aggr & 0xC0, 0xC0, "middle fragment Z=1 Y=1");
+            }
+            rebuilt.extend_from_slice(&p[13..]);
+        }
+        assert_eq!(rebuilt[0], 6u8 << 3);
+        assert_eq!(&rebuilt[1..], frame_body.as_slice());
+    }
+
+    #[test]
+    fn srtcp_protect_unprotect_and_rtcp_nack_pli_remb_twcc_congestion_control() {
+        let mk: [u8; 16] = hex("E1F97A0D3E018BE0D64FA32C06DE4139").try_into().unwrap();
+        let ms: [u8; 14] = hex("0EC675AD498AFEEBB6960B3AABE6").try_into().unwrap();
+        let mut tx = SrtpContext::derive(&mk, &ms);
+        let rx = SrtpContext::derive(&mk, &ms);
+
+        let sr = build_rtcp_sender_report(0x1122_3344, 90_000, 100, 120_000);
+        assert_eq!(sr.len(), 28);
+        assert!(is_rtcp_packet(&sr));
+        let srtcp = tx.protect_rtcp(&sr).unwrap();
+        assert_eq!(srtcp.len(), 28 + 4 + 10);
+        let plain = rx.unprotect_rtcp(&srtcp).unwrap();
+        assert_eq!(plain, sr);
+        let mut bad = srtcp.clone();
+        bad[10] ^= 0x55;
+        assert!(rx.unprotect_rtcp(&bad).is_err());
+
+        // Build compound RTCP: NACK(PID=100, BLP=0b0101 -> 100,101,103) + PLI + REMB(2.4 Mbps) + TWCC(4/10 lost).
+        let mut comp = Vec::new();
+        // Generic NACK (PT=205, FMT=1, len=3 words = 16 bytes)
+        comp.extend_from_slice(&[0x81, RTCP_PT_RTPFB, 0x00, 0x03]);
+        comp.extend_from_slice(&0x1000_0001u32.to_be_bytes()); // sender ssrc
+        comp.extend_from_slice(&0x2000_0002u32.to_be_bytes()); // media ssrc
+        comp.extend_from_slice(&100u16.to_be_bytes());
+        comp.extend_from_slice(&0b0000_0000_0000_0101u16.to_be_bytes());
+        // PLI (PT=206, FMT=1, len=2 words = 12 bytes)
+        comp.extend_from_slice(&[0x81, RTCP_PT_PSFB, 0x00, 0x02]);
+        comp.extend_from_slice(&0x1000_0001u32.to_be_bytes());
+        comp.extend_from_slice(&0x2000_0002u32.to_be_bytes());
+        // REMB (PT=206, FMT=15, len=5 words = 24 bytes, 2_400_000 bps = 150_000 << 4)
+        comp.extend_from_slice(&[0x8F, RTCP_PT_PSFB, 0x00, 0x05]);
+        comp.extend_from_slice(&0x1000_0001u32.to_be_bytes());
+        comp.extend_from_slice(&0u32.to_be_bytes());
+        comp.extend_from_slice(b"REMB");
+        let exp: u8 = 4;
+        let mant: u32 = 150_000; // 150_000 * 16 = 2_400_000 bps = 2400 kbps
+        comp.push(1);
+        comp.push((exp << 2) | ((mant >> 16) as u8 & 0x03));
+        comp.push(((mant >> 8) & 0xFF) as u8);
+        comp.push((mant & 0xFF) as u8);
+        comp.extend_from_slice(&0x2000_0002u32.to_be_bytes());
+        // TWCC (PT=205, FMT=15, 10 packets: run-length 6 received + run-length 4 not received)
+        comp.extend_from_slice(&[0x8F, RTCP_PT_RTPFB, 0x00, 0x05]);
+        comp.extend_from_slice(&0x1000_0001u32.to_be_bytes());
+        comp.extend_from_slice(&0x2000_0002u32.to_be_bytes());
+        comp.extend_from_slice(&1u16.to_be_bytes()); // base_seq
+        comp.extend_from_slice(&10u16.to_be_bytes()); // status_count
+        comp.extend_from_slice(&[0x00, 0x01, 0x02, 0x00]); // ref_time + fb_cnt
+        comp.extend_from_slice(&((1u16 << 13) | 6u16).to_be_bytes()); // 6 small-delta received
+        comp.extend_from_slice(&((0u16 << 13) | 4u16).to_be_bytes()); // 4 not received
+
+        let ev = parse_rtcp_compound(&comp);
+        assert_eq!(ev.nack_seqs, vec![100, 101, 103]);
+        assert!(ev.keyframe_requested);
+        assert_eq!(ev.remb_bps, Some(2_400_000));
+        assert_eq!((ev.twcc_received, ev.twcc_total), (6, 10));
+
+        let mut cc = WhipCongestionController::new(6_000);
+        let br1 = cc.apply_feedback(&ev).expect("REMB + 40% TWCC loss must reduce bitrate");
+        assert!(br1 < 2_400 && br1 >= 1_200, "got {br1} kbps");
+        // Subsequent zero-loss TWCC window recovers smoothly up to REMB ceiling.
+        let healthy = RtcpFeedbackEvents {
+            twcc_received: 20,
+            twcc_total: 20,
+            ..Default::default()
+        };
+        let br2 = cc.apply_feedback(&healthy).expect("0% loss must ramp up bitrate");
+        assert!(br2 > br1 && br2 <= 2_400, "got {br2} kbps");
+    }
+
+    #[test]
+    fn whip_e2e_av1_and_live_srtcp_nack_pli_remb_loopback() {
+        let srv_cert_key = P256KeyPair::generate().unwrap();
+        let srv_cert_der = srv_cert_key.build_self_signed_cert_der().unwrap();
+        let srv_fp = cert_sha256_fingerprint(&srv_cert_der);
+        let srv_ufrag = "av1ufr";
+        let srv_pwd = "av1serverpassword1234567";
+
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp_srv.local_addr().unwrap().port();
+        let http_srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = http_srv.local_addr().unwrap().port();
+
+        let received_seqs = Arc::new(Mutex::new(Vec::<u16>::new()));
+        let received_seqs_c = received_seqs.clone();
+        let srv_fp_http = srv_fp.clone();
+
+        let http_thread = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = http_srv.accept() else {
+                    break;
+                };
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut need_total: Option<usize> = None;
+                while raw.len() < 64 * 1024 {
+                    if let Some(tot) = need_total {
+                        if raw.len() >= tot {
+                            break;
+                        }
+                    }
+                    match conn.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            if need_total.is_none() {
+                                if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let head = String::from_utf8_lossy(&raw[..sep]);
+                                    let cl = head
+                                        .split("\r\n")
+                                        .skip(1)
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.trim()
+                                                .eq_ignore_ascii_case("content-length")
+                                                .then(|| v.trim().parse::<usize>().ok())
+                                                .flatten()
+                                        })
+                                        .unwrap_or(0);
+                                    need_total = Some(sep + 4 + cl);
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                if text.starts_with("POST /whip") {
+                    assert!(text.contains("a=rtpmap:98 AV1/90000"));
+                    assert!(text.contains("a=rtpmap:97 H265/90000"));
+                    assert!(text.contains("transport-wide-cc-extensions-01"));
+                    let answer_sdp = format!(
+                        "v=0\r\n\
+                         o=- 1 2 IN IP4 127.0.0.1\r\n\
+                         s=WHIP-AV1-Test\r\n\
+                         t=0 0\r\n\
+                         a=group:BUNDLE 0\r\n\
+                         m=video {udp_port} UDP/TLS/RTP/SAVPF 98\r\n\
+                         c=IN IP4 127.0.0.1\r\n\
+                         a=ice-ufrag:{srv_ufrag}\r\n\
+                         a=ice-pwd:{srv_pwd}\r\n\
+                         a=fingerprint:sha-256 {srv_fp_http}\r\n\
+                         a=setup:passive\r\n\
+                         a=mid:0\r\n\
+                         a=recvonly\r\n\
+                         a=rtcp-mux\r\n\
+                         a=extmap:3 {TWCC_EXT_URI}\r\n\
+                         a=rtpmap:98 AV1/90000\r\n\
+                         a=candidate:1 1 udp 2122260223 127.0.0.1 {udp_port} typ host\r\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\n\
+                         Location: /whip/av1-session\r\n\
+                         Content-Type: application/sdp\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n{answer_sdp}",
+                        answer_sdp.len()
+                    );
+                    let _ = conn.write_all(resp.as_bytes());
+                } else {
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let udp_thread = thread::spawn(move || {
+            let _ = udp_srv.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut rx = [0u8; 4096];
+            let mut transcript = Vec::new();
+            let mut tx_seq_e0 = 0u64;
+            let mut tx_mseq = 0u16;
+            let mut srtp_rx: Option<SrtpContext> = None;
+            let mut srtp_srv_tx: Option<SrtpContext> = None;
+            let (mut c_key, mut s_key, mut c_iv, mut s_iv) =
+                ([0u8; 16], [0u8; 16], [0u8; 4], [0u8; 4]);
+            let mut master_secret = [0u8; 48];
+            let (mut server_random, mut client_random) = ([0u8; 32], [0u8; 32]);
+            let srv_ecdhe = P256KeyPair::generate().unwrap();
+            let mut sent_feedback = false;
+            let deadline = Instant::now() + Duration::from_secs(15);
+
+            while Instant::now() < deadline {
+                let Ok((n, peer)) = udp_srv.recv_from(&mut rx) else {
+                    break;
+                };
+                let pkt = &rx[..n];
+                if is_stun_packet(pkt) {
+                    let mut tx_id = [0u8; 12];
+                    tx_id.copy_from_slice(&pkt[8..20]);
+                    let resp = build_stun_binding_response(&tx_id, peer, srv_pwd);
+                    let _ = udp_srv.send_to(&resp, peer);
+                    continue;
+                }
+                if (pkt[0] & 0xC0) == 0x80 && !is_rtcp_packet(pkt) {
+                    if let Some(ref mut ctx) = srtp_rx {
+                        if let Ok(plain) = ctx.unprotect_rtp(pkt) {
+                            let seq = u16::from_be_bytes([plain[2], plain[3]]);
+                            let pt = plain[1] & 0x7F;
+                            assert_eq!(pt, 98, "expected negotiated AV1 payload type 98");
+                            assert_eq!(plain[0] & 0x10, 0x10, "expected TWCC RTP extension");
+                            let mut guard = received_seqs_c.lock().unwrap();
+                            guard.push(seq);
+                            if !sent_feedback {
+                                sent_feedback = true;
+                                // Send compound SRTCP: NACK(seq 1) + PLI + REMB(1.8 Mbps)
+                                let mut fb = Vec::new();
+                                fb.extend_from_slice(&[0x81, RTCP_PT_RTPFB, 0x00, 0x03]);
+                                fb.extend_from_slice(&0x5555_0001u32.to_be_bytes());
+                                fb.extend_from_slice(&plain[8..12]);
+                                fb.extend_from_slice(&1u16.to_be_bytes()); // NACK seq 1
+                                fb.extend_from_slice(&0u16.to_be_bytes());
+                                fb.extend_from_slice(&[0x81, RTCP_PT_PSFB, 0x00, 0x02]);
+                                fb.extend_from_slice(&0x5555_0001u32.to_be_bytes());
+                                fb.extend_from_slice(&plain[8..12]);
+                                fb.extend_from_slice(&[0x8F, RTCP_PT_PSFB, 0x00, 0x05]);
+                                fb.extend_from_slice(&0x5555_0001u32.to_be_bytes());
+                                fb.extend_from_slice(&0u32.to_be_bytes());
+                                fb.extend_from_slice(b"REMB");
+                                let exp: u8 = 4;
+                                let mant: u32 = 112_500; // 112_500 * 16 = 1_800_000 bps = 1800 kbps
+                                fb.push(1);
+                                fb.push((exp << 2) | ((mant >> 16) as u8 & 0x03));
+                                fb.push(((mant >> 8) & 0xFF) as u8);
+                                fb.push((mant & 0xFF) as u8);
+                                fb.extend_from_slice(&plain[8..12]);
+                                if let Some(ref mut srv_tx) = srtp_srv_tx {
+                                    let srtcp = srv_tx.protect_rtcp(&fb).unwrap();
+                                    let _ = udp_srv.send_to(&srtcp, peer);
+                                }
+                            }
+                            if guard.iter().filter(|&&s| s == 1).count() >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for rec in parse_dtls_records(pkt) {
+                    if rec.content_type == CT_HANDSHAKE && rec.epoch == 0 && rec.payload.len() >= 12
+                    {
+                        let hs_type = rec.payload[0];
+                        let body = &rec.payload[12..];
+                        if hs_type == HS_CLIENT_HELLO {
+                            client_random.copy_from_slice(&body[2..34]);
+                            transcript = rec.payload.clone();
+                            server_random = random_bytes::<32>().unwrap();
+                            let mut sh = Vec::new();
+                            sh.extend_from_slice(&DTLS12_VERSION);
+                            sh.extend_from_slice(&server_random);
+                            sh.push(0);
+                            sh.extend_from_slice(&TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
+                            sh.push(0);
+                            let exts = [0x00, 0x0E, 0x00, 0x05, 0x00, 0x02, 0x00, 0x01, 0x00];
+                            sh.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+                            sh.extend_from_slice(&exts);
+                            let sh_msg = make_dtls_hs(HS_SERVER_HELLO, tx_mseq, &sh);
+                            tx_mseq += 1;
+                            transcript.extend_from_slice(&sh_msg);
+                            let _ = udp_srv.send_to(
+                                &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &sh_msg),
+                                peer,
+                            );
+                            tx_seq_e0 += 1;
+
+                            let mut cb = Vec::new();
+                            let ll = (srv_cert_der.len() + 3) as u32;
+                            cb.extend_from_slice(&[(ll >> 16) as u8, (ll >> 8) as u8, ll as u8]);
+                            let cl = srv_cert_der.len() as u32;
+                            cb.extend_from_slice(&[(cl >> 16) as u8, (cl >> 8) as u8, cl as u8]);
+                            cb.extend_from_slice(&srv_cert_der);
+                            let c_msg = make_dtls_hs(HS_CERTIFICATE, tx_mseq, &cb);
+                            tx_mseq += 1;
+                            transcript.extend_from_slice(&c_msg);
+                            let _ = udp_srv.send_to(
+                                &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &c_msg),
+                                peer,
+                            );
+                            tx_seq_e0 += 1;
+
+                            let mut ske = vec![3, 0x00, 0x17, 65];
+                            ske.extend_from_slice(&srv_ecdhe.pub_point.to_uncompressed());
+                            let mut signed_data = Vec::new();
+                            signed_data.extend_from_slice(&client_random);
+                            signed_data.extend_from_slice(&server_random);
+                            signed_data.extend_from_slice(&ske);
+                            let sig = srv_cert_key.sign_ecdsa_sha256_der(&signed_data).unwrap();
+                            ske.extend_from_slice(&[0x04, 0x03]);
+                            ske.extend_from_slice(&(sig.len() as u16).to_be_bytes());
+                            ske.extend_from_slice(&sig);
+                            let ske_msg = make_dtls_hs(HS_SERVER_KEY_EXCHANGE, tx_mseq, &ske);
+                            tx_mseq += 1;
+                            transcript.extend_from_slice(&ske_msg);
+                            let _ = udp_srv.send_to(
+                                &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &ske_msg),
+                                peer,
+                            );
+                            tx_seq_e0 += 1;
+
+                            let shd_msg = make_dtls_hs(HS_SERVER_HELLO_DONE, tx_mseq, &[]);
+                            tx_mseq += 1;
+                            transcript.extend_from_slice(&shd_msg);
+                            let _ = udp_srv.send_to(
+                                &encode_dtls_record(CT_HANDSHAKE, 0, tx_seq_e0, &shd_msg),
+                                peer,
+                            );
+                            tx_seq_e0 += 1;
+                        } else if hs_type == HS_CLIENT_KEY_EXCHANGE {
+                            transcript.extend_from_slice(&rec.payload);
+                            let plen = body[0] as usize;
+                            let premaster = srv_ecdhe.ecdhe_shared_secret(&body[1..1 + plen]).unwrap();
+                            let (ms, ck, sk, civ, siv, skeys) =
+                                derive_dtls_and_srtp_keys(&premaster, &client_random, &server_random);
+                            master_secret = ms;
+                            c_key = ck;
+                            s_key = sk;
+                            c_iv = civ;
+                            s_iv = siv;
+                            srtp_rx = Some(SrtpContext::derive(
+                                &skeys.client_write_key,
+                                &skeys.client_write_salt,
+                            ));
+                            srtp_srv_tx = Some(SrtpContext::derive(
+                                &skeys.server_write_key,
+                                &skeys.server_write_salt,
+                            ));
+                        }
+                    } else if rec.content_type == CT_HANDSHAKE && rec.epoch == 1 {
+                        let pt = dtls_gcm_decrypt_record(&rec, &c_key, &c_iv).unwrap();
+                        transcript.extend_from_slice(&pt);
+                        let _ = udp_srv.send_to(
+                            &encode_dtls_record(CT_CHANGE_CIPHER_SPEC, 0, tx_seq_e0, &[1u8]),
+                            peer,
+                        );
+                        let thash: [u8; 32] = Sha256::digest(&transcript).into();
+                        let sv = tls12_prf_sha256(&master_secret, b"server finished", &thash, 12);
+                        let fin = make_dtls_hs(HS_FINISHED, tx_mseq, &sv);
+                        let enc = dtls_gcm_encrypt_record(CT_HANDSHAKE, 1, 0, &s_key, &s_iv, &fin);
+                        let _ = udp_srv.send_to(&enc, peer);
+                    }
+                }
+            }
+        });
+
+        let ep = Endpoint::parse(&format!("whip://127.0.0.1:{http_port}/whip")).unwrap();
+        let fb = Arc::new(Mutex::new(WhipEncoderFeedback::default()));
+        let mut sink = WhipStreamSink::connect_with_codec(
+            &ep,
+            StreamTracks { video: true, audio: false },
+            LiveVideoCodec::Av1,
+            6_000,
+            None,
+            fb.clone(),
+            Duration::from_secs(10),
+        )
+        .expect("WHIP AV1 session should connect");
+        assert_eq!(sink.video_codec(), WhipVideoCodec::Av1);
+
+        // Send av1C config + AV1 keyframe OBU (seq 1).
+        let av1c = vec![0x81, 0x08, 0x0C, 0x00, (1u8 << 3) | 0x02, 4, 0x0A, 0x0B, 0x0C, 0x0D];
+        sink.write_packet(&Packet {
+            kind: PacketKind::Config,
+            pts_ms: 0,
+            bytes: av1c,
+        })
+        .unwrap();
+        let av1_frame = vec![(6u8 << 3) | 0x02, 5, 0xDE, 0xAD, 0xBE, 0xEF, 0x42];
+        sink.write_packet(&Packet {
+            kind: PacketKind::KeyFrame,
+            pts_ms: 0,
+            bytes: av1_frame.clone(),
+        })
+        .unwrap();
+
+        // Poll RTCP feedback until NACK retransmit + PLI + REMB are processed.
+        for i in 1..=20u64 {
+            thread::sleep(Duration::from_millis(25));
+            sink.write_packet(&Packet {
+                kind: PacketKind::DeltaFrame,
+                pts_ms: i * 33,
+                bytes: av1_frame.clone(),
+            })
+            .unwrap();
+            if fb.lock().unwrap().nack_retransmits >= 1 {
+                break;
+            }
+        }
+        sink.finish().unwrap();
+
+        udp_thread.join().unwrap();
+        http_thread.join().unwrap();
+
+        let guard = fb.lock().unwrap();
+        assert!(guard.keyframe_requested, "RTCP PLI must set keyframe_requested");
+        assert_eq!(guard.pli_fir_count, 1);
+        assert_eq!(guard.target_bitrate_kbps, Some(1_800), "RTCP REMB must step bitrate down to 1800 kbps");
+        assert!(guard.nack_retransmits >= 1, "RTCP NACK must retransmit seq 1");
+        let seqs = received_seqs.lock().unwrap();
+        assert!(
+            seqs.iter().filter(|&&s| s == 1).count() >= 2,
+            "server must receive both original and NACK-retransmitted AV1 SRTP seq 1, got {seqs:?}"
+        );
     }
 }
