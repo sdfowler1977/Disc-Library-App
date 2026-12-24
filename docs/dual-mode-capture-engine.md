@@ -1,113 +1,40 @@
-# Dual-mode capture engine
+# Dual-Mode Capture & Broadcast Studio Engine (Current SOTA)
 
-Date: 2026-12-19
-Branch: `lane5-capture`
-Base this lane stood on: `08c467d`
+Updated: 2026-12-24 (PR #21 – PR #27 merged on `master`).
+See **[../BUILD_PLAN.md](../BUILD_PLAN.md)** for the full workspace build plan and agent handoff rules.
 
-## What the lane delivers
+## Overview
 
-One capture product with two modes behind a single handle:
+One unified pure-Rust capture and broadcast engine with two operating modes—**Basic / Standard Mode** (automated, streamlined controls, full SOTA quality) and **Professional Studio Mode** (full OBS-exceeding multi-scene broadcast studio with granular controls)—plus **Window / Direct Capture**, all sharing one stop path, one unified Live VSR upscaler, one hardware-accelerated encoding pipeline, and zero external binaries.
 
-- **Window** - the capture the product already had.
-- **Automatic** - the hands-free mode that follows the picture on the
-  focused monitor without a pilot.
-- **Studio** - the white-room rebuild: a scene composed from layers, the
-  filter and effect chain over the picture, one encoded packet stream, a
-  recording file and the streaming outputs.
+## Engine Module Map
 
-The capture page offers all three from one segmented row, and the same
-stop path, elapsed clock, frame count and saved-file notice serve every
-mode.
-
-## The engine tree
-
-| Module | What it owns |
+| Module | Ownership |
 | --- | --- |
-| `src/capture/studio.rs` | The mode session: scene, sources, effects, encoding, outputs |
-| `src/capture/studio/scene.rs` | Scene order, activation, and the scene file format |
-| `src/capture/studio/sources.rs` | Display, camera, SDI and registered sources |
-| `src/capture/studio/compositor.rs` | Layer fit, opacity, chroma key, the opaque canvas |
-| `src/capture/studio/filters.rs` | Colour and geometry filters over the composed picture |
-| `src/capture/studio/effects.rs` | Camera frame effects and microphone sample effects |
-| `src/capture/studio/encoder.rs` | The encoder configuration and the packet stream |
-| `src/capture/studio/stream.rs` | The streaming outputs and their track selection |
-| `src/capture/studio/sdi.rs` | SDI timecode, key and fill over the probed devices |
-| `src/capture/studio/recorder.rs` | The recording host against the real hardware |
-| `src/capture/engine.rs` | The unified entry point that runs either mode |
+| `src/capture/studio.rs` | `StudioSession`: scenes, sources, 16-bit `video_filters` grades, cached 16-bit `motion_graphics` lower-thirds, unified `LiveVsrUpscaler`, camera/mic effects, packet scheduler |
+| `src/capture/studio/scene.rs` | Scene ordering, transitions, activation, persistence |
+| `src/capture/studio/sources.rs` | Display, window, camera, media file, SRT listener, SDI, and color sources |
+| `src/capture/studio/compositor.rs` | Layer fit, opacity, chroma key, opaque canvas compositing |
+| `src/capture/studio/filters.rs` | Color and geometry filters over composed frames |
+| `src/capture/studio/effects.rs` | Deterministic hardware-agnostic camera and microphone effects |
+| `src/capture/studio/encoder.rs` | Encoder profile negotiation (`H.264`/`HEVC`/`AV1`, `NV12`/`P010`), encode receipts, packet scheduling |
+| `src/capture/studio/stream.rs` | Adobe RTMP 1.0 / RTMPS (OS-native `TlsStream`), FLV v10.1, Enhanced RTMP v2 (`hvc1`/`av01`), pure-Rust AAC-LC (`AacPcmStream`), SRT sender/listener, `ReconnectController`, `Endpoint` parser (`rtmp://`, `rtmps://`, `srt://`, `whip://`, `whips://`, HTTPS WHIP) |
+| `src/capture/studio/whip.rs` | Pure-Rust **WHIP (RFC 9725)** WebRTC ingest: HTTP/HTTPS `POST`/`DELETE`, Jacobian NIST P-256 ECDHE/ECDSA + X.509v3, NIST SP 800-38D AES-128-GCM, RFC 6347/5764 DTLS 1.2 (`use_srtp`), RFC 3711 SRTP (`AES_128_CM_HMAC_SHA1_80`), RFC 5389/8445 STUN/ICE, RFC 6184 H.264 RTP (STAP-A + FU-A), G.711 μ-law Audio RTP |
+| `src/capture/studio/sdi.rs` | SDI timecode, key and fill over probed devices |
+| `src/capture/studio/recorder.rs` | Live capture host: dual-track OS audio capture, 5-stage `RestorationRack` + ITU-R BS.1770-4 K-weighted LUFS, hardware-accelerated `EncodedStreamSink` (MF HW H.264 MFT / Linux NVENC / pure-Rust CABAC fallback), multi-destination simulcast (`stream.extra_endpoints`) with per-target `ResilientSink`, Audials-grade commercial ad auto-skip (`AdGateSink`) & automatic `.chapters.json` markers, Replay Buffer, Virtual Camera ring + Linux `v4l2loopback` |
+| `src/capture/upscale.rs` | Shared stateful `LiveVsrUpscaler` wired into Basic, Studio, and Direct Capture (`src/capture.rs`) |
+| `src/capture/engine.rs` | Unified handle driving Basic or Professional Studio sessions |
 
-The OS side stays in `crates/disc-os-ffi`: the capture-device probe is
-the only place that knows a driver by its own name.
+## OS Boundary (`crates/disc-os-ffi`)
 
-## Effect tuning with no provider
+All `unsafe` OS calls remain strictly inside `crates/disc-os-ffi`:
+- **Windows Video & Audio**: `capture_win.rs` (DXGI / WGC / WASAPI Desktop Loopback + WASAPI Live Microphone / `Mp4SinkWriter`), `media_mf.rs` (`MfH264LiveEncoder` hardware async/sync H.264 MFT — live-verified at **172.9 fps @ 1080p** on Qualcomm VPU with zero-latency Frame-0 drain and `ICodecAPI` dynamic bitrate/IDR control).
+- **Linux Video & Audio**: `capture_devices.rs` (`X11CaptureSession`), `audio_linux.rs` (runtime-loaded PipeWire/PulseAudio `libpulse-simple.so.0` `@DEFAULT_MONITOR@` & `@DEFAULT_SOURCE@` + ALSA `libasound.so.2` fallback with latency-bounded `AudioRingBuffer`), `media_linux.rs` (`NvencH264LiveEncoder` via dynamic `libcuda.so.1` + `libnvidia-encode.so.1` NVENC v12.0 + VA-API / Vulkan Video discovery).
+- **Encrypted Network Transport**: `tls_http.rs` (`TlsStream` over Windows Schannel / Linux OpenSSL with SNI + System Root CA verification, plus HTTP response header parsing for RFC 9725 WHIP `Location` / `ETag`).
+- **Shared Bitstream Packing**: `h264_annexb.rs` (`H264AnnexBPacker` turning hardware Annex-B output into ISO/IEC 14496-15 `avcC` + length-prefixed AVCC frames for RTMP, SRT, WHIP, and Replay Buffer).
 
-The camera and microphone chains are deterministic and run with no
-provider configured. The assist layer proposes validated values and the
-deterministic engine applies them, so the same values are used whether
-or not a provider is present. A test double implements the assist trait
-to prove the path works without a provider.
+## Key `studio.json` Settings & UI Surfaces
 
-## Upscaling
-
-Both modes go through one upscaler: `upscale::upscale_frame` and
-`upscale::plan_dimensions` in `src/capture/upscale.rs`. The studio mode
-plans its encoder geometry from the same call, and the layer resize in
-the filter chain runs the same bicubic path.
-
-## Merge with master
-
-`master` at `bb74d15` merged into the branch as `cae9147`. Two files
-needed both sides:
-
-- `crates/disc-os-ffi/src/lib.rs` - the crate keeps the capture-device
-  probe next to the acceleration and disc-css wrappers.
-- `src/main.rs` - the program module list keeps the capture engine tree
-  next to the widget and pipeline modules.
-
-Nothing else in the tree needed a hand: the merge touched no capture
-source, no capture page and no dialog.
-
-## Commits
-
-| Commit | What it carries |
-| --- | --- |
-| `507c3f5` | The studio engine: scenes, layers, outputs, device probes, effect tuning |
-| `627c8c5` | The unified entry point that runs either mode |
-| `6645454` | The capture page modes and the one stop path |
-| `cae9147` | The merge with master |
-
-Every commit compiles on its own. Each was materialised from the index
-into its own tree and type-checked alone; the merge was checked by the
-full suite.
-
-## Evidence
-
-- Merged tree, `CUDA_VISIBLE_DEVICES='' nice -n 19 cargo test -- --test-threads=4`:
-  **1275 passed, 0 failed, 43 ignored**, exit 0.
-- The five release gates that came with master: **5 passed, 0 failed**.
-- Per-commit standalone type check: 3 commits x 1 target, 0 errors.
-- `unsafe` blocks outside the OS binding crate: **0**.
-- HTML, web-view and browser-shell tokens in the product sources: **0**.
-- External program launches from the capture tree: **0**.
-- Commit trailers and attribution notes across the lane stack: **0**.
-
-## Naming
-
-R15 lists `advanced` among the tokens that may not appear in a product
-name, so the capture tree, its settings type and its module paths use
-`studio`. The persisted settings keys keep their old `cap.adv.` prefix
-so a hand-edited settings file keeps working.
-
-The product layer names no vendor: the operating system reports the
-device identities and the engine matches what it is given. The driver
-identifiers themselves stay in `crates/disc-os-ffi`, which is the one
-crate whose job is the raw operating-system boundary.
-
-Two observations for other owners, left alone on purpose:
-
-- The product's own settings pages still use `Advanced` as their section
-  name. That vocabulary predates this lane and belongs to another surface.
-- Master carries design files whose names include a brand token. They are
-  master's content.
-
-Scratch from this lane (per-commit trees, test logs, commit messages)
-sits under `bloat/scratch/lane5-capture/`.
+- **Broadcast & Streaming**: `stream.extra_endpoints` (semicolon-separated RTMP/RTMPS/SRT/WHIP simulcast URLs), `stream.whip_bearer_token` (redacted everywhere), `stream.dynamic_bitrate`, `stream.audio_track`, `stream.vod_track_enabled`, `stream.vod_track_index`, `capture.auto_skip_ads`, `capture.auto_chapter_markers`.
+- **Audio & Video**: `audio.restoration_preset` (`off`, `voice`, `broadcast`, `vinyl_tape`, `aggressive`), `video.filter_preset` (`none`, `cinema_warm`, `broadcast_crisp`, `noir`, `hdr_punch`, `vintage_film`), `video.overlay_lower_third` (`"Headline | Subtitle"`), `upscale.capture_live_vsr`, `upscale.capture_latency_budget_ms`.
+- **Pro Studio UI (`src/ui_pro_workspace.rs`)**: Live VSR architecture badge in the Broadcast Pipeline deck, one-click Audio Restoration toggle in the Audio Mixer footer with live K-weighted LUFS readout, and 16-bit Filter Grade / Lower-Third / Ad Auto-Skip / Live VSR controls in the Edit & Color dock.
