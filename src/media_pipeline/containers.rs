@@ -11,13 +11,18 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::profile::Colour;
-use super::source::{AUDIO_AAC, AUDIO_AC3, AUDIO_MP2, Info, VIDEO_H264, VIDEO_MPEG2};
+use super::source::{
+    AUDIO_AAC, AUDIO_AC3, AUDIO_DTS, AUDIO_EAC3, AUDIO_MP2, AUDIO_PCM, AUDIO_TRUEHD, Info,
+    VIDEO_H264, VIDEO_HEVC, VIDEO_MPEG2, VIDEO_VC1,
+};
 
 type R<T> = Result<T, String>;
 
 /// The Matroska file name of the video codec of a track.
 const MKV_VIDEO_H264: &[u8] = b"V_MPEG4/ISO/AVC";
+const MKV_VIDEO_HEVC: &[u8] = b"V_MPEGH/ISO/HEVC";
 const MKV_VIDEO_MPEG2: &[u8] = b"V_MPEG2";
+const MKV_VIDEO_VC1: &[u8] = b"V_MS/VFW/FOURCC";
 
 /// A file that is read a piece at a time.
 struct Reader {
@@ -171,12 +176,31 @@ struct MatroskaTracks {
     fps: u32,
     video: u32,
     audio: u32,
+    audio_tracks: u64,
+    subtitles: u64,
+    bits_per_channel: u8,
+    colour: Colour,
     sample_rate: u32,
     channels: u16,
 }
 
+/// Detailed Matroska metadata returned to the profiler.
+pub struct MatroskaDetail {
+    pub info: Info,
+    pub audio_tracks: u64,
+    pub subtitles: u64,
+    pub bits_per_channel: u8,
+    pub colour: Colour,
+    pub duration_secs: Option<f64>,
+}
+
 /// Read what a Matroska file holds.
 pub fn probe_matroska(path: &Path) -> R<Info> {
+    Ok(probe_matroska_detail(path)?.info)
+}
+
+/// Read detailed track, subtitle, colour, bit-depth, and duration metadata of a Matroska file.
+pub fn probe_matroska_detail(path: &Path) -> R<MatroskaDetail> {
     let mut reader = Reader::open(path)?;
     let mut timestamp_scale = 1_000_000u64;
     let mut duration = 0f64;
@@ -252,14 +276,158 @@ pub fn probe_matroska(path: &Path) -> R<Info> {
     } else {
         0
     };
-    Ok(Info {
+    let duration_secs = if duration > 0.0 {
+        Some(duration * timestamp_scale as f64 / 1_000_000_000.0)
+    } else {
+        None
+    };
+    let info = Info {
         size: (tracks.width, tracks.height),
         par: (1, 1),
         fps: (tracks.fps.max(1), 1),
         ticks,
         video: tracks.video,
         audio: tracks.audio,
+    };
+    Ok(MatroskaDetail {
+        info,
+        audio_tracks: tracks.audio_tracks,
+        subtitles: tracks.subtitles,
+        bits_per_channel: tracks.bits_per_channel.max(8),
+        colour: tracks.colour,
+        duration_secs,
     })
+}
+
+/// Count video frames carried inside Matroska Clusters (`SimpleBlock` / `Block` on video track).
+pub fn count_matroska_video_frames(path: &Path) -> R<u64> {
+    let mut reader = Reader::open(path)?;
+    let mut video_track_num = 1u64;
+    let mut frames = 0u64;
+    let mut position = 0u64;
+    while position < reader.length {
+        let Some((id, after_id)) = read_ebml_id(&mut reader, position)? else {
+            break;
+        };
+        let Some((size, data_start)) = read_ebml_size(&mut reader, after_id)? else {
+            break;
+        };
+        if id != 0x1853_8067 {
+            position = match size {
+                Some(s) => data_start + s,
+                None => break,
+            };
+            continue;
+        }
+        let segment_end = match size {
+            Some(s) => (data_start + s).min(reader.length),
+            None => reader.length,
+        };
+        let mut child = data_start;
+        while child < segment_end {
+            let Some((cid, after_cid)) = read_ebml_id(&mut reader, child)? else {
+                break;
+            };
+            let Some((csize, cdata)) = read_ebml_size(&mut reader, after_cid)? else {
+                break;
+            };
+            let cend = match csize {
+                Some(s) => (cdata + s).min(segment_end),
+                None => segment_end,
+            };
+            if cid == 0x1654_AE6B {
+                let payload = reader.read_at(cdata, (cend - cdata) as usize)?;
+                if let Some(num) = first_video_track_number(&payload) {
+                    video_track_num = num;
+                }
+            } else if cid == 0x1F43_B675 {
+                let mut bpos = cdata;
+                while bpos < cend {
+                    let Some((bid, after_bid)) = read_ebml_id(&mut reader, bpos)? else {
+                        break;
+                    };
+                    let Some((bsize, bdata)) = read_ebml_size(&mut reader, after_bid)? else {
+                        break;
+                    };
+                    let bend = match bsize {
+                        Some(s) => (bdata + s).min(cend),
+                        None => cend,
+                    };
+                    if bid == 0xA3 || bid == 0xA1 {
+                        if let Some((Some(tnum), _)) = read_ebml_size(&mut reader, bdata)? {
+                            if tnum == video_track_num {
+                                frames += 1;
+                            }
+                        }
+                    } else if bid == 0xA0 {
+                        // BlockGroup: scan inside for Block (0xA1)
+                        let mut gpos = bdata;
+                        while gpos < bend {
+                            let Some((gid, after_gid)) = read_ebml_id(&mut reader, gpos)? else {
+                                break;
+                            };
+                            let Some((gsize, gdata)) = read_ebml_size(&mut reader, after_gid)? else {
+                                break;
+                            };
+                            let gend = match gsize {
+                                Some(s) => (gdata + s).min(bend),
+                                None => bend,
+                            };
+                            if gid == 0xA1 {
+                                if let Some((Some(tnum), _)) = read_ebml_size(&mut reader, gdata)? {
+                                    if tnum == video_track_num {
+                                        frames += 1;
+                                    }
+                                }
+                            }
+                            gpos = gend;
+                        }
+                    }
+                    bpos = bend;
+                }
+            }
+            child = cend;
+        }
+        break;
+    }
+    Ok(frames)
+}
+
+fn first_video_track_number(tracks: &[u8]) -> Option<u64> {
+    let mut pos = 0usize;
+    while let Some((id, after_id)) = ebml_id(tracks, pos) {
+        let Some((size, data_start)) = ebml_size(tracks, after_id) else {
+            break;
+        };
+        let end = size
+            .map(|s| data_start.saturating_add(s as usize).min(tracks.len()))
+            .unwrap_or(tracks.len());
+        if id == 0xAE {
+            let entry = &tracks[data_start..end];
+            let mut ep = 0usize;
+            let mut tnum = None;
+            let mut ttype = 0u64;
+            while let Some((eid, after_eid)) = ebml_id(entry, ep) {
+                let Some((esize, edata)) = ebml_size(entry, after_eid) else {
+                    break;
+                };
+                let eend = esize
+                    .map(|s| edata.saturating_add(s as usize).min(entry.len()))
+                    .unwrap_or(entry.len());
+                match eid {
+                    0xD7 => tnum = Some(ebml_uint(&entry[edata..eend])),
+                    0x83 => ttype = ebml_uint(&entry[edata..eend]),
+                    _ => {}
+                }
+                ep = eend;
+            }
+            if ttype == 1 {
+                return tnum;
+            }
+        }
+        pos = end;
+    }
+    None
 }
 
 /// Read the colour description of a Matroska file.
@@ -359,9 +527,9 @@ fn matroska_video_colour(video: &[u8]) -> Option<Colour> {
         let Some((size, data_start)) = ebml_size(video, after_id) else {
             return None;
         };
-        if id == 0x55B_524 {
+        if id == 0x55B0 || id == 0x55B_524 {
             let body = video.get(data_start..data_start + size.unwrap_or(0) as usize)?;
-            return Some(read_matroska_colour(body));
+            return Some(read_matroska_colour(body).0);
         }
         position = match size {
             Some(size) => data_start + size as usize,
@@ -371,12 +539,13 @@ fn matroska_video_colour(video: &[u8]) -> Option<Colour> {
     None
 }
 
-/// Read the numbers of a Matroska colour element.
-fn read_matroska_colour(body: &[u8]) -> Colour {
+/// Read the numbers of a Matroska colour element, returning `(Colour, bits_per_channel)`.
+fn read_matroska_colour(body: &[u8]) -> (Colour, u8) {
     let mut matrix = 2u32;
-    let mut transfer = 1u32;
-    let mut primaries = 1u32;
+    let mut transfer = 2u32;
+    let mut primaries = 2u32;
     let mut range = 0u32;
+    let mut bits = 8u8;
     let mut position = 0usize;
     while let Some((id, after_id)) = ebml_id(body, position) {
         let Some((size, data_start)) = ebml_size(body, after_id) else {
@@ -387,10 +556,11 @@ fn read_matroska_colour(body: &[u8]) -> Colour {
             .map(ebml_uint)
             .unwrap_or(0) as u32;
         match id {
-            0x55B_521 => matrix = value,
-            0x55B_523 => range = value,
-            0x55B_524 => transfer = value,
-            0x55B_525 => primaries = value,
+            0x55B1 | 0x55B_521 => matrix = value,
+            0x55B2 => bits = (value as u8).max(8),
+            0x55B9 | 0x55B_523 => range = value,
+            0x55BA | 0x55B_524 => transfer = value,
+            0x55BB | 0x55B_525 => primaries = value,
             _ => (),
         }
         position = match size {
@@ -398,12 +568,17 @@ fn read_matroska_colour(body: &[u8]) -> Colour {
             None => break,
         };
     }
-    Colour {
+    let colour = Colour {
         transfer: transfer_name(transfer),
         primaries: primaries_name(primaries),
         space: matrix_name(matrix),
-        range: Some(if range == 1 { "pc".into() } else { "tv".into() }),
-    }
+        range: match range {
+            2 => Some("pc".into()),
+            1 => Some("tv".into()),
+            _ => None,
+        },
+    };
+    (colour, bits)
 }
 
 /// The name of a transfer function.
@@ -534,6 +709,11 @@ fn read_matroska_track(
                     match vid {
                         0xB0 => width = ebml_uint(&payload[vdata..vend]) as u32,
                         0xBA => height = ebml_uint(&payload[vdata..vend]) as u32,
+                        0x55B0 | 0x55B_524 => {
+                            let (c, b) = read_matroska_colour(&payload[vdata..vend]);
+                            tracks.colour = c;
+                            tracks.bits_per_channel = b;
+                        }
                         _ => {}
                     }
                     inner = vend;
@@ -570,15 +750,28 @@ fn read_matroska_track(
             tracks.height = height;
             tracks.video = if codec.starts_with(MKV_VIDEO_H264) {
                 VIDEO_H264
+            } else if codec.starts_with(MKV_VIDEO_HEVC) {
+                VIDEO_HEVC
             } else if codec.starts_with(MKV_VIDEO_MPEG2) {
                 VIDEO_MPEG2
+            } else if codec.starts_with(MKV_VIDEO_VC1) {
+                VIDEO_VC1
             } else {
                 0
             };
         }
         2 => {
-            tracks.audio = if codec == b"A_AC3" {
+            tracks.audio_tracks += 1;
+            let ac = if codec == b"A_AC3" {
                 AUDIO_AC3
+            } else if codec == b"A_EAC3" {
+                AUDIO_EAC3
+            } else if codec == b"A_DTS" || codec.starts_with(b"A_DTS/") {
+                AUDIO_DTS
+            } else if codec == b"A_TRUEHD" {
+                AUDIO_TRUEHD
+            } else if codec.starts_with(b"A_PCM/") {
+                AUDIO_PCM
             } else if codec == b"A_AAC"
                 || codec == b"A_AAC/MPEG4/LC"
                 || codec == b"A_AAC/MPEG2/LC"
@@ -589,12 +782,18 @@ fn read_matroska_track(
             } else {
                 0
             };
+            if tracks.audio == 0 && ac != 0 {
+                tracks.audio = ac;
+            }
             if tracks.sample_rate == 0 {
                 tracks.sample_rate = sample_rate;
             }
             if tracks.channels == 0 {
                 tracks.channels = channels;
             }
+        }
+        17 => {
+            tracks.subtitles += 1;
         }
         _ => {}
     }

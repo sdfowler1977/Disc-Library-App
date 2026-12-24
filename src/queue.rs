@@ -908,7 +908,13 @@ impl Job {
         unreachable!()
     }
     fn deliver_once(&mut self, tx:&Sender<Job>,cfg:&Config,src:&Path,msg:&str)->R<()>{
-        let end = preflight(cfg,&self.name)?;
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.eq_ignore_ascii_case("mkv") || e.eq_ignore_ascii_case("mp4"))
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_else(|| "mp4".to_owned());
+        let end = preflight_with_ext(cfg, &self.name, &ext)?;
         let part = end.with_file_name(format!(".disc-{}.part", id()));
         let mut last = Instant::now();
         self.event(tx, "Saving", 0.0, "Copying to the movie folder");
@@ -1320,6 +1326,9 @@ pub fn clear_finished_jobs(jobs: &mut Vec<Job>, dest: &Path) -> R<usize> {
     Ok(count)
 }
 fn preflight(c: &Config, name: &str) -> R<PathBuf> {
+    preflight_with_ext(c, name, "mp4")
+}
+fn preflight_with_ext(c: &Config, name: &str, ext: &str) -> R<PathBuf> {
     let root = Path::new(&c.dest);
     if !root.is_dir() {
         return Err("Movie folder unavailable. Reconnect or change it in Settings.".into());
@@ -1340,7 +1349,7 @@ fn preflight(c: &Config, name: &str) -> R<PathBuf> {
             return Err("Existing title preserved. Review before saving another copy.".into());
         }
     }
-    Ok(root.join(format!("{name}.mp4")))
+    Ok(root.join(format!("{name}.{ext}")))
 }
 fn transfer(src: &Path, dst: &Path, f: impl FnMut(f32) -> R<()>) -> R<()> {
     let a = File::open(src).msg()?;

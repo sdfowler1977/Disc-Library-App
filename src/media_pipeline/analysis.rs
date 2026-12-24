@@ -443,6 +443,12 @@ pub fn count_decoded_frames_with_progress(
 /// The count comes from the table of the picture track, so it is cheap and
 /// it works for every codec.
 pub fn count_pictures(path: &Path) -> R<u64> {
+    if matches!(
+        super::source::detect(path),
+        Ok(super::source::SourceKind::Matroska)
+    ) {
+        return super::containers::count_matroska_video_frames(path);
+    }
     let tracks = mp4::read_tracks(path)?;
     let video = tracks
         .iter()

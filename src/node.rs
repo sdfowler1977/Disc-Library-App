@@ -1,5 +1,7 @@
 #[allow(dead_code)] mod disc_optical;
 #[allow(dead_code)] mod overrides;
+#[allow(dead_code)] mod aacs;
+#[allow(dead_code)] mod pgs_subtitles;
 #[allow(dead_code)] mod disc;
 #[allow(dead_code)] mod bdmv_reader;
 #[allow(dead_code)] mod restoration;

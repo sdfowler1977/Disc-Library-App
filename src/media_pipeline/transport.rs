@@ -5,9 +5,16 @@ use std::collections::BTreeMap;
 pub enum Codec {
     Video,
     H264,
+    Hevc,
+    Vc1,
     Ac3,
+    Eac3,
+    Dts,
+    TrueHd,
+    Lpcm,
     Aac,
     MpegAudio,
+    Pgs,
 }
 pub struct Track {
     pub pid: u16,
@@ -90,10 +97,26 @@ fn pes_payload(bytes: &[u8]) -> Result<&[u8], String> {
 }
 
 pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
+    demux_inner(bytes, false)
+}
+
+/// Demuxes a bounded prefix of a transport stream (tolerating a truncated final
+/// PES packet or tracks that have not yet emitted a sample in the prefix window).
+pub fn demux_prefix(bytes: &[u8]) -> Result<Vec<Track>, String> {
+    demux_inner(bytes, true)
+}
+
+fn demux_inner(bytes: &[u8], prefix_only: bool) -> Result<Vec<Track>, String> {
     let (size, prefix) = packet_layout(bytes).ok_or("Invalid MPEG transport packet sync")?;
-    if bytes.len() % size != 0 {
-        return Err("Incomplete transport packet".into());
-    }
+    let aligned_len = if prefix_only {
+        (bytes.len() / size) * size
+    } else {
+        if bytes.len() % size != 0 {
+            return Err("Incomplete transport packet".into());
+        }
+        bytes.len()
+    };
+    let bytes = &bytes[..aligned_len];
     let mut pmt_pid = None;
     let mut tracks = BTreeMap::<u16, Track>::new();
     let mut continuity = BTreeMap::<u16, u8>::new();
@@ -170,9 +193,16 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
                     let mut codec = match kind {
                         1 | 2 => Some(Codec::Video),
                         0x1b => Some(Codec::H264),
+                        0x24 => Some(Codec::Hevc),
+                        0xea => Some(Codec::Vc1),
                         3 | 4 => Some(Codec::MpegAudio),
+                        0x80 => Some(Codec::Lpcm),
                         0x81 => Some(Codec::Ac3),
-                        0x0f => Some(Codec::Aac),
+                        0x82 | 0x85 | 0x86 => Some(Codec::Dts),
+                        0x83 => Some(Codec::TrueHd),
+                        0x84 | 0x87 => Some(Codec::Eac3),
+                        0x0f | 0x11 => Some(Codec::Aac),
+                        0x90 => Some(Codec::Pgs),
                         _ => None,
                     };
                     let mut language = *b"und";
@@ -197,10 +227,6 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
                             language,
                             bytes: Vec::new(),
                         });
-                    } else if matches!(kind, 0x11 | 0x80 | 0x82..=0x87) {
-                        return Err(format!(
-                            "Unsupported transport audio stream type {kind:#x} on PID {stream_pid}"
-                        ));
                     }
                     pos = end;
                 }
@@ -218,11 +244,19 @@ pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
     }
     for (pid, previous) in pending {
         if let Some(track) = tracks.get_mut(&pid) {
-            track.bytes.extend_from_slice(pes_payload(&previous)?);
+            if prefix_only {
+                if let Ok(p) = pes_payload(&previous) {
+                    track.bytes.extend_from_slice(p);
+                }
+            } else {
+                track.bytes.extend_from_slice(pes_payload(&previous)?);
+            }
         }
     }
-    if let Some(missing) = tracks.values().find(|track| track.bytes.is_empty()) {
-        return Err(format!("No payload for transport stream {}", missing.pid));
+    if !prefix_only {
+        if let Some(missing) = tracks.values().find(|track| track.bytes.is_empty() && track.codec != Codec::Pgs) {
+            return Err(format!("No payload for transport stream {}", missing.pid));
+        }
     }
     let result: Vec<_> = tracks.into_values().collect();
     if result.is_empty() {

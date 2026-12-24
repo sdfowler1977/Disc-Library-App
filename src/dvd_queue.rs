@@ -165,6 +165,14 @@ fn eject_checks_original_volume_and_waits_for_removal(){
     assert_eq!(eject_original(&d,||vec![d.clone()],|_|Ok(()),||{}),"eject_failed");
     assert_eq!(eject_original(&d,||vec![d.clone()],|_|Err("busy".into()),||{}),"eject_failed");
 }
+pub(crate) fn auto_damage_recovery_enabled() -> bool {
+    fs::read_to_string(home().join("studio.json"))
+        .ok()
+        .and_then(|raw| crate::settings_registry::SettingsRegistry::from_json(&raw).ok())
+        .and_then(|r| r.get_bool("disc.auto_damage_recovery").ok())
+        .unwrap_or(true)
+}
+
 fn retry_read(error: &str) -> bool {
     [
         "DVD read failed",
@@ -342,7 +350,18 @@ impl Job {
                         && selection["range_start"].is_null()
                         && file_count(&job.join("feature.mpg")) >= 50_000_000
                     {
+                        if !auto_damage_recovery_enabled() {
+                            return Err(format!(
+                                "Physical damage detected on this DVD ({e}). Automatic damage repair is off in Settings — clean the disc or turn on 'Auto-repair damaged DVDs' to recover readable chapters."
+                            ));
+                        }
                         crate::reliability::step(self, "scratch_direct_recovery", &e);
+                        self.event(
+                            tx,
+                            "Recovering",
+                            0.,
+                            "Damage detected on DVD · Repairing & recovering readable chapters (takes extra time; do not rush)",
+                        );
                         break self.queen_recovery(tx, &drive, &selection, &job, &e)?;
                     }
                     crate::reliability::step(self,"read_retry",&e);
@@ -358,6 +377,17 @@ impl Job {
                     if idx["identity"]!=drive.key{return Err(e)}
                     save(&job.join("read-failure.txt"),&e)?;
                     if !idx["range_start"].is_null(){return Err(e)}
+                    if !auto_damage_recovery_enabled() {
+                        return Err(format!(
+                            "Physical damage detected on this DVD ({e}). Automatic damage repair is off in Settings — clean the disc or turn on 'Auto-repair damaged DVDs' to recover readable chapters."
+                        ));
+                    }
+                    self.event(
+                        tx,
+                        "Recovering",
+                        0.,
+                        "Damage detected on DVD · Repairing & recovering readable chapters (takes extra time; do not rush)",
+                    );
                     break self.queen_recovery(tx,&drive,&idx,&job,&e)?;
                 }
                 Err(e) => return Err(e),
