@@ -737,6 +737,10 @@ fn run(
     let start = Instant::now();
     let mut count = 0u64;
     let mut audio = AudioSource::open(!audio_dsp.mic_1_disabled);
+    if let Some(note) = audio.backend_note() {
+        backend.push_str("; ");
+        backend.push_str(&note);
+    }
     let mut prev_canvas: Option<Frame> = None;
     let mut idle_since_ms: Option<u64> = None;
     let mut last_window_probe_ms: Option<u64> = None;
@@ -2043,12 +2047,17 @@ impl PacketSink for AdGateSink {
 }
 
 /// The sound the studio records: the system desktop loopback (Track 1) AND live
-/// microphone input (Track 2) where the platform offers them.
+/// microphone input (Track 2) where the platform offers them (Windows WASAPI or
+/// Linux PipeWire / PulseAudio / ALSA).
 struct AudioSource {
     #[cfg(windows)]
     loopback: Option<disc_os_ffi::capture_win::WasapiLoopback>,
     #[cfg(windows)]
     mic: Option<disc_os_ffi::capture_win::WasapiMicCapture>,
+    #[cfg(target_os = "linux")]
+    loopback: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
+    #[cfg(target_os = "linux")]
+    mic: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
 }
 
 impl AudioSource {
@@ -2064,42 +2073,96 @@ impl AudioSource {
                 },
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                loopback: disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback(),
+                mic: if enable_mic {
+                    disc_os_ffi::audio_linux::LinuxAudioCapture::open_microphone()
+                } else {
+                    None
+                },
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = enable_mic;
             Self {}
         }
     }
 
-    /// Whatever desktop loopback and microphone audio were captured since the last read.
-    fn read_inputs(&mut self) -> (Option<AudioChunk>, Option<AudioChunk>) {
+    /// Describe which live OS audio capture channels opened (e.g. WASAPI or PipeWire/ALSA).
+    fn backend_note(&self) -> Option<String> {
         #[cfg(windows)]
         {
-            let read_chunk = |bytes: Vec<u8>| -> Option<AudioChunk> {
-                if bytes.is_empty() {
-                    return None;
-                }
-                let samples = bytes
-                    .chunks_exact(2)
-                    .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                Some(AudioChunk {
-                    sample_rate: 48_000,
-                    channels: 2,
-                    samples,
-                })
-            };
+            match (self.loopback.is_some(), self.mic.is_some()) {
+                (true, true) => Some("WASAPI Desktop + Mic".into()),
+                (true, false) => Some("WASAPI Desktop".into()),
+                (false, true) => Some("WASAPI Mic".into()),
+                (false, false) => None,
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match (self.loopback.as_ref(), self.mic.as_ref()) {
+                (Some(l), Some(m)) => Some(format!(
+                    "{} Desktop + {} Mic",
+                    l.backend().label(),
+                    m.backend().label()
+                )),
+                (Some(l), None) => Some(format!("{} Desktop", l.backend().label())),
+                (None, Some(m)) => Some(format!("{} Mic", m.backend().label())),
+                (None, None) => None,
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            None
+        }
+    }
+
+    /// Whatever desktop loopback and microphone audio were captured since the last read.
+    fn read_inputs(&mut self) -> (Option<AudioChunk>, Option<AudioChunk>) {
+        #[cfg(any(windows, target_os = "linux"))]
+        let decode_chunk = |bytes: Vec<u8>| -> Option<AudioChunk> {
+            if bytes.is_empty() {
+                return None;
+            }
+            let samples = bytes
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            Some(AudioChunk {
+                sample_rate: 48_000,
+                channels: 2,
+                samples,
+            })
+        };
+        #[cfg(windows)]
+        {
             let loop_chunk = self
                 .loopback
                 .as_ref()
-                .and_then(|l| read_chunk(l.read_stereo_48k_pcm(crate::capture::resample_stereo_i16)));
+                .and_then(|l| decode_chunk(l.read_stereo_48k_pcm(crate::capture::resample_stereo_i16)));
             let mic_chunk = self
                 .mic
                 .as_ref()
-                .and_then(|m| read_chunk(m.read_stereo_48k_pcm(crate::capture::resample_stereo_i16)));
+                .and_then(|m| decode_chunk(m.read_stereo_48k_pcm(crate::capture::resample_stereo_i16)));
             (loop_chunk, mic_chunk)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let loop_chunk = self
+                .loopback
+                .as_ref()
+                .and_then(|l| decode_chunk(l.read_stereo_48k_pcm()));
+            let mic_chunk = self
+                .mic
+                .as_ref()
+                .and_then(|m| decode_chunk(m.read_stereo_48k_pcm()));
+            (loop_chunk, mic_chunk)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             (None, None)
         }

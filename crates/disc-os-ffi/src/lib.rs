@@ -17,6 +17,7 @@ pub mod platform_win;
 #[cfg(target_os = "linux")]
 pub mod platform_linux;
 
+pub mod audio_linux;
 #[cfg(windows)]
 pub mod media_mf;
 #[cfg(target_os = "linux")]
