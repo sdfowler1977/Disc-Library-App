@@ -785,6 +785,16 @@ fn run(
         }
     }
     let vcam_loopback_dev = detect_linux_v4l2_loopback();
+    #[cfg(windows)]
+    let mut win_vcam = if vcam_enabled {
+        disc_os_ffi::vcam_win::WindowsVirtualCamera::open(
+            session.encoder_config().width,
+            session.encoder_config().height,
+        )
+        .ok()
+    } else {
+        None
+    };
 
     let fps = settings.studio.fps;
     let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
@@ -917,6 +927,16 @@ fn run(
                     .open(dev_path)
                     .and_then(|mut f| std::io::Write::write_all(&mut f, &frame.canvas.bgra));
             }
+            #[cfg(windows)]
+            if let Some(ref mut wvc) = win_vcam {
+                let _ = wvc.publish_bgra(
+                    frame.canvas.width,
+                    frame.canvas.height,
+                    settings.studio.fps.max(1),
+                    pts,
+                    &frame.canvas.bgra,
+                );
+            }
         }
         let analysis = analyze_frame(&frame.canvas, prev_canvas.as_ref(), chunk.as_ref());
         // Audials-grade debounced commercial ad auto-skip & chapter boundary detection.
@@ -995,10 +1015,20 @@ fn run(
                 ctrl.ads_skipped_frames = ads_skipped_frames;
                 if vcam_enabled {
                     ctrl.virtual_camera_frames += 1;
-                    ctrl.virtual_camera_status = match &vcam_loopback_dev {
-                        Some(dev) => format!("Streaming to OS V4L2 loopback {}", dev.display()),
-                        None => "Internal virtual camera ring active (no OS v4l2loopback kernel device present)".into(),
-                    };
+                    #[cfg(windows)]
+                    {
+                        ctrl.virtual_camera_status = match &win_vcam {
+                            Some(wvc) => wvc.status_label(),
+                            None => "Internal virtual camera ring active (Windows Virtual Camera IPC unavailable)".into(),
+                        };
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        ctrl.virtual_camera_status = match &vcam_loopback_dev {
+                            Some(dev) => format!("Streaming to OS V4L2 loopback {}", dev.display()),
+                            None => "Internal virtual camera ring active (no OS v4l2loopback kernel device present)".into(),
+                        };
+                    }
                 }
                 if !os_window_title.is_empty() || !os_window_process.is_empty() {
                     ctrl.window_title = os_window_title.clone();

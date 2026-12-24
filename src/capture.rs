@@ -1149,15 +1149,49 @@ pub fn start_capture_with_framing_and_container(
     let inner = thread::spawn(move || -> R<ffi::CaptureSummary> {
         let _mf = ffi::MfSession::start()?;
 
-        // Use DXGI Desktop Duplication for uncropped single-monitor capture;
-        // use region capture when a manual/AI crop or multi-monitor span is active;
-        // use PrintWindow when capturing a single uncropped window.
-        let mut dxgi = match dxgi_display_index {
-            Some(0) => ffi::DxgiDuplicator::open().ok(),
-            Some(idx) => ffi::DxgiDuplicator::open_at(idx).ok(),
-            None => None,
+        // Create Media Foundation MP4 SinkWriter early so a zero-copy WGC + D3D11
+        // GPU VideoProcessor pipeline can bind IMFDXGIDeviceManager BEFORE open_url.
+        let mut sink = ffi::Mp4SinkWriter::create()?;
+        sink.enable_hardware_transforms()?;
+
+        // Prefer true zero-copy WGC -> GPU ID3D11VideoProcessor (BGRA->NV12/P010)
+        // -> Hardware Media Foundation MFT whenever no CPU crop or live VSR is active.
+        let mf_pix = match video.pixel_format {
+            disc_os_ffi::encode_settings::EncodePixelFormat::P010 => {
+                disc_os_ffi::media_mf::PixelFormat::P010
+            }
+            disc_os_ffi::encode_settings::EncodePixelFormat::Nv12 => {
+                disc_os_ffi::media_mf::PixelFormat::Nv12
+            }
         };
-        let backend = if custom_grab.is_some() {
+        let mut wgc_zerocopy = if custom_grab.is_none() && !use_live_vsr {
+            ffi::WgcZeroCopyPipeline::open_for_sink_writer(
+                hwnd,
+                &mut sink,
+                w as u32,
+                h as u32,
+                fps,
+                mf_pix,
+            )
+            .ok()
+        } else {
+            None
+        };
+
+        // Fallback to DXGI Desktop Duplication / Region Capture / PrintWindow when
+        // WGC zero-copy isn't active.
+        let mut dxgi = if wgc_zerocopy.is_none() {
+            match dxgi_display_index {
+                Some(0) => ffi::DxgiDuplicator::open().ok(),
+                Some(idx) => ffi::DxgiDuplicator::open_at(idx).ok(),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let backend = if wgc_zerocopy.is_some() {
+            "WGC Zero-Copy D3D11 GPU VideoProcessor -> Hardware Media Foundation"
+        } else if custom_grab.is_some() {
             "Win32 Region Capture (DPI/Crop Framed) + WASAPI Loopback + Media Foundation H.264/AAC"
         } else if dxgi.is_some() {
             "DXGI Desktop Duplication (D3D11) + WASAPI Loopback + Media Foundation H.264/AAC"
@@ -1169,9 +1203,6 @@ pub fn start_capture_with_framing_and_container(
 
         let wasapi = ffi::WasapiLoopback::open();
 
-        // Create Media Foundation MP4 SinkWriter
-        let mut sink = ffi::Mp4SinkWriter::create()?;
-        sink.enable_hardware_transforms()?;
         sink.open_url(&out_c)?;
 
         sink.configure_video(&video)?;
@@ -1206,65 +1237,7 @@ pub fn start_capture_with_framing_and_container(
 
         while !stop_c.load(Ordering::Relaxed) {
             let tick = Instant::now();
-            let grab_dst = if live_vsr.is_some() { &mut raw_bgra } else { &mut bgra };
-            let (tw, th) = if live_vsr.is_some() { (grab_w, grab_h) } else { (w, h) };
-
-            if let Some(grab) = custom_grab {
-                let (gw, gh, raw) = cd::capture_region_bgra(grab)?;
-                let copy_w = tw.min(gw);
-                let copy_h = th.min(gh);
-                for row in 0..copy_h {
-                    let src_start = row * gw * 4;
-                    let dst_start = row * tw * 4;
-                    grab_dst[dst_start..dst_start + copy_w * 4]
-                        .copy_from_slice(&raw[src_start..src_start + copy_w * 4]);
-                }
-            } else if let Some(ref mut d) = dxgi {
-                match d.acquire_bgra(timeout_ms, tw, th, grab_dst) {
-                    Ok(true) => {
-                        have_frame = true;
-                    }
-                    Ok(false) => {
-                        if !have_frame {
-                            let _ = ffi::capture_window_bgra(hwnd, tw as i32, th as i32, grab_dst);
-                            have_frame = true;
-                        }
-                    }
-                    Err(e) if e == "DXGI_ACCESS_LOST" => {
-                        dxgi = match dxgi_display_index {
-                            Some(0) => ffi::DxgiDuplicator::open().ok(),
-                            Some(idx) => ffi::DxgiDuplicator::open_at(idx).ok(),
-                            None => None,
-                        };
-                    }
-                    Err(_) => {}
-                }
-            } else {
-                ffi::capture_window_bgra(hwnd, tw as i32, th as i32, grab_dst)?;
-            }
-
-            if let Some(ref mut vsr) = live_vsr {
-                let pts_ms = start_time.elapsed().as_millis() as u64;
-                let frame = crate::screen_capture::frame::Frame::from_bgra(
-                    grab_w as u32,
-                    grab_h as u32,
-                    pts_ms,
-                    raw_bgra.clone(),
-                )?;
-                let up = vsr.upscale_frame(&frame, upscale_target)?;
-                if up.width as usize == w && up.height as usize == h {
-                    bgra = up.bgra;
-                } else {
-                    let fitted = crate::screen_capture::basic::fit_to_encoder(&up, w as u32, h as u32)?;
-                    bgra = fitted.bgra;
-                }
-            }
-
-            // A constant frame rate recording stamps each picture from its
-            // index and the frame rate, so the timeline is deterministic and
-            // a reader can reconstruct the whole recording from the frame
-            // rate alone; a variable frame rate recording stamps each picture
-            // from the wall clock instead.
+            // Compute timestamps before attempting zero-copy GPU write.
             let now_hns = qpc_delta_to_hns(ffi::qpc_now() - qpc_start, freq);
             let (v_ts, v_dur) = if cfr {
                 (
@@ -1281,8 +1254,79 @@ pub fn start_capture_with_framing_and_container(
                 (ts, frame_dur_hns)
             };
 
-            bgra_to_nv12(&bgra, w, h, &mut nv12);
-            sink.write_video(&nv12, v_ts, v_dur)?;
+            let mut wrote_gpu = false;
+            if let Some(ref mut zc) = wgc_zerocopy {
+                match zc.write_next_to_sink_writer(&sink, v_ts, v_dur) {
+                    Ok(true) => {
+                        wrote_gpu = true;
+                        have_frame = true;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        // Seamless fallback to CPU/GDI path if WGC device resets mid-session.
+                        wgc_zerocopy = None;
+                    }
+                }
+            }
+
+            if !wrote_gpu {
+                let grab_dst = if live_vsr.is_some() { &mut raw_bgra } else { &mut bgra };
+                let (tw, th) = if live_vsr.is_some() { (grab_w, grab_h) } else { (w, h) };
+
+                if let Some(grab) = custom_grab {
+                    let (gw, gh, raw) = cd::capture_region_bgra(grab)?;
+                    let copy_w = tw.min(gw);
+                    let copy_h = th.min(gh);
+                    for row in 0..copy_h {
+                        let src_start = row * gw * 4;
+                        let dst_start = row * tw * 4;
+                        grab_dst[dst_start..dst_start + copy_w * 4]
+                            .copy_from_slice(&raw[src_start..src_start + copy_w * 4]);
+                    }
+                } else if let Some(ref mut d) = dxgi {
+                    match d.acquire_bgra(timeout_ms, tw, th, grab_dst) {
+                        Ok(true) => {
+                            have_frame = true;
+                        }
+                        Ok(false) => {
+                            if !have_frame {
+                                let _ = ffi::capture_window_bgra(hwnd, tw as i32, th as i32, grab_dst);
+                                have_frame = true;
+                            }
+                        }
+                        Err(e) if e == "DXGI_ACCESS_LOST" => {
+                            dxgi = match dxgi_display_index {
+                                Some(0) => ffi::DxgiDuplicator::open().ok(),
+                                Some(idx) => ffi::DxgiDuplicator::open_at(idx).ok(),
+                                None => None,
+                            };
+                        }
+                        Err(_) => {}
+                    }
+                } else {
+                    ffi::capture_window_bgra(hwnd, tw as i32, th as i32, grab_dst)?;
+                }
+
+                if let Some(ref mut vsr) = live_vsr {
+                    let pts_ms = start_time.elapsed().as_millis() as u64;
+                    let frame = crate::screen_capture::frame::Frame::from_bgra(
+                        grab_w as u32,
+                        grab_h as u32,
+                        pts_ms,
+                        raw_bgra.clone(),
+                    )?;
+                    let up = vsr.upscale_frame(&frame, upscale_target)?;
+                    if up.width as usize == w && up.height as usize == h {
+                        bgra = up.bgra;
+                    } else {
+                        let fitted = crate::screen_capture::basic::fit_to_encoder(&up, w as u32, h as u32)?;
+                        bgra = fitted.bgra;
+                    }
+                }
+
+                bgra_to_nv12(&bgra, w, h, &mut nv12);
+                sink.write_video(&nv12, v_ts, v_dur)?;
+            }
 
             // Drain WASAPI loopback audio (resampled to 48 kHz stereo i16) and keep locked to QPC wall-clock
             let mut pcm = if let Some(ref wa) = wasapi {
