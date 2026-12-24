@@ -101,6 +101,60 @@ pub fn light_to_pq(light: f64) -> f64 {
     ((PQ_C1 + PQ_C2 * value) / (1.0 + PQ_C3 * value)).powf(PQ_M2)
 }
 
+const HLG_A: f64 = 0.17883277;
+const HLG_B: f64 = 0.28466892;
+const HLG_C: f64 = 0.55991073;
+const HLG_NOMINAL_PEAK: f64 = 1_000.0;
+
+fn hlg_system_gamma(hdr_peak: f64) -> f64 {
+    if hdr_peak <= 0.0 {
+        1.0
+    } else if hdr_peak >= HLG_NOMINAL_PEAK {
+        1.2 + 0.42 * (hdr_peak / HLG_NOMINAL_PEAK).log10()
+    } else {
+        (1.0 + 0.2 * (hdr_peak / HLG_NOMINAL_PEAK).log10()).max(0.5)
+    }
+}
+
+/// The hybrid logarithmic signal that carries the given display light on a
+/// display of `hdr_peak` candelas per square metre.
+pub fn light_to_hlg(light: f64, hdr_peak: f64) -> f64 {
+    if hdr_peak <= 0.0 || light <= 0.0 {
+        return 0.0;
+    }
+    let gamma = hlg_system_gamma(hdr_peak);
+    let scene = (light / hdr_peak).clamp(0.0, 1.0).powf(1.0 / gamma);
+    if scene <= 1.0 / 12.0 {
+        (3.0 * scene).sqrt()
+    } else {
+        HLG_A * (12.0 * scene - HLG_B).ln() + HLG_C
+    }
+}
+
+/// The display light a hybrid logarithmic signal carries on a display of
+/// `hdr_peak` candelas per square metre.
+pub fn hlg_to_light(signal: f64, hdr_peak: f64) -> f64 {
+    if hdr_peak <= 0.0 || signal <= 0.0 {
+        return 0.0;
+    }
+    let s = signal.clamp(0.0, 1.0);
+    let scene = if s <= 0.5 {
+        (s * s) / 3.0
+    } else {
+        ((((s - HLG_C) / HLG_A).exp() + HLG_B) / 12.0).clamp(0.0, 1.0)
+    };
+    hdr_peak * scene.powf(hlg_system_gamma(hdr_peak))
+}
+
+/// Target transfer curve for high dynamic range gain-map expansion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GainMapTransfer {
+    /// Absolute perceptual quantiser curve (SMPTE ST 2084).
+    PerceptualQuantiser,
+    /// Scene-relative hybrid logarithmic curve (ARIB STD-B67).
+    HybridLogarithmic,
+}
+
 // ---------------------------------------------------------------------------
 // Inverse tone mapping
 // ---------------------------------------------------------------------------
@@ -499,6 +553,57 @@ impl GainMap {
         GainMap::new(width, height, gains)
     }
 
+    /// The scene-referred gain map of a picture's luma plane, combining
+    /// diffuse reference-white placement with smooth highlight expansion up to
+    /// `hdr_peak` so midtones and highlights both scale monotonically with
+    /// intensity while black remains anchored at neutral unity gain.
+    pub fn from_scene_luma(
+        luma: &[f32],
+        width: usize,
+        height: usize,
+        sdr_peak: f64,
+        hdr_peak: f64,
+    ) -> R<GainMap> {
+        let expected = width
+            .checked_mul(height)
+            .ok_or_else(|| "the gain map does not fit the stated dimensions".to_string())?;
+        if luma.len() != expected {
+            return Err("the luma plane does not hold the stated number of pixels".to_string());
+        }
+        if !sdr_peak.is_finite() || sdr_peak <= 0.0 {
+            return Err("the standard dynamic range needs a peak light".to_string());
+        }
+        if !hdr_peak.is_finite() || hdr_peak <= sdr_peak {
+            return Err("the high dynamic range peak must stand above the standard peak".to_string());
+        }
+        let peak_ratio = hdr_peak / sdr_peak;
+        let diffuse_ratio = peak_ratio.sqrt().min(2.03).min(peak_ratio);
+        let knee = INVERSE_TONE_MAP_KNEE;
+        let mut gains = Vec::with_capacity(expected);
+        for sample in luma {
+            if !sample.is_finite() {
+                return Err("the luma plane carries a value that is not a number".to_string());
+            }
+            let light = sdr_to_light(*sample as f64) * sdr_peak;
+            if light <= 0.0 {
+                gains.push(1.0);
+                continue;
+            }
+            let u = (light / sdr_peak).clamp(0.0, 1.0);
+            let diffuse_gain = 1.0 + (diffuse_ratio - 1.0) * u.powf(0.35);
+            let base_expanded = light * diffuse_gain;
+            let expanded = if u <= knee {
+                base_expanded
+            } else {
+                let t = ((u - knee) / (1.0 - knee)).min(1.0);
+                let rise = (hdr_peak - sdr_peak * diffuse_ratio).max(0.0);
+                base_expanded + rise * t * t
+            };
+            gains.push((expanded / light).max(1.0) as f32);
+        }
+        GainMap::new(width, height, gains)
+    }
+
     /// The width of the map in pixels.
     pub fn width(&self) -> usize {
         self.width
@@ -727,6 +832,32 @@ pub fn expand_picture_with_gain_map(
     sdr_peak: f64,
     hdr_peak: f64,
 ) -> R<Vec<f32>> {
+    expand_picture_with_gain_map_transfer(
+        samples,
+        width,
+        height,
+        gain_map,
+        intensity,
+        sdr_peak,
+        hdr_peak,
+        GainMapTransfer::PerceptualQuantiser,
+    )
+}
+
+/// Expand a standard dynamic range RGB picture into wide-gamut high dynamic
+/// range using `gain_map` at `intensity` (`0.0..=1.0`) and encoding with
+/// `transfer` (PQ or HLG).
+#[allow(clippy::too_many_arguments)]
+pub fn expand_picture_with_gain_map_transfer(
+    samples: &[f32],
+    width: usize,
+    height: usize,
+    gain_map: &GainMap,
+    intensity: f64,
+    sdr_peak: f64,
+    hdr_peak: f64,
+    transfer: GainMapTransfer,
+) -> R<Vec<f32>> {
     if width == 0 || height == 0 {
         return Err("the picture needs positive dimensions".to_string());
     }
@@ -769,8 +900,12 @@ pub fn expand_picture_with_gain_map(
         let rolled = roll_off(light, knee, hdr_peak);
         let scale = if luma > 0.0 { rolled / luma } else { 0.0 };
         for channel in 0..3 {
-            let value = light_to_pq(applied[channel] * scale);
-            out.push(value as f32);
+            let chan_light = (applied[channel] * scale).max(0.0);
+            let value = match transfer {
+                GainMapTransfer::PerceptualQuantiser => light_to_pq(chan_light),
+                GainMapTransfer::HybridLogarithmic => light_to_hlg(chan_light, hdr_peak),
+            };
+            out.push(value.clamp(0.0, 1.0) as f32);
         }
     }
     Ok(out)

@@ -5460,9 +5460,6 @@ impl App for Desktop {
                         }
                     }
                 }
-                if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
-                    crate::engine_cli::operation_defaults(key, &raw_val)?;
-                }
                 reg.set_user(key, parsed).map_err(|e| e.to_string())?;
                 }
                 let (applied, _) = reg.get_with_origin(key).map_err(|e| e.to_string())?;

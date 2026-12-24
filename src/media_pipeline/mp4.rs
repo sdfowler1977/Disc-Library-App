@@ -172,6 +172,10 @@ pub struct Mp4Writer {
     fps: u32,
     picture_rate: Option<(u32, u32)>,
     avcc_record: Vec<u8>,
+    hevc_record: Option<Vec<u8>>,
+    nclx_colour: Option<(u16, u16, u16, bool)>,
+    hdr_boxes: Option<(Vec<u8>, Vec<u8>)>,
+    quicktime_mov: bool,
     video: VideoState,
     audio: Vec<AudioState>,
     subtitles: Vec<SubtitleState>,
@@ -211,6 +215,10 @@ impl Mp4Writer {
             fps: fps.max(1),
             picture_rate: None,
             avcc_record: Vec::new(),
+            hevc_record: None,
+            nclx_colour: None,
+            hdr_boxes: None,
+            quicktime_mov: false,
             video: VideoState {
                 delay_ms: 0,
                 sizes: Vec::new(),
@@ -228,6 +236,32 @@ impl Mp4Writer {
     /// Supply the `avcC` decoder configuration record for the H.264 track.
     pub fn set_video_config(&mut self, avcc_record: Vec<u8>) {
         self.avcc_record = avcc_record;
+    }
+
+    /// Supply an `hvcC` decoder configuration record to write an `hvc1` HEVC track.
+    pub fn set_hevc_config(&mut self, hvcc_record: Vec<u8>) {
+        self.hevc_record = Some(hvcc_record);
+    }
+
+    /// Attach ISO/IEC 14496-12 `colr` (`nclx`) colour parameters to the video sample entry.
+    pub fn set_nclx_colour(
+        &mut self,
+        primaries: u16,
+        transfer: u16,
+        matrix: u16,
+        full_range: bool,
+    ) {
+        self.nclx_colour = Some((primaries, transfer, matrix, full_range));
+    }
+
+    /// Attach ISO/IEC 14496-12 `mdcv` and `clli` boxes to the video sample entry.
+    pub fn set_hdr_boxes(&mut self, mdcv_payload: Vec<u8>, clli_payload: Vec<u8>) {
+        self.hdr_boxes = Some((mdcv_payload, clli_payload));
+    }
+
+    /// Emit QuickTime `qt  ` `ftyp` branding when writing a `.mov` container.
+    pub fn set_quicktime_mov(&mut self, mov: bool) {
+        self.quicktime_mov = mov;
     }
 
     /// Preserve a rational source picture rate in the MP4 media clock.
@@ -323,6 +357,21 @@ impl Mp4Writer {
         }
         self.video.sizes.push(sample.len() as u32);
         self.video.composition_offsets.push(composition_offset_frames);
+        Ok(())
+    }
+
+    pub fn write_hevc_sample(&mut self, sample: &[u8], keyframe: bool) -> R<()> {
+        verify_clean_metadata(sample)?;
+        self.video_file
+            .as_mut()
+            .ok_or_else(|| "The writer is already closed".to_string())?
+            .write_all(sample)
+            .map_err(|e| format!("Cannot write the video sample: {e}"))?;
+        if keyframe {
+            self.video.keyframes.push(self.video.sizes.len() as u32 + 1);
+        }
+        self.video.sizes.push(sample.len() as u32);
+        self.video.composition_offsets.push(0);
         Ok(())
     }
 
@@ -533,7 +582,24 @@ impl Mp4Writer {
             }
         }
 
-        let ftyp = build_ftyp();
+        let ftyp = if self.quicktime_mov {
+            let mut body = Vec::with_capacity(12);
+            body.extend_from_slice(b"qt  ");
+            body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+            body.extend_from_slice(b"qt  ");
+            box_wrap(b"ftyp", &body)
+        } else if self.hevc_record.is_some() {
+            let mut body = Vec::with_capacity(24);
+            body.extend_from_slice(b"isom");
+            body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+            body.extend_from_slice(b"isom");
+            body.extend_from_slice(b"iso2");
+            body.extend_from_slice(b"hvc1");
+            body.extend_from_slice(b"mp41");
+            box_wrap(b"ftyp", &body)
+        } else {
+            build_ftyp()
+        };
         let order = self.ordered_audio();
 
         // Relative layout inside the mdat payload: video first, then each audio
@@ -816,26 +882,43 @@ impl Mp4Writer {
         let vmhd = full_box(b"vmhd", 0, 1, &[0u8; 8]);
         let dinf = write_dinf();
 
-        let avcc = box_wrap(b"avcC", &self.avcc_record);
-        let mut avc1_body = Vec::with_capacity(78 + avcc.len());
-        avc1_body.extend_from_slice(&[0u8; 6]);
-        avc1_body.extend_from_slice(&1u16.to_be_bytes());
-        avc1_body.extend_from_slice(&[0u8; 16]);
-        avc1_body.extend_from_slice(&(self.width as u16).to_be_bytes());
-        avc1_body.extend_from_slice(&(self.height as u16).to_be_bytes());
-        avc1_body.extend_from_slice(&0x0048_0000u32.to_be_bytes());
-        avc1_body.extend_from_slice(&0x0048_0000u32.to_be_bytes());
-        avc1_body.extend_from_slice(&0u32.to_be_bytes());
-        avc1_body.extend_from_slice(&1u16.to_be_bytes());
-        avc1_body.extend_from_slice(&[0u8; 32]);
-        avc1_body.extend_from_slice(&0x0018u16.to_be_bytes());
-        avc1_body.extend_from_slice(&(-1i16).to_be_bytes());
-        avc1_body.extend_from_slice(&avcc);
-        let avc1 = box_wrap(b"avc1", &avc1_body);
+        let (entry_code, codec_cfg) = if let Some(hvcc_rec) = &self.hevc_record {
+            (b"hvc1", box_wrap(b"hvcC", hvcc_rec))
+        } else {
+            (b"avc1", box_wrap(b"avcC", &self.avcc_record))
+        };
+        let mut entry_body = Vec::with_capacity(78 + codec_cfg.len() + 64);
+        entry_body.extend_from_slice(&[0u8; 6]);
+        entry_body.extend_from_slice(&1u16.to_be_bytes());
+        entry_body.extend_from_slice(&[0u8; 16]);
+        entry_body.extend_from_slice(&(self.width as u16).to_be_bytes());
+        entry_body.extend_from_slice(&(self.height as u16).to_be_bytes());
+        entry_body.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+        entry_body.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+        entry_body.extend_from_slice(&0u32.to_be_bytes());
+        entry_body.extend_from_slice(&1u16.to_be_bytes());
+        entry_body.extend_from_slice(&[0u8; 32]);
+        entry_body.extend_from_slice(&0x0018u16.to_be_bytes());
+        entry_body.extend_from_slice(&(-1i16).to_be_bytes());
+        entry_body.extend_from_slice(&codec_cfg);
+        if let Some((primaries, transfer, matrix, full_range)) = self.nclx_colour {
+            let mut colr_body = Vec::with_capacity(11);
+            colr_body.extend_from_slice(b"nclx");
+            colr_body.extend_from_slice(&primaries.to_be_bytes());
+            colr_body.extend_from_slice(&transfer.to_be_bytes());
+            colr_body.extend_from_slice(&matrix.to_be_bytes());
+            colr_body.push(if full_range { 0x80 } else { 0x00 });
+            entry_body.extend_from_slice(&box_wrap(b"colr", &colr_body));
+        }
+        if let Some((mdcv_payload, clli_payload)) = &self.hdr_boxes {
+            entry_body.extend_from_slice(&box_wrap(b"mdcv", mdcv_payload));
+            entry_body.extend_from_slice(&box_wrap(b"clli", clli_payload));
+        }
+        let sample_entry = box_wrap(entry_code, &entry_body);
 
-        let mut stsd_body = Vec::with_capacity(4 + avc1.len());
+        let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
         stsd_body.extend_from_slice(&1u32.to_be_bytes());
-        stsd_body.extend_from_slice(&avc1);
+        stsd_body.extend_from_slice(&sample_entry);
         let stsd = full_box(b"stsd", 0, 0, &stsd_body);
 
         let ctts = self.build_ctts();
@@ -1504,6 +1587,7 @@ pub struct Mp4Track {
     pub sample_rate: u32,
     pub channels: u16,
     pub avcc_record: Vec<u8>,
+    pub nclx_colour: Option<(u16, u16, u16, bool)>,
     pub audio_specific_config: [u8; 2],
     pub audio_specific_config_raw: Vec<u8>,
     pub is_ac3: bool,
@@ -2245,6 +2329,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         width,
         height,
         avcc_record,
+        nclx_colour,
         audio_specific_config,
         audio_specific_config_raw,
         is_ac3,
@@ -2412,6 +2497,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         sample_rate,
         channels,
         avcc_record,
+        nclx_colour,
         audio_specific_config,
         audio_specific_config_raw,
         is_ac3,
@@ -2467,6 +2553,7 @@ type StsdInfo = (
     u32,
     u32,
     Vec<u8>,
+    Option<(u16, u16, u16, bool)>,
     [u8; 2],
     Vec<u8>,
     bool,
@@ -2484,6 +2571,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut width = 0u32;
     let mut height = 0u32;
     let mut avcc_record = Vec::new();
+    let mut nclx_colour = None;
     let mut audio_specific_config = [0u8; 2];
     let mut audio_specific_config_raw = Vec::new();
     let mut is_ac3 = false;
@@ -2496,6 +2584,15 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         let config_box = if matches!(&code, b"hvc1" | b"hev1") { b"hvcC" } else { b"avcC" };
         if let Some(config) = find_child_box(body, 78, config_box) {
             avcc_record = config.to_vec();
+        }
+        if let Some(colr) = find_child_box(body, 78, b"colr") {
+            if colr.len() >= 10 && (&colr[0..4] == b"nclx" || &colr[0..4] == b"nclc") {
+                let p = u16::from_be_bytes([colr[4], colr[5]]);
+                let t = u16::from_be_bytes([colr[6], colr[7]]);
+                let m = u16::from_be_bytes([colr[8], colr[9]]);
+                let fr = colr.get(10).is_some_and(|&b| (b & 0x80) != 0);
+                nclx_colour = Some((p, t, m, fr));
+            }
         }
     } else if matches!(&code, b"mp4a" | b"ac-3" | b".mp2" | b".mp3") {
         body.get(..28)?;
@@ -2556,6 +2653,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         width,
         height,
         avcc_record,
+        nclx_colour,
         audio_specific_config,
         audio_specific_config_raw,
         is_ac3,

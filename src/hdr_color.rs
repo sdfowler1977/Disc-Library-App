@@ -400,6 +400,8 @@ pub enum TransferFunction {
     StandardDefinition,
     /// The power curve of the high definition range.
     HighDefinition,
+    /// The piecewise curve of standard computer and web displays.
+    Srgb,
     /// The curve that carries an absolute light.
     PerceptualQuantiser,
     /// The curve that carries a light relative to a scene.
@@ -412,6 +414,7 @@ impl TransferFunction {
         match self {
             TransferFunction::StandardDefinition => "standard definition curve",
             TransferFunction::HighDefinition => "high definition curve",
+            TransferFunction::Srgb => "piecewise display curve",
             TransferFunction::PerceptualQuantiser => "perceptual quantiser curve",
             TransferFunction::HybridLogarithmic => "hybrid logarithmic curve",
         }
@@ -426,6 +429,14 @@ impl TransferFunction {
                     signal / 4.5
                 } else {
                     ((signal + 0.099) / 1.099).powf(1.0 / 0.45)
+                }
+            }
+            TransferFunction::Srgb => {
+                let s = signal.clamp(0.0, 1.0);
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
                 }
             }
             TransferFunction::PerceptualQuantiser => {
@@ -463,6 +474,13 @@ impl TransferFunction {
                     4.5 * light
                 } else {
                     1.099 * light.powf(0.45) - 0.099
+                }
+            }
+            TransferFunction::Srgb => {
+                if light <= 0.0031308 {
+                    12.92 * light
+                } else {
+                    1.055 * light.powf(1.0 / 2.4) - 0.055
                 }
             }
             TransferFunction::PerceptualQuantiser => {
@@ -633,6 +651,18 @@ impl PictureSettings {
         }
     }
 
+    /// The settings of a picture on a standard piecewise-curve display with
+    /// high-definition primaries.
+    pub fn display_standard() -> Self {
+        PictureSettings {
+            space: ColourSpace::HighDefinition,
+            transfer: TransferFunction::Srgb,
+            content_peak: 100.0,
+            display_peak: 100.0,
+            white: 100.0,
+        }
+    }
+
     /// The settings of a picture that carries an absolute light, with the
     /// given peak.
     pub fn perceptual_quantiser(peak: f64) -> Self {
@@ -739,6 +769,28 @@ pub fn convert_picture(
     target: PictureSettings,
     tone_map: ToneMapper,
 ) -> R<Vec<f32>> {
+    convert_picture_with_intensity(samples, source, target, tone_map, 1.0)
+}
+
+/// Convert a picture from one set of settings to another with controllable
+/// tone-map compression intensity (`0.0..=1.0`).
+///
+/// At `intensity == 1.0`, full tone-map compression is applied (identical to
+/// [`convert_picture`]). At `intensity == 0.0`, scene luminance is scaled by
+/// the reference-white ratio without dynamic-range compression and clamped to
+/// the target peak; intermediate values blend linear target luminance
+/// monotonically between the un-compressed reference response and the
+/// tone-mapped response.
+pub fn convert_picture_with_intensity(
+    samples: &[f32],
+    source: PictureSettings,
+    target: PictureSettings,
+    tone_map: ToneMapper,
+    intensity: f64,
+) -> R<Vec<f32>> {
+    if !intensity.is_finite() || !(0.0..=1.0).contains(&intensity) {
+        return Err("the tone-map intensity must sit between zero and one".to_string());
+    }
     if samples.len() % 3 != 0 {
         return Err("the picture does not hold whole colour values".to_string());
     }
@@ -766,6 +818,7 @@ pub fn convert_picture(
     }
     let source_xyz = rgb_to_xyz(&source.space.primaries())?;
     let target_rgb = rgb_to_xyz(&target.space.primaries())?.invert()?;
+    let white_gain = target.white / source.white;
     let mut out = Vec::with_capacity(samples.len());
     for pixel in samples.chunks(3) {
         let mut relative = [0.0; 3];
@@ -776,11 +829,13 @@ pub fn convert_picture(
         let tristimulus = source_xyz.apply(relative);
         let luminance = source.white * tristimulus[1];
         let converted = target_rgb.apply(tristimulus);
-        let out_light = mapped_light(&source, &target, luminance, tone_map);
-        // The colour of the target keeps the shape it has and takes the light
-        // the tone mapping curve sent to the target. The colour is relative
-        // to the white of the target, so the light of the target is divided
-        // by the white of the target to reach the same scale.
+        let mapped = mapped_light(&source, &target, luminance, tone_map);
+        let out_light = if (intensity - 1.0).abs() <= f64::EPSILON {
+            mapped
+        } else {
+            let direct = (luminance * white_gain).clamp(0.0, target.content_peak);
+            direct + (mapped - direct) * intensity
+        };
         let target_light = out_light / target.white;
         let scale = if tristimulus[1] > 0.0 {
             target_light / tristimulus[1]
