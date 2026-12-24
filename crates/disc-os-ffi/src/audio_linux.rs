@@ -187,7 +187,7 @@ mod linux_impl {
     #[link(name = "dl")]
     extern "C" {
         fn dlopen(name: *const c_char, flags: i32) -> P;
-        fn dlsym(lib: P, symbol: *const c_char) -> P;
+        fn dlsym(lib: P, symbol: *const u8) -> P;
     }
 
     fn dl_open(name: &str) -> Option<P> {
@@ -200,7 +200,7 @@ mod linux_impl {
     fn dl_sym(handle: P, name: &str) -> Option<P> {
         let c = CString::new(name).ok()?;
         // SAFETY: `handle` came from `dlopen` and `c` is NUL-terminated.
-        let s = unsafe { dlsym(handle, c.as_ptr()) };
+        let s = unsafe { dlsym(handle, c.as_ptr().cast()) };
         (!s.is_null()).then_some(s)
     }
 
