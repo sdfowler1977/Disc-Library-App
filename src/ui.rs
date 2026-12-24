@@ -186,6 +186,8 @@ struct App {
     settings_search: String,
     settings_editing: Option<(String, String)>,
     settings_validation: String,
+    /// Cached Blu-ray AACS `KEYDB.cfg` and BD+ status (lazy-loaded on Disc tab / refresh).
+    aacs_status: Option<crate::aacs::KeyDbStatus>,
     /// Professional Mode Studio Workspace dock states.
     pro_mixer_page: usize,
     pro_scene_page: usize,
@@ -358,6 +360,7 @@ impl App {
             settings_search: String::new(),
             settings_editing: None,
             settings_validation,
+            aacs_status: None,
             pro_mixer_page: 0,
             pro_scene_page: 0,
             pro_preview_scene: 0,

@@ -1057,7 +1057,7 @@ fn rebuild_flushed_clip(
         match packet.kind {
             PacketKind::Config => {}
             PacketKind::KeyFrame | PacketKind::DeltaFrame => video_packet_count += 1,
-            PacketKind::Audio => audio_packet_count += 1,
+            PacketKind::Audio | PacketKind::AudioAux(_) => audio_packet_count += 1,
         }
     }
     let starts_at_keyframe = match packets
@@ -1128,7 +1128,7 @@ fn trim_clip_to_window(clip: FlushedClip, fps: u32, bitrate_kbps: u32) -> R<Flus
             bytes: gov_config.bytes,
         });
         for packet in &clip.packets[first_in_idx..] {
-            if packet.kind == PacketKind::Audio && packet.pts_ms < first_in_pts {
+            if packet.kind.is_audio() && packet.pts_ms < first_in_pts {
                 continue;
             }
             out.push(packet.clone());
@@ -1223,7 +1223,7 @@ fn trim_clip_to_window(clip: FlushedClip, fps: u32, bitrate_kbps: u32) -> R<Flus
     };
     let mut kept_audio: Vec<ReplayPacket> = clip.packets[..audio_end]
         .iter()
-        .filter(|p| p.kind == PacketKind::Audio && p.pts_ms >= first_in_pts)
+        .filter(|p| p.kind.is_audio() && p.pts_ms >= first_in_pts)
         .cloned()
         .collect();
     kept_audio.sort_by_key(|p| p.pts_ms);
@@ -1261,7 +1261,7 @@ fn trim_clip_to_window(clip: FlushedClip, fps: u32, bitrate_kbps: u32) -> R<Flus
     }
     if stream_copy_tail {
         for packet in &clip.packets[boundary..] {
-            if packet.kind == PacketKind::Audio && packet.pts_ms < first_in_pts {
+            if packet.kind.is_audio() && packet.pts_ms < first_in_pts {
                 continue;
             }
             out.push(packet.clone());
@@ -1299,6 +1299,12 @@ fn clip_receipt(
         "packet_count": clip.packet_count,
         "video_packet_count": clip.video_packet_count,
         "audio_packet_count": clip.audio_packet_count,
+        "audio_track_count": clip.audio_track_indices().len(),
+        "audio_tracks": clip
+            .audio_track_indices()
+            .into_iter()
+            .map(PacketKind::audio_track_label)
+            .collect::<Vec<_>>(),
         "audio_encoding": audio_format.map(|_| "pcm_f32le"),
         "audio_sample_rate": audio_format.map(|f| f.0),
         "audio_channels": audio_format.map(|f| f.1),
@@ -2798,20 +2804,37 @@ impl Studio {
         let nominal_ms = (1000.0 / f64::from(st.settings.studio.fps)).round().max(1.0) as u32;
         writer.set_picture_rate(1000, nominal_ms)?;
         let mut picture_times = Vec::new();
-        let has_audio = clip.audio_packet_count != 0;
-        let mut audio = has_audio.then(|| {
+        let audio_track_ids = clip.audio_track_indices();
+        let has_audio = !audio_track_ids.is_empty();
+        let mut audio_tracks: std::collections::BTreeMap<u8, (usize, AacPcmStream)> =
+            std::collections::BTreeMap::new();
+        for &tid in &audio_track_ids {
             let encoder = AacEncoder::new(48_000, 2, st.settings.studio.audio_bitrate_kbps);
-            let track = writer.add_audio(AudioTrackSpec::aac("Sound", *b"und", 48_000, 2, encoder.audio_specific_config()));
-            (track, AacPcmStream::new(encoder))
-        });
+            let label = if audio_track_ids.len() == 1 && tid == 0 {
+                "Sound"
+            } else {
+                PacketKind::audio_track_label(tid)
+            };
+            let track = writer.add_audio(AudioTrackSpec::aac(
+                label,
+                *b"und",
+                48_000,
+                2,
+                encoder.audio_specific_config(),
+            ));
+            audio_tracks.insert(tid, (track, AacPcmStream::new(encoder)));
+        }
         for packet in &clip.packets {
             match packet.kind {
                 PacketKind::KeyFrame | PacketKind::DeltaFrame => {
                     writer.write_video_sample(&packet.bytes, packet.kind == PacketKind::KeyFrame)?;
                     picture_times.push(packet.pts_ms);
                 }
-                PacketKind::Audio => {
-                    let (track, stream) = audio.as_mut().ok_or("No replay soundtrack")?;
+                PacketKind::Audio | PacketKind::AudioAux(_) => {
+                    let tid = packet.kind.audio_track_index().unwrap_or(0);
+                    let (track, stream) = audio_tracks
+                        .get_mut(&tid)
+                        .ok_or("No replay soundtrack for track")?;
                     if packet.bytes.len() % 4 != 0 { return Err("Incomplete stereo sample in replay".into()); }
                     let samples = packet.bytes.chunks_exact(2).map(|pair|i16::from_le_bytes([pair[0],pair[1]])).collect::<Vec<_>>();
                     for frame in stream.push(&samples) {
@@ -2823,7 +2846,7 @@ impl Studio {
                 PacketKind::Config => {}
             }
         }
-        if let Some((track,mut stream)) = audio {
+        for (_tid, (track, mut stream)) in audio_tracks {
             for frame in stream.finish() {
                 writer.set_audio_frame_samples(track,frame.samples_per_channel as u32);
                 writer.write_audio_sample(track,&frame.data)?;
@@ -6528,6 +6551,100 @@ mod tests {
         }
         assert_eq!(decoded_count, trimmed.video_packet_count);
         assert!(decoded_count >= 25);
+    }
+
+    #[test]
+    fn multitrack_replay_save_writes_three_isolated_aac_tracks_into_mp4() {
+        use crate::media_pipeline::{
+            compute::ComputeTopology,
+            h264::RealH264Encoder,
+            types::MemoryPolicy,
+        };
+        let (w, h, fps, br) = (64usize, 64usize, 30u32, 500u32);
+        let mut enc = RealH264Encoder::new(w, h, fps, br);
+        let avcc = enc.avcc_record();
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        {
+            let st = studio.lock();
+            let mut ring = st.replay.lock().unwrap();
+            *ring = ReplayBuffer::new(
+                ReplayConfig::new(CaptureMode::Professional, 15_000, 16 << 20).unwrap(),
+            );
+            ring.push(ReplayPacket {
+                kind: PacketKind::Config,
+                pts_ms: 0,
+                bytes: avcc,
+            })
+            .unwrap();
+            let uv = vec![128u8; (w / 2) * (h / 2)];
+            // 1024 stereo i16 frames = 4096 bytes per AAC block (21.3 ms at 48 kHz)
+            let make_tone = |freq: f64| -> Vec<u8> {
+                let mut out = Vec::with_capacity(1024 * 4);
+                for s in 0..1024 {
+                    let v = ((2.0 * std::f64::consts::PI * freq * s as f64 / 48_000.0).sin()
+                        * 12_000.0) as i16;
+                    out.extend_from_slice(&v.to_le_bytes());
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out
+            };
+            let prog_pcm = make_tone(440.0);
+            let mic_pcm = make_tone(880.0);
+            let vod_pcm = make_tone(220.0);
+            for i in 0..6u64 {
+                let pts_ms = i * 33;
+                let y = vec![(40 + i * 20) as u8; w * h];
+                let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, i == 0);
+                ring.push(ReplayPacket {
+                    kind: if frame.keyframe {
+                        PacketKind::KeyFrame
+                    } else {
+                        PacketKind::DeltaFrame
+                    },
+                    pts_ms,
+                    bytes: frame.avcc_sample,
+                })
+                .unwrap();
+                ring.push(ReplayPacket {
+                    kind: PacketKind::Audio,
+                    pts_ms,
+                    bytes: prog_pcm.clone(),
+                })
+                .unwrap();
+                ring.push(ReplayPacket {
+                    kind: PacketKind::AudioAux(1),
+                    pts_ms,
+                    bytes: mic_pcm.clone(),
+                })
+                .unwrap();
+                ring.push(ReplayPacket {
+                    kind: PacketKind::AudioAux(2),
+                    pts_ms,
+                    bytes: vod_pcm.clone(),
+                })
+                .unwrap();
+            }
+        }
+        let clip_name = format!("multitrack-replay-{}", now_ms());
+        let receipt = studio
+            .replay_save(5, None, None, Some(&clip_name), None, None)
+            .expect("save multi-track replay MP4");
+        assert_eq!(receipt["audio_track_count"], json!(3));
+        assert_eq!(
+            receipt["audio_tracks"],
+            json!(["Program Mix", "Microphone", "VOD Clean"])
+        );
+        let saved_path = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
+        assert!(saved_path.is_file());
+        let raw = fs::read(&saved_path).expect("read saved MP4");
+        let soun_count = raw.windows(4).filter(|w| *w == b"soun").count();
+        assert_eq!(soun_count, 3, "expected 3 distinct ISO BMFF soun tracks in replay MP4");
+        assert!(raw.windows(b"Program Mix".len()).any(|w| w == b"Program Mix"));
+        assert!(raw.windows(b"Microphone".len()).any(|w| w == b"Microphone"));
+        assert!(raw.windows(b"VOD Clean".len()).any(|w| w == b"VOD Clean"));
+        let _ = fs::remove_file(&saved_path);
     }
 
     struct PairedPeerApp {

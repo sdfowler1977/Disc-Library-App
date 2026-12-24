@@ -161,7 +161,7 @@ impl InstantClip {
                 PacketKind::Config => writer.set_video_config(packet.bytes.clone()),
                 PacketKind::KeyFrame | PacketKind::DeltaFrame => writer
                     .write_video_sample(&packet.bytes, packet.kind == PacketKind::KeyFrame)?,
-                PacketKind::Audio => {}
+                PacketKind::Audio | PacketKind::AudioAux(_) => {}
             }
         }
         writer.finish()?;
