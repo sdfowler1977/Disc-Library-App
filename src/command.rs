@@ -155,6 +155,54 @@ pub fn cli(a: &[String]) -> R<String> {
         client.call(method, arguments).map(|v|v.to_string())
     },
     "--help" | "-h" => Ok(crate::engine_cli::help()),
+    "--vsr-status" => {
+        let report = disc_os_ffi::compute::probe();
+        let profile = disc_os_ffi::compute::hardware_profile_from(&report);
+        let pro = crate::temporal_vsr::ProTuning::load_active();
+        let weights = pro
+            .weights_path
+            .clone()
+            .or_else(|| crate::planner::dvd_model_weights().ok());
+        let detected = weights
+            .as_deref()
+            .and_then(|p| crate::vsr_engine::detect_safetensors_architecture(p).ok());
+        let disc_arch = crate::vsr_engine::resolve_architecture(
+            pro.vsr_architecture,
+            pro.quality_intent,
+            &profile,
+            detected,
+            false,
+        );
+        let live_arch = crate::vsr_engine::resolve_architecture(
+            pro.vsr_architecture,
+            pro.quality_intent,
+            &profile,
+            detected,
+            true,
+        );
+        serde_json::to_string_pretty(&serde_json::json!({
+            "hardware": profile.summary(),
+            "has_npu": profile.has_npu,
+            "gpu_count": profile.gpu_count,
+            "has_discrete_gpu": profile.has_discrete_gpu(),
+            "has_high_vram_gpu": profile.has_high_vram_gpu(),
+            "effective_gpu_memory_gib": profile.effective_gpu_memory_bytes() / (1u64 << 30),
+            "quality_intent": pro.quality_intent.key(),
+            "requested_architecture": pro.vsr_architecture.key(),
+            "resolved_disc_file_architecture": disc_arch.key(),
+            "resolved_disc_file_label": disc_arch.label(),
+            "resolved_live_capture_architecture": live_arch.key(),
+            "resolved_live_capture_label": live_arch.label(),
+            "live_capture_vsr_enabled": pro.capture_live_vsr,
+            "live_capture_latency_budget_ms": pro.capture_latency_budget_ms,
+            "diffusion_kv_window": pro.diffusion_kv_window,
+            "frequency_lock": pro.frequency_lock,
+            "detected_weights_path": weights.as_ref().map(|p| p.display().to_string()),
+            "detected_weights_architecture": detected.map(|a| a.key()),
+            "supported_architectures": ["srvgg", "recurrent_npu", "deformable_mamba", "streaming_diffusion"]
+        }))
+        .map_err(|e| e.to_string())
+    }
     "--settings-get" | "--settings-set" | "--settings-describe" => crate::engine_cli::settings_command(&a[1..]),
     "--retry-disc"=>{
         let mut j=history().into_iter().find(|j|j.id==arg(2).unwrap_or("") && matches!(j.phase.as_str(),"Attention"|"Needs selection"|"Stopped")).ok_or("Select a stopped disc job")?;

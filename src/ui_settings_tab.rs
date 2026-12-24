@@ -537,9 +537,9 @@ impl App {
             }
             let um_desc = match self.edit.extra.upscale_mode.as_str() {
                 "fast" => "SOTA Detail Recon + Lanczos-3 + CAS + BT.709 (~18-25 min / 1.5h movie).",
-                "temporal_ai" => "Temporal Neural VSR: 34-layer AI anchors + optical flow (~35-55m on NPU, ~20m on RTX/Spark).",
-                "deep_ai" => "Every-frame deep neural AI (~15-35m on RTX/Spark, ~2.7-4.1h on laptop NPU).",
-                _ => "Auto: Smart Temporal AI on laptop NPU, Max AI on RTX/Spark, Fast SOTA on CPU.",
+                "temporal_ai" => "Multi-Frame Recurrent / Temporal Neural VSR (~30-45m NPU, live on RTX/Spark).",
+                "deep_ai" => "Studio Max VSR: Deform+Mamba / FlashVSR 1-Step on RTX/Spark, full neural on NPU.",
+                _ => "Auto: Recurrent NPU-VSR on Hexagon, Deform+Mamba / FlashVSR on RTX/Spark, Fast on CPU.",
             };
             c.txt(x2, rb1 + 272, sw2, um_desc, 11, false, MUTED);
 
@@ -569,10 +569,22 @@ impl App {
             let cur_layout = self.studio_settings.get_text("pro.layout").unwrap_or_else(|_| "broadcast".into());
             let cur_audio_hz = self.studio_settings.get_int("audio.sample_rate_hz").unwrap_or(48000);
             let cur_tbc = self.studio_settings.get_bool("vhs.tbc_enabled").unwrap_or(false);
+            let cur_intent = self
+                .studio_settings
+                .get_text("upscale.quality_intent")
+                .unwrap_or_else(|_| "auto".into());
+            let cur_live_vsr = self
+                .studio_settings
+                .get_bool("upscale.capture_live_vsr")
+                .unwrap_or(true);
+            let intent_label = match cur_intent.as_str() {
+                "archival_fidelity" => "Archival",
+                "cinema_generative" => "Cinema 4K",
+                _ => "Auto",
+            };
 
             let qrow_y = lb2 + 38;
             let qw3 = (sw2 - 12) / 3;
-            let qw = (sw2 - 8) / 2;
             self.btn(
                 c,
                 x2,
@@ -639,24 +651,34 @@ impl App {
                 c,
                 x2,
                 qrow3_y,
-                qw,
+                qw3,
                 25,
-                "cfg:toggle:vhs.tbc_enabled",
-                &format!("VHS TBC: {}  ·  {} Hz", if cur_tbc { "On" } else { "Off" }, cur_audio_hz),
-                if cur_tbc { 2 } else { 0 },
+                "cfg:cycle:upscale.quality_intent",
+                &format!("VSR: {intent_label}"),
+                if cur_intent == "cinema_generative" { 2 } else { 0 },
             );
             self.btn(
                 c,
-                x2 + qw + 8,
+                x2 + qw3 + 6,
                 qrow3_y,
-                qw,
+                qw3,
                 25,
-                "cfg:tab:5",
-                "Open All Settings",
-                1,
+                "cfg:toggle:upscale.capture_live_vsr",
+                &format!("Live VSR: {}", if cur_live_vsr { "On" } else { "Off" }),
+                if cur_live_vsr { 2 } else { 0 },
+            );
+            self.btn(
+                c,
+                x2 + (qw3 + 6) * 2,
+                qrow3_y,
+                sw2 - (qw3 + 6) * 2,
+                25,
+                "cfg:toggle:vhs.tbc_enabled",
+                &format!("TBC: {} · {}k", if cur_tbc { "On" } else { "Off" }, cur_audio_hz / 1000),
+                if cur_tbc { 2 } else { 0 },
             );
 
-            // R16 Resource Budget segmented control (Standard | Performance | YOLO)
+            // R16 Resource Budget segmented control (Standard | Performance | YOLO) + All Settings
             let budget_y = qrow3_y + 30;
             let cur_budget_mode = self
                 .studio_settings
@@ -667,7 +689,7 @@ impl App {
                 c,
                 x2,
                 budget_y + 16,
-                sw2,
+                sw2 - 140,
                 24,
                 &[
                     (
@@ -686,6 +708,16 @@ impl App {
                         cur_budget_mode == "yolo",
                     ),
                 ],
+            );
+            self.btn(
+                c,
+                x2 + sw2 - 134,
+                budget_y + 16,
+                134,
+                24,
+                "cfg:tab:5",
+                "All Settings",
+                1,
             );
             let live_budget = crate::memory_budget::shared_status();
             let rt = live_budget.runtime_limits;

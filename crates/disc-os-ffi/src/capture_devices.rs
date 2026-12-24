@@ -591,7 +591,7 @@ mod platform {
         fn CoTaskMemFree(p: *mut u16);
     }
 
-    #[link(name = "mfplat")]
+    #[link(name = "mf")]
     extern "system" {
         fn MFEnumDeviceSources(attributes: P, activates: *mut *mut P, count: *mut u32) -> i32;
     }

@@ -15,11 +15,31 @@ use crate::media_pipeline::compute::{parallel_for, SyncPtr};
 use crate::media_pipeline::h264::{H264EncoderConfig, RateControlMode};
 use crate::sr_engine::ModelBackend;
 
-/// Professional Mode fine-tuning parameters loaded from `studio.json`.
-/// In Basic (Standard) Mode, all fields stay at their clean automatic defaults
-/// so non-technical users only interact with the 4 high-level AI tiers.
+/// Unified VSR & encoder tuning loaded from `studio.json`.
+///
+/// Standard (Basic) Mode carries the same SOTA quality engines and honours
+/// `quality_intent` + `capture_live_vsr`, while keeping fine-grained per-engine
+/// controls at their optimal hardware-automatic defaults. Professional Mode
+/// unlocks explicit VSR architecture selection and full per-knob tuning across
+/// BOTH Disc/File restoration and Live Capture / OBS Studio.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ProTuning {
+    /// Selected VSR engine architecture (`Auto` in Standard Mode; selectable in Pro).
+    pub vsr_architecture: crate::vsr_engine::VsrArchitecture,
+    /// High-level quality intent (`Auto`, `ArchivalFidelity`, `CinemaGenerative`).
+    pub quality_intent: crate::vsr_engine::QualityIntent,
+    /// Whether the unified VSR engine runs inside Basic & Studio/OBS live capture.
+    pub capture_live_vsr: bool,
+    /// Recurrent multi-frame temporal blend (`0.05..=1.0`).
+    pub recurrent_weight: f32,
+    /// Occlusion refresh margin (`0.02..=1.0`).
+    pub occlusion_margin: f32,
+    /// Rolling causal KV-cache frame window for One-Step Streaming Diffusion (`1..=16`).
+    pub diffusion_kv_window: usize,
+    /// STAR dynamic frequency fidelity lock (`0.0..=1.0`).
+    pub frequency_lock: f32,
+    /// Per-frame latency budget (ms) for real-time live capture VSR (`1..=500`).
+    pub capture_latency_budget_ms: u32,
     /// Max frames between full neural anchors in Smart AI Temporal Neural VSR (`1..=16`).
     pub temporal_span: usize,
     /// Optical-flow mean-MAD threshold that triggers a fresh neural anchor (`1.0..=25.0`).
@@ -45,6 +65,14 @@ pub(crate) struct ProTuning {
 impl Default for ProTuning {
     fn default() -> Self {
         Self {
+            vsr_architecture: crate::vsr_engine::VsrArchitecture::Auto,
+            quality_intent: crate::vsr_engine::QualityIntent::Auto,
+            capture_live_vsr: true,
+            recurrent_weight: 0.35,
+            occlusion_margin: 0.22,
+            diffusion_kv_window: 6,
+            frequency_lock: 0.65,
+            capture_latency_budget_ms: 16,
             temporal_span: 6,
             motion_threshold: 7.5,
             letterbox_crop: true,
@@ -83,8 +111,40 @@ impl ProTuning {
         reg: &disc_library::settings_registry::SettingsRegistry,
     ) -> Self {
         let mut tuning = Self::default();
+        // Unified Standard + Professional controls: Standard Mode gets the
+        // exact same SOTA quality engines & intent selection with zero downgrade.
+        if let Ok(intent) = reg.get_text("upscale.quality_intent") {
+            tuning.quality_intent = crate::vsr_engine::QualityIntent::parse(&intent);
+        }
+        if let Ok(live) = reg.get_bool("upscale.capture_live_vsr") {
+            tuning.capture_live_vsr = live;
+        }
         if reg.mode() != disc_library::settings_registry::Mode::Professional {
             return tuning;
+        }
+        if let Ok(arch) = reg.get_text("upscale.vsr_architecture") {
+            tuning.vsr_architecture = crate::vsr_engine::VsrArchitecture::parse(&arch);
+        }
+        if let Ok(rw) = reg.get_float("upscale.recurrent_weight") {
+            if rw.is_finite() {
+                tuning.recurrent_weight = (rw as f32).clamp(0.05, 1.0);
+            }
+        }
+        if let Ok(om) = reg.get_float("upscale.occlusion_margin") {
+            if om.is_finite() {
+                tuning.occlusion_margin = (om as f32).clamp(0.02, 1.0);
+            }
+        }
+        if let Ok(kv) = reg.get_int("upscale.diffusion_kv_window") {
+            tuning.diffusion_kv_window = kv.clamp(1, 16) as usize;
+        }
+        if let Ok(fl) = reg.get_float("upscale.frequency_lock") {
+            if fl.is_finite() {
+                tuning.frequency_lock = (fl as f32).clamp(0.0, 1.0);
+            }
+        }
+        if let Ok(lat) = reg.get_int("upscale.capture_latency_budget_ms") {
+            tuning.capture_latency_budget_ms = lat.clamp(1, 500) as u32;
         }
         if let Ok(span) = reg.get_int("upscale.temporal_span") {
             tuning.temporal_span = span.clamp(1, 16) as usize;

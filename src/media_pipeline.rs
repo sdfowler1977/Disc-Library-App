@@ -1357,6 +1357,7 @@ fn encode_program_stream(
             pts_us: u64,
             keyframe: bool,
             keep_sd: bool,
+            diffusion_detail: Option<Vec<f32>>,
         }
         enum PendingVideo {
             Frame {
@@ -1364,6 +1365,7 @@ fn encode_program_stream(
                 sd_rgb: Option<(Vec<u8>, usize, usize)>,
                 pts_us: u64,
                 keyframe: bool,
+                diffusion_detail: Option<(Vec<f32>, usize, usize)>,
             },
             Propagate {
                 cur_rgb: Vec<u8>,
@@ -1463,6 +1465,9 @@ fn encode_program_stream(
                         ) {
                             Ok(output) => {
                                 let sd_rgb = task.keep_sd.then_some((task.rgb, task.sw, task.sh));
+                                let diffusion_detail = task
+                                    .diffusion_detail
+                                    .map(|dm| (dm, task.sw, task.sh));
                                 if tx
                                     .send(CompletedItem::Video {
                                         seq: task.seq,
@@ -1471,6 +1476,7 @@ fn encode_program_stream(
                                             sd_rgb,
                                             pts_us: task.pts_us,
                                             keyframe: task.keyframe,
+                                            diffusion_detail,
                                         },
                                     })
                                     .is_err()
@@ -1637,9 +1643,22 @@ fn encode_program_stream(
                                 sd_rgb,
                                 pts_us,
                                 keyframe,
+                                diffusion_detail,
                             } => {
-                                let raised_rgb =
+                                let mut raised_rgb =
                                     pool.finalize_worker_frame(output, sw_target, sh_target)?;
+                                if let Some((ref dm, dsw, dsh)) = diffusion_detail {
+                                    raised_rgb =
+                                        crate::vsr_engine::VsrSession::refine_stage3_diffusion(
+                                            &raised_rgb,
+                                            sw_target,
+                                            sh_target,
+                                            dsw,
+                                            dsh,
+                                            dm,
+                                            pool.pro.frequency_lock,
+                                        );
+                                }
                                 if let Some((sd, sw, sh)) = sd_rgb {
                                     let base = crate::temporal_vsr::resize_rgb24_bicubic(
                                         &sd, sw, sh, sw_target, sh_target,
@@ -1747,6 +1766,7 @@ fn encode_program_stream(
             let mut anchor_dims: (usize, usize) = (0, 0);
             let mut prev_flow: Option<crate::temporal_vsr::FlowField> = None;
             let mut frames_since_anchor: usize = 0;
+            let mut vsr_stage1 = pool.open_vsr_session(false);
 
             while let Ok(item) = source_rx.recv() {
                 if abort.load(std::sync::atomic::Ordering::Acquire) {
@@ -1896,15 +1916,26 @@ fn encode_program_stream(
                                     break;
                                 }
                             } else {
+                                let (fused_rgb, diffusion_detail) = match vsr_stage1
+                                    .prepare_stage1_input(&rgb, source_width, source_height)
+                                {
+                                    Ok(pair) => pair,
+                                    Err(e) => {
+                                        prepare_err = Some(e);
+                                        abort.store(true, std::sync::atomic::Ordering::Release);
+                                        break;
+                                    }
+                                };
                                 let mut guard = work_queue.lock().unwrap();
                                 guard.0.push_back(SrTask {
                                     seq,
-                                    rgb,
+                                    rgb: fused_rgb,
                                     sw: source_width,
                                     sh: source_height,
                                     pts_us,
                                     keyframe,
                                     keep_sd: temporal_span.is_some(),
+                                    diffusion_detail,
                                 });
                                 not_empty.notify_one();
                             }
@@ -2585,12 +2616,16 @@ fn encode_movie(
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot read the movie: {e}"))?;
     let mut pool_temporal = pool.map(|p| p.new_temporal());
+    let mut pool_vsr = pool.map(|p| p.open_vsr_session(false));
     let mut pool_fn = |rgb: &[u8], sw: usize, sh: usize, tw: usize, th: usize| -> R<Vec<u8>> {
         let p = pool.ok_or_else(|| "Neural pool unavailable".to_string())?;
         let t = pool_temporal
             .as_mut()
             .ok_or_else(|| "Temporal state unavailable".to_string())?;
-        p.upscale_frame_ordered(rgb, sw, sh, tw, th, t)
+        let v = pool_vsr
+            .as_mut()
+            .ok_or_else(|| "VSR session unavailable".to_string())?;
+        p.upscale_frame_ordered(rgb, sw, sh, tw, th, t, v)
     };
     let explicit_neural = request.neural.take();
     let neural_cb: Option<&mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>> =
@@ -2812,12 +2847,16 @@ fn encode_matroska_from(
     }
 
     let mut pool_temporal = pool.map(|p| p.new_temporal());
+    let mut pool_vsr = pool.map(|p| p.open_vsr_session(false));
     let mut pool_fn = |rgb: &[u8], sw: usize, sh: usize, tw: usize, th: usize| -> R<Vec<u8>> {
         let p = pool.ok_or_else(|| "Neural pool unavailable".to_string())?;
         let t = pool_temporal
             .as_mut()
             .ok_or_else(|| "Temporal state unavailable".to_string())?;
-        p.upscale_frame_ordered(rgb, sw, sh, tw, th, t)
+        let v = pool_vsr
+            .as_mut()
+            .ok_or_else(|| "VSR session unavailable".to_string())?;
+        p.upscale_frame_ordered(rgb, sw, sh, tw, th, t, v)
     };
     let explicit_neural = request.neural.take();
     let neural_cb: Option<&mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>> =

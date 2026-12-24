@@ -10,6 +10,7 @@ mod detail;
 #[allow(dead_code)] mod mp4_mux;
 mod sr_engine;
 #[allow(dead_code)] mod temporal_vsr;
+#[allow(dead_code)] mod vsr_engine;
 mod accelerator;
 mod frame_bench;
 // sr_engine's recurrent dispatch resolves the scheduler, budget and kernel

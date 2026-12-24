@@ -954,7 +954,7 @@ pub struct BasicSession {
     policy: AutomationPolicy,
     controller: AutomationController,
     pending_settings: Option<BasicSettings>,
-    model: Option<SrModel>,
+    live_vsr: upscale::LiveVsrUpscaler,
     prev: Option<Frame>,
     crop: Option<Rect>,
     overlay: Option<Rect>,
@@ -969,7 +969,7 @@ impl BasicSession {
             policy,
             controller,
             pending_settings: None,
-            model: None,
+            live_vsr: upscale::LiveVsrUpscaler::from_runtime(None),
             prev: None,
             crop: None,
             overlay: None,
@@ -1003,9 +1003,9 @@ impl BasicSession {
         self.controller.state().last_episode_title.as_deref()
     }
 
-    /// Install the super-resolution model the shared upscaling hook uses.
+    /// Install the super-resolution model the shared live VSR hook uses.
     pub fn set_model(&mut self, model: Option<SrModel>) {
-        self.model = model;
+        self.live_vsr.set_model(model);
     }
 
     /// Apply new settings. Detection parameters (thresholds, crop, overlays,
@@ -1153,17 +1153,16 @@ impl BasicSession {
             // it is handed on as it stands instead of being copied.
             output = Some(
                 match upscale::plan_dimensions(out.width, out.height, self.settings.upscale_target)? {
-                    Some(_) => upscale::upscale_frame(
-                        &out,
-                        self.settings.upscale_target,
-                        self.model.as_ref(),
-                    )?,
+                    Some(_) => self
+                        .live_vsr
+                        .upscale_frame(&out, self.settings.upscale_target)?,
                     None => out,
                 },
             );
         } else {
             self.crop = None;
             self.overlay = None;
+            self.live_vsr.reset();
         }
         // The raw picture becomes the history of the next step; it travels
         // by ownership, so nothing copies it on the way.
