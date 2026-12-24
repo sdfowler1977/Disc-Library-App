@@ -7,8 +7,8 @@ See **[BUILD_PLAN.md](BUILD_PLAN.md)** for the full State-of-the-Art architectur
 ## Prerequisites
 
 - **Rust**: Stable toolchain (2021 edition).
-- **Windows**: MSVC build tools + Windows SDK (Win32, D3D12, DXGI, Media Foundation, WinHTTP, Schannel, WASAPI).
-- **Linux**: Standard C linker (`cc`/`rust-lld`) and system libraries present at runtime (`libX11`, `libgtk-3`, `libcairo`, `libpangocairo`, `libssl`, optional `libcuda.so.1` / `libnvidia-encode.so.1` / `libva.so.2` / `libvulkan.so.1` / `libpulse-simple.so.0` / `libasound.so.2`).
+- **Windows**: MSVC build tools + Windows SDK (Win32, D3D11/D3D12, DXGI, Media Foundation, `mfsensorgroup.dll`, WinHTTP, Schannel, WASAPI).
+- **Linux**: Standard C linker (`cc`/`rust-lld`) and system libraries present at runtime (`libX11`, `libgtk-3`, `libcairo`, `libpangocairo`, `libssl`, optional `libcuda.so.1` / `libnvidia-encode.so.1` / `libva.so.2` / `libva-drm.so.2` / `libvulkan.so.1` / `libpipewire-0.3.so.0` / `libpulse-simple.so.0` / `libasound.so.2`).
 
 ## Release Builds (Stripped ThinLTO)
 
@@ -28,13 +28,13 @@ cargo build --release --target x86_64-unknown-linux-gnu --bins
 ## Verification Suites
 
 ```powershell
-# Isolated OS FFI crate (includes live MF HW H.264 1080p60 bench, Linux audio ring/parser, Annex-B/AVCC, TLS, NPU)
+# Isolated OS FFI crate (includes zero-copy D3D11 WGC->HW MFT 1080p bench, HW AV1 1080p bench, Windows Virtual Camera, Wayland PipeWire/VA-API, Linux audio, Annex-B/hvcC/av1C, TLS, NPU)
 cargo test -p disc-os-ffi -- --test-threads=1
 
-# Core library unit suite (215+ tests)
+# Core library unit suite (219+ tests, including HLS/DASH/RTSP/MPEG-TS Direct Stream Ingest E2E)
 cargo test --lib
 
-# Studio capture, RTMP/RTMPS/SRT/WHIP (DTLS 1.2 + SRTP + STUN), HW MFT/CABAC, Audio Restoration & LUFS (107+ tests)
+# Studio capture, RTMP/RTMPS/E-RTMP v2/SRT/WHIP (Opus CELT + DTLS 1.2 + SRTP + STUN), HW MFT/NVENC/VA-API/CABAC, Audio Restoration & LUFS (110+ tests)
 cargo test --bin disc-library "screen_capture::studio::"
 
 # Desktop GUI E2E, Pro Studio workspace, Settings studio.json round-trip & live Replay Clip tests
@@ -55,6 +55,7 @@ cargo test --bin disc-library "vsr_engine"
 --vsr-status                                  Inspect active HardwareProfile & VSR architecture routing
 --accel-probe                                 Probe DXCore/DirectML/WinML QNN/CUDA accelerators
 --convert INPUT OUTPUT [options]              Universal pure-Rust video/FLAC/WAV/M4A/AC3/SRT converter
+--stream-ingest URL --out DIR --title NAME    Pure-Rust HLS / MPEG-DASH / RTSP / MPEG-TS direct stream capture
 --set-title VIDEO.mp4 "Clean Movie Title"     Losslessly update MP4 ©nam title metadata in place
 --serve [PORT]                                Headless MCP/JSON-RPC server (default port 18767)
 --help                                        Full CLI reference
