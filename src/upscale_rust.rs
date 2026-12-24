@@ -841,6 +841,11 @@ pub struct ParallelNeuralPool {
     pub(crate) temporal_vsr_span: Option<usize>,
     /// Active Professional Mode fine-tuning (or clean defaults in Basic Mode).
     pub(crate) pro: crate::temporal_vsr::ProTuning,
+    /// Detected hardware VRAM/NPU profile for unified multi-architecture VSR.
+    pub(crate) hardware_profile: disc_os_ffi::compute::HardwareProfile,
+    /// Resolved pure-Rust VSR architecture (`SRVGG`, `Recurrent NPU`, `Deform+Mamba`, `FlashVSR 1-Step`).
+    pub(crate) vsr_arch: crate::vsr_engine::VsrArchitecture,
+    weights_path: Option<std::path::PathBuf>,
     os_accel: String,
     route_note: String,
 }
@@ -891,6 +896,15 @@ impl ParallelNeuralPool {
         let model = std::sync::Arc::new(sr_engine::SrModel::load(path)?);
         let grain_mode = crate::denoise_grain::Mode::parse(&crate::overrides::denoise_grain_mode()?)?;
         let pro = crate::temporal_vsr::ProTuning::load_active();
+        let hardware_profile = disc_os_ffi::compute::cached_hardware_profile();
+        let detected_weights = crate::vsr_engine::detect_safetensors_architecture(path).ok();
+        let vsr_arch = crate::vsr_engine::resolve_architecture(
+            pro.vsr_architecture,
+            pro.quality_intent,
+            &hardware_profile,
+            detected_weights,
+            false,
+        );
         let temporal_vsr_span = match resolved_mode {
             crate::temporal_vsr::ResolvedUpscaleMode::TemporalAi => {
                 (pro.temporal_span > 1).then_some(pro.temporal_span)
@@ -907,9 +921,35 @@ impl ParallelNeuralPool {
             resolved_mode,
             temporal_vsr_span,
             pro,
+            hardware_profile,
+            vsr_arch,
+            weights_path: Some(path.to_path_buf()),
             os_accel: disc_os_ffi::accel::summary(),
             route_note,
         }))
+    }
+
+    /// Create a stateful unified pure-Rust `VsrSession` sharing this pool's
+    /// loaded neural weights, primary accelerator, and active Standard/Pro config.
+    pub(crate) fn open_vsr_session(&self, live_capture: bool) -> crate::vsr_engine::VsrSession {
+        let (backend, dev) = self
+            .workers
+            .first()
+            .cloned()
+            .unwrap_or((sr_engine::ModelBackend::Cpu, None));
+        let cfg = crate::vsr_engine::VsrConfig::from_pro(&self.pro, live_capture);
+        crate::vsr_engine::VsrSession::new(
+            cfg,
+            self.hardware_profile.clone(),
+            Some(std::sync::Arc::clone(&self.model)),
+            self.weights_path.as_deref(),
+            backend,
+            dev,
+        )
+    }
+
+    pub(crate) fn resolved_vsr_architecture(&self) -> crate::vsr_engine::VsrArchitecture {
+        self.vsr_arch
     }
 
     pub fn worker_count(&self) -> usize {
@@ -1002,9 +1042,11 @@ impl ParallelNeuralPool {
         Ok(())
     }
 
-    /// Synchronous single-frame neural upscale using the primary accelerator
-    /// worker, active letterbox crop, grain mode, temporal stabilisation, and
-    /// post-sharpen — used by container transcoders (`.mp4`, `.mov`, `.mkv`, `.m2ts`).
+    /// Synchronous single-frame neural upscale using the unified VSR session
+    /// (multi-frame recurrent, deformable+Mamba, one-step streaming diffusion,
+    /// or SRVGGNetCompact) + primary accelerator worker + active letterbox crop
+    /// + grain mode + temporal stabilisation + post-sharpen — used by container
+    /// transcoders (`.mp4`, `.mov`, `.mkv`, `.m2ts`).
     pub(crate) fn upscale_frame_ordered(
         &self,
         rgb: &[u8],
@@ -1013,13 +1055,26 @@ impl ParallelNeuralPool {
         ow: usize,
         oh: usize,
         temporal: &mut sr_engine::TemporalAccumulator,
+        vsr: &mut crate::vsr_engine::VsrSession,
     ) -> R<Vec<u8>> {
         let (backend, dev) = self
             .workers
             .first()
             .ok_or_else(|| "No neural accelerator workers available".to_string())?;
-        let raw = self.run_worker_frame(rgb, sw, sh, ow, oh, *backend, dev.as_deref())?;
-        let out = self.finalize_worker_frame(raw, ow, oh)?;
+        let (fused_sd, diffusion_detail) = vsr.prepare_stage1_input(rgb, sw, sh)?;
+        let raw = self.run_worker_frame(&fused_sd, sw, sh, ow, oh, *backend, dev.as_deref())?;
+        let mut out = self.finalize_worker_frame(raw, ow, oh)?;
+        if let Some(ref dm) = diffusion_detail {
+            out = crate::vsr_engine::VsrSession::refine_stage3_diffusion(
+                &out,
+                ow,
+                oh,
+                sw,
+                sh,
+                dm,
+                self.pro.frequency_lock,
+            );
+        }
         let mut out = temporal.accumulate(&out, ow, oh);
         self.post_sharpen(&mut out, ow, oh)?;
         Ok(out)
@@ -1035,9 +1090,10 @@ impl ParallelNeuralPool {
             })
             .collect();
         format!(
-            "Upscale {sw}x{sh} -> {ow}x{oh} via {} ({}) — accelerators [{}] · active letterbox crop · temporal stabilisation on · {}",
+            "Upscale {sw}x{sh} -> {ow}x{oh} via {} ({} · {}) — accelerators [{}] · active letterbox crop · temporal stabilisation on · {}",
             self.route_note,
             self.resolved_mode.label(),
+            self.vsr_arch.short_label(),
             names.join(" + "),
             self.os_accel
         )

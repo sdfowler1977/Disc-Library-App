@@ -78,6 +78,110 @@ pub struct DeviceInfo {
     pub shared_bytes: Option<u64>,
 }
 
+/// Hardware acceleration capability summary for unified Disc/File and Live
+/// Capture VSR engine selection (Standard Mode automation & Pro Mode hints).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HardwareProfile {
+    pub has_npu: bool,
+    pub npu_name: String,
+    pub gpu_count: usize,
+    pub primary_gpu_name: String,
+    pub max_gpu_dedicated_bytes: u64,
+    pub total_gpu_dedicated_bytes: u64,
+    pub max_gpu_shared_bytes: u64,
+}
+
+impl HardwareProfile {
+    /// Effective usable VRAM capacity (dedicated VRAM on discrete RTX/Radeon/Arc
+    /// GPUs, or unified GPU memory on NVIDIA DGX Spark GB10 / Apple-style UMA).
+    pub fn effective_gpu_memory_bytes(&self) -> u64 {
+        let lower = self.primary_gpu_name.to_ascii_lowercase();
+        let is_high_uma_cuda = lower.contains("gb10")
+            || lower.contains("spark")
+            || lower.contains("grace")
+            || lower.contains("blackwell");
+        if self.max_gpu_dedicated_bytes > 0 {
+            self.max_gpu_dedicated_bytes
+        } else if is_high_uma_cuda {
+            self.max_gpu_shared_bytes
+        } else {
+            0
+        }
+    }
+
+    /// True on 16+ GiB workstation GPUs (RTX 3090/4090/5090, dual 3090s,
+    /// NVIDIA DGX Spark GB10) capable of One-Step Streaming Diffusion VSR and
+    /// full-width Deformable/Mamba 4K VSR.
+    pub fn has_high_vram_gpu(&self) -> bool {
+        self.gpu_count > 0 && self.effective_gpu_memory_bytes() >= (16u64 << 30)
+    }
+
+    /// True on discrete desktop/mobile GPUs (>= 6 GiB VRAM) capable of
+    /// full-frame Deformable/Mamba Fidelity VSR.
+    pub fn has_discrete_gpu(&self) -> bool {
+        self.gpu_count > 0 && self.effective_gpu_memory_bytes() >= (6u64 << 30)
+    }
+
+    /// Human-readable one-line summary for Settings UI and CLI diagnostics.
+    pub fn summary(&self) -> String {
+        if self.has_high_vram_gpu() {
+            let gb = self.effective_gpu_memory_bytes() / (1u64 << 30);
+            if self.gpu_count >= 2 {
+                format!(
+                    "{}x {} ({} GiB each · multi-GPU)",
+                    self.gpu_count, self.primary_gpu_name, gb
+                )
+            } else {
+                format!("{} ({} GiB VRAM)", self.primary_gpu_name, gb)
+            }
+        } else if self.has_npu {
+            if self.npu_name.is_empty() {
+                "Hexagon NPU".into()
+            } else {
+                self.npu_name.clone()
+            }
+        } else if self.gpu_count > 0 {
+            let gb = self.effective_gpu_memory_bytes() / (1u64 << 30);
+            if gb > 0 {
+                format!("{} ({} GiB)", self.primary_gpu_name, gb)
+            } else {
+                self.primary_gpu_name.clone()
+            }
+        } else {
+            "CPU only".into()
+        }
+    }
+}
+
+/// Derive a [`HardwareProfile`] from an already-completed probe [`Report`].
+pub fn hardware_profile_from(report: &Report) -> HardwareProfile {
+    let mut prof = HardwareProfile::default();
+    prof.has_npu = report.npu.is_ok();
+    for d in &report.devices {
+        if d.backend == "npu" && prof.npu_name.is_empty() {
+            prof.npu_name = d.name.clone();
+        } else if d.backend == "gpu" && report.gpu.is_ok() {
+            prof.gpu_count += 1;
+            let ded = d.dedicated_bytes.unwrap_or(0);
+            let shr = d.shared_bytes.unwrap_or(0);
+            prof.total_gpu_dedicated_bytes = prof.total_gpu_dedicated_bytes.saturating_add(ded);
+            if ded > prof.max_gpu_dedicated_bytes || prof.primary_gpu_name.is_empty() {
+                prof.max_gpu_dedicated_bytes = prof.max_gpu_dedicated_bytes.max(ded);
+                prof.max_gpu_shared_bytes = prof.max_gpu_shared_bytes.max(shr);
+                prof.primary_gpu_name = d.name.clone();
+            }
+        }
+    }
+    prof
+}
+
+/// Non-blocking cached hardware profile (never blocks GUI threads on HTP lock).
+pub fn cached_hardware_profile() -> HardwareProfile {
+    cached_probe()
+        .map(|r| hardware_profile_from(&r))
+        .unwrap_or_default()
+}
+
 #[cfg(windows)]
 pub(crate) mod adapters;
 #[cfg(target_os = "linux")]
@@ -888,6 +992,55 @@ pub fn convolve_model_gpu(
     }
 }
 
+/// Execute a dense matrix multiplication `C[m x n] = A[m x k] * B[k x n]` on a
+/// verified GPU (Linux CUDA tiled shared-memory PTX kernel on RTX 3090/4090/5090
+/// and DGX Spark GB10), used by pure-Rust DiT / Mamba / Attention VSR blocks.
+pub fn matmul_gpu(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>, String> {
+    if m == 0 || k == 0 || n == 0 || a.len() != m * k || b.len() != k * n {
+        return Err("GPU matmul dimensions do not match input buffers".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        driver::matmul(a, b, m, k, n)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (a, b, m, k, n);
+        Err("GPU matmul PTX kernel is Linux CUDA only; use CPU SIMD path".into())
+    }
+}
+
+/// Execute 9-tap bilinear deformable alignment over CHW features `[c][h][w]`
+/// using learned offsets `[18][h][w]` (`dy0, dx0, ..., dy8, dx8`) and modulation
+/// masks `[9][h][w]` on a verified Linux CUDA GPU.
+pub fn deformable_align_gpu(
+    features: &[f32],
+    offsets: &[f32],
+    masks: &[f32],
+    channels: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<f32>, String> {
+    let plane = width.checked_mul(height).ok_or("deformable plane overflow")?;
+    if plane == 0
+        || channels == 0
+        || features.len() != channels * plane
+        || offsets.len() != 18 * plane
+        || masks.len() != 9 * plane
+    {
+        return Err("GPU deformable alignment dimensions do not match".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        driver::deformable_align(features, offsets, masks, channels, height, width)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (features, offsets, masks, channels, height, width);
+        Err("GPU deformable alignment PTX kernel is Linux CUDA only; use CPU SIMD path".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,5 +1108,57 @@ mod tests {
         });
         assert!(unwound.is_err());
         assert_eq!(npu_graph::session_scope_depth(), 0);
+    }
+
+    #[test]
+    fn hardware_profile_classifies_npu_rtx_and_dgx_spark_accurately() {
+        let npu_prof = hardware_profile_from(&sample_report(Ok("Hexagon NPU")));
+        assert!(npu_prof.has_npu);
+        assert!(!npu_prof.has_high_vram_gpu());
+        assert!(!npu_prof.has_discrete_gpu());
+
+        let rtx3090 = Report {
+            adapters: vec!["NVIDIA GeForce RTX 3090".into()],
+            devices: vec![
+                DeviceInfo {
+                    id: "0000:01:00.0".into(),
+                    name: "NVIDIA GeForce RTX 3090".into(),
+                    backend: "gpu".into(),
+                    dedicated_bytes: Some(24u64 << 30),
+                    shared_bytes: None,
+                },
+                DeviceInfo {
+                    id: "0000:02:00.0".into(),
+                    name: "NVIDIA GeForce RTX 3090".into(),
+                    backend: "gpu".into(),
+                    dedicated_bytes: Some(24u64 << 30),
+                    shared_bytes: None,
+                },
+            ],
+            npu: Err("none".into()),
+            gpu: Ok("ok".into()),
+            direct_ml: Ok("ok".into()),
+        };
+        let rtx_prof = hardware_profile_from(&rtx3090);
+        assert!(rtx_prof.has_high_vram_gpu());
+        assert!(rtx_prof.has_discrete_gpu());
+        assert_eq!(rtx_prof.gpu_count, 2);
+        assert!(rtx_prof.summary().contains("2x"));
+
+        let spark = Report {
+            adapters: vec!["NVIDIA GB10 DGX Spark".into()],
+            devices: vec![DeviceInfo {
+                id: "0000:00:00.0".into(),
+                name: "NVIDIA GB10 DGX Spark".into(),
+                backend: "gpu".into(),
+                dedicated_bytes: None,
+                shared_bytes: Some(128u64 << 30),
+            }],
+            npu: Err("none".into()),
+            gpu: Ok("ok".into()),
+            direct_ml: Err("linux".into()),
+        };
+        let spark_prof = hardware_profile_from(&spark);
+        assert!(spark_prof.has_high_vram_gpu());
     }
 }

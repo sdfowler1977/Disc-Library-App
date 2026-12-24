@@ -1254,3 +1254,310 @@ pub(super) fn convolve_model(
         .expect("cached CUDA model initialized")
         .run(pixels, width, height, output_channels)
 }
+
+/// 16x16 shared-memory tiled SGEMM (`C[m x n] = A[m x k] * B[k x n]`) for
+/// pure-Rust DiT attention projections, SwiGLU FFNs, and Mamba SSM layers on
+/// Linux NVIDIA GPUs (RTX 3090 / 4090 / 5090 / DGX Spark GB10, `sm_50+`).
+const TILED_GEMM_F32: &str = r#".version 6.0
+.target sm_50
+.address_size 64
+.visible .entry gemm_f32(
+    .param .u64 a_ptr,
+    .param .u64 b_ptr,
+    .param .u64 c_ptr,
+    .param .u32 m,
+    .param .u32 k,
+    .param .u32 n
+) {
+.shared .align 4 .f32 tile_a[256];
+.shared .align 4 .f32 tile_b[256];
+.reg .pred %p<8>;
+.reg .b32 %r<24>;
+.reg .b64 %rd<16>;
+.reg .f32 %f<6>;
+ld.param.u64 %rd1,[a_ptr]; ld.param.u64 %rd2,[b_ptr]; ld.param.u64 %rd3,[c_ptr];
+ld.param.u32 %r1,[m]; ld.param.u32 %r2,[k]; ld.param.u32 %r3,[n];
+mov.u32 %r4,%tid.x; mov.u32 %r5,%tid.y;
+mov.u32 %r6,%ctaid.x; shl.b32 %r6,%r6,4; add.u32 %r6,%r6,%r4;
+mov.u32 %r7,%ctaid.y; shl.b32 %r7,%r7,4; add.u32 %r7,%r7,%r5;
+shl.b32 %r8,%r5,4; add.u32 %r8,%r8,%r4;
+mov.f32 %f0,0f00000000;
+mov.u32 %r9,0;
+kloop:
+setp.ge.u32 %p1,%r9,%r2; @%p1 bra kdone;
+add.u32 %r10,%r9,%r4;
+mov.f32 %f1,0f00000000;
+setp.lt.u32 %p2,%r7,%r1; setp.lt.u32 %p3,%r10,%r2; and.pred %p2,%p2,%p3;
+@!%p2 bra store_a;
+mad.lo.u32 %r11,%r7,%r2,%r10;
+mul.wide.u32 %rd4,%r11,4; add.u64 %rd5,%rd1,%rd4;
+ld.global.f32 %f1,[%rd5];
+store_a:
+mov.u64 %rd6,tile_a; mul.wide.u32 %rd7,%r8,4; add.u64 %rd6,%rd6,%rd7;
+st.shared.f32 [%rd6],%f1;
+add.u32 %r12,%r9,%r5;
+mov.f32 %f2,0f00000000;
+setp.lt.u32 %p4,%r12,%r2; setp.lt.u32 %p5,%r6,%r3; and.pred %p4,%p4,%p5;
+@!%p4 bra store_b;
+mad.lo.u32 %r13,%r12,%r3,%r6;
+mul.wide.u32 %rd8,%r13,4; add.u64 %rd9,%rd2,%rd8;
+ld.global.f32 %f2,[%rd9];
+store_b:
+mov.u64 %rd10,tile_b; mul.wide.u32 %rd11,%r8,4; add.u64 %rd10,%rd10,%rd11;
+st.shared.f32 [%rd10],%f2;
+bar.sync 0;
+mov.u32 %r14,0;
+inner:
+shl.b32 %r15,%r5,4; add.u32 %r15,%r15,%r14;
+mov.u64 %rd6,tile_a; mul.wide.u32 %rd7,%r15,4; add.u64 %rd6,%rd6,%rd7;
+ld.shared.f32 %f3,[%rd6];
+shl.b32 %r16,%r14,4; add.u32 %r16,%r16,%r4;
+mov.u64 %rd10,tile_b; mul.wide.u32 %rd11,%r16,4; add.u64 %rd10,%rd10,%rd11;
+ld.shared.f32 %f4,[%rd10];
+fma.rn.f32 %f0,%f3,%f4,%f0;
+add.u32 %r14,%r14,1; setp.lt.u32 %p6,%r14,16; @%p6 bra inner;
+bar.sync 0;
+add.u32 %r9,%r9,16;
+bra kloop;
+kdone:
+setp.ge.u32 %p7,%r7,%r1; @%p7 bra done;
+setp.ge.u32 %p7,%r6,%r3; @%p7 bra done;
+mad.lo.u32 %r17,%r7,%r3,%r6;
+mul.wide.u32 %rd12,%r17,4; add.u64 %rd13,%rd3,%rd12;
+st.global.f32 [%rd13],%f0;
+done: ret;
+}
+"#;
+
+/// 9-tap bilinear deformable alignment kernel over CHW features `[c][h][w]`
+/// with per-tap offsets `[18][h][w]` (`dy_k, dx_k`) and modulation masks
+/// `[9][h][w]` (`alpha_k`), used by pure-Rust BasicVSR++/MambaVSR alignment.
+const DEFORMABLE_ALIGN_F32: &str = r#".version 6.0
+.target sm_50
+.address_size 64
+.visible .entry deformable_align_f32(
+    .param .u64 feat_ptr,
+    .param .u64 off_ptr,
+    .param .u64 mask_ptr,
+    .param .u64 out_ptr,
+    .param .u32 channels,
+    .param .u32 height,
+    .param .u32 width
+) {
+.reg .pred %p<6>;
+.reg .b32 %r<28>;
+.reg .b64 %rd<18>;
+.reg .f32 %f<24>;
+ld.param.u64 %rd1,[feat_ptr]; ld.param.u64 %rd2,[off_ptr];
+ld.param.u64 %rd3,[mask_ptr]; ld.param.u64 %rd4,[out_ptr];
+ld.param.u32 %r1,[channels]; ld.param.u32 %r2,[height]; ld.param.u32 %r3,[width];
+mov.u32 %r4,%ctaid.x; shl.b32 %r4,%r4,4; mov.u32 %r5,%tid.x; add.u32 %r4,%r4,%r5;
+mov.u32 %r6,%ctaid.y; shl.b32 %r6,%r6,4; mov.u32 %r7,%tid.y; add.u32 %r6,%r6,%r7;
+mov.u32 %r8,%ctaid.z;
+setp.ge.u32 %p1,%r4,%r3; @%p1 bra done;
+setp.ge.u32 %p1,%r6,%r2; @%p1 bra done;
+setp.ge.u32 %p1,%r8,%r1; @%p1 bra done;
+mul.lo.u32 %r9,%r2,%r3;
+mad.lo.u32 %r10,%r6,%r3,%r4;
+mul.lo.u32 %r11,%r8,%r9;
+mul.wide.u32 %rd5,%r11,4; add.u64 %rd6,%rd1,%rd5;
+cvt.rn.f32.u32 %f1,%r4;
+cvt.rn.f32.u32 %f2,%r6;
+sub.u32 %r12,%r3,1; cvt.rn.f32.u32 %f3,%r12;
+sub.u32 %r13,%r2,1; cvt.rn.f32.u32 %f4,%r13;
+mov.f32 %f0,0f00000000;
+mov.f32 %f22,0f00000000;
+mov.u32 %r14,0;
+tap_loop:
+shl.b32 %r15,%r14,1;
+mad.lo.u32 %r16,%r15,%r9,%r10;
+mul.wide.u32 %rd7,%r16,4; add.u64 %rd8,%rd2,%rd7;
+ld.global.f32 %f5,[%rd8];
+add.u32 %r17,%r16,%r9;
+mul.wide.u32 %rd7,%r17,4; add.u64 %rd8,%rd2,%rd7;
+ld.global.f32 %f6,[%rd8];
+mad.lo.u32 %r18,%r14,%r9,%r10;
+mul.wide.u32 %rd7,%r18,4; add.u64 %rd8,%rd3,%rd7;
+ld.global.f32 %f7,[%rd8];
+add.f32 %f8,%f2,%f5;
+add.f32 %f9,%f1,%f6;
+max.f32 %f8,%f8,0f00000000; min.f32 %f8,%f8,%f4;
+max.f32 %f9,%f9,0f00000000; min.f32 %f9,%f9,%f3;
+cvt.rmi.s32.f32 %r19,%f8;
+cvt.rmi.s32.f32 %r20,%f9;
+cvt.rn.f32.s32 %f10,%r19; sub.f32 %f11,%f8,%f10;
+cvt.rn.f32.s32 %f12,%r20; sub.f32 %f13,%f9,%f12;
+add.s32 %r21,%r19,1; min.s32 %r21,%r21,%r13;
+add.s32 %r22,%r20,1; min.s32 %r22,%r22,%r12;
+mad.lo.s32 %r23,%r19,%r3,%r20; mul.wide.u32 %rd9,%r23,4; add.u64 %rd10,%rd6,%rd9; ld.global.f32 %f14,[%rd10];
+mad.lo.s32 %r24,%r19,%r3,%r22; mul.wide.u32 %rd9,%r24,4; add.u64 %rd10,%rd6,%rd9; ld.global.f32 %f15,[%rd10];
+mad.lo.s32 %r25,%r21,%r3,%r20; mul.wide.u32 %rd9,%r25,4; add.u64 %rd10,%rd6,%rd9; ld.global.f32 %f16,[%rd10];
+mad.lo.s32 %r26,%r21,%r3,%r22; mul.wide.u32 %rd9,%r26,4; add.u64 %rd10,%rd6,%rd9; ld.global.f32 %f17,[%rd10];
+sub.f32 %f18,0f3f800000,%f13;
+mul.f32 %f19,%f14,%f18; fma.rn.f32 %f19,%f15,%f13,%f19;
+mul.f32 %f20,%f16,%f18; fma.rn.f32 %f20,%f17,%f13,%f20;
+sub.f32 %f21,0f3f800000,%f11;
+mul.f32 %f21,%f19,%f21; fma.rn.f32 %f21,%f20,%f11,%f21;
+fma.rn.f32 %f0,%f21,%f7,%f0;
+add.f32 %f22,%f22,%f7;
+add.u32 %r14,%r14,1; setp.lt.u32 %p2,%r14,9; @%p2 bra tap_loop;
+max.f32 %f22,%f22,0f38d1b717;
+div.rn.f32 %f0,%f0,%f22;
+add.u32 %r27,%r11,%r10;
+mul.wide.u32 %rd11,%r27,4; add.u64 %rd12,%rd4,%rd11;
+st.global.f32 [%rd12],%f0;
+done: ret;
+}
+"#;
+
+pub(super) fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>, String> {
+    let api = Api::open()?;
+    let devices = verified_devices(&api)?;
+    let device = select_device(&api, devices, a, m, n)?;
+    let mut m_u32 = u32::try_from(m).map_err(|_| "CUDA matmul m overflow")?;
+    let mut k_u32 = u32::try_from(k).map_err(|_| "CUDA matmul k overflow")?;
+    let mut n_u32 = u32::try_from(n).map_err(|_| "CUDA matmul n overflow")?;
+    let a_bytes = a.len().checked_mul(4).ok_or("CUDA matmul A overflow")?;
+    let b_bytes = b.len().checked_mul(4).ok_or("CUDA matmul B overflow")?;
+    let c_len = m.checked_mul(n).ok_or("CUDA matmul C overflow")?;
+    let c_bytes = c_len.checked_mul(4).ok_or("CUDA matmul C bytes overflow")?;
+
+    let mut context = null_mut();
+    let mut module = null_mut();
+    let mut d_a = 0;
+    let mut d_b = 0;
+    let mut d_c = 0;
+    let res = (|| {
+        unsafe {
+            Api::check((api.context_create)(&mut context, 0, device), "matmul ctx")?;
+            let prog = CString::new(TILED_GEMM_F32).map_err(|_| "invalid matmul PTX")?;
+            Api::check((api.module_load)(&mut module, prog.as_ptr().cast()), "matmul load")?;
+            let mut func = null_mut();
+            Api::check((api.function)(&mut func, module, c"gemm_f32".as_ptr()), "matmul fn")?;
+            Api::check((api.alloc)(&mut d_a, a_bytes), "matmul alloc A")?;
+            Api::check((api.alloc)(&mut d_b, b_bytes), "matmul alloc B")?;
+            Api::check((api.alloc)(&mut d_c, c_bytes), "matmul alloc C")?;
+            Api::check((api.upload)(d_a, a.as_ptr().cast(), a_bytes), "matmul upload A")?;
+            Api::check((api.upload)(d_b, b.as_ptr().cast(), b_bytes), "matmul upload B")?;
+            let mut args = [
+                &mut d_a as *mut Address as *mut c_void,
+                &mut d_b as *mut Address as *mut c_void,
+                &mut d_c as *mut Address as *mut c_void,
+                &mut m_u32 as *mut u32 as *mut c_void,
+                &mut k_u32 as *mut u32 as *mut c_void,
+                &mut n_u32 as *mut u32 as *mut c_void,
+            ];
+            Api::check(
+                (api.launch)(
+                    func,
+                    n_u32.div_ceil(16),
+                    m_u32.div_ceil(16),
+                    1,
+                    16,
+                    16,
+                    1,
+                    0,
+                    null_mut(),
+                    args.as_mut_ptr(),
+                    null_mut(),
+                ),
+                "matmul launch",
+            )?;
+            Api::check((api.sync)(), "matmul sync")?;
+            let mut out = vec![0.0f32; c_len];
+            Api::check((api.download)(out.as_mut_ptr().cast(), d_c, c_bytes), "matmul download")?;
+            Ok(out)
+        }
+    })();
+    unsafe {
+        if d_c != 0 { let _ = (api.free)(d_c); }
+        if d_b != 0 { let _ = (api.free)(d_b); }
+        if d_a != 0 { let _ = (api.free)(d_a); }
+        if !module.is_null() { let _ = (api.module_unload)(module); }
+        if !context.is_null() { let _ = (api.context_destroy)(context); }
+    }
+    res
+}
+
+pub(super) fn deformable_align(
+    features: &[f32],
+    offsets: &[f32],
+    masks: &[f32],
+    channels: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<f32>, String> {
+    let api = Api::open()?;
+    let devices = verified_devices(&api)?;
+    let device = select_device(&api, devices, features, width, height)?;
+    let mut c_u32 = u32::try_from(channels).map_err(|_| "CUDA deform c overflow")?;
+    let mut h_u32 = u32::try_from(height).map_err(|_| "CUDA deform h overflow")?;
+    let mut w_u32 = u32::try_from(width).map_err(|_| "CUDA deform w overflow")?;
+    let f_bytes = features.len().checked_mul(4).ok_or("CUDA deform feat overflow")?;
+    let o_bytes = offsets.len().checked_mul(4).ok_or("CUDA deform off overflow")?;
+    let m_bytes = masks.len().checked_mul(4).ok_or("CUDA deform mask overflow")?;
+
+    let mut context = null_mut();
+    let mut module = null_mut();
+    let mut d_f = 0;
+    let mut d_o = 0;
+    let mut d_m = 0;
+    let mut d_out = 0;
+    let res = (|| {
+        unsafe {
+            Api::check((api.context_create)(&mut context, 0, device), "deform ctx")?;
+            let prog = CString::new(DEFORMABLE_ALIGN_F32).map_err(|_| "invalid deform PTX")?;
+            Api::check((api.module_load)(&mut module, prog.as_ptr().cast()), "deform load")?;
+            let mut func = null_mut();
+            Api::check(
+                (api.function)(&mut func, module, c"deformable_align_f32".as_ptr()),
+                "deform fn",
+            )?;
+            Api::check((api.alloc)(&mut d_f, f_bytes), "deform alloc feat")?;
+            Api::check((api.alloc)(&mut d_o, o_bytes), "deform alloc off")?;
+            Api::check((api.alloc)(&mut d_m, m_bytes), "deform alloc mask")?;
+            Api::check((api.alloc)(&mut d_out, f_bytes), "deform alloc out")?;
+            Api::check((api.upload)(d_f, features.as_ptr().cast(), f_bytes), "deform upload feat")?;
+            Api::check((api.upload)(d_o, offsets.as_ptr().cast(), o_bytes), "deform upload off")?;
+            Api::check((api.upload)(d_m, masks.as_ptr().cast(), m_bytes), "deform upload mask")?;
+            let mut args = [
+                &mut d_f as *mut Address as *mut c_void,
+                &mut d_o as *mut Address as *mut c_void,
+                &mut d_m as *mut Address as *mut c_void,
+                &mut d_out as *mut Address as *mut c_void,
+                &mut c_u32 as *mut u32 as *mut c_void,
+                &mut h_u32 as *mut u32 as *mut c_void,
+                &mut w_u32 as *mut u32 as *mut c_void,
+            ];
+            Api::check(
+                (api.launch)(
+                    func,
+                    w_u32.div_ceil(16),
+                    h_u32.div_ceil(16),
+                    c_u32,
+                    16,
+                    16,
+                    1,
+                    0,
+                    null_mut(),
+                    args.as_mut_ptr(),
+                    null_mut(),
+                ),
+                "deform launch",
+            )?;
+            Api::check((api.sync)(), "deform sync")?;
+            let mut out = vec![0.0f32; features.len()];
+            Api::check((api.download)(out.as_mut_ptr().cast(), d_out, f_bytes), "deform download")?;
+            Ok(out)
+        }
+    })();
+    unsafe {
+        if d_out != 0 { let _ = (api.free)(d_out); }
+        if d_m != 0 { let _ = (api.free)(d_m); }
+        if d_o != 0 { let _ = (api.free)(d_o); }
+        if d_f != 0 { let _ = (api.free)(d_f); }
+        if !module.is_null() { let _ = (api.module_unload)(module); }
+        if !context.is_null() { let _ = (api.context_destroy)(context); }
+    }
+    res
+}

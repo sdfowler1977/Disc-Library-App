@@ -165,7 +165,7 @@ pub struct StudioSession {
     sinks: Vec<Box<dyn PacketSink>>,
     camera_fx: CameraEffects,
     mic_fx: MicEffects,
-    model: Option<SrModel>,
+    live_vsr: upscale::LiveVsrUpscaler,
     sdi: SdiSurface,
     frames: u64,
     pictures: FrameRing,
@@ -209,7 +209,7 @@ impl StudioSession {
             sinks: Vec::new(),
             camera_fx: CameraEffects::default(),
             mic_fx: MicEffects::default(),
-            model: None,
+            live_vsr: upscale::LiveVsrUpscaler::from_runtime(None),
             sdi,
             frames: 0,
             pictures: FrameRing::new(super::basic::CAPTURE_RING_SLOTS),
@@ -389,10 +389,10 @@ impl StudioSession {
         Ok(())
     }
 
-    /// Install the super-resolution model the shared upscaling hook uses -
-    /// the same model slot the Basic mode feeds.
+    /// Install the super-resolution model the shared live VSR hook uses -
+    /// the exact same unified VSR runtime Basic Mode and Disc/File use.
     pub fn set_model(&mut self, model: Option<SrModel>) {
-        self.model = model;
+        self.live_vsr.set_model(model);
     }
 
     /// Attach an output: a recording file, a stream connection or a test
@@ -474,11 +474,9 @@ impl StudioSession {
                 canvas.height,
                 self.settings.studio.upscale_target,
             )? {
-                Some(_) => upscale::upscale_frame(
-                    &canvas,
-                    self.settings.studio.upscale_target,
-                    self.model.as_ref(),
-                )?,
+                Some(_) => self
+                    .live_vsr
+                    .upscale_frame(&canvas, self.settings.studio.upscale_target)?,
                 None => canvas,
             }
         };
