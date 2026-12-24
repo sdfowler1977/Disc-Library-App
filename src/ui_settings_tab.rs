@@ -560,8 +560,8 @@ impl App {
             c.txt(x2, lb2 + 20, sw2, &format!("File: {path_str}"), 11, false, MUTED);
 
             // Live quick-toggle summary rows reading & editing real `studio.json` keys
-            let cur_container = self.studio_settings.get_text("output.container").unwrap_or_else(|_| "mp4".into());
-            let cur_timing = self.studio_settings.get_text("nle.frame_timing").unwrap_or_else(|_| "cfr".into());
+            let cur_disc_fmt = self.studio_settings.get_text("disc.output_container").unwrap_or_else(|_| "auto".into());
+            let cur_auto_repair = self.studio_settings.get_bool("disc.auto_damage_recovery").unwrap_or(true);
             let cur_space = self.studio_settings.get_text("video.color_space").unwrap_or_else(|_| "rec709".into());
             let cur_layout = self.studio_settings.get_text("pro.layout").unwrap_or_else(|_| "broadcast".into());
             let cur_audio_hz = self.studio_settings.get_int("audio.sample_rate_hz").unwrap_or(48000);
@@ -575,9 +575,9 @@ impl App {
                 qrow_y,
                 qw,
                 25,
-                "cfg:cycle:output.container",
-                &format!("Container: {}", cur_container.replace('_', " ").to_uppercase()),
-                0,
+                "cfg:cycle:disc.output_container",
+                &format!("Disc Format: {}", cur_disc_fmt.to_uppercase()),
+                if cur_disc_fmt == "mkv" { 2 } else { 0 },
             );
             self.btn(
                 c,
@@ -585,9 +585,9 @@ impl App {
                 qrow_y,
                 qw,
                 25,
-                "cfg:cycle:nle.frame_timing",
-                &format!("NLE Timing: {}", cur_timing.to_uppercase()),
-                0,
+                "cfg:toggle:disc.auto_damage_recovery",
+                &format!("Auto-repair DVDs: {}", if cur_auto_repair { "On" } else { "Off" }),
+                if cur_auto_repair { 2 } else { 0 },
             );
             self.btn(
                 c,

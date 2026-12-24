@@ -71,16 +71,44 @@ pub struct Profile {
 pub fn profile(path: &Path) -> R<Profile> {
     match source::detect(path)? {
         SourceKind::Mp4 => profile_mp4(path),
-        SourceKind::Matroska => profile_container(path, super::containers::probe_matroska(path)?),
+        SourceKind::Matroska => {
+            let d = super::containers::probe_matroska_detail(path)?;
+            let format = match d.bits_per_channel {
+                10 => "yuv420p10le",
+                12 => "yuv420p12le",
+                _ => "yuv420p",
+            };
+            Ok(Profile {
+                width: d.info.size.0,
+                height: d.info.size.1,
+                video: source::codec_name(d.info.video).into(),
+                audio: source::codec_name(d.info.audio).into(),
+                audio_tracks: d.audio_tracks,
+                subtitles: d.subtitles,
+                duration: d.duration_secs,
+                colour: d.colour,
+                format: format.into(),
+                frame_rate: Some(d.info.fps),
+                pixel_aspect: Some(d.info.par),
+                interlaced: false,
+            })
+        }
         SourceKind::Avi => profile_container(path, super::containers::probe_avi(path)?),
         SourceKind::Asf => profile_container(path, super::containers::probe_asf(path)?),
         SourceKind::ProgramStream | SourceKind::Mpeg2Elementary => {
             profile_elementary(path)
         }
         SourceKind::TransportStream => {
-            let (info, count) = source::probe_transport(path)?;
+            let (info, audio_count, sub_count) = source::probe_transport_detail(path)?;
+            let duration = if info.ticks > 0 {
+                Some(info.ticks as f64 / 10_000_000.0)
+            } else {
+                None
+            };
             let mut profile = profile_container(path, info)?;
-            profile.audio_tracks = count;
+            profile.audio_tracks = audio_count;
+            profile.subtitles = sub_count;
+            profile.duration = duration;
             Ok(profile)
         }
         SourceKind::Ac3Elementary => Ok(Profile {

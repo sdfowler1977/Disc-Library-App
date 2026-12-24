@@ -469,12 +469,29 @@ fn read_transport(path: &Path) -> Result<Clip, String> {
                     video = Some((track.codec, track.bytes));
                 }
             }
+            transport::Codec::Pgs => {}
+            transport::Codec::Hevc | transport::Codec::Vc1 => {
+                return Err("This transport video codec is only supported in lossless preservation mode".into());
+            }
             codec => {
                 let mut sound = match codec {
                     transport::Codec::Ac3 => pcm_from_ac3(&track.bytes)?,
                     transport::Codec::MpegAudio => pcm_from_mp2(&track.bytes)?,
                     transport::Codec::Aac => decode_adts(&track.bytes)?,
-                    transport::Codec::Video | transport::Codec::H264 => unreachable!(),
+                    transport::Codec::Eac3
+                    | transport::Codec::Dts
+                    | transport::Codec::TrueHd
+                    | transport::Codec::Lpcm => {
+                        return Err(format!(
+                            "Unsupported transport audio codec {codec:?} on PID {}",
+                            track.pid
+                        ));
+                    }
+                    transport::Codec::Video
+                    | transport::Codec::H264
+                    | transport::Codec::Hevc
+                    | transport::Codec::Vc1
+                    | transport::Codec::Pgs => unreachable!(),
                 };
                 sound.language = track.language;
                 sound.name = format!("Sound {}", track.pid);

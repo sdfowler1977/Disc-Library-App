@@ -67,9 +67,14 @@ impl Default for Info {
 /// The four character code of a video codec.
 pub const VIDEO_MPEG2: u32 = 0x0000_3231; // '12M2' reversed for the file order
 pub const VIDEO_H264: u32 = 0x3436_3248; // 'H264'
+pub const VIDEO_HEVC: u32 = 0x4356_4548; // 'HEVC'
 pub const AUDIO_MP2: u32 = 0x0000_0050;
 pub const AUDIO_AAC: u32 = 0x0000_1610;
 pub const AUDIO_AC3: u32 = 0x0000_0AC3;
+pub const AUDIO_EAC3: u32 = 0x3343_4145; // 'EAC3'
+pub const AUDIO_DTS: u32 = 0x2053_5444; // 'DTS '
+pub const AUDIO_TRUEHD: u32 = 0x4448_5254; // 'TRHD'
+pub const AUDIO_PCM: u32 = 0x4D43_504C; // 'LPCM'
 
 // The codes of the older codecs the library still holds. Each one is written
 // the same way as the codes above, so the little-endian bytes of the number
@@ -94,6 +99,7 @@ pub const VIDEO_INDEO: u32 = 0x3233_5649; // 'IV32'
 pub fn codec_name(code: u32) -> &'static str {
     match code {
         VIDEO_H264 => "h264",
+        VIDEO_HEVC => "hevc",
         VIDEO_MPEG2 => "mpeg2video",
         VIDEO_MPEG1 => "mpeg1video",
         VIDEO_BINK => "bink",
@@ -110,6 +116,10 @@ pub fn codec_name(code: u32) -> &'static str {
         AUDIO_MP2 => "mp2",
         AUDIO_AAC => "aac",
         AUDIO_AC3 => "ac3",
+        AUDIO_EAC3 => "eac3",
+        AUDIO_DTS => "dts",
+        AUDIO_TRUEHD => "truehd",
+        AUDIO_PCM => "pcm_bluray",
         _ => "",
     }
 }
@@ -184,20 +194,43 @@ pub fn detect(path: &Path) -> R<SourceKind> {
 }
 
 pub(super) fn probe_transport(path: &Path) -> R<(Info, u64)> {
-    use super::transport::{demux, Codec};
-    let tracks = demux(&std::fs::read(path).map_err(|e| e.to_string())?)?;
-    let is_video = |codec: Codec| matches!(codec, Codec::Video | Codec::H264);
-    let count = tracks.iter().filter(|track| !is_video(track.codec)).count();
+    let (info, audio_count, _) = probe_transport_detail(path)?;
+    Ok((info, audio_count))
+}
+
+/// Probes a bounded window of a transport stream (`.m2ts`/`.ts`) without
+/// loading multi-gigabyte Blu-ray streams into RAM, returning `(Info, audio_tracks, subtitle_tracks)`.
+pub(super) fn probe_transport_detail(path: &Path) -> R<(Info, u64, u64)> {
+    use super::transport::{demux_prefix, Codec};
+    let meta_len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    let probe_bytes = if meta_len <= 16 * 1024 * 1024 {
+        std::fs::read(path).map_err(|e| e.to_string())?
+    } else {
+        head(path, 16 * 1024 * 1024)?
+    };
+    let tracks = demux_prefix(&probe_bytes)?;
+    let is_video = |codec: Codec| matches!(codec, Codec::Video | Codec::H264 | Codec::Hevc | Codec::Vc1);
+    let is_sub = |codec: Codec| matches!(codec, Codec::Pgs);
+    let audio_count = tracks
+        .iter()
+        .filter(|t| !is_video(t.codec) && !is_sub(t.codec))
+        .count();
+    let sub_count = tracks.iter().filter(|t| is_sub(t.codec)).count();
     let audio = tracks
         .iter()
-        .filter(|track| !is_video(track.codec))
-        .min_by_key(|track| !track.language.eq_ignore_ascii_case(b"eng"));
+        .filter(|t| !is_video(t.codec) && !is_sub(t.codec))
+        .min_by_key(|t| !t.language.eq_ignore_ascii_case(b"eng"));
     let audio_code = match audio.map(|track| track.codec) {
         Some(Codec::Ac3) => AUDIO_AC3,
+        Some(Codec::Eac3) => AUDIO_EAC3,
+        Some(Codec::Dts) => AUDIO_DTS,
+        Some(Codec::TrueHd) => AUDIO_TRUEHD,
+        Some(Codec::Lpcm) => AUDIO_PCM,
         Some(Codec::Aac) => AUDIO_AAC,
         Some(Codec::MpegAudio) => AUDIO_MP2,
         _ => 0,
     };
+    let ticks = probe_transport_duration_ticks(path, &probe_bytes);
     if let Some(video) = tracks.iter().find(|track| track.codec == Codec::Video) {
         let sequence = super::mpeg2::find_sequence_header(&video.bytes)
             .ok_or("Transport stream has no MPEG-2 sequence header")?;
@@ -209,33 +242,127 @@ pub(super) fn probe_transport(path: &Path) -> R<(Info, u64)> {
         let info = Info {
             size: (sequence.width as u32, sequence.height as u32),
             fps: (sequence.frame_rate_num, sequence.frame_rate_den),
+            ticks,
             video: video_code,
             audio: audio_code,
             ..Info::default()
         };
-        Ok((info, count as u64))
+        Ok((info, audio_count as u64, sub_count as u64))
     } else if let Some(video) = tracks.iter().find(|track| track.codec == Codec::H264) {
-        let (width, height) = probe_annexb_h264_size(&video.bytes).unwrap_or((0, 0));
+        let (width, height) = probe_annexb_h264_size(&video.bytes).unwrap_or((1920, 1080));
         let info = Info {
             size: (width, height),
-            fps: (25, 1),
+            fps: (24000, 1001),
+            ticks,
             video: VIDEO_H264,
             audio: audio_code,
             ..Info::default()
         };
-        Ok((info, count as u64))
-    } else if count > 0 {
+        Ok((info, audio_count as u64, sub_count as u64))
+    } else if tracks.iter().any(|track| track.codec == Codec::Hevc) {
+        let info = Info {
+            size: (3840, 2160),
+            fps: (24000, 1001),
+            ticks,
+            video: VIDEO_HEVC,
+            audio: audio_code,
+            ..Info::default()
+        };
+        Ok((info, audio_count as u64, sub_count as u64))
+    } else if tracks.iter().any(|track| track.codec == Codec::Vc1) {
+        let info = Info {
+            size: (1920, 1080),
+            fps: (24000, 1001),
+            ticks,
+            video: VIDEO_VC1,
+            audio: audio_code,
+            ..Info::default()
+        };
+        Ok((info, audio_count as u64, sub_count as u64))
+    } else if audio_count > 0 {
         let info = Info {
             size: (0, 0),
             fps: (25, 1),
+            ticks,
             video: 0,
             audio: audio_code,
             ..Info::default()
         };
-        Ok((info, count as u64))
+        Ok((info, audio_count as u64, sub_count as u64))
     } else {
         Err("Transport stream has no media tracks".into())
     }
+}
+
+fn scan_ts_pts_range(buf: &[u8], pkt_size: usize, pkt_prefix: usize) -> Option<(u64, u64)> {
+    let mut min_pts: Option<u64> = None;
+    let mut max_pts: Option<u64> = None;
+    for pkt in buf.chunks_exact(pkt_size) {
+        let p = &pkt[pkt_prefix..pkt_prefix + 188];
+        if p[0] != 0x47 || (p[1] & 0x40) == 0 {
+            continue;
+        }
+        let ctrl = (p[3] >> 4) & 3;
+        if (ctrl & 1) == 0 {
+            continue;
+        }
+        let off = if (ctrl & 2) != 0 {
+            5 + usize::from(p[4])
+        } else {
+            4
+        };
+        let Some(pes) = p.get(off..) else {
+            continue;
+        };
+        if pes.len() >= 14 && pes[..3] == [0, 0, 1] && (pes[7] & 0x80) != 0 && pes[8] >= 5 {
+            let pts = ((u64::from(pes[9] & 0x0E)) << 29)
+                | (u64::from(pes[10]) << 22)
+                | ((u64::from(pes[11] & 0xFE)) << 14)
+                | (u64::from(pes[12]) << 7)
+                | (u64::from(pes[13]) >> 1);
+            min_pts = Some(min_pts.map_or(pts, |cur| cur.min(pts)));
+            max_pts = Some(max_pts.map_or(pts, |cur| cur.max(pts)));
+        }
+    }
+    min_pts.zip(max_pts)
+}
+
+fn probe_transport_duration_ticks(path: &Path, head_buf: &[u8]) -> u64 {
+    let Some((pkt_size, pkt_prefix)) = super::transport::packet_layout(head_buf) else {
+        return 0;
+    };
+    let Some((first_pts, head_max)) = scan_ts_pts_range(head_buf, pkt_size, pkt_prefix) else {
+        return 0;
+    };
+    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let last_pts = if file_len > head_buf.len() as u64 {
+        use std::io::{Seek, SeekFrom};
+        let tail_want = (file_len as usize).min(2 * 1024 * 1024);
+        let tail_aligned = (tail_want / pkt_size) * pkt_size;
+        let tail_start = ((file_len - tail_aligned as u64) / pkt_size as u64) * pkt_size as u64;
+        if let Ok(mut f) = File::open(path) {
+            if f.seek(SeekFrom::Start(tail_start)).is_ok() {
+                let mut tbuf = vec![0u8; tail_aligned];
+                if let Ok(n) = f.read(&mut tbuf) {
+                    let n_aligned = (n / pkt_size) * pkt_size;
+                    scan_ts_pts_range(&tbuf[..n_aligned], pkt_size, pkt_prefix)
+                        .map(|(_, hi)| hi)
+                        .unwrap_or(head_max)
+                } else {
+                    head_max
+                }
+            } else {
+                head_max
+            }
+        } else {
+            head_max
+        }
+    } else {
+        head_max
+    };
+    let delta_90k = last_pts.saturating_sub(first_pts);
+    // Convert 90 kHz ticks to 100-ns ticks (10,000,000 / 90,000 = 1000 / 9).
+    (delta_90k * 1000) / 9
 }
 
 fn probe_annexb_h264_size(bytes: &[u8]) -> Option<(u32, u32)> {

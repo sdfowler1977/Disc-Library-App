@@ -3715,6 +3715,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["longest_feature", "all_episodes", "manual"],
         ),
         (
+            "disc.output_container",
+            "Disc output container (Auto uses MKV for Blu-ray PGS/HDR/TrueHD)",
+            "auto",
+            &["auto", "mp4", "mkv"],
+        ),
+        (
             "vhs.tbc_line_lock",
             "Time base corrector line lock",
             "standard",
@@ -3784,6 +3790,11 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("disc.prefer_widescreen", "Prefer widescreen DVD aspect", true),
         ("disc.multi_language_audio", "Save multiple audio language tracks", true),
         ("disc.keep_subtitles", "Preserve disc subtitle tracks", true),
+        (
+            "disc.auto_damage_recovery",
+            "Automatically repair damaged DVDs (extra time; marks unrecoverable gaps)",
+            true,
+        ),
         ("vhs.tbc_enabled", "Analog tape time base corrector", false),
         ("vhs.dropout_concealment", "Analog tape dropout concealment", true),
     ];
@@ -3892,6 +3903,11 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("automation.startup_playbook", "Playbook to run on start", ""),
         ("nle.timecode_start", "Recording start timecode", "01:00:00:00"),
         ("disc.preferred_languages", "Preferred audio and subtitle languages", "eng"),
+        (
+            "disc.aacs_keydb_path",
+            "Blu-ray AACS KEYDB.cfg path (empty for auto-detect)",
+            "",
+        ),
     ];
     for &(key, label, default_val) in studio_texts {
         entries.push(descriptor(

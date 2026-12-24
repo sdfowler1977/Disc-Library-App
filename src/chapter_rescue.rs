@@ -336,6 +336,25 @@ fn edge_targets(idx: &Value, left: u64, right: u64) -> Vec<u64> {
     seeks
 }
 
+/// Human-readable remaining-time estimate shown in damage recovery notifications.
+pub(crate) fn format_eta(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("~{}s left", seconds.max(1))
+    } else if seconds < 3600 {
+        format!("~{}m left", (seconds + 30) / 60)
+    } else {
+        let hrs = seconds / 3600;
+        let mins = ((seconds % 3600) + 30) / 60;
+        if mins >= 60 {
+            format!("~{}h left", hrs + 1)
+        } else if mins == 0 {
+            format!("~{hrs}h left")
+        } else {
+            format!("~{hrs}h {mins}m left")
+        }
+    }
+}
+
 fn gap_clock(n: u64) -> String {
     format!(
         "{:02}:{:02}:{:02}.{:03}",
@@ -349,6 +368,9 @@ fn gap_clock(n: u64) -> String {
 fn subsecond_gap_remains_visible() {
     assert_eq!(gap_clock(5393522), "01:29:53.522");
     assert_eq!(gap_clock(5393922), "01:29:53.922");
+    assert_eq!(format_eta(42), "~42s left");
+    assert_eq!(format_eta(840), "~14m left");
+    assert_eq!(format_eta(8100), "~2h 15m left");
 }
 fn section_rate(path: &Path, pal: bool) -> &'static str {
     if pal {
@@ -426,6 +448,8 @@ impl Job {
         let mut attempts = 0;
         let max_failures = marks.len().max(12);
         let max_attempts = marks.len().saturating_add(12).max(32);
+        let sweep_started = Instant::now();
+        let mut dead_probes_done = 0u64;
         while attempts < max_attempts && failures < max_failures {
             self.check()?;
             let end = parts.last().unwrap().end;
@@ -439,6 +463,21 @@ impl Job {
             if !drives().contains(drive) {
                 break;
             }
+            let remaining_chs = (last as usize).saturating_sub(ch).max(1) as u64;
+            let avg_probe_s = if dead_probes_done > 0 {
+                (sweep_started.elapsed().as_secs() / dead_probes_done).clamp(45, 240)
+            } else {
+                120
+            };
+            let scan_eta = format_eta(remaining_chs.saturating_mul(avg_probe_s));
+            self.event(
+                tx,
+                "Recovering",
+                (target as f32 / limit.max(1) as f32).min(0.95),
+                &format!(
+                    "Damage detected · Repairing DVD · Scanning Ch {ch}/{last} ({scan_eta} max)"
+                ),
+            );
             let dir = base.join(format!("segment-{}", id()));
             fs::create_dir(&dir).msg()?;
             let path = dir.join("feature.mpg");
@@ -446,6 +485,7 @@ impl Job {
             attempts += 1;
             let mut early = false;
             let sectors_total = idx["sectors"].as_u64().unwrap_or(1).max(1);
+            let seg_started = Instant::now();
             let _ = crate::playback::dvd_extract_segment(
                 &drive.root,
                 &dir,
@@ -454,13 +494,21 @@ impl Job {
                 last,
                 seek,
                 None,
-                |done, _tot| {
+                |done, tot| {
                     self.check()?;
+                    let mb = (done * 2048) / 1_000_000;
+                    let eta_str = if done > 256 && tot > done {
+                        let elapsed = seg_started.elapsed().as_secs_f64().max(0.5);
+                        let rate = done as f64 / elapsed;
+                        let rem = ((tot - done) as f64 / rate.max(1.0)).round() as u64;
+                        format!(" · {}", format_eta(rem))
+                    } else {
+                        String::new()
+                    };
                     let note = format!(
-                        "Reading after damage · {:02}:{:02} · {} MB",
+                        "Damage detected · Repairing DVD · Ch {ch}/{last} ({:02}:{:02}) · {mb} MB{eta_str}",
                         target / 60000,
                         target / 1000 % 60,
-                        (done * 2048) / 1_000_000
                     );
                     let fraction =
                         target as f32 / limit.max(1) as f32 + done as f32 / sectors_total as f32;
@@ -468,6 +516,9 @@ impl Job {
                     Ok(())
                 },
             );
+            if file_count(&path) < 1_000_000 {
+                dead_probes_done += 1;
+            }
             if file_count(&path) >= 6_000_000 {
                 if let Ok(t) = stamps(&path, pal, false) {
                     if let Some(&a) = t.first() {
@@ -831,6 +882,7 @@ impl Job {
         let use_detail_recon = parallel_pool.is_none() && h > native_h && !q.grain();
 
         let mut elapsed = 0u64;
+        let render_started = Instant::now();
         let mut written: Vec<std::path::PathBuf> = Vec::new();
         let mut written_ms: Vec<u64> = Vec::new();
         for (i, p) in parts.iter().enumerate() {
@@ -855,51 +907,58 @@ impl Job {
             }
             let duration = p.end - p.start;
             let output = work.join(format!("part{i}.mp4"));
-            let desc = format!(
-                "Recovering {}p · section {} of {}",
-                h,
-                i + 1,
-                parts.len()
-            );
-            self.run_review(
-                tx,
-                &desc,
-                0.76 * elapsed as f32 / source_total.max(1) as f32,
-                0.76 * duration as f32 / source_total.max(1) as f32,
-                |report| {
-                    let mut request = crate::media_pipeline::EncodeRequest {
-                        source: &input,
-                        output: &output,
-                        height: h,
-                        bitrate_kbps: part_bitrate_kbps,
-                        tags: crate::media_pipeline::MediaTags::default(),
-                        chapters: Vec::new(),
-                        cleanup: Default::default(),
-                        deinterlace: if rate == "24000/1001" {
-                            None
-                        } else {
-                            Some(crate::media_pipeline::deinterlace::Parity::Auto)
-                        },
-                        resampler: crate::media_pipeline::scale::Resampler::Lanczos,
-                        frame_rate: Some((rate_n, rate_d)),
-                        target: Some((w, h)),
-                        detail: use_detail_recon,
-                        grain: None,
-                        audio_stream: Some(audio as u8),
-                        audio_out: None,
-                        pad: None,
-                        neural: None,
-                        progress: report,
-                    };
-                    match parallel_pool.as_ref() {
-                        Some(pool) => {
-                            crate::media_pipeline::encode_with_neural_pool(&mut request, pool)
-                                .map(|_| ())
-                        }
-                        None => crate::media_pipeline::encode(&mut request).map(|_| ()),
-                    }
+            let base_frac = 0.76 * elapsed as f32 / source_total.max(1) as f32;
+            let weight = 0.76 * duration as f32 / source_total.max(1) as f32;
+            let mut render_report = |fraction: f32| -> R<()> {
+                self.check()?;
+                let overall = (base_frac + weight * fraction).clamp(0.0, 0.76);
+                let enc_frac = (overall / 0.76).clamp(0.0, 1.0);
+                let eta_tag = if enc_frac >= 0.01 {
+                    let secs = render_started.elapsed().as_secs_f64();
+                    let rem = ((secs / enc_frac as f64) * (1.0 - enc_frac as f64)).round() as u64;
+                    format!(" · {}", format_eta(rem))
+                } else {
+                    " · estimating time".into()
+                };
+                let desc = format!(
+                    "Repairing damaged DVD ({h}p) · section {}/{}{eta_tag}",
+                    i + 1,
+                    parts.len(),
+                );
+                self.event(tx, "Recovering", overall, &desc);
+                Ok(())
+            };
+            let mut request = crate::media_pipeline::EncodeRequest {
+                source: &input,
+                output: &output,
+                height: h,
+                bitrate_kbps: part_bitrate_kbps,
+                tags: crate::media_pipeline::MediaTags::default(),
+                chapters: Vec::new(),
+                cleanup: Default::default(),
+                deinterlace: if rate == "24000/1001" {
+                    None
+                } else {
+                    Some(crate::media_pipeline::deinterlace::Parity::Auto)
                 },
-            )?;
+                resampler: crate::media_pipeline::scale::Resampler::Lanczos,
+                frame_rate: Some((rate_n, rate_d)),
+                target: Some((w, h)),
+                detail: use_detail_recon,
+                grain: None,
+                audio_stream: Some(audio as u8),
+                audio_out: None,
+                pad: None,
+                neural: None,
+                progress: &mut render_report,
+            };
+            match parallel_pool.as_ref() {
+                Some(pool) => {
+                    crate::media_pipeline::encode_with_neural_pool(&mut request, pool)
+                        .map(|_| ())
+                }
+                None => crate::media_pipeline::encode(&mut request).map(|_| ()),
+            }?;
             self.check()?;
             let info = media::probe(&output)?;
             let actual_ms = info.ticks / 10000;
