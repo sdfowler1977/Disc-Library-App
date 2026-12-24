@@ -890,6 +890,13 @@ impl Job {
 
         let mut elapsed = 0u64;
         let render_started = Instant::now();
+        let parts_cache_dir = self.local().join("rendered-parts");
+        let _ = fs::create_dir_all(&parts_cache_dir);
+        let tier_tag = match resolved_tier {
+            crate::temporal_vsr::ResolvedUpscaleMode::Fast => "fast",
+            crate::temporal_vsr::ResolvedUpscaleMode::TemporalAi => "temporal",
+            crate::temporal_vsr::ResolvedUpscaleMode::DeepAi => "deep",
+        };
         let mut written: Vec<std::path::PathBuf> = Vec::new();
         let mut written_ms: Vec<u64> = Vec::new();
         for (i, p) in parts.iter().enumerate() {
@@ -913,6 +920,35 @@ impl Job {
                 input = short;
             }
             let duration = p.end - p.start;
+            // Allow 0.33% (>= 4s) tolerance for NTSC 1001/1000 GOP drift and short exit cells.
+            let tol = (duration / 300).max(4000);
+            let src_len = file_count(&input);
+            let cached_part = parts_cache_dir.join(format!(
+                "part-{i}-{src_len}-{w}x{h}-{part_bitrate_kbps}-{tier_tag}.mp4"
+            ));
+            if cached_part.is_file() {
+                if let Ok(info) = media::probe(&cached_part) {
+                    let actual_ms = info.ticks / 10000;
+                    if actual_ms > 0 && actual_ms.abs_diff(duration) <= tol {
+                        self.event(
+                            tx,
+                            "Recovering",
+                            (0.76 * (elapsed + duration) as f32 / source_total.max(1) as f32)
+                                .clamp(0.0, 0.76),
+                            &format!(
+                                "Reusing verified rendered section {}/{} ({h}p)",
+                                i + 1,
+                                parts.len()
+                            ),
+                        );
+                        written.push(cached_part);
+                        written_ms.push(actual_ms);
+                        elapsed += duration;
+                        continue;
+                    }
+                }
+                let _ = fs::remove_file(&cached_part);
+            }
             let output = work.join(format!("part{i}.mp4"));
             let base_frac = 0.76 * elapsed as f32 / source_total.max(1) as f32;
             let weight = 0.76 * duration as f32 / source_total.max(1) as f32;
@@ -969,14 +1005,19 @@ impl Job {
             self.check()?;
             let info = media::probe(&output)?;
             let actual_ms = info.ticks / 10000;
-            // Allow 0.33% (>= 4s) tolerance for NTSC 1001/1000 GOP drift and short exit cells.
-            let tol = (duration / 300).max(4000);
             if actual_ms.abs_diff(duration) > tol {
                 return Err(format!(
                     "Review section length changed ({actual_ms} ms vs {duration} ms)"
                 ));
             }
-            written.push(output);
+            // Persist the verified rendered section so resuming after any later
+            // interruption never repeats hours of AI upscaling!
+            let final_part = if fs::rename(&output, &cached_part).is_ok() {
+                cached_part
+            } else {
+                output
+            };
+            written.push(final_part);
             written_ms.push(actual_ms);
             elapsed += duration;
         }

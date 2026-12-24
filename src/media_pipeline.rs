@@ -1010,15 +1010,68 @@ fn encode_program_stream(
     neural_pool: Option<&crate::upscale_rust::ParallelNeuralPool>,
 ) -> R<String> {
     let stream_info = PsDemuxer::probe(request.source)?;
-    let audio_info = match request.audio_stream {
+    let (audio_info, effective_audio_stream) = match request.audio_stream {
         Some(stream) => {
             let info = PsDemuxer::probe_audio(request.source, stream)?;
             if !info.has_ac3 && !info.has_mp2 {
                 return Err("The selected audio stream could not be read".into());
             }
-            info
+            (info, Some(stream))
         }
-        None => stream_info.clone(),
+        None => {
+            if stream_info.has_ac3 || stream_info.has_mp2 {
+                (stream_info.clone(), None)
+            } else {
+                // `PsDemuxer::probe` locks onto the first audio packet encountered,
+                // which on DTS+AC3 DVDs can be DTS (0x88) or LPCM (0xA0), masking
+                // decodable AC-3 (0x80..=0x87) or MP2 (0xC0..=0xDF) tracks.
+                // Perform one bounded scan across all audio substreams and pin the
+                // lowest-ID valid AC-3 (preferred) or MP2 track.
+                let mut ac3_ids: Vec<u8> = Vec::new();
+                let mut mp2_ids: Vec<u8> = Vec::new();
+                if let Ok(mut scan) = PsDemuxer::open(request.source).map(PsDemuxer::all_audio) {
+                    while scan.bytes_read() < (4 << 20) {
+                        match scan.next_chunk() {
+                            Ok(Some(chunk)) if chunk.kind == EsKind::Audio => {
+                                if let Some(sub) = chunk.substream_id {
+                                    if (0x80..=0x87).contains(&sub) && !ac3_ids.contains(&sub) {
+                                        ac3_ids.push(sub);
+                                    }
+                                } else if (0xC0..=0xDF).contains(&chunk.stream_id)
+                                    && !mp2_ids.contains(&chunk.stream_id)
+                                {
+                                    mp2_ids.push(chunk.stream_id);
+                                }
+                            }
+                            Ok(Some(_)) => {}
+                            _ => break,
+                        }
+                    }
+                }
+                ac3_ids.sort_unstable();
+                mp2_ids.sort_unstable();
+                let mut chosen = None;
+                for id in ac3_ids {
+                    if let Ok(info) = PsDemuxer::probe_audio(request.source, id) {
+                        if info.has_ac3 {
+                            chosen = Some((info, Some(id)));
+                            break;
+                        }
+                    }
+                }
+                if chosen.is_none() {
+                    for id in mp2_ids {
+                        if let Ok(info) = PsDemuxer::probe_audio(request.source, id) {
+                            if info.has_mp2 {
+                                chosen = Some((info, Some(id)));
+                                break;
+                            }
+                        }
+                    }
+                }
+                chosen.unwrap_or((stream_info.clone(), None))
+            }
+        }
     };
     if !stream_info.has_video {
         return Err("The program stream has no video".into());
@@ -1126,7 +1179,7 @@ fn encode_program_stream(
 
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
     let source_path = request.source.to_path_buf();
-    let audio_stream = request.audio_stream;
+    let audio_stream = effective_audio_stream;
     let deinterlace = request.deinterlace;
     let (source_tx, source_rx) = std::sync::mpsc::sync_channel::<StreamItem>(4);
     let producer = std::thread::Builder::new()
@@ -1140,6 +1193,7 @@ fn encode_program_stream(
                 let mut reader = Mpeg2Reader::new();
                 let mut pictures = Pictures::new(deinterlace);
                 let mut last_bytes = 0u64;
+                let mut decoded_any = false;
                 loop {
                     let Some(chunk) = demuxer.next_chunk()? else {
                         break;
@@ -1154,6 +1208,7 @@ fn encode_program_stream(
                                 if decoded.is_empty() {
                                     break;
                                 }
+                                decoded_any = true;
                                 for picture in decoded {
                                     if let Some((y, cb, cr, width, height)) = pictures.push(picture) {
                                         if source_tx
@@ -1176,10 +1231,11 @@ fn encode_program_stream(
                 }
                 reader.finish();
                 loop {
-                    let decoded = reader.next_pictures()?;
+                    let decoded = reader.next_pictures_eof_tolerant(decoded_any)?;
                     if decoded.is_empty() {
                         break;
                     }
+                    decoded_any = true;
                     for picture in decoded {
                         if let Some((y, cb, cr, width, height)) = pictures.push(picture) {
                             if source_tx
@@ -2288,7 +2344,11 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     let mut drain = |reader: &mut Mpeg2Reader, end: bool| -> R<()> {
         let mut ready: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize)> = Vec::new();
         loop {
-            let decoded = reader.next_pictures()?;
+            let decoded = if end {
+                reader.next_pictures_eof_tolerant(pictures_written > 0 || !ready.is_empty())?
+            } else {
+                reader.next_pictures()?
+            };
             if decoded.is_empty() {
                 break;
             }
@@ -2763,7 +2823,7 @@ fn encode_matroska_from(
         reader.finish();
         let mut ready: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, usize, usize)> = Vec::new();
         loop {
-            let decoded = reader.next_pictures()?;
+            let decoded = reader.next_pictures_eof_tolerant(true)?;
             if decoded.is_empty() {
                 break;
             }
