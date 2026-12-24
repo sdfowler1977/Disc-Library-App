@@ -37,7 +37,8 @@ use disc_os_ffi::encode_settings::{
 use super::scene::{Layer, SourceSpec};
 use super::sources::{FrameSource, SourceKind, ColorSource};
 use super::stream::{
-    Endpoint, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, SrtStreamSink, StreamTracks,
+    Endpoint, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, RtmpVideoCodec, SrtStreamSink,
+    StreamTracks,
 };
 use super::StudioSession;
 use crate::replay_buffer::{ReplayBuffer, ReplayPacket, PacketKind as ReplayKind};
@@ -599,6 +600,7 @@ fn run(
         paused: ad_skip_gate.clone(),
     }));
     let mut program = ProgramOutputs(Vec::new());
+    let has_replay = replay.is_some();
     if let Some(replay) = replay {
         program.0.push(Box::new(ReplaySink { ring: replay, first: true }));
     }
@@ -627,20 +629,46 @@ fn run(
         .filter(|s| !s.trim().is_empty());
     let stream_audio_override: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
 
-    // Replay and ALL live streaming outputs (RTMP, RTMPS, SRT, and WHIP —
-    // including simultaneous multi-destination simulcast fan-out!) share one
-    // hardware-accelerated H.264/Audio program and one media clock, with
-    // independent ResilientSink isolation per target.
+    // Replay and ALL live streaming outputs (RTMP/RTMPS with Enhanced RTMP v2
+    // HEVC/AV1, SRT, and WHIP — including simultaneous multi-destination simulcast
+    // fan-out!) share one hardware-accelerated live encoder and one media clock,
+    // with independent ResilientSink isolation per target.
     let endpoint_text = settings.studio.stream_endpoint.trim().to_string();
     let endpoints = collect_stream_endpoints(&endpoint_text, &extra_endpoints_raw);
     let mut destination_failures: Vec<(String, Arc<Mutex<Option<String>>>)> = Vec::new();
     let enc_cfg = *session.encoder_config();
+    let any_whip = endpoints
+        .iter()
+        .any(|u| matches!(Endpoint::parse(u), Ok(Endpoint::Whip { .. })));
+    let requested_live_codec = if any_whip || (has_replay && endpoints.is_empty()) {
+        // WHIP (RFC 6184) and ReplayBuffer (avc1/avcC MP4) carry H.264.
+        disc_os_ffi::h264_annexb::LiveVideoCodec::H264
+    } else {
+        parse_live_video_codec(&settings.studio.video_codec)
+    };
+    let live_encoder = if !endpoints.is_empty() || !program.0.is_empty() {
+        Some(LiveVideoEncoder::open_codec(
+            enc_cfg.width as usize,
+            enc_cfg.height as usize,
+            settings.studio.fps,
+            settings.studio.video_bitrate_kbps.max(128),
+            settings.studio.encoder,
+            requested_live_codec,
+        ))
+    } else {
+        None
+    };
+    let active_rtmp_codec = live_encoder
+        .as_ref()
+        .map(|e| RtmpVideoCodec::from_live_codec(e.codec()))
+        .unwrap_or(RtmpVideoCodec::H264);
     let rtmp_meta = RtmpStreamMetadata {
         width: enc_cfg.width,
         height: enc_cfg.height,
         fps: settings.studio.fps.max(1),
         video_bitrate_kbps: settings.studio.video_bitrate_kbps,
         audio_bitrate_kbps: settings.studio.audio_bitrate_kbps.max(64),
+        video_codec: active_rtmp_codec,
     };
     let mut live_dests = 0usize;
     for target_url in &endpoints {
@@ -690,13 +718,23 @@ fn run(
     let mut live_encoder_label: Option<String> = None;
     if !program.0.is_empty() {
         let video = session.encoder_config();
-        let encoded = EncodedStreamSink::new(
+        let encoder = live_encoder.unwrap_or_else(|| {
+            LiveVideoEncoder::open_codec(
+                video.width as usize,
+                video.height as usize,
+                settings.studio.fps,
+                settings.studio.video_bitrate_kbps.max(128),
+                settings.studio.encoder,
+                requested_live_codec,
+            )
+        });
+        let encoded = EncodedStreamSink::with_encoder(
             Box::new(program),
+            encoder,
             video.width as usize,
             video.height as usize,
             settings.studio.fps,
             settings.studio.video_bitrate_kbps,
-            settings.studio.encoder,
             dynamic_stream_bitrate,
             stream_audio_override.clone(),
         );
@@ -1851,11 +1889,19 @@ impl PacketSink for ProgramOutputs {
     }
 }
 
+fn parse_live_video_codec(label: &str) -> disc_os_ffi::h264_annexb::LiveVideoCodec {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "hevc" | "h265" | "h.265" | "hvc1" => disc_os_ffi::h264_annexb::LiveVideoCodec::Hevc,
+        "av1" | "av01" => disc_os_ffi::h264_annexb::LiveVideoCodec::Av1,
+        _ => disc_os_ffi::h264_annexb::LiveVideoCodec::H264,
+    }
+}
+
 enum LiveVideoEncoder {
     #[cfg(windows)]
-    HardwareMf(disc_os_ffi::media_mf::MfH264LiveEncoder),
+    HardwareMf(disc_os_ffi::media_mf::MfLiveVideoEncoder),
     #[cfg(target_os = "linux")]
-    HardwareNvenc(disc_os_ffi::media_linux::NvencH264LiveEncoder),
+    HardwareNvenc(disc_os_ffi::media_linux::NvencLiveVideoEncoder),
     SoftwareCabac(crate::media_pipeline::h264::RealH264Encoder),
 }
 
@@ -1867,28 +1913,87 @@ impl LiveVideoEncoder {
         bitrate_kbps: u32,
         preference: super::super::config::EncoderPreference,
     ) -> Self {
+        Self::open_codec(
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            preference,
+            disc_os_ffi::h264_annexb::LiveVideoCodec::H264,
+        )
+    }
+
+    fn open_codec(
+        width: usize,
+        height: usize,
+        fps: u32,
+        bitrate_kbps: u32,
+        preference: super::super::config::EncoderPreference,
+        requested: disc_os_ffi::h264_annexb::LiveVideoCodec,
+    ) -> Self {
+        use disc_os_ffi::h264_annexb::LiveVideoCodec;
         let gop = fps.max(1).saturating_mul(2);
         if preference != super::super::config::EncoderPreference::Software {
             #[cfg(windows)]
-            if let Ok(hw) = disc_os_ffi::media_mf::MfH264LiveEncoder::open(
-                width as u32,
-                height as u32,
-                fps.max(1),
-                bitrate_kbps,
-                gop,
-                true,
-            ) {
-                return Self::HardwareMf(hw);
+            {
+                use disc_os_ffi::media_mf::{MfLiveVideoEncoder, PixelFormat, VideoCodec};
+                let candidates: &[(VideoCodec, PixelFormat)] = match requested {
+                    LiveVideoCodec::Hevc => &[
+                        (VideoCodec::Hevc, PixelFormat::P010),
+                        (VideoCodec::Hevc, PixelFormat::Nv12),
+                        (VideoCodec::H264, PixelFormat::Nv12),
+                    ],
+                    LiveVideoCodec::Av1 => &[
+                        (VideoCodec::Av1, PixelFormat::Nv12),
+                        (VideoCodec::Av1, PixelFormat::P010),
+                        (VideoCodec::H264, PixelFormat::Nv12),
+                    ],
+                    LiveVideoCodec::H264 => &[(VideoCodec::H264, PixelFormat::Nv12)],
+                };
+                for &(vc, pf) in candidates {
+                    if let Ok(hw) = MfLiveVideoEncoder::open_codec(
+                        vc,
+                        pf,
+                        width as u32,
+                        height as u32,
+                        fps.max(1),
+                        bitrate_kbps,
+                        gop,
+                        true,
+                    ) {
+                        return Self::HardwareMf(hw);
+                    }
+                }
             }
             #[cfg(target_os = "linux")]
-            if let Ok(hw) = disc_os_ffi::media_linux::NvencH264LiveEncoder::open(
-                width as u32,
-                height as u32,
-                fps.max(1),
-                bitrate_kbps,
-                gop,
-            ) {
-                return Self::HardwareNvenc(hw);
+            {
+                use disc_os_ffi::media_linux::{NvencLiveVideoEncoder, PixelFormat, VideoCodec};
+                let candidates: &[(VideoCodec, PixelFormat)] = match requested {
+                    LiveVideoCodec::Hevc => &[
+                        (VideoCodec::Hevc, PixelFormat::P010),
+                        (VideoCodec::Hevc, PixelFormat::Nv12),
+                        (VideoCodec::H264, PixelFormat::Nv12),
+                    ],
+                    LiveVideoCodec::Av1 => &[
+                        (VideoCodec::Av1, PixelFormat::Nv12),
+                        (VideoCodec::Av1, PixelFormat::P010),
+                        (VideoCodec::H264, PixelFormat::Nv12),
+                    ],
+                    LiveVideoCodec::H264 => &[(VideoCodec::H264, PixelFormat::Nv12)],
+                };
+                for &(vc, pf) in candidates {
+                    if let Ok(hw) = NvencLiveVideoEncoder::open_codec(
+                        vc,
+                        pf,
+                        width as u32,
+                        height as u32,
+                        fps.max(1),
+                        bitrate_kbps,
+                        gop,
+                    ) {
+                        return Self::HardwareNvenc(hw);
+                    }
+                }
             }
         }
         Self::SoftwareCabac(crate::media_pipeline::h264::RealH264Encoder::new(
@@ -1899,12 +2004,75 @@ impl LiveVideoEncoder {
         ))
     }
 
+    fn codec(&self) -> disc_os_ffi::h264_annexb::LiveVideoCodec {
+        match self {
+            #[cfg(windows)]
+            Self::HardwareMf(hw) => match hw.codec() {
+                disc_os_ffi::media_mf::VideoCodec::H264 => {
+                    disc_os_ffi::h264_annexb::LiveVideoCodec::H264
+                }
+                disc_os_ffi::media_mf::VideoCodec::Hevc => {
+                    disc_os_ffi::h264_annexb::LiveVideoCodec::Hevc
+                }
+                disc_os_ffi::media_mf::VideoCodec::Av1 => {
+                    disc_os_ffi::h264_annexb::LiveVideoCodec::Av1
+                }
+            },
+            #[cfg(target_os = "linux")]
+            Self::HardwareNvenc(hw) => match hw.codec() {
+                disc_os_ffi::media_linux::VideoCodec::H264 => {
+                    disc_os_ffi::h264_annexb::LiveVideoCodec::H264
+                }
+                disc_os_ffi::media_linux::VideoCodec::Hevc => {
+                    disc_os_ffi::h264_annexb::LiveVideoCodec::Hevc
+                }
+                disc_os_ffi::media_linux::VideoCodec::Av1 => {
+                    disc_os_ffi::h264_annexb::LiveVideoCodec::Av1
+                }
+            },
+            Self::SoftwareCabac(_) => disc_os_ffi::h264_annexb::LiveVideoCodec::H264,
+        }
+    }
+
+    fn is_p010(&self) -> bool {
+        match self {
+            #[cfg(windows)]
+            Self::HardwareMf(hw) => {
+                hw.pixel_format() == disc_os_ffi::media_mf::PixelFormat::P010
+            }
+            #[cfg(target_os = "linux")]
+            Self::HardwareNvenc(hw) => {
+                hw.pixel_format() == disc_os_ffi::media_linux::PixelFormat::P010
+            }
+            Self::SoftwareCabac(_) => false,
+        }
+    }
+
     fn label(&self) -> String {
         match self {
             #[cfg(windows)]
-            Self::HardwareMf(hw) => format!("HW {}", hw.friendly_name()),
+            Self::HardwareMf(hw) => {
+                let depth = if hw.pixel_format() == disc_os_ffi::media_mf::PixelFormat::P010 {
+                    " 10-bit"
+                } else {
+                    ""
+                };
+                format!("HW {} ({}{depth})", hw.friendly_name(), hw.codec().label())
+            }
             #[cfg(target_os = "linux")]
-            Self::HardwareNvenc(hw) => format!("HW {}", hw.friendly_name()),
+            Self::HardwareNvenc(hw) => {
+                let depth = if hw.pixel_format() == disc_os_ffi::media_linux::PixelFormat::P010 {
+                    " 10-bit"
+                } else {
+                    ""
+                };
+                let codec_name = match hw.codec() {
+                    disc_os_ffi::media_linux::VideoCodec::H264 => "H.264",
+                    disc_os_ffi::media_linux::VideoCodec::Hevc => "HEVC",
+                    disc_os_ffi::media_linux::VideoCodec::Av1 => "AV1",
+                };
+                format!("HW {} ({codec_name}{depth})", hw.friendly_name())
+            }
             Self::SoftwareCabac(_) => "Pure-Rust CABAC H.264".into(),
         }
     }
@@ -1919,7 +2087,7 @@ struct EncodedStreamSink {
     encoder: LiveVideoEncoder,
     encoder_label: String,
     topology: crate::media_pipeline::compute::ComputeTopology,
-    nv12: Vec<u8>,
+    pixel_buf: Vec<u8>,
     width: usize,
     height: usize,
     fps: u32,
@@ -1927,7 +2095,7 @@ struct EncodedStreamSink {
     active_bitrate_kbps: u32,
     dynamic_bitrate: bool,
     pending_bitrate_kbps: Option<u32>,
-    sent_avcc: bool,
+    sent_config: bool,
     audio_override: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
@@ -1944,13 +2112,42 @@ impl EncodedStreamSink {
     ) -> Self {
         let safe_br = bitrate.max(128);
         let encoder = LiveVideoEncoder::open(width, height, fps, safe_br, preference);
+        Self::with_encoder(
+            inner,
+            encoder,
+            width,
+            height,
+            fps,
+            safe_br,
+            dynamic_bitrate,
+            audio_override,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_encoder(
+        inner: Box<dyn PacketSink>,
+        encoder: LiveVideoEncoder,
+        width: usize,
+        height: usize,
+        fps: u32,
+        bitrate: u32,
+        dynamic_bitrate: bool,
+        audio_override: Arc<Mutex<Option<Vec<u8>>>>,
+    ) -> Self {
+        let safe_br = bitrate.max(128);
         let encoder_label = encoder.label();
+        let buf_len = if encoder.is_p010() {
+            width * height * 3
+        } else {
+            width * height * 3 / 2
+        };
         Self {
             inner,
             encoder,
             encoder_label,
             topology: crate::media_pipeline::active_topology(false),
-            nv12: vec![0u8; width * height * 3 / 2],
+            pixel_buf: vec![0u8; buf_len],
             width,
             height,
             fps: fps.max(1),
@@ -1958,7 +2155,7 @@ impl EncodedStreamSink {
             active_bitrate_kbps: safe_br,
             dynamic_bitrate,
             pending_bitrate_kbps: None,
-            sent_avcc: false,
+            sent_config: false,
             audio_override,
         }
     }
@@ -1967,20 +2164,24 @@ impl EncodedStreamSink {
         &self.encoder_label
     }
 
+    fn active_codec(&self) -> disc_os_ffi::h264_annexb::LiveVideoCodec {
+        self.encoder.codec()
+    }
+
     fn emit_hw_frames(
         &mut self,
-        frames: Vec<disc_os_ffi::h264_annexb::EncodedH264Frame>,
+        frames: Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>,
         pts_ms: u64,
     ) -> R<()> {
         for frame in frames {
-            if frame.keyframe || !self.sent_avcc {
-                if let Some(avcc) = frame.avcc_record {
+            if frame.keyframe || !self.sent_config {
+                if let Some(cfg) = frame.config_record {
                     self.inner.write_packet(&Packet {
                         kind: super::encoder::PacketKind::Config,
                         pts_ms,
-                        bytes: avcc,
+                        bytes: cfg,
                     })?;
-                    self.sent_avcc = true;
+                    self.sent_config = true;
                 }
             }
             self.inner.write_packet(&Packet {
@@ -1990,7 +2191,7 @@ impl EncodedStreamSink {
                     super::encoder::PacketKind::DeltaFrame
                 },
                 pts_ms,
-                bytes: frame.avcc_sample,
+                bytes: frame.sample,
             })?;
         }
         Ok(())
@@ -2006,7 +2207,7 @@ impl EncodedStreamSink {
             ),
         );
         self.encoder_label = self.encoder.label();
-        self.sent_avcc = false;
+        self.sent_config = false;
     }
 }
 
@@ -2045,24 +2246,40 @@ impl PacketSink for EncodedStreamSink {
                 }
                 let send_started = Instant::now();
                 let res = if self.encoder.is_hardware() {
-                    crate::capture::bgra_to_nv12(
-                        &packet.bytes,
-                        self.width,
-                        self.height,
-                        &mut self.nv12,
-                    );
-                    let dur_hns = 10_000_000i64 / i64::from(self.fps.max(1));
-                    let pts_hns = (packet.pts_ms as i64).saturating_mul(10_000);
+                    if self.encoder.is_p010() {
+                        if self.pixel_buf.len() != self.width * self.height * 3 {
+                            self.pixel_buf.resize(self.width * self.height * 3, 0);
+                        }
+                        crate::capture::bgra_to_p010(
+                            &packet.bytes,
+                            self.width,
+                            self.height,
+                            &mut self.pixel_buf,
+                        );
+                    } else {
+                        if self.pixel_buf.len() != self.width * self.height * 3 / 2 {
+                            self.pixel_buf.resize(self.width * self.height * 3 / 2, 0);
+                        }
+                        crate::capture::bgra_to_nv12(
+                            &packet.bytes,
+                            self.width,
+                            self.height,
+                            &mut self.pixel_buf,
+                        );
+                    }
+                    let active_codec = self.encoder.codec();
                     let hw_out = match &mut self.encoder {
                         #[cfg(windows)]
                         LiveVideoEncoder::HardwareMf(hw) => {
-                            hw.encode_nv12(&self.nv12, pts_hns, dur_hns, force_key)
+                            let dur_hns = 10_000_000i64 / i64::from(self.fps.max(1));
+                            let pts_hns = (packet.pts_ms as i64).saturating_mul(10_000);
+                            hw.encode_frame(&self.pixel_buf, pts_hns, dur_hns, force_key)
                         }
                         #[cfg(target_os = "linux")]
                         LiveVideoEncoder::HardwareNvenc(hw) => {
                             let dur_us = 1_000_000u64 / u64::from(self.fps.max(1));
-                            hw.encode_nv12(
-                                &self.nv12,
+                            hw.encode_frame(
+                                &self.pixel_buf,
                                 packet.pts_ms.saturating_mul(1_000),
                                 dur_us,
                                 force_key,
@@ -2072,8 +2289,15 @@ impl PacketSink for EncodedStreamSink {
                     };
                     match hw_out {
                         Ok(frames) => self.emit_hw_frames(frames, packet.pts_ms),
-                        Err(_) => {
-                            // Seamless fallback to pure-Rust CABAC so a live stream never drops.
+                        Err(hw_err) => {
+                            if active_codec != disc_os_ffi::h264_annexb::LiveVideoCodec::H264 {
+                                // Never silently stuff H.264 AVCC bytes into an Enhanced RTMP HEVC/AV1 stream.
+                                return Err(format!(
+                                    "Hardware {} live encoder failed: {hw_err}",
+                                    active_codec.label()
+                                ));
+                            }
+                            // Seamless fallback to pure-Rust CABAC so an H.264 live stream never drops.
                             self.fallback_to_software();
                             force_key = true;
                             let mut rgb = Vec::with_capacity(self.width * self.height * 3);
@@ -2102,7 +2326,7 @@ impl PacketSink for EncodedStreamSink {
                                     pts_ms: packet.pts_ms,
                                     bytes: sw.avcc_record(),
                                 })?;
-                                self.sent_avcc = true;
+                                self.sent_config = true;
                             }
                             self.inner.write_packet(&Packet {
                                 kind: if compressed.keyframe {
@@ -2142,7 +2366,7 @@ impl PacketSink for EncodedStreamSink {
                             pts_ms: packet.pts_ms,
                             bytes: sw.avcc_record(),
                         })?;
-                        self.sent_avcc = true;
+                        self.sent_config = true;
                     }
                     self.inner.write_packet(&Packet {
                         kind: if compressed.keyframe {
@@ -2187,9 +2411,9 @@ impl PacketSink for EncodedStreamSink {
     fn finish(&mut self) -> R<()> {
         let trailing = match &mut self.encoder {
             #[cfg(windows)]
-            LiveVideoEncoder::HardwareMf(hw) => hw.flush().unwrap_or_default(),
+            LiveVideoEncoder::HardwareMf(hw) => hw.flush_frames().unwrap_or_default(),
             #[cfg(target_os = "linux")]
-            LiveVideoEncoder::HardwareNvenc(hw) => hw.flush().unwrap_or_default(),
+            LiveVideoEncoder::HardwareNvenc(hw) => hw.flush_frames().unwrap_or_default(),
             LiveVideoEncoder::SoftwareCabac(_) => Vec::new(),
         };
         if !trailing.is_empty() {
@@ -3017,6 +3241,7 @@ mod tests {
             fps: 30,
             video_bitrate_kbps: 800,
             audio_bitrate_kbps: 128,
+            video_codec: RtmpVideoCodec::H264,
         };
         let sink1 = RtmpStreamSink::connect_with_metadata(
             &ep1,
@@ -3256,6 +3481,166 @@ mod tests {
                 "pref={pref:?} must emit valid avcC"
             );
         }
+    }
+
+    #[test]
+    fn encoded_stream_sink_streams_hardware_av1_over_enhanced_rtmp_v2_when_present() {
+        let encoder = LiveVideoEncoder::open_codec(
+            320,
+            180,
+            30,
+            2_000,
+            super::super::super::config::EncoderPreference::Auto,
+            disc_os_ffi::h264_annexb::LiveVideoCodec::Av1,
+        );
+        if encoder.codec() != disc_os_ffi::h264_annexb::LiveVideoCodec::Av1 {
+            return;
+        }
+        let mut p010 = vec![0u8; 4 * 4 * 3];
+        crate::capture::bgra_to_p010(&vec![255u8; 4 * 4 * 4], 4, 4, &mut p010);
+        assert_eq!(u16::from_le_bytes([p010[0], p010[1]]) >> 6, 940);
+
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut c0c1 = vec![0u8; 1_537];
+            s.read_exact(&mut c0c1).unwrap();
+            let s1 = vec![0x24u8; 1_536];
+            let mut resp = vec![3u8];
+            resp.extend_from_slice(&s1);
+            resp.extend_from_slice(&s1);
+            s.write_all(&resp).unwrap();
+            let mut c2 = vec![0u8; 1_536];
+            s.read_exact(&mut c2).unwrap();
+
+            let mut in_chunk = 128usize;
+            let mut collected = Vec::new();
+            loop {
+                let mut b = [0u8; 1];
+                if s.read_exact(&mut b).is_err() {
+                    break;
+                }
+                let fmt = b[0] >> 6;
+                let mut hdr = vec![0u8; match fmt { 0 => 11, 1 => 7, 2 => 3, _ => 0 }];
+                if !hdr.is_empty() && s.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                if fmt != 0 {
+                    continue;
+                }
+                let len = u32::from_be_bytes([0, hdr[3], hdr[4], hdr[5]]) as usize;
+                let msg_type = hdr[6];
+                let mut payload = Vec::with_capacity(len);
+                while payload.len() < len {
+                    if !payload.is_empty() {
+                        let mut cont = [0u8; 1];
+                        if s.read_exact(&mut cont).is_err() {
+                            break;
+                        }
+                    }
+                    let want = (len - payload.len()).min(in_chunk);
+                    let mut blk = vec![0u8; want];
+                    s.read_exact(&mut blk).unwrap();
+                    payload.extend_from_slice(&blk);
+                }
+                if msg_type == super::super::stream::RTMP_MSG_SET_CHUNK_SIZE {
+                    in_chunk = u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize;
+                    continue;
+                }
+                if msg_type == super::super::stream::RTMP_MSG_COMMAND {
+                    let mut reply = super::super::stream::amf0_string("_result");
+                    reply.extend_from_slice(&super::super::stream::amf0_number(1.0));
+                    reply.extend_from_slice(&super::super::stream::amf0_null());
+                    reply.extend_from_slice(&super::super::stream::amf0_number(1.0));
+                    s.write_all(
+                        &super::super::stream::rtmp_chunk_message(
+                            3,
+                            0,
+                            super::super::stream::RTMP_MSG_COMMAND,
+                            0,
+                            128,
+                            &reply,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    continue;
+                }
+                collected.push((msg_type, payload));
+            }
+            collected
+        });
+
+        let ep = Endpoint::parse(&format!("rtmp://127.0.0.1:{port}/live/av1test")).unwrap();
+        let meta = RtmpStreamMetadata {
+            width: 320,
+            height: 180,
+            fps: 30,
+            video_bitrate_kbps: 2_000,
+            audio_bitrate_kbps: 128,
+            video_codec: RtmpVideoCodec::Av1,
+        };
+        let rtmp = RtmpStreamSink::connect_with_metadata(
+            &ep,
+            StreamTracks::BOTH,
+            meta,
+            RtmpAudioMode::AacLc,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut sink = EncodedStreamSink::with_encoder(
+            Box::new(rtmp),
+            encoder,
+            320,
+            180,
+            30,
+            2_000,
+            false,
+            Arc::new(Mutex::new(None)),
+        );
+        assert_eq!(sink.active_codec(), disc_os_ffi::h264_annexb::LiveVideoCodec::Av1);
+        let mut bgra = vec![0u8; 320 * 180 * 4];
+        for idx in 0..10u64 {
+            for px in bgra.chunks_exact_mut(4) {
+                px[0] = (idx * 20) as u8;
+                px[1] = 110;
+                px[2] = 220u8.saturating_sub((idx * 12) as u8);
+                px[3] = 255;
+            }
+            sink.write_packet(&Packet {
+                kind: if idx == 0 { PacketKind::KeyFrame } else { PacketKind::DeltaFrame },
+                pts_ms: idx * 33,
+                bytes: bgra.clone(),
+            })
+            .unwrap();
+        }
+        sink.finish().unwrap();
+
+        let collected = server.join().unwrap();
+        let av1_seq = collected
+            .iter()
+            .find(|(t, p)| {
+                *t == super::super::stream::RTMP_MSG_VIDEO
+                    && p.len() >= 9
+                    && p[0] == 0x90
+                    && &p[1..5] == b"av01"
+                    && p[5] == 0x81
+            })
+            .expect("Enhanced RTMP v2 AV1 sequence header (0x90 av01 + av1C) missing");
+        assert!(av1_seq.1.len() >= 9);
+        let av1_key = collected
+            .iter()
+            .find(|(t, p)| {
+                *t == super::super::stream::RTMP_MSG_VIDEO
+                    && p.len() > 8
+                    && p[0] == 0x91
+                    && &p[1..5] == b"av01"
+            })
+            .expect("Enhanced RTMP v2 AV1 coded keyframe (0x91 av01 + OBUs) missing");
+        assert!(av1_key.1.len() > 16);
     }
 
     #[test]

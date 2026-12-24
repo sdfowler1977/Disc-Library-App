@@ -387,6 +387,64 @@ pub fn flv_avc_avcc_sample(keyframe: bool, composition_time: i32, avcc_sample: &
     out
 }
 
+/// Video codec negotiated on an RTMP/RTMPS connection.
+///
+/// `H264` uses classic Adobe FLV v10.1 AVC tags (`0x17`/`0x27`), while `Hevc`
+/// (`hvc1`) and `Av1` (`av01`) negotiate Enhanced RTMP v2 (`fourCcList` +
+/// `IsExHeader = 1` extended video headers).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RtmpVideoCodec {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl RtmpVideoCodec {
+    pub fn parse(label: &str) -> Self {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "hevc" | "h265" | "h.265" | "hvc1" => Self::Hevc,
+            "av1" | "av01" => Self::Av1,
+            _ => Self::H264,
+        }
+    }
+
+    pub const fn from_live_codec(codec: disc_os_ffi::h264_annexb::LiveVideoCodec) -> Self {
+        match codec {
+            disc_os_ffi::h264_annexb::LiveVideoCodec::H264 => Self::H264,
+            disc_os_ffi::h264_annexb::LiveVideoCodec::Hevc => Self::Hevc,
+            disc_os_ffi::h264_annexb::LiveVideoCodec::Av1 => Self::Av1,
+        }
+    }
+
+    /// FourCC for Enhanced RTMP v2 (`None` for classic AVC/H.264).
+    pub const fn enhanced_fourcc(self) -> Option<[u8; 4]> {
+        match self {
+            Self::H264 => None,
+            Self::Hevc => Some(*b"hvc1"),
+            Self::Av1 => Some(*b"av01"),
+        }
+    }
+
+    /// Numeric `videocodecid` advertised in AMF0 `onMetaData` (7 for AVC,
+    /// big-endian FourCC integer for Enhanced RTMP v2 HEVC/AV1).
+    pub const fn amf_videocodecid(self) -> f64 {
+        match self {
+            Self::H264 => 7.0,
+            Self::Hevc => u32::from_be_bytes(*b"hvc1") as f64,
+            Self::Av1 => u32::from_be_bytes(*b"av01") as f64,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
+        }
+    }
+}
+
 /// Enhanced RTMP (E-RTMP v2) extended video header carrying FourCC (`b"hvc1"`
 /// for HEVC, `b"av01"` for AV1) with `IsExHeader = 1` (`0x80`).
 pub fn flv_enhanced_video_payload(
@@ -400,6 +458,50 @@ pub fn flv_enhanced_video_payload(
     out.extend_from_slice(&fourcc);
     out.extend_from_slice(payload);
     out
+}
+
+/// Codec-aware FLV/RTMP video sequence header payload: classic AVC `0x17 0x00`
+/// for H.264, or Enhanced RTMP v2 `PacketTypeSequenceStart` (`0x90` + FourCC)
+/// for HEVC (`hvcC`) and AV1 (`av1C`).
+pub fn flv_video_sequence_header(codec: RtmpVideoCodec, config_record: &[u8]) -> Vec<u8> {
+    match codec {
+        RtmpVideoCodec::H264 => flv_avc_sequence_header(config_record),
+        RtmpVideoCodec::Hevc => flv_enhanced_video_payload(1, 0, *b"hvc1", config_record),
+        RtmpVideoCodec::Av1 => flv_enhanced_video_payload(1, 0, *b"av01", config_record),
+    }
+}
+
+/// Codec-aware FLV/RTMP coded video frame payload:
+/// - `H264`: classic AVC NALU (`0x17`/`0x27` `0x01` + SI24 CTS + AVCC sample)
+/// - `Hevc`: E-RTMP v2 `PacketTypeCodedFramesX` (`0x93`/`0xA3` + `"hvc1"` + HVCC)
+///   when `composition_time == 0`, or `PacketTypeCodedFrames` (`0x91`/`0xA1` + `"hvc1"` + SI24 CTS + HVCC)
+/// - `Av1`: E-RTMP v2 `PacketTypeCodedFrames` (`0x91`/`0xA1` + `"av01"` + raw OBU access unit)
+pub fn flv_video_coded_frame(
+    codec: RtmpVideoCodec,
+    keyframe: bool,
+    composition_time: i32,
+    sample: &[u8],
+) -> Vec<u8> {
+    let frame_type: u8 = if keyframe { 1 } else { 2 };
+    match codec {
+        RtmpVideoCodec::H264 => flv_avc_avcc_sample(keyframe, composition_time, sample),
+        RtmpVideoCodec::Hevc => {
+            if composition_time == 0 {
+                flv_enhanced_video_payload(frame_type, 3, *b"hvc1", sample)
+            } else {
+                let ct = composition_time as u32;
+                let mut out = Vec::with_capacity(8 + sample.len());
+                out.push(0x80 | ((frame_type & 0x07) << 4) | 1);
+                out.extend_from_slice(b"hvc1");
+                out.push(((ct >> 16) & 0xFF) as u8);
+                out.push(((ct >> 8) & 0xFF) as u8);
+                out.push((ct & 0xFF) as u8);
+                out.extend_from_slice(sample);
+                out
+            }
+        }
+        RtmpVideoCodec::Av1 => flv_enhanced_video_payload(frame_type, 1, *b"av01", sample),
+    }
 }
 
 /// The FLV audio-tag payload for one block of little-endian 16-bit PCM
@@ -484,6 +586,17 @@ pub fn amf0_ecma_array(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
         out.extend_from_slice(value);
     }
     out.extend_from_slice(&[0x00, 0x00, 0x09]);
+    out
+}
+
+/// AMF0 strict array: marker 0x0A, 32-bit BE item count, then encoded items
+/// (used for Enhanced RTMP v2 `fourCcList` negotiation in `connect`).
+pub fn amf0_strict_array(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![0x0A];
+    out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+    for item in items {
+        out.extend_from_slice(item);
+    }
     out
 }
 
@@ -919,6 +1032,7 @@ pub struct RtmpStreamMetadata {
     pub fps: u32,
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
+    pub video_codec: RtmpVideoCodec,
 }
 
 impl Default for RtmpStreamMetadata {
@@ -929,6 +1043,7 @@ impl Default for RtmpStreamMetadata {
             fps: 30,
             video_bitrate_kbps: 6_000,
             audio_bitrate_kbps: 192,
+            video_codec: RtmpVideoCodec::H264,
         }
     }
 }
@@ -1111,6 +1226,13 @@ impl RtmpConnection {
     /// Standard Adobe RTMP / FMLE `connect` -> `createStream` -> `publish`
     /// sequence with valid AMF0 Transaction IDs and leading `/` on `tcUrl`.
     pub fn publish(&mut self, endpoint: &Endpoint) -> R<()> {
+        self.publish_with_codec(endpoint, RtmpVideoCodec::H264)
+    }
+
+    /// Standard Adobe RTMP + Enhanced RTMP v2 `connect` -> `createStream` -> `publish`
+    /// sequence, announcing `fourCcList` (`["hvc1", "av01"]`) in the `connect` command
+    /// object whenever streaming HEVC or AV1.
+    pub fn publish_with_codec(&mut self, endpoint: &Endpoint, codec: RtmpVideoCodec) -> R<()> {
         let (app, stream) = endpoint
             .rtmp_parts()
             .ok_or("The SRT endpoint does not carry an RTMP application")?;
@@ -1121,22 +1243,26 @@ impl RtmpConnection {
             endpoint.port(),
             app
         );
+        let mut connect_fields: Vec<(&str, Vec<u8>)> = vec![
+            ("app", amf0_string(app)),
+            ("type", amf0_string("nonprivate")),
+            ("flashVer", amf0_string("FMLE/3.0 (compatible; DiscLibraryStudio)")),
+            ("tcUrl", amf0_string(&tc_url)),
+            ("fpad", amf0_bool(false)),
+            ("capabilities", amf0_number(15.0)),
+            ("audioCodecs", amf0_number(0x0400 as f64)), // SUPPORT_SND_AAC
+            ("videoCodecs", amf0_number(0x0080 as f64)), // SUPPORT_VID_H264
+            ("videoFunction", amf0_number(1.0)),
+        ];
+        if codec.enhanced_fourcc().is_some() {
+            connect_fields.push((
+                "fourCcList",
+                amf0_strict_array(&[amf0_string("hvc1"), amf0_string("av01")]),
+            ));
+        }
         self.command(
             "connect",
-            &[
-                amf0_number(1.0),
-                amf0_object(&[
-                    ("app", amf0_string(app)),
-                    ("type", amf0_string("nonprivate")),
-                    ("flashVer", amf0_string("FMLE/3.0 (compatible; DiscLibraryStudio)")),
-                    ("tcUrl", amf0_string(&tc_url)),
-                    ("fpad", amf0_bool(false)),
-                    ("capabilities", amf0_number(15.0)),
-                    ("audioCodecs", amf0_number(0x0400 as f64)), // SUPPORT_SND_AAC
-                    ("videoCodecs", amf0_number(0x0080 as f64)), // SUPPORT_VID_H264
-                    ("videoFunction", amf0_number(1.0)),
-                ]),
-            ],
+            &[amf0_number(1.0), amf0_object(&connect_fields)],
         )?;
         let reply = self.command("createStream", &[amf0_number(2.0), amf0_null()])?;
         if let Some(id) = parse_stream_id(&reply) {
@@ -1168,7 +1294,7 @@ impl RtmpConnection {
             fields.push(("width", amf0_number(f64::from(meta.width))));
             fields.push(("height", amf0_number(f64::from(meta.height))));
             fields.push(("framerate", amf0_number(f64::from(meta.fps.max(1)))));
-            fields.push(("videocodecid", amf0_number(7.0))); // AVC / H.264
+            fields.push(("videocodecid", amf0_number(meta.video_codec.amf_videocodecid())));
             fields.push(("videodatarate", amf0_number(f64::from(meta.video_bitrate_kbps))));
         }
         if tracks.audio {
@@ -1268,7 +1394,7 @@ impl RtmpStreamSink {
         timeout: Duration,
     ) -> R<Self> {
         let mut connection = RtmpConnection::connect_endpoint(endpoint, timeout)?;
-        connection.publish(endpoint)?;
+        connection.publish_with_codec(endpoint, metadata.video_codec)?;
         connection.send_metadata(tracks, metadata)?;
         let aac_bitrate = metadata.audio_bitrate_kbps.max(64);
         let aac = crate::media_pipeline::aac::AacPcmStream::new(
@@ -1355,7 +1481,7 @@ impl RtmpStreamSink {
                     .spawn(move || {
                         let res = (|| -> R<RtmpConnection> {
                             let mut conn = RtmpConnection::connect_endpoint(&endpoint, timeout)?;
-                            conn.publish(&endpoint)?;
+                            conn.publish_with_codec(&endpoint, meta.video_codec)?;
                             conn.send_metadata(tracks, meta)?;
                             Ok(conn)
                         })();
@@ -1403,8 +1529,8 @@ impl RtmpStreamSink {
                 self.dropped_packets += 1;
                 return Err("RTMP_RETRYABLE: waiting for key frame".into());
             }
-            if let Some(avcc) = self.video_config_cache.clone() {
-                let seq = flv_avc_sequence_header(&avcc);
+            if let Some(cfg) = self.video_config_cache.clone() {
+                let seq = flv_video_sequence_header(self.metadata.video_codec, &cfg);
                 self.write_rtmp(RTMP_MSG_VIDEO, 5, packet.pts_ms as u32, &seq)?;
             }
             self.needs_keyframe = false;
@@ -1412,15 +1538,17 @@ impl RtmpStreamSink {
         let timestamp = u32::try_from(packet.pts_ms).unwrap_or(u32::MAX);
         match packet.kind {
             PacketKind::Config => {
-                let payload = flv_avc_sequence_header(&packet.bytes);
+                let payload = flv_video_sequence_header(self.metadata.video_codec, &packet.bytes);
                 self.write_rtmp(RTMP_MSG_VIDEO, 5, timestamp, &payload)
             }
             PacketKind::KeyFrame => {
-                let payload = flv_avc_avcc_sample(true, 0, &packet.bytes);
+                let payload =
+                    flv_video_coded_frame(self.metadata.video_codec, true, 0, &packet.bytes);
                 self.write_rtmp(RTMP_MSG_VIDEO, 5, timestamp, &payload)
             }
             PacketKind::DeltaFrame => {
-                let payload = flv_avc_avcc_sample(false, 0, &packet.bytes);
+                let payload =
+                    flv_video_coded_frame(self.metadata.video_codec, false, 0, &packet.bytes);
                 self.write_rtmp(RTMP_MSG_VIDEO, 5, timestamp, &payload)
             }
             PacketKind::Audio => match self.audio_mode {
@@ -2540,6 +2668,155 @@ mod tests {
         assert_eq!(collected[4].0, RTMP_MSG_AUDIO);
         assert_eq!(&collected[4].2[0..2], &[0xAF, 0x01]);
         assert!(collected[4].2.len() > 4, "AAC-LC frame must carry encoded bitstream bytes");
+    }
+
+    #[test]
+    fn enhanced_rtmp_v2_negotiates_fourcc_and_streams_hevc_and_av1() {
+        for (codec, expected_fourcc, key_hdr, delta_hdr) in [
+            (RtmpVideoCodec::Hevc, *b"hvc1", 0x93u8, 0xA3u8),
+            (RtmpVideoCodec::Av1, *b"av01", 0x91u8, 0xA1u8),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let saw_fourcc_list = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let saw_flag = saw_fourcc_list.clone();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut hello = vec![0u8; 1_537];
+                stream.read_exact(&mut hello).unwrap();
+                let s1 = vec![0x33u8; 1_536];
+                let mut resp = vec![3u8];
+                resp.extend_from_slice(&s1);
+                resp.extend_from_slice(&s1);
+                stream.write_all(&resp).unwrap();
+                let mut c2 = vec![0u8; 1_536];
+                stream.read_exact(&mut c2).unwrap();
+
+                let mut in_chunk = 128u32;
+                let mut headers = HashMap::new();
+                let mut collected = Vec::new();
+                while let Ok((msg_type, _csid, _ts, payload)) =
+                    read_message(&mut stream, in_chunk, &mut headers)
+                {
+                    if msg_type == RTMP_MSG_SET_CHUNK_SIZE && payload.len() >= 4 {
+                        in_chunk = u32::from_be_bytes(payload[..4].try_into().unwrap());
+                        continue;
+                    }
+                    if msg_type == RTMP_MSG_COMMAND {
+                        let cmd = amf0_command_name(&payload).unwrap_or_default();
+                        if cmd == "connect" {
+                            let text = String::from_utf8_lossy(&payload);
+                            if text.contains("fourCcList")
+                                && text.contains("hvc1")
+                                && text.contains("av01")
+                            {
+                                saw_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            let mut reply = amf0_string("_result");
+                            reply.extend_from_slice(&amf0_number(1.0));
+                            reply.extend_from_slice(&amf0_null());
+                            reply.extend_from_slice(&amf0_object(&[(
+                                "code",
+                                amf0_string("NetConnection.Connect.Success"),
+                            )]));
+                            stream
+                                .write_all(
+                                    &rtmp_chunk_message(3, 0, RTMP_MSG_COMMAND, 0, 128, &reply)
+                                        .unwrap(),
+                                )
+                                .unwrap();
+                        } else if cmd == "createStream" {
+                            let mut reply = amf0_string("_result");
+                            reply.extend_from_slice(&amf0_number(2.0));
+                            reply.extend_from_slice(&amf0_null());
+                            reply.extend_from_slice(&amf0_number(1.0));
+                            stream
+                                .write_all(
+                                    &rtmp_chunk_message(3, 0, RTMP_MSG_COMMAND, 0, 128, &reply)
+                                        .unwrap(),
+                                )
+                                .unwrap();
+                        } else if cmd == "publish" {
+                            let mut reply = amf0_string("onStatus");
+                            reply.extend_from_slice(&amf0_number(0.0));
+                            reply.extend_from_slice(&amf0_null());
+                            reply.extend_from_slice(&amf0_object(&[(
+                                "code",
+                                amf0_string("NetStream.Publish.Start"),
+                            )]));
+                            stream
+                                .write_all(
+                                    &rtmp_chunk_message(5, 0, RTMP_MSG_COMMAND, 1, 128, &reply)
+                                        .unwrap(),
+                                )
+                                .unwrap();
+                        }
+                        continue;
+                    }
+                    collected.push((msg_type, payload));
+                }
+                collected
+            });
+
+            let ep = Endpoint::parse(&format!("rtmp://127.0.0.1:{port}/live/ertmp")).unwrap();
+            let meta = RtmpStreamMetadata {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                video_bitrate_kbps: 8_000,
+                audio_bitrate_kbps: 192,
+                video_codec: codec,
+            };
+            let mut sink = RtmpStreamSink::connect_with_metadata(
+                &ep,
+                StreamTracks::BOTH,
+                meta,
+                RtmpAudioMode::AacLc,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let cfg = vec![0x81, 0x04, 0x0C, 0x00];
+            let key_bytes = vec![0xAA, 0xBB, 0xCC, 0xDD];
+            let delta_bytes = vec![0x11, 0x22, 0x33];
+            sink.send_packet(&Packet { kind: PacketKind::Config, pts_ms: 0, bytes: cfg.clone() })
+                .unwrap();
+            sink.send_packet(&Packet {
+                kind: PacketKind::KeyFrame,
+                pts_ms: 0,
+                bytes: key_bytes.clone(),
+            })
+            .unwrap();
+            sink.send_packet(&Packet {
+                kind: PacketKind::DeltaFrame,
+                pts_ms: 16,
+                bytes: delta_bytes.clone(),
+            })
+            .unwrap();
+            sink.finish().unwrap();
+
+            let collected = server.join().unwrap();
+            assert!(
+                saw_fourcc_list.load(std::sync::atomic::Ordering::SeqCst),
+                "{codec:?} must advertise fourCcList in RTMP connect"
+            );
+            assert_eq!(collected.len(), 4);
+            assert_eq!(collected[0].0, RTMP_MSG_DATA);
+            // Enhanced RTMP v2 SequenceStart (IsExHeader=1, KeyFrame=1, PacketType=0 => 0x90) + FourCC + config
+            assert_eq!(collected[1].0, RTMP_MSG_VIDEO);
+            assert_eq!(collected[1].1[0], 0x90);
+            assert_eq!(&collected[1].1[1..5], &expected_fourcc);
+            assert_eq!(&collected[1].1[5..], &cfg[..]);
+            // KeyFrame
+            assert_eq!(collected[2].0, RTMP_MSG_VIDEO);
+            assert_eq!(collected[2].1[0], key_hdr);
+            assert_eq!(&collected[2].1[1..5], &expected_fourcc);
+            assert_eq!(&collected[2].1[5..], &key_bytes[..]);
+            // DeltaFrame
+            assert_eq!(collected[3].0, RTMP_MSG_VIDEO);
+            assert_eq!(collected[3].1[0], delta_hdr);
+            assert_eq!(&collected[3].1[1..5], &expected_fourcc);
+            assert_eq!(&collected[3].1[5..], &delta_bytes[..]);
+        }
     }
 
     #[test]
