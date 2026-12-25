@@ -4229,3 +4229,233 @@ fn remediation_blockers_hdmv_conformance_cue_containment_streaming_and_r16_polic
     assert!(disc_os_ffi::optical_burn::build_mmc_data_mode_page_05(0x0011, false).is_some());
     assert!(disc_os_ffi::optical_burn::build_mmc_data_mode_page_05(0x0041, true).is_none());
 }
+
+#[test]
+fn pure_udf250_multisession_finalization_dvd_menu_vm_and_mmc6_burn_protocol_e2e() {
+    let s = Scratch::new("audit-remediation-e2e");
+    let data = s.dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    // 1. Pure UDF 2.50 open -> append session 2 -> finalize -> reject session 3 via real CLI.
+    let f1 = s.dir.join("session1.txt");
+    let f2 = s.dir.join("session2.txt");
+    let f3 = s.dir.join("session3.txt");
+    fs::write(&f1, b"pure-udf250-session-one-payload\n").unwrap();
+    fs::write(&f2, b"pure-udf250-session-two-payload\n").unwrap();
+    fs::write(&f3, b"pure-udf250-session-three-rejected\n").unwrap();
+    let udf_iso = s.dir.join("pure_udf250_multi.iso");
+
+    let m1 = cli_json(
+        &data,
+        &[
+            "--disc-mastering",
+            "master_iso",
+            &json!({
+                "output": udf_iso,
+                "volume_label": "PURE_UDF_E2E",
+                "filesystem": "udf250",
+                "finalize_disc": false,
+                "sources": [{"source": f1, "disc_path": "s1/one.txt"}]
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(m1["verified"], true);
+    assert_eq!(m1["finalized"], false);
+    assert_eq!(m1["session_count"], 1);
+
+    let v1 = cli_json(
+        &data,
+        &["--disc-mastering", "verify", &json!({"path": udf_iso}).to_string()],
+    );
+    assert_eq!(v1["verified"], true);
+    assert_eq!(v1["finalized"], false);
+    assert_eq!(v1["session_count"], 1);
+
+    let m2 = cli_json(
+        &data,
+        &[
+            "--disc-mastering",
+            "append_session",
+            &json!({
+                "image": udf_iso,
+                "finalize_disc": true,
+                "sources": [{"source": f2, "disc_path": "s2/two.txt"}]
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(m2["verified"], true);
+    assert_eq!(m2["finalized"], true);
+    assert_eq!(m2["session_count"], 2);
+
+    let v2 = cli_json(
+        &data,
+        &["--disc-mastering", "verify", &json!({"path": udf_iso}).to_string()],
+    );
+    assert_eq!(v2["verified"], true);
+    assert_eq!(v2["finalized"], true);
+    assert_eq!(v2["session_count"], 2);
+    verify_iso_external(
+        &udf_iso,
+        &[("s1/one.txt", &f1), ("s2/two.txt", &f2)],
+        false,
+    );
+
+    // Appending onto a finalized pure UDF 2.50 image must fail cleanly.
+    let rej = bin_cmd(&data)
+        .args([
+            "--disc-mastering",
+            "append_session",
+            &json!({
+                "image": udf_iso,
+                "finalize_disc": true,
+                "sources": [{"source": f3, "disc_path": "s3/three.txt"}]
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run disc-library append_session");
+    assert!(
+        !rej.status.success(),
+        "append_session must fail on finalized pure UDF 2.50 image"
+    );
+    let rej_err = String::from_utf8_lossy(&rej.stderr);
+    assert!(
+        rej_err.contains("finalized"),
+        "expected finalized refusal, got: {rej_err}"
+    );
+
+    // 2. DVD-Video menu PGC pre-commands == 0, post-commands == 1 (JumpTT 1), infinite still,
+    //    and Nav Pack JumpVTS_PTT operand byte order [0x30, 0x05, 0x00, ch, 0x01, 0x01, 0x00, 0x00].
+    let src_mp4 = s.dir.join("dvd_menu_clip.mp4");
+    write_native_h264_mp4(&src_mp4, 640, 360, 30, 12, false, 0, 440.0);
+    let dvd_with_menu = s.dir.join("dvd_with_menu");
+    let dvd_no_menu = s.dir.join("dvd_no_menu");
+
+    let authored_menu = cli_json(
+        &data,
+        &[
+            "--disc-mastering",
+            "author_dvd",
+            &json!({
+                "source": src_mp4,
+                "output": dvd_with_menu,
+                "menu_title": "CHAPTER TEST",
+                "include_menu": true,
+                "chapters": [
+                    {"start_ms": 0, "title": "Opening"},
+                    {"start_ms": 150, "title": "Middle"},
+                    {"start_ms": 300, "title": "Finale"}
+                ]
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(authored_menu["verified"], true);
+
+    let vmg_ifo = fs::read(dvd_with_menu.join("VIDEO_TS/VIDEO_TS.IFO")).unwrap();
+    let pgc = 2 * 2048 + 32;
+    let cmd_off = u16::from_be_bytes([vmg_ifo[pgc + 0xE4], vmg_ifo[pgc + 0xE5]]) as usize;
+    let pre_cmds = u16::from_be_bytes([vmg_ifo[pgc + cmd_off], vmg_ifo[pgc + cmd_off + 1]]);
+    let post_cmds = u16::from_be_bytes([vmg_ifo[pgc + cmd_off + 2], vmg_ifo[pgc + cmd_off + 3]]);
+    assert_eq!(pre_cmds, 0, "VMGM menu PGC must not jump past menu in pre-commands");
+    assert_eq!(post_cmds, 1, "VMGM menu PGC must keep JumpTT 1 in post-commands");
+    assert_eq!(
+        &vmg_ifo[pgc + cmd_off + 8..pgc + cmd_off + 16],
+        &[0x30, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]
+    );
+    let cpb_off = u16::from_be_bytes([vmg_ifo[pgc + 0xE8], vmg_ifo[pgc + 0xE9]]) as usize;
+    assert_eq!(vmg_ifo[pgc + cpb_off + 2], 0xFF, "menu cell must pause indefinitely");
+
+    let menu_vob = fs::read(dvd_with_menu.join("VIDEO_TS/VIDEO_TS.VOB")).unwrap();
+    let hli = 45 + 0x5E;
+    let btn_base = hli + 46;
+    assert_eq!(menu_vob[hli + 17], 3, "menu Nav Pack must expose 3 chapter buttons");
+    for ch in 1..=3u8 {
+        let b = btn_base + usize::from(ch - 1) * 18;
+        assert_eq!(
+            &menu_vob[b + 10..b + 18],
+            &[0x30, 0x05, 0x00, ch, 0x01, 0x01, 0x00, 0x00],
+            "chapter {ch} button must carry spec JumpVTS_PTT(pttn={ch}, vtsn=1, vts_ttn=1)"
+        );
+    }
+
+    let authored_no_menu = cli_json(
+        &data,
+        &[
+            "--disc-mastering",
+            "author_dvd",
+            &json!({
+                "source": src_mp4,
+                "output": dvd_no_menu,
+                "include_menu": false
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(authored_no_menu["verified"], true);
+    let vmg_no_menu = fs::read(dvd_no_menu.join("VIDEO_TS/VIDEO_TS.IFO")).unwrap();
+    let cmd_off_nm =
+        u16::from_be_bytes([vmg_no_menu[pgc + 0xE4], vmg_no_menu[pgc + 0xE5]]) as usize;
+    assert_eq!(
+        u16::from_be_bytes([vmg_no_menu[pgc + cmd_off_nm], vmg_no_menu[pgc + cmd_off_nm + 1]]),
+        1
+    );
+    assert_eq!(
+        u16::from_be_bytes([
+            vmg_no_menu[pgc + cmd_off_nm + 2],
+            vmg_no_menu[pgc + cmd_off_nm + 3]
+        ]),
+        0
+    );
+
+    // 3. MMC-6 binary SAO CUE sheet, Track 1 pregap -150 anchor, and profile-aware finalization.
+    let tracks: Vec<disc_os_ffi::optical_burn::CddaCueTrackEntry> = (1..=12u8)
+        .map(|t| disc_os_ffi::optical_burn::CddaCueTrackEntry {
+            track_number: t,
+            index00_frame: if t > 1 { Some(u64::from(t - 1) * 3655 - 75) } else { None },
+            index01_frame: u64::from(t - 1) * 3655,
+            pregap_frames: if t == 1 { 300 } else { 75 },
+        })
+        .collect();
+    let cue = disc_os_ffi::optical_burn::build_mmc_sao_cue_sheet(&tracks, 45_000, false);
+    let t12 = cue
+        .chunks_exact(8)
+        .find(|l| l[1] == 12 && l[2] == 1)
+        .expect("Track 12 binary TNO 0x0C");
+    // 300 + 11 * 3655 = 40505 frames = 09:00:05
+    assert_eq!(t12, &[0x01, 0x0C, 0x01, 0x00, 0x00, 9, 0, 5]);
+    let layout = disc_os_ffi::optical_burn::compute_cdda_sao_layout(&tracks, Some(-11_634), 45_000);
+    assert_eq!(layout.pregap_start_lba, -150);
+    assert_eq!(layout.audio_start_lba, 150);
+    assert_eq!(layout.leadin_rw_span, Some((-11_634, 11_484)));
+    assert_eq!(
+        disc_os_ffi::optical_burn::build_mmc_finalize_plan(0x0043),
+        disc_os_ffi::optical_burn::MmcFinalizePlan::SkipSyncOnly
+    );
+    assert_eq!(
+        disc_os_ffi::optical_burn::build_mmc_finalize_plan(0x0012),
+        disc_os_ffi::optical_burn::MmcFinalizePlan::SkipSyncOnly
+    );
+    assert!(matches!(
+        disc_os_ffi::optical_burn::build_mmc_finalize_plan(0x001A),
+        disc_os_ffi::optical_burn::MmcFinalizePlan::BestEffortStopFormat([0x5B, 0, 0x02, ..])
+    ));
+    assert!(matches!(
+        disc_os_ffi::optical_burn::build_mmc_finalize_plan(0x001B),
+        disc_os_ffi::optical_burn::MmcFinalizePlan::CloseRequired {
+            primary_close: [0x5B, 0, 0x06, ..],
+            fallback_close: Some([0x5B, 0, 0x05, ..]),
+            ..
+        }
+    ));
+    assert!(matches!(
+        disc_os_ffi::optical_burn::build_mmc_finalize_plan(0x0041),
+        disc_os_ffi::optical_burn::MmcFinalizePlan::CloseRequired {
+            primary_close: [0x5B, 0, 0x05, ..],
+            fallback_close: Some([0x5B, 0, 0x06, ..]),
+            ..
+        }
+    ));
+}

@@ -1493,7 +1493,11 @@ fn build_nav_pack(
             s[b + 7] = down & 0x3F;
             s[b + 8] = i + 1;
             s[b + 9] = i + 1;
-            s[b + 10..b + 18].copy_from_slice(&[0x30, 0x05, 0x00, 0x01, 0x00, i + 1, 0x00, 0x00]);
+            // DVD-Video VM JumpVTS_PTT (0x30 0x05):
+            //   bytes 2..3 (lower 10 bits) = pttn (1-based chapter number)
+            //   byte 4 (lower 7 bits)      = vtsn (1-based VTS number = 1)
+            //   byte 5 (lower 7 bits)      = vts_ttn (1-based title within VTS = 1)
+            s[b + 10..b + 18].copy_from_slice(&[0x30, 0x05, 0x00, i + 1, 0x01, 0x01, 0x00, 0x00]);
         }
     }
 
@@ -2419,7 +2423,7 @@ fn build_vmg_ifo(chapters: u16, menu_vob_sectors: u32, aspect: DvdAspect, dvd_fp
     let ut = 2 * SECTOR_SIZE;
     let menu_cmd: [u8; 8] = [0x30, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
     let cmd_bytes = 8usize;
-    let pgc_len = 0xEC + 8 + cmd_bytes + if menu_vob_sectors > 0 { 28 } else { 0 };
+    let pgc_len = 0xEC + 8 + cmd_bytes + if menu_vob_sectors > 0 { 2 + 24 + 4 } else { 0 };
     buf[ut..ut + 2].copy_from_slice(&1u16.to_be_bytes());
     buf[ut + 4..ut + 8].copy_from_slice(&((16 + 16 + pgc_len - 1) as u32).to_be_bytes());
     buf[ut + 8..ut + 10].copy_from_slice(b"en");
@@ -2440,17 +2444,35 @@ fn build_vmg_ifo(chapters: u16, menu_vob_sectors: u32, aspect: DvdAspect, dvd_fp
     write_default_clut(&mut buf[pgc + 0xA4..pgc + 0xE4]);
     buf[pgc + 0xE4..pgc + 0xE6].copy_from_slice(&0xECu16.to_be_bytes());
     let cmd_pos = pgc + 0xEC;
-    buf[cmd_pos..cmd_pos + 2].copy_from_slice(&1u16.to_be_bytes());
+    if menu_vob_sectors > 0 {
+        // When a rendered menu VOB is present, keep pre-commands empty so compliant players
+        // display VIDEO_TS.VOB and pause on its infinite-still cell; place JumpTT 1 in
+        // post-commands as a fallback if playback exits the menu without a button press.
+        buf[cmd_pos..cmd_pos + 2].copy_from_slice(&0u16.to_be_bytes()); // nr_of_pre_cmds
+        buf[cmd_pos + 2..cmd_pos + 4].copy_from_slice(&1u16.to_be_bytes()); // nr_of_post_cmds
+    } else {
+        // Without a menu VOB, jump directly to Title 1 via pre-command.
+        buf[cmd_pos..cmd_pos + 2].copy_from_slice(&1u16.to_be_bytes()); // nr_of_pre_cmds
+        buf[cmd_pos + 2..cmd_pos + 4].copy_from_slice(&0u16.to_be_bytes()); // nr_of_post_cmds
+    }
     buf[cmd_pos + 6..cmd_pos + 8].copy_from_slice(&((8 + cmd_bytes - 1) as u16).to_be_bytes());
     buf[cmd_pos + 8..cmd_pos + 16].copy_from_slice(&menu_cmd);
 
     if menu_vob_sectors > 0 {
-        let cpb_off = 0xEC + 8 + cmd_bytes;
+        let pgm_off = 0xEC + 8 + cmd_bytes;
+        buf[pgc + 0xE6..pgc + 0xE8].copy_from_slice(&(pgm_off as u16).to_be_bytes());
+        buf[pgc + pgm_off] = 1; // Program 1 -> Cell 1 (padded to even boundary)
+
+        let cpb_off = pgm_off + 2;
         buf[pgc + 0xE8..pgc + 0xEA].copy_from_slice(&(cpb_off as u16).to_be_bytes());
         let cp = pgc + cpb_off;
+        buf[cp + 2] = 0xFF; // still_time = 0xFF (infinite still until user selects a button)
         buf[cp + 4..cp + 8].copy_from_slice(&encode_dvd_time_ms(1000, dvd_fps));
         buf[cp + 8..cp + 12].copy_from_slice(&0u32.to_be_bytes());
+        buf[cp + 12..cp + 16].copy_from_slice(&0u32.to_be_bytes());
+        buf[cp + 16..cp + 20].copy_from_slice(&0u32.to_be_bytes());
         buf[cp + 20..cp + 24].copy_from_slice(&(menu_vob_sectors - 1).to_be_bytes());
+
         let cpos_off = cpb_off + 24;
         buf[pgc + 0xEA..pgc + 0xEC].copy_from_slice(&(cpos_off as u16).to_be_bytes());
         buf[pgc + cpos_off..pgc + cpos_off + 2].copy_from_slice(&1u16.to_be_bytes());
@@ -3454,4 +3476,67 @@ pub fn verify_dvd_video_dir(root: &Path) -> Result<VerifiedDvdReport, String> {
         file_sha256,
         verified: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vmg_ifo_menu_pgc_displays_menu_with_infinite_still_and_post_cmd_fallback() {
+        let with_menu = build_vmg_ifo(4, 12, DvdAspect::Ratio16x9, 30);
+        let pgc = 2 * SECTOR_SIZE + 32;
+        assert_eq!(with_menu[pgc + 2], 1, "menu PGC has 1 program");
+        assert_eq!(with_menu[pgc + 3], 1, "menu PGC has 1 cell");
+
+        let cmd_off = u16::from_be_bytes([with_menu[pgc + 0xE4], with_menu[pgc + 0xE5]]) as usize;
+        let pre_cmds = u16::from_be_bytes([with_menu[pgc + cmd_off], with_menu[pgc + cmd_off + 1]]);
+        let post_cmds =
+            u16::from_be_bytes([with_menu[pgc + cmd_off + 2], with_menu[pgc + cmd_off + 3]]);
+        assert_eq!(pre_cmds, 0, "menu PGC must have 0 pre-commands so players display VIDEO_TS.VOB");
+        assert_eq!(post_cmds, 1, "menu PGC must place JumpTT 1 in post-commands");
+        assert_eq!(
+            &with_menu[pgc + cmd_off + 8..pgc + cmd_off + 16],
+            &[0x30, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]
+        );
+
+        let pgm_off = u16::from_be_bytes([with_menu[pgc + 0xE6], with_menu[pgc + 0xE7]]) as usize;
+        assert_ne!(pgm_off, 0, "menu PGC must include PGC_PGMAP");
+        assert_eq!(with_menu[pgc + pgm_off], 1);
+
+        let cpb_off = u16::from_be_bytes([with_menu[pgc + 0xE8], with_menu[pgc + 0xE9]]) as usize;
+        let cp = pgc + cpb_off;
+        assert_eq!(with_menu[cp + 2], 0xFF, "menu cell must set infinite still_time (0xFF)");
+        assert_eq!(u32::from_be_bytes(with_menu[cp + 8..cp + 12].try_into().unwrap()), 0);
+        assert_eq!(u32::from_be_bytes(with_menu[cp + 20..cp + 24].try_into().unwrap()), 11);
+
+        // Without menu VOB, pre-command JumpTT 1 runs immediately.
+        let no_menu = build_vmg_ifo(4, 0, DvdAspect::Ratio16x9, 30);
+        let pre_no_menu =
+            u16::from_be_bytes([no_menu[pgc + cmd_off], no_menu[pgc + cmd_off + 1]]);
+        let post_no_menu =
+            u16::from_be_bytes([no_menu[pgc + cmd_off + 2], no_menu[pgc + cmd_off + 3]]);
+        assert_eq!(pre_no_menu, 1);
+        assert_eq!(post_no_menu, 0);
+    }
+
+    #[test]
+    fn nav_pack_menu_buttons_encode_jumpvts_ptt_with_spec_operand_order() {
+        let nav = build_nav_pack(0, 10, 90_000, 180_000, 0, 1, 1, 30, Some(5));
+        let pci = 45usize;
+        let hli = pci + 0x5E;
+        let btn_base = hli + 46;
+        assert_eq!(nav[hli + 17], 5);
+        for i in 0..5u8 {
+            let b = btn_base + usize::from(i) * 18;
+            let cmd = &nav[b + 10..b + 18];
+            assert_eq!(
+                cmd,
+                &[0x30, 0x05, 0x00, i + 1, 0x01, 0x01, 0x00, 0x00],
+                "button {} must encode JumpVTS_PTT(pttn={}, vtsn=1, vts_ttn=1)",
+                i + 1,
+                i + 1
+            );
+        }
+    }
 }

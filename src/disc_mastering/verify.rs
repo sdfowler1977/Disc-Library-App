@@ -40,6 +40,7 @@ impl VerifiedOpticalArtifact {
                 "joliet_file_count": r.joliet_files.len(),
                 "udf_file_count": r.udf_files.len(),
                 "session_count": r.session_count,
+                "finalized": r.finalized,
                 "verified": r.verified,
             }),
             Self::DvdVideo(r) => json!({

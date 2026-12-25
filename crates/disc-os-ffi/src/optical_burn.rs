@@ -222,13 +222,126 @@ fn apply_profile_capability(caps: &mut BurnerCapabilities, profile: u16) {
     }
 }
 
-fn frames_to_bcd_msf(frames: u64) -> (u8, u8, u8) {
-    let to_bcd = |v: u8| ((v / 10) << 4) | (v % 10);
+/// Convert a Red Book frame count into pure binary MMC-6 `(MIN, SEC, FRAME)` bytes
+/// (`0..=99`, `0..=59`, `0..=74`) per T10 SCSI MMC-6 §6.33 `SEND CUE SHEET (0x5D)`.
+fn frames_to_mmc_msf(frames: u64) -> (u8, u8, u8) {
     let total_secs = frames / 75;
     let ff = (frames % 75) as u8;
-    let mm = ((total_secs / 60) % 100) as u8;
+    let mm = (total_secs / 60).min(99) as u8;
     let ss = (total_secs % 60) as u8;
-    (to_bcd(mm), to_bcd(ss), to_bcd(ff))
+    (mm, ss, ff)
+}
+
+/// Red Book / MMC-6 Session-At-Once LBA layout for an Audio CD burn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CddaSaoLayout {
+    /// Total Track 1 pregap frames (>= 150 per Red Book), starting at LBA -150 (`00:00:00`).
+    pub pregap_frames: i32,
+    /// Signed LBA where Track 1 pregap begins (always `-150` in Red Book / MMC-6 SAO).
+    pub pregap_start_lba: i32,
+    /// LBA where BIN audio (`INDEX 01` of Track 1) begins (`(pregap_frames - 150) as u32`).
+    pub audio_start_lba: u32,
+    /// Physical Lead-In R-W span `(start_lba, sector_count)` ending at LBA `-151` (`-150 - start_lba`).
+    pub leadin_rw_span: Option<(i32, usize)>,
+    /// Program-area sectors consumed at LBA >= 0 (`audio_start_lba + total_bin_frames`).
+    pub program_area_sectors: u64,
+}
+
+/// Compute the exact Red Book / MMC-6 SAO LBA layout for Audio CD burning.
+///
+/// Per IEC 60908 and T10 MMC-6 §6.33, Track 1 `INDEX 00` (`00:00:00`) is always anchored at
+/// signed LBA `-150`, physical Lead-In always ends at LBA `-151` (`total_li = -150 - li_lba`),
+/// Track 1 pregap spans `[-150, -150 + pregap_frames - 1]`, and Track 1 `INDEX 01` (BIN frame 0)
+/// begins at LBA `(pregap_frames - 150)`.
+pub fn compute_cdda_sao_layout(
+    tracks: &[CddaCueTrackEntry],
+    leadin_start_lba: Option<i32>,
+    total_bin_frames: u64,
+) -> CddaSaoLayout {
+    let pregap_frames = tracks
+        .first()
+        .map_or(150u64, |t| t.pregap_frames.max(150))
+        .min(i32::MAX as u64) as i32;
+    let pregap_start_lba = -150i32;
+    let audio_start_lba = (pregap_frames - 150) as u32;
+    let leadin_rw_span = leadin_start_lba
+        .filter(|&l| l < -150)
+        .map(|li_lba| (li_lba, (-150 - li_lba) as usize));
+    let program_area_sectors = u64::from(audio_start_lba).saturating_add(total_bin_frames);
+    CddaSaoLayout {
+        pregap_frames,
+        pregap_start_lba,
+        audio_start_lba,
+        leadin_rw_span,
+        program_area_sectors,
+    }
+}
+
+/// Profile-specific SCSI MMC-6 `CLOSE TRACK/SESSION (0x5B)` finalization strategy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MmcFinalizePlan {
+    /// Random-access rewritable / defect-managed media (`BD-RE`, `BD-R RRM`, `DVD-RAM`,
+    /// `DVD-RW Restricted Overwrite`): no open track or session exists; `SYNCHRONIZE CACHE (0x35)`
+    /// completes the write.
+    SkipSyncOnly,
+    /// `DVD+RW`: issue best-effort `CLOSE TRACK/SESSION` (Close Function `0x02`, stop background
+    /// format / de-icing) and tolerate drive refusal when background format is idle.
+    BestEffortStopFormat([u8; 10]),
+    /// Sequential write-once / rewritable media: optional best-effort track close (`0x01`),
+    /// followed by a required primary close/finalize CDB and optional fallback finalize CDB.
+    CloseRequired {
+        optional_close_track: Option<[u8; 10]>,
+        primary_close: [u8; 10],
+        fallback_close: Option<[u8; 10]>,
+    },
+}
+
+/// Build the SCSI MMC-6 `CLOSE TRACK/SESSION (0x5B)` finalization plan for `profile_code`.
+pub fn build_mmc_finalize_plan(profile_code: u16) -> MmcFinalizePlan {
+    let close_cdb = |func: u8, track: u16| -> [u8; 10] {
+        [
+            0x5B,
+            0x00,
+            func,
+            0x00,
+            (track >> 8) as u8,
+            track as u8,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ]
+    };
+    match profile_code {
+        // Random-access media without sequential tracks/sessions: rely on SYNCHRONIZE CACHE (0x35).
+        0x0012 | 0x0013 | 0x0042 | 0x0043 => MmcFinalizePlan::SkipSyncOnly,
+        // DVD+RW: best-effort stop background format (Close Function 0x02); tolerate idle rejection.
+        0x001A => MmcFinalizePlan::BestEffortStopFormat(close_cdb(0x02, 0)),
+        // CD-R / CD-RW and DVD-R / DVD-RW Sequential / DVD-R DL: close track then close session/border (0x02).
+        0x0009 | 0x000A | 0x0011 | 0x0014 | 0x0015 | 0x0016 => MmcFinalizePlan::CloseRequired {
+            optional_close_track: Some(close_cdb(0x01, 0x00FF)),
+            primary_close: close_cdb(0x02, 0),
+            fallback_close: None,
+        },
+        // DVD+R / DVD+R DL: Finalize Disc (0x06), falling back to minimal-radius Finalize (0x05).
+        0x001B | 0x002B => MmcFinalizePlan::CloseRequired {
+            optional_close_track: Some(close_cdb(0x01, 0x00FF)),
+            primary_close: close_cdb(0x06, 0),
+            fallback_close: Some(close_cdb(0x05, 0)),
+        },
+        // BD-R SRM: Finalize Disc minimal closure (0x05), falling back to full Finalize Disc (0x06).
+        0x0041 => MmcFinalizePlan::CloseRequired {
+            optional_close_track: Some(close_cdb(0x01, 0x00FF)),
+            primary_close: close_cdb(0x05, 0),
+            fallback_close: Some(close_cdb(0x06, 0)),
+        },
+        // Conservative default for unknown sequential profiles.
+        _ => MmcFinalizePlan::CloseRequired {
+            optional_close_track: Some(close_cdb(0x01, 0x00FF)),
+            primary_close: close_cdb(0x02, 0),
+            fallback_close: None,
+        },
+    }
 }
 
 /// Parse vendor, model, and revision ASCII fields from a standard 36-byte SCSI `INQUIRY` (`0x12`) response.
@@ -430,20 +543,21 @@ pub fn build_mmc_sao_cue_sheet(
     cue.extend_from_slice(&[0x01, 0x00, 0x00, leadin_form, 0x00, 0x00, 0x00, 0x00]);
 
     for (i, tr) in tracks.iter().enumerate() {
-        let tno = ((tr.track_number / 10) << 4) | (tr.track_number % 10);
+        // Per T10 SCSI MMC-6 §6.33 SEND CUE SHEET, TNO and MIN/SEC/FRAME are pure binary (hex), not BCD.
+        let tno = tr.track_number;
         if i == 0 {
-            // Track 1 pregap starts at 00:00:00 in SAO disc time
+            // Track 1 pregap starts at 00:00:00 (LBA -150) in SAO disc time
             cue.extend_from_slice(&[0x01, tno, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
         } else if let Some(idx00) = tr.index00_frame {
-            let (m, s, f) = frames_to_bcd_msf(leadin_offset + idx00);
+            let (m, s, f) = frames_to_mmc_msf(leadin_offset + idx00);
             cue.extend_from_slice(&[0x01, tno, 0x00, 0x00, 0x00, m, s, f]);
         }
-        let (m, s, f) = frames_to_bcd_msf(leadin_offset + tr.index01_frame);
+        let (m, s, f) = frames_to_mmc_msf(leadin_offset + tr.index01_frame);
         cue.extend_from_slice(&[0x01, tno, 0x01, 0x00, 0x00, m, s, f]);
     }
 
     // Lead-out descriptor (Track 0xAA, Index 01)
-    let (lm, ls, lf) = frames_to_bcd_msf(leadin_offset + total_bin_frames);
+    let (lm, ls, lf) = frames_to_mmc_msf(leadin_offset + total_bin_frames);
     cue.extend_from_slice(&[0x01, 0xAA, 0x01, 0x01, 0x00, lm, ls, lf]);
     cue
 }
@@ -934,25 +1048,39 @@ mod platform {
         )
         .map_err(|e| format!("Synchronize cache failed: {e}"))?;
 
-        // 5. CLOSE TRACK / SESSION / FINALIZE
+        // 5. CLOSE TRACK / SESSION / FINALIZE (profile-aware per SCSI MMC-6 §6.4)
         if params.finalize {
             on_progress("finalizing", total_sectors, total_sectors);
-            // Close track (0x01) then close session/finalize (0x02).
-            let _ = sg_cmd(
-                &file,
-                &[0x5B, 0, 0x01, 0, 0, 0xFF, 0, 0, 0, 0],
-                SG_DXFER_NONE,
-                &mut [],
-                180_000,
-            );
-            sg_cmd(
-                &file,
-                &[0x5B, 0, 0x02, 0, 0, 0, 0, 0, 0, 0],
-                SG_DXFER_NONE,
-                &mut [],
-                180_000,
-            )
-            .map_err(|e| format!("Disc finalization failed: {e}"))?;
+            match build_mmc_finalize_plan(info.current_profile_code) {
+                MmcFinalizePlan::SkipSyncOnly => {}
+                MmcFinalizePlan::BestEffortStopFormat(cdb) => {
+                    let _ = sg_cmd(&file, &cdb, SG_DXFER_NONE, &mut [], 180_000);
+                }
+                MmcFinalizePlan::CloseRequired {
+                    optional_close_track,
+                    primary_close,
+                    fallback_close,
+                } => {
+                    if let Some(track_cdb) = optional_close_track {
+                        let _ = sg_cmd(&file, &track_cdb, SG_DXFER_NONE, &mut [], 180_000);
+                    }
+                    if let Err(primary_err) =
+                        sg_cmd(&file, &primary_close, SG_DXFER_NONE, &mut [], 180_000)
+                    {
+                        if let Some(fb_cdb) = fallback_close {
+                            sg_cmd(&file, &fb_cdb, SG_DXFER_NONE, &mut [], 180_000).map_err(
+                                |fb_err| {
+                                    format!(
+                                        "Disc finalization failed (primary: {primary_err}; fallback: {fb_err})"
+                                    )
+                                },
+                            )?;
+                        } else {
+                            return Err(format!("Disc finalization failed: {primary_err}"));
+                        }
+                    }
+                }
+            }
         }
 
         // 6. Optional streaming read-back verification (bounded 64 KiB comparison window)
@@ -1072,9 +1200,11 @@ mod platform {
         }
 
         let total_frames = bin_len / CDDA_SECTOR_SIZE as u64;
-        if info.free_sectors > 0 && total_frames > info.free_sectors {
+        let prelim_layout = compute_cdda_sao_layout(tracks, None, total_frames);
+        if info.free_sectors > 0 && prelim_layout.program_area_sectors > info.free_sectors {
             return Err(format!(
-                "Audio CD requires {total_frames} frames but {} has only {} free sectors",
+                "Audio CD requires {} program sectors but {} has only {} free sectors",
+                prelim_layout.program_area_sectors,
                 device_path.display(),
                 info.free_sectors
             ));
@@ -1111,7 +1241,7 @@ mod platform {
         let mut probe_caps = BurnerCapabilities::default();
         let (_, supports_cdtext_rw) = query_mmc_profile(&file, &mut probe_caps);
         let leadin_start_lba = query_disc_info(&file).and_then(|(_, _, _, lba)| lba);
-        let pregap = tracks[0].pregap_frames.max(150) as i32;
+        let layout = compute_cdda_sao_layout(tracks, leadin_start_lba, total_frames);
 
         // Configure Write Parameters Mode Page (0x05) for SAO Raw 2352-byte CD-DA.
         let mut mode_page = build_mmc_sao_mode_page_05(params.finalize);
@@ -1132,7 +1262,7 @@ mod platform {
             .map_err(|e| format!("Configure CD-DA SAO write mode failed: {e}"))?;
 
         // Only advertise Lead-In Data Form 0x41 when the drive supports R-W Lead-In CD-Text,
-        // reports a valid ATIP Lead-In start LBA (< -pregap), and accepts SEND CUE SHEET with 0x41.
+        // reports a valid ATIP Lead-In start LBA (< -150), and accepts SEND CUE SHEET with 0x41.
         let mut cdtext_written = false;
         let send_cue_with_flag = |with_cdtext: bool| -> io::Result<()> {
             let mut cue_sheet = build_mmc_sao_cue_sheet(tracks, total_frames, with_cdtext);
@@ -1152,14 +1282,14 @@ mod platform {
             sg_cmd(&file, &cue_cdb, SG_DXFER_TO_DEV, &mut cue_sheet, 30_000)
         };
 
-        let mut active_cdtext_leadin: Option<(i32, &[[u8; 18]])> = None;
-        if let (Some(packs), true, Some(li_lba)) = (
+        let mut active_cdtext_leadin: Option<(i32, usize, &[[u8; 18]])> = None;
+        if let (Some(packs), true, Some((li_lba, total_li))) = (
             cdt_packs.as_deref(),
             supports_cdtext_rw,
-            leadin_start_lba.filter(|&l| l < -pregap),
+            layout.leadin_rw_span,
         ) {
             if send_cue_with_flag(true).is_ok() {
-                active_cdtext_leadin = Some((li_lba, packs));
+                active_cdtext_leadin = Some((li_lba, total_li, packs));
             } else {
                 send_cue_with_flag(false)
                     .map_err(|e| format!("SEND CUE SHEET failed: {e}"))?;
@@ -1169,10 +1299,9 @@ mod platform {
         }
 
         // When Data Form 0x41 was accepted, transmit the exact 96-byte Packed R-W CD-Text Lead-In
-        // sectors from `leadin_start_lba` up to `-pregap - 1` before writing Track 1 pregap.
-        if let Some((li_lba, packs)) = active_cdtext_leadin {
+        // sectors from `li_lba` up to `-151` (`-150 - li_lba` sectors) before Track 1 pregap.
+        if let Some((li_lba, total_li, packs)) = active_cdtext_leadin {
             const CDTEXT_CHUNK_SECTORS: usize = 256; // 256 * 96 = 24,576 bytes
-            let total_li = (-pregap - li_lba) as usize;
             let mut rw_buf = vec![0u8; CDTEXT_CHUNK_SECTORS * 96];
             let mut done = 0usize;
             while done < total_li {
@@ -1208,13 +1337,20 @@ mod platform {
             cdtext_written = true;
         }
 
-        // Write Track 1 pregap silence (-pregap..-1 signed LBA) before LBA 0.
+        // Write Track 1 pregap silence starting at Red Book/MMC-6 LBA -150 (`00:00:00`) for
+        // `layout.pregap_frames` frames (splitting cleanly at LBA 0 when pregap > 150).
         const CHUNK_FRAMES: usize = 27; // 27 * 2352 = 63,504 bytes (< 64 KiB)
         let mut zero_buf = vec![0u8; CHUNK_FRAMES * CDDA_SECTOR_SIZE];
         let mut pg_done = 0i32;
-        while pg_done < pregap {
-            let batch = ((pregap - pg_done) as usize).min(CHUNK_FRAMES);
-            let lba_u32 = (-pregap + pg_done) as u32;
+        while pg_done < layout.pregap_frames {
+            let start_signed = layout.pregap_start_lba + pg_done;
+            let max_chunk = if start_signed < 0 {
+                ((-start_signed) as usize).min(CHUNK_FRAMES)
+            } else {
+                CHUNK_FRAMES
+            };
+            let batch = ((layout.pregap_frames - pg_done) as usize).min(max_chunk);
+            let lba_u32 = start_signed as u32;
             let write_cdb = [
                 0x2A,
                 0x00,
@@ -1238,7 +1374,7 @@ mod platform {
             pg_done += batch as i32;
         }
 
-        // Stream 2352-byte Red Book audio frames directly from disk starting at LBA 0.
+        // Stream 2352-byte Red Book audio frames directly from disk starting at `layout.audio_start_lba`.
         let mut written_frames = 0u64;
         let mut chunk_buf = vec![0u8; CHUNK_FRAMES * CDDA_SECTOR_SIZE];
         while written_frames < total_frames {
@@ -1247,7 +1383,7 @@ mod platform {
             bin_file
                 .read_exact(&mut chunk_buf[..byte_len])
                 .map_err(|e| format!("Failed reading Audio CD BIN at frame {written_frames}: {e}"))?;
-            let lba = written_frames as u32;
+            let lba = layout.audio_start_lba.saturating_add(written_frames as u32);
             let write_cdb = [
                 0x2A,
                 0x00,
@@ -1303,7 +1439,7 @@ mod platform {
             while verified_frames < total_frames {
                 let batch = ((total_frames - verified_frames) as usize).min(CHUNK_FRAMES);
                 let byte_len = batch * CDDA_SECTOR_SIZE;
-                let lba = verified_frames as u32;
+                let lba = layout.audio_start_lba.saturating_add(verified_frames as u32);
                 // SCSI MMC-6 READ CD (0xBE): expected sector type 001b (CD-DA = 0x04), main channel user data (0x10).
                 let read_cd_cdb = [
                     0xBE,
@@ -1345,7 +1481,7 @@ mod platform {
         Ok(OpticalBurnReceipt {
             device_path: device_path.to_path_buf(),
             profile_name: info.current_profile_name,
-            start_lba: 0,
+            start_lba: layout.audio_start_lba,
             sectors_written: written_frames,
             bytes_written: written_frames * CDDA_SECTOR_SIZE as u64,
             finalized: params.finalize,
@@ -1939,21 +2075,36 @@ mod platform {
         )
         .map_err(|e| format!("Synchronize cache failed: {e}"))?;
         if params.finalize {
-            let _ = sptd_cmd(
-                h,
-                &[0x5B, 0, 1, 0, 0, 0xFF, 0, 0, 0, 0],
-                SCSI_IOCTL_DATA_UNSPECIFIED,
-                &mut [],
-                180,
-            );
-            sptd_cmd(
-                h,
-                &[0x5B, 0, 2, 0, 0, 0, 0, 0, 0, 0],
-                SCSI_IOCTL_DATA_UNSPECIFIED,
-                &mut [],
-                180,
-            )
-            .map_err(|e| format!("Finalization failed: {e}"))?;
+            on_progress("finalizing", total_sectors, total_sectors);
+            match build_mmc_finalize_plan(info.current_profile_code) {
+                MmcFinalizePlan::SkipSyncOnly => {}
+                MmcFinalizePlan::BestEffortStopFormat(cdb) => {
+                    let _ = sptd_cmd(h, &cdb, SCSI_IOCTL_DATA_UNSPECIFIED, &mut [], 180);
+                }
+                MmcFinalizePlan::CloseRequired {
+                    optional_close_track,
+                    primary_close,
+                    fallback_close,
+                } => {
+                    if let Some(track_cdb) = optional_close_track {
+                        let _ = sptd_cmd(h, &track_cdb, SCSI_IOCTL_DATA_UNSPECIFIED, &mut [], 180);
+                    }
+                    if let Err(primary_err) =
+                        sptd_cmd(h, &primary_close, SCSI_IOCTL_DATA_UNSPECIFIED, &mut [], 180)
+                    {
+                        if let Some(fb_cdb) = fallback_close {
+                            sptd_cmd(h, &fb_cdb, SCSI_IOCTL_DATA_UNSPECIFIED, &mut [], 180)
+                                .map_err(|fb_err| {
+                                    format!(
+                                        "Finalization failed (primary: {primary_err}; fallback: {fb_err})"
+                                    )
+                                })?;
+                        } else {
+                            return Err(format!("Finalization failed: {primary_err}"));
+                        }
+                    }
+                }
+            }
         }
         let mut verified_sectors = 0u64;
         if params.verify_after_burn {
@@ -2054,9 +2205,11 @@ mod platform {
             ));
         }
         let total_frames = bin_len / CDDA_SECTOR_SIZE as u64;
-        if info.free_sectors > 0 && total_frames > info.free_sectors {
+        let prelim_layout = compute_cdda_sao_layout(tracks, None, total_frames);
+        if info.free_sectors > 0 && prelim_layout.program_area_sectors > info.free_sectors {
             return Err(format!(
-                "Audio CD requires {total_frames} frames but {} has only {} free sectors",
+                "Audio CD requires {} program sectors but {} has only {} free sectors",
+                prelim_layout.program_area_sectors,
                 device_path.display(),
                 info.free_sectors
             ));
@@ -2089,7 +2242,7 @@ mod platform {
         let mut probe_caps = BurnerCapabilities::default();
         let (_, supports_cdtext_rw) = query_mmc_profile(h, &mut probe_caps);
         let leadin_start_lba = query_disc_info(h).and_then(|(_, _, _, lba)| lba);
-        let pregap = tracks[0].pregap_frames.max(150) as i32;
+        let layout = compute_cdda_sao_layout(tracks, leadin_start_lba, total_frames);
 
         let mut mode_page = build_mmc_sao_mode_page_05(params.finalize);
         let mode_len = mode_page.len() as u16;
@@ -2126,14 +2279,14 @@ mod platform {
             )
         };
 
-        let mut active_cdtext_leadin: Option<(i32, &[[u8; 18]])> = None;
-        if let (Some(packs), true, Some(li_lba)) = (
+        let mut active_cdtext_leadin: Option<(i32, usize, &[[u8; 18]])> = None;
+        if let (Some(packs), true, Some((li_lba, total_li))) = (
             cdt_packs.as_deref(),
             supports_cdtext_rw,
-            leadin_start_lba.filter(|&l| l < -pregap),
+            layout.leadin_rw_span,
         ) {
             if send_cue_with_flag(true).is_ok() {
-                active_cdtext_leadin = Some((li_lba, packs));
+                active_cdtext_leadin = Some((li_lba, total_li, packs));
             } else {
                 send_cue_with_flag(false)
                     .map_err(|e| format!("SEND CUE SHEET failed: {e}"))?;
@@ -2142,9 +2295,8 @@ mod platform {
             send_cue_with_flag(false).map_err(|e| format!("SEND CUE SHEET failed: {e}"))?;
         }
 
-        if let Some((li_lba, packs)) = active_cdtext_leadin {
+        if let Some((li_lba, total_li, packs)) = active_cdtext_leadin {
             const CDTEXT_CHUNK_SECTORS: usize = 256;
-            let total_li = (-pregap - li_lba) as usize;
             let mut rw_buf = vec![0u8; CDTEXT_CHUNK_SECTORS * 96];
             let mut done = 0usize;
             while done < total_li {
@@ -2182,9 +2334,15 @@ mod platform {
         const CHUNK_FRAMES: usize = 27;
         let mut zero_buf = vec![0u8; CHUNK_FRAMES * CDDA_SECTOR_SIZE];
         let mut pg_done = 0i32;
-        while pg_done < pregap {
-            let batch = ((pregap - pg_done) as usize).min(CHUNK_FRAMES);
-            let lba_u32 = (-pregap + pg_done) as u32;
+        while pg_done < layout.pregap_frames {
+            let start_signed = layout.pregap_start_lba + pg_done;
+            let max_chunk = if start_signed < 0 {
+                ((-start_signed) as usize).min(CHUNK_FRAMES)
+            } else {
+                CHUNK_FRAMES
+            };
+            let batch = ((layout.pregap_frames - pg_done) as usize).min(max_chunk);
+            let lba_u32 = start_signed as u32;
             sptd_cmd(
                 h,
                 &[
@@ -2215,7 +2373,7 @@ mod platform {
             bin_file
                 .read_exact(&mut chunk_buf[..byte_len])
                 .map_err(|e| format!("Failed reading Audio CD BIN at frame {written_frames}: {e}"))?;
-            let lba = written_frames as u32;
+            let lba = layout.audio_start_lba.saturating_add(written_frames as u32);
             sptd_cmd(
                 h,
                 &[
@@ -2265,7 +2423,7 @@ mod platform {
             while verified_frames < total_frames {
                 let batch = ((total_frames - verified_frames) as usize).min(CHUNK_FRAMES);
                 let byte_len = batch * CDDA_SECTOR_SIZE;
-                let lba = verified_frames as u32;
+                let lba = layout.audio_start_lba.saturating_add(verified_frames as u32);
                 sptd_cmd(
                     h,
                     &[
@@ -2300,7 +2458,7 @@ mod platform {
         Ok(OpticalBurnReceipt {
             device_path: device_path.to_path_buf(),
             profile_name: info.current_profile_name,
-            start_lba: 0,
+            start_lba: layout.audio_start_lba,
             sectors_written: written_frames,
             bytes_written: written_frames * CDDA_SECTOR_SIZE as u64,
             finalized: params.finalize,
@@ -2681,5 +2839,165 @@ mod tests {
         let cue_without = build_mmc_sao_cue_sheet(&tracks, 300, false);
         assert_eq!(cue_with[3], 0x41);
         assert_eq!(cue_without[3], 0x01);
+    }
+
+    #[test]
+    fn sao_cue_sheet_encodes_tno_and_msf_in_mmc6_binary_not_bcd() {
+        // 14 tracks with timestamps crossing >= 10 tracks, >= 45 seconds, and >= 55 frames.
+        // Track 1 pregap = 150 frames (00:02:00).
+        let mut tracks = Vec::new();
+        for t in 1..=14u8 {
+            let idx01 = if t == 1 {
+                0
+            } else {
+                // Step by 46 seconds + 59 frames = 3509 frames per track
+                u64::from(t - 1) * 3509
+            };
+            let idx00 = if t > 1 { Some(idx01 - 75) } else { None };
+            tracks.push(CddaCueTrackEntry {
+                track_number: t,
+                index00_frame: idx00,
+                index01_frame: idx01,
+                pregap_frames: if t == 1 { 150 } else { 75 },
+            });
+        }
+        // Total BIN frames = 14 * 3509 + 65 = 49191; with 150 pregap -> 49341 frames = 10:57:66.
+        let total_bin_frames = 49_191u64;
+        let cue = build_mmc_sao_cue_sheet(&tracks, total_bin_frames, false);
+        let lines: Vec<&[u8]> = cue.chunks_exact(8).collect();
+        assert_eq!(lines[0], &[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+        // Track 1 INDEX 00 = 00:00:00, INDEX 01 = 00:02:00
+        assert_eq!(lines[1], &[0x01, 1, 0x00, 0x00, 0x00, 0, 0, 0]);
+        assert_eq!(lines[2], &[0x01, 1, 0x01, 0x00, 0x00, 0, 2, 0]);
+        // Track 2 INDEX 00 = 150 + 3434 = 3584 frames = 00:47:59 (binary 0, 47=0x2F, 59=0x3B)
+        // Track 2 INDEX 01 = 150 + 3509 = 3659 frames = 00:48:59 (binary 0, 48=0x30, 59=0x3B)
+        assert_eq!(lines[3], &[0x01, 2, 0x00, 0x00, 0x00, 0, 47, 59]);
+        assert_eq!(lines[4], &[0x01, 2, 0x01, 0x00, 0x00, 0, 48, 59]);
+        // Track 10 must use binary TNO 10 (0x0A), NEVER BCD 0x10!
+        // Track 10 INDEX 01 = 150 + 9 * 3509 = 31731 frames = 07:03:06
+        let t10_idx01 = lines.iter().find(|l| l[1] == 10 && l[2] == 1).expect("Track 10 binary TNO 0x0A");
+        assert_eq!(*t10_idx01, &[0x01, 0x0A, 0x01, 0x00, 0x00, 7, 3, 6]);
+        // Track 12 INDEX 01 = 150 + 11 * 3509 = 38749 frames = 08:36:49
+        let t12_idx01 = lines.iter().find(|l| l[1] == 12 && l[2] == 1).expect("Track 12 binary TNO 0x0C");
+        assert_eq!(*t12_idx01, &[0x01, 0x0C, 0x01, 0x00, 0x00, 8, 36, 49]);
+        // Track 14 INDEX 01 = 150 + 13 * 3509 = 45767 frames = 10:10:17 (binary min=0x0A, sec=0x0A, frame=0x11)
+        let t14_idx01 = lines.iter().find(|l| l[1] == 14 && l[2] == 1).expect("Track 14 binary TNO 0x0E");
+        assert_eq!(*t14_idx01, &[0x01, 0x0E, 0x01, 0x00, 0x00, 10, 10, 17]);
+        // Lead-out = 150 + 49191 = 49341 frames = 10:57:66 (binary min=10, sec=57, frame=66)
+        assert_eq!(*lines.last().unwrap(), &[0x01, 0xAA, 0x01, 0x01, 0x00, 10, 57, 66]);
+        // Every non-lead-in/out track line must stay strictly in valid MMC-6 binary bounds.
+        for line in &lines[1..lines.len() - 1] {
+            assert!((1..=99).contains(&line[1]), "binary TNO out of range: {}", line[1]);
+            assert!(line[5] <= 99, "binary MIN out of range: {}", line[5]);
+            assert!(line[6] < 60, "binary SEC out of range: {}", line[6]);
+            assert!(line[7] < 75, "binary FRAME out of range: {}", line[7]);
+        }
+    }
+
+    #[test]
+    fn cdda_sao_layout_anchors_track1_pregap_at_lba_minus_150() {
+        let standard = [CddaCueTrackEntry {
+            track_number: 1,
+            index00_frame: None,
+            index01_frame: 0,
+            pregap_frames: 150,
+        }];
+        let l150 = compute_cdda_sao_layout(&standard, Some(-11_634), 1000);
+        assert_eq!(l150.pregap_frames, 150);
+        assert_eq!(l150.pregap_start_lba, -150);
+        assert_eq!(l150.audio_start_lba, 0);
+        assert_eq!(l150.leadin_rw_span, Some((-11_634, 11_484))); // ends at -151
+        assert_eq!(l150.program_area_sectors, 1000);
+
+        // Track 1 pregap > 150 (e.g. 300 frames = 4 seconds):
+        // Lead-In MUST still end at -151 (11,484 sectors), pregap MUST start at -150,
+        // and BIN audio (INDEX 01) MUST start at LBA +150.
+        let extended = [CddaCueTrackEntry {
+            track_number: 1,
+            index00_frame: None,
+            index01_frame: 0,
+            pregap_frames: 300,
+        }];
+        let l300 = compute_cdda_sao_layout(&extended, Some(-11_634), 1000);
+        assert_eq!(l300.pregap_frames, 300);
+        assert_eq!(l300.pregap_start_lba, -150);
+        assert_eq!(l300.audio_start_lba, 150);
+        assert_eq!(l300.leadin_rw_span, Some((-11_634, 11_484)));
+        assert_eq!(l300.program_area_sectors, 1150);
+
+        // CUE sheet Track 1 INDEX 01 must match LBA +150 = Absolute Time 00:04:00.
+        let cue300 = build_mmc_sao_cue_sheet(&extended, 1000, false);
+        assert_eq!(&cue300[8..16], &[0x01, 1, 0x00, 0x00, 0x00, 0, 0, 0]);
+        assert_eq!(&cue300[16..24], &[0x01, 1, 0x01, 0x00, 0x00, 0, 4, 0]);
+    }
+
+    #[test]
+    fn mmc_finalize_plan_dispatches_every_writable_optical_profile() {
+        // Random-access rewritable / defect-managed media skip 0x5B (SYNCHRONIZE CACHE only).
+        for prof in [0x0012u16, 0x0013, 0x0042, 0x0043] {
+            assert_eq!(
+                build_mmc_finalize_plan(prof),
+                MmcFinalizePlan::SkipSyncOnly,
+                "profile 0x{prof:04X} must skip CLOSE TRACK/SESSION"
+            );
+        }
+
+        // DVD+RW issues best-effort stop background format (Close Function 0x02).
+        match build_mmc_finalize_plan(0x001A) {
+            MmcFinalizePlan::BestEffortStopFormat(cdb) => {
+                assert_eq!(cdb[0], 0x5B);
+                assert_eq!(cdb[2], 0x02);
+            }
+            other => panic!("DVD+RW expected BestEffortStopFormat, got {other:?}"),
+        }
+
+        // CD-R, CD-RW, DVD-R, DVD-RW Seq, DVD-R DL use Close Function 0x02.
+        for prof in [0x0009u16, 0x000A, 0x0011, 0x0014, 0x0015, 0x0016] {
+            match build_mmc_finalize_plan(prof) {
+                MmcFinalizePlan::CloseRequired {
+                    optional_close_track: Some(tr),
+                    primary_close,
+                    fallback_close: None,
+                } => {
+                    assert_eq!(tr[0], 0x5B);
+                    assert_eq!(tr[2], 0x01);
+                    assert_eq!(primary_close[0], 0x5B);
+                    assert_eq!(primary_close[2], 0x02);
+                }
+                other => panic!("profile 0x{prof:04X} unexpected finalize plan: {other:?}"),
+            }
+        }
+
+        // DVD+R / DVD+R DL finalize disc with Close Function 0x06 (fallback 0x05).
+        for prof in [0x001Bu16, 0x002B] {
+            match build_mmc_finalize_plan(prof) {
+                MmcFinalizePlan::CloseRequired {
+                    primary_close,
+                    fallback_close: Some(fb),
+                    ..
+                } => {
+                    assert_eq!(primary_close[0], 0x5B);
+                    assert_eq!(primary_close[2], 0x06);
+                    assert_eq!(fb[0], 0x5B);
+                    assert_eq!(fb[2], 0x05);
+                }
+                other => panic!("DVD+R profile 0x{prof:04X} unexpected finalize plan: {other:?}"),
+            }
+        }
+
+        // BD-R SRM finalizes disc with Close Function 0x05 (fallback 0x06).
+        match build_mmc_finalize_plan(0x0041) {
+            MmcFinalizePlan::CloseRequired {
+                primary_close,
+                fallback_close: Some(fb),
+                ..
+            } => {
+                assert_eq!(primary_close[0], 0x5B);
+                assert_eq!(primary_close[2], 0x05);
+                assert_eq!(fb[0], 0x5B);
+                assert_eq!(fb[2], 0x06);
+            }
+            other => panic!("BD-R SRM unexpected finalize plan: {other:?}"),
+        }
     }
 }

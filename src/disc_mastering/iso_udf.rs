@@ -1078,15 +1078,20 @@ fn build_lvid_sectors(
     next_unique_id: u64,
     num_files: u32,
     num_dirs: u32,
+    session_count: u32,
+    finalize: bool,
 ) -> [[u8; SECTOR_SIZE]; 2] {
     let desc_ver = fs_kind.udf_desc_version();
     let rev = fs_kind.udf_revision();
     let mut lvid = [0u8; SECTOR_SIZE];
     write_udf_timestamp(&mut lvid[16..28]);
-    lvid[28..32].copy_from_slice(&1u32.to_le_bytes()); // Close Integrity
+    // ECMA-167 3/10.10.3: Integrity Type 0 = Open Integrity, 1 = Close Integrity.
+    lvid[28..32].copy_from_slice(&u32::from(finalize).to_le_bytes());
     lvid[40..48].copy_from_slice(&next_unique_id.to_le_bytes());
     lvid[72..76].copy_from_slice(&1u32.to_le_bytes()); // num partitions
-    lvid[76..80].copy_from_slice(&46u32.to_le_bytes()); // L_IU
+    // OSTA UDF 2.50 §2.2.6.4: 46 standard Implementation Use bytes + 11 optional trailing bytes
+    // carrying the neutral multi-session counter and finalization flag ("MSESS1" + u32 + u8).
+    lvid[76..80].copy_from_slice(&57u32.to_le_bytes()); // L_IU
     lvid[80..84].copy_from_slice(&0u32.to_le_bytes()); // free space
     lvid[84..88].copy_from_slice(&part_len_sectors.to_le_bytes()); // size table
     write_udf_regid(&mut lvid[88..120], 0, b"*Optical Disc", &[0u8; 8]);
@@ -1095,7 +1100,10 @@ fn build_lvid_sectors(
     lvid[128..130].copy_from_slice(&rev.to_le_bytes());
     lvid[130..132].copy_from_slice(&rev.to_le_bytes());
     lvid[132..134].copy_from_slice(&rev.to_le_bytes());
-    write_udf_tag(&mut lvid, 9, desc_ver, 134 - 16, lvid_lba);
+    lvid[134..140].copy_from_slice(b"MSESS1");
+    lvid[140..144].copy_from_slice(&session_count.max(1).to_le_bytes());
+    lvid[144] = u8::from(finalize);
+    write_udf_tag(&mut lvid, 9, desc_ver, 145 - 16, lvid_lba);
 
     let mut td = [0u8; SECTOR_SIZE];
     write_udf_tag(&mut td, 8, desc_ver, 496, lvid_lba + 1);
@@ -2252,6 +2260,8 @@ fn write_tree_image(
             max_uid,
             num_files,
             num_dirs,
+            session_count,
+            finalize,
         );
         write_sector(&mut out, 64, &lvid_pair[0])?;
         write_sector(&mut out, 65, &lvid_pair[1])?;
@@ -3075,6 +3085,7 @@ pub fn verify_iso_image(iso_path: &Path) -> Result<VerifiedIsoReport, String> {
 
         let mut part_start_lba = None;
         let mut fsd_block = None;
+        let mut lvid_extent = None;
 
         for i in 0..vds_sectors {
             let lba = main_vds_lba + i;
@@ -3091,9 +3102,47 @@ pub fn verify_iso_image(iso_path: &Path) -> Result<VerifiedIsoReport, String> {
                     let rev = u16::from_le_bytes([sec[240], sec[241]]);
                     udf_revision = Some(format!("{}.{:02x}", rev >> 8, rev & 0xFF));
                     fsd_block = Some(u32::from_le_bytes(sec[252..256].try_into().unwrap()));
+                    let lvid_len = u32::from_le_bytes(sec[432..436].try_into().unwrap());
+                    let lvid_lba = u32::from_le_bytes(sec[436..440].try_into().unwrap());
+                    if lvid_len >= SECTOR_SIZE as u32 && lvid_lba < total_sectors {
+                        lvid_extent = Some((lvid_len, lvid_lba));
+                    }
                 }
                 8 => break,
                 _ => {}
+            }
+        }
+
+        if let Some((_lvid_len, lvid_lba)) = lvid_extent {
+            let lvid_sec = read_sector(&mut file, lvid_lba)?;
+            let (lvid_tag, _, _, _) = verify_udf_tag(&lvid_sec, Some(lvid_lba))?;
+            if lvid_tag != 9 {
+                return Err(format!(
+                    "Expected UDF LVID tag 9 at sector {lvid_lba}, found {lvid_tag}"
+                ));
+            }
+            let integrity_type = u32::from_le_bytes(lvid_sec[28..32].try_into().unwrap());
+            let num_parts = u32::from_le_bytes(lvid_sec[72..76].try_into().unwrap()) as usize;
+            let l_iu = u32::from_le_bytes(lvid_sec[76..80].try_into().unwrap()) as usize;
+            let iu_off = 80usize.saturating_add(num_parts.saturating_mul(8));
+            let (udf_sessions, udf_finalized) = if l_iu >= 57
+                && iu_off + 57 <= SECTOR_SIZE
+                && &lvid_sec[iu_off + 46..iu_off + 52] == b"MSESS1"
+            {
+                let sc = u32::from_le_bytes(
+                    lvid_sec[iu_off + 52..iu_off + 56].try_into().unwrap(),
+                )
+                .max(1);
+                let fin = lvid_sec[iu_off + 56] != 0 || integrity_type == 1;
+                (Some(sc), fin)
+            } else {
+                (None, integrity_type == 1)
+            };
+            if !has_iso9660_pvd {
+                if let Some(sc) = udf_sessions {
+                    session_count = sc;
+                }
+                finalized = udf_finalized;
             }
         }
 
@@ -3298,6 +3347,135 @@ mod tests {
         let err = parse_iso_dir_tree(&mut f, 0, SECTOR_SIZE as u32, "", 0, &mut vec![(0, 2048)], &mut bad_out)
             .unwrap_err();
         assert!(err.contains("Unterminated"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_udf250_persists_session_count_and_finalized_and_rejects_post_finalize_append() {
+        let dir = std::env::temp_dir().join(format!(
+            "pure-udf250-session-unit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let iso_path = dir.join("pure_udf.iso");
+        let mut progress = |_: &str, _: u64, _: u64| {};
+
+        // 1. Author finalized pure UDF 2.50 image -> must verify as finalized=true, session_count=1,
+        //    and immediately refuse append_iso_session!
+        let fin_iso = dir.join("pure_udf_finalized.iso");
+        let r_fin = write_iso_image(
+            &IsoImageSpec {
+                volume_label: "PURE_UDF_FIN".to_owned(),
+                filesystem: DiscFilesystem::Udf250,
+                entries: vec![ImageInputEntry {
+                    disc_path: "docs/readme.txt".to_owned(),
+                    payload: ImagePayload::Bytes(b"session-1-finalized".to_vec()),
+                }],
+                finalize: true,
+            },
+            &fin_iso,
+            &mut progress,
+        )
+        .expect("build finalized pure UDF 2.50");
+        assert!(r_fin.finalized);
+        assert_eq!(r_fin.session_count, 1);
+        let v_fin = verify_iso_image(&fin_iso).expect("verify finalized pure UDF 2.50");
+        assert!(!v_fin.has_iso9660_pvd);
+        assert!(v_fin.has_udf_avdp);
+        assert!(v_fin.finalized, "pure UDF 2.50 must persist finalized=true");
+        assert_eq!(v_fin.session_count, 1);
+
+        let rej = append_iso_session(
+            &fin_iso,
+            &[ImageInputEntry {
+                disc_path: "docs/extra.txt".to_owned(),
+                payload: ImagePayload::Bytes(b"should-fail".to_vec()),
+            }],
+            None,
+            true,
+            &mut progress,
+        )
+        .unwrap_err();
+        assert!(
+            rej.contains("finalized"),
+            "expected finalized refusal on pure UDF 2.50, got: {rej}"
+        );
+
+        // 2. Author open pure UDF 2.50 -> append session 2 (open) -> append session 3 (finalized) -> reject session 4.
+        let r1 = write_iso_image(
+            &IsoImageSpec {
+                volume_label: "PURE_UDF_MULTI".to_owned(),
+                filesystem: DiscFilesystem::Udf250,
+                entries: vec![ImageInputEntry {
+                    disc_path: "session1/a.bin".to_owned(),
+                    payload: ImagePayload::Bytes(b"alpha-session-1".to_vec()),
+                }],
+                finalize: false,
+            },
+            &iso_path,
+            &mut progress,
+        )
+        .expect("build open pure UDF 2.50");
+        assert!(!r1.finalized);
+        assert_eq!(r1.session_count, 1);
+        let v1 = verify_iso_image(&iso_path).expect("verify open pure UDF 2.50");
+        assert!(!v1.finalized);
+        assert_eq!(v1.session_count, 1);
+
+        let r2 = append_iso_session(
+            &iso_path,
+            &[ImageInputEntry {
+                disc_path: "session2/b.bin".to_owned(),
+                payload: ImagePayload::Bytes(b"beta-session-2".to_vec()),
+            }],
+            None,
+            false,
+            &mut progress,
+        )
+        .expect("append open session 2 on pure UDF 2.50");
+        assert!(!r2.finalized);
+        assert_eq!(r2.session_count, 2);
+        let v2 = verify_iso_image(&iso_path).expect("verify session 2 pure UDF 2.50");
+        assert!(!v2.finalized);
+        assert_eq!(v2.session_count, 2);
+        assert!(v2.udf_files.contains_key("session1/a.bin"));
+        assert!(v2.udf_files.contains_key("session2/b.bin"));
+
+        let r3 = append_iso_session(
+            &iso_path,
+            &[ImageInputEntry {
+                disc_path: "session3/c.bin".to_owned(),
+                payload: ImagePayload::Bytes(b"gamma-session-3".to_vec()),
+            }],
+            None,
+            true,
+            &mut progress,
+        )
+        .expect("append finalized session 3 on pure UDF 2.50");
+        assert!(r3.finalized);
+        assert_eq!(r3.session_count, 3);
+        let v3 = verify_iso_image(&iso_path).expect("verify session 3 pure UDF 2.50");
+        assert!(v3.finalized);
+        assert_eq!(v3.session_count, 3);
+        assert_eq!(v3.udf_files.len(), 3);
+
+        let rej4 = append_iso_session(
+            &iso_path,
+            &[ImageInputEntry {
+                disc_path: "session4/d.bin".to_owned(),
+                payload: ImagePayload::Bytes(b"delta-rejected".to_vec()),
+            }],
+            None,
+            true,
+            &mut progress,
+        )
+        .unwrap_err();
+        assert!(
+            rej4.contains("finalized"),
+            "expected finalized refusal on session 4, got: {rej4}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
