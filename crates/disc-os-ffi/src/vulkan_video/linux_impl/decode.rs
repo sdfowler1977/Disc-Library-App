@@ -38,12 +38,10 @@ pub struct VkVideoDecodeH264PictureInfoKHR {
     pub p_next: *const c_void,
     /// The picture information.
     pub p_std_picture_info: *const StdVideoDecodeH264PictureInfo,
-    /// The slot the picture is written to.
-    pub p_setup_reference_slot: *const VkVideoReferenceSlotInfoKHR,
-    /// The number of reference slots the picture uses.
-    pub reference_slot_count: u32,
-    /// The reference slots the picture uses.
-    pub p_reference_slots: *const VkVideoReferenceSlotInfoKHR,
+    /// The number of slices the access unit holds.
+    pub slice_count: u32,
+    /// The offset of every slice in the access unit.
+    pub p_slice_offsets: *const u32,
 }
 
 /// The structure one H.264 decode slot carries.
@@ -55,7 +53,7 @@ pub struct VkVideoDecodeH264DpbSlotInfoKHR {
     /// The next structure in the chain.
     pub p_next: *const c_void,
     /// The reference information.
-    pub p_std_reference_info: StdVideoDecodeH264ReferenceInfo,
+    pub p_std_reference_info: *const StdVideoDecodeH264ReferenceInfo,
 }
 
 /// The parameter sets an H.264 decode session carries.
@@ -89,7 +87,7 @@ pub struct VkVideoDecodeH264SessionParametersCreateInfoKHR {
     /// The largest number of picture parameter sets the session carries.
     pub max_std_pps_count: u32,
     /// The parameter sets themselves.
-    pub p_parameters_add_info: VkVideoDecodeH264SessionParametersAddInfoKHR,
+    pub p_parameters_add_info: *const VkVideoDecodeH264SessionParametersAddInfoKHR,
 }
 
 /// The structure the decode operation carries.
@@ -131,7 +129,7 @@ pub struct VkVideoDecodeUsageInfoKHR {
 }
 
 /// The decode usage that keeps the pictures for further processing.
-pub const VK_VIDEO_DECODE_USAGE_TRANSFORM_BIT_KHR: u32 = 0x0000_0001;
+pub const VK_VIDEO_DECODE_USAGE_TRANSCODING_BIT_KHR: u32 = 0x0000_0001;
 /// The structure type of the H.264 decode profile.
 pub const VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR: u32 = 1_000_040_003;
 /// The structure type of the H.264 decode picture information.
@@ -421,12 +419,66 @@ impl VulkanVideoDecoder {
             return Err("Vulkan driver does not carry the H.264 decode operation".into());
         };
 
+        // The queue that carries the decode operation.
+        let get_qf2 = unsafe { get_inst(instance, c"vkGetPhysicalDeviceQueueFamilyProperties2".as_ptr()) };
+        if get_qf2.is_null() {
+            unsafe { destroy_instance(instance, null_mut()) };
+            return Err("Vulkan driver does not expose the queue family properties".into());
+        }
+        let get_qf2: FnGetQueueFamilies2 = unsafe { std::mem::transmute(get_qf2) };
+        let mut qf_count = 0u32;
+        unsafe { get_qf2(phys_dev, &mut qf_count, null_mut()) };
+        let mut families = vec![
+            VkQueueFamilyProperties2KHR {
+                s_type: 1_000_023_013,
+                p_next: null_mut(),
+                queue_family_properties: VkQueueFamilyProperties {
+                    queue_flags: 0,
+                    queue_count: 0,
+                    timestamp_valid_bits: 0,
+                    min_image_transfer_granularity: VkExtent3D {
+                        width: 0,
+                        height: 0,
+                        depth: 0,
+                    },
+                },
+            };
+            qf_count as usize
+        ];
+        let video = vec![
+            VkQueueFamilyVideoPropertiesKHR {
+                s_type: 1_000_023_012,
+                p_next: null_mut(),
+                video_codec_operations: 0,
+            };
+            qf_count as usize
+        ];
+        for index in 0..qf_count as usize {
+            families[index].p_next = (&video[index] as *const VkQueueFamilyVideoPropertiesKHR)
+                .cast::<c_void>()
+                .cast_mut();
+        }
+        unsafe { get_qf2(phys_dev, &mut qf_count, families.as_mut_ptr()) };
+        let Some(q_family) = families
+            .iter()
+            .zip(video.iter())
+            .position(|(family, props)| {
+                (family.queue_family_properties.queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0
+                    && (props.video_codec_operations & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR)
+                        != 0
+                    && family.queue_family_properties.queue_count > 0
+            })
+        else {
+            unsafe { destroy_instance(instance, null_mut()) };
+            return Err("No Vulkan queue family carries the H.264 decode operation".into());
+        };
+
         let priority = 1.0f32;
         let q_ci = VkDeviceQueueCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
             p_next: null(),
             flags: 0,
-            queue_family_index: 0,
+            queue_family_index: q_family as u32,
             queue_count: 1,
             p_queue_priorities: &priority,
         };
@@ -486,7 +538,7 @@ impl VulkanVideoDecoder {
         let bind_img_mem: FnBindImgMem = dev_fn!("vkBindImageMemory", FnBindImgMem);
         let create_view: FnCreateImageView = dev_fn!("vkCreateImageView", FnCreateImageView);
         let get_subres: FnGetImgSubresLayout =
-            dev_fn!("vkGetImageSubresourceLayoutKHR", FnGetImgSubresLayout);
+            dev_fn!("vkGetImageSubresourceLayout", FnGetImgSubresLayout);
         let alloc_mem: FnAllocMem = dev_fn!("vkAllocateMemory", FnAllocMem);
         let free_mem: FnFreeMem = dev_fn!("vkFreeMemory", FnFreeMem);
         let map_mem: FnMapMem = dev_fn!("vkMapMemory", FnMapMem);
@@ -526,62 +578,6 @@ impl VulkanVideoDecoder {
 
         let mut mem_props = unsafe { std::mem::zeroed() };
         unsafe { get_mem_props(phys_dev, &mut mem_props) };
-
-        // The queue that carries the decode operation.
-        let get_qf2 = unsafe { get_inst(instance, c"vkGetPhysicalDeviceQueueFamilyProperties2".as_ptr()) };
-        if get_qf2.is_null() {
-            unsafe { destroy_device(device, null_mut()) };
-            unsafe { destroy_instance(instance, null_mut()) };
-            return Err("Vulkan driver does not expose the queue family properties".into());
-        }
-        let get_qf2: FnGetQueueFamilies2 = unsafe { std::mem::transmute(get_qf2) };
-        let mut qf_count = 0u32;
-        unsafe { get_qf2(phys_dev, &mut qf_count, null_mut()) };
-        let mut families = vec![
-            VkQueueFamilyProperties2KHR {
-                s_type: 1_000_023_013,
-                p_next: null_mut(),
-                queue_family_properties: VkQueueFamilyProperties {
-                    queue_flags: 0,
-                    queue_count: 0,
-                    timestamp_valid_bits: 0,
-                    min_image_transfer_granularity: VkExtent3D {
-                        width: 0,
-                        height: 0,
-                        depth: 0,
-                    },
-                },
-            };
-            qf_count as usize
-        ];
-        let video = vec![
-            VkQueueFamilyVideoPropertiesKHR {
-                s_type: 1_000_023_012,
-                p_next: null_mut(),
-                video_codec_operations: 0,
-            };
-            qf_count as usize
-        ];
-        for index in 0..qf_count as usize {
-            families[index].p_next = (&video[index] as *const VkQueueFamilyVideoPropertiesKHR)
-                .cast::<c_void>()
-                .cast_mut();
-        }
-        unsafe { get_qf2(phys_dev, &mut qf_count, families.as_mut_ptr()) };
-        let Some(q_family) = families
-            .iter()
-            .zip(video.iter())
-            .position(|(family, props)| {
-                (family.queue_family_properties.queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0
-                    && (props.video_codec_operations & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR)
-                        != 0
-                    && family.queue_family_properties.queue_count > 0
-            })
-        else {
-            unsafe { destroy_device(device, null_mut()) };
-            unsafe { destroy_instance(instance, null_mut()) };
-            return Err("No Vulkan queue family carries the H.264 decode operation".into());
-        };
 
         let mut queue = null_mut();
         unsafe { get_queue(device, q_family as u32, 0, &mut queue) };
@@ -674,7 +670,7 @@ impl VulkanVideoDecoder {
         let usage = VkVideoDecodeUsageInfoKHR {
             s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_USAGE_INFO_KHR,
             p_next: (&h264_prof as *const VkVideoDecodeH264ProfileInfoKHR).cast(),
-            video_usage_hints: VK_VIDEO_DECODE_USAGE_TRANSFORM_BIT_KHR,
+            video_usage_hints: VK_VIDEO_DECODE_USAGE_TRANSCODING_BIT_KHR,
         };
         let vs_ci = VkVideoSessionCreateInfoKHR {
             s_type: VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR,
@@ -756,7 +752,7 @@ impl VulkanVideoDecoder {
             p_next: null(),
             max_std_sps_count: sets.sequence.len() as u32,
             max_std_pps_count: sets.picture.len() as u32,
-            p_parameters_add_info: add_info,
+            p_parameters_add_info: &add_info,
         };
         let vsp_ci = VkVideoSessionParametersCreateInfoKHR {
             s_type: VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR,
@@ -966,15 +962,26 @@ impl VulkanVideoDecoder {
         let is_key = header.idr_pic_flag;
 
         // The picture information the driver reads.
+        let mut std_flags = StdVideoDecodeH264PictureInfoFlags::default();
+        std_flags.set(
+            StdVideoDecodeH264PictureInfoFlags::FIELD_PIC_FLAG,
+            header.field_pic_flag,
+        );
+        std_flags.set(StdVideoDecodeH264PictureInfoFlags::IS_INTRA, header.is_intra);
+        std_flags.set(
+            StdVideoDecodeH264PictureInfoFlags::IDR_PIC_FLAG,
+            header.idr_pic_flag,
+        );
+        std_flags.set(
+            StdVideoDecodeH264PictureInfoFlags::BOTTOM_FIELD_FLAG,
+            header.bottom_field_flag,
+        );
+        std_flags.set(
+            StdVideoDecodeH264PictureInfoFlags::IS_REFERENCE,
+            header.is_reference,
+        );
         let std_picture = StdVideoDecodeH264PictureInfo {
-            flags: StdVideoDecodeH264PictureInfoFlags {
-                field_pic_flag: u32::from(header.field_pic_flag),
-                is_intra: u32::from(header.is_intra),
-                idr_pic_flag: u32::from(header.idr_pic_flag),
-                bottom_field_flag: u32::from(header.bottom_field_flag),
-                is_reference: u32::from(header.is_reference),
-                complementary_field_pair: 0,
-            },
+            flags: std_flags,
             seq_parameter_set_id: 0,
             pic_parameter_set_id: 0,
             reserved1: 0,
@@ -983,37 +990,39 @@ impl VulkanVideoDecoder {
             idr_pic_id: header.idr_pic_id,
             pic_order_cnt: header.pic_order_cnt,
         };
+        let mut setup_flags = StdVideoDecodeH264ReferenceInfoFlags::default();
+        setup_flags.set(StdVideoDecodeH264ReferenceInfoFlags::TOP_FIELD_FLAG, true);
+        setup_flags.set(
+            StdVideoDecodeH264ReferenceInfoFlags::BOTTOM_FIELD_FLAG,
+            header.bottom_field_flag,
+        );
+        let setup_reference = StdVideoDecodeH264ReferenceInfo {
+            flags: setup_flags,
+            frame_num: header.frame_num,
+            reserved: 0,
+            pic_order_cnt: header.pic_order_cnt,
+        };
         let setup_slot_info = VkVideoDecodeH264DpbSlotInfoKHR {
             s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_DPB_SLOT_INFO_KHR,
             p_next: null(),
-            p_std_reference_info: StdVideoDecodeH264ReferenceInfo {
-                flags: StdVideoDecodeH264ReferenceInfoFlags {
-                    top_field_flag: 1,
-                    bottom_field_flag: u32::from(header.bottom_field_flag),
-                    used_for_long_term_reference: 0,
-                    is_non_existing: 0,
-                },
-                frame_num: header.frame_num,
-                reserved: 0,
-                pic_order_cnt: header.pic_order_cnt,
-            },
+            p_std_reference_info: &setup_reference,
         };
         let previous_slot_info = match self.previous {
-            Some((frame_num, pic_order_cnt)) => Some(VkVideoDecodeH264DpbSlotInfoKHR {
-                s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_DPB_SLOT_INFO_KHR,
-                p_next: null(),
-                p_std_reference_info: StdVideoDecodeH264ReferenceInfo {
-                    flags: StdVideoDecodeH264ReferenceInfoFlags {
-                        top_field_flag: 1,
-                        bottom_field_flag: 0,
-                        used_for_long_term_reference: 0,
-                        is_non_existing: 0,
-                    },
+            Some((frame_num, pic_order_cnt)) => {
+                let mut flags = StdVideoDecodeH264ReferenceInfoFlags::default();
+                flags.set(StdVideoDecodeH264ReferenceInfoFlags::TOP_FIELD_FLAG, true);
+                let reference = StdVideoDecodeH264ReferenceInfo {
+                    flags,
                     frame_num,
                     reserved: 0,
                     pic_order_cnt,
-                },
-            }),
+                };
+                Some(VkVideoDecodeH264DpbSlotInfoKHR {
+                    s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_DPB_SLOT_INFO_KHR,
+                    p_next: null(),
+                    p_std_reference_info: &reference,
+                })
+            }
             None => None,
         };
 
@@ -1058,13 +1067,8 @@ impl VulkanVideoDecoder {
             s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PICTURE_INFO_KHR,
             p_next: null(),
             p_std_picture_info: &std_picture,
-            p_setup_reference_slot: &setup_slot,
-            reference_slot_count: if previous_slot_info.is_some() { 1 } else { 0 },
-            p_reference_slots: if previous_slot_info.is_some() {
-                &previous_reference_slot
-            } else {
-                null()
-            },
+            slice_count: 0,
+            p_slice_offsets: null(),
         };
         let decode_info = VkVideoDecodeInfoKHR {
             s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR,
@@ -1072,7 +1076,7 @@ impl VulkanVideoDecoder {
             flags: 0,
             src_buffer: self.src_buf,
             src_buffer_offset: 0,
-            src_buffer_range: stream.len() as u64,
+            src_buffer_range: (stream.len() as u64).min(self.src_size),
             dst_picture_resource: dst_resource,
             p_setup_reference_slot: &setup_slot,
             reference_slot_count: if previous_slot_info.is_some() { 1 } else { 0 },
@@ -1284,5 +1288,31 @@ impl Drop for VulkanVideoDecoder {
                 (self.destroy.destroy_instance)(self.instance, null_mut());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::size_of;
+
+    #[test]
+    fn the_decode_structures_keep_the_layout_of_the_specification() {
+        // The driver reads these records straight out of the bytes, so their
+        // sizes are the ones the Khronos headers name.
+        assert_eq!(size_of::<VkVideoDecodeH264ProfileInfoKHR>(), 24);
+        assert_eq!(size_of::<VkVideoDecodeH264PictureInfoKHR>(), 40);
+        assert_eq!(size_of::<VkVideoDecodeH264DpbSlotInfoKHR>(), 24);
+        assert_eq!(size_of::<VkVideoDecodeH264SessionParametersAddInfoKHR>(), 48);
+        assert_eq!(size_of::<VkVideoDecodeH264SessionParametersCreateInfoKHR>(), 32);
+        assert_eq!(size_of::<VkVideoDecodeInfoKHR>(), 120);
+        assert_eq!(size_of::<VkVideoDecodeUsageInfoKHR>(), 24);
+    }
+
+    #[test]
+    fn the_access_unit_keeps_its_length_prefixed_shape() {
+        let sample = [0u8, 0, 0, 2, 0x65, 0x88];
+        let stream = access_unit_to_annex_b(&sample, &[]);
+        assert_eq!(stream, vec![0, 0, 0, 1, 0x65, 0x88]);
     }
 }

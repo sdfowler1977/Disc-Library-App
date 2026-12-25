@@ -13,46 +13,68 @@ pub const STD_VIDEO_H264_SCALING_LIST_4X4_NUM_ELEMENTS: usize = 16;
 /// The number of 4x4 scaling lists a sequence parameter set carries.
 pub const STD_VIDEO_H264_SCALING_LIST_4X4_NUM_LISTS: usize = 6;
 /// The number of 8x8 scaling lists a sequence parameter set carries.
-pub const STD_VIDEO_H264_SCALING_LIST_8X8_NUM_LISTS: usize = 2;
+pub const STD_VIDEO_H264_SCALING_LIST_8X8_NUM_LISTS: usize = 6;
 /// The number of entries an 8x8 scaling list carries.
 pub const STD_VIDEO_H264_SCALING_LIST_8X8_NUM_ELEMENTS: usize = 64;
 
 /// The flags of an H.264 sequence parameter set.
+///
+/// The specification packs the flags of the sequence parameter set into one
+/// word, so the record holds that word and names every bit of it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StdVideoH264SpsFlags {
-    /// Whether the stream obeys the baseline constraint set.
-    pub constraint_set0_flag: u32,
-    /// Whether the stream obeys the main constraint set.
-    pub constraint_set1_flag: u32,
-    /// Whether the stream obeys the extended constraint set.
-    pub constraint_set2_flag: u32,
-    /// Whether the stream obeys the high constraint set.
-    pub constraint_set3_flag: u32,
-    /// Whether the stream obeys the reserved constraint set.
-    pub constraint_set4_flag: u32,
-    /// Whether the stream obeys the second reserved constraint set.
-    pub constraint_set5_flag: u32,
-    /// Whether the motion vectors may be inferred from neighbouring blocks.
-    pub direct_8x8_inference_flag: u32,
-    /// Whether the stream may mix field and frame macroblocks.
-    pub mb_adaptive_frame_field_flag: u32,
-    /// Whether every macroblock of a picture is a frame macroblock.
-    pub frame_mbs_only_flag: u32,
-    /// Whether the picture order count difference is always zero.
-    pub delta_pic_order_always_zero_flag: u32,
-    /// Whether the colour planes are kept apart.
-    pub separate_colour_plane_flag: u32,
-    /// Whether the picture numbers may have gaps.
-    pub gaps_in_frame_num_value_allowed_flag: u32,
-    /// Whether the transform bypass is allowed.
-    pub qpprime_y_zero_transform_bypass_flag: u32,
-    /// Whether the picture is cropped.
-    pub frame_cropping_flag: u32,
-    /// Whether the stream carries scaling lists.
-    pub seq_scaling_matrix_present_flag: u32,
-    /// Whether the stream carries video usability information.
-    pub vui_parameters_present_flag: u32,
+    /// The packed flag bits.
+    pub bits: u32,
+}
+
+impl StdVideoH264SpsFlags {
+    /// The stream obeys the baseline constraint set.
+    pub const CONSTRAINT_SET0: u32 = 1 << 0;
+    /// The stream obeys the main constraint set.
+    pub const CONSTRAINT_SET1: u32 = 1 << 1;
+    /// The stream obeys the extended constraint set.
+    pub const CONSTRAINT_SET2: u32 = 1 << 2;
+    /// The stream obeys the high constraint set.
+    pub const CONSTRAINT_SET3: u32 = 1 << 3;
+    /// The stream obeys the reserved constraint set.
+    pub const CONSTRAINT_SET4: u32 = 1 << 4;
+    /// The stream obeys the second reserved constraint set.
+    pub const CONSTRAINT_SET5: u32 = 1 << 5;
+    /// The motion vectors may be inferred from neighbouring blocks.
+    pub const DIRECT_8X8_INFERENCE: u32 = 1 << 6;
+    /// The stream may mix field and frame macroblocks.
+    pub const MB_ADAPTIVE_FRAME_FIELD: u32 = 1 << 7;
+    /// Every macroblock of a picture is a frame macroblock.
+    pub const FRAME_MBS_ONLY: u32 = 1 << 8;
+    /// The picture order count difference is always zero.
+    pub const DELTA_PIC_ORDER_ALWAYS_ZERO: u32 = 1 << 9;
+    /// The colour planes are kept apart.
+    pub const SEPARATE_COLOUR_PLANE: u32 = 1 << 10;
+    /// The picture numbers may have gaps.
+    pub const GAPS_IN_FRAME_NUM_VALUE_ALLOWED: u32 = 1 << 11;
+    /// The transform bypass is allowed.
+    pub const QPPRIME_Y_ZERO_TRANSFORM_BYPASS: u32 = 1 << 12;
+    /// The picture is cropped.
+    pub const FRAME_CROPPING: u32 = 1 << 13;
+    /// The stream carries scaling lists.
+    pub const SEQ_SCALING_MATRIX_PRESENT: u32 = 1 << 14;
+    /// The stream carries video usability information.
+    pub const VUI_PARAMETERS_PRESENT: u32 = 1 << 15;
+
+    /// Set a flag.
+    pub fn set(&mut self, bit: u32, on: bool) {
+        if on {
+            self.bits |= bit;
+        } else {
+            self.bits &= !bit;
+        }
+    }
+
+    /// Whether a flag is set.
+    pub fn get(&self, bit: u32) -> bool {
+        self.bits & bit != 0
+    }
 }
 
 /// The scaling lists an H.264 sequence or picture parameter set carries.
@@ -91,11 +113,11 @@ pub struct StdVideoH264SequenceParameterSet {
     /// The flags of the set.
     pub flags: StdVideoH264SpsFlags,
     /// The profile of the stream.
-    pub profile_idc: u8,
+    pub profile_idc: u32,
     /// The level of the stream.
-    pub level_idc: u8,
+    pub level_idc: u32,
     /// The chroma format of the stream.
-    pub chroma_format_idc: u8,
+    pub chroma_format_idc: u32,
     /// The identifier of the set.
     pub seq_parameter_set_id: u8,
     /// The bit depth of the luma samples, less eight.
@@ -105,7 +127,7 @@ pub struct StdVideoH264SequenceParameterSet {
     /// The number of bits a picture number carries, less four.
     pub log2_max_frame_num_minus4: u8,
     /// The way the picture order count is derived.
-    pub pic_order_cnt_type: u8,
+    pub pic_order_cnt_type: u32,
     /// The picture order count offset of a picture that is not a reference.
     pub offset_for_non_ref_pic: i32,
     /// The picture order count offset between the fields of a picture.
@@ -134,9 +156,11 @@ pub struct StdVideoH264SequenceParameterSet {
     /// Padding.
     pub reserved2: u32,
     /// The picture order count offsets of the cycle.
-    pub p_offset_for_ref_frame: [i32; 2],
+    pub p_offset_for_ref_frame: *const i32,
     /// The scaling lists of the stream, or nothing.
     pub p_scaling_lists: *const StdVideoH264ScalingLists,
+    /// The video usability information of the stream, or nothing.
+    pub p_sequence_parameter_set_vui: *const std::ffi::c_void,
 }
 
 impl Default for StdVideoH264SequenceParameterSet {
@@ -164,31 +188,55 @@ impl Default for StdVideoH264SequenceParameterSet {
             frame_crop_top_offset: 0,
             frame_crop_bottom_offset: 0,
             reserved2: 0,
-            p_offset_for_ref_frame: [0; 2],
+            p_offset_for_ref_frame: std::ptr::null(),
             p_scaling_lists: std::ptr::null(),
+            p_sequence_parameter_set_vui: std::ptr::null(),
         }
     }
 }
 
 /// The flags of an H.264 picture parameter set.
+///
+/// The specification packs the flags of the picture parameter set into one
+/// word, so the record holds that word and names every bit of it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct StdVideoH264PpsFlags {    /// Whether the picture uses eight by eight transforms.
-    pub transform_8x8_mode_flag: u32,
-    /// Whether the picture carries a redundant picture count.
-    pub redundant_pic_cnt_present_flag: u32,
-    /// Whether the picture is constrained to intra prediction.
-    pub constrained_intra_pred_flag: u32,
-    /// Whether the picture carries deblocking control.
-    pub deblocking_filter_control_present_flag: u32,
-    /// Whether the picture uses weighted prediction.
-    pub weighted_pred_flag: u32,
-    /// Whether the picture carries a bottom field order count.
-    pub bottom_field_pic_order_in_frame_present_flag: u32,
-    /// Whether the picture uses context coding.
-    pub entropy_coding_mode_flag: u32,
-    /// Whether the picture carries scaling lists.
-    pub pic_scaling_matrix_present_flag: u32,
+pub struct StdVideoH264PpsFlags {
+    /// The packed flag bits.
+    pub bits: u32,
+}
+
+impl StdVideoH264PpsFlags {
+    /// The picture uses eight by eight transforms.
+    pub const TRANSFORM_8X8_MODE: u32 = 1 << 0;
+    /// The picture carries a redundant picture count.
+    pub const REDUNDANT_PIC_CNT_PRESENT: u32 = 1 << 1;
+    /// The picture is constrained to intra prediction.
+    pub const CONSTRAINED_INTRA_PRED: u32 = 1 << 2;
+    /// The picture carries deblocking control.
+    pub const DEBLOCKING_FILTER_CONTROL_PRESENT: u32 = 1 << 3;
+    /// The picture uses weighted prediction.
+    pub const WEIGHTED_PRED: u32 = 1 << 4;
+    /// The picture carries a bottom field order count.
+    pub const BOTTOM_FIELD_PIC_ORDER_IN_FRAME_PRESENT: u32 = 1 << 5;
+    /// The picture uses context coding.
+    pub const ENTROPY_CODING_MODE: u32 = 1 << 6;
+    /// The picture carries scaling lists.
+    pub const PIC_SCALING_MATRIX_PRESENT: u32 = 1 << 7;
+
+    /// Set a flag.
+    pub fn set(&mut self, bit: u32, on: bool) {
+        if on {
+            self.bits |= bit;
+        } else {
+            self.bits &= !bit;
+        }
+    }
+
+    /// Whether a flag is set.
+    pub fn get(&self, bit: u32) -> bool {
+        self.bits & bit != 0
+    }
 }
 
 /// An H.264 picture parameter set in the shape the driver reads.
@@ -206,7 +254,7 @@ pub struct StdVideoH264PictureParameterSet {
     /// The number of reference frames of the second list, less one.
     pub num_ref_idx_l1_default_active_minus1: u8,
     /// The kind of bi-prediction the picture uses.
-    pub weighted_bipred_idc: u8,
+    pub weighted_bipred_idc: u32,
     /// The initial quantiser of the picture, less twenty six.
     pub pic_init_qp_minus26: i8,
     /// The initial quantiser of the picture, less twenty six.
@@ -241,18 +289,37 @@ impl Default for StdVideoH264PictureParameterSet {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StdVideoDecodeH264PictureInfoFlags {
-    /// Whether the picture is a field picture.
-    pub field_pic_flag: u32,
-    /// Whether the picture is an intra picture.
-    pub is_intra: u32,
-    /// Whether the picture is an instantaneous decoding refresh picture.
-    pub idr_pic_flag: u32,
-    /// Whether the picture is the bottom field.
-    pub bottom_field_flag: u32,
-    /// Whether the picture is a reference picture.
-    pub is_reference: u32,
-    /// Whether the picture is the second field of a complementary pair.
-    pub complementary_field_pair: u32,
+    /// The packed flag bits.
+    pub bits: u32,
+}
+
+impl StdVideoDecodeH264PictureInfoFlags {
+    /// The picture is a field picture.
+    pub const FIELD_PIC_FLAG: u32 = 1 << 0;
+    /// The picture is an intra picture.
+    pub const IS_INTRA: u32 = 1 << 1;
+    /// The picture is an instantaneous decoding refresh picture.
+    pub const IDR_PIC_FLAG: u32 = 1 << 2;
+    /// The picture is the bottom field.
+    pub const BOTTOM_FIELD_FLAG: u32 = 1 << 3;
+    /// The picture is a reference picture.
+    pub const IS_REFERENCE: u32 = 1 << 4;
+    /// The picture is the second field of a complementary pair.
+    pub const COMPLEMENTARY_FIELD_PAIR: u32 = 1 << 5;
+
+    /// Set a flag.
+    pub fn set(&mut self, bit: u32, on: bool) {
+        if on {
+            self.bits |= bit;
+        } else {
+            self.bits &= !bit;
+        }
+    }
+
+    /// Whether a flag is set.
+    pub fn get(&self, bit: u32) -> bool {
+        self.bits & bit != 0
+    }
 }
 
 /// A decoded H.264 picture in the shape the driver reads.
@@ -281,14 +348,33 @@ pub struct StdVideoDecodeH264PictureInfo {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StdVideoDecodeH264ReferenceInfoFlags {
-    /// Whether the reference is the top field.
-    pub top_field_flag: u32,
-    /// Whether the reference is the bottom field.
-    pub bottom_field_flag: u32,
-    /// Whether the reference is kept for a long time.
-    pub used_for_long_term_reference: u32,
-    /// Whether the reference does not exist.
-    pub is_non_existing: u32,
+    /// The packed flag bits.
+    pub bits: u32,
+}
+
+impl StdVideoDecodeH264ReferenceInfoFlags {
+    /// The reference is the top field.
+    pub const TOP_FIELD_FLAG: u32 = 1 << 0;
+    /// The reference is the bottom field.
+    pub const BOTTOM_FIELD_FLAG: u32 = 1 << 1;
+    /// The reference is kept for a long time.
+    pub const USED_FOR_LONG_TERM_REFERENCE: u32 = 1 << 2;
+    /// The reference does not exist.
+    pub const IS_NON_EXISTING: u32 = 1 << 3;
+
+    /// Set a flag.
+    pub fn set(&mut self, bit: u32, on: bool) {
+        if on {
+            self.bits |= bit;
+        } else {
+            self.bits &= !bit;
+        }
+    }
+
+    /// Whether a flag is set.
+    pub fn get(&self, bit: u32) -> bool {
+        self.bits & bit != 0
+    }
 }
 
 /// A decoded H.264 reference picture in the shape the driver reads.
@@ -401,6 +487,9 @@ pub struct H264ParameterSets {
     pub sequence: Vec<StdVideoH264SequenceParameterSet>,
     /// The picture parameter sets of the stream.
     pub picture: Vec<StdVideoH264PictureParameterSet>,
+    /// The picture order count offsets of the sequence parameter sets, kept
+    /// alive for as long as the sets point at them.
+    offsets: Vec<Box<[i32; 2]>>,
 }
 
 impl H264ParameterSets {
@@ -421,20 +510,21 @@ impl H264ParameterSets {
 /// its start code and without emulation prevention bytes.
 pub fn parse_sequence_parameter_set(
     nal: &[u8],
-) -> Result<StdVideoH264SequenceParameterSet, String> {
+) -> Result<(StdVideoH264SequenceParameterSet, [i32; 2]), String> {
     let rbsp = unescape_rbsp(nal);
     let mut reader = BitReader::new(&rbsp);
     let mut set = StdVideoH264SequenceParameterSet::default();
+    let mut cycle_offsets = [0i32; 2];
     let profile_idc = reader.bits(8)? as u8;
     let constraints = reader.bits(8)?;
-    set.profile_idc = profile_idc;
-    set.flags.constraint_set0_flag = u32::from(constraints & 0x80 != 0);
-    set.flags.constraint_set1_flag = u32::from(constraints & 0x40 != 0);
-    set.flags.constraint_set2_flag = u32::from(constraints & 0x20 != 0);
-    set.flags.constraint_set3_flag = u32::from(constraints & 0x10 != 0);
-    set.flags.constraint_set4_flag = u32::from(constraints & 0x08 != 0);
-    set.flags.constraint_set5_flag = u32::from(constraints & 0x04 != 0);
-    set.level_idc = reader.bits(8)? as u8;
+    set.profile_idc = u32::from(profile_idc);
+    set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET0, constraints & 0x80 != 0);
+    set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET1, constraints & 0x40 != 0);
+    set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET2, constraints & 0x20 != 0);
+    set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET3, constraints & 0x10 != 0);
+    set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET4, constraints & 0x08 != 0);
+    set.flags.set(StdVideoH264SpsFlags::CONSTRAINT_SET5, constraints & 0x04 != 0);
+    set.level_idc = u32::from(reader.bits(8)? as u8);
     set.seq_parameter_set_id = reader.unsigned()? as u8;
 
     let high_profile = matches!(
@@ -442,17 +532,24 @@ pub fn parse_sequence_parameter_set(
         100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
     );
     if high_profile {
-        set.chroma_format_idc = reader.unsigned()? as u8;
+        set.chroma_format_idc = reader.unsigned()?;
         if set.chroma_format_idc == 3 {
-            set.flags.separate_colour_plane_flag = u32::from(reader.flag()?);
-        } else {
-            set.flags.separate_colour_plane_flag = 0;
+            set.flags.set(
+                StdVideoH264SpsFlags::SEPARATE_COLOUR_PLANE,
+                reader.flag()?,
+            );
         }
         set.bit_depth_luma_minus8 = reader.unsigned()? as u8;
         set.bit_depth_chroma_minus8 = reader.unsigned()? as u8;
-        set.flags.qpprime_y_zero_transform_bypass_flag = u32::from(reader.flag()?);
-        set.flags.seq_scaling_matrix_present_flag = u32::from(reader.flag()?);
-        if set.flags.seq_scaling_matrix_present_flag != 0 {
+        set.flags.set(
+            StdVideoH264SpsFlags::QPPRIME_Y_ZERO_TRANSFORM_BYPASS,
+            reader.flag()?,
+        );
+        set.flags.set(
+            StdVideoH264SpsFlags::SEQ_SCALING_MATRIX_PRESENT,
+            reader.flag()?,
+        );
+        if set.flags.get(StdVideoH264SpsFlags::SEQ_SCALING_MATRIX_PRESENT) {
             skip_scaling_lists(&mut reader, set.chroma_format_idc)?;
         }
     } else {
@@ -460,48 +557,57 @@ pub fn parse_sequence_parameter_set(
     }
 
     set.log2_max_frame_num_minus4 = reader.unsigned()? as u8;
-    set.pic_order_cnt_type = reader.unsigned()? as u8;
+    set.pic_order_cnt_type = reader.unsigned()?;
     match set.pic_order_cnt_type {
         0 => {
             set.log2_max_pic_order_cnt_lsb_minus4 = reader.unsigned()? as u8;
         }
         1 => {
-            set.flags.delta_pic_order_always_zero_flag = u32::from(reader.flag()?);
+            set.flags.set(
+                StdVideoH264SpsFlags::DELTA_PIC_ORDER_ALWAYS_ZERO,
+                reader.flag()?,
+            );
             set.offset_for_non_ref_pic = reader.signed()?;
             set.offset_for_top_to_bottom_field = reader.signed()?;
             let count = reader.unsigned()?;
             set.num_ref_frames_in_pic_order_cnt_cycle = count as u8;
             for index in 0..count {
                 let offset = reader.signed()?;
-                if (index as usize) < set.p_offset_for_ref_frame.len() {
-                    set.p_offset_for_ref_frame[index as usize] = offset;
+                if (index as usize) < cycle_offsets.len() {
+                    cycle_offsets[index as usize] = offset;
                 }
             }
         }
         _ => {}
     }
     set.max_num_ref_frames = reader.unsigned()? as u8;
-    set.flags.gaps_in_frame_num_value_allowed_flag = u32::from(reader.flag()?);
+    set.flags.set(
+        StdVideoH264SpsFlags::GAPS_IN_FRAME_NUM_VALUE_ALLOWED,
+        reader.flag()?,
+    );
     set.pic_width_in_mbs_minus1 = reader.unsigned()?;
     set.pic_height_in_map_units_minus1 = reader.unsigned()?;
-    set.flags.frame_mbs_only_flag = u32::from(reader.flag()?);
-    if set.flags.frame_mbs_only_flag == 0 {
-        set.flags.mb_adaptive_frame_field_flag = u32::from(reader.flag()?);
+    set.flags.set(StdVideoH264SpsFlags::FRAME_MBS_ONLY, reader.flag()?);
+    if !set.flags.get(StdVideoH264SpsFlags::FRAME_MBS_ONLY) {
+        set.flags.set(
+            StdVideoH264SpsFlags::MB_ADAPTIVE_FRAME_FIELD,
+            reader.flag()?,
+        );
     }
-    set.flags.direct_8x8_inference_flag = u32::from(reader.flag()?);
-    set.flags.frame_cropping_flag = u32::from(reader.flag()?);
-    if set.flags.frame_cropping_flag != 0 {
+    set.flags.set(StdVideoH264SpsFlags::DIRECT_8X8_INFERENCE, reader.flag()?);
+    set.flags.set(StdVideoH264SpsFlags::FRAME_CROPPING, reader.flag()?);
+    if set.flags.get(StdVideoH264SpsFlags::FRAME_CROPPING) {
         set.frame_crop_left_offset = reader.unsigned()?;
         set.frame_crop_right_offset = reader.unsigned()?;
         set.frame_crop_top_offset = reader.unsigned()?;
         set.frame_crop_bottom_offset = reader.unsigned()?;
     }
-    set.flags.vui_parameters_present_flag = u32::from(reader.flag()?);
-    Ok(set)
+    set.flags.set(StdVideoH264SpsFlags::VUI_PARAMETERS_PRESENT, reader.flag()?);
+    Ok((set, cycle_offsets))
 }
 
 /// Skip the scaling lists a high profile stream may carry.
-fn skip_scaling_lists(reader: &mut BitReader<'_>, chroma_format_idc: u8) -> Result<(), String> {
+fn skip_scaling_lists(reader: &mut BitReader<'_>, chroma_format_idc: u32) -> Result<(), String> {
     let count = if chroma_format_idc != 3 { 8 } else { 12 };
     for index in 0..count {
         if reader.flag()? {
@@ -532,8 +638,11 @@ pub fn parse_picture_parameter_set(
     let mut set = StdVideoH264PictureParameterSet::default();
     set.pic_parameter_set_id = reader.unsigned()? as u8;
     set.seq_parameter_set_id = reader.unsigned()? as u8;
-    set.flags.entropy_coding_mode_flag = u32::from(reader.flag()?);
-    set.flags.bottom_field_pic_order_in_frame_present_flag = u32::from(reader.flag()?);
+    set.flags.set(StdVideoH264PpsFlags::ENTROPY_CODING_MODE, reader.flag()?);
+    set.flags.set(
+        StdVideoH264PpsFlags::BOTTOM_FIELD_PIC_ORDER_IN_FRAME_PRESENT,
+        reader.flag()?,
+    );
     let slice_groups = reader.unsigned()?;
     if slice_groups > 0 {
         let map_type = reader.unsigned()?;
@@ -562,19 +671,31 @@ pub fn parse_picture_parameter_set(
     }
     set.num_ref_idx_l0_default_active_minus1 = reader.unsigned()? as u8;
     set.num_ref_idx_l1_default_active_minus1 = reader.unsigned()? as u8;
-    set.flags.weighted_pred_flag = u32::from(reader.flag()?);
-    set.weighted_bipred_idc = reader.bits(2)? as u8;
+    set.flags.set(StdVideoH264PpsFlags::WEIGHTED_PRED, reader.flag()?);
+    set.weighted_bipred_idc = reader.bits(2)?;
     set.pic_init_qp_minus26 = reader.signed()? as i8;
     set.pic_init_qs_minus26 = reader.signed()? as i8;
     set.chroma_qp_index_offset = reader.signed()? as i8;
     set.second_chroma_qp_index_offset = set.chroma_qp_index_offset;
-    set.flags.deblocking_filter_control_present_flag = u32::from(reader.flag()?);
-    set.flags.constrained_intra_pred_flag = u32::from(reader.flag()?);
-    set.flags.redundant_pic_cnt_present_flag = u32::from(reader.flag()?);
+    set.flags.set(
+        StdVideoH264PpsFlags::DEBLOCKING_FILTER_CONTROL_PRESENT,
+        reader.flag()?,
+    );
+    set.flags.set(
+        StdVideoH264PpsFlags::CONSTRAINED_INTRA_PRED,
+        reader.flag()?,
+    );
+    set.flags.set(
+        StdVideoH264PpsFlags::REDUNDANT_PIC_CNT_PRESENT,
+        reader.flag()?,
+    );
     if reader.more() {
-        set.flags.transform_8x8_mode_flag = u32::from(reader.flag()?);
-        set.flags.pic_scaling_matrix_present_flag = u32::from(reader.flag()?);
-        if set.flags.pic_scaling_matrix_present_flag != 0 {
+        set.flags.set(StdVideoH264PpsFlags::TRANSFORM_8X8_MODE, reader.flag()?);
+        set.flags.set(
+            StdVideoH264PpsFlags::PIC_SCALING_MATRIX_PRESENT,
+            reader.flag()?,
+        );
+        if set.flags.get(StdVideoH264PpsFlags::PIC_SCALING_MATRIX_PRESENT) {
             let count = if sequence.chroma_format_idc != 3 { 6 } else { 12 };
             for index in 0..count {
                 if reader.flag()? {
@@ -623,7 +744,7 @@ pub fn parse_slice_header(
         return Err("H.264 slice uses another picture parameter set".into());
     }
     header.frame_num = reader.bits(u32::from(sequence.log2_max_frame_num_minus4) + 4)? as u16;
-    if sequence.flags.frame_mbs_only_flag == 0 {
+    if !sequence.flags.get(StdVideoH264SpsFlags::FRAME_MBS_ONLY) {
         header.field_pic_flag = reader.flag()?;
         if header.field_pic_flag {
             header.bottom_field_flag = reader.flag()?;
@@ -640,7 +761,7 @@ pub fn parse_slice_header(
         }
         1 => {
             let mut delta = [0i32; 2];
-            if sequence.flags.delta_pic_order_always_zero_flag == 0 {
+            if !sequence.flags.get(StdVideoH264SpsFlags::DELTA_PIC_ORDER_ALWAYS_ZERO) {
                 delta[0] = reader.signed()?;
                 delta[1] = reader.signed()?;
             }
@@ -666,9 +787,11 @@ pub fn parse_parameter_sets(units: &[&[u8]]) -> Result<H264ParameterSets, String
             continue;
         }
         match unit[0] & 0x1F {
-            7 => sets
-                .sequence
-                .push(parse_sequence_parameter_set(&unit[1..])?),
+            7 => {
+                let (set, offsets) = parse_sequence_parameter_set(&unit[1..])?;
+                sets.offsets.push(Box::new(offsets));
+                sets.sequence.push(set);
+            }
             8 => {
                 let sequence = sets
                     .sequence
@@ -682,6 +805,11 @@ pub fn parse_parameter_sets(units: &[&[u8]]) -> Result<H264ParameterSets, String
             _ => {}
         }
     }
+    for (index, set) in sets.sequence.iter_mut().enumerate() {
+        if let Some(offsets) = sets.offsets.get(index) {
+            set.p_offset_for_ref_frame = offsets.as_ptr();
+        }
+    }
     Ok(sets)
 }
 
@@ -693,10 +821,13 @@ mod tests {
 
     #[test]
     fn the_h264_video_standard_layouts_match_the_specification() {
-        assert_eq!(size_of::<StdVideoH264SpsFlags>(), 64);
-        assert_eq!(size_of::<StdVideoH264PpsFlags>(), 32);
-        assert_eq!(size_of::<StdVideoDecodeH264PictureInfo>(), 40);
-        assert_eq!(size_of::<StdVideoDecodeH264ReferenceInfo>(), 28);
+        assert_eq!(size_of::<StdVideoH264SpsFlags>(), 4);
+        assert_eq!(size_of::<StdVideoH264PpsFlags>(), 4);
+        assert_eq!(size_of::<StdVideoH264SequenceParameterSet>(), 88);
+        assert_eq!(size_of::<StdVideoH264PictureParameterSet>(), 24);
+        assert_eq!(size_of::<StdVideoH264ScalingLists>(), 484);
+        assert_eq!(size_of::<StdVideoDecodeH264PictureInfo>(), 20);
+        assert_eq!(size_of::<StdVideoDecodeH264ReferenceInfo>(), 16);
         assert_eq!(align_of::<StdVideoH264SequenceParameterSet>(), 8);
     }
 
@@ -711,13 +842,13 @@ mod tests {
         assert_eq!(sequence.chroma_format_idc, 1);
         assert_eq!(sequence.pic_width_in_mbs_minus1, 119);
         assert_eq!(sequence.pic_height_in_map_units_minus1, 67);
-        assert_eq!(sequence.flags.frame_mbs_only_flag, 1);
+        assert!(sequence.flags.get(StdVideoH264SpsFlags::FRAME_MBS_ONLY));
         assert_eq!(sequence.pic_order_cnt_type, 2);
         assert_eq!(sequence.max_num_ref_frames, 1);
         let picture = sets.picture(0).expect("The picture parameter set is found");
         assert_eq!(picture.seq_parameter_set_id, 0);
         assert_eq!(picture.pic_parameter_set_id, 0);
-        assert_eq!(picture.flags.entropy_coding_mode_flag, 1);
+        assert!(picture.flags.get(StdVideoH264PpsFlags::ENTROPY_CODING_MODE));
         assert_eq!(picture.pic_init_qp_minus26, 0);
     }
 

@@ -1801,10 +1801,7 @@ mod linux_impl {
                     base_array_layer: 0,
                     image_view_binding: self.dpb_views[prev_slot],
                 };
-                let av1_setup_slot = av1::VkVideoEncodeAV1DpbSlotInfoKHR {
-                    s_type: VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR,
-                    p_next: null(),
-                    p_std_reference_info: av1::StdVideoEncodeAV1ReferenceInfo {
+                let av1_setup_reference = av1::StdVideoEncodeAV1ReferenceInfo {
                         flags: av1::StdVideoEncodeAV1ReferenceInfoFlags::default(),
                         ref_frame_id: self.av1_order_hint,
                         frame_type: if is_idr {
@@ -1812,22 +1809,27 @@ mod linux_impl {
                         } else {
                             av1::STD_VIDEO_AV1_FRAME_TYPE_INTER
                         },
-                        order_hint: (self.av1_order_hint & 0x7F) as u8,
-                        reserved1: 0,
-                        p_extension_header: std::ptr::null(),
-                    },
+                    order_hint: (self.av1_order_hint & 0x7F) as u8,
+                    reserved1: 0,
+                    p_extension_header: std::ptr::null(),
+                };
+                let av1_setup_slot = av1::VkVideoEncodeAV1DpbSlotInfoKHR {
+                    s_type: VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR,
+                    p_next: null(),
+                    p_std_reference_info: &av1_setup_reference,
+                };
+                let av1_prev_reference = av1::StdVideoEncodeAV1ReferenceInfo {
+                        flags: av1::StdVideoEncodeAV1ReferenceInfoFlags::default(),
+                        ref_frame_id: self.av1_order_hint.wrapping_sub(1),
+                        frame_type: av1::STD_VIDEO_AV1_FRAME_TYPE_INTER,
+                    order_hint: (self.av1_order_hint.wrapping_sub(1) & 0x7F) as u8,
+                    reserved1: 0,
+                    p_extension_header: std::ptr::null(),
                 };
                 let av1_prev_slot = av1::VkVideoEncodeAV1DpbSlotInfoKHR {
                     s_type: VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_DPB_SLOT_INFO_KHR,
                     p_next: null(),
-                    p_std_reference_info: av1::StdVideoEncodeAV1ReferenceInfo {
-                        flags: av1::StdVideoEncodeAV1ReferenceInfoFlags::default(),
-                        ref_frame_id: self.av1_order_hint.wrapping_sub(1),
-                        frame_type: av1::STD_VIDEO_AV1_FRAME_TYPE_INTER,
-                        order_hint: (self.av1_order_hint.wrapping_sub(1) & 0x7F) as u8,
-                        reserved1: 0,
-                        p_extension_header: std::ptr::null(),
-                    },
+                    p_std_reference_info: &av1_prev_reference,
                 };
                 let setup_slot = VkVideoReferenceSlotInfoKHR {
                     s_type: VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,

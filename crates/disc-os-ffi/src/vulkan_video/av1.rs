@@ -634,7 +634,7 @@ pub struct VkVideoEncodeAV1DpbSlotInfoKHR {
     /// The next structure in the chain.
     pub p_next: *const std::ffi::c_void,
     /// The reference information.
-    pub p_std_reference_info: StdVideoEncodeAV1ReferenceInfo,
+    pub p_std_reference_info: *const StdVideoEncodeAV1ReferenceInfo,
 }
 
 /// The quantiser bounds of an AV1 rate control layer.
@@ -820,9 +820,12 @@ fn av1_sequence_header_obu(
     w.write_bit(false); // reduced_still_picture_header
     w.write_bit(true); // timing_info_present_flag
     // timing_info()
-    w.write_bit(true); // equal_picture_interval
     w.write_bits(std.p_timing_info.num_units_in_display_tick, 32);
     w.write_bits(std.p_timing_info.time_scale, 32);
+    w.write_bit(std.p_timing_info.flags.equal_picture_interval != 0);
+    if std.p_timing_info.flags.equal_picture_interval != 0 {
+        w.write_bits(std.p_timing_info.num_ticks_per_picture_minus_1, 32);
+    }
     w.write_bit(false); // decoder_model_info_present_flag
     w.write_bit(false); // initial_display_delay_present_flag
     w.write_bits(0, 5); // operating_points_cnt_minus_1
@@ -865,7 +868,10 @@ fn av1_sequence_header_obu(
     w.write_bit(std.flags.enable_restoration != 0);
     // color_config()
     w.write_bit(std.p_color_config.bit_depth > 8);
-    w.write_bit(std.p_color_config.flags.mono_chrome != 0);
+    if std.seq_profile == 2 {
+        w.write_bit(std.p_color_config.flags.mono_chrome != 0);
+    }
+    w.write_bit(std.p_color_config.flags.color_description_present_flag != 0);
     if std.p_color_config.flags.color_description_present_flag != 0 {
         w.write_bits(std.p_color_config.color_primaries, 8);
         w.write_bits(std.p_color_config.transfer_characteristics, 8);

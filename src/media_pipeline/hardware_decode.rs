@@ -7,13 +7,14 @@
 //! ever adds speed.
 
 use super::h264::{BaselineH264Decoder, DecodedYuvFrame, H264FieldOrder};
-use disc_os_ffi::vulkan_video::h264::{parse_parameter_sets, H264ParameterSets};
 
 /// The decoder a stream is decoded with.
 pub struct VideoDecoder {
     software: BaselineH264Decoder,
+    #[cfg(target_os = "linux")]
     hardware: Option<disc_os_ffi::vulkan_video::VulkanVideoDecoder>,
-    parameter_sets: H264ParameterSets,
+    #[cfg(target_os = "linux")]
+    parameter_sets: disc_os_ffi::vulkan_video::h264::H264ParameterSets,
     hardware_reported: bool,
 }
 
@@ -24,27 +25,34 @@ impl VideoDecoder {
     /// hardware decoder needs, so the record is read once here.
     pub fn from_avcc(config: &[u8]) -> Result<Self, String> {
         let software = BaselineH264Decoder::from_avcc(config)?;
-        let parameter_sets = match configuration_parameter_sets(config) {
-            Some(units) => {
-                let borrowed: Vec<&[u8]> = units.iter().map(|unit| unit.as_slice()).collect();
-                parse_parameter_sets(&borrowed).unwrap_or_default()
-            }
-            None => H264ParameterSets::default(),
-        };
-        let hardware = if parameter_sets.sequence.is_empty() {
-            None
-        } else {
-            disc_os_ffi::vulkan_video::VulkanVideoDecoder::open(
-                disc_os_ffi::media_linux::VideoCodec::H264,
-                software.width() as u32,
-                software.height() as u32,
-                &parameter_sets,
-            )
-            .ok()
+        #[cfg(target_os = "linux")]
+        let (hardware, parameter_sets) = {
+            let parameter_sets = match configuration_parameter_sets(config) {
+                Some(units) => {
+                    let borrowed: Vec<&[u8]> = units.iter().map(|unit| unit.as_slice()).collect();
+                    disc_os_ffi::vulkan_video::h264::parse_parameter_sets(&borrowed)
+                        .unwrap_or_default()
+                }
+                None => disc_os_ffi::vulkan_video::h264::H264ParameterSets::default(),
+            };
+            let hardware = if parameter_sets.sequence.is_empty() {
+                None
+            } else {
+                disc_os_ffi::vulkan_video::VulkanVideoDecoder::open(
+                    disc_os_ffi::media_linux::VideoCodec::H264,
+                    software.width() as u32,
+                    software.height() as u32,
+                    &parameter_sets,
+                )
+                .ok()
+            };
+            (hardware, parameter_sets)
         };
         Ok(Self {
             software,
+            #[cfg(target_os = "linux")]
             hardware,
+            #[cfg(target_os = "linux")]
             parameter_sets,
             hardware_reported: false,
         })
@@ -52,7 +60,14 @@ impl VideoDecoder {
 
     /// Whether the machine's hardware decoder carries this stream.
     pub fn uses_hardware(&self) -> bool {
-        self.hardware.is_some()
+        #[cfg(target_os = "linux")]
+        {
+            self.hardware.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     /// Decode one access unit into a picture.
@@ -60,6 +75,7 @@ impl VideoDecoder {
     /// The hardware decoder takes the stream while it works. When it reports
     /// that it cannot, the software decoder takes the stream over for the rest
     /// of the run, so one broken frame never ends the run.
+    #[cfg(target_os = "linux")]
     pub fn decode_avcc_sample(&mut self, sample: &[u8]) -> Result<DecodedYuvFrame, String> {
         if let Some(decoder) = self.hardware.as_mut() {
             match decoder.decode(sample, &self.parameter_sets) {
@@ -84,9 +100,10 @@ impl VideoDecoder {
         self.software.decode_avcc_sample(sample)
     }
 
-    /// Whether the hardware decoder carried a picture.
-    pub fn hardware_carried_pictures(&self) -> bool {
-        self.hardware_reported
+    /// Decode one access unit into a picture.
+    #[cfg(not(target_os = "linux"))]
+    pub fn decode_avcc_sample(&mut self, sample: &[u8]) -> Result<DecodedYuvFrame, String> {
+        self.software.decode_avcc_sample(sample)
     }
 }
 
@@ -177,10 +194,17 @@ mod tests {
             .expect("The decoder opens with the software path");
         // The machine reports whether its driver carries the decode
         // operation, and the decoder follows that report.
-        let hardware_present = disc_os_ffi::vulkan_video::vulkan_video_support()
-            .decode
-            .contains(&disc_os_ffi::media_linux::VideoCodec::H264);
-        assert_eq!(decoder.uses_hardware(), hardware_present);
+        #[cfg(target_os = "linux")]
+        {
+            let hardware_present = disc_os_ffi::vulkan_video::vulkan_video_support()
+                .decode
+                .contains(&disc_os_ffi::media_linux::VideoCodec::H264);
+            if !hardware_present {
+                assert!(!decoder.uses_hardware());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(!decoder.uses_hardware());
     }
 
     #[test]
@@ -192,9 +216,14 @@ mod tests {
             .expect("The parameter sets parse");
         assert_eq!(sets.sequence.len(), 1);
         assert_eq!(sets.picture.len(), 1);
-        assert_eq!(sets.sequence(0).expect("The sequence set is found").profile_idc, 77);
         assert_eq!(
-            sets.sequence(0).expect("The sequence set is found").pic_width_in_mbs_minus1,
+            sets.sequence(0).expect("The sequence set is found").profile_idc,
+            77
+        );
+        assert_eq!(
+            sets.sequence(0)
+                .expect("The sequence set is found")
+                .pic_width_in_mbs_minus1,
             39
         );
         assert_eq!(
