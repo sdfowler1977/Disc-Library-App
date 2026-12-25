@@ -4228,6 +4228,135 @@ audio_mute track=3 mute=true
         assert!((c150.scale - 1.5).abs() < 1e-4);
         assert!(c150.px(hit_h) > px_h_100);
     }
+
+    #[test]
+    fn pro_controls_dock_chapter_status_and_bounds_never_overflow() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("pro-controls-chapters");
+        let mut app = App::new(start(true));
+        app.action("capmode:professional").unwrap();
+        assert!(app.is_professional());
+        assert!(app.page == Page::Capture);
+
+        // Status text for pro:chapter_marker must read nested marker id & at_ms,
+        // and must attribute the marker source as "button" in both memory and journal.
+        let dummy_rec = data.path.join("pro-status-test.mp4");
+        let session = crate::live_chapter_markers::LiveMarkerSession::start(
+            dummy_rec,
+            crate::live_chapter_markers::LiveSettings::default(),
+        )
+        .unwrap();
+        let journal_path = session.lock().unwrap().journal().unwrap().path().to_path_buf();
+        crate::live_chapter_markers::register(session.clone());
+        std::thread::sleep(Duration::from_millis(1050));
+        app.action("pro:chapter_marker").unwrap();
+        let markers = session.lock().unwrap().list_markers().unwrap();
+        crate::live_chapter_markers::clear();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(
+            markers[0].source,
+            crate::live_chapter_markers::MarkerSource::Button,
+            "pro:chapter_marker must attribute source=button"
+        );
+        let journal_text = std::fs::read_to_string(&journal_path).unwrap();
+        assert!(
+            journal_text.contains("\"source\":\"button\""),
+            "pro:chapter_marker journal must record source=button: {journal_text}"
+        );
+        assert!(
+            app.status.contains("Chapter marker #1 dropped at ")
+                && !app.status.contains("00:00:00"),
+            "unexpected pro:chapter_marker status: {:?}",
+            app.status
+        );
+
+        // Controls dock hitboxes must stay within dock bounds and pass clean
+        // geometry across every layout and constrained workstation height,
+        // including docks_h == 176 (640p), 220 (694p), 236 (710p), and
+        // half-height docks in macros / edit_color.
+        let controls_actions = [
+            "cs_stream",
+            "capture_toggle",
+            "capture_pause_toggle",
+            "pro:replay_toggle",
+            "cs_clip",
+            "pro:vcam_toggle",
+            "cfg:open_broadcast",
+            "pro:chapter_marker",
+            "pro:split_recording",
+        ];
+        for layout in ["broadcast", "compact", "macros", "edit_color"] {
+            app.action(&format!("pro:layout:{layout}")).unwrap();
+            for &(w, h) in &[
+                (1200, 640),
+                (1200, 694),
+                (1200, 710),
+                (1200, 750),
+                (1280, 720),
+                (1600, 1100),
+                (1920, 1080),
+            ] {
+                let mut canvas = Canvas::new_scaled(w, h, 1.0);
+                app.draw(&mut canvas);
+                if h >= 720 || layout != "edit_color" {
+                    assert_clean_hit_geometry(&app, w, h, &format!("pro-ctrl-{layout}-{w}x{h}"));
+                }
+
+                let body_top = 86;
+                let body_bottom = h - 32;
+                let gap = 8;
+                let stage_h = if layout == "compact" { 206 } else { 232 };
+                let dock_y = body_top + stage_h + gap;
+                let dock_total_h = (body_bottom - dock_y).max(240);
+                let (ctrl_y, ctrl_h) = if layout == "macros" || layout == "edit_color" {
+                    let mix_h = (dock_total_h - gap) / 2;
+                    (dock_y + mix_h + gap, dock_total_h - mix_h - gap)
+                } else {
+                    let bottom_h = if layout == "compact" { 98 } else { 108 };
+                    (dock_y, (dock_total_h - bottom_h - gap).max(176))
+                };
+                let mut ctrl_hits = Vec::new();
+                for key in controls_actions {
+                    let hit = app
+                        .hits
+                        .iter()
+                        .find(|hit| hit.action == key)
+                        .unwrap_or_else(|| panic!("{layout} {w}x{h}: missing control {key}"));
+                    assert!(
+                        hit.w >= 24 && hit.h >= 24,
+                        "{layout} {w}x{h}: control {key} too small ({}x{})",
+                        hit.w,
+                        hit.h
+                    );
+                    assert!(
+                        hit.y >= ctrl_y + 25 && hit.y + hit.h <= ctrl_y + ctrl_h,
+                        "{layout} {w}x{h}: control {key} ({},{},{}x{}) overflows controls dock y={}..{}",
+                        hit.x,
+                        hit.y,
+                        hit.w,
+                        hit.h,
+                        ctrl_y,
+                        ctrl_y + ctrl_h
+                    );
+                    ctrl_hits.push(hit);
+                }
+                for (i, a) in ctrl_hits.iter().enumerate() {
+                    for b in ctrl_hits.iter().skip(i + 1) {
+                        let overlap = a.x < b.x + b.w
+                            && b.x < a.x + a.w
+                            && a.y < b.y + b.h
+                            && b.y < a.y + a.h;
+                        assert!(
+                            !overlap,
+                            "{layout} {w}x{h}: controls dock hits {:?} and {:?} overlap",
+                            a.action,
+                            b.action
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 include!("library_ui.rs");

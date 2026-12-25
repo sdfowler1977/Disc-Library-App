@@ -3577,7 +3577,7 @@ mod queue {
     }
 }
 
-pub use disc_library::{layout_scaling, settings_registry};
+pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
 pub use disc_library::{dazzle_monitor_picker, streaming_outputs, transport_srt};
 
@@ -3597,8 +3597,7 @@ mod hevc_av1;
 mod crash_safe_mp4;
 #[path = "../src/container_recording.rs"]
 mod container_recording;
-#[path = "../src/recording_pause.rs"]
-mod recording_pause;
+use disc_library::recording_pause;
 
 #[cfg(windows)]
 mod playback {

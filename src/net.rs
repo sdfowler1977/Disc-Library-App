@@ -172,7 +172,9 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "accel_kernels"
                 | "layout_scaling"
                 | "recording_pause"
+                | "live_chapter_markers"
                 | "scene_collections"
+                | "whep_studio"
         ) {
             continue;
         }
@@ -368,6 +370,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "layout_scaling"
+                | "live_chapter_markers"
                 | "vhs_calibration"
                 | "vhs_restore"
                 | "legacy_intake"
@@ -459,7 +462,8 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         });
         if !ok || !enum_ok {
             if d["enum"].is_array() {
-                return Err(format!("Invalid {key}: {v}"));
+                let shown: String = v.to_string().chars().take(80).collect();
+                return Err(format!("Invalid {key}: {shown}"));
             }
             return Err(format!("Invalid {key}"));
         }
@@ -608,6 +612,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "legacy_intake"
                             | "restore_presets"
                             | "recording_pause"
+                            | "live_chapter_markers"
                             | "scene_collections"
                     ))
         }) => match command(a, method, p) {

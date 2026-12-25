@@ -168,6 +168,10 @@ pub enum Operation {
     ToggleRecording,
     /// Start or stop the stream.
     ToggleStreaming,
+    /// Drop a chapter marker on the running recording.
+    AddChapterMarker { label: String },
+    /// Split the running recording at the current position.
+    SplitRecording,
     /// Run another macro by name.
     RunMacro { name: String },
 }
@@ -180,6 +184,8 @@ pub enum ExpandedAction {
     FlushReplayBuffer,
     ToggleRecording,
     ToggleStreaming,
+    AddChapterMarker { label: String },
+    SplitRecording,
 }
 
 impl ExpandedAction {
@@ -190,6 +196,10 @@ impl ExpandedAction {
             Self::FlushReplayBuffer => Operation::FlushReplayBuffer.to_json(),
             Self::ToggleRecording => Operation::ToggleRecording.to_json(),
             Self::ToggleStreaming => Operation::ToggleStreaming.to_json(),
+            Self::AddChapterMarker { label } => {
+                Operation::AddChapterMarker { label: label.clone() }.to_json()
+            }
+            Self::SplitRecording => Operation::SplitRecording.to_json(),
         }
     }
 }
@@ -203,6 +213,8 @@ impl TryFrom<Operation> for ExpandedAction {
             Operation::FlushReplayBuffer => Self::FlushReplayBuffer,
             Operation::ToggleRecording => Self::ToggleRecording,
             Operation::ToggleStreaming => Self::ToggleStreaming,
+            Operation::AddChapterMarker { label } => Self::AddChapterMarker { label },
+            Operation::SplitRecording => Self::SplitRecording,
             Operation::RunMacro { name } => return Err(format!("Macro {name:?} was not expanded")),
         })
     }
@@ -219,6 +231,10 @@ impl Operation {
             Operation::FlushReplayBuffer => json!({ "kind": "flush_replay_buffer" }),
             Operation::ToggleRecording => json!({ "kind": "toggle_recording" }),
             Operation::ToggleStreaming => json!({ "kind": "toggle_streaming" }),
+            Operation::AddChapterMarker { label } => {
+                json!({ "kind": "add_chapter_marker", "label": label })
+            }
+            Operation::SplitRecording => json!({ "kind": "split_recording" }),
             Operation::RunMacro { name } => {
                 json!({ "kind": "run_macro", "name": name })
             }
@@ -240,6 +256,13 @@ impl Operation {
             "flush_replay_buffer" => Ok(Operation::FlushReplayBuffer),
             "toggle_recording" => Ok(Operation::ToggleRecording),
             "toggle_streaming" => Ok(Operation::ToggleStreaming),
+            "add_chapter_marker" => Ok(Operation::AddChapterMarker {
+                label: match value.get("label").and_then(Value::as_str) {
+                    Some(label) => label.to_owned(),
+                    None => String::new(),
+                },
+            }),
+            "split_recording" => Ok(Operation::SplitRecording),
             "run_macro" => Ok(Operation::RunMacro {
                 name: string_field(value, "name")?,
             }),

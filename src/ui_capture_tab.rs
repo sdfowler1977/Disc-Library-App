@@ -2318,6 +2318,11 @@ impl App {
             Operation::FlushReplayBuffer => "Save replay buffer".to_owned(),
             Operation::ToggleRecording => "Toggle recording".to_owned(),
             Operation::ToggleStreaming => "Toggle streaming".to_owned(),
+            Operation::AddChapterMarker { label } if label.is_empty() => {
+                "Add chapter marker".to_owned()
+            }
+            Operation::AddChapterMarker { label } => format!("Add chapter marker: {label}"),
+            Operation::SplitRecording => "Split recording".to_owned(),
             Operation::RunMacro { name } => format!("Run macro: {name}"),
         }
     }
