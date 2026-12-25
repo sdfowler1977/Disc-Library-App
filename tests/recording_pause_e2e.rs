@@ -72,6 +72,10 @@ pub mod media_pipeline {
     pub mod transport;
     #[path = "../../src/media_pipeline/types.rs"]
     pub mod types;
+    #[path = "../../src/media_pipeline/vorbis.rs"]
+    pub mod vorbis;
+    #[path = "../../src/media_pipeline/vp8.rs"]
+    pub mod vp8;
 
     /// A scratch directory for a test, emptied before the test uses it.
     ///
@@ -90,9 +94,11 @@ pub mod media_pipeline {
     }
 }
 
+#[path = "../src/output_audit.rs"]
+pub mod output_audit;
+
 pub use disc_library::live_chapter_markers;
 pub use disc_library::recording_pause;
-
 #[path = "../src/hevc_av1.rs"]
 pub mod hevc_av1;
 #[path = "../src/crash_safe_mp4.rs"]
@@ -353,7 +359,7 @@ fn assert_magic(path: &Path, container: RecordingContainer) {
         | RecordingContainer::QuickTime => {
             assert_eq!(&bytes[4..8], b"ftyp", "{} is an ISO BMFF file", path.display());
         }
-        RecordingContainer::Matroska => {
+        RecordingContainer::Matroska | RecordingContainer::WebM => {
             assert_eq!(&bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3], "{} is EBML", path.display());
         }
         RecordingContainer::MpegTs => {
@@ -1432,8 +1438,8 @@ fn operations_ui_formatter_and_widget_control() {
     let widget: Value = serde_json::from_str(&fs::read_to_string(&widget_path).unwrap()).unwrap();
     let controls = widget["controls"].as_object().unwrap();
     assert!(
-        controls.len() >= 47,
-        "44 existing controls plus recording_pause, scene_collections, live_chapter_markers, whep_studio, and mixer_presets, got {}",
+        controls.len() >= 49,
+        "44 existing controls plus recording_pause, captions, scene_collections, streaming_outputs, disc_mastering, live_chapter_markers, whep_studio, and mixer_presets, got {}",
         controls.len()
     );
     assert!(controls.contains_key("library_catalog"));
@@ -1443,7 +1449,10 @@ fn operations_ui_formatter_and_widget_control() {
         "vhs_restore",
         "legacy_intake",
         "restore_presets",
+        "captions",
+        "streaming_outputs",
         "scene_collections",
+        "disc_mastering",
         "live_chapter_markers",
         "whep_studio",
         "mixer_presets",

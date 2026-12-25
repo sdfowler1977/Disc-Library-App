@@ -1731,3 +1731,342 @@ fn workstation_submix_aux_vca_ms_dyneq_multiband_transient_automation_and_simd()
         "20 ms Aux delay must echo impulse at sample 960, got {echo_sample}"
     );
 }
+
+#[test]
+fn bus_to_bus_routing_post_fader_and_pre_fader_apply_exact_gain_without_double_attenuation() {
+    let frames = RATE as usize / 2;
+    let src = stereo_of(&tone(frames, 1000.0, 0.5, 0.0));
+    let input_db = level_db(src.samples());
+
+    // 1. Submix (-6 dB) -> post_fader (0 dB) -> Program (0 dB): must output -6.00 dB, NOT -12.00 dB.
+    let mut post_m = Mixer::new(RATE);
+    let post_prog = post_m
+        .add_bus(BusSettings {
+            name: "Program".into(),
+            destination: Destination::Output,
+            ..BusSettings::default()
+        })
+        .unwrap();
+    let post_sub = post_m
+        .add_bus(BusSettings {
+            name: "Submix".into(),
+            destination: Destination::Submix,
+            gain_db: -6.0,
+            routes: vec![Route::post_fader(post_prog, 0.0)],
+            ..BusSettings::default()
+        })
+        .unwrap();
+    post_m
+        .add_track(TrackSettings {
+            routes: vec![Route::post_fader(post_sub, 0.0)],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+    let post_rep = post_m.mix(&[src.clone()]).unwrap();
+    let post_sub_delta = level_db(post_rep.bus_signals[post_sub].samples()) - input_db;
+    let post_prog_delta = level_db(post_rep.output.samples()) - input_db;
+    assert!(
+        (post_sub_delta - (-6.0)).abs() < 0.01,
+        "Submix bus must be -6.00 dB relative to input, got {post_sub_delta:.4} dB"
+    );
+    assert!(
+        (post_prog_delta - (-6.0)).abs() < 0.01,
+        "post_fader bus-to-bus send must output -6.00 dB (no double attenuation), got {post_prog_delta:.4} dB"
+    );
+
+    // 2. Submix (-6 dB) -> pre_fader (0 dB) -> Program (0 dB): must output 0.00 dB, NOT -6.00 dB.
+    let mut pre_m = Mixer::new(RATE);
+    let pre_prog = pre_m
+        .add_bus(BusSettings {
+            name: "Program".into(),
+            destination: Destination::Output,
+            ..BusSettings::default()
+        })
+        .unwrap();
+    let pre_sub = pre_m
+        .add_bus(BusSettings {
+            name: "Submix".into(),
+            destination: Destination::Submix,
+            gain_db: -6.0,
+            routes: vec![Route::pre_fader(pre_prog, 0.0)],
+            ..BusSettings::default()
+        })
+        .unwrap();
+    pre_m
+        .add_track(TrackSettings {
+            routes: vec![Route::post_fader(pre_sub, 0.0)],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+    let pre_rep = pre_m.mix(&[src.clone()]).unwrap();
+    let pre_sub_delta = level_db(pre_rep.bus_signals[pre_sub].samples()) - input_db;
+    let pre_prog_delta = level_db(pre_rep.output.samples()) - input_db;
+    assert!(
+        (pre_sub_delta - (-6.0)).abs() < 0.01,
+        "Submix post-fader meter must still reflect -6.00 dB, got {pre_sub_delta:.4} dB"
+    );
+    assert!(
+        pre_prog_delta.abs() < 0.01,
+        "pre_fader bus-to-bus send must output 0.00 dB relative to input, got {pre_prog_delta:.4} dB"
+    );
+
+    // 3. Muted Submix (-6 dB, mute=true): post_fader to Program must be silent, while
+    //    pre_fader to Cue Monitor must still receive exact 0.00 dB.
+    let mut mute_m = Mixer::new(RATE);
+    let mute_prog = mute_m
+        .add_bus(BusSettings {
+            name: "Program".into(),
+            destination: Destination::Output,
+            ..BusSettings::default()
+        })
+        .unwrap();
+    let mute_cue = mute_m
+        .add_bus(BusSettings {
+            name: "Cue".into(),
+            destination: Destination::Monitor,
+            ..BusSettings::default()
+        })
+        .unwrap();
+    let mute_sub = mute_m
+        .add_bus(BusSettings {
+            name: "Submix".into(),
+            destination: Destination::Submix,
+            gain_db: -6.0,
+            mute: true,
+            routes: vec![
+                Route::post_fader(mute_prog, 0.0),
+                Route::pre_fader(mute_cue, 0.0),
+            ],
+            ..BusSettings::default()
+        })
+        .unwrap();
+    mute_m
+        .add_track(TrackSettings {
+            routes: vec![Route::post_fader(mute_sub, 0.0)],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+    let mute_rep = mute_m.mix(&[src.clone()]).unwrap();
+    assert!(
+        mute_rep.output.peak() < 1e-6,
+        "muted Submix post_fader route must output silence, got peak {}",
+        mute_rep.output.peak()
+    );
+    let cue_delta = level_db(mute_rep.monitor.samples()) - input_db;
+    assert!(
+        cue_delta.abs() < 0.01,
+        "muted Submix pre_fader route must still output 0.00 dB, got {cue_delta:.4} dB"
+    );
+
+    // 4. Non-zero send level (-3 dB) + Submix GainDb automation (-6 dB):
+    //    post_fader = -9.00 dB, pre_fader (0 dB send) = 0.00 dB.
+    let mut auto_m = Mixer::new(RATE);
+    let auto_prog = auto_m
+        .add_bus(BusSettings {
+            name: "Program".into(),
+            destination: Destination::Output,
+            ..BusSettings::default()
+        })
+        .unwrap();
+    let auto_cue = auto_m
+        .add_bus(BusSettings {
+            name: "Cue".into(),
+            destination: Destination::Monitor,
+            ..BusSettings::default()
+        })
+        .unwrap();
+    let auto_sub = auto_m
+        .add_bus(BusSettings {
+            name: "Submix".into(),
+            destination: Destination::Submix,
+            gain_db: 0.0,
+            automation: vec![AutomationLane {
+                target: AutomationTarget::GainDb,
+                curve: AutomationCurve::Hold,
+                points: vec![AutomationPoint {
+                    time_seconds: 0.0,
+                    value: -6.0,
+                }],
+            }],
+            routes: vec![
+                Route::post_fader(auto_prog, -3.0),
+                Route::pre_fader(auto_cue, 0.0),
+            ],
+            ..BusSettings::default()
+        })
+        .unwrap();
+    auto_m
+        .add_track(TrackSettings {
+            routes: vec![Route::post_fader(auto_sub, 0.0)],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+    let auto_rep = auto_m.mix(&[src]).unwrap();
+    let auto_prog_delta = level_db(auto_rep.output.samples()) - input_db;
+    let auto_cue_delta = level_db(auto_rep.monitor.samples()) - input_db;
+    assert!(
+        (auto_prog_delta - (-9.0)).abs() < 0.01,
+        "automated Submix (-6 dB) + post_fader send (-3 dB) must output -9.00 dB, got {auto_prog_delta:.4} dB"
+    );
+    assert!(
+        auto_cue_delta.abs() < 0.01,
+        "automated Submix pre_fader send must output 0.00 dB, got {auto_cue_delta:.4} dB"
+    );
+}
+
+#[test]
+fn mid_side_strip_with_per_band_channel_targets_preserves_stereo_symmetry_and_matches_lr_domain() {
+    let frames = RATE as usize / 2;
+    let sym_3k = stereo_of(&tone(frames, 3000.0, 0.6, 0.0));
+    let channel_levels = |samples: &[f32]| -> (f64, f64) {
+        let start = (samples.len() / 2) & !1;
+        let left: Vec<f32> = samples[start..].iter().step_by(2).copied().collect();
+        let right: Vec<f32> = samples[start + 1..].iter().step_by(2).copied().collect();
+        (level_db(&left), level_db(&right))
+    };
+
+    // 1. Track: mid_side=true + DynamicEqBand(Mid, -10 dB) must cut L and R identically
+    //    (zero phantom L/R imbalance) and match mid_side=false + DynamicEqBand(Mid).
+    let dyneq_mid = DynamicEqBand {
+        frequency_hz: 3000.0,
+        q: 2.0,
+        threshold_db: -30.0,
+        ratio: 8.0,
+        range_db: -10.0,
+        attack_ms: 1.0,
+        release_ms: 40.0,
+        channel: EqChannelTarget::Mid,
+    };
+    let run_track = |mid_side: bool, eq: EqSettings, dynamic_eq: Vec<DynamicEqBand>, input: &Block| {
+        let mut m = Mixer::new(RATE);
+        let b = m.add_bus(BusSettings::default()).unwrap();
+        m.add_track(TrackSettings {
+            mid_side,
+            eq,
+            dynamic_eq,
+            routes: vec![Route::post_fader(b, 0.0)],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+        m.mix(&[input.clone()]).unwrap().output
+    };
+
+    let ms_dyneq = run_track(true, EqSettings::default(), vec![dyneq_mid], &sym_3k);
+    let lr_dyneq = run_track(false, EqSettings::default(), vec![dyneq_mid], &sym_3k);
+    let (in_l, _) = channel_levels(sym_3k.samples());
+    let (ms_l, ms_r) = channel_levels(ms_dyneq.samples());
+    assert!(
+        (ms_l - ms_r).abs() < 1e-4,
+        "mid_side=true + DynamicEq(Mid) must preserve exact L/R symmetry, got L={ms_l:.3} dB R={ms_r:.3} dB"
+    );
+    assert!(
+        (ms_l - in_l) < -8.0,
+        "mid_side=true + DynamicEq(Mid) must actively attenuate 3 kHz Mid tone, delta={:.2} dB",
+        ms_l - in_l
+    );
+    let max_diff_dyneq = ms_dyneq
+        .samples()
+        .iter()
+        .zip(lr_dyneq.samples())
+        .map(|(a, b)| (*a - *b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff_dyneq < 1e-5,
+        "mid_side=true and mid_side=false must match for DynamicEq(Mid), max diff={max_diff_dyneq}"
+    );
+
+    // 2. Track: mid_side=true + static EqBand(Mid) and EqBand(Side) match mid_side=false.
+    let eq_mid = EqSettings {
+        bands: vec![EqBand::peaking(3000.0, -10.0, 2.0).with_channel(EqChannelTarget::Mid)],
+        ..EqSettings::default()
+    };
+    let ms_eq_mid = run_track(true, eq_mid.clone(), vec![], &sym_3k);
+    let lr_eq_mid = run_track(false, eq_mid, vec![], &sym_3k);
+    let (eq_l, eq_r) = channel_levels(ms_eq_mid.samples());
+    assert!(
+        (eq_l - eq_r).abs() < 1e-4 && ((eq_l - in_l) - (-10.0)).abs() < 0.1,
+        "mid_side=true + Eq(Mid, -10 dB) must cut L and R equally by -10 dB: L={eq_l:.3}, R={eq_r:.3}, in={in_l:.3}"
+    );
+    let max_diff_eq = ms_eq_mid
+        .samples()
+        .iter()
+        .zip(lr_eq_mid.samples())
+        .map(|(a, b)| (*a - *b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff_eq < 1e-5, "static Eq(Mid) mismatch: {max_diff_eq}");
+
+    let eq_side = EqSettings {
+        bands: vec![EqBand::peaking(3000.0, -10.0, 2.0).with_channel(EqChannelTarget::Side)],
+        ..EqSettings::default()
+    };
+    let ms_eq_side = run_track(true, eq_side, vec![], &sym_3k);
+    let (side_l, side_r) = channel_levels(ms_eq_side.samples());
+    assert!(
+        (side_l - in_l).abs() < 0.01 && (side_r - in_l).abs() < 0.01,
+        "mid_side=true + Eq(Side) must leave pure Mid (L==R) untouched: L={side_l:.3}, R={side_r:.3}, in={in_l:.3}"
+    );
+
+    // 3. Track: mid_side=true + EqBand(Left, -10 dB) cuts only Left and leaves Right intact.
+    let eq_left = EqSettings {
+        bands: vec![EqBand::peaking(3000.0, -10.0, 2.0).with_channel(EqChannelTarget::Left)],
+        ..EqSettings::default()
+    };
+    let ms_eq_left = run_track(true, eq_left.clone(), vec![], &sym_3k);
+    let lr_eq_left = run_track(false, eq_left, vec![], &sym_3k);
+    let (left_l, left_r) = channel_levels(ms_eq_left.samples());
+    assert!(
+        ((left_l - in_l) - (-10.0)).abs() < 0.1 && (left_r - in_l).abs() < 0.01,
+        "mid_side=true + Eq(Left, -10 dB) must cut only L: L_delta={:.3}, R_delta={:.3}",
+        left_l - in_l,
+        left_r - in_l
+    );
+    let max_diff_left = ms_eq_left
+        .samples()
+        .iter()
+        .zip(lr_eq_left.samples())
+        .map(|(a, b)| (*a - *b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff_left < 1e-5, "Eq(Left) mismatch with mid_side=true: {max_diff_left}");
+
+    // 4. Bus: mid_side=true + DynamicEqBand(Mid) preserves exact L/R symmetry.
+    let mut bm = Mixer::new(RATE);
+    let bus_id = bm
+        .add_bus(BusSettings {
+            name: "MSBus".into(),
+            destination: Destination::Output,
+            mid_side: true,
+            dynamic_eq: vec![dyneq_mid],
+            ..BusSettings::default()
+        })
+        .unwrap();
+    bm.add_track(TrackSettings {
+        routes: vec![Route::post_fader(bus_id, 0.0)],
+        ..TrackSettings::default()
+    })
+    .unwrap();
+    let bus_rep = bm.mix(&[sym_3k.clone()]).unwrap();
+    let (bus_l, bus_r) = channel_levels(bus_rep.output.samples());
+    assert!(
+        (bus_l - bus_r).abs() < 1e-4 && (bus_l - in_l) < -8.0,
+        "Bus mid_side=true + DynamicEq(Mid) must preserve L/R symmetry: L={bus_l:.3}, R={bus_r:.3}"
+    );
+
+    // 5. RealTimeStrip: mid_side=true + DynamicEqBand(Mid) preserves exact L/R symmetry.
+    let mut rt = RealTimeStrip::new(
+        &TrackSettings {
+            mid_side: true,
+            dynamic_eq: vec![dyneq_mid],
+            ..TrackSettings::default()
+        },
+        None,
+        RATE,
+    );
+    let mut rt_buf: Vec<f64> = sym_3k.samples().iter().map(|&s| f64::from(s)).collect();
+    rt.process_interleaved(&mut rt_buf, None);
+    let rt_f32: Vec<f32> = rt_buf.iter().map(|&s| s as f32).collect();
+    let (rt_l, rt_r) = channel_levels(&rt_f32);
+    assert!(
+        (rt_l - rt_r).abs() < 1e-4 && (rt_l - in_l) < -8.0,
+        "RealTimeStrip mid_side=true + DynamicEq(Mid) must preserve L/R symmetry: L={rt_l:.3}, R={rt_r:.3}"
+    );
+}

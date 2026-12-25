@@ -900,13 +900,90 @@ fn wave_mono(path: &Path) {
     fs::write(path, bytes).unwrap();
 }
 
+fn wave_symmetric_sine(path: &Path, freq_hz: f64) {
+    let rate = 48_000u32;
+    let frames = 24_000usize;
+    let mut bytes = Vec::with_capacity(44 + frames * 4);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + frames as u32 * 4).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * 4).to_le_bytes());
+    bytes.extend_from_slice(&4u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(frames as u32 * 4).to_le_bytes());
+    for index in 0..frames {
+        let s = ((2.0 * std::f64::consts::PI * freq_hz * index as f64 / rate as f64).sin()
+            * 19_660.0)
+            .round() as i16;
+        bytes.extend_from_slice(&s.to_le_bytes());
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+fn wave_pcm_f64(path: &Path) -> Vec<f64> {
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    let mut at = 12;
+    let mut audio_format = 1u16;
+    let mut bits_per_sample = 16u16;
+    let mut data: Option<&[u8]> = None;
+    while at + 8 <= bytes.len() {
+        let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        let body = at + 8;
+        assert!(body + len <= bytes.len());
+        match &bytes[at..at + 4] {
+            b"fmt " if len >= 16 => {
+                audio_format = u16::from_le_bytes([bytes[body], bytes[body + 1]]);
+                bits_per_sample = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
+                if audio_format == 0xFFFE && len >= 40 {
+                    audio_format = u16::from_le_bytes([bytes[body + 24], bytes[body + 25]]);
+                }
+            }
+            b"data" => data = Some(&bytes[body..body + len]),
+            _ => {}
+        }
+        at = body + len + (len % 2);
+    }
+    let raw = data.unwrap_or_else(|| panic!("{} has no data chunk", path.display()));
+    match (audio_format, bits_per_sample) {
+        (1, 16) => raw
+            .chunks_exact(2)
+            .map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
+            .collect(),
+        (1, 24) => raw
+            .chunks_exact(3)
+            .map(|b| {
+                let sign = if b[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+                f64::from(i32::from_le_bytes([b[0], b[1], b[2], sign])) / 8_388_608.0
+            })
+            .collect(),
+        (1, 32) => raw
+            .chunks_exact(4)
+            .map(|b| f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])) / 2_147_483_648.0)
+            .collect(),
+        (3, 32) => raw
+            .chunks_exact(4)
+            .map(|b| f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+            .collect(),
+        other => panic!("unsupported WAV format {other:?} in {}", path.display()),
+    }
+}
 #[test]
 fn mixer_remediation_regressions_sidechain_false_atomic_monitor_mixed_channels_and_workstation_rack() {
     let work = Work::new();
     let loud = work.file("loud.wav");
     let mono = work.file("mono.wav");
+    let sym_3k = work.file("sym-3k.wav");
     wave(&loud, 0);
     wave_mono(&mono);
+    wave_symmetric_sine(&sym_3k, 3000.0);
 
     // 1. P1-1 regression: sidechain_enabled: false and sidechain: {"enabled": false}
     //    must NOT enable a 4:1 compressor or attenuate clean audio.
@@ -1045,4 +1122,116 @@ fn mixer_remediation_regressions_sidechain_false_atomic_monitor_mixed_channels_a
             "expected {needle} in stderr"
         );
     }
+
+    // 5. Bus-to-bus routing fader regression (P1-1):
+    //    Submix (-6 dB) -> post_fader (0 dB) -> Program must output -6.00 dB relative to clean,
+    //    and Submix (-6 dB) -> pre_fader (0 dB) -> Program must output 0.00 dB relative to clean.
+    let post_bus_out = work.file("bus-post-fader.wav");
+    let post_bus = work.cli(
+        "studio_audio_mixer",
+        json!({
+            "buses": [
+                {
+                    "name": "Submix",
+                    "destination": "submix",
+                    "channels": 2,
+                    "gain_db": -6.0,
+                    "routes": [{"bus": 1, "level_db": 0.0, "tap": "post_fader"}]
+                },
+                {
+                    "name": "Program",
+                    "destination": "output",
+                    "channels": 2,
+                    "gain_db": 0.0
+                }
+            ],
+            "tracks": [
+                {
+                    "source": loud,
+                    "name": "Lead",
+                    "routes": [{"bus": 0, "level_db": 0.0, "tap": "post_fader"}]
+                }
+            ],
+            "output": post_bus_out
+        }),
+    );
+    let post_bus_delta = post_bus["detail"]["rms_db"].as_f64().unwrap() - clean_rms;
+    assert!(
+        (post_bus_delta - (-6.0)).abs() < 0.02,
+        "CLI post_fader bus-to-bus (-6 dB Submix) must output -6.00 dB, got {post_bus_delta:.3} dB"
+    );
+
+    let pre_bus_out = work.file("bus-pre-fader.wav");
+    let pre_bus = work.cli(
+        "studio_audio_mixer",
+        json!({
+            "buses": [
+                {
+                    "name": "Submix",
+                    "destination": "submix",
+                    "channels": 2,
+                    "gain_db": -6.0,
+                    "routes": [{"bus": 1, "level_db": 0.0, "tap": "pre_fader"}]
+                },
+                {
+                    "name": "Program",
+                    "destination": "output",
+                    "channels": 2,
+                    "gain_db": 0.0
+                }
+            ],
+            "tracks": [
+                {
+                    "source": loud,
+                    "name": "Lead",
+                    "routes": [{"bus": 0, "level_db": 0.0, "tap": "post_fader"}]
+                }
+            ],
+            "output": pre_bus_out
+        }),
+    );
+    let pre_bus_delta = pre_bus["detail"]["rms_db"].as_f64().unwrap() - clean_rms;
+    assert!(
+        pre_bus_delta.abs() < 0.02,
+        "CLI pre_fader bus-to-bus (-6 dB Submix) must output 0.00 dB, got {pre_bus_delta:.3} dB"
+    );
+
+    // 6. Mid-Side + Dynamic EQ Mid target symmetry regression (P2-1):
+    //    Symmetric L==R 3 kHz input with mid_side: true + dynamic_eq(channel: "mid")
+    //    must actively attenuate both channels identically with zero L/R imbalance.
+    let ms_dyneq_out = work.file("ms-dyneq-sym.wav");
+    let ms_dyneq = work.cli(
+        "studio_audio_mixer",
+        json!({
+            "source": sym_3k,
+            "mid_side": true,
+            "dynamic_eq": [{
+                "frequency_hz": 3000.0,
+                "q": 2.0,
+                "threshold_db": -30.0,
+                "ratio": 8.0,
+                "range_db": -10.0,
+                "attack_ms": 1.0,
+                "release_ms": 40.0,
+                "channel": "mid"
+            }],
+            "output": ms_dyneq_out
+        }),
+    );
+    let ms_raw = wave_pcm_f64(&ms_dyneq_out);
+    assert!(!ms_raw.is_empty());
+    let half = (ms_raw.len() / 2) & !1;
+    let max_lr_imbalance = ms_raw[half..]
+        .chunks_exact(2)
+        .map(|pair| (pair[0] - pair[1]).abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_lr_imbalance < 1e-4,
+        "mid_side=true + dynamic_eq(mid) must preserve L==R symmetry on symmetric input, max sample diff={max_lr_imbalance}"
+    );
+    assert!(
+        ms_dyneq["detail"]["rms_db"].as_f64().unwrap() < -14.0,
+        "mid_side=true + dynamic_eq(mid) must attenuate loud 3 kHz Mid tone, got {:?}",
+        ms_dyneq["detail"]["rms_db"]
+    );
 }

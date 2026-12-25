@@ -170,9 +170,12 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "layout_scaling"
+                | "restore_presets"
                 | "recording_pause"
+                | "streaming_outputs"
                 | "live_chapter_markers"
                 | "scene_collections"
+                | "disc_mastering"
                 | "whep_studio"
                 | "audio_loudness"
                 | "audio_mastering"
@@ -201,8 +204,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 "sources" if name == "legacy_intake" => {
                     props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
                 }
-                "shortcut" | "scene" => continue,
-                "preset" if name != "restore_presets" => continue,
+                "shortcut" | "scene" | "preset" => continue,
                 _ => props[key] = match kind {
                     "uint" => json!({"type":"integer","minimum":0}),
                     "int" => json!({"type":"integer"}),
@@ -218,11 +220,6 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
         if name == "vhs_calibration" {
             props["delay_limit"] = json!({"type":"integer","minimum":1});
             props["setup"] = json!({"type":"number","minimum":0.0,"maximum":100.0});
-        }
-        if name == "restore_presets" {
-            for dim_key in ["width", "height", "target"] {
-                props[dim_key] = json!({"type":"integer","minimum":1});
-            }
         }
         if name == "vhs_restore" {
             props["head_switch"] = json!({"type":["number","string"]});
@@ -376,13 +373,17 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
                 .get("minItems")
                 .and_then(V::as_u64)
                 .is_none_or(|min| arr.len() >= min as usize);
+            let max_items_ok = d
+                .get("maxItems")
+                .and_then(V::as_u64)
+                .is_none_or(|max| arr.len() <= max as usize);
             let items_ok = match d.get("items") {
                 Some(item_schema) if item_schema.is_object() => {
                     arr.iter().all(|elem| matches_schema_prop(item_schema, elem))
                 }
                 _ => true,
             };
-            min_items_ok && items_ok
+            min_items_ok && max_items_ok && items_ok
         }),
         Some("object") => v.as_object().is_some_and(|obj| {
             let req_ok = d
@@ -426,6 +427,12 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
     }
 }
 fn matches_schema_prop(d: &V, v: &V) -> bool {
+    if let Some(alts) = d.get("oneOf").and_then(V::as_array) {
+        return alts.iter().filter(|alt| matches_schema_prop(alt, v)).count() == 1;
+    }
+    if let Some(alts) = d.get("anyOf").and_then(V::as_array) {
+        return alts.iter().any(|alt| matches_schema_prop(alt, v));
+    }
     matches_schema_type(d, v)
         && d["enum"]
             .as_array()
@@ -545,7 +552,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         }
         let strict_vhs_op = matches!(
             k,
-            "vhs_calibration" | "vhs_restore" | "legacy_intake" | "restore_presets"
+            "vhs_calibration" | "vhs_restore" | "legacy_intake"
         );
         if matches!(
             k,
@@ -561,10 +568,13 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 | "legacy_intake"
                 | "restore_presets"
                 | "recording_pause"
+                | "captions"
+                | "streaming_outputs"
                 | "scene_collections"
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "disc_mastering"
                 | "studio_audio_mixer"
                 | "mixer_widgets"
                 | "mixer_presets"
@@ -749,11 +759,13 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "legacy_intake"
                             | "restore_presets"
                             | "recording_pause"
+                            | "streaming_outputs"
                             | "live_chapter_markers"
                             | "scene_collections"
                             | "audio_loudness"
                             | "audio_mastering"
                             | "audio_route"
+                            | "disc_mastering"
                             | "studio_audio_mixer"
                             | "mixer_widgets"
                             | "mixer_presets"

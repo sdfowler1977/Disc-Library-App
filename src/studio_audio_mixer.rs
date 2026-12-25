@@ -1943,7 +1943,7 @@ impl EqState {
         }
     }
 
-    fn process(&mut self, signal: &mut [Vec<f64>]) {
+    fn process(&mut self, signal: &mut [Vec<f64>], already_ms: bool) {
         for stage in &mut self.high_pass {
             stage.process(signal);
         }
@@ -1951,46 +1951,34 @@ impl EqState {
             if signal.len() != 2 || target == EqChannelTarget::Stereo {
                 band.process(signal);
             } else {
-                match target {
-                    EqChannelTarget::Left => {
-                        for sample in signal[0].iter_mut() {
-                            *sample = band.process_sample(0, *sample);
-                        }
-                    }
-                    EqChannelTarget::Right => {
-                        for sample in signal[1].iter_mut() {
-                            *sample = band.process_sample(1, *sample);
-                        }
-                    }
-                    EqChannelTarget::Mid => {
-                        let (left, right) = signal.split_at_mut(1);
-                        let l = &mut left[0];
-                        let r = &mut right[0];
-                        let n = l.len().min(r.len());
-                        let s = std::f64::consts::FRAC_1_SQRT_2;
-                        for i in 0..n {
-                            let m = (l[i] + r[i]) * s;
-                            let sd = (l[i] - r[i]) * s;
-                            let fm = band.process_sample(0, m);
-                            l[i] = (fm + sd) * s;
-                            r[i] = (fm - sd) * s;
-                        }
-                    }
-                    EqChannelTarget::Side => {
-                        let (left, right) = signal.split_at_mut(1);
-                        let l = &mut left[0];
-                        let r = &mut right[0];
-                        let n = l.len().min(r.len());
-                        let s = std::f64::consts::FRAC_1_SQRT_2;
-                        for i in 0..n {
-                            let m = (l[i] + r[i]) * s;
-                            let sd = (l[i] - r[i]) * s;
-                            let fsd = band.process_sample(1, sd);
-                            l[i] = (m + fsd) * s;
-                            r[i] = (m - fsd) * s;
-                        }
-                    }
+                let target_ch = match target {
+                    EqChannelTarget::Left | EqChannelTarget::Mid => 0,
+                    EqChannelTarget::Right | EqChannelTarget::Side => 1,
                     EqChannelTarget::Stereo => unreachable!(),
+                };
+                let needs_transform =
+                    matches!(target, EqChannelTarget::Mid | EqChannelTarget::Side) ^ already_ms;
+                if !needs_transform {
+                    for sample in signal[target_ch].iter_mut() {
+                        *sample = band.process_sample(target_ch, *sample);
+                    }
+                } else {
+                    let (left, right) = signal.split_at_mut(1);
+                    let c0 = &mut left[0];
+                    let c1 = &mut right[0];
+                    let n = c0.len().min(c1.len());
+                    let s = std::f64::consts::FRAC_1_SQRT_2;
+                    for i in 0..n {
+                        let a = (c0[i] + c1[i]) * s;
+                        let b = (c0[i] - c1[i]) * s;
+                        let (fa, fb) = if target_ch == 0 {
+                            (band.process_sample(0, a), b)
+                        } else {
+                            (a, band.process_sample(1, b))
+                        };
+                        c0[i] = (fa + fb) * s;
+                        c1[i] = (fa - fb) * s;
+                    }
                 }
             }
         }
@@ -2243,12 +2231,13 @@ impl RealTimeStrip {
             }
         }
         apply_input_stage(&mut self.scratch_signal, self.input_trim_db, self.polarity_invert);
-        if self.mid_side && channels == 2 {
+        let already_ms = self.mid_side && channels == 2;
+        if already_ms {
             encode_mid_side(&mut self.scratch_signal);
         }
-        self.eq_state.process(&mut self.scratch_signal);
+        self.eq_state.process(&mut self.scratch_signal, already_ms);
         for dyn_band in &mut self.dynamic_eq {
-            dyn_band.process(&mut self.scratch_signal);
+            dyn_band.process(&mut self.scratch_signal, already_ms);
         }
         if let Some(gate) = &mut self.gate {
             let _ = gate.process(&mut self.scratch_signal);
@@ -2579,9 +2568,11 @@ impl Mixer {
         let mut bus_signals: Vec<Vec<Vec<f64>>> = (0..bus_count)
             .map(|b| vec![vec![0.0; frames]; self.buses[b].settings.channels])
             .collect();
+        let mut bus_pre_fader_signals: Vec<Option<Vec<Vec<f64>>>> = vec![None; bus_count];
         let mut bus_levels: Vec<Option<BusLevel>> = vec![None; bus_count];
         let topology = self.topology();
         let sample_rate = self.sample_rate;
+        let inv_rate = 1.0 / sample_rate.max(1) as f64;
 
         for level in &topo_levels {
             // Prepare accumulated inputs (with PDC alignment) for every bus in
@@ -2604,53 +2595,110 @@ impl Mixer {
                     sample_rate,
                 );
                 // Also accumulate any upstream buses (submix / Aux returns) routed into bus `b`.
+                // `bus_signals[u]` already carries bus `u`'s post-fader, post-automation,
+                // post-mute signal, while `bus_pre_fader_signals[u]` holds the pre-fader/pre-mute
+                // buffer captured after bus `u`'s DSP rack and limiter.
                 for u in 0..bus_count {
                     if u == b {
                         continue;
                     }
                     let u_settings = &self.buses[u].settings;
-                    if u_settings.mute {
-                        continue;
-                    }
-                    let has_route = u_settings.routes.iter().any(|r| r.bus == b);
-                    if !has_route {
-                        continue;
-                    }
                     let pad = arrival.saturating_sub(bus_latencies[u]);
-                    let upstream_sig = if pad > 0 {
-                        let tail = self
-                            .pdc_tails
-                            .entry((1, u, b))
-                            .or_insert_with(|| vec![vec![0.0; pad]; u_settings.channels]);
-                        apply_pdc_delay(&bus_signals[u], tail, pad, frames)
+                    let has_pre = u_settings
+                        .routes
+                        .iter()
+                        .any(|r| r.bus == b && r.tap == Tap::PreFader);
+                    let has_post = u_settings
+                        .routes
+                        .iter()
+                        .any(|r| r.bus == b && r.tap == Tap::PostFader)
+                        && (!u_settings.mute || pad > 0);
+                    if !has_pre && !has_post {
+                        continue;
+                    }
+                    let post_upstream_sig = if has_post {
+                        Some(if pad > 0 {
+                            let tail = self
+                                .pdc_tails
+                                .entry((1, u, b))
+                                .or_insert_with(|| vec![vec![0.0; pad]; u_settings.channels]);
+                            apply_pdc_delay(&bus_signals[u], tail, pad, frames)
+                        } else {
+                            bus_signals[u].clone()
+                        })
                     } else {
-                        bus_signals[u].clone()
+                        None
                     };
-                    let u_fader = db_to_gain(u_settings.gain_db);
+                    let pre_upstream_sig = if has_pre {
+                        let raw_pre = bus_pre_fader_signals[u]
+                            .as_ref()
+                            .unwrap_or(&bus_signals[u]);
+                        Some(if pad > 0 {
+                            let tail = self
+                                .pdc_tails
+                                .entry((4, u, b))
+                                .or_insert_with(|| vec![vec![0.0; pad]; u_settings.channels]);
+                            apply_pdc_delay(raw_pre, tail, pad, frames)
+                        } else {
+                            raw_pre.clone()
+                        })
+                    } else {
+                        None
+                    };
+                    let send_auto = u_settings.automation.iter().find(|l| {
+                        l.target == AutomationTarget::SendLevelDb { bus: b } && !l.points.is_empty()
+                    });
+                    let dst_ch = self.buses[b].settings.channels;
                     for route in &u_settings.routes {
                         if route.bus != b {
                             continue;
                         }
-                        let send = db_to_gain(route.level_db);
-                        let gain = match route.tap {
-                            Tap::PreFader => send,
-                            Tap::PostFader => send * u_fader,
+                        let upstream_sig = match route.tap {
+                            Tap::PreFader => match pre_upstream_sig.as_ref() {
+                                Some(sig) => sig,
+                                None => continue,
+                            },
+                            Tap::PostFader => match post_upstream_sig.as_ref() {
+                                Some(sig) => sig,
+                                None => continue,
+                            },
                         };
-                        if gain == 0.0 {
-                            continue;
-                        }
                         let src_ch = upstream_sig.len();
-                        let dst_ch = self.buses[b].settings.channels;
-                        for frame in 0..frames {
-                            place_into(
-                                &mut bus_signals[b],
-                                frame,
-                                &upstream_sig,
-                                src_ch,
-                                dst_ch,
-                                0.0,
-                                gain,
-                            );
+                        if let Some(lane) = send_auto {
+                            for frame in 0..frames {
+                                let send_db = lane
+                                    .evaluate(frame as f64 * inv_rate)
+                                    .unwrap_or(route.level_db);
+                                let gain = db_to_gain(send_db);
+                                if gain == 0.0 {
+                                    continue;
+                                }
+                                place_into(
+                                    &mut bus_signals[b],
+                                    frame,
+                                    upstream_sig,
+                                    src_ch,
+                                    dst_ch,
+                                    0.0,
+                                    gain,
+                                );
+                            }
+                        } else {
+                            let gain = db_to_gain(route.level_db);
+                            if gain == 0.0 {
+                                continue;
+                            }
+                            for frame in 0..frames {
+                                place_into(
+                                    &mut bus_signals[b],
+                                    frame,
+                                    upstream_sig,
+                                    src_ch,
+                                    dst_ch,
+                                    0.0,
+                                    gain,
+                                );
+                            }
                         }
                     }
                 }
@@ -2680,7 +2728,8 @@ impl Mixer {
                 })
                 .collect();
 
-            let mut completed_levels: Vec<(usize, BusLevel)> = Vec::with_capacity(level.len());
+            let mut completed_levels: Vec<(usize, BusLevel, Option<Vec<Vec<f64>>>)> =
+                Vec::with_capacity(level.len());
             thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for chunk in layer_items.chunks_mut(chunk_size) {
@@ -2688,9 +2737,9 @@ impl Mixer {
                         let mut out = Vec::with_capacity(chunk.len());
                         for (b_idx, bus_slot, signal) in chunk.iter_mut() {
                             let bus = bus_slot.as_mut().expect("bus present");
-                            let level_report =
+                            let (level_report, pre_fader_sig) =
                                 process_bus_dsp(bus, signal, frames, sample_rate);
-                            out.push((*b_idx, level_report));
+                            out.push((*b_idx, level_report, pre_fader_sig));
                         }
                         out
                     }));
@@ -2704,8 +2753,9 @@ impl Mixer {
                 self.buses[b_idx] = bus_slot.expect("bus present");
                 bus_signals[b_idx] = sig;
             }
-            for (b_idx, lvl) in completed_levels {
+            for (b_idx, lvl, pre_sig) in completed_levels {
                 bus_levels[b_idx] = Some(lvl);
+                bus_pre_fader_signals[b_idx] = pre_sig;
             }
         }
 
@@ -3031,17 +3081,18 @@ fn process_bus_dsp(
     signal: &mut [Vec<f64>],
     frames: usize,
     sample_rate: u32,
-) -> BusLevel {
+) -> (BusLevel, Option<Vec<Vec<f64>>>) {
     let channels = bus.settings.channels;
     apply_input_stage(signal, bus.settings.input_trim_db, bus.settings.polarity_invert);
-    if bus.settings.mid_side && channels == 2 {
+    let already_ms = bus.settings.mid_side && channels == 2;
+    if already_ms {
         encode_mid_side(signal);
     }
     if let Some(eq_state) = &mut bus.eq_state {
-        eq_state.process(signal);
+        eq_state.process(signal, already_ms);
     }
     for dyn_band in &mut bus.dynamic_eq {
-        dyn_band.process(signal);
+        dyn_band.process(signal, already_ms);
     }
     if let Some(ts) = &mut bus.transient_shaper {
         ts.process(signal);
@@ -3057,7 +3108,7 @@ fn process_bus_dsp(
     if let Some(fx) = &mut bus.aux_fx {
         fx.process(signal);
     }
-    if bus.settings.mid_side && channels == 2 {
+    if already_ms {
         decode_mid_side(signal);
     }
     let width_auto = bus
@@ -3071,6 +3122,12 @@ fn process_bus_dsp(
     } else {
         0.0
     };
+    let pre_fader_signal = bus
+        .settings
+        .routes
+        .iter()
+        .any(|r| r.tap == Tap::PreFader)
+        .then(|| signal.to_vec());
     let gain_auto = bus
         .settings
         .automation
@@ -3101,17 +3158,20 @@ fn process_bus_dsp(
     let block = block_from(signal);
     let mut meter = LoudnessMeter::new(channels, sample_rate);
     meter.feed(signal);
-    BusLevel {
-        name: bus.settings.name.clone(),
-        peak_db: 20.0 * block.peak().max(1e-12).log10(),
-        true_peak_db: 20.0 * true_peak(&block).max(1e-12).log10(),
-        rms_db: signal_rms_db(signal),
-        loudness: meter.reading(),
-        loudness_range_lu: meter.loudness_range_lu(),
-        stereo_correlation: stereo_correlation(signal),
-        compressor_reduction_db,
-        limiter_reduction_db,
-    }
+    (
+        BusLevel {
+            name: bus.settings.name.clone(),
+            peak_db: 20.0 * block.peak().max(1e-12).log10(),
+            true_peak_db: 20.0 * true_peak(&block).max(1e-12).log10(),
+            rms_db: signal_rms_db(signal),
+            loudness: meter.reading(),
+            loudness_range_lu: meter.loudness_range_lu(),
+            stereo_correlation: stereo_correlation(signal),
+            compressor_reduction_db,
+            limiter_reduction_db,
+        },
+        pre_fader_signal,
+    )
 }
 
 /// Runs one track's chain over its source.
@@ -3133,12 +3193,13 @@ fn process_track(
     }
     apply_sync_offset(&mut signal, track.settings.sync_offset_ms, sample_rate);
     apply_input_stage(&mut signal, track.settings.input_trim_db, track.settings.polarity_invert);
-    if track.settings.mid_side && channels == 2 {
+    let already_ms = track.settings.mid_side && channels == 2;
+    if already_ms {
         encode_mid_side(&mut signal);
     }
-    track.eq_state.process(&mut signal);
+    track.eq_state.process(&mut signal, already_ms);
     for dyn_band in &mut track.dynamic_eq {
-        dyn_band.process(&mut signal);
+        dyn_band.process(&mut signal, already_ms);
     }
     track.gate_reduction_db = 0.0;
     if let Some(gate) = &mut track.gate {
@@ -4909,7 +4970,7 @@ impl DynamicEqBandState {
         v0 + m1 * v1
     }
 
-    fn process(&mut self, signal: &mut [Vec<f64>]) {
+    fn process(&mut self, signal: &mut [Vec<f64>], already_ms: bool) {
         let frames = signal.first().map(Vec::len).unwrap_or(0);
         let channels = signal.len();
         if frames == 0 || channels == 0 || self.range_db.abs() <= 1e-9 {
@@ -4922,26 +4983,30 @@ impl DynamicEqBandState {
         }
         let slope = 1.0 - 1.0 / self.ratio;
         let scale = std::f64::consts::FRAC_1_SQRT_2;
-        let use_ms = channels == 2
-            && matches!(self.channel_target, EqChannelTarget::Mid | EqChannelTarget::Side);
+        let targeted_stereo = channels == 2 && self.channel_target != EqChannelTarget::Stereo;
+        let target_ch = match self.channel_target {
+            EqChannelTarget::Left | EqChannelTarget::Mid => 0,
+            EqChannelTarget::Right | EqChannelTarget::Side => 1,
+            EqChannelTarget::Stereo => 0,
+        };
+        let needs_transform = targeted_stereo
+            && (matches!(self.channel_target, EqChannelTarget::Mid | EqChannelTarget::Side)
+                ^ already_ms);
 
         for index in 0..frames {
-            let level = if use_ms {
-                let l = signal[0][index];
-                let r = signal[1][index];
-                let target_sample = if self.channel_target == EqChannelTarget::Mid {
-                    (l + r) * scale
+            let level = if needs_transform {
+                let c0 = signal[0][index];
+                let c1 = signal[1][index];
+                let target_sample = if target_ch == 0 {
+                    (c0 + c1) * scale
                 } else {
-                    (l - r) * scale
+                    (c0 - c1) * scale
                 };
-                self.scratch_det[0] = self.detector.process_sample(0, target_sample);
+                self.scratch_det[0] = self.detector.process_sample(target_ch, target_sample);
                 self.scratch_det[1] = self.scratch_det[0];
                 self.envelope.follow(&self.scratch_det[..1])
-            } else if channels == 2 && self.channel_target == EqChannelTarget::Left {
-                self.scratch_det[0] = self.detector.process_sample(0, signal[0][index]);
-                self.envelope.follow(&self.scratch_det[..1])
-            } else if channels == 2 && self.channel_target == EqChannelTarget::Right {
-                self.scratch_det[0] = self.detector.process_sample(1, signal[1][index]);
+            } else if targeted_stereo {
+                self.scratch_det[0] = self.detector.process_sample(target_ch, signal[target_ch][index]);
                 self.envelope.follow(&self.scratch_det[..1])
             } else {
                 for ch in 0..channels {
@@ -4972,22 +5037,21 @@ impl DynamicEqBandState {
             let a3 = self.g * a2;
             let m1 = k * (amp * amp - 1.0);
 
-            if use_ms {
-                let l = signal[0][index];
-                let r = signal[1][index];
-                let mut m = (l + r) * scale;
-                let mut s = (l - r) * scale;
-                if self.channel_target == EqChannelTarget::Mid {
-                    m = self.svf_bell_sample(0, m, a1, a2, a3, m1);
+            if needs_transform {
+                let c0 = signal[0][index];
+                let c1 = signal[1][index];
+                let mut a = (c0 + c1) * scale;
+                let mut b = (c0 - c1) * scale;
+                if target_ch == 0 {
+                    a = self.svf_bell_sample(0, a, a1, a2, a3, m1);
                 } else {
-                    s = self.svf_bell_sample(1, s, a1, a2, a3, m1);
+                    b = self.svf_bell_sample(1, b, a1, a2, a3, m1);
                 }
-                signal[0][index] = (m + s) * scale;
-                signal[1][index] = (m - s) * scale;
-            } else if channels == 2 && self.channel_target == EqChannelTarget::Left {
-                signal[0][index] = self.svf_bell_sample(0, signal[0][index], a1, a2, a3, m1);
-            } else if channels == 2 && self.channel_target == EqChannelTarget::Right {
-                signal[1][index] = self.svf_bell_sample(1, signal[1][index], a1, a2, a3, m1);
+                signal[0][index] = (a + b) * scale;
+                signal[1][index] = (a - b) * scale;
+            } else if targeted_stereo {
+                signal[target_ch][index] =
+                    self.svf_bell_sample(target_ch, signal[target_ch][index], a1, a2, a3, m1);
             } else {
                 for ch in 0..channels {
                     signal[ch][index] = self.svf_bell_sample(ch, signal[ch][index], a1, a2, a3, m1);
