@@ -20,7 +20,6 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 /// Parse a studio color source id (`#rrggbb`, `#rrggbbaa`, or named color)
 /// into BGRA bytes matching `capture/studio/recorder.rs`.
@@ -119,12 +118,17 @@ impl ProjectorFeed {
         SceneSet::path().is_file()
     }
 
-    /// File modification timestamp and length of the persisted studio scene file,
-    /// used by the live projector refresh loop to detect scene edits and switches.
-    pub fn scene_file_stamp() -> Option<(SystemTime, u64)> {
-        let meta = fs::metadata(SceneSet::path()).ok()?;
-        let modified = meta.modified().ok()?;
-        Some((modified, meta.len()))
+    /// Content length and 64-bit FNV-1a digest of the persisted studio scene file,
+    /// used by the live projector refresh loop to detect scene edits and switches
+    /// reliably even when two switches happen inside a single coarse mtime tick.
+    pub fn scene_file_stamp() -> Option<(u64, u64)> {
+        let bytes = fs::read(SceneSet::path()).ok()?;
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in &bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Some((bytes.len() as u64, hash))
     }
 
     /// Whether any visible layer in the loaded scenes uses a live capture source
@@ -170,15 +174,16 @@ impl ProjectorFeed {
         }
     }
 
-    /// Render the requested target into an RGBA `ProjectorPicture` sized `(width, height)`.
-    pub fn picture_for(&mut self, target: &str, width: u32, height: u32) -> R<ProjectorPicture> {
+    /// Render the requested target into an RGBA `ProjectorPicture` at the scene's
+    /// native resolution so callers can apply aspect-preserving framing, safe guides,
+    /// and badges consistently between live windows and rendered frames.
+    pub fn raw_picture_for(&mut self, target: &str) -> R<ProjectorPicture> {
         let bgra_frame = self.frame_for(target)?;
         let rgba = bgra_to_rgba(&bgra_frame.bgra);
-        let pixels = resize_rgba(&rgba, bgra_frame.width, bgra_frame.height, width, height)?;
         Ok(ProjectorPicture {
-            width,
-            height,
-            rgba: pixels,
+            width: bgra_frame.width,
+            height: bgra_frame.height,
+            rgba,
         })
     }
 

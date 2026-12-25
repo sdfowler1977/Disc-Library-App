@@ -19,16 +19,17 @@ const BIN: &str = env!("CARGO_BIN_EXE_disc-library");
 
 static SCRATCH: AtomicUsize = AtomicUsize::new(0);
 
-/// A unique scratch directory inside the project work tree, per the standing
-/// rule that all scratch stays under `bloat/`.
+/// A unique scratch directory in the system temp area so running tests never
+/// dirties the git working tree.
 fn scratch_dir(tag: &str) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("bloat")
-        .join("scratch")
-        .join("output-projector-e2e");
+    let root = std::env::temp_dir().join("disc-library-output-projector-e2e");
     fs::create_dir_all(&root).expect("the scratch root creates");
     let id = SCRATCH.fetch_add(1, Ordering::SeqCst);
-    let dir = root.join(format!("{tag}-{}-{id}", std::process::id()));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = root.join(format!("{tag}-{}-{stamp}-{id}", std::process::id()));
     fs::create_dir_all(&dir).expect("the test scratch creates");
     dir
 }
@@ -546,7 +547,9 @@ fn cli_lifecycle_renders_real_pixels_and_persists_state() {
     let again = run_cli(&data, "--output-projector", json!({"action": "close_all"}));
     assert_eq!(again["closed_count"], json!(0));
 
-    // The saved layout of a save-on-exit open survives its close.
+    // A save-on-exit open persists into saved_layouts when its process ends,
+    // and explicitly closing it prunes it from saved_layouts so it does not
+    // resurrect on future launches.
     let saved_open = run_cli(
         &data,
         "--output-projector",
@@ -564,14 +567,17 @@ fn cli_lifecycle_renders_real_pixels_and_persists_state() {
     );
     assert_eq!(saved_open["projector"]["id"], json!("projector-2"));
     assert_eq!(saved_open["saved_layouts"], json!(1));
+    let before_close = run_cli(&data, "--output-projector", json!({"action": "status"}));
+    assert_eq!(before_close["saved_layout_count"], json!(1));
+    assert_eq!(before_close["saved_layouts"][0]["id"], json!("projector-2"));
     run_cli(
         &data,
         "--output-projector",
         json!({"action": "close", "projector": "projector-2"}),
     );
-    let status = run_cli(&data, "--output-projector", json!({"action": "status"}));
-    assert_eq!(status["saved_layout_count"], json!(1));
-    assert_eq!(status["saved_layouts"][0]["id"], json!("projector-2"));
+    let after_close = run_cli(&data, "--output-projector", json!({"action": "status"}));
+    assert_eq!(after_close["active_count"], json!(0));
+    assert_eq!(after_close["saved_layout_count"], json!(0));
 }
 
 // ---------------------------------------------------------------------------
@@ -1791,23 +1797,58 @@ fn large_canvas_beyond_8k_squared_is_consistent_between_settings_open_and_render
     assert_eq!(rendered["width"], json!(9000));
     assert_eq!(rendered["height"], json!(8000));
 
-    // Under a tight memory ceiling, open itself refuses dimensions that render_frame cannot carry.
+    // Under a tight configured memory_budget ceiling (16 MiB), open refuses dimensions
+    // exceeding the budget, permits dimensions within budget, and --yolo lifts the ceiling.
     let tight_data = scratch_dir("tight-ceiling");
-    let refusal = run_cli_args(
+    let configured = run_cli(
+        &tight_data,
+        "--memory-budget",
+        json!({"action": "configure", "ceiling_bytes": 16_777_216}),
+    );
+    assert_eq!(
+        configured["ceiling_system"],
+        json!(16_777_216),
+        "memory_budget configure must apply the 16 MiB ceiling: {configured}"
+    );
+    assert_eq!(
+        configured["status"]["system_ceiling"],
+        json!(16_777_216),
+        "memory_budget status must reflect the 16 MiB ceiling: {configured}"
+    );
+    let refusal = run_cli_failure(
+        &tight_data,
+        "--output-projector",
+        json!({"action": "open", "mode": "windowed", "width": 4096, "height": 4096}),
+    );
+    assert!(
+        refusal.contains("exceeding the 16777216-byte memory budget"),
+        "refusal must cite the exact 16 MiB memory budget: {refusal}"
+    );
+
+    let in_budget = run_cli(
+        &tight_data,
+        "--output-projector",
+        json!({"action": "open", "mode": "windowed", "width": 1000, "height": 1000}),
+    );
+    assert_eq!(in_budget["projector"]["width"], json!(1000));
+    assert_eq!(in_budget["projector"]["height"], json!(1000));
+
+    let yolo_out = run_cli_args(
         &tight_data,
         &[
-            "--memory-ceiling",
-            "16777216",
+            "--yolo",
             "--output-projector",
             r#"{"action":"open","mode":"windowed","width":4096,"height":4096}"#,
         ],
     );
     assert!(
-        !refusal.status.success(),
-        "open must refuse 4096x4096 (64 MiB) under a 16 MiB memory ceiling"
+        yolo_out.status.success(),
+        "--yolo must lift the 16 MiB ceiling for 4096x4096: {}",
+        String::from_utf8_lossy(&yolo_out.stderr)
     );
-    let err = String::from_utf8_lossy(&refusal.stderr);
-    assert!(err.contains("budget"), "refusal should cite memory budget: {err}");
+    let yolo_json: Value = serde_json::from_slice(&yolo_out.stdout).expect("yolo open JSON");
+    assert_eq!(yolo_json["projector"]["width"], json!(4096));
+    assert_eq!(yolo_json["projector"]["height"], json!(4096));
 }
 
 #[cfg(target_os = "linux")]
@@ -2090,34 +2131,7 @@ fn live_feed_connects_to_studio_scenes_and_refreshes_on_scene_switch() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn serve_sigterm_persists_save_on_exit_and_restore_sessions_are_closable() {
-    let Some(xvfb) = XvfbGuard::start(false) else {
-        eprintln!("Xvfb unavailable; skipping SIGTERM save_on_exit / restore test");
-        return;
-    };
-    let data = scratch_dir("sigterm-restore");
-    enable_mcp_settings(&data);
-
-    // 1. Start --serve, open a save_on_exit projector, and send SIGTERM.
-    let (mut server, port, key) = start_serve_on_display(&data, &xvfb.display);
-    let opened = tool_call(
-        port,
-        &key,
-        "output_projector",
-        json!({
-            "action": "open",
-            "mode": "windowed",
-            "source": "program",
-            "x": 20,
-            "y": 20,
-            "width": 240,
-            "height": 180,
-            "save_on_exit": true,
-            "badge": ""
-        }),
-    );
-    let id = opened["projector"]["id"].as_str().unwrap().to_owned();
+fn stop_serve_sigterm(mut server: ChildGuard) {
     let pid = server.0.id();
     let st = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
@@ -2135,39 +2149,105 @@ fn serve_sigterm_persists_save_on_exit_and_restore_sessions_are_closable() {
     }
     assert!(exited, "--serve did not exit cleanly on SIGTERM");
     drop(server);
+}
 
-    // Verify saved_layouts was written to output_projector.json on SIGTERM.
+#[cfg(target_os = "linux")]
+#[test]
+fn serve_sigterm_persists_save_on_exit_and_closed_restored_sessions_stay_closed() {
+    let Some(xvfb) = XvfbGuard::start(false) else {
+        eprintln!("Xvfb unavailable; skipping SIGTERM save_on_exit / restore test");
+        return;
+    };
+    let data = scratch_dir("sigterm-restore");
+    enable_mcp_settings(&data);
+
+    // Launch #1: open two save_on_exit projectors + one transient projector, then SIGTERM.
+    let (server1, port1, key1) = start_serve_on_display(&data, &xvfb.display);
+    let opened0 = tool_call(
+        port1,
+        &key1,
+        "output_projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": 20,
+            "y": 20,
+            "width": 240,
+            "height": 180,
+            "save_on_exit": true,
+            "badge": ""
+        }),
+    );
+    let id0 = opened0["projector"]["id"].as_str().unwrap().to_owned();
+    let opened1 = tool_call(
+        port1,
+        &key1,
+        "output_projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "preview",
+            "x": 280,
+            "y": 20,
+            "width": 240,
+            "height": 180,
+            "save_on_exit": true,
+            "badge": ""
+        }),
+    );
+    let id1 = opened1["projector"]["id"].as_str().unwrap().to_owned();
+    let _transient = tool_call(
+        port1,
+        &key1,
+        "output_projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": 20,
+            "y": 220,
+            "width": 200,
+            "height": 120,
+            "save_on_exit": false,
+            "badge": ""
+        }),
+    );
+    stop_serve_sigterm(server1);
+
+    // Verify saved_layouts persisted only the two save_on_exit projectors on SIGTERM.
     let saved_doc: Value = serde_json::from_str(
         &fs::read_to_string(data.join("output_projector.json")).expect("state file"),
     )
     .expect("state JSON");
     assert_eq!(
         saved_doc["saved_layouts"].as_array().map(Vec::len),
-        Some(1),
-        "SIGTERM must persist save_on_exit projector into saved_layouts: {saved_doc}"
+        Some(2),
+        "SIGTERM must persist exactly the two save_on_exit projectors: {saved_doc}"
     );
 
-    // Clear active projectors (simulating close_all / clean slate with saved_layouts present).
-    run_cli(&data, "--output-projector", json!({"action": "close_all"}));
+    // Launch #2: only the two saved layouts restore (not the transient projector);
+    // explicitly closing id0 destroys its window and prunes it from saved_layouts.
+    let (server2, port2, key2) = start_serve_on_display(&data, &xvfb.display);
+    let status2 = tool_call(port2, &key2, "output_projector", json!({"action": "status"}));
+    assert_eq!(status2["active_count"], json!(2), "restored layouts must be active: {status2}");
+    assert_eq!(status2["saved_layout_count"], json!(2));
+    let windows2 = status2["windows"].as_array().expect("windows");
+    assert_eq!(windows2.len(), 2, "restored layouts must open native windows: {status2}");
+    let wid0 = windows2
+        .iter()
+        .find(|w| w["projector"] == id0)
+        .and_then(|w| w["window_id"].as_u64())
+        .expect("restored window_id for id0");
 
-    // 2. Restart --serve: saved layout must restore BOTH into active projectors AND native windows,
-    //    and calling close on the restored id must succeed and destroy the native window.
-    let (_server2, port2, key2) = start_serve_on_display(&data, &xvfb.display);
-    let status = tool_call(port2, &key2, "output_projector", json!({"action": "status"}));
-    assert_eq!(status["active_count"], json!(1), "restored layout must be active: {status}");
-    assert_eq!(status["saved_layout_count"], json!(1));
-    let windows = status["windows"].as_array().expect("windows");
-    assert_eq!(windows.len(), 1, "restored layout must open a native window: {status}");
-    let wid = windows[0]["window_id"].as_u64().expect("restored window_id");
-
-    let closed = tool_call(
+    let closed0 = tool_call(
         port2,
         &key2,
         "output_projector",
-        json!({"action": "close", "projector": id}),
+        json!({"action": "close", "projector": id0}),
     );
-    assert_eq!(closed["active_projectors"], json!(0));
-    assert_eq!(closed["window_closed"], json!(true));
+    assert_eq!(closed0["active_projectors"], json!(1));
+    assert_eq!(closed0["window_closed"], json!(true));
 
     let tree = Command::new("xwininfo")
         .args(["-root", "-tree", "-display", &xvfb.display])
@@ -2175,9 +2255,49 @@ fn serve_sigterm_persists_save_on_exit_and_restore_sessions_are_closable() {
         .expect("xwininfo");
     let tree_text = String::from_utf8_lossy(&tree.stdout);
     assert!(
-        !tree_text.contains(&format!("0x{wid:x}")),
-        "closed restored window 0x{wid:x} must be destroyed on X server:\n{tree_text}"
+        !tree_text.contains(&format!("0x{wid0:x}")),
+        "closed restored window 0x{wid0:x} must be destroyed on X server:\n{tree_text}"
     );
+    stop_serve_sigterm(server2);
+
+    // Launch #3: ONLY id1 restores; closed id0 must NOT resurrect.
+    // Close id1 as well and SIGTERM.
+    let (server3, port3, key3) = start_serve_on_display(&data, &xvfb.display);
+    let status3 = tool_call(port3, &key3, "output_projector", json!({"action": "status"}));
+    assert_eq!(
+        status3["active_count"],
+        json!(1),
+        "closed id0 must not resurrect on Launch #3: {status3}"
+    );
+    assert_eq!(status3["saved_layout_count"], json!(1));
+    assert_eq!(status3["projectors"][0]["id"], json!(id1));
+    let windows3 = status3["windows"].as_array().expect("windows3");
+    assert_eq!(windows3.len(), 1, "only id1 native window may open on Launch #3: {status3}");
+    let closed1 = tool_call(
+        port3,
+        &key3,
+        "output_projector",
+        json!({"action": "close", "projector": id1}),
+    );
+    assert_eq!(closed1["active_projectors"], json!(0));
+    assert_eq!(closed1["window_closed"], json!(true));
+    stop_serve_sigterm(server3);
+
+    // Launch #4: with all saved projectors closed, zero projectors and zero windows open.
+    let (server4, port4, key4) = start_serve_on_display(&data, &xvfb.display);
+    let status4 = tool_call(port4, &key4, "output_projector", json!({"action": "status"}));
+    assert_eq!(
+        status4["active_count"],
+        json!(0),
+        "all closed restored projectors must stay closed on Launch #4: {status4}"
+    );
+    assert_eq!(status4["saved_layout_count"], json!(0));
+    assert_eq!(
+        status4["windows"].as_array().map(Vec::len),
+        Some(0),
+        "zero native windows may resurrect on Launch #4: {status4}"
+    );
+    stop_serve_sigterm(server4);
 }
 
 #[cfg(target_os = "linux")]
@@ -2228,4 +2348,515 @@ fn x11_projector_window_closes_cleanly_on_escape_key() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(closed, "pressing Escape must dismiss the projector window and clear its active session");
+}
+
+// ---------------------------------------------------------------------------
+// P0 PNG/BMP decoder round-trip & operations.dzv3 merge parity regressions
+// ---------------------------------------------------------------------------
+
+fn crc32_png(kind: &[u8; 4], payload: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in kind.iter().chain(payload.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                0xEDB8_8320 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32_zlib(bytes: &[u8]) -> u32 {
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for &b in bytes {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    (s2 << 16) | s1
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&crc32_png(kind, payload).to_be_bytes());
+}
+
+fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
+    let (a, b, c) = (i32::from(left), i32::from(up), i32::from(up_left));
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        left
+    } else if pb <= pc {
+        up
+    } else {
+        up_left
+    }
+}
+
+struct ZlibBitWriter {
+    bytes: Vec<u8>,
+    cur: u8,
+    used: u8,
+}
+
+impl ZlibBitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            cur: 0,
+            used: 0,
+        }
+    }
+
+    fn push_lsb(&mut self, val: u32, bits: usize) {
+        for i in 0..bits {
+            self.cur |= (((val >> i) & 1) as u8) << self.used;
+            self.used += 1;
+            if self.used == 8 {
+                self.bytes.push(self.cur);
+                self.cur = 0;
+                self.used = 0;
+            }
+        }
+    }
+
+    fn push_msb(&mut self, val: u32, bits: usize) {
+        for i in (0..bits).rev() {
+            self.cur |= (((val >> i) & 1) as u8) << self.used;
+            self.used += 1;
+            if self.used == 8 {
+                self.bytes.push(self.cur);
+                self.cur = 0;
+                self.used = 0;
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.used > 0 {
+            self.bytes.push(self.cur);
+        }
+        self.bytes
+    }
+}
+
+fn zlib_fixed_encode(raw: &[u8]) -> Vec<u8> {
+    let mut w = ZlibBitWriter::new();
+    w.push_lsb(1, 1); // BFINAL
+    w.push_lsb(1, 2); // BTYPE = fixed Huffman
+    for &b in raw {
+        let sym = u32::from(b);
+        if sym <= 143 {
+            w.push_msb(0x30 + sym, 8);
+        } else {
+            w.push_msb(0x190 + (sym - 144), 9);
+        }
+    }
+    w.push_msb(0, 7); // symbol 256 (EOB)
+    let bytes = w.finish();
+    let mut z = Vec::with_capacity(2 + bytes.len() + 4);
+    z.extend_from_slice(&[0x78, 0x9c]);
+    z.extend_from_slice(&bytes);
+    z.extend_from_slice(&adler32_zlib(raw).to_be_bytes());
+    z
+}
+
+fn build_filtered_png(
+    w: u32,
+    h: u32,
+    color: u8,
+    palette: Option<&[u8]>,
+    rows: &[Vec<u8>],
+    bpp: usize,
+) -> Vec<u8> {
+    let mut raw = Vec::new();
+    let zero = vec![0u8; rows[0].len()];
+    for (y, row) in rows.iter().enumerate() {
+        let filter = (y % 5) as u8;
+        let prev = if y == 0 { &zero[..] } else { &rows[y - 1][..] };
+        raw.push(filter);
+        for x in 0..row.len() {
+            let left = if x >= bpp { row[x - bpp] } else { 0 };
+            let up = prev[x];
+            let up_left = if x >= bpp { prev[x - bpp] } else { 0 };
+            let pred = match filter {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                _ => paeth(left, up, up_left),
+            };
+            raw.push(row[x].wrapping_sub(pred));
+        }
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, color, 0, 0, 0]);
+    write_png_chunk(&mut out, b"IHDR", &ihdr);
+    if let Some(plte) = palette {
+        write_png_chunk(&mut out, b"PLTE", plte);
+    }
+    write_png_chunk(&mut out, b"IDAT", &zlib_fixed_encode(&raw));
+    write_png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[test]
+fn png_and_bmp_input_roundtrip_and_all_filters_preserve_exact_pixels() {
+    let data = scratch_dir("png-bmp-roundtrip");
+    let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+    open_windowed(&data, &targets, 160, 90);
+
+    // 1. Self-emitted pure-red BMP fed back into render_frame must keep (255, 0, 0) everywhere
+    //    (catches the bfOffBits 40-vs-54 bug that shifted red -> green and injected header garbage).
+    let red_ppm = write_ppm(&data, "red.ppm", 160, 90, [255, 0, 0]);
+    let emitted_bmp = data.join("emitted.bmp");
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": red_ppm.to_string_lossy(),
+            "output": emitted_bmp.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    let roundtrip_bmp = data.join("roundtrip_from_bmp.bmp");
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": emitted_bmp.to_string_lossy(),
+            "output": roundtrip_bmp.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    let bmp_rt = Bmp::parse(&fs::read(&roundtrip_bmp).expect("read BMP roundtrip"));
+    for (x, y) in [(0, 89), (1, 89), (159, 89), (80, 45), (0, 0), (159, 0)] {
+        assert_eq!(
+            bmp_rt.pixel(x, y),
+            [255, 0, 0],
+            "BMP round-trip corrupted pixel ({x},{y})"
+        );
+    }
+
+    // 2. Self-emitted PNG fed back into render_frame must decode cleanly and keep exact pixels.
+    let emitted_png = data.join("emitted.png");
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": red_ppm.to_string_lossy(),
+            "output": emitted_png.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    let from_self_png = data.join("from_self_png.bmp");
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": emitted_png.to_string_lossy(),
+            "output": from_self_png.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    let png_rt = Bmp::parse(&fs::read(&from_self_png).expect("read PNG roundtrip"));
+    for (x, y) in [(0, 0), (80, 45), (0, 89), (159, 89)] {
+        assert_eq!(
+            png_rt.pixel(x, y),
+            [255, 0, 0],
+            "self-emitted PNG round-trip corrupted pixel ({x},{y})"
+        );
+    }
+
+    // 3. Multi-block stored PNG (> 65535 raw bytes: 200x160 RGB = 96160 raw bytes) round-trips cleanly.
+    let (x, y) = window_origin(&targets);
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": x,
+            "y": y,
+            "width": 200,
+            "height": 160,
+            "badge": ""
+        }),
+    );
+    let big_ppm = write_ppm(&data, "big_blue.ppm", 200, 160, [16, 64, 240]);
+    let big_png = data.join("big_blue.png");
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-1",
+            "source_path": big_ppm.to_string_lossy(),
+            "output": big_png.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    let big_rt = data.join("big_blue_rt.bmp");
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-1",
+            "source_path": big_png.to_string_lossy(),
+            "output": big_rt.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    let big_bmp = Bmp::parse(&fs::read(&big_rt).expect("read multi-block PNG roundtrip"));
+    assert_eq!(big_bmp.pixel(0, 0), [16, 64, 240]);
+    assert_eq!(big_bmp.pixel(199, 159), [16, 64, 240]);
+
+    // 4. Compressed zlib PNGs covering RGB, RGBA, Grayscale, Palette, and all 5 row filters (0..=4).
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": x,
+            "y": y,
+            "width": 10,
+            "height": 10,
+            "badge": ""
+        }),
+    );
+    let mut rgb_rows = Vec::new();
+    for ry in 0..10u32 {
+        let mut row = Vec::new();
+        for rx in 0..10u32 {
+            row.extend_from_slice(&[
+                ((rx * 25 + ry * 7) & 0xFF) as u8,
+                ((ry * 23 + 30) & 0xFF) as u8,
+                (((rx * 11) ^ (ry * 17)) & 0xFF) as u8,
+            ]);
+        }
+        rgb_rows.push(row);
+    }
+    let rgb_png_path = data.join("filters_rgb.png");
+    fs::write(&rgb_png_path, build_filtered_png(10, 10, 2, None, &rgb_rows, 3)).unwrap();
+    let rgb_out = data.join("filters_rgb.bmp");
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-2",
+            "source_path": rgb_png_path.to_string_lossy(),
+            "output": rgb_out.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    let rgb_bmp = Bmp::parse(&fs::read(&rgb_out).unwrap());
+    for ry in 0..10u32 {
+        for rx in 0..10u32 {
+            let i = rx as usize * 3;
+            assert_eq!(
+                rgb_bmp.pixel(rx, ry),
+                [rgb_rows[ry as usize][i], rgb_rows[ry as usize][i + 1], rgb_rows[ry as usize][i + 2]],
+                "filtered RGB PNG mismatch at ({rx},{ry})"
+            );
+        }
+    }
+
+    // RGBA (color=6) + Grayscale (color=0) + Palette (color=3) with all 5 filters.
+    let rgba_rows: Vec<Vec<u8>> = (0..10u32)
+        .map(|ry| {
+            (0..10u32)
+                .flat_map(|rx| [((rx * 20) & 0xFF) as u8, ((ry * 20) & 0xFF) as u8, 180u8, 255u8])
+                .collect()
+        })
+        .collect();
+    let rgba_png = data.join("filters_rgba.png");
+    fs::write(&rgba_png, build_filtered_png(10, 10, 6, None, &rgba_rows, 4)).unwrap();
+    let rgba_out = data.join("filters_rgba.bmp");
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-2",
+            "source_path": rgba_png.to_string_lossy(),
+            "output": rgba_out.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    let rgba_bmp = Bmp::parse(&fs::read(&rgba_out).unwrap());
+    assert_eq!(rgba_bmp.pixel(4, 7), [80, 140, 180]);
+
+    let gray_rows: Vec<Vec<u8>> = (0..10u32)
+        .map(|ry| (0..10u32).map(|rx| (rx * 10 + ry * 12) as u8).collect())
+        .collect();
+    let gray_png = data.join("filters_gray.png");
+    fs::write(&gray_png, build_filtered_png(10, 10, 0, None, &gray_rows, 1)).unwrap();
+    let gray_out = data.join("filters_gray.bmp");
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-2",
+            "source_path": gray_png.to_string_lossy(),
+            "output": gray_out.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    let gray_bmp = Bmp::parse(&fs::read(&gray_out).unwrap());
+    assert_eq!(gray_bmp.pixel(3, 4), [78, 78, 78]);
+
+    let palette = [220u8, 40, 20, 30, 200, 50, 40, 60, 230];
+    let pal_rows: Vec<Vec<u8>> = (0..10u32)
+        .map(|ry| (0..10u32).map(|rx| ((rx + ry) % 3) as u8).collect())
+        .collect();
+    let pal_png = data.join("filters_pal.png");
+    fs::write(&pal_png, build_filtered_png(10, 10, 3, Some(&palette), &pal_rows, 1)).unwrap();
+    let pal_out = data.join("filters_pal.bmp");
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-2",
+            "source_path": pal_png.to_string_lossy(),
+            "output": pal_out.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    let pal_bmp = Bmp::parse(&fs::read(&pal_out).unwrap());
+    assert_eq!(pal_bmp.pixel(0, 0), [220, 40, 20]);
+    assert_eq!(pal_bmp.pixel(1, 0), [30, 200, 50]);
+    assert_eq!(pal_bmp.pixel(2, 0), [40, 60, 230]);
+
+    // 5. Live studio MediaFile PNG layer decodes through decode_picture_for_feed with exact pixels.
+    let feed_data = scratch_dir("png-media-layer");
+    enable_mcp_settings(&feed_data);
+    let (_feed_server, feed_port, feed_key) = start_serve(&feed_data);
+    let media_ppm = write_ppm(&feed_data, "cyan.ppm", 64, 64, [0, 220, 240]);
+    let feed_targets = tool_call(feed_port, &feed_key, "output_projector", json!({"action": "targets"}));
+    let (fx, fy) = window_origin(&feed_targets);
+    tool_call(
+        feed_port,
+        &feed_key,
+        "output_projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": fx,
+            "y": fy,
+            "width": 64,
+            "height": 64,
+            "badge": ""
+        }),
+    );
+    let media_png = feed_data.join("cyan_layer.png");
+    tool_call(
+        feed_port,
+        &feed_key,
+        "output_projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": media_ppm.to_string_lossy(),
+            "output": media_png.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    tool_call(
+        feed_port,
+        &feed_key,
+        "scene_new",
+        json!({"name": "PngStage", "width": 64, "height": 64}),
+    );
+    tool_call(
+        feed_port,
+        &feed_key,
+        "source_switch",
+        json!({
+            "kind": "media",
+            "id": media_png.to_string_lossy(),
+            "layer": "PngPlate",
+            "scene": "PngStage"
+        }),
+    );
+    tool_call(
+        feed_port,
+        &feed_key,
+        "scene_switch",
+        json!({"scene": "PngStage"}),
+    );
+    let live_out = feed_data.join("live_png_layer.bmp");
+    let live_receipt = tool_call(
+        feed_port,
+        &feed_key,
+        "output_projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source": "program",
+            "output": live_out.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert_eq!(live_receipt["input"], json!("live program"));
+    let live_bmp = Bmp::parse(&fs::read(&live_out).unwrap());
+    assert_eq!(live_bmp.pixel(32, 32), [0, 220, 240]);
+}
+
+#[test]
+fn operations_widget_preserves_output_projector_and_scene_collections_with_valid_digest() {
+    use sha2::{Digest, Sha256};
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let controls = doc["controls"].as_object().unwrap();
+    assert!(
+        controls.len() >= 47,
+        "expected >= 47 merged controls (including output_projector and scene_collections), got {}",
+        controls.len()
+    );
+    for key in [
+        "output_projector",
+        "scene_collections",
+        "recording_pause",
+        "layout_scaling",
+        "vhs_calibration",
+        "vhs_restore",
+        "legacy_intake",
+        "restore_presets",
+        "memory_budget",
+    ] {
+        assert!(controls.contains_key(key), "operations.dzv3 missing control {key}");
+    }
+    let declared = doc["content_digest"].as_str().expect("content_digest");
+    let mut body = doc.clone();
+    body.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&body).unwrap();
+    let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
+    assert_eq!(declared, computed, "operations.dzv3 canonical content_digest mismatch");
 }
