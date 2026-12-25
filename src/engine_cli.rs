@@ -3219,18 +3219,56 @@ fn hdr_tone_map_operation(x: &Value) -> R<Value> {
         white: target_peak,
     };
 
-    let converted: Vec<Vec<f32>> = src
-        .frames
-        .iter()
-        .map(|frame| {
-            crate::hdr_color::convert_picture(
+    let topo = crate::media_pipeline::active_topology(false);
+    let converted: Vec<Vec<f32>> = if src.frames.len() > 1 {
+        let (mapped, _) = crate::media_pipeline::compute::parallel_map(
+            &topo,
+            "hdr_tone_map.frames",
+            &src.frames,
+            |frame| {
+                crate::hdr_color::convert_picture(
+                    frame,
+                    source_settings,
+                    target_settings,
+                    crate::hdr_color::ToneMapper::Bt2390,
+                )
+            },
+        );
+        mapped.into_iter().collect::<Result<Vec<_>, String>>()?
+    } else {
+        let frame = &src.frames[0];
+        let pixels = frame.len() / 3;
+        let workers = topo.active_workers(pixels);
+        if workers > 1 && pixels >= 4096 {
+            let strip_pixels = pixels.div_ceil(workers);
+            let strips: Vec<&[f32]> = frame.chunks(strip_pixels * 3).collect();
+            let (mapped, _) = crate::media_pipeline::compute::parallel_map(
+                &topo,
+                "hdr_tone_map.pixels",
+                &strips,
+                |strip| {
+                    crate::hdr_color::convert_picture(
+                        strip,
+                        source_settings,
+                        target_settings,
+                        crate::hdr_color::ToneMapper::Bt2390,
+                    )
+                },
+            );
+            let mut merged = Vec::with_capacity(frame.len());
+            for part in mapped {
+                merged.extend_from_slice(&part?);
+            }
+            vec![merged]
+        } else {
+            vec![crate::hdr_color::convert_picture(
                 frame,
                 source_settings,
                 target_settings,
                 crate::hdr_color::ToneMapper::Bt2390,
-            )
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+            )?]
+        }
+    };
     let frame_count = converted.len();
 
     let before_max = max_signal(&src.frames[0]);
@@ -3307,69 +3345,268 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
         src.frames.len()
     };
 
+    let topo = crate::media_pipeline::active_topology(false);
     let mut max_gain = 1.0f64;
     let mut encoded = Vec::new();
     let mut expanded = Vec::with_capacity(frame_count);
     let mut worst = 0.0f64;
+    let mut max_cll = 0.0f64;
+    let mut max_fall = 0.0f64;
 
-    for (idx, frame) in src.frames.iter().take(frame_count).enumerate() {
-        let luma: Vec<f32> = frame
-            .chunks_exact(3)
-            .map(|rgb| {
-                crate::hdr_gainmap::luma_of(
-                    [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64],
-                    gamut,
-                ) as f32
-            })
+    if frame_count > 1 {
+        let indexed: Vec<(usize, &[f32])> = src
+            .frames
+            .iter()
+            .take(frame_count)
+            .enumerate()
+            .map(|(idx, frame)| (idx, frame.as_slice()))
             .collect();
-        let gain_map =
-            crate::hdr_gainmap::GainMap::from_luma(&luma, width, height, source_peak, target_peak)?;
-        max_gain = max_gain.max(gain_map.max_gain());
-        if idx == 0 {
+        let (frame_results, _) = crate::media_pipeline::compute::parallel_map(
+            &topo,
+            "hdr_gainmap.frames",
+            &indexed,
+            |&(idx, frame)| -> R<(f64, Option<Vec<u8>>, Vec<f32>, f64, f64, f64)> {
+                let luma: Vec<f32> = frame
+                    .chunks_exact(3)
+                    .map(|rgb| {
+                        crate::hdr_gainmap::luma_of(
+                            [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64],
+                            gamut,
+                        ) as f32
+                    })
+                    .collect();
+                let gain_map = crate::hdr_gainmap::GainMap::from_luma(
+                    &luma,
+                    width,
+                    height,
+                    source_peak,
+                    target_peak,
+                )?;
+                let frame_max_gain = gain_map.max_gain();
+                let frame_encoded = if idx == 0 {
+                    let encoding_ceiling = if frame_max_gain > 1.0 {
+                        frame_max_gain
+                    } else {
+                        target_peak / source_peak
+                    };
+                    Some(crate::hdr_gainmap::encode_gain_map(
+                        gain_map.gains(),
+                        encoding_ceiling,
+                    )?)
+                } else {
+                    None
+                };
+                let expanded_frame = crate::hdr_gainmap::expand_picture_with_gain_map(
+                    frame,
+                    width,
+                    height,
+                    &gain_map,
+                    intensity,
+                    source_peak,
+                    target_peak,
+                )?;
+                let collapsed = crate::hdr_gainmap::collapse_hdr10_to_sdr(
+                    &expanded_frame,
+                    source_peak,
+                    target_peak,
+                )?;
+                let mut frame_worst = 0.0f64;
+                for (left, right) in frame.iter().zip(collapsed.iter()) {
+                    frame_worst = frame_worst.max((*left as f64 - *right as f64).abs());
+                }
+                let mut frame_sum = 0.0f64;
+                let mut frame_peak = 0.0f64;
+                for pixel in expanded_frame.chunks_exact(3) {
+                    let colour = [
+                        crate::hdr_gainmap::pq_to_light(pixel[0] as f64),
+                        crate::hdr_gainmap::pq_to_light(pixel[1] as f64),
+                        crate::hdr_gainmap::pq_to_light(pixel[2] as f64),
+                    ];
+                    let light =
+                        crate::hdr_gainmap::luma_of(colour, crate::hdr_gainmap::Gamut::WideGamut);
+                    frame_sum += light;
+                    frame_peak = frame_peak.max(light);
+                }
+                let frame_avg = frame_sum / (width * height) as f64;
+                Ok((
+                    frame_max_gain,
+                    frame_encoded,
+                    expanded_frame,
+                    frame_worst,
+                    frame_peak,
+                    frame_avg,
+                ))
+            },
+        );
+        for res in frame_results {
+            let (fg, fe, ef, fw, fp, fa) = res?;
+            max_gain = max_gain.max(fg);
+            if let Some(bytes) = fe {
+                encoded = bytes;
+            }
+            worst = worst.max(fw);
+            max_cll = max_cll.max(fp);
+            max_fall = max_fall.max(fa);
+            expanded.push(ef);
+        }
+    } else {
+        let frame = &src.frames[0];
+        let pixels = width * height;
+        let workers = topo.active_workers(height);
+        if workers > 1 && pixels >= 4096 {
+            let rows_per_band = height.div_ceil(workers);
+            let mut bands: Vec<(usize, usize)> = Vec::new();
+            let mut y0 = 0usize;
+            while y0 < height {
+                let y1 = (y0 + rows_per_band).min(height);
+                bands.push((y0, y1));
+                y0 = y1;
+            }
+            let (band_results, _) = crate::media_pipeline::compute::parallel_map(
+                &topo,
+                "hdr_gainmap.rows",
+                &bands,
+                |&(y0, y1)| -> R<(Vec<f32>, f64, Vec<f32>, f64, f64, f64)> {
+                    let band_h = y1 - y0;
+                    let slice = &frame[y0 * width * 3..y1 * width * 3];
+                    let luma: Vec<f32> = slice
+                        .chunks_exact(3)
+                        .map(|rgb| {
+                            crate::hdr_gainmap::luma_of(
+                                [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64],
+                                gamut,
+                            ) as f32
+                        })
+                        .collect();
+                    let band_map = crate::hdr_gainmap::GainMap::from_luma(
+                        &luma,
+                        width,
+                        band_h,
+                        source_peak,
+                        target_peak,
+                    )?;
+                    let band_max_gain = band_map.max_gain();
+                    let band_expanded = crate::hdr_gainmap::expand_picture_with_gain_map(
+                        slice,
+                        width,
+                        band_h,
+                        &band_map,
+                        intensity,
+                        source_peak,
+                        target_peak,
+                    )?;
+                    let band_collapsed = crate::hdr_gainmap::collapse_hdr10_to_sdr(
+                        &band_expanded,
+                        source_peak,
+                        target_peak,
+                    )?;
+                    let mut band_worst = 0.0f64;
+                    for (left, right) in slice.iter().zip(band_collapsed.iter()) {
+                        band_worst = band_worst.max((*left as f64 - *right as f64).abs());
+                    }
+                    let mut band_sum = 0.0f64;
+                    let mut band_peak = 0.0f64;
+                    for pixel in band_expanded.chunks_exact(3) {
+                        let colour = [
+                            crate::hdr_gainmap::pq_to_light(pixel[0] as f64),
+                            crate::hdr_gainmap::pq_to_light(pixel[1] as f64),
+                            crate::hdr_gainmap::pq_to_light(pixel[2] as f64),
+                        ];
+                        let light = crate::hdr_gainmap::luma_of(
+                            colour,
+                            crate::hdr_gainmap::Gamut::WideGamut,
+                        );
+                        band_sum += light;
+                        band_peak = band_peak.max(light);
+                    }
+                    Ok((
+                        band_map.gains().to_vec(),
+                        band_max_gain,
+                        band_expanded,
+                        band_worst,
+                        band_peak,
+                        band_sum,
+                    ))
+                },
+            );
+            let mut all_gains = Vec::with_capacity(pixels);
+            let mut full_expanded = Vec::with_capacity(frame.len());
+            let mut total_sum = 0.0f64;
+            for res in band_results {
+                let (bg, bmg, be, bw, bp, bs) = res?;
+                all_gains.extend_from_slice(&bg);
+                max_gain = max_gain.max(bmg);
+                full_expanded.extend_from_slice(&be);
+                worst = worst.max(bw);
+                max_cll = max_cll.max(bp);
+                total_sum += bs;
+            }
+            max_fall = total_sum / pixels as f64;
+            let encoding_ceiling = if max_gain > 1.0 {
+                max_gain
+            } else {
+                target_peak / source_peak
+            };
+            encoded = crate::hdr_gainmap::encode_gain_map(&all_gains, encoding_ceiling)?;
+            expanded.push(full_expanded);
+        } else {
+            let luma: Vec<f32> = frame
+                .chunks_exact(3)
+                .map(|rgb| {
+                    crate::hdr_gainmap::luma_of(
+                        [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64],
+                        gamut,
+                    ) as f32
+                })
+                .collect();
+            let gain_map = crate::hdr_gainmap::GainMap::from_luma(
+                &luma,
+                width,
+                height,
+                source_peak,
+                target_peak,
+            )?;
+            max_gain = max_gain.max(gain_map.max_gain());
             let encoding_ceiling = if gain_map.max_gain() > 1.0 {
                 gain_map.max_gain()
             } else {
                 target_peak / source_peak
             };
             encoded = crate::hdr_gainmap::encode_gain_map(gain_map.gains(), encoding_ceiling)?;
+            let expanded_frame = crate::hdr_gainmap::expand_picture_with_gain_map(
+                frame,
+                width,
+                height,
+                &gain_map,
+                intensity,
+                source_peak,
+                target_peak,
+            )?;
+            let collapsed = crate::hdr_gainmap::collapse_hdr10_to_sdr(
+                &expanded_frame,
+                source_peak,
+                target_peak,
+            )?;
+            for (left, right) in frame.iter().zip(collapsed.iter()) {
+                worst = worst.max((*left as f64 - *right as f64).abs());
+            }
+            let mut frame_sum = 0.0f64;
+            let mut frame_peak = 0.0f64;
+            for pixel in expanded_frame.chunks_exact(3) {
+                let colour = [
+                    crate::hdr_gainmap::pq_to_light(pixel[0] as f64),
+                    crate::hdr_gainmap::pq_to_light(pixel[1] as f64),
+                    crate::hdr_gainmap::pq_to_light(pixel[2] as f64),
+                ];
+                let light =
+                    crate::hdr_gainmap::luma_of(colour, crate::hdr_gainmap::Gamut::WideGamut);
+                frame_sum += light;
+                frame_peak = frame_peak.max(light);
+            }
+            max_cll = frame_peak;
+            max_fall = frame_sum / pixels as f64;
+            expanded.push(expanded_frame);
         }
-        let expanded_frame = crate::hdr_gainmap::expand_picture_with_gain_map(
-            frame,
-            width,
-            height,
-            &gain_map,
-            intensity,
-            source_peak,
-            target_peak,
-        )?;
-        let collapsed =
-            crate::hdr_gainmap::collapse_hdr10_to_sdr(&expanded_frame, source_peak, target_peak)?;
-        for (left, right) in frame.iter().zip(collapsed.iter()) {
-            worst = worst.max((*left as f64 - *right as f64).abs());
-        }
-        expanded.push(expanded_frame);
-    }
-
-    // The content light level the expanded picture carries, measured from
-    // its own light: the brightest point of the content and the brightest
-    // frame average the expansion produces.
-    let mut max_cll = 0.0f64;
-    let mut max_fall = 0.0f64;
-    for frame in &expanded {
-        let mut frame_sum = 0.0f64;
-        let mut frame_peak = 0.0f64;
-        for pixel in frame.chunks_exact(3) {
-            let colour = [
-                crate::hdr_gainmap::pq_to_light(pixel[0] as f64),
-                crate::hdr_gainmap::pq_to_light(pixel[1] as f64),
-                crate::hdr_gainmap::pq_to_light(pixel[2] as f64),
-            ];
-            let light = crate::hdr_gainmap::luma_of(colour, crate::hdr_gainmap::Gamut::WideGamut);
-            frame_sum += light;
-            frame_peak = frame_peak.max(light);
-        }
-        max_cll = max_cll.max(frame_peak);
-        max_fall = max_fall.max(frame_sum / (width * height) as f64);
     }
 
     let (out_width, out_height, _) = crate::hdr_media::write_hdr_gainmap_output(

@@ -928,6 +928,45 @@ impl MasteringDisplay {
         out
     }
 
+    /// The colour volume in ITU-T H.265 Annex D.2.28 / ISO 14496-12 `mdcv`
+    /// syntax: 24 bytes with primaries ordered Green, Blue, Red, White
+    /// (0.00002 chromaticity units) followed by max and min luminance
+    /// (0.0001 cd/m^2 units).
+    pub fn to_itu_h265_payload(&self) -> [u8; 24] {
+        let mut out = [0u8; 24];
+        let mut at = 0usize;
+        for chromaticity in [self.green, self.blue, self.red, self.white] {
+            out[at..at + 2].copy_from_slice(&chromaticity_value(chromaticity.x));
+            out[at + 2..at + 4].copy_from_slice(&chromaticity_value(chromaticity.y));
+            at += 4;
+        }
+        out[16..20].copy_from_slice(&luminance_value(self.max_luminance));
+        out[20..24].copy_from_slice(&luminance_value(self.min_luminance));
+        out
+    }
+
+    /// Parse a 24-byte ITU-T H.265 Annex D.2.28 mastering display payload
+    /// (GBR + white point + max/min luminance).
+    pub fn from_itu_h265_payload(bytes: &[u8]) -> R<MasteringDisplay> {
+        if bytes.len() != 24 {
+            return Err("the ITU-T H.265 mastering display payload must be 24 bytes".to_string());
+        }
+        let chromaticity = |offset: usize| {
+            Chromaticity::new(
+                chromaticity_from_bytes(&bytes[offset..offset + 2]),
+                chromaticity_from_bytes(&bytes[offset + 2..offset + 4]),
+            )
+        };
+        Ok(MasteringDisplay {
+            green: chromaticity(0),
+            blue: chromaticity(4),
+            red: chromaticity(8),
+            white: chromaticity(12),
+            max_luminance: luminance_from_bytes(&bytes[16..20]),
+            min_luminance: luminance_from_bytes(&bytes[20..24]),
+        })
+    }
+
     /// The colour volume held by a payload.
     pub fn from_payload(bytes: &[u8]) -> R<MasteringDisplay> {
         if bytes.len() < 24 {
@@ -971,6 +1010,33 @@ impl ContentLightLevel {
         out.extend_from_slice(&light_level_value(self.max_content));
         out.extend_from_slice(&light_level_value(self.max_frame_average));
         out
+    }
+
+    /// The light levels in ITU-T H.265 Annex D.2.35 / ISO 14496-12 `clli`
+    /// syntax: 4 bytes holding big-endian `u16` MaxCLL and MaxFALL in cd/m^2.
+    pub fn to_itu_h265_payload(&self) -> [u8; 4] {
+        let max_cll = self.max_content.round().clamp(0.0, f64::from(u16::MAX)) as u16;
+        let max_fall = self
+            .max_frame_average
+            .round()
+            .clamp(0.0, f64::from(u16::MAX)) as u16;
+        let mut out = [0u8; 4];
+        out[0..2].copy_from_slice(&max_cll.to_be_bytes());
+        out[2..4].copy_from_slice(&max_fall.to_be_bytes());
+        out
+    }
+
+    /// Parse a 4-byte ITU-T H.265 Annex D.2.35 content light level payload.
+    pub fn from_itu_h265_payload(bytes: &[u8]) -> R<ContentLightLevel> {
+        if bytes.len() != 4 {
+            return Err(
+                "the ITU-T H.265 content light level payload must be 4 bytes".to_string(),
+            );
+        }
+        Ok(ContentLightLevel {
+            max_content: f64::from(u16::from_be_bytes([bytes[0], bytes[1]])),
+            max_frame_average: f64::from(u16::from_be_bytes([bytes[2], bytes[3]])),
+        })
     }
 
     /// The light levels held by a payload.
@@ -1066,6 +1132,163 @@ impl HdrMetadata {
         let mut unit = vec![PREFIX_SUPPLEMENTAL_INFORMATION << 1, 0x01];
         unit.extend_from_slice(&payload);
         unit
+    }
+
+    /// Spec-compliant ITU-T H.265 Clause 7.3.5 / Annex D `sei_rbsp()` carrying
+    /// Mastering Display Colour Volume (`payloadType = 137`, `payloadSize = 24`,
+    /// GBR order) and Content Light Level Information (`payloadType = 144`,
+    /// `payloadSize = 4`, `u16` MaxCLL/MaxFALL), terminated by `0x80`
+    /// `rbsp_trailing_bits()` before emulation prevention.
+    pub fn itu_h265_sei_rbsp(&self) -> Vec<u8> {
+        fn push_ff_coded(out: &mut Vec<u8>, mut value: usize) {
+            while value >= 0xFF {
+                out.push(0xFF);
+                value -= 0xFF;
+            }
+            out.push(value as u8);
+        }
+
+        let mdcv = self.mastering.to_itu_h265_payload();
+        let clli = self.light.to_itu_h265_payload();
+        let mut rbsp = Vec::with_capacity(1 + 1 + mdcv.len() + 1 + 1 + clli.len() + 1);
+        push_ff_coded(&mut rbsp, usize::from(PAYLOAD_MASTERING_DISPLAY));
+        push_ff_coded(&mut rbsp, mdcv.len());
+        rbsp.extend_from_slice(&mdcv);
+        push_ff_coded(&mut rbsp, usize::from(PAYLOAD_CONTENT_LIGHT_LEVEL));
+        push_ff_coded(&mut rbsp, clli.len());
+        rbsp.extend_from_slice(&clli);
+        rbsp.push(0x80); // rbsp_trailing_bits() before emulation prevention
+        rbsp
+    }
+
+    /// Spec-compliant ITU-T H.265 `PREFIX_SEI_NUT` (NAL type 39) NAL unit
+    /// (`[0x4E, 0x01]` header followed by emulation-prevented `sei_rbsp()`).
+    pub fn itu_h265_prefix_sei_nal(&self) -> Vec<u8> {
+        let rbsp = self.itu_h265_sei_rbsp();
+        let escaped = insert_emulation_prevention(&rbsp);
+        let mut nal = Vec::with_capacity(2 + escaped.len());
+        nal.push(PREFIX_SUPPLEMENTAL_INFORMATION << 1);
+        nal.push(0x01);
+        nal.extend_from_slice(&escaped);
+        nal
+    }
+
+    /// Strictly parse an ITU-T H.265 `PREFIX_SEI_NUT` (NAL type 39) carrying
+    /// Annex D.2.28 Mastering Display Colour Volume (`payloadType = 137`,
+    /// 24 bytes GBR) and Annex D.2.35 Content Light Level Information
+    /// (`payloadType = 144`, 4 bytes `u16` MaxCLL/MaxFALL).
+    pub fn parse_itu_h265_prefix_sei_nal(nal: &[u8]) -> R<HdrMetadata> {
+        if nal.len() < 3 {
+            return Err("the H.265 PREFIX_SEI_NUT NAL unit is too short".to_string());
+        }
+        if (nal[0] & 0x80) != 0 {
+            return Err("the H.265 NAL header forbidden_zero_bit is non-zero".to_string());
+        }
+        let nal_unit_type = (nal[0] >> 1) & 0x3F;
+        if nal_unit_type != PREFIX_SUPPLEMENTAL_INFORMATION {
+            return Err(format!(
+                "expected H.265 PREFIX_SEI_NUT (39), found NAL type {nal_unit_type}"
+            ));
+        }
+        let nuh_layer_id = ((nal[0] & 0x01) << 5) | (nal[1] >> 3);
+        let nuh_temporal_id_plus1 = nal[1] & 0x07;
+        if nuh_layer_id != 0 || nuh_temporal_id_plus1 == 0 {
+            return Err("invalid H.265 NAL header layer or temporal id".to_string());
+        }
+
+        // Strict Annex B / Clause 7.3.1 emulation-prevention removal.
+        let body = &nal[2..];
+        let mut rbsp = Vec::with_capacity(body.len());
+        let mut zeros = 0usize;
+        let mut i = 0usize;
+        while i < body.len() {
+            let b = body[i];
+            if zeros >= 2 {
+                if b <= 0x02 {
+                    return Err(format!(
+                        "unescaped start-code emulation sequence 00 00 {b:02X} at byte {}",
+                        i + 2
+                    ));
+                }
+                if b == 0x03 {
+                    let next = *body.get(i + 1).ok_or_else(|| {
+                        "dangling emulation_prevention_three_byte at end of NAL".to_string()
+                    })?;
+                    if next > 0x03 {
+                        return Err(format!(
+                            "invalid byte {next:02X} after emulation_prevention_three_byte"
+                        ));
+                    }
+                    zeros = 0;
+                    i += 1;
+                    continue;
+                }
+            }
+            rbsp.push(b);
+            if b == 0 {
+                zeros += 1;
+            } else {
+                zeros = 0;
+            }
+            i += 1;
+        }
+
+        // Strict rbsp_trailing_bits(): byte-aligned 0x80 (with optional zero cabac padding).
+        let Some(last_nz) = rbsp.iter().rposition(|&b| b != 0) else {
+            return Err("the H.265 SEI RBSP carries no rbsp_trailing_bits".to_string());
+        };
+        if rbsp[last_nz] != 0x80 {
+            return Err(format!(
+                "expected byte-aligned rbsp_trailing_bits 0x80, found 0x{:02X}",
+                rbsp[last_nz]
+            ));
+        }
+        let payload_area = &rbsp[..last_nz];
+
+        let mut offset = 0usize;
+        let mut mastering = None;
+        let mut light = None;
+        while offset < payload_area.len() {
+            let mut payload_type = 0u32;
+            while offset < payload_area.len() && payload_area[offset] == 0xFF {
+                payload_type = payload_type.saturating_add(255);
+                offset += 1;
+            }
+            let last_type = *payload_area
+                .get(offset)
+                .ok_or_else(|| "truncated H.265 SEI payloadType".to_string())?;
+            payload_type = payload_type.saturating_add(u32::from(last_type));
+            offset += 1;
+
+            let mut payload_size = 0usize;
+            while offset < payload_area.len() && payload_area[offset] == 0xFF {
+                payload_size = payload_size.saturating_add(255);
+                offset += 1;
+            }
+            let last_size = *payload_area
+                .get(offset)
+                .ok_or_else(|| "truncated H.265 SEI payloadSize".to_string())?;
+            payload_size = payload_size.saturating_add(usize::from(last_size));
+            offset += 1;
+
+            let end = offset
+                .checked_add(payload_size)
+                .filter(|&end| end <= payload_area.len())
+                .ok_or_else(|| "truncated H.265 SEI payload bytes".to_string())?;
+            let payload = &payload_area[offset..end];
+            offset = end;
+
+            match payload_type {
+                137 => mastering = Some(MasteringDisplay::from_itu_h265_payload(payload)?),
+                144 => light = Some(ContentLightLevel::from_itu_h265_payload(payload)?),
+                _ => {}
+            }
+        }
+
+        match (mastering, light) {
+            (Some(mastering), Some(light)) => Ok(HdrMetadata { mastering, light }),
+            _ => Err("the H.265 PREFIX_SEI_NUT lacks MDCV (137) or CLLI (144)".to_string()),
+        }
     }
 }
 
@@ -1875,5 +2098,69 @@ mod tests {
         let read = crate::hevc_av1::parse_supplemental_information(&unit).unwrap();
         assert_eq!(read.max_content_light_level, 987);
         assert_eq!(read.max_display_mastering_luminance, 10_000_000);
+    }
+
+    #[test]
+    fn itu_h265_prefix_sei_nal_matches_annex_d_syntax_and_gbr_order() {
+        let metadata = HdrMetadata {
+            mastering: MasteringDisplay::for_space(ColourSpace::WideGamut, 1000.0, 0.005),
+            light: ContentLightLevel {
+                max_content: 987.0,
+                max_frame_average: 321.0,
+            },
+        };
+        let rbsp = metadata.itu_h265_sei_rbsp();
+        // Exact RBSP layout:
+        // [0]     payloadType = 137 (0x89)
+        // [1]     payloadSize = 24  (0x18)
+        // [2..26] MDCV in GBR + White order + max/min luminance
+        // [26]    payloadType = 144 (0x90)
+        // [27]    payloadSize = 4   (0x04)
+        // [28..32] CLLI: u16 MaxCLL (987) + u16 MaxFALL (321)
+        // [32]    rbsp_trailing_bits = 0x80
+        assert_eq!(rbsp.len(), 33);
+        assert_eq!(rbsp[0], 137);
+        assert_eq!(rbsp[1], 24);
+        // BT.2020 Green (8500, 39850), Blue (6550, 2300), Red (35400, 14600), D65 White (15635, 16450)
+        assert_eq!(&rbsp[2..4], &8500u16.to_be_bytes());
+        assert_eq!(&rbsp[4..6], &39850u16.to_be_bytes());
+        assert_eq!(&rbsp[6..8], &6550u16.to_be_bytes());
+        assert_eq!(&rbsp[8..10], &2300u16.to_be_bytes());
+        assert_eq!(&rbsp[10..12], &35400u16.to_be_bytes());
+        assert_eq!(&rbsp[12..14], &14600u16.to_be_bytes());
+        assert_eq!(&rbsp[14..16], &15635u16.to_be_bytes());
+        assert_eq!(&rbsp[16..18], &16450u16.to_be_bytes());
+        assert_eq!(&rbsp[18..22], &10_000_000u32.to_be_bytes());
+        assert_eq!(&rbsp[22..26], &50u32.to_be_bytes());
+        assert_eq!(rbsp[26], 144);
+        assert_eq!(rbsp[27], 4);
+        assert_eq!(&rbsp[28..30], &987u16.to_be_bytes());
+        assert_eq!(&rbsp[30..32], &321u16.to_be_bytes());
+        assert_eq!(rbsp[32], 0x80);
+
+        let nal = metadata.itu_h265_prefix_sei_nal();
+        assert_eq!(&nal[0..2], &[0x4E, 0x01]);
+        // min_luminance = 50 = 00 00 00 32 must be emulation-prevented to 00 00 03 00 32.
+        assert!(!nal[2..].windows(3).any(|w| w == [0, 0, 0] || w == [0, 0, 1] || w == [0, 0, 2]));
+        assert!(nal[2..].windows(5).any(|w| w == [0x00, 0x00, 0x03, 0x00, 0x32]));
+
+        let parsed = HdrMetadata::parse_itu_h265_prefix_sei_nal(&nal).unwrap();
+        assert!(close(parsed.mastering.green.x, metadata.mastering.green.x));
+        assert!(close(parsed.mastering.green.y, metadata.mastering.green.y));
+        assert!(close(parsed.mastering.blue.x, metadata.mastering.blue.x));
+        assert!(close(parsed.mastering.blue.y, metadata.mastering.blue.y));
+        assert!(close(parsed.mastering.red.x, metadata.mastering.red.x));
+        assert!(close(parsed.mastering.red.y, metadata.mastering.red.y));
+        assert!(close(parsed.mastering.white.x, metadata.mastering.white.x));
+        assert!(close(parsed.mastering.white.y, metadata.mastering.white.y));
+        assert!(close(parsed.mastering.max_luminance, 1000.0));
+        assert!(close(parsed.mastering.min_luminance, 0.005));
+        assert!(close(parsed.light.max_content, 987.0));
+        assert!(close(parsed.light.max_frame_average, 321.0));
+        assert!(!carries_provenance(&nal));
+
+        // Legacy internal TLV supplemental_unit MUST be rejected by the strict ITU-T H.265 parser.
+        let legacy = metadata.supplemental_unit();
+        assert!(HdrMetadata::parse_itu_h265_prefix_sei_nal(&legacy).is_err());
     }
 }

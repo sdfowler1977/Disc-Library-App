@@ -238,6 +238,145 @@ fn verify_asf_clean(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Read one EBML element ID (1..=4 bytes) preserving its leading VINT marker bit.
+fn read_ebml_id(bytes: &[u8], pos: usize) -> Option<(u32, usize)> {
+    let b0 = *bytes.get(pos)?;
+    if b0 == 0 {
+        return None;
+    }
+    let len = (b0.leading_zeros() as usize) + 1;
+    if len > 4 || pos + len > bytes.len() {
+        return None;
+    }
+    let mut id = 0u32;
+    for k in 0..len {
+        id = (id << 8) | u32::from(bytes[pos + k]);
+    }
+    Some((id, len))
+}
+
+/// Read one EBML VINT element data size (1..=8 bytes).
+/// Returns `Ok(None)` for the RFC 8794 unknown-size all-ones sentinel.
+fn read_ebml_size(bytes: &[u8], pos: usize) -> Option<(Option<usize>, usize)> {
+    let b0 = *bytes.get(pos)?;
+    if b0 == 0 {
+        return None;
+    }
+    let len = (b0.leading_zeros() as usize) + 1;
+    if len > 8 || pos + len > bytes.len() {
+        return None;
+    }
+    let data_mask = if len == 8 {
+        0u8
+    } else {
+        (1u8 << (8 - len)) - 1
+    };
+    let first = b0 & data_mask;
+    let mut val = u64::from(first);
+    let mut all_ones = first == data_mask;
+    for k in 1..len {
+        let b = bytes[pos + k];
+        if b != 0xFF {
+            all_ones = false;
+        }
+        val = (val << 8) | u64::from(b);
+    }
+    if all_ones {
+        Some((None, len))
+    } else {
+        usize::try_from(val).ok().map(|size| (Some(size), len))
+    }
+}
+
+/// Walk child elements strictly within a parsed Matroska `Info` element body
+/// and reject any forbidden provenance element ID without scanning into
+/// sibling `Tracks`/`Cluster` sections or matching payload bytes.
+fn verify_mkv_info_body(body: &[u8], unknown_parent_size: bool) -> Result<(), String> {
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let Some((child_id, id_len)) = read_ebml_id(body, pos) else {
+            break;
+        };
+        if unknown_parent_size
+            && matches!(
+                child_id,
+                0x114D_9B74
+                    | 0x1549_A966
+                    | 0x1654_AE6B
+                    | 0x1F43_B675
+                    | 0x1C53_BB6B
+                    | 0x1043_A770
+                    | 0x1941_A469
+                    | 0x1254_C367
+            )
+        {
+            break;
+        }
+        let Some((size_opt, sz_len)) = read_ebml_size(body, pos + id_len) else {
+            break;
+        };
+        for (tag, name) in FORBIDDEN_MKV_ELEMENTS {
+            if child_id == u32::from(u16::from_be_bytes(**tag)) {
+                return Err(format!("forbidden Matroska Info element found: {name}"));
+            }
+        }
+        let payload_start = pos + id_len + sz_len;
+        let Some(size) = size_opt else {
+            break;
+        };
+        pos = payload_start.saturating_add(size);
+    }
+    Ok(())
+}
+
+/// Refuse a Matroska file whose `Segment -> Info` contains forbidden elements.
+fn verify_mkv_clean(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 4 || bytes[0..4] != [0x1A, 0x45, 0xDF, 0xA3] {
+        return Ok(());
+    }
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some((top_id, top_id_len)) = read_ebml_id(bytes, pos) else {
+            break;
+        };
+        let Some((top_size_opt, top_sz_len)) = read_ebml_size(bytes, pos + top_id_len) else {
+            break;
+        };
+        let top_start = pos + top_id_len + top_sz_len;
+        let top_end = top_size_opt
+            .map(|s| top_start.saturating_add(s).min(bytes.len()))
+            .unwrap_or(bytes.len());
+        if top_id == 0x1853_8067 {
+            let mut seg_pos = top_start;
+            while seg_pos < top_end {
+                let Some((el_id, el_id_len)) = read_ebml_id(bytes, seg_pos) else {
+                    break;
+                };
+                let Some((el_size_opt, el_sz_len)) = read_ebml_size(bytes, seg_pos + el_id_len)
+                else {
+                    break;
+                };
+                let el_start = seg_pos + el_id_len + el_sz_len;
+                let el_end = el_size_opt
+                    .map(|s| el_start.saturating_add(s).min(top_end))
+                    .unwrap_or(top_end);
+                if el_id == 0x1549_A966 {
+                    verify_mkv_info_body(&bytes[el_start..el_end], el_size_opt.is_none())?;
+                }
+                if el_size_opt.is_none() {
+                    break;
+                }
+                seg_pos = el_end;
+            }
+        }
+        if top_size_opt.is_none() {
+            break;
+        }
+        pos = top_end;
+    }
+    Ok(())
+}
+
 /// Verify that a finished container obeys the playback-only metadata rule.
 ///
 /// Checks for tool and encoder strings, provenance and geodata boxes, author
@@ -275,16 +414,7 @@ pub fn verify_clean_metadata(bytes: &[u8]) -> Result<(), String> {
     }
     verify_avi_clean(bytes)?;
     verify_asf_clean(bytes)?;
-    if bytes.len() >= 4 && &bytes[0..4] == &[0x1A, 0x45, 0xDF, 0xA3] {
-        if let Some(pos) = bytes.windows(4).position(|w| w == [0x15, 0x49, 0xA9, 0x66]) {
-            let info_slice = &bytes[pos..bytes.len().min(pos + 256)];
-            for (tag, name) in FORBIDDEN_MKV_ELEMENTS {
-                if info_slice.windows(2).any(|w| w == *tag) {
-                    return Err(format!("forbidden Matroska Info element found: {name}"));
-                }
-            }
-        }
-    }
+    verify_mkv_clean(bytes)?;
     Ok(())
 }
 
@@ -536,5 +666,66 @@ mod tests {
             ..MediaTags::default()
         };
         assert_eq!(playback_tags(&tags).title, "AC DC");
+    }
+
+    fn mkv_elem(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        let len = payload.len();
+        if len < 0x7F {
+            out.push(0x80 | (len as u8));
+        } else {
+            out.push(0x40 | ((len >> 8) as u8));
+            out.push((len & 0xFF) as u8);
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn mkv_info_scan_is_strictly_bounded_to_info_element_and_skips_payloads() {
+        // Title contains ASCII "WA" (0x57 0x41 = WritingApp tag bytes) and
+        // Tracks/Cluster immediately following Info (well within 256 bytes)
+        // contain every forbidden 2-byte tag pattern inside payload bytes.
+        let mut info = Vec::new();
+        info.extend_from_slice(&mkv_elem(&[0x2A, 0xD7, 0xB1], &[0x0F, 0x42, 0x40]));
+        info.extend_from_slice(&mkv_elem(&[0x7B, 0xA9], b"STAR WARS"));
+
+        let mut tracks = Vec::new();
+        tracks.extend_from_slice(&mkv_elem(
+            &[0xAE],
+            &mkv_elem(&[0x63, 0xA2], &[0x4D, 0x80, 0x57, 0x41, 0x44, 0x61, 0x73, 0xA4]),
+        ));
+
+        let mut cluster = Vec::new();
+        cluster.extend_from_slice(&mkv_elem(&[0xE7], &[0x00]));
+        cluster.extend_from_slice(&mkv_elem(&[0xA3], &[0x81, 0x00, 0x00, 0x80, 0x4D, 0x80, 0x57, 0x41]));
+
+        let mut segment = Vec::new();
+        segment.extend_from_slice(&mkv_elem(&[0x15, 0x49, 0xA9, 0x66], &info));
+        segment.extend_from_slice(&mkv_elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks));
+        segment.extend_from_slice(&mkv_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
+
+        let mut file = mkv_elem(&[0x1A, 0x45, 0xDF, 0xA3], &mkv_elem(&[0x42, 0x86], &[1]));
+        file.extend_from_slice(&mkv_elem(&[0x18, 0x53, 0x80, 0x67], &segment));
+
+        verify_clean_metadata(&file)
+            .expect("clean MKV with forbidden byte pairs in Title/Tracks/Cluster must pass");
+    }
+
+    #[test]
+    fn mkv_info_larger_than_256_bytes_still_rejects_trailing_forbidden_element() {
+        let mut info = Vec::new();
+        info.extend_from_slice(&mkv_elem(&[0x2A, 0xD7, 0xB1], &[0x0F, 0x42, 0x40]));
+        info.extend_from_slice(&mkv_elem(&[0x7B, 0xA9], &vec![b'A'; 300]));
+        info.extend_from_slice(&mkv_elem(&[0x4D, 0x80], b""));
+
+        let mut segment = Vec::new();
+        segment.extend_from_slice(&mkv_elem(&[0x15, 0x49, 0xA9, 0x66], &info));
+
+        let mut file = mkv_elem(&[0x1A, 0x45, 0xDF, 0xA3], &mkv_elem(&[0x42, 0x86], &[1]));
+        file.extend_from_slice(&mkv_elem(&[0x18, 0x53, 0x80, 0x67], &segment));
+
+        let err = verify_clean_metadata(&file).unwrap_err();
+        assert!(err.contains("MuxingApp"), "{err}");
     }
 }

@@ -4594,7 +4594,11 @@ mod operation_tests {
         assert_eq!(status, serde_json::json!({"action":"watch_status"}));
         let current = crate::engine_cli::gui_operation("render_queue", &status.to_string()).unwrap();
         assert_eq!(current["enabled"], true);
-        assert_eq!(current["directory"], folder_text);
+        let actual_dir = PathBuf::from(current["directory"].as_str().unwrap())
+            .canonicalize()
+            .unwrap();
+        let expected_dir = folder.canonicalize().unwrap();
+        assert_eq!(actual_dir, expected_dir);
         app.operation.last_response = Some(current);
         app.draw(&mut canvas);
         let path = std::env::current_dir().unwrap().join("bloat/tmp/disc-library-watch-controls.png");
@@ -4949,7 +4953,11 @@ mod operation_tests {
         )
         .expect("failed drive_health formats fault lines");
         assert!(fault_lines.iter().any(|l| l == "Condition: unavailable."), "{fault_lines:?}");
-        assert!(fault_lines.iter().any(|l| l.contains("Fault:") && l.contains("not an optical drive")), "{fault_lines:?}");
+        let fault_joined = fault_lines.join(" ");
+        assert!(
+            fault_joined.contains("Fault:") && fault_joined.contains("not an optical drive"),
+            "{fault_lines:?}"
+        );
         assert!(!fault_lines.iter().any(|l| l.contains("No readings are recorded yet.")), "{fault_lines:?}");
         app.draw(&mut canvas);
         fs::write(

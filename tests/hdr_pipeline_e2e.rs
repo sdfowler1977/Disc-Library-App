@@ -1373,3 +1373,458 @@ fn multi_frame_gainmap_expands_each_frame_with_its_own_gain_map() {
         "bright frame 1 must expand to HDR (>400 nits) with its own gain map, got {f1_peak} nits: {dm_res}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// EBML / ISO BMFF / ITU-T H.265 PREFIX_SEI_NUT Inspection Helpers
+// ---------------------------------------------------------------------------
+
+fn test_read_ebml_id(data: &[u8], pos: usize) -> Option<(u32, usize)> {
+    let b0 = *data.get(pos)?;
+    if b0 == 0 {
+        return None;
+    }
+    let len = (b0.leading_zeros() as usize) + 1;
+    if len > 4 || pos + len > data.len() {
+        return None;
+    }
+    let mut id = 0u32;
+    for k in 0..len {
+        id = (id << 8) | u32::from(data[pos + k]);
+    }
+    Some((id, len))
+}
+
+fn test_read_ebml_size(data: &[u8], pos: usize) -> Option<(Option<usize>, usize)> {
+    let b0 = *data.get(pos)?;
+    if b0 == 0 {
+        return None;
+    }
+    let len = (b0.leading_zeros() as usize) + 1;
+    if len > 8 || pos + len > data.len() {
+        return None;
+    }
+    let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
+    let first = b0 & mask;
+    let mut val = u64::from(first);
+    let mut all_ones = first == mask;
+    for k in 1..len {
+        let b = data[pos + k];
+        if b != 0xFF {
+            all_ones = false;
+        }
+        val = (val << 8) | u64::from(b);
+    }
+    if all_ones {
+        Some((None, len))
+    } else {
+        usize::try_from(val).ok().map(|v| (Some(v), len))
+    }
+}
+
+/// Extract child element IDs inside Matroska `Segment -> Info` and the first
+/// video track (track 1) payload bytes from `Segment -> Cluster -> SimpleBlock`.
+fn inspect_mkv_info_and_first_video_sample(bytes: &[u8]) -> (Vec<u32>, Vec<u8>) {
+    assert!(
+        bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
+        "missing EBML header magic"
+    );
+    let mut pos = 0usize;
+    let mut seg_range = None;
+    while pos < bytes.len() {
+        let (id, il) = test_read_ebml_id(bytes, pos).expect("top EBML id");
+        let (so, sl) = test_read_ebml_size(bytes, pos + il).expect("top EBML size");
+        let start = pos + il + sl;
+        let end = so.map_or(bytes.len(), |s| (start + s).min(bytes.len()));
+        if id == 0x1853_8067 {
+            seg_range = Some((start, end));
+            break;
+        }
+        pos = end;
+    }
+    let (seg_start, seg_end) = seg_range.expect("Matroska Segment element");
+    let mut info_child_ids = Vec::new();
+    let mut first_video_sample = None;
+    let mut sp = seg_start;
+    while sp < seg_end {
+        let (id, il) = test_read_ebml_id(bytes, sp).expect("segment child id");
+        let (so, sl) = test_read_ebml_size(bytes, sp + il).expect("segment child size");
+        let start = sp + il + sl;
+        let end = so.map_or(seg_end, |s| (start + s).min(seg_end));
+        if id == 0x1549_A966 {
+            let mut ip = start;
+            while ip < end {
+                let (cid, cil) = test_read_ebml_id(bytes, ip).expect("Info child id");
+                let (cso, csl) = test_read_ebml_size(bytes, ip + cil).expect("Info child size");
+                info_child_ids.push(cid);
+                let cstart = ip + cil + csl;
+                ip = cso.map_or(end, |s| (cstart + s).min(end));
+            }
+        } else if id == 0x1F43_B675 && first_video_sample.is_none() {
+            let mut cp = start;
+            while cp < end {
+                let (cid, cil) = test_read_ebml_id(bytes, cp).expect("Cluster child id");
+                let (cso, csl) = test_read_ebml_size(bytes, cp + cil).expect("Cluster child size");
+                let cstart = cp + cil + csl;
+                let cend = cso.map_or(end, |s| (cstart + s).min(end));
+                if cid == 0xA3 && first_video_sample.is_none() {
+                    let blk = &bytes[cstart..cend];
+                    let (tn_opt, tlen) = test_read_ebml_size(blk, 0).expect("SimpleBlock track");
+                    if tn_opt == Some(1) && blk.len() > tlen + 3 {
+                        first_video_sample = Some(blk[tlen + 3..].to_vec());
+                    }
+                }
+                cp = cend;
+            }
+        }
+        sp = end;
+    }
+    (
+        info_child_ids,
+        first_video_sample.expect("first Matroska video SimpleBlock"),
+    )
+}
+
+fn find_iso_box<'a>(data: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+            as usize;
+        let tag = &data[pos + 4..pos + 8];
+        if size < 8 || pos + size > data.len() {
+            break;
+        }
+        let body = &data[pos + 8..pos + size];
+        if tag == fourcc {
+            return Some(body);
+        }
+        pos += size;
+    }
+    None
+}
+
+fn extract_iso_mdcv_clli(mp4_bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let moov = find_iso_box(mp4_bytes, b"moov").expect("moov");
+    let trak = find_iso_box(moov, b"trak").expect("trak");
+    let mdia = find_iso_box(trak, b"mdia").expect("mdia");
+    let minf = find_iso_box(mdia, b"minf").expect("minf");
+    let stbl = find_iso_box(minf, b"stbl").expect("stbl");
+    let stsd = find_iso_box(stbl, b"stsd").expect("stsd");
+    // stsd fullbox: 4-byte version/flags + 4-byte entry_count, then hvc1 sample entry (78-byte visual header)
+    let entry_len = u32::from_be_bytes([stsd[8], stsd[9], stsd[10], stsd[11]]) as usize;
+    let entry_tag = &stsd[12..16];
+    assert!(
+        entry_tag == b"hvc1" || entry_tag == b"hev1",
+        "expected HEVC sample entry, got {:?}",
+        String::from_utf8_lossy(entry_tag)
+    );
+    let entry_body = &stsd[16..8 + entry_len];
+    let children = &entry_body[78..];
+    let mdcv = find_iso_box(children, b"mdcv").expect("mdcv box in hvc1");
+    let clli = find_iso_box(children, b"clli").expect("clli box in hvc1");
+    (mdcv.to_vec(), clli.to_vec())
+}
+
+/// Strictly parse an ITU-T H.265 Clause 7.3.5 / Annex D PREFIX_SEI_NUT NAL unit
+/// and return `(mdcv_24_bytes, clli_4_bytes, raw_rbsp)`.
+fn parse_strict_itu_h265_prefix_sei(nal: &[u8]) -> ([u8; 24], [u8; 4], Vec<u8>) {
+    assert!(nal.len() >= 3, "PREFIX_SEI_NUT too short");
+    assert_eq!(nal[0], 0x4E, "expected PREFIX_SEI_NUT byte 0 == 0x4E (nal_unit_type=39)");
+    assert_eq!(nal[1], 0x01, "expected PREFIX_SEI_NUT byte 1 == 0x01 (temporal_id_plus1=1)");
+
+    // Strict emulation-prevention check & unescaping.
+    let body = &nal[2..];
+    let mut rbsp = Vec::with_capacity(body.len());
+    let mut zeros = 0usize;
+    let mut i = 0usize;
+    while i < body.len() {
+        let b = body[i];
+        if zeros >= 2 {
+            assert!(
+                b > 0x02,
+                "unescaped start-code emulation 00 00 {b:02X} in PREFIX_SEI_NUT"
+            );
+            if b == 0x03 {
+                let next = *body.get(i + 1).expect("dangling EPB");
+                assert!(next <= 0x03, "invalid byte {next:02X} after EPB");
+                zeros = 0;
+                i += 1;
+                continue;
+            }
+        }
+        rbsp.push(b);
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        i += 1;
+    }
+
+    assert_eq!(
+        rbsp.len(),
+        33,
+        "expected exact 33-byte ITU-T H.265 sei_rbsp (1+1+24 MDCV + 1+1+4 CLLI + 1 trailing), got {} bytes: {rbsp:02X?}",
+        rbsp.len()
+    );
+    assert_eq!(rbsp[32], 0x80, "expected rbsp_trailing_bits 0x80");
+
+    let payload_area = &rbsp[..32];
+    let mut pos = 0usize;
+    let mut mdcv_out: Option<[u8; 24]> = None;
+    let mut clli_out: Option<[u8; 4]> = None;
+
+    while pos < payload_area.len() {
+        let mut ptype = 0usize;
+        while payload_area[pos] == 0xFF {
+            ptype += 255;
+            pos += 1;
+        }
+        ptype += usize::from(payload_area[pos]);
+        pos += 1;
+
+        let mut psize = 0usize;
+        while payload_area[pos] == 0xFF {
+            psize += 255;
+            pos += 1;
+        }
+        psize += usize::from(payload_area[pos]);
+        pos += 1;
+
+        assert!(
+            pos + psize <= payload_area.len(),
+            "SEI message type={ptype} size={psize} overflows RBSP (pos={pos}, len={})",
+            payload_area.len()
+        );
+        let payload = &payload_area[pos..pos + psize];
+        pos += psize;
+
+        match ptype {
+            137 => {
+                assert_eq!(psize, 24, "Annex D.2.28 MDCV payloadSize must be 24");
+                mdcv_out = Some(payload.try_into().unwrap());
+            }
+            144 => {
+                assert_eq!(psize, 4, "Annex D.2.35 CLLI payloadSize must be 4");
+                clli_out = Some(payload.try_into().unwrap());
+            }
+            other => panic!("unexpected SEI payloadType {other}"),
+        }
+    }
+    assert_eq!(pos, payload_area.len());
+
+    (
+        mdcv_out.expect("missing MDCV (137) SEI message"),
+        clli_out.expect("missing CLLI (144) SEI message"),
+        rbsp,
+    )
+}
+
+fn extract_prefix_sei_from_hvcc_sample(sample: &[u8]) -> Vec<u8> {
+    let mut pos = 0usize;
+    let mut found_sei = None;
+    let mut found_idr = false;
+    while pos + 4 <= sample.len() {
+        let len = u32::from_be_bytes([
+            sample[pos],
+            sample[pos + 1],
+            sample[pos + 2],
+            sample[pos + 3],
+        ]) as usize;
+        pos += 4;
+        assert!(pos + len <= sample.len(), "truncated HVCC NAL unit");
+        let nal = &sample[pos..pos + len];
+        pos += len;
+        let nal_type = (nal[0] >> 1) & 0x3F;
+        if nal_type == 39 {
+            found_sei = Some(nal.to_vec());
+        } else if nal_type == 19 || nal_type == 20 {
+            found_idr = true;
+        }
+    }
+    assert_eq!(pos, sample.len());
+    assert!(found_idr, "sample 0 must carry an HEVC IDR NAL unit");
+    found_sei.expect("sample 0 must carry an ITU-T H.265 PREFIX_SEI_NUT (type 39) NAL unit")
+}
+
+#[test]
+fn mkv_outputs_round_trip_and_pass_clean_metadata_for_tone_map_and_gainmap() {
+    let dir = ScratchDir::new("mkv-e2e");
+    let media_dir = ScratchDir::new("mkv-e2e-media");
+    let clip = tricolor_clip(media_dir.path());
+    let clip_s = clip.to_str().unwrap().to_owned();
+
+    // 1. hdr_tone_map -> .mkv
+    let tm_mkv = media_dir.path().join("tone-mapped.mkv");
+    let tm_res = cli(
+        dir.path(),
+        &[
+            "--hdr-tone-map",
+            &json!({
+                "source": clip_s,
+                "output": tm_mkv.to_str().unwrap(),
+                "source_peak_nits": 1000.0,
+                "target_peak_nits": 100.0,
+                "gamut": "wide",
+                "transfer": "pq"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(tm_res["frames"], json!(4), "{tm_res}");
+    assert_eq!(tm_res["output_format"], json!("mkv"), "{tm_res}");
+    let tm_bytes = fs::read(&tm_mkv).expect("read tone-mapped.mkv");
+    metadata::verify_clean_metadata(&tm_bytes).expect("tone-mapped.mkv must pass verify_clean_metadata");
+    let (tm_info_ids, _) = inspect_mkv_info_and_first_video_sample(&tm_bytes);
+    for forbidden in [0x4D80u32, 0x5741, 0x4461, 0x73A4] {
+        assert!(
+            !tm_info_ids.contains(&forbidden),
+            "tone-mapped.mkv Info must not contain 0x{forbidden:04X}: {tm_info_ids:04X?}"
+        );
+    }
+    let tm_roundtrip = cli(dir.path(), &["--hdr-dynamic-meta", tm_mkv.to_str().unwrap()]);
+    assert_eq!(tm_roundtrip["pictures"], json!(4), "{tm_roundtrip}");
+    assert_eq!(tm_roundtrip["source_bit_depth"], json!(8), "{tm_roundtrip}");
+    assert!(
+        tm_roundtrip["max_content_light_level"].as_f64().unwrap_or(0.0) > 10.0,
+        "decoded SDR MKV must carry real non-zero luminance: {tm_roundtrip}"
+    );
+
+    // 2. hdr_gainmap -> .mkv
+    let gm_mkv = media_dir.path().join("gainmap-hdr10.mkv");
+    let gm_res = cli(
+        dir.path(),
+        &[
+            "--hdr-gainmap",
+            &json!({
+                "source": clip_s,
+                "output": gm_mkv.to_str().unwrap(),
+                "source_peak_nits": 100.0,
+                "target_peak_nits": 1000.0,
+                "intensity": 1.0
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(gm_res["frames"], json!(4), "{gm_res}");
+    assert_eq!(gm_res["output_format"], json!("mkv"), "{gm_res}");
+    let gm_bytes = fs::read(&gm_mkv).expect("read gainmap-hdr10.mkv");
+    metadata::verify_clean_metadata(&gm_bytes).expect("gainmap-hdr10.mkv must pass verify_clean_metadata");
+    let (gm_info_ids, _) = inspect_mkv_info_and_first_video_sample(&gm_bytes);
+    for forbidden in [0x4D80u32, 0x5741, 0x4461, 0x73A4] {
+        assert!(
+            !gm_info_ids.contains(&forbidden),
+            "gainmap-hdr10.mkv Info must not contain 0x{forbidden:04X}: {gm_info_ids:04X?}"
+        );
+    }
+    let gm_roundtrip = cli(dir.path(), &["--hdr-dynamic-meta", gm_mkv.to_str().unwrap()]);
+    assert_eq!(gm_roundtrip["pictures"], json!(4), "{gm_roundtrip}");
+    assert_eq!(gm_roundtrip["source_bit_depth"], json!(10), "{gm_roundtrip}");
+    assert!(
+        gm_roundtrip["max_content_light_level"].as_f64().unwrap_or(0.0) > 200.0,
+        "decoded HDR10 MKV must preserve HDR peak luminance (>200 nits): {gm_roundtrip}"
+    );
+    let gamut = gm_roundtrip["gamut_occupancy"].as_f64().unwrap_or(0.0);
+    assert!(
+        gamut > 0.05 && gamut <= 1.0,
+        "decoded HDR10 MKV gamut_occupancy must reflect real chroma coverage: {gamut}"
+    );
+}
+
+#[test]
+fn gainmap_hevc_outputs_emit_spec_compliant_itu_h265_prefix_sei_across_all_containers() {
+    let dir = ScratchDir::new("hevc-sei-e2e");
+    let media_dir = ScratchDir::new("hevc-sei-e2e-media");
+    let still = colorful_still_ppm(media_dir.path());
+    let still_s = still.to_str().unwrap().to_owned();
+
+    let mut reference_sei_nal: Option<Vec<u8>> = None;
+
+    for ext in ["mp4", "m4v", "mov", "mkv"] {
+        let out_path = media_dir.path().join(format!("hdr10-sei.{ext}"));
+        let res = cli(
+            dir.path(),
+            &[
+                "--hdr-gainmap",
+                &json!({
+                    "source": still_s,
+                    "output": out_path.to_str().unwrap(),
+                    "source_peak_nits": 100.0,
+                    "target_peak_nits": 1000.0,
+                    "intensity": 1.0
+                })
+                .to_string(),
+            ],
+        );
+        assert_eq!(res["frames"], json!(1), "{ext}: {res}");
+        assert_eq!(res["output_format"], json!(ext), "{ext}: {res}");
+
+        let bytes = fs::read(&out_path).expect("read gainmap container");
+        metadata::verify_clean_metadata(&bytes)
+            .unwrap_or_else(|e| panic!("{ext} failed verify_clean_metadata: {e}"));
+
+        let (sample0, iso_boxes) = if ext == "mkv" {
+            let (_info_ids, pkt0) = inspect_mkv_info_and_first_video_sample(&bytes);
+            (pkt0, None)
+        } else {
+            let tracks = mp4::read_tracks(&out_path).expect("read ISO BMFF tracks");
+            let vtrack = tracks
+                .iter()
+                .find(|t| t.handler == *b"vide")
+                .expect("video track");
+            let mut file = fs::File::open(&out_path).expect("open ISO BMFF container");
+            let pkt0 = mp4::read_sample(&mut file, vtrack, 0).expect("read video sample 0");
+            let boxes = extract_iso_mdcv_clli(&bytes);
+            (pkt0, Some(boxes))
+        };
+
+        let sei_nal = extract_prefix_sei_from_hvcc_sample(&sample0);
+        let (mdcv, clli, rbsp) = parse_strict_itu_h265_prefix_sei(&sei_nal);
+
+        // Verify exact Annex D.2.28 BT.2020 GBR + D65 White chromaticities and 1000/0.005 nit luminances.
+        assert_eq!(&mdcv[0..2], &8500u16.to_be_bytes(), "{ext}: Green x");
+        assert_eq!(&mdcv[2..4], &39850u16.to_be_bytes(), "{ext}: Green y");
+        assert_eq!(&mdcv[4..6], &6550u16.to_be_bytes(), "{ext}: Blue x");
+        assert_eq!(&mdcv[6..8], &2300u16.to_be_bytes(), "{ext}: Blue y");
+        assert_eq!(&mdcv[8..10], &35400u16.to_be_bytes(), "{ext}: Red x");
+        assert_eq!(&mdcv[10..12], &14600u16.to_be_bytes(), "{ext}: Red y");
+        assert_eq!(&mdcv[12..14], &15635u16.to_be_bytes(), "{ext}: White x");
+        assert_eq!(&mdcv[14..16], &16450u16.to_be_bytes(), "{ext}: White y");
+        assert_eq!(&mdcv[16..20], &10_000_000u32.to_be_bytes(), "{ext}: max luminance");
+        assert_eq!(&mdcv[20..24], &50u32.to_be_bytes(), "{ext}: min luminance");
+
+        // Verify Annex D.2.35 4-byte u16 MaxCLL / MaxFALL.
+        let max_cll = u16::from_be_bytes([clli[0], clli[1]]);
+        let max_fall = u16::from_be_bytes([clli[2], clli[3]]);
+        assert!(
+            max_cll > 200 && max_cll <= 1000,
+            "{ext}: unexpected u16 MaxCLL {max_cll}"
+        );
+        assert!(
+            max_fall > 0 && max_fall <= max_cll,
+            "{ext}: unexpected u16 MaxFALL {max_fall} vs MaxCLL {max_cll}"
+        );
+        assert_eq!(rbsp[0], 137);
+        assert_eq!(rbsp[1], 24);
+        assert_eq!(rbsp[26], 144);
+        assert_eq!(rbsp[27], 4);
+        assert_eq!(rbsp[32], 0x80);
+
+        // ISO BMFF containers must agree byte-for-byte between `mdcv`/`clli` boxes and SEI RBSP.
+        if let Some((box_mdcv, box_clli)) = iso_boxes {
+            assert_eq!(box_mdcv.as_slice(), mdcv.as_slice(), "{ext}: mdcv box vs SEI mismatch");
+            assert_eq!(box_clli.as_slice(), clli.as_slice(), "{ext}: clli box vs SEI mismatch");
+        }
+
+        // All 4 containers must emit the exact same spec-compliant PREFIX_SEI_NUT NAL unit.
+        if let Some(ref expected) = reference_sei_nal {
+            assert_eq!(&sei_nal, expected, "{ext}: PREFIX_SEI_NUT differs from mp4 reference");
+        } else {
+            reference_sei_nal = Some(sei_nal);
+        }
+
+        // Round-trip through hdr_dynamic_meta to prove the full container decodes cleanly.
+        let dm = cli(dir.path(), &["--hdr-dynamic-meta", out_path.to_str().unwrap()]);
+        assert_eq!(dm["pictures"], json!(1), "{ext}: {dm}");
+        assert_eq!(dm["source_bit_depth"], json!(10), "{ext}: {dm}");
+        assert!(
+            dm["max_content_light_level"].as_f64().unwrap_or(0.0) > 200.0,
+            "{ext}: {dm}"
+        );
+    }
+}
