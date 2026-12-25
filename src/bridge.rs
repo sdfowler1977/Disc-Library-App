@@ -5141,6 +5141,77 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "audio_track_splitter" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["analyze", "split", "tag", "status"]
+                    },
+                    "input": {"type": ["string", "object"], "minLength": 1},
+                    "output_dir": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "output_format": {
+                        "type": "string",
+                        "enum": crate::audio_track_splitter::OUTPUT_FORMAT_CHOICES
+                    },
+                    "silence_threshold_db": {
+                        "type": "number",
+                        "minimum": -120.0,
+                        "maximum": 0.0
+                    },
+                    "min_silence_seconds": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "maximum": 30.0
+                    },
+                    "detect_fades": {"type": "boolean"},
+                    "padding_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10000
+                    },
+                    "name_template": {"type": "string", "minLength": 1},
+                    "write_tags": {"type": "boolean"},
+                    "track_sheet": {"type": "boolean"},
+                    "manual_splits": {
+                        "type": "array",
+                        "items": {
+                            "oneOf": [
+                                {"type": "number", "minimum": 0.0, "maximum": 86400.0},
+                                {
+                                    "type": "object",
+                                    "required": ["seconds"],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "seconds": {
+                                            "type": "number",
+                                            "minimum": 0.0,
+                                            "maximum": 86400.0
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "tags": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "title": {"type": "string"},
+                            "artist": {"type": "string"},
+                            "album_artist": {"type": "string"},
+                            "album": {"type": "string"},
+                            "track_number": {"type": "integer", "minimum": 0, "maximum": 65535},
+                            "track_total": {"type": "integer", "minimum": 0, "maximum": 65535},
+                            "disc_number": {"type": "integer", "minimum": 0, "maximum": 65535},
+                            "disc_total": {"type": "integer", "minimum": 0, "maximum": 65535},
+                            "year": {"type": "integer", "minimum": 0, "maximum": 65535},
+                            "genre": {"type": "string"},
+                            "comment": {"type": "string"}
+                        }
+                    }
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5293,6 +5364,19 @@ impl App for Desktop {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
                         return Err("Use either input or direct operation arguments".into());
+                    }
+                }
+            }
+            if k == "audio_track_splitter" {
+                if let Some(obj) = x.as_object() {
+                    if let Some(val) = obj.get("input") {
+                        let is_envelope = val.is_object()
+                            || val
+                                .as_str()
+                                .is_some_and(|text| text.trim_start().starts_with('{'));
+                        if is_envelope && obj.len() != 1 {
+                            return Err("Use either input or direct operation arguments".into());
+                        }
                     }
                 }
             }

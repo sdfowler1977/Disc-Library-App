@@ -4990,7 +4990,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     if gui && name != "dvd_nav" {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
-        } else if name == "scene_collections" {
+        } else if name == "scene_collections" || name == "audio_track_splitter" {
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -5443,7 +5443,10 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "disc_identify" => disc_identify_operation(&x),
         "network_delivery" => network_delivery_operation(&x),
         "memory_budget" => memory_budget_operation(&x),
-        "audio_track_splitter" => crate::audio_track_splitter::operation(&x),
+        "audio_track_splitter" => {
+            sync_memory_budget_settings()?;
+            crate::audio_track_splitter::operation(&x)
+        }
         "recording_pause" => recording_pause_operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {

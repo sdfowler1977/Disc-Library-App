@@ -265,29 +265,51 @@ pub fn read_wav(bytes: &[u8]) -> R<PcmTrack> {
     if fmt.channels == 0 {
         return Err("WAVE fmt chunk declares zero channels".into());
     }
+    if fmt.sample_rate == 0 {
+        return Err("WAVE fmt chunk declares zero sample rate".into());
+    }
+    let is_float = match (fmt.format_code, fmt.bits) {
+        (1, 8 | 16 | 24 | 32) => false,
+        (3, 32 | 64) => true,
+        (1, bits) => return Err(format!("Unsupported WAVE PCM bit depth {bits}")),
+        (3, bits) => return Err(format!("Unsupported float WAVE bit depth {bits}")),
+        (code, _) => {
+            return Err(format!(
+                "Unsupported WAVE format code {code} (0x{code:04x}); only linear PCM (1) and IEEE float (3) are supported"
+            ))
+        }
+    };
+    let sample_bytes = usize::from(fmt.bits) / 8;
     let frame_bytes = usize::from(fmt.channels)
-        .saturating_mul(usize::from(fmt.bits) / 8)
-        .max(1);
+        .checked_mul(sample_bytes)
+        .ok_or("WAVE frame size overflow")?;
     let complete_frames = data.len() / frame_bytes;
     if complete_frames == 0 {
         return Err("WAVE data chunk carries no complete frame".into());
     }
-    let mut samples = Vec::with_capacity(complete_frames * usize::from(fmt.channels));
-    for frame in data[..complete_frames * frame_bytes]
-        .chunks(frame_bytes)
-    {
-        for ch in frame.chunks(usize::from(fmt.bits) / 8) {
+    let total_samples = complete_frames
+        .checked_mul(usize::from(fmt.channels))
+        .ok_or("WAVE sample count overflow")?;
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(total_samples)
+        .map_err(|_| format!("Cannot allocate {total_samples} PCM samples for WAVE decode"))?;
+    for frame in data[..complete_frames * frame_bytes].chunks_exact(frame_bytes) {
+        for ch in frame.chunks_exact(sample_bytes) {
             samples.push(wav_sample_to_f32(&fmt, ch)?);
         }
     }
     let mut track = PcmTrack::new(fmt.sample_rate, usize::from(fmt.channels), samples);
     track.bit_depth = fmt.bits as u8;
-    track.float = fmt.format_code == 3 || fmt.format_code == 0xFFFE;
+    track.float = is_float;
     Ok(track)
 }
 
 /// Parse one `fmt ` chunk body, resolving the extensible wrapper.
 fn parse_wav_fmt(chunk: &[u8]) -> R<WavFmt> {
+    const KSDATAFORMAT_TAIL: [u8; 14] = [
+        0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+    ];
     if chunk.len() < 16 {
         return Err("WAVE fmt chunk is truncated".into());
     }
@@ -300,6 +322,9 @@ fn parse_wav_fmt(chunk: &[u8]) -> R<WavFmt> {
         // the subformat GUID at the end of the 40-byte body.
         if chunk.len() < 40 {
             return Err("Extensible WAVE fmt chunk is truncated".into());
+        }
+        if chunk[26..40] != KSDATAFORMAT_TAIL {
+            return Err("Unsupported extensible WAVE subformat GUID".into());
         }
         let subformat = u16::from_le_bytes([chunk[24], chunk[25]]);
         return Ok(WavFmt {
@@ -319,17 +344,22 @@ fn parse_wav_fmt(chunk: &[u8]) -> R<WavFmt> {
 
 /// Convert one raw WAV sample to the normalized `f32` product convention.
 fn wav_sample_to_f32(fmt: &WavFmt, raw: &[u8]) -> R<f32> {
-    let float = fmt.format_code == 3 || fmt.format_code == 0xFFFE;
-    if float {
-        return match fmt.bits {
-            32 => Ok(f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])),
-            64 => {
+    if fmt.format_code == 3 {
+        return match (fmt.bits, raw.len()) {
+            (32, 4) => Ok(f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])),
+            (64, 8) => {
                 let mut buf = [0u8; 8];
                 buf.copy_from_slice(&raw[..8]);
                 Ok(f64::from_le_bytes(buf) as f32)
             }
-            bits => Err(format!("Unsupported float WAVE bit depth {bits}")),
+            (bits, width) => Err(format!("Unsupported float WAVE bit depth {bits} at {width} bytes")),
         };
+    }
+    if fmt.format_code != 1 {
+        return Err(format!(
+            "Unsupported WAVE format code {} (0x{:04x}); only linear PCM (1) and IEEE float (3) are supported",
+            fmt.format_code, fmt.format_code
+        ));
     }
     match (fmt.bits, raw.len()) {
         (8, 1) => Ok((f32::from(raw[0]) - 128.0) / 128.0),
@@ -405,22 +435,37 @@ pub fn write_wav(track: &PcmTrack) -> R<Vec<u8>> {
         fmt.extend_from_slice(&sub);
     }
 
-    let pcm_len = track.samples.len() * usize::from(bits) / 8;
-    let mut data = Vec::with_capacity(pcm_len);
+    let pcm_len = track
+        .samples
+        .len()
+        .checked_mul(usize::from(bits) / 8)
+        .ok_or("WAV payload size overflow")?;
+    let data_size = u32::try_from(pcm_len).map_err(|_| "WAV output exceeds 4 GiB RIFF limit")?;
+    let riff_total = 4usize
+        .checked_add(8)
+        .and_then(|v| v.checked_add(fmt.len()))
+        .and_then(|v| v.checked_add(8))
+        .and_then(|v| v.checked_add(pcm_len))
+        .ok_or("WAV RIFF size overflow")?;
+    let riff_size = u32::try_from(riff_total).map_err(|_| "WAV output exceeds 4 GiB RIFF limit")?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(pcm_len)
+        .map_err(|_| format!("Cannot allocate {pcm_len} bytes for WAV output"))?;
     for &sample in &track.samples {
         write_wav_sample(&mut data, sample.clamp(-1.0, 1.0), track.float, bits);
     }
 
-    let mut out = Vec::with_capacity(44 + fmt.len() + data.len());
+    let mut out = Vec::new();
+    out.try_reserve_exact(8 + riff_total)
+        .map_err(|_| format!("Cannot allocate {} bytes for WAV container", 8 + riff_total))?;
     out.extend_from_slice(b"RIFF");
-    let riff_size = (4 + 8 + fmt.len() + 8 + data.len()) as u32;
     out.extend_from_slice(&riff_size.to_le_bytes());
     out.extend_from_slice(b"WAVE");
     out.extend_from_slice(b"fmt ");
     out.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
     out.extend_from_slice(&fmt);
     out.extend_from_slice(b"data");
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&data_size.to_le_bytes());
     out.extend_from_slice(&data);
     Ok(out)
 }
@@ -591,7 +636,10 @@ pub fn resolve_output_format(
         OutputFormat::Source => match input_format {
             InputFormat::Wav => Ok(OutputFormat::Wav),
             InputFormat::Flac => Ok(OutputFormat::Flac),
-            InputFormat::Mp3 => Ok(OutputFormat::Mp3),
+            InputFormat::Mp3 => match source_codec {
+                Some("mp2") => Ok(OutputFormat::Mp2),
+                _ => Ok(OutputFormat::Mp3),
+            },
             InputFormat::Ogg => match source_codec {
                 Some("opus") => Ok(OutputFormat::Opus),
                 Some("flac") => Ok(OutputFormat::Flac),

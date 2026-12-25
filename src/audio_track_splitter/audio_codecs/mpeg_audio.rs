@@ -450,16 +450,27 @@ fn parse_header(bytes: &[u8], offset: usize) -> Option<FrameHeader> {
 }
 
 fn skip_id3v2(bytes: &[u8]) -> usize {
-    if bytes.len() >= 10 && &bytes[..3] == b"ID3" {
-        let size = ((usize::from(bytes[6] & 0x7F)) << 21)
-            | ((usize::from(bytes[7] & 0x7F)) << 14)
-            | ((usize::from(bytes[8] & 0x7F)) << 7)
-            | usize::from(bytes[9] & 0x7F);
-        let footer = if (bytes[5] & 0x10) != 0 { 10 } else { 0 };
-        (10 + size + footer).min(bytes.len())
-    } else {
-        0
+    let mut pos = 0usize;
+    while bytes.len().saturating_sub(pos) >= 10 && &bytes[pos..pos + 3] == b"ID3" {
+        if (bytes[pos + 6] | bytes[pos + 7] | bytes[pos + 8] | bytes[pos + 9]) & 0x80 != 0 {
+            break;
+        }
+        let size = ((usize::from(bytes[pos + 6] & 0x7F)) << 21)
+            | ((usize::from(bytes[pos + 7] & 0x7F)) << 14)
+            | ((usize::from(bytes[pos + 8] & 0x7F)) << 7)
+            | usize::from(bytes[pos + 9] & 0x7F);
+        let footer = if bytes[pos + 3] >= 4 && (bytes[pos + 5] & 0x10) != 0 {
+            10
+        } else {
+            0
+        };
+        let next = pos.saturating_add(10).saturating_add(size).saturating_add(footer);
+        if next <= pos || next > bytes.len() {
+            return bytes.len();
+        }
+        pos = next;
     }
+    pos
 }
 
 fn nearest_mpeg1_rate(rate: u32) -> (u32, usize) {
@@ -2185,9 +2196,9 @@ pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
     Ok(track)
 }
 
-/// True when a buffer carries a complete MPEG audio frame near its head with
-/// a consistent following frame while more data remains.
-pub fn has_mpeg_frame(bytes: &[u8]) -> bool {
+/// Identify the MPEG audio layer (`2` for MP2, `3` for MP3) of the first
+/// validated frame near the head of a buffer.
+pub fn detect_mpeg_layer(bytes: &[u8]) -> Option<u8> {
     let start = skip_id3v2(bytes);
     let limit = bytes.len().min(start.saturating_add(4096));
     let mut pos = start;
@@ -2196,16 +2207,23 @@ pub fn has_mpeg_frame(bytes: &[u8]) -> bool {
             let next = pos + h.frame_bytes;
             if next <= bytes.len()
                 && (next + 4 > bytes.len()
+                    || (bytes.len() - next >= 128 && &bytes[next..next + 3] == b"TAG")
                     || parse_header(bytes, next).is_some_and(|n| {
                         n.layer == h.layer && n.sample_rate == h.sample_rate
                     }))
             {
-                return true;
+                return Some(h.layer);
             }
         }
         pos += 1;
     }
-    false
+    None
+}
+
+/// True when a buffer carries a complete MPEG audio frame near its head with
+/// a consistent following frame while more data remains.
+pub fn has_mpeg_frame(bytes: &[u8]) -> bool {
+    detect_mpeg_layer(bytes).is_some()
 }
 
 /// Verify that bytes form a real MPEG Layer III (`.mp3`) or Layer II (`.mp2`) stream.

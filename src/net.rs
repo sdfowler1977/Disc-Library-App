@@ -162,30 +162,6 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             props["output"] = json!({"type":"string"});
         }
         if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
-        if name == "audio_track_splitter" {
-            props["tags"] = json!({
-                "type":"object",
-                "additionalProperties":false,
-                "properties":{
-                    "title":{"type":"string"},
-                    "artist":{"type":"string"},
-                    "album_artist":{"type":"string"},
-                    "album":{"type":"string"},
-                    "track_number":{"type":"integer","minimum":0,"maximum":65535},
-                    "track_total":{"type":"integer","minimum":0,"maximum":65535},
-                    "disc_number":{"type":"integer","minimum":0,"maximum":65535},
-                    "disc_total":{"type":"integer","minimum":0,"maximum":65535},
-                    "year":{"type":"integer","minimum":0,"maximum":65535},
-                    "genre":{"type":"string"},
-                    "comment":{"type":"string"}
-                }
-            });
-            for flat in ["title","artist","album_artist","album","track_number","track_total","disc_number","disc_total","year","genre","comment"] {
-                if let Some(map) = props.as_object_mut() {
-                    map.remove(flat);
-                }
-            }
-        }
         if matches!(
             name.as_str(),
             "network_delivery"
@@ -196,6 +172,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "layout_scaling"
                 | "recording_pause"
                 | "scene_collections"
+                | "audio_track_splitter"
         ) {
             continue;
         }
@@ -225,8 +202,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                     "float" => json!({"type":"number"}),
                     "bool" => json!({"type":"boolean"}),
                     "secret" => json!({"type":"string","writeOnly":true}),
-                    "object" if !(name == "audio_track_splitter" && key == "tags") => json!({"type":"object"}),
-                    "object" => continue,
+                    "object" => json!({"type":"object"}),
                     "list" => json!({"type":"array","items":{"type":"object"}}),
                     "choice" => json!({"type":"string","enum":parts.next().unwrap_or_default().split('|').collect::<Vec<_>>()}),
                     _ => json!({"type":"string"}),
@@ -392,6 +368,14 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             k,
             "vhs_calibration" | "vhs_restore" | "legacy_intake" | "restore_presets"
         );
+        if k == "audio_track_splitter" && key == "input" {
+            let is_envelope = v.is_object()
+                || v.as_str()
+                    .is_some_and(|s| s.trim_start().starts_with('{'));
+            if !(v.is_string() || v.is_object()) || (is_envelope && args.len() != 1) {
+                return Err("Use either input or direct operation arguments".into());
+            }
+        }
         if matches!(
             k,
             "network_delivery"
@@ -640,6 +624,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "restore_presets"
                             | "recording_pause"
                             | "scene_collections"
+                            | "audio_track_splitter"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,

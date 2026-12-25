@@ -848,6 +848,109 @@ pub fn encode_flac_with_comments(
     Ok(out)
 }
 
+/// Losslessly replace the `VORBIS_COMMENT` metadata block of a native RFC 9639
+/// `.flac` file without decoding or re-encoding audio frames.
+///
+/// `STREAMINFO`, `SEEKTABLE`, `PICTURE`, `CUESHEET`, `APPLICATION`, `PADDING`,
+/// and every raw FLAC audio frame (and its MD5 signature) are preserved
+/// byte-for-byte. Writes an empty vendor string (zero provenance).
+pub fn patch_flac_comments(
+    bytes: &[u8],
+    comments: &[(String, String)],
+) -> Result<Vec<u8>, String> {
+    if bytes.len() < 42 || &bytes[..4] != b"fLaC" {
+        return Err("File is not a native FLAC stream".into());
+    }
+    let mut pos = 4usize;
+    let mut streaminfo: Option<&[u8]> = None;
+    let mut other_blocks: Vec<(u8, &[u8])> = Vec::new();
+    let mut saw_last = false;
+    while pos + 4 <= bytes.len() {
+        let header = bytes[pos];
+        let is_last = (header & 0x80) != 0;
+        let block_type = header & 0x7F;
+        if block_type == 127 {
+            return Err("FLAC metadata block has invalid type 127".into());
+        }
+        let len = ((bytes[pos + 1] as usize) << 16)
+            | ((bytes[pos + 2] as usize) << 8)
+            | (bytes[pos + 3] as usize);
+        pos += 4;
+        let end = pos
+            .checked_add(len)
+            .ok_or("FLAC metadata block length overflow")?;
+        if end > bytes.len() {
+            return Err("FLAC metadata block is truncated".into());
+        }
+        let body = &bytes[pos..end];
+        if block_type == 0 {
+            if streaminfo.is_none() {
+                parse_streaminfo(body)?;
+                streaminfo = Some(body);
+            }
+        } else if block_type != 4 {
+            other_blocks.push((block_type, body));
+        }
+        pos = end;
+        if is_last {
+            saw_last = true;
+            break;
+        }
+    }
+    let streaminfo = streaminfo.ok_or("FLAC file is missing STREAMINFO block")?;
+    if !saw_last {
+        return Err("FLAC metadata block list is truncated".into());
+    }
+    let audio_frames = &bytes[pos..];
+    if audio_frames.len() < 2 || audio_frames[0] != 0xFF || (audio_frames[1] & 0xFC) != 0xF8 {
+        return Err("FLAC audio frames are missing or have invalid frame sync".into());
+    }
+
+    let mut comment_entries: Vec<String> = Vec::with_capacity(comments.len());
+    for (key, value) in comments {
+        if key.is_empty() || value.is_empty() {
+            continue;
+        }
+        comment_entries.push(format!("{key}={value}"));
+    }
+    let mut comment_body = Vec::new();
+    comment_body.extend_from_slice(&0u32.to_le_bytes()); // empty vendor string (zero provenance)
+    comment_body.extend_from_slice(&(comment_entries.len() as u32).to_le_bytes());
+    for entry in &comment_entries {
+        let len = u32::try_from(entry.len()).map_err(|_| "FLAC comment entry overflow")?;
+        comment_body.extend_from_slice(&len.to_le_bytes());
+        comment_body.extend_from_slice(entry.as_bytes());
+    }
+    if comment_body.len() > 0xFF_FFFF {
+        return Err("FLAC VORBIS_COMMENT block exceeds 24-bit metadata length limit".into());
+    }
+
+    let mut blocks: Vec<(u8, &[u8])> = Vec::with_capacity(2 + other_blocks.len());
+    blocks.push((0, streaminfo));
+    blocks.push((4, &comment_body));
+    blocks.extend(other_blocks);
+
+    let meta_bytes: usize = blocks.iter().map(|(_, b)| 4 + b.len()).sum();
+    let mut out = Vec::with_capacity(4 + meta_bytes + audio_frames.len());
+    out.extend_from_slice(b"fLaC");
+    let last_idx = blocks.len() - 1;
+    for (idx, (block_type, body)) in blocks.into_iter().enumerate() {
+        let header = if idx == last_idx {
+            block_type | 0x80
+        } else {
+            block_type
+        };
+        let len = body.len() as u32;
+        out.push(header);
+        out.push(((len >> 16) & 0xFF) as u8);
+        out.push(((len >> 8) & 0xFF) as u8);
+        out.push((len & 0xFF) as u8);
+        out.extend_from_slice(body);
+    }
+    out.extend_from_slice(audio_frames);
+    Ok(out)
+}
+
 #[derive(Clone, Copy)]
 struct StreamInfo {
     sample_rate: u32,

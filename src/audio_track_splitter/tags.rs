@@ -262,28 +262,42 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
     if bytes.len() < 10 || &bytes[0..3] != b"ID3" {
         return None;
     }
+    if (bytes[6] | bytes[7] | bytes[8] | bytes[9]) & 0x80 != 0 {
+        return None;
+    }
     let major = bytes[3];
     let flags = bytes[5];
     let size = read_synchsafe(&bytes[6..10]) as usize;
-    if bytes.len() < 10 + size {
+    let end = 10usize.checked_add(size)?;
+    if bytes.len() < end {
         return None;
     }
-    let mut body = &bytes[10..10 + size];
+    let mut body = &bytes[10..end];
     if flags & 0x40 != 0 {
         // An extended header follows the tag header; its declared size
         // includes its own size field from v2.4 on and excludes it in v2.3.
         if major == 2 {
-            body = &body.get(4..)?;
+            body = body.get(4..)?;
         } else if major == 4 {
-            let ext = read_synchsafe(body.get(0..4)?) as usize;
-            if ext >= 4 {
-                body = body.get(ext..)?;
+            let ext_bytes = body.get(0..4)?;
+            if (ext_bytes[0] | ext_bytes[1] | ext_bytes[2] | ext_bytes[3]) & 0x80 != 0 {
+                return None;
             }
+            let ext = read_synchsafe(ext_bytes) as usize;
+            if ext < 4 {
+                return None;
+            }
+            body = body.get(ext..)?;
         } else {
+            let ext_bytes = body.get(0..4)?;
             let ext = u32::from_be_bytes([
-                body[0], body[1], body[2], body[3],
+                ext_bytes[0],
+                ext_bytes[1],
+                ext_bytes[2],
+                ext_bytes[3],
             ]) as usize;
-            body = body.get(4 + ext..)?;
+            let skip = 4usize.checked_add(ext)?;
+            body = body.get(skip..)?;
         }
     }
     let unsynchronised;
@@ -312,17 +326,20 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
             value
         };
         let payload_start = pos + header_len;
-        if payload_start > body.len() || payload_start + frame_size > body.len() {
+        let Some(payload_end) = payload_start.checked_add(frame_size) else {
+            break;
+        };
+        if payload_end > body.len() {
             break;
         }
-        let payload = &body[payload_start..payload_start + frame_size];
+        let payload = &body[payload_start..payload_end];
         let mapped = map_text_id(major, &id);
         if let Some(key) = mapped {
             if let Some(text) = decode_text_frame(&key, payload) {
                 apply_text_field(&mut tags, &key, &text);
             }
         }
-        pos = payload_start + frame_size;
+        pos = payload_end;
     }
     Some(tags)
 }
@@ -624,15 +641,13 @@ pub fn parse_vorbis_comment(bytes: &[u8]) -> Option<TrackTags> {
         return None;
     }
     let vendor_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    if bytes.len() < 8 + vendor_len {
-        return None;
-    }
-    let mut pos = 4 + vendor_len;
-    if pos + 4 > bytes.len() {
+    let mut pos = 4usize.checked_add(vendor_len)?;
+    let count_end = pos.checked_add(4)?;
+    if count_end > bytes.len() {
         return None;
     }
     let field_count = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
-    pos += 4;
+    pos = count_end;
     let mut tags = TrackTags::default();
     for _ in 0..field_count {
         if pos + 4 > bytes.len() {
@@ -640,11 +655,14 @@ pub fn parse_vorbis_comment(bytes: &[u8]) -> Option<TrackTags> {
         }
         let field_len = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
         pos += 4;
-        if pos + field_len > bytes.len() {
+        let Some(field_end) = pos.checked_add(field_len) else {
+            break;
+        };
+        if field_end > bytes.len() {
             break;
         }
-        let field = String::from_utf8_lossy(&bytes[pos..pos + field_len]).into_owned();
-        pos += field_len;
+        let field = String::from_utf8_lossy(&bytes[pos..field_end]).into_owned();
+        pos = field_end;
         let Some((key, value)) = field.split_once('=') else {
             continue;
         };

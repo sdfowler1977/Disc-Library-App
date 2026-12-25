@@ -340,6 +340,9 @@ fn parse_sound_track(trak: &[u8], file: &[u8]) -> R<Option<ParsedSoundTrack>> {
 
     let mut stsc_entries: Vec<(u32, u32)> = Vec::new();
     if let Some(stsc) = find_box(stbl, b"stsc") {
+        if stsc.len() < 8 {
+            return Err("stsc box is truncated".into());
+        }
         let count = u32::from_be_bytes([stsc[4], stsc[5], stsc[6], stsc[7]]) as usize;
         for i in 0..count {
             let at = 8 + i * 12;
@@ -379,6 +382,9 @@ fn parse_sound_track(trak: &[u8], file: &[u8]) -> R<Option<ParsedSoundTrack>> {
     }
     let mut chunk_offsets: Vec<u64> = Vec::new();
     if let Some(stco) = find_box(stbl, b"stco") {
+        if stco.len() < 8 {
+            return Err("stco box is truncated".into());
+        }
         let count = u32::from_be_bytes([stco[4], stco[5], stco[6], stco[7]]) as usize;
         for i in 0..count {
             let at = 8 + i * 4;
@@ -393,6 +399,9 @@ fn parse_sound_track(trak: &[u8], file: &[u8]) -> R<Option<ParsedSoundTrack>> {
             ])));
         }
     } else if let Some(co64) = find_box(stbl, b"co64") {
+        if co64.len() < 8 {
+            return Err("co64 box is truncated".into());
+        }
         let count = u32::from_be_bytes([co64[4], co64[5], co64[6], co64[7]]) as usize;
         for i in 0..count {
             let at = 8 + i * 8;
@@ -807,6 +816,595 @@ fn build_udta(tags: &TrackTags) -> Option<Vec<u8>> {
     meta_body.extend_from_slice(&ilst);
     let meta = full_box(b"meta", 0, 0, &meta_body);
     Some(box_wrap(b"udta", &meta))
+}
+
+// ---------------------------------------------------------------------------
+// Lossless MP4 / MOV / M4A metadata patching
+// ---------------------------------------------------------------------------
+
+/// One parsed ISO BMFF box span with exact outer and body offsets.
+#[derive(Clone, Copy)]
+struct BoxSpan {
+    fourcc: [u8; 4],
+    start: usize,
+    body_start: usize,
+    end: usize,
+}
+
+/// Strictly walk contiguous ISO BMFF boxes covering `data`.
+fn parse_boxes_strict(data: &[u8]) -> R<Vec<BoxSpan>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if pos + 8 > data.len() {
+            return Err(format!("Truncated ISO BMFF box header at offset {pos}"));
+        }
+        let size = u32::from_be_bytes([
+            data[pos],
+            data[pos + 1],
+            data[pos + 2],
+            data[pos + 3],
+        ]) as usize;
+        let mut fourcc = [0u8; 4];
+        fourcc.copy_from_slice(&data[pos + 4..pos + 8]);
+        let (body_start, end) = if size == 1 {
+            if pos + 16 > data.len() {
+                return Err(format!("Truncated 64-bit ISO BMFF box header at offset {pos}"));
+            }
+            let large = u64::from_be_bytes([
+                data[pos + 8],
+                data[pos + 9],
+                data[pos + 10],
+                data[pos + 11],
+                data[pos + 12],
+                data[pos + 13],
+                data[pos + 14],
+                data[pos + 15],
+            ]);
+            if large < 16 {
+                return Err(format!("Invalid 64-bit ISO BMFF box size {large} at offset {pos}"));
+            }
+            let len = usize::try_from(large)
+                .map_err(|_| format!("ISO BMFF box size overflow at offset {pos}"))?;
+            let end = pos
+                .checked_add(len)
+                .ok_or_else(|| format!("ISO BMFF box end overflow at offset {pos}"))?;
+            (pos + 16, end)
+        } else if size == 0 {
+            (pos + 8, data.len())
+        } else {
+            if size < 8 {
+                return Err(format!("Invalid ISO BMFF box size {size} at offset {pos}"));
+            }
+            let end = pos
+                .checked_add(size)
+                .ok_or_else(|| format!("ISO BMFF box end overflow at offset {pos}"))?;
+            (pos + 8, end)
+        };
+        if end < body_start || end > data.len() {
+            return Err(format!(
+                "ISO BMFF box {:?} at offset {pos} extends past end of buffer",
+                String::from_utf8_lossy(&fourcc)
+            ));
+        }
+        out.push(BoxSpan {
+            fourcc,
+            start: pos,
+            body_start,
+            end,
+        });
+        pos = end;
+        if size == 0 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Wrap an ISO BMFF box using 32-bit size when it fits, or 64-bit extended size otherwise.
+fn wrap_box_auto(fourcc: &[u8; 4], body: &[u8]) -> R<Vec<u8>> {
+    let total32 = body
+        .len()
+        .checked_add(8)
+        .ok_or("ISO BMFF box size overflow")?;
+    if let Ok(sz) = u32::try_from(total32) {
+        let mut out = Vec::with_capacity(total32);
+        out.extend_from_slice(&sz.to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(body);
+        return Ok(out);
+    }
+    let total64 = (body.len() as u64)
+        .checked_add(16)
+        .ok_or("ISO BMFF 64-bit box size overflow")?;
+    let mut out = Vec::with_capacity(body.len() + 16);
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(&total64.to_be_bytes());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// True when an ISO BMFF file declares at least one video (`vide`) track.
+pub fn mp4_has_video_track(bytes: &[u8]) -> bool {
+    let Some(moov) = find_box(bytes, b"moov") else {
+        return false;
+    };
+    for (code, (start, end)) in boxes(moov) {
+        if code != *b"trak" {
+            continue;
+        }
+        if let Some(mdia) = find_box(&moov[start..end], b"mdia") {
+            if let Some(hdlr) = find_box(mdia, b"hdlr") {
+                if hdlr.len() >= 12 && &hdlr[8..12] == b"vide" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True when the `ftyp` major brand identifies a QuickTime Movie (`.mov`).
+pub fn mp4_is_quicktime(bytes: &[u8]) -> bool {
+    find_box(bytes, b"ftyp")
+        .and_then(|ftyp| ftyp.get(0..4))
+        .is_some_and(|brand| brand == b"qt  ")
+}
+
+/// True for the playback tag atoms managed by [`TrackTags`].
+fn is_managed_ilst_atom(fourcc: &[u8; 4]) -> bool {
+    matches!(
+        fourcc,
+        b"\xa9nam"
+            | b"\xa9ART"
+            | b"aART"
+            | b"\xa9alb"
+            | b"trkn"
+            | b"disk"
+            | b"\xa9day"
+            | b"\xa9gen"
+            | b"\xa9cmt"
+    )
+}
+
+/// Build the managed `ilst` atom bytes for `tags`.
+fn build_managed_ilst_items(tags: &TrackTags) -> Vec<Vec<u8>> {
+    let mut items: Vec<Vec<u8>> = Vec::new();
+    let push_text = |items: &mut Vec<Vec<u8>>, fourcc: &[u8; 4], value: Option<&str>| {
+        if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
+            items.push(ilst_text(fourcc, value));
+        }
+    };
+    push_text(&mut items, b"\xa9nam", tags.title.as_deref());
+    push_text(&mut items, b"\xa9ART", tags.artist.as_deref());
+    push_text(&mut items, b"aART", tags.album_artist.as_deref());
+    push_text(&mut items, b"\xa9alb", tags.album.as_deref());
+    if let Some(number) = tags.track_number {
+        items.push(ilst_number(b"trkn", number, tags.track_total.unwrap_or(0)));
+    }
+    if let Some(number) = tags.disc_number {
+        items.push(ilst_number(b"disk", number, tags.disc_total.unwrap_or(0)));
+    }
+    if let Some(year) = tags.year {
+        items.push(ilst_text(b"\xa9day", &format!("{year:04}")));
+    }
+    push_text(&mut items, b"\xa9gen", tags.genre.as_deref());
+    push_text(&mut items, b"\xa9cmt", tags.comment.as_deref());
+    items
+}
+
+/// Patch an existing `udta` body (if present) with updated `tags`, preserving
+/// non-managed `ilst` atoms (such as `covr` artwork), extra `meta` children,
+/// and non-`meta` `udta` children (such as `chpl` chapters).
+fn patch_udta_box(existing_udta_body: Option<&[u8]>, tags: &TrackTags) -> R<Option<Vec<u8>>> {
+    let mut preserved_udta_children: Vec<u8> = Vec::new();
+    let mut preserved_meta_children: Vec<u8> = Vec::new();
+    let mut existing_hdlr: Option<Vec<u8>> = None;
+    let mut preserved_ilst_items: Vec<u8> = Vec::new();
+
+    if let Some(udta_body) = existing_udta_body {
+        // Legacy QuickTime `.mov` files may terminate `udta` with four trailing
+        // zero bytes; strip that optional terminator before strict box parsing.
+        let parseable_udta = if udta_body.len() >= 4
+            && &udta_body[udta_body.len() - 4..] == &[0, 0, 0, 0]
+            && parse_boxes_strict(udta_body).is_err()
+        {
+            &udta_body[..udta_body.len() - 4]
+        } else {
+            udta_body
+        };
+        for span in parse_boxes_strict(parseable_udta)? {
+            let raw = &parseable_udta[span.start..span.end];
+            let body = &parseable_udta[span.body_start..span.end];
+            if span.fourcc == *b"meta" {
+                if body.len() < 4 {
+                    return Err("MP4 udta/meta box is truncated".into());
+                }
+                for mspan in parse_boxes_strict(&body[4..])? {
+                    let mraw = &body[4 + mspan.start..4 + mspan.end];
+                    let mbody = &body[4 + mspan.body_start..4 + mspan.end];
+                    if mspan.fourcc == *b"hdlr" {
+                        if existing_hdlr.is_none() {
+                            existing_hdlr = Some(mraw.to_vec());
+                        }
+                    } else if mspan.fourcc == *b"ilst" {
+                        for ispan in parse_boxes_strict(mbody)? {
+                            if !is_managed_ilst_atom(&ispan.fourcc) {
+                                preserved_ilst_items
+                                    .extend_from_slice(&mbody[ispan.start..ispan.end]);
+                            }
+                        }
+                    } else {
+                        preserved_meta_children.extend_from_slice(mraw);
+                    }
+                }
+            } else if span.fourcc == *b"ilst" {
+                for ispan in parse_boxes_strict(body)? {
+                    if !is_managed_ilst_atom(&ispan.fourcc) {
+                        preserved_ilst_items.extend_from_slice(&body[ispan.start..ispan.end]);
+                    }
+                }
+            } else {
+                preserved_udta_children.extend_from_slice(raw);
+            }
+        }
+    }
+
+    let managed_items = build_managed_ilst_items(tags);
+    let mut ilst_body = preserved_ilst_items;
+    for item in &managed_items {
+        ilst_body.extend_from_slice(item);
+    }
+
+    let mut udta_body = preserved_udta_children;
+    if !ilst_body.is_empty() || !preserved_meta_children.is_empty() {
+        let hdlr = existing_hdlr.unwrap_or_else(|| {
+            let mut hdlr_body = Vec::with_capacity(21);
+            hdlr_body.extend_from_slice(&0u32.to_be_bytes());
+            hdlr_body.extend_from_slice(b"mdir");
+            hdlr_body.extend_from_slice(&[0u8; 12]);
+            hdlr_body.push(0);
+            full_box(b"hdlr", 0, 0, &hdlr_body)
+        });
+        let mut meta_body = Vec::with_capacity(hdlr.len() + preserved_meta_children.len() + ilst_body.len() + 16);
+        meta_body.extend_from_slice(&hdlr);
+        meta_body.extend_from_slice(&preserved_meta_children);
+        if !ilst_body.is_empty() {
+            meta_body.extend_from_slice(&wrap_box_auto(b"ilst", &ilst_body)?);
+        }
+        let mut meta_full = Vec::with_capacity(4 + meta_body.len());
+        meta_full.extend_from_slice(&0u32.to_be_bytes());
+        meta_full.extend_from_slice(&meta_body);
+        udta_body.extend_from_slice(&wrap_box_auto(b"meta", &meta_full)?);
+    }
+
+    if udta_body.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(wrap_box_auto(b"udta", &udta_body)?))
+    }
+}
+
+/// Shift one file offset by `delta` if it lies at or after `moov_end`.
+fn shift_offset(
+    off: u64,
+    input_len: u64,
+    moov_start: u64,
+    moov_end: u64,
+    delta: i64,
+) -> R<u64> {
+    if off > input_len {
+        return Err("MP4 chunk offset points past end of file".into());
+    }
+    if off < moov_start {
+        Ok(off)
+    } else if off >= moov_end {
+        let shifted = i128::from(off) + i128::from(delta);
+        u64::try_from(shifted).map_err(|_| "MP4 chunk offset underflow/overflow during rebase".into())
+    } else {
+        Err("MP4 chunk offset points inside moov box".into())
+    }
+}
+
+/// Recursively rewrite `stco` / `co64` boxes inside a container (`trak`,
+/// `mdia`, `minf`, `stbl`) while copying every other child box byte-for-byte.
+fn rebase_container_box(
+    fourcc: &[u8; 4],
+    body: &[u8],
+    input_len: u64,
+    moov_start: u64,
+    moov_end: u64,
+    delta: i64,
+) -> R<Vec<u8>> {
+    let mut new_body = Vec::with_capacity(body.len());
+    for span in parse_boxes_strict(body)? {
+        let raw = &body[span.start..span.end];
+        let child_body = &body[span.body_start..span.end];
+        match &span.fourcc {
+            b"mdia" | b"minf" | b"stbl" => {
+                new_body.extend_from_slice(&rebase_container_box(
+                    &span.fourcc,
+                    child_body,
+                    input_len,
+                    moov_start,
+                    moov_end,
+                    delta,
+                )?);
+            }
+            b"stco" => {
+                if child_body.len() < 8 {
+                    return Err("MP4 stco box is truncated".into());
+                }
+                let count = u32::from_be_bytes([
+                    child_body[4],
+                    child_body[5],
+                    child_body[6],
+                    child_body[7],
+                ]) as usize;
+                let expected = 8usize
+                    .checked_add(count.checked_mul(4).ok_or("MP4 stco count overflow")?)
+                    .ok_or("MP4 stco size overflow")?;
+                if expected > child_body.len() {
+                    return Err("MP4 stco table is truncated".into());
+                }
+                let mut shifted = Vec::with_capacity(count);
+                let mut needs_64 = false;
+                for i in 0..count {
+                    let at = 8 + i * 4;
+                    let off = u64::from(u32::from_be_bytes([
+                        child_body[at],
+                        child_body[at + 1],
+                        child_body[at + 2],
+                        child_body[at + 3],
+                    ]));
+                    let new_off = shift_offset(off, input_len, moov_start, moov_end, delta)?;
+                    if new_off > u64::from(u32::MAX) {
+                        needs_64 = true;
+                    }
+                    shifted.push(new_off);
+                }
+                if needs_64 {
+                    let mut out_body = Vec::with_capacity(8 + count * 8);
+                    out_body.extend_from_slice(&child_body[0..4]);
+                    out_body.extend_from_slice(&(count as u32).to_be_bytes());
+                    for off in shifted {
+                        out_body.extend_from_slice(&off.to_be_bytes());
+                    }
+                    new_body.extend_from_slice(&wrap_box_auto(b"co64", &out_body)?);
+                } else {
+                    let mut out_body = Vec::with_capacity(8 + count * 4);
+                    out_body.extend_from_slice(&child_body[0..4]);
+                    out_body.extend_from_slice(&(count as u32).to_be_bytes());
+                    for off in shifted {
+                        out_body.extend_from_slice(&(off as u32).to_be_bytes());
+                    }
+                    new_body.extend_from_slice(&wrap_box_auto(b"stco", &out_body)?);
+                }
+            }
+            b"co64" => {
+                if child_body.len() < 8 {
+                    return Err("MP4 co64 box is truncated".into());
+                }
+                let count = u32::from_be_bytes([
+                    child_body[4],
+                    child_body[5],
+                    child_body[6],
+                    child_body[7],
+                ]) as usize;
+                let expected = 8usize
+                    .checked_add(count.checked_mul(8).ok_or("MP4 co64 count overflow")?)
+                    .ok_or("MP4 co64 size overflow")?;
+                if expected > child_body.len() {
+                    return Err("MP4 co64 table is truncated".into());
+                }
+                let mut out_body = Vec::with_capacity(8 + count * 8);
+                out_body.extend_from_slice(&child_body[0..4]);
+                out_body.extend_from_slice(&(count as u32).to_be_bytes());
+                for i in 0..count {
+                    let at = 8 + i * 8;
+                    let off = u64::from_be_bytes([
+                        child_body[at],
+                        child_body[at + 1],
+                        child_body[at + 2],
+                        child_body[at + 3],
+                        child_body[at + 4],
+                        child_body[at + 5],
+                        child_body[at + 6],
+                        child_body[at + 7],
+                    ]);
+                    let new_off = shift_offset(off, input_len, moov_start, moov_end, delta)?;
+                    out_body.extend_from_slice(&new_off.to_be_bytes());
+                }
+                new_body.extend_from_slice(&wrap_box_auto(b"co64", &out_body)?);
+            }
+            _ => new_body.extend_from_slice(raw),
+        }
+    }
+    wrap_box_auto(fourcc, &new_body)
+}
+
+/// Shift explicit `tfhd` `base_data_offset` entries inside a fragmented MP4
+/// `moof` box when `moof` follows `moov`.
+fn rebase_moof_box(
+    raw_moof: &[u8],
+    body: &[u8],
+    input_len: u64,
+    moov_start: u64,
+    moov_end: u64,
+    delta: i64,
+) -> R<Vec<u8>> {
+    if delta == 0 {
+        return Ok(raw_moof.to_vec());
+    }
+    let mut new_moof_body = Vec::with_capacity(body.len());
+    for span in parse_boxes_strict(body)? {
+        let raw = &body[span.start..span.end];
+        let child_body = &body[span.body_start..span.end];
+        if span.fourcc == *b"traf" {
+            let mut new_traf_body = Vec::with_capacity(child_body.len());
+            for tspan in parse_boxes_strict(child_body)? {
+                let traw = &child_body[tspan.start..tspan.end];
+                let tbody = &child_body[tspan.body_start..tspan.end];
+                if tspan.fourcc == *b"tfhd" && tbody.len() >= 16 {
+                    let flags = ((tbody[1] as u32) << 16) | ((tbody[2] as u32) << 8) | (tbody[3] as u32);
+                    if flags & 0x000001 != 0 {
+                        let base_off = u64::from_be_bytes([
+                            tbody[8], tbody[9], tbody[10], tbody[11],
+                            tbody[12], tbody[13], tbody[14], tbody[15],
+                        ]);
+                        let shifted =
+                            shift_offset(base_off, input_len, moov_start, moov_end, delta)?;
+                        let mut patched_tfhd = tbody.to_vec();
+                        patched_tfhd[8..16].copy_from_slice(&shifted.to_be_bytes());
+                        new_traf_body.extend_from_slice(&wrap_box_auto(b"tfhd", &patched_tfhd)?);
+                        continue;
+                    }
+                }
+                new_traf_body.extend_from_slice(traw);
+            }
+            new_moof_body.extend_from_slice(&wrap_box_auto(b"traf", &new_traf_body)?);
+        } else {
+            new_moof_body.extend_from_slice(raw);
+        }
+    }
+    wrap_box_auto(b"moof", &new_moof_body)
+}
+
+/// Build a patched `moov` box with `udta` replaced and all track chunk offsets
+/// rebased by `delta`.
+fn build_patched_moov(
+    moov_body: &[u8],
+    new_udta: &Option<Vec<u8>>,
+    input_len: u64,
+    moov_start: u64,
+    moov_end: u64,
+    delta: i64,
+) -> R<Vec<u8>> {
+    let mut new_body = Vec::with_capacity(moov_body.len() + new_udta.as_ref().map_or(0, Vec::len));
+    let mut placed_udta = false;
+    for span in parse_boxes_strict(moov_body)? {
+        let raw = &moov_body[span.start..span.end];
+        let child_body = &moov_body[span.body_start..span.end];
+        if span.fourcc == *b"udta" {
+            if !placed_udta {
+                if let Some(udta) = new_udta {
+                    new_body.extend_from_slice(udta);
+                }
+                placed_udta = true;
+            }
+        } else if span.fourcc == *b"trak" {
+            new_body.extend_from_slice(&rebase_container_box(
+                b"trak",
+                child_body,
+                input_len,
+                moov_start,
+                moov_end,
+                delta,
+            )?);
+        } else {
+            new_body.extend_from_slice(raw);
+        }
+    }
+    if !placed_udta {
+        if let Some(udta) = new_udta {
+            new_body.extend_from_slice(udta);
+        }
+    }
+    wrap_box_auto(b"moov", &new_body)
+}
+
+/// Losslessly patch playback tags in an MP4, M4A, or MOV container without
+/// decoding or re-encoding any media stream.
+///
+/// Every `mdat` payload, `ftyp` header, video track, audio track, subtitle
+/// track, chapter track, and non-managed `ilst` atom (such as embedded cover
+/// artwork) is preserved byte-for-byte. All `stco` and `co64` chunk offsets
+/// across every track in `moov` are rebased cleanly, upgrading `stco` to
+/// `co64` if shifting crosses the 4 GiB boundary.
+pub fn patch_mp4_tags(bytes: &[u8], tags: &TrackTags) -> R<Vec<u8>> {
+    let top = parse_boxes_strict(bytes)?;
+    let moov_idx = top
+        .iter()
+        .position(|b| b.fourcc == *b"moov")
+        .ok_or("MP4 file carries no moov box")?;
+    let moov_span = top[moov_idx];
+    let moov_body = &bytes[moov_span.body_start..moov_span.end];
+    let old_moov_len = moov_span.end - moov_span.start;
+
+    let existing_udta_body = parse_boxes_strict(moov_body)?
+        .into_iter()
+        .find(|b| b.fourcc == *b"udta")
+        .map(|b| &moov_body[b.body_start..b.end]);
+    let new_udta = patch_udta_box(existing_udta_body, tags)?;
+
+    // Iterate to a fixed point so any stco -> co64 promotion that widens moov
+    // updates all chunk offsets consistently.
+    let mut delta: i64 = 0;
+    let mut patched_moov = Vec::new();
+    let mut converged = false;
+    for _ in 0..8 {
+        patched_moov = build_patched_moov(
+            moov_body,
+            &new_udta,
+            bytes.len() as u64,
+            moov_span.start as u64,
+            moov_span.end as u64,
+            delta,
+        )?;
+        let next_delta = (patched_moov.len() as i64) - (old_moov_len as i64);
+        if next_delta == delta {
+            converged = true;
+            break;
+        }
+        delta = next_delta;
+    }
+    if !converged {
+        return Err("MP4 chunk offset rebase did not converge".into());
+    }
+
+    let final_len = (bytes.len() as i128 + i128::from(delta))
+        .try_into()
+        .map_err(|_| "Patched MP4 output size overflow")?;
+    let mut out = Vec::with_capacity(final_len);
+    for (idx, span) in top.iter().enumerate() {
+        if idx == moov_idx {
+            out.extend_from_slice(&patched_moov);
+        } else if span.fourcc == *b"moof" && span.start >= moov_span.end && delta != 0 {
+            let rebased = rebase_moof_box(
+                &bytes[span.start..span.end],
+                &bytes[span.body_start..span.end],
+                bytes.len() as u64,
+                moov_span.start as u64,
+                moov_span.end as u64,
+                delta,
+            )?;
+            out.extend_from_slice(&rebased);
+        } else {
+            out.extend_from_slice(&bytes[span.start..span.end]);
+        }
+    }
+
+    // Structurally verify the patched container before returning it.
+    let verified_top = parse_boxes_strict(&out)?;
+    let verified_moov = verified_top
+        .iter()
+        .find(|b| b.fourcc == *b"moov")
+        .ok_or("Patched MP4 verification failed: missing moov box")?;
+    let out_traks = parse_boxes_strict(&out[verified_moov.body_start..verified_moov.end])?
+        .into_iter()
+        .filter(|b| b.fourcc == *b"trak")
+        .count();
+    let in_traks = parse_boxes_strict(moov_body)?
+        .into_iter()
+        .filter(|b| b.fourcc == *b"trak")
+        .count();
+    if out_traks != in_traks {
+        return Err(format!(
+            "Patched MP4 verification failed: expected {in_traks} track(s), found {out_traks}"
+        ));
+    }
+    Ok(out)
 }
 
 /// Encode one PCM track into the bytes of one M4A file.

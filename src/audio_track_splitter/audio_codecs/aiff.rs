@@ -280,16 +280,25 @@ pub fn decode_aiff(bytes: &[u8]) -> Result<PcmTrack, String> {
     Ok(track)
 }
 
-/// Append or replace the ID3 tag chunk of an AIFF/AIFC container and update
-/// the FORM size.
-pub fn append_id3_chunk(bytes: Vec<u8>, id3: &[u8]) -> Result<Vec<u8>, String> {
+/// Losslessly replace or strip the `ID3 ` chunk of an AIFF/AIFC container
+/// without decoding or re-encoding audio samples, preserving `COMM`, `SSND`
+/// (exact bit depth and float/endianness layout), `FVER`, and all auxiliary
+/// chunks byte-for-byte.
+pub fn patch_id3_chunk(bytes: &[u8], id3: Option<&[u8]>) -> Result<Vec<u8>, String> {
     if bytes.len() < 12 || &bytes[..4] != b"FORM" {
         return Err("AIFF tag write failed: missing FORM header".into());
     }
+    let form_kind = &bytes[8..12];
+    if form_kind != b"AIFF" && form_kind != b"AIFC" {
+        return Err("AIFF tag write failed: FORM chunk is neither AIFF nor AIFC".into());
+    }
     let form_size = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
     let limit = 8usize.saturating_add(form_size).min(bytes.len());
-    let mut body = Vec::with_capacity(bytes.len() + 8 + id3.len() + 1);
-    body.extend_from_slice(&bytes[8..12]);
+    let extra = id3.map_or(0, |tag| 8 + tag.len() + (tag.len() & 1));
+    let mut body = Vec::with_capacity(bytes.len() + extra);
+    body.extend_from_slice(form_kind);
+    let mut saw_comm = false;
+    let mut saw_ssnd = false;
     let mut pos = 12usize;
     while pos + 8 <= limit {
         let id = &bytes[pos..pos + 4];
@@ -304,17 +313,36 @@ pub fn append_id3_chunk(bytes: Vec<u8>, id3: &[u8]) -> Result<Vec<u8>, String> {
         if end > bytes.len() {
             return Err("AIFF chunk is truncated".into());
         }
-        let next = end + (size & 1);
-        if id != b"ID3 " {
-            body.extend_from_slice(&bytes[pos..next.min(bytes.len())]);
+        if id == b"COMM" {
+            if size < 18 {
+                return Err("AIFF COMM chunk is truncated".into());
+            }
+            saw_comm = true;
+        } else if id == b"SSND" {
+            if size < 8 {
+                return Err("AIFF SSND chunk is truncated".into());
+            }
+            saw_ssnd = true;
         }
-        pos = next;
+        if id != b"ID3 " {
+            body.extend_from_slice(&bytes[pos..end]);
+            if (size & 1) == 1 {
+                body.push(bytes.get(end).copied().unwrap_or(0));
+            }
+        }
+        pos = end + (size & 1);
     }
-    body.extend_from_slice(b"ID3 ");
-    body.extend_from_slice(&(id3.len() as u32).to_be_bytes());
-    body.extend_from_slice(id3);
-    if id3.len() % 2 == 1 {
-        body.push(0);
+    if !saw_comm || !saw_ssnd {
+        return Err("AIFF file is missing required COMM or SSND chunk".into());
+    }
+    if let Some(id3) = id3 {
+        let tag_size = u32::try_from(id3.len()).map_err(|_| "AIFF ID3 chunk size overflow")?;
+        body.extend_from_slice(b"ID3 ");
+        body.extend_from_slice(&tag_size.to_be_bytes());
+        body.extend_from_slice(id3);
+        if (id3.len() & 1) == 1 {
+            body.push(0);
+        }
     }
     let form_size = u32::try_from(body.len()).map_err(|_| "AIFF FORM size overflow")?;
     let mut out = Vec::with_capacity(8 + body.len());
@@ -322,6 +350,12 @@ pub fn append_id3_chunk(bytes: Vec<u8>, id3: &[u8]) -> Result<Vec<u8>, String> {
     out.extend_from_slice(&form_size.to_be_bytes());
     out.extend_from_slice(&body);
     Ok(out)
+}
+
+/// Append or replace the ID3 tag chunk of an AIFF/AIFC container and update
+/// the FORM size.
+pub fn append_id3_chunk(bytes: Vec<u8>, id3: &[u8]) -> Result<Vec<u8>, String> {
+    patch_id3_chunk(&bytes, Some(id3))
 }
 
 /// Verify an AIFF/AIFC file signature and decodability.

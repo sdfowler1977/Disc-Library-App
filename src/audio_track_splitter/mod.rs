@@ -32,9 +32,11 @@ pub use stream::OUTPUT_FORMAT_CHOICES;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use crate::memory_budget::{BudgetPolicy, ResourceMode, UNBOUNDED_CEILING};
 use audio_codecs::PcmTrack;
 use stream::{
     detect_format, decode_input, render_output, resolve_output_format, InputFormat, OutputFormat,
@@ -317,26 +319,194 @@ fn policy_from(request: &SplitRequest) -> R<SplitPolicy> {
     })
 }
 
-/// One decoded input: where it came from, what it is, and its audio.
+/// Monotonic sequence for on-demand R16 memory-budget leases and atomic temp files.
+static RESOURCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// RAII lease tying an active audio track splitter memory allocation to the
+/// process-wide R16 [`crate::memory_budget`] residency ledger so buffers load
+/// and unload on demand in Standard, Performance, and YOLO modes.
+struct BudgetLease {
+    name: String,
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        crate::memory_budget::unload_shared(&self.name);
+    }
+}
+
+/// Reserve `bytes` against the active R16 memory budget before allocating or
+/// staging large audio buffers. In YOLO mode software caps are lifted so no
+/// artificial ceiling refusal occurs; in Standard and Performance modes an
+/// over-budget request returns a truthful allocation-failure recovery error
+/// without disturbing resident modules or writing partial output.
+fn acquire_budget(policy: &BudgetPolicy, phase: &str, bytes: u64) -> R<BudgetLease> {
+    let seq = RESOURCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!("audio_track_splitter.{phase}.{seq}");
+    match crate::memory_budget::load_shared(&name, bytes, 0) {
+        Ok(_) => Ok(BudgetLease { name }),
+        Err(failure) => Err(format!(
+            "audio_track_splitter: {phase} requires {bytes} bytes which exceeds the active {} memory budget ceiling ({} bytes; {} bytes resident); switch to Performance or YOLO mode or raise memory_budget.ceiling_bytes",
+            policy.mode.label(),
+            failure.ceiling,
+            failure.resident,
+        )),
+    }
+}
+
+/// Worker concurrency for track splitting under the active R16 resource mode:
+/// - Standard: obeys `RuntimeLimits::parallel_encodes` (conservative cap)
+/// - Performance: scales toward half of usable host cores
+/// - YOLO: lifts software thread caps and uses all available CPU cores
+fn split_worker_count(policy: &BudgetPolicy, plan_count: usize) -> usize {
+    if plan_count <= 1 {
+        return 1;
+    }
+    let limits = policy.runtime_limits();
+    let max_workers = match policy.mode {
+        ResourceMode::Standard => limits.parallel_encodes,
+        ResourceMode::Performance => (limits.cpu_cores / 2).max(limits.parallel_encodes),
+        ResourceMode::Yolo => limits.cpu_cores,
+    };
+    max_workers.min(plan_count).max(1)
+}
+
+/// Format the active R16 resource budget summary reported by splitter actions.
+fn resource_budget_summary(
+    policy: &BudgetPolicy,
+    workers: usize,
+    batches: Option<usize>,
+) -> Value {
+    let limits = policy.runtime_limits();
+    let ceiling = policy.system_ceiling();
+    let mut obj = Map::new();
+    obj.insert("mode".into(), json!(policy.mode.key()));
+    obj.insert(
+        "ceiling_bytes".into(),
+        if ceiling == UNBOUNDED_CEILING {
+            Value::Null
+        } else {
+            json!(ceiling)
+        },
+    );
+    obj.insert(
+        "software_caps_lifted".into(),
+        json!(limits.software_caps_lifted),
+    );
+    obj.insert("workers".into(), json!(workers));
+    if let Some(batch_count) = batches {
+        obj.insert("batches".into(), json!(batch_count));
+    }
+    Value::Object(obj)
+}
+
+/// Estimate peak working-set bytes to encode one sliced track in memory
+/// (sliced `f32` PCM buffer plus encoded output container bytes).
+fn estimate_track_working_bytes(
+    format: OutputFormat,
+    frames: u64,
+    channels: usize,
+    bit_depth: u8,
+    is_float: bool,
+) -> u64 {
+    let samples = frames.saturating_mul(channels.max(1) as u64);
+    let pcm_slice = samples.saturating_mul(std::mem::size_of::<f32>() as u64);
+    let bytes_per_sample: u64 = match format {
+        OutputFormat::Wav => {
+            if is_float {
+                4
+            } else {
+                u64::from((bit_depth / 8).clamp(1, 4))
+            }
+        }
+        OutputFormat::Aiff => {
+            if is_float {
+                4
+            } else {
+                3
+            }
+        }
+        OutputFormat::Flac | OutputFormat::Alac => u64::from((bit_depth / 8).clamp(2, 4)),
+        OutputFormat::Mp3
+        | OutputFormat::Mp2
+        | OutputFormat::Ogg
+        | OutputFormat::Opus
+        | OutputFormat::M4a
+        | OutputFormat::Source => 1,
+    };
+    let encoded_est = samples.saturating_mul(bytes_per_sample).saturating_add(65_536);
+    pcm_slice.saturating_add(encoded_est)
+}
+
+/// Partition track indices into R16-budgeted encoding batches. In YOLO mode
+/// (or when no finite system ceiling applies), all tracks dispatch together;
+/// in Standard and Performance modes each batch fits inside remaining headroom
+/// so encoded track buffers flush to disk rather than accumulating in RAM.
+fn plan_encode_batches(
+    policy: &BudgetPolicy,
+    track_estimates: &[u64],
+    pcm_resident_bytes: u64,
+) -> Vec<Vec<usize>> {
+    if track_estimates.is_empty() {
+        return Vec::new();
+    }
+    let limits = policy.runtime_limits();
+    if limits.software_caps_lifted || !policy.bounded() {
+        return vec![(0..track_estimates.len()).collect()];
+    }
+    let ceiling = policy.system_ceiling();
+    let batch_budget = ceiling.saturating_sub(pcm_resident_bytes).max(1);
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut current_bytes = 0u64;
+    for (idx, &est) in track_estimates.iter().enumerate() {
+        if !current.is_empty() && current_bytes.saturating_add(est) > batch_budget {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current.push(idx);
+        current_bytes = current_bytes.saturating_add(est);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+/// One decoded input: where it came from, what it is, its parsed tags, its
+/// decoded audio, and the active R16 residency lease covering its PCM buffer.
 struct Loaded {
     path: String,
     format: InputFormat,
     codec: Option<String>,
+    tags: TrackTags,
     track: PcmTrack,
-    bytes: Vec<u8>,
+    pcm_bytes: u64,
+    _pcm_lease: BudgetLease,
 }
 
-/// Read and decode one input file.
+/// Read and decode one input file under the active R16 memory budget.
 ///
 /// A file that carries no signature this operation reads, a file that is
-/// truncated or corrupt part way through, and a file whose audio decodes to
-/// nothing are all refused here, before any output exists.
-fn load(path: &str) -> R<Loaded> {
+/// truncated or corrupt part way through, a file that exceeds the active
+/// memory ceiling, and a file whose audio decodes to nothing are all refused
+/// here, before any output exists. Raw container bytes are released as soon
+/// as tags are extracted and PCM is decoded so raw and decoded buffers are
+/// not held simultaneously during analysis or splitting.
+fn load(path: &str, read_tags: bool, policy: &BudgetPolicy) -> R<Loaded> {
     reject_parent_dir(Path::new(path))?;
+    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read {path}: {e}"))?;
+    let file_bytes = meta.len();
+    let input_lease = acquire_budget(policy, "input", file_bytes)?;
     let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {path}: {e}"))?;
     let format = detect_format(&bytes).ok_or_else(|| {
         format!("{path}: the file carries no audio signature this operation reads")
     })?;
+    let tags = if read_tags {
+        read_input_tags(format, &bytes)
+    } else {
+        TrackTags::default()
+    };
     // The video containers are read here rather than through `decode_input`
     // because the split also needs the codec the file carries, so that a
     // source-format output keeps the container the file's own audio lives in.
@@ -356,17 +526,34 @@ fn load(path: &str) -> R<Loaded> {
             stream::detect_ogg_codec(&bytes).map(str::to_owned),
             decode_input(InputFormat::Ogg, &bytes, Path::new(path))?,
         ),
+        InputFormat::Mp3 => {
+            let codec = match audio_codecs::mpeg_audio::detect_mpeg_layer(&bytes) {
+                Some(2) => Some("mp2".to_owned()),
+                Some(3) => Some("mp3".to_owned()),
+                _ => None,
+            };
+            (codec, decode_input(InputFormat::Mp3, &bytes, Path::new(path))?)
+        }
         other => (None, decode_input(other, &bytes, Path::new(path))?),
     };
+    // Release raw container bytes and their budget lease before accounting for
+    // the decoded PCM buffer so we avoid double-counting both buffers.
+    drop(bytes);
+    drop(input_lease);
     if track.frames() == 0 {
         return Err(format!("{path}: the file decoded to zero audio frames"));
     }
+    let pcm_bytes = (track.samples.len() as u64)
+        .saturating_mul(std::mem::size_of::<f32>() as u64);
+    let pcm_lease = acquire_budget(policy, "pcm", pcm_bytes)?;
     Ok(Loaded {
         path: path.to_owned(),
         format,
         codec,
+        tags,
         track,
-        bytes,
+        pcm_bytes,
+        _pcm_lease: pcm_lease,
     })
 }
 
@@ -541,14 +728,17 @@ fn detect_boundaries(track: &PcmTrack, policy: &SplitPolicy) -> R<Vec<Boundary>>
     }
 
     // A manual point inside a detected gap replaces that gap's cut; a manual
-    // point anywhere else adds its own cut.
-    let mut pending: Vec<u64> = policy
-        .manual_seconds
-        .iter()
-        .map(|seconds| {
-            ((seconds * rate as f64) as u64).clamp(1, total_frames.saturating_sub(1))
-        })
-        .collect();
+    // point anywhere else adds its own cut. A single-frame track has no
+    // interior cut point, so clamping only runs when `total_frames > 1`.
+    let mut pending: Vec<u64> = if total_frames > 1 {
+        policy
+            .manual_seconds
+            .iter()
+            .map(|seconds| ((seconds * rate as f64) as u64).clamp(1, total_frames - 1))
+            .collect()
+    } else {
+        Vec::new()
+    };
     for boundary in boundaries.iter_mut() {
         if let Some((start, end)) = boundary.gap {
             if let Some(position) = pending.iter().position(|&frame| frame > start && frame < end)
@@ -820,7 +1010,8 @@ fn analyze(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
         .input
         .as_deref()
         .ok_or("audio_track_splitter: the analyze action needs an input file")?;
-    let loaded = load(path)?;
+    let budget = crate::memory_budget::shared_policy();
+    let loaded = load(path, false, &budget)?;
     let boundaries = detect_boundaries(&loaded.track, policy)?;
     let total_frames = loaded.track.frames() as u64;
     let spans = track_spans(total_frames, &boundaries);
@@ -851,22 +1042,128 @@ fn analyze(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
         "duration_seconds": round_seconds(total_frames, rate),
         "track_count": tracks.len(),
         "tracks": tracks,
+        "resource_budget": resource_budget_summary(&budget, 1, None),
     }))
+}
+
+/// Create a unique sibling temp file beside `target`, write `bytes`, call
+/// `sync_all`, and return the temp path for atomic rename on commit.
+fn stage_sibling_temp(target: &Path, bytes: &[u8]) -> R<PathBuf> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let leaf = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "output".to_owned());
+    let pid = std::process::id();
+    for _ in 0..128 {
+        let seq = RESOURCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{leaf}.tmp.{pid}.{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(format!("Cannot write {}: {err}", target.display()));
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Cannot stage temp file for {}: {err}", target.display())),
+        }
+    }
+    Err(format!(
+        "Cannot allocate unique temporary file for {}",
+        target.display()
+    ))
+}
+
+/// Atomically write `bytes` to `target` via sibling temp file + `sync_all` +
+/// `rename`, cleaning up the temp file on any error so an existing file is
+/// never truncated or corrupted on failure.
+fn write_atomic(target: &Path, bytes: &[u8]) -> R<()> {
+    let tmp = stage_sibling_temp(target, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Cannot commit {}: {err}", target.display()));
+    }
+    Ok(())
+}
+
+/// Guard tracking staged sibling temp files across a multi-file `split` so
+/// any error during encoding, staging, or commit cleans up all temporary and
+/// partially committed outputs without leaving a broken set behind.
+struct StagedSet {
+    pairs: Vec<(PathBuf, PathBuf)>,
+    committed: Vec<PathBuf>,
+}
+
+impl StagedSet {
+    fn new(capacity: usize) -> Self {
+        Self {
+            pairs: Vec::with_capacity(capacity),
+            committed: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, tmp: PathBuf, final_path: PathBuf) {
+        self.pairs.push((tmp, final_path));
+    }
+
+    fn commit(mut self) -> R<()> {
+        let pairs = std::mem::take(&mut self.pairs);
+        let mut iter = pairs.into_iter();
+        while let Some((tmp, final_path)) = iter.next() {
+            if let Err(err) = std::fs::rename(&tmp, &final_path) {
+                let _ = std::fs::remove_file(&tmp);
+                for (rem_tmp, _) in iter {
+                    let _ = std::fs::remove_file(&rem_tmp);
+                }
+                for done in self.committed.drain(..) {
+                    let _ = std::fs::remove_file(&done);
+                }
+                return Err(format!("Cannot commit {}: {err}", final_path.display()));
+            }
+            self.committed.push(final_path);
+        }
+        self.committed.clear();
+        Ok(())
+    }
+}
+
+impl Drop for StagedSet {
+    fn drop(&mut self) {
+        for (tmp, _) in self.pairs.drain(..) {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        for done in self.committed.drain(..) {
+            let _ = std::fs::remove_file(&done);
+        }
+    }
 }
 
 /// Split one input into one file per detected track.
 ///
-/// Every track is rendered before a single file is written, so a failure
-/// part way through leaves no partial set behind. With tags on, each file
-/// carries the input's own playback tags plus its position in the set; with
-/// tags off, the files come back exactly as the untagged writer produces
-/// them.
+/// Every track is encoded, verified, and staged to a sibling temporary file
+/// in R16-budgeted parallel batches before a single destination path is
+/// committed, so a failure part way through leaves no partial set behind and
+/// encoded track buffers never accumulate unboundedly in RAM under Standard
+/// or Performance ceilings. In YOLO mode software memory and worker caps are
+/// lifted to saturate all available CPU cores.
 fn split(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
     let path = request
         .input
         .as_deref()
         .ok_or("audio_track_splitter: the split action needs an input file")?;
-    let loaded = load(path)?;
+    let budget = crate::memory_budget::shared_policy();
+    let loaded = load(path, true, &budget)?;
     let boundaries = detect_boundaries(&loaded.track, policy)?;
     let total_frames = loaded.track.frames() as u64;
     let spans = track_spans(total_frames, &boundaries);
@@ -879,7 +1176,7 @@ fn split(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
     };
     let out_format = resolve_output_format(requested, loaded.format, loaded.codec.as_deref())?;
 
-    let input_tags = read_input_tags(loaded.format, &loaded.bytes);
+    let input_tags = &loaded.tags;
     let write_tags = request.write_tags.unwrap_or(DEFAULT_WRITE_TAGS);
     let template = request
         .name_template
@@ -910,6 +1207,7 @@ fn split(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
         file_path: PathBuf,
         tags: TrackTags,
         receipt: Value,
+        estimated_bytes: u64,
     }
     let source_path = Path::new(&loaded.path);
     let mut plans: Vec<TrackPlan> = Vec::with_capacity(spans.len());
@@ -945,12 +1243,20 @@ fn split(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
             "duration_seconds": round_seconds(end - start, rate),
             "end_boundary": end_boundary,
         });
+        let estimated_bytes = estimate_track_working_bytes(
+            out_format,
+            end.saturating_sub(start),
+            channels,
+            loaded.track.bit_depth,
+            loaded.track.float,
+        );
         plans.push(TrackPlan {
             start,
             end,
             file_path,
             tags,
             receipt,
+            estimated_bytes,
         });
     }
     let sheet_path = if request.track_sheet.unwrap_or(false) {
@@ -962,127 +1268,174 @@ fn split(request: &SplitRequest, policy: &SplitPolicy) -> R<Value> {
         ensure_writable_output(sheet_path, source_path, false)?;
     }
 
-    // Render and structurally verify every track before a single file is
-    // written, partitioning independent tracks across a bounded multicore CPU
-    // pool with deterministic index-ordered assembly.
-    let encode_plan = |plan: &TrackPlan| -> R<Vec<u8>> {
-        let samples =
-            loaded.track.samples[plan.start as usize * channels..plan.end as usize * channels]
-                .to_vec();
+    let track_estimates: Vec<u64> = plans.iter().map(|p| p.estimated_bytes).collect();
+    let batches = plan_encode_batches(&budget, &track_estimates, loaded.pcm_bytes);
+    let workers = split_worker_count(&budget, plans.len());
+
+    let out_dir_existed = out_dir.exists();
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
+
+    let encode_and_stage = |plan: &TrackPlan| -> R<PathBuf> {
+        let start_idx = plan.start as usize * channels;
+        let end_idx = plan.end as usize * channels;
+        let slice = &loaded.track.samples[start_idx..end_idx];
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(slice.len())
+            .map_err(|_| format!("Cannot allocate {} samples for split track", slice.len()))?;
+        samples.extend_from_slice(slice);
         let mut track = PcmTrack::new(rate, channels, samples);
         track.bit_depth = loaded.track.bit_depth;
         track.float = loaded.track.float;
         track.language = loaded.track.language;
-        render_output(out_format, &track, &plan.tags, 0)
+        let bytes = render_output(out_format, &track, &plan.tags, 0)?;
+        stage_sibling_temp(&plan.file_path, &bytes)
     };
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(plans.len())
-        .max(1);
-    let encoded_bytes: Vec<Vec<u8>> = if workers <= 1 {
-        let mut out = Vec::with_capacity(plans.len());
-        for plan in &plans {
-            out.push(encode_plan(plan)?);
-        }
-        out
-    } else {
-        let cursor = AtomicUsize::new(0);
-        let plans_ref = &plans;
-        let encode_ref = &encode_plan;
-        let worker_results: Vec<Vec<(usize, R<Vec<u8>>)>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for _ in 0..workers {
-                handles.push(scope.spawn(|| {
-                    let mut local = Vec::new();
-                    loop {
-                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                        if idx >= plans_ref.len() {
-                            break;
-                        }
-                        local.push((idx, encode_ref(&plans_ref[idx])));
-                    }
-                    local
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap_or_default())
-                .collect()
-        });
-        let mut slots: Vec<Option<R<Vec<u8>>>> = (0..plans.len()).map(|_| None).collect();
-        for batch in worker_results {
-            for (idx, res) in batch {
-                slots[idx] = Some(res);
-            }
-        }
-        let mut out = Vec::with_capacity(plans.len());
-        for slot in slots {
-            out.push(slot.ok_or("audio_track_splitter: track worker did not produce output")??);
-        }
-        out
-    };
-    let rendered: Vec<(PathBuf, Vec<u8>, Value)> = plans
-        .into_iter()
-        .zip(encoded_bytes)
-        .map(|(plan, bytes)| (plan.file_path, bytes, plan.receipt))
-        .collect();
 
-    std::fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
-    for (file_path, bytes, _) in &rendered {
-        std::fs::write(file_path, bytes)
-            .map_err(|e| format!("Cannot write {}: {e}", file_path.display()))?;
+    let mut staged = StagedSet::new(plans.len() + usize::from(sheet_path.is_some()));
+    let mut run_batches = || -> R<()> {
+        for batch in &batches {
+            let batch_bytes: u64 = batch
+                .iter()
+                .map(|&idx| plans[idx].estimated_bytes)
+                .fold(0u64, u64::saturating_add);
+            let _batch_lease = acquire_budget(&budget, "encode_batch", batch_bytes)?;
+            let batch_workers = workers.min(batch.len()).max(1);
+            if batch_workers <= 1 {
+                for &idx in batch {
+                    let tmp = encode_and_stage(&plans[idx])?;
+                    staged.push(tmp, plans[idx].file_path.clone());
+                }
+            } else {
+                let cursor = AtomicUsize::new(0);
+                let plans_ref = &plans;
+                let batch_ref = batch.as_slice();
+                let worker_fn = &encode_and_stage;
+                let worker_results: Vec<Vec<(usize, R<PathBuf>)>> = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(batch_workers);
+                    for _ in 0..batch_workers {
+                        handles.push(scope.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                                if pos >= batch_ref.len() {
+                                    break;
+                                }
+                                let idx = batch_ref[pos];
+                                local.push((pos, worker_fn(&plans_ref[idx])));
+                            }
+                            local
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.join().unwrap_or_default())
+                        .collect()
+                });
+                let mut slots: Vec<Option<R<PathBuf>>> = (0..batch.len()).map(|_| None).collect();
+                for group in worker_results {
+                    for (pos, res) in group {
+                        slots[pos] = Some(res);
+                    }
+                }
+                let mut first_err: Option<String> = None;
+                for (pos, slot) in slots.into_iter().enumerate() {
+                    match slot {
+                        Some(Ok(tmp)) => staged.push(tmp, plans[batch[pos]].file_path.clone()),
+                        Some(Err(err)) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                        None => {
+                            if first_err.is_none() {
+                                first_err = Some(
+                                    "audio_track_splitter: track worker did not produce output"
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if let Err(err) = run_batches() {
+        drop(staged);
+        if !out_dir_existed {
+            let _ = std::fs::remove_dir(&out_dir);
+        }
+        return Err(err);
     }
 
-    // The optional track sheet names every file beside the boundaries it
-    // was cut at, so a consumer can line the set up without re-analyzing.
+    let receipts: Vec<Value> = plans.iter().map(|p| p.receipt.clone()).collect();
     let track_sheet = if let Some(sheet_path) = sheet_path {
         let sheet = json!({
             "input": loaded.path,
             "format": out_format.name(),
             "sample_rate": rate,
             "channels": channels,
-            "tracks": rendered.iter().map(|(_, _, receipt)| receipt.clone()).collect::<Vec<_>>(),
+            "tracks": receipts,
         });
-        std::fs::write(
-            &sheet_path,
-            serde_json::to_vec_pretty(&sheet).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| format!("Cannot write {}: {e}", sheet_path.display()))?;
+        let sheet_bytes = serde_json::to_vec_pretty(&sheet).map_err(|e| e.to_string())?;
+        let tmp_sheet = stage_sibling_temp(&sheet_path, &sheet_bytes)?;
+        staged.push(tmp_sheet, sheet_path.clone());
         Some(sheet_path.to_string_lossy().into_owned())
     } else {
         None
     };
 
+    staged.commit()?;
+
     Ok(json!({
         "action": "split",
         "input": loaded.path,
         "output_format": out_format.name(),
-        "track_count": rendered.len(),
-        "files": rendered.iter().map(|(_, _, receipt)| receipt.clone()).collect::<Vec<_>>(),
+        "track_count": receipts.len(),
+        "files": receipts,
         "track_sheet": track_sheet,
+        "resource_budget": resource_budget_summary(&budget, workers, Some(batches.len())),
     }))
 }
 
-/// Remove a leading ID3v2 tag from an MPEG file, keeping the frame stream.
+/// Remove leading ID3v2 tag(s) from an MPEG file, accounting for the optional
+/// 10-byte ID3v2.4 footer flag and keeping the frame stream untouched.
 fn strip_id3v2(bytes: &[u8]) -> R<Vec<u8>> {
-    if bytes.len() < 10 || bytes[0..3] != *b"ID3" {
-        return Ok(bytes.to_vec());
+    let mut pos = 0usize;
+    while bytes.len().saturating_sub(pos) >= 10 && &bytes[pos..pos + 3] == b"ID3" {
+        if (bytes[pos + 6] | bytes[pos + 7] | bytes[pos + 8] | bytes[pos + 9]) & 0x80 != 0 {
+            return Err("The MPEG file carries an invalid ID3v2 synchsafe size".into());
+        }
+        let size = ((bytes[pos + 6] as u32) << 21)
+            | ((bytes[pos + 7] as u32) << 14)
+            | ((bytes[pos + 8] as u32) << 7)
+            | (bytes[pos + 9] as u32);
+        let footer = if bytes[pos + 3] >= 4 && (bytes[pos + 5] & 0x10) != 0 {
+            10usize
+        } else {
+            0usize
+        };
+        let end = pos
+            .checked_add(10)
+            .and_then(|v| v.checked_add(size as usize))
+            .and_then(|v| v.checked_add(footer))
+            .ok_or("The MPEG file carries an overflowing ID3v2 size")?;
+        if end > bytes.len() {
+            return Err("The MPEG file carries a truncated ID3v2 tag".into());
+        }
+        pos = end;
     }
-    let size = ((bytes[6] as u32) << 21)
-        | ((bytes[7] as u32) << 14)
-        | ((bytes[8] as u32) << 7)
-        | (bytes[9] as u32);
-    let end = 10usize + size as usize;
-    if end > bytes.len() {
-        return Err("The MP3 file carries a truncated ID3v2 tag".into());
-    }
-    Ok(bytes[end..].to_vec())
+    Ok(bytes[pos..].to_vec())
 }
 
-/// Write the tagged bytes to the request's output path or back over the
-/// input.
+/// Atomically write the tagged bytes to the request's output path or back over
+/// the input via sibling temporary file + `sync_all` + `rename`.
 fn write_target(input: &str, output: Option<&str>, bytes: &[u8]) -> R<String> {
     let (target, in_place) = match output {
         Some(path) if !path.trim().is_empty() => (PathBuf::from(path), false),
@@ -1097,8 +1450,7 @@ fn write_target(input: &str, output: Option<&str>, bytes: &[u8]) -> R<String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
     }
-    std::fs::write(&target, bytes)
-        .map_err(|e| format!("Cannot write {}: {e}", target.display()))?;
+    write_atomic(&target, bytes)?;
     Ok(target.to_string_lossy().into_owned())
 }
 
@@ -1114,13 +1466,16 @@ fn input_tag_form(format: InputFormat) -> &'static str {
     }
 }
 
-/// Re-tag one existing audio file in place or at a new path.
+/// Re-tag one existing media file in place or at a new path without decoding
+/// or re-encoding any audio or video streams.
 ///
 /// The file's own playback tags are the base and the request's explicit tags
-/// win over them; with tags off the file comes back stripped. The MPEG family
-/// keeps its audio frames byte for byte; the lossless containers are decoded
-/// and re-encoded without loss; the lossy ones are decoded and re-encoded
-/// once. A container this operation writes no tag block for is reported
+/// win over them; with tags off the playback tags are stripped. Every
+/// supported container — MPEG Layer II/III (ID3v2.4), FLAC (`VORBIS_COMMENT`),
+/// Ogg Vorbis & Ogg Opus (comment header packet), MP4/M4A/MOV (`moov/udta/meta/ilst`
+/// with full `stco`/`co64` rebasing across all video/audio/auxiliary tracks),
+/// and AIFF/AIFF-C (`ID3 ` chunk) — is patched losslessly and committed
+/// atomically. A container this operation writes no tag block for is reported
 /// honestly instead of being rewritten.
 fn tag(request: &SplitRequest) -> R<Value> {
     let path = request
@@ -1131,39 +1486,73 @@ fn tag(request: &SplitRequest) -> R<Value> {
     if let Some(output) = request.output.as_deref() {
         reject_parent_dir(Path::new(output))?;
     }
+    let budget = crate::memory_budget::shared_policy();
+    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read {path}: {e}"))?;
+    let file_bytes = meta.len();
+    // Reserve input + patched output working set against the active R16 budget.
+    let _tag_lease = acquire_budget(&budget, "tag", file_bytes.saturating_mul(2))?;
     let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {path}: {e}"))?;
     let format = detect_format(&bytes).ok_or_else(|| {
         format!("{path}: the file carries no audio signature this operation reads")
     })?;
     let write_tags = request.write_tags.unwrap_or(DEFAULT_WRITE_TAGS);
 
-    // The container the re-encoded bytes carry decides which extensions a
-    // new output path may name: an explicit output whose extension resolves
-    // to a different format family would make the file lie about its
-    // container. A container this operation writes no tag block for keeps
-    // its own report and is never rewritten, so it carries no container.
+    // Determine the exact container family so an explicit output path cannot
+    // mislabel an MP2 as MP3, a QuickTime MOV as M4A, or a video MP4 as an
+    // audio-only M4A.
     let ogg_codec = if format == InputFormat::Ogg {
         stream::detect_ogg_codec(&bytes)
     } else {
         None
     };
+    let mpeg_layer = if format == InputFormat::Mp3 {
+        audio_codecs::mpeg_audio::detect_mpeg_layer(&bytes)
+    } else {
+        None
+    };
+    let mp4_has_video = format == InputFormat::Mp4 && mp4_audio::mp4_has_video_track(&bytes);
+    let mp4_is_mov = format == InputFormat::Mp4
+        && (mp4_audio::mp4_is_quicktime(&bytes)
+            || Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mov")));
+
     let container = match format {
-        InputFormat::Mp3 => Some(audio_codecs::AudioFormat::Mp3),
+        InputFormat::Mp3 => match mpeg_layer {
+            Some(2) => Some(audio_codecs::AudioFormat::Mp2),
+            _ => Some(audio_codecs::AudioFormat::Mp3),
+        },
         InputFormat::Flac => Some(audio_codecs::AudioFormat::Flac),
         InputFormat::Ogg => match ogg_codec {
             Some("opus") => Some(audio_codecs::AudioFormat::Opus),
             Some("flac") => None,
             _ => Some(audio_codecs::AudioFormat::Ogg),
         },
-        InputFormat::Mp4 => Some(audio_codecs::AudioFormat::M4a),
+        InputFormat::Mp4 => {
+            if mp4_is_mov {
+                Some(audio_codecs::AudioFormat::Mov)
+            } else if mp4_has_video {
+                Some(audio_codecs::AudioFormat::Mp4)
+            } else {
+                Some(audio_codecs::AudioFormat::M4a)
+            }
+        }
         InputFormat::Aiff => Some(audio_codecs::AudioFormat::Aiff),
         InputFormat::Wav | InputFormat::Mkv => None,
     };
     if let (Some(output), Some(container)) = (&request.output, container) {
         let target = Path::new(output);
         if target.extension().is_some() {
-            audio_codecs::AudioFormat::resolve_output(target, Some(container.extension()))
-                .map_err(|e| format!("audio_track_splitter: {e}"))?;
+            let resolved =
+                audio_codecs::AudioFormat::resolve_output(target, Some(container.extension()))
+                    .map_err(|e| format!("audio_track_splitter: {e}"))?;
+            if mp4_has_video && resolved == audio_codecs::AudioFormat::M4a {
+                return Err(
+                    "audio_track_splitter: refusing to write a video MP4 into an audio-only .m4a output path"
+                        .into(),
+                );
+            }
         }
     }
 
@@ -1179,18 +1568,15 @@ fn tag(request: &SplitRequest) -> R<Value> {
     let written = match format {
         InputFormat::Mp3 => {
             let frames = strip_id3v2(&bytes)?;
-            audio_codecs::mpeg_audio::verify_mpeg_audio(&frames, 3)?;
+            let layer = mpeg_layer
+                .or_else(|| audio_codecs::mpeg_audio::detect_mpeg_layer(&frames))
+                .ok_or("The MPEG file carries no valid Layer II or Layer III frames")?;
+            audio_codecs::mpeg_audio::verify_mpeg_audio(&frames, layer)?;
             let out = tags::prepend_id3v2(frames, &tags);
             write_target(path, request.output.as_deref(), &out)?
         }
         InputFormat::Flac => {
-            let mut track = audio_codecs::flac::decode_flac(&bytes)?;
-            if tags.title.is_none() {
-                // The codec persists the decoded track name as TITLE, so a
-                // name the tag model no longer carries would survive a strip.
-                track.name = "Sound".to_owned();
-            }
-            let out = audio_codecs::flac::encode_flac_with_comments(&track, &tags.vorbis_comments())?;
+            let out = audio_codecs::flac::patch_flac_comments(&bytes, &tags.vorbis_comments())?;
             write_target(path, request.output.as_deref(), &out)?
         }
         InputFormat::Ogg => {
@@ -1202,51 +1588,19 @@ fn tag(request: &SplitRequest) -> R<Value> {
                     "tagged": false,
                     "tag_form": input_tag_form(format),
                     "note": "the Ogg FLAC container has no tag writer in this operation",
+                    "resource_budget": resource_budget_summary(&budget, 1, None),
                 }));
             }
-            let tracks = audio_codecs::ogg::decode_ogg(&bytes)?;
-            let mut track = tracks
-                .first()
-                .ok_or_else(|| format!("{path}: the file carries no audio stream"))?
-                .clone();
-            if tags.title.is_none() {
-                track.name = "Sound".to_owned();
-            }
-            let out = if ogg_codec == Some("opus") {
-                let encoded = audio_codecs::opus::encode_ogg_opus(
-                    std::slice::from_ref(&track),
-                    0,
-                    &tags.vorbis_comments(),
-                )?;
-                audio_codecs::opus::verify_ogg_opus(&encoded)?;
-                encoded
-            } else {
-                audio_codecs::ogg::encode_ogg_vorbis_with_comments(
-                    std::slice::from_ref(&track),
-                    0,
-                    &tags.vorbis_comments(),
-                )?
-            };
+            let out = audio_codecs::ogg::patch_ogg_comments(&bytes, &tags.vorbis_comments())?;
             write_target(path, request.output.as_deref(), &out)?
         }
         InputFormat::Mp4 => {
-            let audio = mp4_audio::read_mp4_audio(&bytes)?;
-            let track = mp4_audio::decode_mp4_audio(&audio)?;
-            let codec = if audio.codec.eq_ignore_ascii_case("alac") {
-                mp4_audio::M4aCodec::Alac
-            } else {
-                mp4_audio::M4aCodec::Aac
-            };
-            let out = mp4_audio::write_m4a(&track, &tags, codec, 0)?;
+            let out = mp4_audio::patch_mp4_tags(&bytes, &tags)?;
             write_target(path, request.output.as_deref(), &out)?
         }
         InputFormat::Aiff => {
-            let track = audio_codecs::aiff::decode_aiff(&bytes)?;
-            let out = audio_codecs::aiff::encode_aiff(&track, track.float)?;
-            let out = match tags::build_id3v2(&tags) {
-                Some(tag) => audio_codecs::aiff::append_id3_chunk(out, &tag)?,
-                None => out,
-            };
+            let id3 = tags::build_id3v2(&tags);
+            let out = audio_codecs::aiff::patch_id3_chunk(&bytes, id3.as_deref())?;
             write_target(path, request.output.as_deref(), &out)?
         }
         InputFormat::Wav | InputFormat::Mkv => {
@@ -1257,6 +1611,7 @@ fn tag(request: &SplitRequest) -> R<Value> {
                 "tagged": false,
                 "tag_form": input_tag_form(format),
                 "note": "the container has no tag block this operation writes",
+                "resource_budget": resource_budget_summary(&budget, 1, None),
             }));
         }
     };
@@ -1268,6 +1623,7 @@ fn tag(request: &SplitRequest) -> R<Value> {
         "tagged": true,
         "tag_form": input_tag_form(format),
         "fields_written": tags.vorbis_comments().len(),
+        "resource_budget": resource_budget_summary(&budget, 1, None),
     }))
 }
 
@@ -1277,6 +1633,8 @@ fn tag(request: &SplitRequest) -> R<Value> {
 /// now: the persisted settings when no explicit field replaces them, the
 /// built-in defaults when nothing is persisted.
 fn status(request: &SplitRequest) -> R<Value> {
+    let budget = crate::memory_budget::shared_policy();
+    let max_workers = split_worker_count(&budget, usize::MAX);
     let mut output_formats = vec!["source"];
     output_formats.extend(WRITABLE_FORMATS.iter().copied());
     let mut tag_forms = Map::new();
@@ -1314,6 +1672,7 @@ fn status(request: &SplitRequest) -> R<Value> {
         "tag_forms": tag_forms,
         "format_registry": format_registry,
         "boundaries": ["start", "silence", "fade", "manual", "end"],
+        "resource_budget": resource_budget_summary(&budget, max_workers, None),
     }))
 }
 
@@ -1985,5 +2344,878 @@ mod tests {
         assert_eq!(parsed_opus.track_total, Some(9));
         assert_eq!(parsed_opus.disc_number, Some(1));
         assert_eq!(parsed_opus.disc_total, Some(2));
+    }
+
+    fn iso_box(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn iso_full_box(fourcc: &[u8; 4], ver: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut fb = Vec::with_capacity(4 + body.len());
+        fb.push(ver);
+        fb.push(((flags >> 16) & 0xFF) as u8);
+        fb.push(((flags >> 8) & 0xFF) as u8);
+        fb.push((flags & 0xFF) as u8);
+        fb.extend_from_slice(body);
+        iso_box(fourcc, &fb)
+    }
+
+    /// Build a multi-track MP4 or QuickTime MOV carrying BOTH a `vide` track
+    /// (with deterministic payload bytes) and a real AAC-LC `soun` track,
+    /// optional `moov`-after-`mdat` ordering, plus `chpl` chapters and `covr`
+    /// artwork inside `udta`.
+    fn build_video_plus_audio_iso(quicktime: bool, moov_after_mdat: bool) -> (Vec<u8>, Vec<u8>) {
+        let pcm = test_pcm(48_000, 2, 8_192, 440.0);
+        let init_tags = TrackTags {
+            title: Some("Initial Clip".to_owned()),
+            artist: Some("Camera Crew".to_owned()),
+            ..TrackTags::default()
+        };
+        let audio_m4a = mp4_audio::write_m4a(&pcm, &init_tags, mp4_audio::M4aCodec::Aac, 0)
+            .expect("encode audio m4a");
+        // Extract the audio trak and audio mdat payload from audio_m4a.
+        let mut pos = 0usize;
+        let mut audio_moov_body = Vec::new();
+        let mut audio_mdat_payload = Vec::new();
+        while pos + 8 <= audio_m4a.len() {
+            let sz = u32::from_be_bytes(audio_m4a[pos..pos + 4].try_into().unwrap()) as usize;
+            let fourcc = &audio_m4a[pos + 4..pos + 8];
+            if fourcc == b"moov" {
+                audio_moov_body = audio_m4a[pos + 8..pos + sz].to_vec();
+            } else if fourcc == b"mdat" {
+                audio_mdat_payload = audio_m4a[pos + 8..pos + sz].to_vec();
+            }
+            pos += sz;
+        }
+        let mut mvhd_raw = Vec::new();
+        let mut audio_trak_raw = Vec::new();
+        let mut udta_raw = Vec::new();
+        let mut mpos = 0usize;
+        while mpos + 8 <= audio_moov_body.len() {
+            let sz =
+                u32::from_be_bytes(audio_moov_body[mpos..mpos + 4].try_into().unwrap()) as usize;
+            let fourcc = &audio_moov_body[mpos + 4..mpos + 8];
+            let slice = &audio_moov_body[mpos..mpos + sz];
+            if fourcc == b"mvhd" {
+                mvhd_raw = slice.to_vec();
+            } else if fourcc == b"trak" {
+                audio_trak_raw = slice.to_vec();
+            } else if fourcc == b"udta" {
+                udta_raw = slice.to_vec();
+            }
+            mpos += sz;
+        }
+
+        // Inject a `covr` artwork atom inside udta/meta/ilst and a `chpl` box inside udta.
+        let covr_data = iso_full_box(b"data", 0, 13, b"\x00\x00\x00\x00FAKEJPEGDATA");
+        let covr_atom = iso_box(b"covr", &covr_data);
+        let chpl_atom = iso_box(b"chpl", &[0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut custom_udta_body = chpl_atom;
+        // Take existing meta from udta_raw and append covr into ilst.
+        let meta_raw = &udta_raw[8..];
+        let meta_hdr = &meta_raw[8..12]; // version+flags
+        let mut meta_children = Vec::new();
+        let mut mp = 12usize;
+        while mp + 8 <= meta_raw.len() {
+            let sz = u32::from_be_bytes(meta_raw[mp..mp + 4].try_into().unwrap()) as usize;
+            let fourcc = &meta_raw[mp + 4..mp + 8];
+            if fourcc == b"ilst" {
+                let mut ilst_body = meta_raw[mp + 8..mp + sz].to_vec();
+                ilst_body.extend_from_slice(&covr_atom);
+                meta_children.extend_from_slice(&iso_box(b"ilst", &ilst_body));
+            } else {
+                meta_children.extend_from_slice(&meta_raw[mp..mp + sz]);
+            }
+            mp += sz;
+        }
+        let mut meta_full = meta_hdr.to_vec();
+        meta_full.extend_from_slice(&meta_children);
+        custom_udta_body.extend_from_slice(&iso_box(b"meta", &meta_full));
+        let custom_udta = iso_box(b"udta", &custom_udta_body);
+
+        // Build a synthetic video track payload + vide trak pointing at video_offset.
+        let video_payload: Vec<u8> = (0..1024).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        let combined_mdat_payload = {
+            let mut m = Vec::with_capacity(video_payload.len() + audio_mdat_payload.len());
+            m.extend_from_slice(&video_payload);
+            m.extend_from_slice(&audio_mdat_payload);
+            m
+        };
+        let mdat_box = iso_box(b"mdat", &combined_mdat_payload);
+
+        let ftyp_body = if quicktime {
+            b"qt  \x00\x00\x02\x00qt  ".to_vec()
+        } else {
+            b"isom\x00\x00\x02\x00isommp41".to_vec()
+        };
+        let ftyp_box = iso_box(b"ftyp", &ftyp_body);
+
+        let build_vide_trak = |vide_off: u32| -> Vec<u8> {
+            let tkhd = iso_full_box(b"tkhd", 0, 3, &[0u8; 80]);
+            let mdhd = iso_full_box(b"mdhd", 0, 0, &[0u8; 20]);
+            let mut hdlr_body = vec![0u8; 4];
+            hdlr_body.extend_from_slice(b"vide");
+            hdlr_body.extend_from_slice(&[0u8; 12]);
+            hdlr_body.extend_from_slice(b"VideoHandler\0");
+            let hdlr = iso_full_box(b"hdlr", 0, 0, &hdlr_body);
+            let vmhd = iso_full_box(b"vmhd", 0, 1, &[0u8; 8]);
+            let stsd = iso_full_box(b"stsd", 0, 0, &{
+                let mut b = vec![0, 0, 0, 1];
+                b.extend_from_slice(&iso_box(b"avc1", &[0u8; 78]));
+                b
+            });
+            let stts = iso_full_box(b"stts", 0, 0, &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 3, 232]);
+            let stsc = iso_full_box(b"stsc", 0, 0, &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+            let mut stsz_body = vec![0u8; 8];
+            stsz_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+            stsz_body.extend_from_slice(&(video_payload.len() as u32).to_be_bytes());
+            let stsz = iso_full_box(b"stsz", 0, 0, &stsz_body);
+            let mut stco_body = Vec::new();
+            stco_body.extend_from_slice(&1u32.to_be_bytes());
+            stco_body.extend_from_slice(&vide_off.to_be_bytes());
+            let stco = iso_full_box(b"stco", 0, 0, &stco_body);
+            let mut stbl_body = Vec::new();
+            stbl_body.extend_from_slice(&stsd);
+            stbl_body.extend_from_slice(&stts);
+            stbl_body.extend_from_slice(&stsc);
+            stbl_body.extend_from_slice(&stsz);
+            stbl_body.extend_from_slice(&stco);
+            let stbl = iso_box(b"stbl", &stbl_body);
+            let mut minf_body = Vec::new();
+            minf_body.extend_from_slice(&vmhd);
+            minf_body.extend_from_slice(&stbl);
+            let minf = iso_box(b"minf", &minf_body);
+            let mut mdia_body = Vec::new();
+            mdia_body.extend_from_slice(&mdhd);
+            mdia_body.extend_from_slice(&hdlr);
+            mdia_body.extend_from_slice(&minf);
+            let mdia = iso_box(b"mdia", &mdia_body);
+            let mut trak_body = Vec::new();
+            trak_body.extend_from_slice(&tkhd);
+            trak_body.extend_from_slice(&mdia);
+            iso_box(b"trak", &trak_body)
+        };
+
+        // Patch the audio trak's single stco entry to point to audio_offset inside combined mdat.
+        let patch_single_stco = |trak: &[u8], new_off: u32| -> Vec<u8> {
+            let mut out = trak.to_vec();
+            let pos = out
+                .windows(4)
+                .position(|w| w == b"stco")
+                .expect("stco in audio trak");
+            out[pos + 12..pos + 16].copy_from_slice(&new_off.to_be_bytes());
+            out
+        };
+
+        // First compute moov size with placeholder offsets.
+        let dummy_vide = build_vide_trak(0);
+        let dummy_moov = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&mvhd_raw);
+            b.extend_from_slice(&dummy_vide);
+            b.extend_from_slice(&audio_trak_raw);
+            b.extend_from_slice(&custom_udta);
+            iso_box(b"moov", &b)
+        };
+
+        let mdat_payload_start = if moov_after_mdat {
+            ftyp_box.len() + 8
+        } else {
+            ftyp_box.len() + dummy_moov.len() + 8
+        };
+        let vide_off = mdat_payload_start as u32;
+        let audio_off = (mdat_payload_start + video_payload.len()) as u32;
+
+        let real_vide = build_vide_trak(vide_off);
+        let real_audio = patch_single_stco(&audio_trak_raw, audio_off);
+        let real_moov = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&mvhd_raw);
+            b.extend_from_slice(&real_vide);
+            b.extend_from_slice(&real_audio);
+            b.extend_from_slice(&custom_udta);
+            iso_box(b"moov", &b)
+        };
+        assert_eq!(real_moov.len(), dummy_moov.len());
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&ftyp_box);
+        if moov_after_mdat {
+            file.extend_from_slice(&mdat_box);
+            file.extend_from_slice(&real_moov);
+        } else {
+            file.extend_from_slice(&real_moov);
+            file.extend_from_slice(&mdat_box);
+        }
+        (file, combined_mdat_payload)
+    }
+
+    fn extract_mdat_payload(bytes: &[u8]) -> Vec<u8> {
+        let mut pos = 0usize;
+        while pos + 8 <= bytes.len() {
+            let sz = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            if &bytes[pos + 4..pos + 8] == b"mdat" {
+                return bytes[pos + 8..pos + sz].to_vec();
+            }
+            pos += sz;
+        }
+        panic!("missing mdat box");
+    }
+
+    fn extract_vide_stco_offset(bytes: &[u8]) -> u32 {
+        let mut pos = 0usize;
+        while pos + 8 <= bytes.len() {
+            let sz = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            if &bytes[pos + 4..pos + 8] == b"moov" {
+                let moov = &bytes[pos + 8..pos + sz];
+                let mut mp = 0usize;
+                while mp + 8 <= moov.len() {
+                    let msz = u32::from_be_bytes(moov[mp..mp + 4].try_into().unwrap()) as usize;
+                    if &moov[mp + 4..mp + 8] == b"trak" {
+                        let trak = &moov[mp..mp + msz];
+                        if trak.windows(4).any(|w| w == b"vide") {
+                            let stco = trak
+                                .windows(4)
+                                .position(|w| w == b"stco")
+                                .expect("vide stco");
+                            return u32::from_be_bytes(
+                                trak[stco + 12..stco + 16].try_into().unwrap(),
+                            );
+                        }
+                    }
+                    mp += msz;
+                }
+            }
+            pos += sz;
+        }
+        panic!("missing vide track");
+    }
+
+    fn budget_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn unit_scratch(label: &str) -> PathBuf {
+        let seq = RESOURCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ats-unit-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create unit scratch dir");
+        dir
+    }
+
+    #[test]
+    fn mp4_and_mov_tag_preserves_video_track_artwork_chapters_and_mdat_byte_for_byte() {
+        let _lock = budget_test_lock();
+        let dir = unit_scratch("mp4-mov-video");
+
+        for (label, quicktime, moov_after_mdat, ext) in [
+            ("mp4-faststart", false, false, "mp4"),
+            ("mp4-moov-end", false, true, "mp4"),
+            ("mov-faststart", true, false, "mov"),
+        ] {
+            let (raw, expected_mdat) = build_video_plus_audio_iso(quicktime, moov_after_mdat);
+            assert!(mp4_audio::mp4_has_video_track(&raw), "{label} starts with vide");
+            let file_path = dir.join(format!("{label}.{ext}"));
+            std::fs::write(&file_path, &raw).unwrap();
+
+            // In-place tag updating title and adding album.
+            let resp = operation(&json!({
+                "action": "tag",
+                "input": file_path.to_string_lossy(),
+                "tags": {
+                    "title": "Retagged Concert Video With A Much Longer Title",
+                    "album": "World Tour Archive",
+                    "year": 2026
+                }
+            }))
+            .unwrap_or_else(|e| panic!("{label} in-place tag failed: {e}"));
+            assert_eq!(resp["tagged"], json!(true));
+
+            let after = std::fs::read(&file_path).unwrap();
+            assert!(
+                mp4_audio::mp4_has_video_track(&after),
+                "{label} must preserve vide track after in-place tag"
+            );
+            assert_eq!(
+                extract_mdat_payload(&after),
+                expected_mdat,
+                "{label} mdat payload must stay byte-for-byte identical"
+            );
+            // Verify rebased vide stco offset still points to exact video bytes!
+            let vide_off = extract_vide_stco_offset(&after) as usize;
+            assert_eq!(
+                &after[vide_off..vide_off + 1024],
+                &expected_mdat[..1024],
+                "{label} vide stco must point to exact video payload"
+            );
+            // Verify audio track still reads and decodes cleanly.
+            let audio = mp4_audio::read_mp4_audio(&after).expect("audio track still readable");
+            assert_eq!(audio.codec, "mp4a");
+            let decoded = mp4_audio::decode_mp4_audio(&audio).expect("audio track decodes");
+            assert!(decoded.frames() > 0);
+            // Verify updated tags merged with pre-existing artist.
+            let parsed = mp4_audio::read_mp4_tags(&after).expect("tags readable");
+            assert_eq!(
+                parsed.title.as_deref(),
+                Some("Retagged Concert Video With A Much Longer Title")
+            );
+            assert_eq!(parsed.artist.as_deref(), Some("Camera Crew"));
+            assert_eq!(parsed.album.as_deref(), Some("World Tour Archive"));
+            assert_eq!(parsed.year, Some(2026));
+            // Verify non-managed covr artwork and chpl chapter atoms survived!
+            assert!(
+                after.windows(12).any(|w| w == b"FAKEJPEGDATA"),
+                "{label} covr artwork must survive tag"
+            );
+            assert!(
+                after.windows(4).any(|w| w == b"chpl"),
+                "{label} chpl chapters must survive tag"
+            );
+
+            // Refusing to write a video MP4 into an audio-only .m4a path.
+            if !quicktime {
+                let bad_m4a = dir.join(format!("{label}-bad.m4a"));
+                let err = operation(&json!({
+                    "action": "tag",
+                    "input": file_path.to_string_lossy(),
+                    "output": bad_m4a.to_string_lossy(),
+                    "tags": {"title": "Wrong Ext"}
+                }))
+                .expect_err("video MP4 must not be written to .m4a");
+                assert!(err.contains(".m4a"), "unexpected error: {err}");
+            }
+
+            // Explicit same-container copy works too (including .mov -> .mov).
+            let copy_path = dir.join(format!("{label}-copy.{ext}"));
+            let copy_resp = operation(&json!({
+                "action": "tag",
+                "input": file_path.to_string_lossy(),
+                "output": copy_path.to_string_lossy(),
+                "write_tags": false
+            }))
+            .unwrap_or_else(|e| panic!("{label} copy strip failed: {e}"));
+            assert_eq!(copy_resp["tagged"], json!(true));
+            assert_eq!(copy_resp["fields_written"], json!(0));
+            let stripped = std::fs::read(&copy_path).unwrap();
+            assert!(mp4_audio::mp4_has_video_track(&stripped));
+            assert_eq!(extract_mdat_payload(&stripped), expected_mdat);
+            let stripped_tags = mp4_audio::read_mp4_tags(&stripped).unwrap_or_default();
+            assert!(stripped_tags.is_empty(), "managed playback tags must be stripped");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_wav_one_frame_manual_splits_and_short_id3v23_ext_never_panic() {
+        let _lock = budget_test_lock();
+        let dir = unit_scratch("no-panics");
+
+        // 1. 4-bit WAV (fmt.bits = 4): must return clean Err, never panic with chunk size 0.
+        let mut wav_4bit = Vec::new();
+        wav_4bit.extend_from_slice(b"RIFF");
+        wav_4bit.extend_from_slice(&44u32.to_le_bytes());
+        wav_4bit.extend_from_slice(b"WAVEfmt ");
+        wav_4bit.extend_from_slice(&16u32.to_le_bytes());
+        wav_4bit.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav_4bit.extend_from_slice(&1u16.to_le_bytes()); // 1 ch
+        wav_4bit.extend_from_slice(&44_100u32.to_le_bytes());
+        wav_4bit.extend_from_slice(&22_050u32.to_le_bytes());
+        wav_4bit.extend_from_slice(&1u16.to_le_bytes());
+        wav_4bit.extend_from_slice(&4u16.to_le_bytes()); // 4-bit!
+        wav_4bit.extend_from_slice(b"data");
+        wav_4bit.extend_from_slice(&8u32.to_le_bytes());
+        wav_4bit.extend_from_slice(&[0u8; 8]);
+        let err = stream::read_wav(&wav_4bit).expect_err("4-bit WAV must fail cleanly");
+        assert!(err.contains("bit depth 4"), "unexpected error: {err}");
+
+        // 2. 1-frame valid 16-bit WAV with manual_splits: must succeed cleanly, never panic!
+        let mut one_frame_pcm = PcmTrack::new(44_100, 1, vec![0.25]);
+        one_frame_pcm.bit_depth = 16;
+        let one_frame_wav = stream::write_wav(&one_frame_pcm).unwrap();
+        let one_frame_path = dir.join("one_frame.wav");
+        std::fs::write(&one_frame_path, &one_frame_wav).unwrap();
+        let analyzed = operation(&json!({
+            "action": "analyze",
+            "input": one_frame_path.to_string_lossy(),
+            "manual_splits": [0.5]
+        }))
+        .expect("1-frame WAV with manual_splits must succeed without panicking");
+        assert_eq!(analyzed["track_count"], json!(1));
+        assert_eq!(analyzed["tracks"][0]["end_frame"], json!(1));
+
+        // 3. ID3v2.3 extended-header MP3 with size=2 (< 4 bytes): must not panic!
+        let pcm = test_pcm(44_100, 2, 4_608, 440.0);
+        let raw_mp3 = audio_codecs::mpeg_audio::encode_mp3(&pcm, 128).unwrap();
+        let mut bad_id3 = Vec::new();
+        bad_id3.extend_from_slice(b"ID3");
+        bad_id3.push(3); // v2.3
+        bad_id3.push(0);
+        bad_id3.push(0x40); // extended header flag
+        bad_id3.extend_from_slice(&[0, 0, 0, 2]); // body len = 2 (< 4!)
+        bad_id3.extend_from_slice(&[0x00, 0x00]);
+        bad_id3.extend_from_slice(&raw_mp3);
+        assert!(tags::parse_id3v2(&bad_id3).is_none());
+
+        let bad_mp3_path = dir.join("short_ext_v23.mp3");
+        std::fs::write(&bad_mp3_path, &bad_id3).unwrap();
+        let tagged = operation(&json!({
+            "action": "tag",
+            "input": bad_mp3_path.to_string_lossy(),
+            "tags": {"title": "Recovered"}
+        }))
+        .expect("tagging ID3v2.3 short-ext-header MP3 must not panic");
+        assert_eq!(tagged["tagged"], json!(true));
+        let parsed = tags::parse_id3v2(&std::fs::read(&bad_mp3_path).unwrap()).unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("Recovered"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_pcm_wav_format_codes_are_rejected() {
+        let make_wav_with_code = |format_code: u16, bits: u16| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&52u32.to_le_bytes());
+            buf.extend_from_slice(b"WAVEfmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&format_code.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&8_000u32.to_le_bytes());
+            buf.extend_from_slice(&8_000u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&bits.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&[0x55u8; 16]);
+            buf
+        };
+
+        for (label, code, bits) in [
+            ("A-law", 6u16, 8u16),
+            ("mu-law", 7, 8),
+            ("MS ADPCM", 2, 4),
+            ("MP3-in-WAV", 0x0055, 16),
+        ] {
+            let wav = make_wav_with_code(code, bits);
+            let err = stream::read_wav(&wav)
+                .expect_err(&format!("{label} (format_code={code}) must be rejected"));
+            assert!(
+                err.contains("Unsupported WAVE format code"),
+                "{label} error must name unsupported format code: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn lossless_tag_preserves_m4a_opus_vorbis_flac_and_aiff_bit_depths() {
+        let _lock = budget_test_lock();
+        let dir = unit_scratch("lossless-tag");
+        let pcm = test_pcm(48_000, 2, 12_000, 440.0);
+
+        // 1. M4A (AAC-LC): mdat bytes must be 100% identical after tagging!
+        let m4a_in = mp4_audio::write_m4a(&pcm, &TrackTags::default(), mp4_audio::M4aCodec::Aac, 0)
+            .unwrap();
+        let mdat_before = extract_mdat_payload(&m4a_in);
+        let m4a_path = dir.join("song.m4a");
+        std::fs::write(&m4a_path, &m4a_in).unwrap();
+        operation(&json!({
+            "action": "tag",
+            "input": m4a_path.to_string_lossy(),
+            "tags": {"title": "Lossless M4A Tag", "artist": "No Reencode"}
+        }))
+        .unwrap();
+        let m4a_after = std::fs::read(&m4a_path).unwrap();
+        assert_eq!(
+            extract_mdat_payload(&m4a_after),
+            mdat_before,
+            "M4A mdat must be byte-identical after tag"
+        );
+        assert_eq!(
+            mp4_audio::read_mp4_tags(&m4a_after).unwrap().title.as_deref(),
+            Some("Lossless M4A Tag")
+        );
+
+        // 2. Ogg Opus & Ogg Vorbis: compressed audio packets must be 100% identical!
+        for (ext, bytes, audio_pkt_start) in [
+            (
+                "opus",
+                audio_codecs::opus::encode_ogg_opus(std::slice::from_ref(&pcm), 128, &[]).unwrap(),
+                2usize,
+            ),
+            (
+                "ogg",
+                audio_codecs::ogg::encode_ogg_vorbis(std::slice::from_ref(&pcm), 160).unwrap(),
+                3usize,
+            ),
+        ] {
+            let before_streams = audio_codecs::ogg::demux_ogg(&bytes).unwrap();
+            let before_audio = before_streams[0].packets[audio_pkt_start..].to_vec();
+            let p = dir.join(format!("song.{ext}"));
+            std::fs::write(&p, &bytes).unwrap();
+            // Tag with a large comment that crosses multiple Ogg lacing segments!
+            let big_comment = "Z".repeat(700);
+            operation(&json!({
+                "action": "tag",
+                "input": p.to_string_lossy(),
+                "tags": {"title": "Lossless Ogg Tag", "comment": big_comment}
+            }))
+            .unwrap();
+            let after = std::fs::read(&p).unwrap();
+            let after_streams = audio_codecs::ogg::demux_ogg(&after).unwrap();
+            assert_eq!(
+                after_streams[0].packets[audio_pkt_start..],
+                before_audio[..],
+                "{ext} compressed audio packets must be byte-identical after tag"
+            );
+            let parsed = tags::parse_ogg_tags(&after).unwrap();
+            assert_eq!(parsed.title.as_deref(), Some("Lossless Ogg Tag"));
+            assert_eq!(parsed.comment.as_deref(), Some(big_comment.as_str()));
+        }
+
+        // 3. FLAC: STREAMINFO + extra PADDING block + raw FLAC audio frames stay byte-identical!
+        let raw_flac = audio_codecs::flac::encode_flac(&pcm).unwrap();
+        // Find where audio frames begin (after last metadata block).
+        let flac_audio_offset = |data: &[u8]| -> usize {
+            let mut p = 4usize;
+            while p + 4 <= data.len() {
+                let last = (data[p] & 0x80) != 0;
+                let len = ((data[p + 1] as usize) << 16)
+                    | ((data[p + 2] as usize) << 8)
+                    | data[p + 3] as usize;
+                p += 4 + len;
+                if last {
+                    break;
+                }
+            }
+            p
+        };
+        let flac_frames_before = raw_flac[flac_audio_offset(&raw_flac)..].to_vec();
+        let flac_streaminfo_before = raw_flac[8..42].to_vec();
+        let flac_path = dir.join("song.flac");
+        std::fs::write(&flac_path, &raw_flac).unwrap();
+        operation(&json!({
+            "action": "tag",
+            "input": flac_path.to_string_lossy(),
+            "tags": {"title": "Lossless FLAC Tag"}
+        }))
+        .unwrap();
+        let flac_after = std::fs::read(&flac_path).unwrap();
+        assert_eq!(&flac_after[8..42], &flac_streaminfo_before[..]);
+        assert_eq!(
+            &flac_after[flac_audio_offset(&flac_after)..],
+            &flac_frames_before[..],
+            "FLAC audio frames must be byte-identical after tag"
+        );
+        audio_codecs::flac::verify_flac(&flac_after).expect("patched FLAC verifies cleanly");
+
+        // 4. AIFF 16-bit int and 32-bit int: COMM bit depth & SSND bytes stay 100% identical!
+        let build_raw_aiff = |bits: u16, frames: usize| -> Vec<u8> {
+            let stride = usize::from(bits) / 8;
+            let mut comm = Vec::new();
+            comm.extend_from_slice(&1u16.to_be_bytes());
+            comm.extend_from_slice(&(frames as u32).to_be_bytes());
+            comm.extend_from_slice(&bits.to_be_bytes());
+            // 48000.0 as 80-bit IEEE extended big-endian: exp=0x400E, mant=0xBB80000000000000
+            comm.extend_from_slice(&[0x40, 0x0E, 0xBB, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            let mut ssnd = vec![0u8; 8 + frames * stride];
+            for i in 0..frames * stride {
+                ssnd[8 + i] = ((i * 29 + 7) & 0xFF) as u8;
+            }
+            let mut body = Vec::new();
+            body.extend_from_slice(b"AIFF");
+            body.extend_from_slice(b"COMM");
+            body.extend_from_slice(&(comm.len() as u32).to_be_bytes());
+            body.extend_from_slice(&comm);
+            body.extend_from_slice(b"SSND");
+            body.extend_from_slice(&(ssnd.len() as u32).to_be_bytes());
+            body.extend_from_slice(&ssnd);
+            let mut out = Vec::new();
+            out.extend_from_slice(b"FORM");
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        for bits in [16u16, 32u16] {
+            let raw_aiff = build_raw_aiff(bits, 256);
+            let aiff_path = dir.join(format!("master_{bits}bit.aiff"));
+            std::fs::write(&aiff_path, &raw_aiff).unwrap();
+            operation(&json!({
+                "action": "tag",
+                "input": aiff_path.to_string_lossy(),
+                "tags": {"title": format!("{bits}-bit Master")}
+            }))
+            .unwrap();
+            let after = std::fs::read(&aiff_path).unwrap();
+            let decoded = audio_codecs::aiff::decode_aiff(&after).unwrap();
+            assert_eq!(
+                decoded.bit_depth, bits as u8,
+                "{bits}-bit AIFF bit depth must NOT mutate or truncate on tag"
+            );
+            assert!(!decoded.float);
+            assert_eq!(
+                tags::parse_aiff_tags(&after).unwrap().title.as_deref(),
+                Some(format!("{bits}-bit Master").as_str())
+            );
+            // Strip tags and verify file returns to byte-for-byte original!
+            operation(&json!({
+                "action": "tag",
+                "input": aiff_path.to_string_lossy(),
+                "write_tags": false
+            }))
+            .unwrap();
+            assert_eq!(
+                std::fs::read(&aiff_path).unwrap(),
+                raw_aiff,
+                "{bits}-bit AIFF stripped of ID3 must match original bytes verbatim"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mp2_tag_source_split_and_id3v24_footer_mp3_succeed() {
+        let _lock = budget_test_lock();
+        let dir = unit_scratch("mp2-and-v24-footer");
+
+        // 1. Valid MP2 file: in-place tag, explicit .mp2 tag, reject .mp3 copy, and source split.
+        let pcm = test_pcm(48_000, 2, 12_000, 440.0);
+        let raw_mp2 = audio_codecs::mpeg_audio::encode_mp2(&pcm, 192).unwrap();
+        let mp2_path = dir.join("broadcast.mp2");
+        std::fs::write(&mp2_path, &raw_mp2).unwrap();
+
+        let in_place = operation(&json!({
+            "action": "tag",
+            "input": mp2_path.to_string_lossy(),
+            "tags": {"title": "DVD Track", "artist": "Broadcast"}
+        }))
+        .expect("in-place MP2 tag must succeed");
+        assert_eq!(in_place["tagged"], json!(true));
+        let tagged_mp2 = std::fs::read(&mp2_path).unwrap();
+        audio_codecs::mpeg_audio::verify_mpeg_audio(&tagged_mp2, 2).unwrap();
+        assert_eq!(
+            strip_id3v2(&tagged_mp2).unwrap(),
+            raw_mp2,
+            "MP2 frames must stay byte-identical"
+        );
+        assert_eq!(
+            tags::parse_id3v2(&tagged_mp2).unwrap().title.as_deref(),
+            Some("DVD Track")
+        );
+
+        let mp2_copy = dir.join("broadcast_copy.mp2");
+        operation(&json!({
+            "action": "tag",
+            "input": mp2_path.to_string_lossy(),
+            "output": mp2_copy.to_string_lossy(),
+            "tags": {"album": "Archive"}
+        }))
+        .expect("explicit .mp2 tag copy must succeed");
+        audio_codecs::mpeg_audio::verify_mpeg_audio(&std::fs::read(&mp2_copy).unwrap(), 2).unwrap();
+
+        let wrong_ext = dir.join("wrong.mp3");
+        operation(&json!({
+            "action": "tag",
+            "input": mp2_path.to_string_lossy(),
+            "output": wrong_ext.to_string_lossy(),
+            "tags": {"title": "Bad"}
+        }))
+        .expect_err("tagging MP2 to .mp3 extension must be refused");
+
+        // Source-format split of MP2 stays MP2.
+        let split_dir = dir.join("mp2-split");
+        let split_res = operation(&json!({
+            "action": "split",
+            "input": mp2_path.to_string_lossy(),
+            "output_dir": split_dir.to_string_lossy(),
+            "output_format": "source"
+        }))
+        .expect("MP2 source split succeeds");
+        assert_eq!(split_res["output_format"], json!("mp2"));
+
+        // 2. Valid MP3 with ID3v2.4 footer flag (0x10) + 10-byte `3DI` footer.
+        let raw_mp3 = audio_codecs::mpeg_audio::encode_mp3(&pcm, 128).unwrap();
+        let base_tag = tags::build_id3v2(&TrackTags {
+            title: Some("Footer Song".to_owned()),
+            ..TrackTags::default()
+        })
+        .unwrap();
+        let mut with_footer = base_tag.clone();
+        with_footer[5] |= 0x10; // set ID3v2.4 footer flag
+        let mut footer = with_footer[0..10].to_vec();
+        footer[0..3].copy_from_slice(b"3DI");
+        with_footer.extend_from_slice(&footer);
+        with_footer.extend_from_slice(&raw_mp3);
+
+        let footer_mp3_path = dir.join("id3v24_footer.mp3");
+        std::fs::write(&footer_mp3_path, &with_footer).unwrap();
+        let analyzed = operation(&json!({
+            "action": "analyze",
+            "input": footer_mp3_path.to_string_lossy()
+        }))
+        .expect("analyze on ID3v2.4-with-footer MP3 succeeds");
+        assert_eq!(analyzed["track_count"], json!(1));
+
+        let retagged = operation(&json!({
+            "action": "tag",
+            "input": footer_mp3_path.to_string_lossy(),
+            "tags": {"artist": "Footer Artist"}
+        }))
+        .expect("tag on ID3v2.4-with-footer MP3 must succeed");
+        assert_eq!(retagged["tagged"], json!(true));
+        let retagged_bytes = std::fs::read(&footer_mp3_path).unwrap();
+        audio_codecs::mpeg_audio::verify_mpeg_audio(&retagged_bytes, 3).unwrap();
+        assert_eq!(strip_id3v2(&retagged_bytes).unwrap(), raw_mp3);
+        let parsed = tags::parse_id3v2(&retagged_bytes).unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("Footer Song"));
+        assert_eq!(parsed.artist.as_deref(), Some("Footer Artist"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r16_budget_enforces_standard_ceiling_batches_and_yolo_lifts_caps() {
+        let _lock = budget_test_lock();
+        let saved = crate::memory_budget::shared_config();
+        struct Restore(crate::memory_budget::BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(saved);
+
+        let dir = unit_scratch("r16-budget");
+        // Build a 3-track WAV (~4.6s @ 44.1 kHz mono = ~405 KB WAV, ~811 KB decoded f32 PCM).
+        let rate = 44_100u32;
+        let mut samples = Vec::new();
+        for (idx, freq) in [220.0f64, 330.0, 440.0].into_iter().enumerate() {
+            for i in 0..rate as usize {
+                let s = (std::f64::consts::TAU * freq * i as f64 / f64::from(rate)).sin() as f32
+                    * 0.5;
+                samples.push(s);
+            }
+            if idx < 2 {
+                samples.extend(std::iter::repeat_n(0.0f32, (0.8 * f64::from(rate)) as usize));
+            }
+        }
+        let mut track = PcmTrack::new(rate, 1, samples);
+        track.bit_depth = 16;
+        let wav_bytes = stream::write_wav(&track).unwrap();
+        let wav_path = dir.join("set.wav");
+        std::fs::write(&wav_path, &wav_bytes).unwrap();
+
+        // 1. Tight ceiling in Standard mode refuses before writing any file.
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(100_000),
+            reserve: None,
+        });
+        let refused_dir = dir.join("refused");
+        let err = operation(&json!({
+            "action": "split",
+            "input": wav_path.to_string_lossy(),
+            "output_dir": refused_dir.to_string_lossy(),
+            "output_format": "wav"
+        }))
+        .expect_err("over-ceiling Standard split must refuse cleanly");
+        assert!(err.contains("memory budget ceiling"), "unexpected error: {err}");
+        assert!(!refused_dir.exists(), "refused split must create no output");
+
+        // 2. Intermediate ceiling in Standard mode fits PCM + 1 track batch at a time (batches > 1).
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(1_450_000),
+            reserve: None,
+        });
+        let std_dir = dir.join("std");
+        let std_res = operation(&json!({
+            "action": "split",
+            "input": wav_path.to_string_lossy(),
+            "output_dir": std_dir.to_string_lossy(),
+            "output_format": "wav"
+        }))
+        .expect("budgeted Standard split succeeds in batches");
+        assert_eq!(std_res["track_count"], json!(3));
+        assert_eq!(std_res["resource_budget"]["mode"], json!("standard"));
+        assert_eq!(
+            std_res["resource_budget"]["software_caps_lifted"],
+            json!(false)
+        );
+        assert!(
+            std_res["resource_budget"]["workers"].as_u64().unwrap() <= 2,
+            "Standard mode caps parallel workers: {}",
+            std_res["resource_budget"]
+        );
+        assert!(
+            std_res["resource_budget"]["batches"].as_u64().unwrap() > 1,
+            "tight Standard ceiling must stream tracks in multiple batches: {}",
+            std_res["resource_budget"]
+        );
+
+        // 3. Performance mode reports performance policy cleanly.
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
+            mode: ResourceMode::Performance,
+            ceiling: crate::memory_budget::Ceiling::Auto,
+            reserve: None,
+        });
+        let perf_status = operation(&json!({"action": "status"})).unwrap();
+        assert_eq!(perf_status["resource_budget"]["mode"], json!("performance"));
+        assert_eq!(
+            perf_status["resource_budget"]["software_caps_lifted"],
+            json!(false)
+        );
+
+        // 4. YOLO mode lifts even the 100 KB configured ceiling and runs in a single wave.
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: crate::memory_budget::Ceiling::Bytes(100_000),
+            reserve: None,
+        });
+        let yolo_dir = dir.join("yolo");
+        let yolo_res = operation(&json!({
+            "action": "split",
+            "input": wav_path.to_string_lossy(),
+            "output_dir": yolo_dir.to_string_lossy(),
+            "output_format": "wav"
+        }))
+        .expect("YOLO split lifts software memory ceiling");
+        assert_eq!(yolo_res["track_count"], json!(3));
+        assert_eq!(yolo_res["resource_budget"]["mode"], json!("yolo"));
+        assert_eq!(yolo_res["resource_budget"]["ceiling_bytes"], Value::Null);
+        assert_eq!(
+            yolo_res["resource_budget"]["software_caps_lifted"],
+            json!(true)
+        );
+        assert_eq!(yolo_res["resource_budget"]["batches"], json!(1));
+        assert_eq!(
+            yolo_res["resource_budget"]["workers"].as_u64().unwrap() as usize,
+            crate::memory_budget::host_cpu_cores().min(3)
+        );
+
+        // 5. Verify on-demand unloading: zero audio_track_splitter entries remain resident.
+        let status_after = crate::memory_budget::shared_status();
+        assert!(
+            status_after
+                .modules
+                .iter()
+                .all(|m| !m.name.starts_with("audio_track_splitter.")),
+            "splitter leases must unload on demand: {:?}",
+            status_after.modules
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

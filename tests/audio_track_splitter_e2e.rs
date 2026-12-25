@@ -1019,8 +1019,8 @@ fn served_rpc_runs_the_operation() {
     let input = live_set.display().to_string();
     let server = Server::start(&data);
 
-    // The operation is in the served catalog with the shape the widget
-    // declares: an action enum, the input path, and open extra fields.
+    // The operation is in the served catalog with a strict closed schema
+    // matching every runtime constraint and OUTPUT_FORMAT_CHOICES alias.
     let tools = server.tools_list()["tools"]
         .as_array()
         .expect("the tool catalog")
@@ -1030,12 +1030,45 @@ fn served_rpc_runs_the_operation() {
         .find(|tool| tool["name"] == json!("audio_track_splitter"))
         .unwrap_or_else(|| panic!("the audio track splitter is served: {}", tools.len()));
     let schema = &tool["inputSchema"];
-    assert_eq!(schema["additionalProperties"], json!(true));
+    assert_eq!(schema["additionalProperties"], json!(false));
     assert_eq!(
         schema["properties"]["action"]["enum"],
         json!(["analyze", "split", "tag", "status"])
     );
-    assert_eq!(schema["properties"]["input"]["type"], json!("string"));
+    assert_eq!(
+        schema["properties"]["input"]["type"],
+        json!(["string", "object"])
+    );
+    assert_eq!(
+        schema["properties"]["output_format"]["enum"],
+        json!(disc_library::audio_track_splitter::OUTPUT_FORMAT_CHOICES)
+    );
+    assert_eq!(
+        schema["properties"]["silence_threshold_db"]["minimum"],
+        json!(-120.0)
+    );
+    assert_eq!(
+        schema["properties"]["silence_threshold_db"]["maximum"],
+        json!(0.0)
+    );
+    assert_eq!(
+        schema["properties"]["min_silence_seconds"]["exclusiveMinimum"],
+        json!(0.0)
+    );
+    assert_eq!(
+        schema["properties"]["min_silence_seconds"]["maximum"],
+        json!(30.0)
+    );
+    assert_eq!(schema["properties"]["padding_ms"]["minimum"], json!(0));
+    assert_eq!(schema["properties"]["padding_ms"]["maximum"], json!(10000));
+    assert_eq!(
+        schema["properties"]["manual_splits"]["items"]["oneOf"][0],
+        json!({"type": "number", "minimum": 0.0, "maximum": 86400.0})
+    );
+    assert_eq!(
+        schema["properties"]["manual_splits"]["items"]["oneOf"][1]["additionalProperties"],
+        json!(false)
+    );
     assert_eq!(schema["properties"]["tags"]["type"], json!("object"));
     assert_eq!(schema["properties"]["tags"]["additionalProperties"], json!(false));
     assert_eq!(
@@ -1062,6 +1095,37 @@ fn served_rpc_runs_the_operation() {
         assert!(
             schema["properties"].get(flat).is_none(),
             "tag fields are nested under tags, not exposed flat: {flat}"
+        );
+    }
+
+    // Direct JSON-RPC method invocation works alongside tools/call.
+    let direct_rpc = server.rpc(
+        "audio_track_splitter",
+        json!({ "action": "analyze", "input": input }),
+    );
+    assert_eq!(direct_rpc["track_count"], json!(3));
+
+    // Bare numeric manual_splits work over strict MCP tools/call.
+    let manual_mcp = server.call(
+        "audio_track_splitter",
+        json!({ "action": "analyze", "input": input, "manual_splits": [1.3] }),
+    );
+    assert_eq!(manual_mcp["isError"], json!(false), "{manual_mcp}");
+    assert_eq!(manual_mcp["structuredContent"]["track_count"], json!(3));
+
+    // Out-of-bounds schema arguments are refused by strict MCP validation.
+    for bad_args in [
+        json!({ "action": "analyze", "input": input, "silence_threshold_db": -150.0 }),
+        json!({ "action": "analyze", "input": input, "min_silence_seconds": 0.0 }),
+        json!({ "action": "analyze", "input": input, "padding_ms": 20000 }),
+        json!({ "action": "split", "input": input, "output_format": "mkv" }),
+        json!({ "input": { "action": "status" }, "action": "status" }),
+    ] {
+        let bad = server.call("audio_track_splitter", bad_args.clone());
+        assert_eq!(
+            bad["isError"],
+            json!(true),
+            "strict MCP schema must reject {bad_args}: {bad}"
         );
     }
 
@@ -1129,10 +1193,14 @@ fn served_rpc_runs_the_operation() {
         json!({ "action": "analyze", "input": input, "bogus": 1 }),
     );
     assert_eq!(refused["isError"], json!(true));
-    assert!(refused["content"][0]["text"]
+    let refused_text = refused["content"][0]["text"]
         .as_str()
-        .expect("the error text")
-        .contains(r#"Unknown audio_track_splitter field "bogus""#));
+        .expect("the error text");
+    assert!(
+        refused_text.contains("Unknown audio_track_splitter field")
+            && refused_text.contains("bogus"),
+        "expected unknown field error naming bogus, got: {refused_text}"
+    );
 
     // A saved setting written over RPC changes the live operation defaults.
     let saved = server.call(
@@ -1930,4 +1998,215 @@ fn dotted_settings_reject_invalid_values_and_preserve_studio_json_across_cli_and
         mcp_updated["structuredContent"]["defaults"]["name_template"],
         json!("{index:02} - {artist} - {title}")
     );
+}
+
+#[test]
+fn remediation_p0_p1_p2_cli_and_live_mcp_e2e() {
+    let scratch = Scratch::new("remediation-p0-p1-p2");
+    let root = scratch.path();
+    let data = scratch.data();
+    let live_set = live_set_wav(root);
+
+    // 1. P1-1 & P2-3: 4-bit WAV, 1-frame WAV + manual_splits, ID3v2.3 short ext header,
+    //    and A-law WAV must NEVER panic on CLI (exit != 101) OR drop live MCP connections.
+    let make_wav = |code: u16, bits: u16, data_bytes: &[u8]| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + data_bytes.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&code.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&44_100u32.to_le_bytes());
+        out.extend_from_slice(&44_100u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(data_bytes);
+        out
+    };
+    let wav_4bit = root.join("four_bit.wav");
+    fs::write(&wav_4bit, make_wav(1, 4, &[0u8; 16])).unwrap();
+    let wav_alaw = root.join("alaw.wav");
+    fs::write(&wav_alaw, make_wav(6, 8, &[0x55u8; 64])).unwrap();
+    let wav_1frame = root.join("one_frame.wav");
+    write_wav(&wav_1frame, &[1000i16]);
+
+    // CLI checks: exit code 1 (clean error, never 101 panic) for 4-bit and A-law.
+    for bad in [&wav_4bit, &wav_alaw] {
+        let out = run_cli(
+            &data,
+            &[
+                "--audio-track-splitter",
+                &format!(r#"{{"action":"analyze","input":"{}"}}"#, bad.display()),
+            ],
+            &[],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{} must fail cleanly with exit 1, not panic: {}",
+            bad.display(),
+            combined(&out)
+        );
+    }
+
+    // 1-frame WAV with manual_splits succeeds cleanly on CLI.
+    let one_frame_cli = split_request(
+        &data,
+        &[&format!(
+            r#"{{"action":"analyze","input":"{}","manual_splits":[0.5]}}"#,
+            wav_1frame.display()
+        )],
+        &[],
+    );
+    assert_eq!(one_frame_cli["track_count"], json!(1));
+
+    // Live MCP --serve survives malformed 4-bit WAV + A-law WAV without dropping connections.
+    let server = Server::start(&data);
+    for bad in [&wav_4bit, &wav_alaw] {
+        let resp = server.call(
+            "audio_track_splitter",
+            json!({"action": "analyze", "input": bad.display().to_string()}),
+        );
+        assert_eq!(resp["isError"], json!(true), "MCP must return clean error: {resp}");
+    }
+    let mcp_one_frame = server.call(
+        "audio_track_splitter",
+        json!({
+            "action": "analyze",
+            "input": wav_1frame.display().to_string(),
+            "manual_splits": [0.5]
+        }),
+    );
+    assert_eq!(mcp_one_frame["isError"], json!(false), "{mcp_one_frame}");
+    assert_eq!(mcp_one_frame["structuredContent"]["track_count"], json!(1));
+    let healthy_after = server.call(
+        "audio_track_splitter",
+        json!({"action": "analyze", "input": live_set.display().to_string()}),
+    );
+    assert_eq!(healthy_after["isError"], json!(false));
+    assert_eq!(healthy_after["structuredContent"]["track_count"], json!(3));
+
+    // 2. P1-3 & P2-1 & P2-2: Lossless M4A/Opus/AIFF tagging, MP2 tagging, and ID3v2.4-footer MP3.
+    let m4a_dir = root.join("e2e-m4a");
+    let m4a_split = split_request(
+        &data,
+        &[&format!(
+            r#"{{"action":"split","input":"{}","output_dir":"{}","output_format":"m4a"}}"#,
+            live_set.display(),
+            m4a_dir.display()
+        )],
+        &[],
+    );
+    let m4a_track = Path::new(m4a_split["files"][0]["path"].as_str().unwrap());
+    let find_mdat = |bytes: &[u8]| -> Vec<u8> {
+        let mut p = 0usize;
+        while p + 8 <= bytes.len() {
+            let sz = u32::from_be_bytes(bytes[p..p + 4].try_into().unwrap()) as usize;
+            if &bytes[p + 4..p + 8] == b"mdat" {
+                return bytes[p + 8..p + sz].to_vec();
+            }
+            p += sz;
+        }
+        panic!("missing mdat");
+    };
+    let mdat_before = find_mdat(&fs::read(m4a_track).unwrap());
+    let m4a_tag_res = split_request(
+        &data,
+        &[&format!(
+            r#"{{"action":"tag","input":"{}","tags":{{"title":"Exact Mdat"}}}}"#,
+            m4a_track.display()
+        )],
+        &[],
+    );
+    assert_eq!(m4a_tag_res["tagged"], json!(true));
+    assert_eq!(
+        find_mdat(&fs::read(m4a_track).unwrap()),
+        mdat_before,
+        "M4A mdat must be byte-identical after CLI tag"
+    );
+
+    // MP2 generated by split must tag cleanly both in-place and to explicit .mp2 copy.
+    let mp2_dir = root.join("e2e-mp2");
+    let mp2_split = split_request(
+        &data,
+        &[&format!(
+            r#"{{"action":"split","input":"{}","output_dir":"{}","output_format":"mp2"}}"#,
+            live_set.display(),
+            mp2_dir.display()
+        )],
+        &[],
+    );
+    let mp2_track = Path::new(mp2_split["files"][0]["path"].as_str().unwrap());
+    let mp2_tag = split_request(
+        &data,
+        &[&format!(
+            r#"{{"action":"tag","input":"{}","tags":{{"title":"Layer Two Track"}}}}"#,
+            mp2_track.display()
+        )],
+        &[],
+    );
+    assert_eq!(mp2_tag["tagged"], json!(true));
+    let mp2_copy = root.join("copy.mp2");
+    let mp2_copy_res = split_request(
+        &data,
+        &[&format!(
+            r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"artist":"MPEG2"}}}}"#,
+            mp2_track.display(),
+            mp2_copy.display()
+        )],
+        &[],
+    );
+    assert_eq!(mp2_copy_res["tagged"], json!(true));
+    disc_library::audio_track_splitter::audio_codecs::mpeg_audio::verify_mpeg_audio(
+        &fs::read(&mp2_copy).unwrap(),
+        2,
+    )
+    .expect("retagged MP2 verifies as Layer 2");
+
+    // 3. P1-4: R16 Standard ceiling refusal vs --yolo lifting caps on CLI.
+    settings_set(&data, "memory_budget.mode=standard");
+    settings_set(&data, "memory_budget.ceiling_bytes=65536");
+    let tiny_std_dir = root.join("r16-std-refused");
+    let refused = cli_fails(
+        &data,
+        &[
+            "--audio-track-splitter",
+            &format!(
+                r#"{{"action":"split","input":"{}","output_dir":"{}","output_format":"wav"}}"#,
+                live_set.display(),
+                tiny_std_dir.display()
+            ),
+        ],
+        &[],
+    );
+    assert!(
+        refused.contains("memory budget ceiling"),
+        "Standard ceiling must refuse cleanly: {refused}"
+    );
+    assert!(!tiny_std_dir.exists(), "refused split leaves no files");
+
+    let yolo_dir = root.join("r16-yolo-ok");
+    let yolo_split = cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--audio-track-splitter",
+            &format!(
+                r#"{{"action":"split","input":"{}","output_dir":"{}","output_format":"wav"}}"#,
+                live_set.display(),
+                yolo_dir.display()
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(yolo_split["track_count"], json!(3));
+    assert_eq!(yolo_split["resource_budget"]["mode"], json!("yolo"));
+    assert_eq!(
+        yolo_split["resource_budget"]["software_caps_lifted"],
+        json!(true)
+    );
+    assert_eq!(yolo_split["resource_budget"]["batches"], json!(1));
 }

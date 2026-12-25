@@ -211,6 +211,301 @@ pub(crate) fn demux_ogg(bytes: &[u8]) -> Result<Vec<OggStream>, String> {
     Ok(out)
 }
 
+/// One parsed RFC 3533 OggS page span in a source buffer.
+struct OggPageSpan {
+    start: usize,
+    end: usize,
+    header_type: u8,
+    granule: u64,
+    serial: u32,
+    sequence: u32,
+    lacing_start: usize,
+    payload_start: usize,
+}
+
+/// Parse and CRC-verify every OggS page in `bytes`.
+fn parse_ogg_pages_strict(bytes: &[u8]) -> Result<Vec<OggPageSpan>, String> {
+    if bytes.len() < 27 || &bytes[..4] != b"OggS" {
+        return Err("File is not an Ogg container".into());
+    }
+    let mut pages = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if pos + 27 > bytes.len() || &bytes[pos..pos + 4] != b"OggS" {
+            return Err(format!("Invalid OggS page header at byte {pos}"));
+        }
+        if bytes[pos + 4] != 0 {
+            return Err("Unsupported Ogg page version".into());
+        }
+        let header_type = bytes[pos + 5];
+        let granule = u64::from_le_bytes(bytes[pos + 6..pos + 14].try_into().unwrap());
+        let serial = u32::from_le_bytes(bytes[pos + 14..pos + 18].try_into().unwrap());
+        let sequence = u32::from_le_bytes(bytes[pos + 18..pos + 22].try_into().unwrap());
+        let expected_crc = u32::from_le_bytes(bytes[pos + 22..pos + 26].try_into().unwrap());
+        let page_segments = usize::from(bytes[pos + 26]);
+        let lacing_start = pos + 27;
+        let payload_start = lacing_start + page_segments;
+        if payload_start > bytes.len() {
+            return Err("Ogg segment table is truncated".into());
+        }
+        let lacing = &bytes[lacing_start..payload_start];
+        let payload_len: usize = lacing.iter().map(|&v| usize::from(v)).sum();
+        let page_end = payload_start
+            .checked_add(payload_len)
+            .ok_or("Ogg page payload overflow")?;
+        if page_end > bytes.len() {
+            return Err("Ogg page payload is truncated".into());
+        }
+        let mut page_copy = bytes[pos..page_end].to_vec();
+        page_copy[22..26].copy_from_slice(&[0, 0, 0, 0]);
+        if ogg_crc32(&page_copy) != expected_crc {
+            return Err(format!("Ogg page CRC-32 mismatch at byte {pos}"));
+        }
+        pages.push(OggPageSpan {
+            start: pos,
+            end: page_end,
+            header_type,
+            granule,
+            serial,
+            sequence,
+            lacing_start,
+            payload_start,
+        });
+        pos = page_end;
+    }
+    if pages.is_empty() {
+        return Err("Ogg container has no pages".into());
+    }
+    Ok(pages)
+}
+
+/// Losslessly replace the comment header packet of an Ogg Vorbis (`\x03vorbis`)
+/// or Ogg Opus (`OpusTags`) container without decoding or re-encoding audio.
+///
+/// Every audio page preserves its compressed packets, lacing table, granule
+/// positions, and flags untouched, updating only `page_sequence_number` and
+/// RFC 3533 CRC-32 when the comment header changes page count. Writes an empty
+/// vendor string (zero provenance).
+pub fn patch_ogg_comments(
+    bytes: &[u8],
+    comments: &[(String, String)],
+) -> Result<Vec<u8>, String> {
+    let pages = parse_ogg_pages_strict(bytes)?;
+    let target_serial = pages[0].serial;
+
+    // Collect indices of pages belonging to the primary logical stream and
+    // walk packets until the header packets (2 for Opus, 3 for Vorbis) finish.
+    let target_pages: Vec<usize> = pages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, p)| (p.serial == target_serial).then_some(idx))
+        .collect();
+    if target_pages.len() < 2 {
+        return Err("Ogg stream is missing comment header pages".into());
+    }
+
+    let mut cur_pkt = Vec::new();
+    let mut packets: Vec<Vec<u8>> = Vec::new();
+    let mut is_opus: Option<bool> = None;
+    let mut bos_end_pos = 0usize;
+    let mut header_end_pos: Option<usize> = None;
+    let mut extra_packets_on_last_hdr_page: Vec<Vec<u8>> = Vec::new();
+    let mut last_hdr_granule = 0u64;
+    let mut last_hdr_eos = false;
+
+    for (tp_idx, &page_idx) in target_pages.iter().enumerate() {
+        let page = &pages[page_idx];
+        let lacing = &bytes[page.lacing_start..page.payload_start];
+        if (page.header_type & 0x01) == 0 && !cur_pkt.is_empty() {
+            packets.push(std::mem::take(&mut cur_pkt));
+        }
+        let mut p = page.payload_start;
+        let needed_headers = match is_opus {
+            Some(true) => 2usize,  // OpusHead + OpusTags
+            Some(false) => 3usize, // \x01vorbis + \x03vorbis + \x05vorbis
+            None => 1usize,
+        };
+        let mut completed_in_page = false;
+        for &seg in lacing {
+            let len = usize::from(seg);
+            cur_pkt.extend_from_slice(&bytes[p..p + len]);
+            p += len;
+            if seg < 255 {
+                let finished = std::mem::take(&mut cur_pkt);
+                if is_opus.is_none() {
+                    if finished.len() >= 19 && &finished[..8] == b"OpusHead" {
+                        is_opus = Some(true);
+                        bos_end_pos = tp_idx;
+                    } else if finished.len() >= 7
+                        && finished[0] == 1
+                        && &finished[1..7] == b"vorbis"
+                    {
+                        is_opus = Some(false);
+                        bos_end_pos = tp_idx;
+                    } else {
+                        return Err("Unsupported Ogg codec for lossless comment patching".into());
+                    }
+                    packets.push(finished);
+                } else if header_end_pos.is_some() || packets.len() >= needed_headers {
+                    extra_packets_on_last_hdr_page.push(finished);
+                } else {
+                    packets.push(finished);
+                    let target_count = if is_opus == Some(true) { 2 } else { 3 };
+                    if packets.len() == target_count {
+                        completed_in_page = true;
+                    }
+                }
+            }
+        }
+        if completed_in_page {
+            if !cur_pkt.is_empty() {
+                return Err("Ogg header page ends with an incomplete audio packet".into());
+            }
+            header_end_pos = Some(tp_idx);
+            last_hdr_granule = page.granule;
+            last_hdr_eos = (page.header_type & 0x04) != 0;
+            break;
+        }
+    }
+
+    let opus_mode = is_opus.ok_or("Ogg stream carries no identification header")?;
+    let header_end_pos = header_end_pos.ok_or("Ogg stream is missing complete header packets")?;
+    let header_start_pos = bos_end_pos + 1;
+    if header_start_pos > header_end_pos {
+        return Err("Ogg identification and comment headers share the BOS page".into());
+    }
+
+    let mut clean_comments: Vec<String> = Vec::with_capacity(comments.len());
+    for (key, value) in comments {
+        if key.trim().is_empty() || value.trim().is_empty() {
+            continue;
+        }
+        clean_comments.push(format!("{}={}", key.to_ascii_uppercase(), value));
+    }
+
+    let new_comment_pkt = if opus_mode {
+        if !packets[1].starts_with(b"OpusTags") {
+            return Err("Ogg Opus stream is missing OpusTags header".into());
+        }
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(b"OpusTags");
+        pkt.extend_from_slice(&0u32.to_le_bytes()); // empty vendor string (zero provenance)
+        pkt.extend_from_slice(&(clean_comments.len() as u32).to_le_bytes());
+        for c in &clean_comments {
+            pkt.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            pkt.extend_from_slice(c.as_bytes());
+        }
+        pkt
+    } else {
+        if packets[1].len() < 7 || packets[1][0] != 3 || &packets[1][1..7] != b"vorbis" {
+            return Err("Ogg Vorbis stream is missing comment header".into());
+        }
+        if packets[2].len() < 7 || packets[2][0] != 5 || &packets[2][1..7] != b"vorbis" {
+            return Err("Ogg Vorbis stream is missing setup header".into());
+        }
+        let mut pkt = Vec::new();
+        pkt.push(3);
+        pkt.extend_from_slice(b"vorbis");
+        pkt.extend_from_slice(&0u32.to_le_bytes()); // empty vendor string (zero provenance)
+        pkt.extend_from_slice(&(clean_comments.len() as u32).to_le_bytes());
+        for c in &clean_comments {
+            pkt.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            pkt.extend_from_slice(c.as_bytes());
+        }
+        pkt.push(1); // Vorbis comment framing bit
+        pkt
+    };
+
+    // Re-emit replacement header pages for target_serial starting right after BOS.
+    let mut seq = pages[target_pages[bos_end_pos]].sequence.wrapping_add(1);
+    let mut replacement_hdr_pages = Vec::new();
+    let has_later_target_pages = header_end_pos + 1 < target_pages.len();
+    if !has_later_target_pages && extra_packets_on_last_hdr_page.is_empty() {
+        return Err("Ogg file carries no audio packets".into());
+    }
+    if opus_mode {
+        let eos = last_hdr_eos && extra_packets_on_last_hdr_page.is_empty() && !has_later_target_pages;
+        write_packet_pages(
+            &mut replacement_hdr_pages,
+            target_serial,
+            &mut seq,
+            &new_comment_pkt,
+            0,
+            false,
+            eos,
+        );
+    } else {
+        write_packet_pages(
+            &mut replacement_hdr_pages,
+            target_serial,
+            &mut seq,
+            &new_comment_pkt,
+            0,
+            false,
+            false,
+        );
+        let eos = last_hdr_eos && extra_packets_on_last_hdr_page.is_empty() && !has_later_target_pages;
+        write_packet_pages(
+            &mut replacement_hdr_pages,
+            target_serial,
+            &mut seq,
+            &packets[2],
+            0,
+            false,
+            eos,
+        );
+    }
+    let extra_count = extra_packets_on_last_hdr_page.len();
+    for (idx, pkt) in extra_packets_on_last_hdr_page.iter().enumerate() {
+        let is_last = idx + 1 == extra_count;
+        write_packet_pages(
+            &mut replacement_hdr_pages,
+            target_serial,
+            &mut seq,
+            pkt,
+            if is_last { last_hdr_granule } else { u64::MAX },
+            false,
+            is_last && last_hdr_eos && !has_later_target_pages,
+        );
+    }
+
+    let first_replaced_page_idx = target_pages[header_start_pos];
+    let last_replaced_page_idx = target_pages[header_end_pos];
+
+    let mut out = Vec::with_capacity(bytes.len() + replacement_hdr_pages.len());
+    for (page_idx, page) in pages.iter().enumerate() {
+        if page.serial != target_serial {
+            out.extend_from_slice(&bytes[page.start..page.end]);
+            continue;
+        }
+        if page_idx < first_replaced_page_idx {
+            out.extend_from_slice(&bytes[page.start..page.end]);
+        } else if page_idx == first_replaced_page_idx {
+            out.extend_from_slice(&replacement_hdr_pages);
+        } else if page_idx <= last_replaced_page_idx {
+            // Replaced header page(s): skipped.
+        } else {
+            // Audio data page: keep compressed payload, lacing, granule, and
+            // flags verbatim; only adjust page_sequence_number + CRC if needed.
+            if page.sequence == seq {
+                out.extend_from_slice(&bytes[page.start..page.end]);
+            } else {
+                let mut reseq = bytes[page.start..page.end].to_vec();
+                reseq[18..22].copy_from_slice(&seq.to_le_bytes());
+                reseq[22..26].copy_from_slice(&[0, 0, 0, 0]);
+                let crc = ogg_crc32(&reseq);
+                reseq[22..26].copy_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&reseq);
+            }
+            seq = seq.wrapping_add(1);
+        }
+    }
+
+    // Structurally verify every page magic and CRC-32 of the patched container.
+    let _ = parse_ogg_pages_strict(&out)?;
+    Ok(out)
+}
+
 /// Build an Ogg container carrying one or more logical bitstreams.
 /// Each logical bitstream is `(headers, data_packets_with_granule)`.
 /// All BOS pages are written first, followed by secondary header pages, then

@@ -6663,6 +6663,127 @@ mod operation_tests {
     }
 
     #[test]
+    fn audio_track_splitter_gui_explicit_inputs_override_saved_defaults() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ats-gui-explicit-precedence");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // Persist conflicting saved defaults (both whole-JSON and dotted keys).
+        app.action("cfg:set:audio_track_splitter.detect_fades:false")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.output_format:flac")
+            .unwrap();
+
+        // Synthesize a faded-pair WAV (2 tracks with detect_fades=true, 1 with false).
+        let rate = 44_100.0f64;
+        let mut samples = Vec::new();
+        for i in 0..44_100usize {
+            let v = (std::f64::consts::TAU * 440.0 * (i as f64 / rate)).sin() * 0.6;
+            samples.push(v as f32);
+        }
+        let ramp = (0.2 * rate).round() as usize;
+        let floor = (0.1 * rate).round() as usize;
+        for i in 0..ramp {
+            let amp = 0.6 - (0.6 - 0.025) * (i as f64 / (ramp - 1) as f64);
+            let t = samples.len() as f64 / rate;
+            samples.push(((std::f64::consts::TAU * 440.0 * t).sin() * amp) as f32);
+        }
+        for i in 0..floor {
+            let amp = 0.025 - 0.005 * (i as f64 / (floor - 1) as f64);
+            let t = samples.len() as f64 / rate;
+            samples.push(((std::f64::consts::TAU * 440.0 * t).sin() * amp) as f32);
+        }
+        for i in 0..ramp {
+            let amp = 0.025 + (0.6 - 0.025) * (i as f64 / (ramp - 1) as f64);
+            let t = samples.len() as f64 / rate;
+            samples.push(((std::f64::consts::TAU * 440.0 * t).sin() * amp) as f32);
+        }
+        for _ in 0..44_100usize {
+            let t = samples.len() as f64 / rate;
+            samples.push(((std::f64::consts::TAU * 440.0 * t).sin() * 0.6) as f32);
+        }
+        let mut pcm = crate::audio_track_splitter::audio_codecs::PcmTrack::new(44_100, 1, samples);
+        pcm.bit_depth = 16;
+        let wav_path = data.path.join("faded_gui.wav");
+        fs::write(
+            &wav_path,
+            crate::audio_track_splitter::stream::write_wav(&pcm).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Analyze with explicit GUI detect_fades=true must beat persisted detect_fades=false.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_track_splitter").unwrap();
+        app.action("op:action:analyze").unwrap();
+        app.operation
+            .fields
+            .insert("input".into(), wav_path.display().to_string());
+        app.operation
+            .fields
+            .insert("detect_fades".into(), "true".into());
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI analyze response");
+        assert_eq!(resp["action"], serde_json::json!("analyze"));
+        assert_eq!(
+            resp["track_count"],
+            serde_json::json!(2),
+            "explicit GUI detect_fades=true must override saved detect_fades=false: {resp}"
+        );
+
+        // 2. Split with explicit GUI output_format=ogg must beat persisted output_format=flac.
+        let ogg_dir = data.path.join("gui-explicit-ogg");
+        app.action("op:action:split").unwrap();
+        app.operation
+            .fields
+            .insert("input".into(), wav_path.display().to_string());
+        app.operation
+            .fields
+            .insert("output_dir".into(), ogg_dir.display().to_string());
+        app.operation
+            .fields
+            .insert("output_format".into(), "ogg".into());
+        app.operation
+            .fields
+            .insert("detect_fades".into(), "true".into());
+        execute(&mut app, &mut canvas);
+        let split_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI split response");
+        assert_eq!(split_resp["action"], serde_json::json!("split"));
+        assert_eq!(
+            split_resp["output_format"],
+            serde_json::json!("ogg"),
+            "explicit GUI output_format=ogg must override saved output_format=flac: {split_resp}"
+        );
+        assert_eq!(split_resp["track_count"], serde_json::json!(2));
+
+        // 3. Leaving output_format unset in GUI still inherits saved output_format=flac.
+        let flac_dir = data.path.join("gui-saved-flac");
+        app.operation.fields.remove("output_format");
+        app.operation
+            .fields
+            .insert("output_dir".into(), flac_dir.display().to_string());
+        execute(&mut app, &mut canvas);
+        let default_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI default split response");
+        assert_eq!(
+            default_resp["output_format"],
+            serde_json::json!("flac"),
+            "omitted GUI output_format should inherit saved default: {default_resp}"
+        );
+    }
+
+    #[test]
     fn layout_scaling_operations_tab_formats_human_readable_lines_without_raw_json() {
         let _lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("layout-scaling-op-format");
