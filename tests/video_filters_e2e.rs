@@ -922,6 +922,22 @@ fn the_served_schema_is_strict_and_complete() {
         assert_eq!(entry["type"], json!(kind), "the served type of {field}");
     }
     assert_eq!(
+        properties["mask_mode"]["enum"],
+        json!(["mask", "blend"])
+    );
+    assert_eq!(
+        properties["blend"]["enum"],
+        json!(["normal", "multiply", "screen", "overlay", "darken", "lighten", "add", "difference"])
+    );
+    let item_props = properties["effects"]["items"]["properties"]
+        .as_object()
+        .unwrap();
+    assert_eq!(item_props["mask_mode"]["enum"], json!(["mask", "blend"]));
+    assert_eq!(
+        item_props["blend"]["enum"],
+        json!(["normal", "multiply", "screen", "overlay", "darken", "lighten", "add", "difference"])
+    );
+    assert_eq!(
         properties.len(),
         expected.len() + 8,
         "the schema carries exactly the control fields and the effect parameters"
@@ -948,7 +964,7 @@ fn the_served_rpc_refuses_what_the_cli_refuses() {
         "video_filters",
         json!({"source": missing, "output": "a.mp4", "effect": "sharpen", "bogus": 1}),
     );
-    refuse(&result, "Invalid bogus");
+    refuse(&result, "Unknown video_filters field 'bogus'");
 
     // The engine's own strict validation, reached through the input wrapper.
     let result = server.call_arguments(
@@ -1563,15 +1579,83 @@ fn settings_persistence_validation_and_scoped_failure_isolation() {
         .to_string(),
     ]);
     assert_eq!(explicit_ans["frames"], 20);
+    let inherited_bytes = fs::read(&inherited).unwrap();
+    let explicit_bytes = fs::read(&explicit_single).unwrap();
     assert_ne!(
-        fs::read(&inherited).unwrap(),
-        fs::read(&explicit_single).unwrap(),
+        inherited_bytes,
+        explicit_bytes,
         "explicit single effect must override persisted effects chain"
     );
 
-    // Scoped-failure isolation on live --serve RPC: failures must stay local
-    // and never impair subsequent valid video_filters or unrelated tools.
+    // Omitting `"effect"` while supplying sharpen parameters (e.g. `amount`) must also drop
+    // the persisted `effects` chain and match explicit sharpen byte-for-byte.
+    let implicit_sharpen = work.path("implicit-sharpen.mp4");
+    let implicit_ans = work.run_cli_json(&[
+        "--video-filters",
+        &json!({
+            "source": source.to_string_lossy(),
+            "output": implicit_sharpen.to_string_lossy(),
+            "amount": 0.4
+        })
+        .to_string(),
+    ]);
+    assert_eq!(implicit_ans["frames"], 20);
+    assert_eq!(
+        fs::read(&implicit_sharpen).unwrap(),
+        explicit_bytes,
+        "explicit sharpen parameter without `effect` must drop persisted `effects` chain"
+    );
+
+    // Explicit `enabled: false` without `effect` must also drop persisted `effects` chain.
+    let disabled_no_effect = work.path("disabled-no-effect.mp4");
+    work.run_cli_json(&[
+        "--video-filters",
+        &json!({
+            "source": source.to_string_lossy(),
+            "output": disabled_no_effect.to_string_lossy(),
+            "enabled": false
+        })
+        .to_string(),
+    ]);
+    let disabled_explicit = work.path("disabled-explicit.mp4");
+    work.run_cli_json(&[
+        "--video-filters",
+        &json!({
+            "source": source.to_string_lossy(),
+            "output": disabled_explicit.to_string_lossy(),
+            "effect": "sharpen",
+            "enabled": false
+        })
+        .to_string(),
+    ]);
+    assert_eq!(
+        fs::read(&disabled_no_effect).unwrap(),
+        fs::read(&disabled_explicit).unwrap(),
+        "explicit `enabled: false` without `effect` must bypass instead of running persisted `effects`"
+    );
+
+    // Scoped-failure isolation and implicit-sharpen override on live --serve RPC:
+    // failures must stay local and never impair subsequent valid video_filters or unrelated tools.
     let server = RpcServer::start(&work);
+    let rpc_implicit = work.path("rpc-implicit-sharpen.mp4");
+    let rpc_implicit_ans = server.call_arguments(
+        "video_filters",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": rpc_implicit.to_string_lossy(),
+            "amount": 0.4
+        }),
+    );
+    assert_eq!(
+        rpc_implicit_ans["isError"], false,
+        "MCP implicit sharpen override must succeed: {rpc_implicit_ans}"
+    );
+    assert_eq!(
+        fs::read(&rpc_implicit).unwrap(),
+        explicit_bytes,
+        "MCP implicit sharpen without `effect` must drop persisted `effects` chain"
+    );
+
     let bad_rpc = server.call_arguments(
         "video_filters",
         json!({"source": work.path("does-not-exist.mp4").to_string_lossy(), "output": work.path("never.mp4").to_string_lossy(), "effect": "sharpen"}),
@@ -1592,6 +1676,27 @@ fn settings_persistence_validation_and_scoped_failure_isolation() {
     assert_eq!(ok_rpc["isError"], false, "valid RPC after scoped failure must succeed: {ok_rpc}");
     assert_eq!(ok_rpc["structuredContent"]["container"], "mkv");
     assert_eq!(ok_rpc["structuredContent"]["audio_preserved"], true);
+
+    // Explicit sharpen parameter without `effect` must also override a persisted non-sharpen single effect.
+    work.run_cli(&[
+        "--settings-set",
+        r#"video_filters={"effect":"color_correction","brightness":0.2}"#,
+    ]);
+    let over_cc = work.path("implicit-over-cc.mp4");
+    work.run_cli_json(&[
+        "--video-filters",
+        &json!({
+            "source": source.to_string_lossy(),
+            "output": over_cc.to_string_lossy(),
+            "amount": 0.4
+        })
+        .to_string(),
+    ]);
+    assert_eq!(
+        fs::read(&over_cc).unwrap(),
+        explicit_bytes,
+        "explicit sharpen param without `effect` must override persisted color_correction"
+    );
 
     let unrelated = server.call_arguments("memory_budget", json!({"action": "status"}));
     assert_eq!(unrelated["isError"], false, "unrelated tool must remain healthy: {unrelated}");

@@ -111,7 +111,8 @@ struct AudioState {
     /// The silence the track holds before its first sample, in samples of one
     /// channel. A track that starts later than the picture holds this much
     /// silence so the two stay together.
-    lead: u32,
+    /// Offset in milliseconds to hold this audio track back via ISO BMFF `edts`/`elst`.
+    lead_ms: u64,
 }
 
 /// Preserve the rational picture rate while making an edit-list start
@@ -313,7 +314,7 @@ impl Mp4Writer {
             samples_per_channel: 0,
             header: Vec::new(),
             len_rel: 0,
-            lead: 0,
+            lead_ms: 0,
         });
         index
     }
@@ -321,12 +322,12 @@ impl Mp4Writer {
     /// Hold the track back by the given number of milliseconds.
     ///
     /// A disc can start with pictures that have no sound, so the sound track
-    /// starts later than the picture. The track is held back by that much so
-    /// the sound stays with the picture it belongs to.
+    /// starts later than the picture. An ISO/IEC 14496-12 `edts`/`elst` empty
+    /// edit holds the track back cleanly while keeping every sample's `stts`
+    /// duration intact.
     pub fn set_audio_lead_ms(&mut self, track: usize, milliseconds: u64) {
         if let Some(state) = self.audio.get_mut(track) {
-            let rate = u64::from(state.spec.sample_rate.max(1));
-            state.lead = ((milliseconds.saturating_mul(rate)) / 1000) as u32;
+            state.lead_ms = milliseconds;
         }
     }
 
@@ -956,9 +957,21 @@ impl Mp4Writer {
         let sample_count = state.sizes.len() as u32;
         let spf = state.samples_per_channel.max(1);
         let media_dur = if state.durations.is_empty() {
-            state.lead.saturating_add(sample_count.saturating_mul(spf))
+            sample_count.saturating_mul(spf)
         } else {
             state.durations.iter().copied().fold(0u32, u32::saturating_add)
+        };
+        let play_ticks = u64::from(media_dur).saturating_sub(state.media_start);
+        let audio_play_ms = ((u128::from(play_ticks) * 1000 + u128::from(sr) / 2)
+            / u128::from(sr))
+        .max(1) as u64;
+        let track_dur_ms = if state.lead_ms > 0 {
+            state
+                .lead_ms
+                .saturating_add(audio_play_ms)
+                .min(u64::from(movie_dur_ms.max(1))) as u32
+        } else {
+            movie_dur_ms
         };
 
         let tkhd_flags = if is_default { 0x000003 } else { 0x000002 };
@@ -967,7 +980,7 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
         tkhd_body.extend_from_slice(&track_id.to_be_bytes());
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
-        tkhd_body.extend_from_slice(&movie_dur_ms.to_be_bytes());
+        tkhd_body.extend_from_slice(&track_dur_ms.to_be_bytes());
         tkhd_body.extend_from_slice(&[0u8; 8]);
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&1u16.to_be_bytes());
@@ -1029,14 +1042,6 @@ impl Mp4Writer {
                 stts_body.extend_from_slice(&run[0].to_be_bytes());
             }
             stts_body[..4].copy_from_slice(&runs.to_be_bytes());
-        } else if state.lead > 0 {
-            // The track starts later than the picture, so its first sample
-            // is held back by the lead and the rest follow at their own rate.
-            stts_body.extend_from_slice(&2u32.to_be_bytes());
-            stts_body.extend_from_slice(&1u32.to_be_bytes());
-            stts_body.extend_from_slice(&state.lead.to_be_bytes());
-            stts_body.extend_from_slice(&sample_count.saturating_sub(1).to_be_bytes());
-            stts_body.extend_from_slice(&spf.to_be_bytes());
         } else {
             stts_body.extend_from_slice(&1u32.to_be_bytes());
             stts_body.extend_from_slice(&sample_count.to_be_bytes());
@@ -1070,7 +1075,19 @@ impl Mp4Writer {
 
         let mut trak_body = Vec::new();
         trak_body.extend_from_slice(&tkhd);
-        if state.media_start > 0 {
+        if state.lead_ms > 0 {
+            // ISO/IEC 14496-12 empty edit followed by normal playback edit so
+            // sample 0 is truly delayed by `lead_ms` without corrupting `stts`.
+            let mut edit = Vec::new();
+            edit.extend_from_slice(&2u32.to_be_bytes());
+            edit.extend_from_slice(&state.lead_ms.to_be_bytes());
+            edit.extend_from_slice(&(-1i64).to_be_bytes());
+            edit.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            edit.extend_from_slice(&audio_play_ms.to_be_bytes());
+            edit.extend_from_slice(&(state.media_start as i64).to_be_bytes());
+            edit.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            trak_body.extend_from_slice(&box_wrap(b"edts", &full_box(b"elst", 1, 0, &edit)));
+        } else if state.media_start > 0 {
             let mut edit = Vec::new();
             edit.extend_from_slice(&1u32.to_be_bytes());
             edit.extend_from_slice(&u64::from(movie_dur_ms).to_be_bytes());
@@ -3954,5 +3971,48 @@ mod tests {
         let mut open = std::fs::File::open(&file).expect("open");
         assert_eq!(read_sample(&mut open, video, 0).expect("sample"), &mdat[5..12]);
         assert_eq!(read_sample(&mut open, video, 1).expect("sample"), &mdat[12..19]);
+    }
+
+    #[test]
+    fn audio_lead_writes_elst_empty_edit_and_keeps_stts_uniform() {
+        let dir = scratch_dir("audio-lead-elst");
+        let target = dir.join("lead.mp4");
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (64usize, 48usize);
+        let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, 25, 800));
+        let mut writer =
+            Mp4Writer::create(&target, w as u32, h as u32, 25, &MediaTags::default(), &[])
+                .expect("writer");
+        writer.set_video_config(encoder.avcc_record());
+        let y = vec![80u8; w * h];
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+        for f in 0..25u64 {
+            let (sample, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, f * 40_000, f == 0);
+            writer.write_video_sample(&sample.avcc_sample, sample.keyframe).unwrap();
+        }
+        let track = writer.add_audio(AudioTrackSpec::ac3("English", *b"eng", 48_000, 2));
+        let ac3_stream = crate::media_pipeline::ac3::generate_ac3_stream(
+            10,
+            crate::media_pipeline::ac3::Ac3Role::Main,
+        );
+        let split = crate::media_pipeline::ac3::split_syncframes(&ac3_stream);
+        for frame in &split.frames {
+            writer.set_audio_frame_samples(track, 1536);
+            writer.write_audio_sample(track, frame).unwrap();
+        }
+        writer.set_audio_lead_ms(track, 320);
+        writer.finish().unwrap();
+
+        let tracks = read_tracks(&target).unwrap();
+        let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
+        assert_eq!(audio.start_delay_ms, 320, "elst empty edit must delay audio by 320 ms");
+        assert_eq!(audio.sample_delta, 1536, "sample 0 stts delta must stay 1536 ticks");
+        assert!(
+            audio.sample_durations.iter().all(|&d| d == 1536),
+            "every AC-3 sample must keep exact 1536-tick duration in stts"
+        );
+        assert_eq!(audio.duration_ticks, 10 * 1536);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
