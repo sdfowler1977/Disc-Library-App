@@ -266,7 +266,7 @@ fn read_track_info(bytes: &[u8], entry: &Elem) -> Option<MkvTrackInfo> {
             }
             ID_BIT_DEPTH => {
                 if let Some(depth) = element_uint(bytes, child.body) {
-                    if depth <= u64::from(u8::MAX) {
+                    if depth > 0 && depth <= u64::from(u8::MAX) {
                         bit_depth = Some(depth as u8);
                     }
                 }
@@ -309,6 +309,13 @@ fn read_track_info(bytes: &[u8], entry: &Elem) -> Option<MkvTrackInfo> {
                             if let Some(count) = element_uint(bytes, setting.body) {
                                 if channels == 0 {
                                     channels = usize::try_from(count).unwrap_or(0);
+                                }
+                            }
+                        }
+                        ID_BIT_DEPTH => {
+                            if let Some(depth) = element_uint(bytes, setting.body) {
+                                if depth > 0 && depth <= u64::from(u8::MAX) && bit_depth.is_none() {
+                                    bit_depth = Some(depth as u8);
                                 }
                             }
                         }
@@ -485,7 +492,7 @@ fn xiph_lace_packets(data: &[u8]) -> Option<Vec<&[u8]>> {
 
 /// Decode the collected packets of one Matroska audio track.
 fn decode_track(audio: &MkvTrackInfo, packets: &[Vec<u8>]) -> R<PcmTrack> {
-    let mut track = match audio.codec.as_str() {
+    match audio.codec.as_str() {
         "A_VORBIS" => {
             let mut track = if let Some(headers) = xiph_lace_packets(&audio.codec_private)
                 .filter(|headers| headers.len() >= 3)
@@ -568,12 +575,7 @@ fn decode_track(audio: &MkvTrackInfo, packets: &[Vec<u8>]) -> R<PcmTrack> {
         other => Err(format!(
             "Matroska audio codec {other:?} has no in-process decoder in this operation"
         )),
-    }?;
-    // The bit depth the file declares overrides the codec's default width.
-    if let Some(depth) = audio.bit_depth {
-        track.bit_depth = depth;
     }
-    Ok(track)
 }
 
 /// Decode uncompressed Matroska PCM packets (little/big-endian integer or IEEE float).

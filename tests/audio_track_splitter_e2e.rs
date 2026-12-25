@@ -1258,3 +1258,222 @@ fn opus_and_m4a_preserve_codec_and_existing_tags_on_split_and_tag() {
     assert_eq!(m4a_tags.track_number, Some(1));
     assert_eq!(m4a_tags.track_total, Some(3));
 }
+
+#[test]
+fn mkv_pcm_24bit_analyze_split_and_ogg_description_comment_e2e() {
+    fn ebml_vint_size(len: usize) -> Vec<u8> {
+        if len < 0x7f {
+            vec![0x80 | (len as u8)]
+        } else if len < 0x3fff {
+            vec![0x40 | ((len >> 8) as u8), (len & 0xff) as u8]
+        } else if len < 0x1f_ffff {
+            vec![
+                0x20 | ((len >> 16) as u8),
+                ((len >> 8) & 0xff) as u8,
+                (len & 0xff) as u8,
+            ]
+        } else {
+            vec![
+                0x10 | ((len >> 24) as u8),
+                ((len >> 16) & 0xff) as u8,
+                ((len >> 8) & 0xff) as u8,
+                (len & 0xff) as u8,
+            ]
+        }
+    }
+    fn elem(id: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&ebml_vint_size(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+
+    let scratch = Scratch::new("mkv24-ogg-desc");
+    let root = scratch.path();
+
+    // 1. Build a 24-bit stereo 48 kHz MKV PCM file with 3 tracks separated by 0.8s silence
+    //    (1.0s + 0.8s + 1.0s + 0.8s + 1.0s = 4.6s = 220,800 frames), with BitDepth=24 inside Audio (0xE1).
+    let rate = 48_000usize;
+    let tone_frames = rate;
+    let gap_frames = (0.8 * rate as f64).round() as usize;
+    let total_frames = tone_frames * 3 + gap_frames * 2;
+    let mut pcm24 = Vec::with_capacity(total_frames * 2 * 3);
+    let push_s24 = |buf: &mut Vec<u8>, sample: f64| {
+        let q = (sample * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32;
+        buf.push((q & 0xFF) as u8);
+        buf.push(((q >> 8) & 0xFF) as u8);
+        buf.push(((q >> 16) & 0xFF) as u8);
+    };
+    for (seg_idx, freq) in [220.0f64, 330.0, 440.0].into_iter().enumerate() {
+        for i in 0..tone_frames {
+            let s = (std::f64::consts::TAU * freq * (i as f64) / (rate as f64)).sin() * 0.5;
+            push_s24(&mut pcm24, s);
+            push_s24(&mut pcm24, s);
+        }
+        if seg_idx < 2 {
+            pcm24.resize(pcm24.len() + gap_frames * 2 * 3, 0);
+        }
+    }
+
+    let ebml_hdr = elem(&[0x1A, 0x45, 0xDF, 0xA3], &elem(&[0x42, 0x82], b"matroska"));
+    let mut audio_settings = Vec::new();
+    audio_settings.extend(elem(&[0xB5], &48_000.0f32.to_be_bytes()));
+    audio_settings.extend(elem(&[0x9F], &[2]));
+    audio_settings.extend(elem(&[0x62, 0x64], &[24]));
+    let mut track_entry = Vec::new();
+    track_entry.extend(elem(&[0xD7], &[1]));
+    track_entry.extend(elem(&[0x83], &[2]));
+    track_entry.extend(elem(&[0x86], b"A_PCM/INT/LIT"));
+    track_entry.extend(elem(&[0xE1], &audio_settings));
+    let tracks = elem(&[0x16, 0x54, 0xAE, 0x6B], &elem(&[0xAE], &track_entry));
+
+    // Split PCM into 4096-frame SimpleBlocks inside one Cluster.
+    let mut cluster_body = Vec::new();
+    let chunk_bytes = 4096 * 2 * 3;
+    for chunk in pcm24.chunks(chunk_bytes) {
+        let mut block = Vec::with_capacity(4 + chunk.len());
+        block.extend_from_slice(&[0x81, 0x00, 0x00, 0x00]);
+        block.extend_from_slice(chunk);
+        cluster_body.extend(elem(&[0xA3], &block));
+    }
+    let cluster = elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
+    let mut seg_body = Vec::new();
+    seg_body.extend(tracks);
+    seg_body.extend(cluster);
+    let mut mkv_bytes = ebml_hdr;
+    mkv_bytes.extend(elem(&[0x18, 0x53, 0x80, 0x67], &seg_body));
+
+    let mkv_path = root.join("pcm24_stereo.mka");
+    fs::write(&mkv_path, &mkv_bytes).expect("write 24-bit mka");
+    let mkv_input = mkv_path.display().to_string();
+
+    let analyzed = split_request(
+        root,
+        &[&format!(r#"{{"action":"analyze","input":"{mkv_input}"}}"#)],
+        &[],
+    );
+    assert_eq!(analyzed["format"], json!("mkv"));
+    assert_eq!(analyzed["sample_rate"], json!(48_000));
+    assert_eq!(analyzed["channels"], json!(2));
+    assert_eq!(analyzed["bit_depth"], json!(24));
+    assert!(
+        approx(analyzed["duration_seconds"].as_f64().unwrap(), 4.6),
+        "24-bit MKV duration must be 4.6s, not 1.5x misdecoded: {analyzed}"
+    );
+    assert_eq!(analyzed["track_count"], json!(3));
+
+    let split_dir = root.join("pcm24-split");
+    let split = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"split","input":"{mkv_input}","output_dir":"{}","output_format":"source"}}"#,
+            split_dir.display()
+        )],
+        &[],
+    );
+    assert_eq!(split["output_format"], json!("wav"));
+    assert_eq!(split["track_count"], json!(3));
+    let mut total_split_dur = 0.0f64;
+    for file in split["files"].as_array().expect("3 split wav files") {
+        let p = file["path"].as_str().unwrap();
+        let re = split_request(
+            root,
+            &[&format!(r#"{{"action":"analyze","input":"{p}"}}"#)],
+            &[],
+        );
+        assert_eq!(re["format"], json!("wav"));
+        assert_eq!(re["bit_depth"], json!(24));
+        assert_eq!(re["channels"], json!(2));
+        total_split_dur += re["duration_seconds"].as_f64().unwrap();
+    }
+    assert!(
+        approx(total_split_dur, 4.6),
+        "split 24-bit WAV durations must sum to 4.6s, got {total_split_dur}"
+    );
+
+    // 2. Ogg Vorbis and Ogg Opus files carrying standard Vorbis comment DESCRIPTION
+    //    must preserve comment when `tag` overrides only `title`.
+    let frames = 12_000usize;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let v = (std::f64::consts::TAU * 440.0 * (i as f64) / 48_000.0).sin() as f32 * 0.4;
+        samples.push(v);
+        samples.push(v);
+    }
+    let mut track =
+        disc_library::audio_track_splitter::audio_codecs::PcmTrack::new(48_000, 2, samples);
+    track.bit_depth = 16;
+
+    let orig_vorbis_fields = vec![
+        ("TITLE".to_owned(), "OrigTitle".to_owned()),
+        ("ARTIST".to_owned(), "OrigArtist".to_owned()),
+        ("ALBUM".to_owned(), "OrigAlbum".to_owned()),
+        ("DESCRIPTION".to_owned(), "OrigVorbisDesc".to_owned()),
+    ];
+    let vorbis_in = root.join("desc_input.ogg");
+    let vorbis_out = root.join("desc_retagged.ogg");
+    let vorbis_bytes =
+        disc_library::audio_track_splitter::audio_codecs::ogg::encode_ogg_vorbis_with_comments(
+            std::slice::from_ref(&track),
+            160,
+            &orig_vorbis_fields,
+        )
+        .expect("encode vorbis with DESCRIPTION");
+    fs::write(&vorbis_in, &vorbis_bytes).expect("write vorbis");
+
+    let vorbis_tagged = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"title":"NewVorbisTitle"}}}}"#,
+            vorbis_in.display(),
+            vorbis_out.display()
+        )],
+        &[],
+    );
+    assert_eq!(vorbis_tagged["tagged"], json!(true));
+    assert_eq!(vorbis_tagged["fields_written"], json!(4));
+    let parsed_vorbis =
+        disc_library::audio_track_splitter::tags::parse_ogg_tags(&fs::read(&vorbis_out).unwrap())
+            .expect("parse retagged vorbis");
+    assert_eq!(parsed_vorbis.title.as_deref(), Some("NewVorbisTitle"));
+    assert_eq!(parsed_vorbis.artist.as_deref(), Some("OrigArtist"));
+    assert_eq!(parsed_vorbis.album.as_deref(), Some("OrigAlbum"));
+    assert_eq!(parsed_vorbis.comment.as_deref(), Some("OrigVorbisDesc"));
+
+    let orig_opus_fields = vec![
+        ("TITLE".to_owned(), "OrigOpusTitle".to_owned()),
+        ("ARTIST".to_owned(), "OrigOpusArtist".to_owned()),
+        ("DESCRIPTION".to_owned(), "OrigOpusDesc".to_owned()),
+    ];
+    let opus_in = root.join("desc_input.opus");
+    let opus_out = root.join("desc_retagged.opus");
+    let opus_bytes = disc_library::audio_track_splitter::audio_codecs::opus::encode_ogg_opus(
+        std::slice::from_ref(&track),
+        128,
+        &orig_opus_fields,
+    )
+    .expect("encode opus with DESCRIPTION");
+    fs::write(&opus_in, &opus_bytes).expect("write opus");
+
+    let opus_tagged = split_request(
+        root,
+        &[&format!(
+            r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"title":"NewOpusTitle"}}}}"#,
+            opus_in.display(),
+            opus_out.display()
+        )],
+        &[],
+    );
+    assert_eq!(opus_tagged["tagged"], json!(true));
+    assert_eq!(opus_tagged["fields_written"], json!(3));
+    let opus_out_bytes = fs::read(&opus_out).unwrap();
+    assert_eq!(
+        disc_library::audio_track_splitter::stream::detect_ogg_codec(&opus_out_bytes),
+        Some("opus")
+    );
+    let parsed_opus = disc_library::audio_track_splitter::tags::parse_ogg_tags(&opus_out_bytes)
+        .expect("parse retagged opus");
+    assert_eq!(parsed_opus.title.as_deref(), Some("NewOpusTitle"));
+    assert_eq!(parsed_opus.artist.as_deref(), Some("OrigOpusArtist"));
+    assert_eq!(parsed_opus.comment.as_deref(), Some("OrigOpusDesc"));
+}

@@ -670,6 +670,11 @@ fn apply_vorbis_field(tags: &mut TrackTags, key: &str, value: &str) {
         "DATE" | "YEAR" => tags.year = extract_year(value),
         "GENRE" => tags.genre = Some(value.to_owned()),
         "COMMENT" => tags.comment = Some(value.to_owned()),
+        "DESCRIPTION" => {
+            if tags.comment.is_none() {
+                tags.comment = Some(value.to_owned());
+            }
+        }
         _ => {}
     }
 }

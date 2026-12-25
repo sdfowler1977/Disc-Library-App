@@ -1499,4 +1499,271 @@ mod tests {
         assert_eq!(decoded.track.bit_depth, 16);
         assert_eq!(decoded.track.frames(), 512);
     }
+
+    fn ebml_vint_size_test(len: usize) -> Vec<u8> {
+        if len < 0x7f {
+            vec![0x80 | (len as u8)]
+        } else if len < 0x3fff {
+            vec![0x40 | ((len >> 8) as u8), (len & 0xff) as u8]
+        } else {
+            vec![
+                0x20 | ((len >> 16) as u8),
+                ((len >> 8) & 0xff) as u8,
+                (len & 0xff) as u8,
+            ]
+        }
+    }
+
+    fn ebml_elem_test(id: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&ebml_vint_size_test(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn build_mkv_audio_test(
+        codec_id: &str,
+        sample_rate: f32,
+        channels: u8,
+        bit_depth_in_audio: Option<u8>,
+        blocks: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let ebml_hdr = ebml_elem_test(
+            &[0x1A, 0x45, 0xDF, 0xA3],
+            &ebml_elem_test(&[0x42, 0x82], b"matroska"),
+        );
+        let mut audio_settings = Vec::new();
+        audio_settings.extend(ebml_elem_test(&[0xB5], &sample_rate.to_be_bytes()));
+        audio_settings.extend(ebml_elem_test(&[0x9F], &[channels]));
+        if let Some(depth) = bit_depth_in_audio {
+            audio_settings.extend(ebml_elem_test(&[0x62, 0x64], &[depth]));
+        }
+        let mut track_entry = Vec::new();
+        track_entry.extend(ebml_elem_test(&[0xD7], &[1]));
+        track_entry.extend(ebml_elem_test(&[0x83], &[2])); // Audio
+        track_entry.extend(ebml_elem_test(&[0x86], codec_id.as_bytes()));
+        track_entry.extend(ebml_elem_test(&[0xE1], &audio_settings));
+        let tracks = ebml_elem_test(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &ebml_elem_test(&[0xAE], &track_entry),
+        );
+        let mut cluster_body = Vec::new();
+        for payload in blocks {
+            let mut block_body = Vec::with_capacity(4 + payload.len());
+            block_body.extend_from_slice(&[0x81, 0x00, 0x00, 0x00]); // track 1, ts=0, flags=0
+            block_body.extend_from_slice(payload);
+            cluster_body.extend(ebml_elem_test(&[0xA3], &block_body));
+        }
+        let cluster = ebml_elem_test(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
+        let mut seg_body = Vec::new();
+        seg_body.extend(tracks);
+        seg_body.extend(cluster);
+        let mut mkv = ebml_hdr;
+        mkv.extend(ebml_elem_test(&[0x18, 0x53, 0x80, 0x67], &seg_body));
+        mkv
+    }
+
+    #[test]
+    fn mkv_pcm_reads_audio_bit_depth_for_24bit_32bit_and_float() {
+        let frames = 512usize;
+        let rate = 48_000.0f64;
+
+        // 1. 24-bit little-endian stereo PCM (BitDepth inside Audio 0xE1)
+        let mut expected_s24le = Vec::with_capacity(frames * 2);
+        let mut payload_s24le = Vec::with_capacity(frames * 2 * 3);
+        for i in 0..frames {
+            let t = i as f64 / rate;
+            let l = ((std::f64::consts::TAU * 440.0 * t).sin() * 0.5) as f32;
+            let r = ((std::f64::consts::TAU * 660.0 * t).sin() * 0.4) as f32;
+            for s in [l, r] {
+                expected_s24le.push(s);
+                let q = (s * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32;
+                payload_s24le.push((q & 0xFF) as u8);
+                payload_s24le.push(((q >> 8) & 0xFF) as u8);
+                payload_s24le.push(((q >> 16) & 0xFF) as u8);
+            }
+        }
+        let mkv_24le = build_mkv_audio_test("A_PCM/INT/LIT", 48_000.0, 2, Some(24), &[payload_s24le]);
+        let dec_24le = mkv_audio::read_mkv_audio(&mkv_24le).expect("24-bit LE MKV PCM decoded");
+        assert_eq!(dec_24le.track.bit_depth, 24);
+        assert!(!dec_24le.track.float);
+        assert_eq!(dec_24le.track.sample_rate, 48_000);
+        assert_eq!(dec_24le.track.channels, 2);
+        assert_eq!(dec_24le.track.frames(), frames);
+        let max_err_24le = dec_24le
+            .track
+            .samples
+            .iter()
+            .zip(&expected_s24le)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err_24le < 1e-5, "24-bit LE max sample error too high: {max_err_24le}");
+
+        // 2. 24-bit big-endian mono PCM
+        let mut expected_mono = Vec::with_capacity(frames);
+        let mut payload_s24be = Vec::with_capacity(frames * 3);
+        let mut payload_s32le = Vec::with_capacity(frames * 4);
+        let mut payload_f32le = Vec::with_capacity(frames * 4);
+        let mut payload_f64le = Vec::with_capacity(frames * 8);
+        for i in 0..frames {
+            let t = i as f64 / rate;
+            let s64 = (std::f64::consts::TAU * 330.0 * t).sin() * 0.6;
+            let s = s64 as f32;
+            expected_mono.push(s);
+            let q24 = (s * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32;
+            payload_s24be.push(((q24 >> 16) & 0xFF) as u8);
+            payload_s24be.push(((q24 >> 8) & 0xFF) as u8);
+            payload_s24be.push((q24 & 0xFF) as u8);
+
+            let q32 = (s64 * 2_147_483_648.0)
+                .round()
+                .clamp(-2_147_483_648.0, 2_147_483_647.0) as i32;
+            payload_s32le.extend_from_slice(&q32.to_le_bytes());
+            payload_f32le.extend_from_slice(&s.to_le_bytes());
+            payload_f64le.extend_from_slice(&s64.to_le_bytes());
+        }
+
+        let mkv_24be = build_mkv_audio_test("A_PCM/INT/BIG", 48_000.0, 1, Some(24), &[payload_s24be]);
+        let dec_24be = mkv_audio::read_mkv_audio(&mkv_24be).expect("24-bit BE MKV PCM decoded");
+        assert_eq!(dec_24be.track.bit_depth, 24);
+        assert!(!dec_24be.track.float);
+        assert_eq!(dec_24be.track.frames(), frames);
+        let max_err_24be = dec_24be
+            .track
+            .samples
+            .iter()
+            .zip(&expected_mono)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err_24be < 1e-5, "24-bit BE max sample error too high: {max_err_24be}");
+
+        // 3. 32-bit little-endian integer PCM
+        let mkv_32le = build_mkv_audio_test("A_PCM/INT/LIT", 48_000.0, 1, Some(32), &[payload_s32le]);
+        let dec_32le = mkv_audio::read_mkv_audio(&mkv_32le).expect("32-bit int MKV PCM decoded");
+        assert_eq!(dec_32le.track.bit_depth, 32);
+        assert!(!dec_32le.track.float);
+        assert_eq!(dec_32le.track.frames(), frames);
+        let max_err_32le = dec_32le
+            .track
+            .samples
+            .iter()
+            .zip(&expected_mono)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err_32le < 1e-5, "32-bit int max sample error too high: {max_err_32le}");
+
+        // 4. 32-bit IEEE float PCM
+        let mkv_f32 = build_mkv_audio_test("A_PCM/FLOAT/IEEE", 48_000.0, 1, Some(32), &[payload_f32le]);
+        let dec_f32 = mkv_audio::read_mkv_audio(&mkv_f32).expect("32-bit float MKV PCM decoded");
+        assert_eq!(dec_f32.track.bit_depth, 32);
+        assert!(dec_f32.track.float);
+        assert_eq!(dec_f32.track.frames(), frames);
+        let max_err_f32 = dec_f32
+            .track
+            .samples
+            .iter()
+            .zip(&expected_mono)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err_f32 < 1e-6, "32-bit float max sample error too high: {max_err_f32}");
+
+        // 5. 64-bit IEEE float PCM
+        let mkv_f64 = build_mkv_audio_test("A_PCM/FLOAT/IEEE", 48_000.0, 1, Some(64), &[payload_f64le]);
+        let dec_f64 = mkv_audio::read_mkv_audio(&mkv_f64).expect("64-bit float MKV PCM decoded");
+        assert_eq!(dec_f64.track.bit_depth, 64);
+        assert!(dec_f64.track.float);
+        assert_eq!(dec_f64.track.frames(), frames);
+        let max_err_f64 = dec_f64
+            .track
+            .samples
+            .iter()
+            .zip(&expected_mono)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err_f64 < 1e-6, "64-bit float max sample error too high: {max_err_f64}");
+    }
+
+    #[test]
+    fn mkv_lossy_container_bit_depth_does_not_clobber_decoded_width() {
+        let track = test_pcm(48_000, 2, 4_096, 440.0);
+        let ogg_bytes = audio_codecs::ogg::encode_ogg_vorbis(std::slice::from_ref(&track), 160)
+            .expect("vorbis encoded");
+        let packets = tags::first_stream_packets(&ogg_bytes, 64).expect("vorbis packets");
+        assert!(packets.len() >= 4, "need header + audio packets");
+
+        // Many muxers record BitDepth=32 in Matroska Audio for float-decoded lossy streams.
+        let mkv = build_mkv_audio_test("A_VORBIS", 48_000.0, 2, Some(32), &packets);
+        let decoded = mkv_audio::read_mkv_audio(&mkv).expect("MKV Vorbis decoded");
+        assert_eq!(decoded.codec, "A_VORBIS");
+        assert_eq!(decoded.track.bit_depth, 16);
+        assert!(!decoded.track.float);
+
+        // Lossless split targets that reject 32-bit integer PCM must still succeed.
+        let empty = TrackTags::default();
+        render_output(OutputFormat::Aiff, &decoded.track, &empty, 0)
+            .expect("AIFF render from MKV Vorbis succeeds");
+        render_output(OutputFormat::Flac, &decoded.track, &empty, 0)
+            .expect("FLAC render from MKV Vorbis succeeds");
+    }
+
+    #[test]
+    fn vorbis_comment_reads_description_with_comment_precedence() {
+        fn build_vc_block(fields: &[&str]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&0u32.to_le_bytes()); // empty vendor
+            out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+            for field in fields {
+                out.extend_from_slice(&(field.len() as u32).to_le_bytes());
+                out.extend_from_slice(field.as_bytes());
+            }
+            out
+        }
+
+        // Standard Vorbis comment DESCRIPTION key populates comment.
+        let desc_only = build_vc_block(&["TITLE=Song", "DESCRIPTION=OrigComment"]);
+        let parsed = tags::parse_vorbis_comment(&desc_only).expect("desc parsed");
+        assert_eq!(parsed.title.as_deref(), Some("Song"));
+        assert_eq!(parsed.comment.as_deref(), Some("OrigComment"));
+
+        // Case-insensitive description key works.
+        let lower_desc = build_vc_block(&["description=LowerDesc"]);
+        let parsed = tags::parse_vorbis_comment(&lower_desc).expect("lower desc parsed");
+        assert_eq!(parsed.comment.as_deref(), Some("LowerDesc"));
+
+        // Explicit COMMENT wins over DESCRIPTION regardless of order.
+        let desc_then_comment =
+            build_vc_block(&["DESCRIPTION=FromDesc", "COMMENT=ExplicitComment"]);
+        let parsed = tags::parse_vorbis_comment(&desc_then_comment).expect("both parsed");
+        assert_eq!(parsed.comment.as_deref(), Some("ExplicitComment"));
+
+        let comment_then_desc =
+            build_vc_block(&["COMMENT=ExplicitComment", "DESCRIPTION=FromDesc"]);
+        let parsed = tags::parse_vorbis_comment(&comment_then_desc).expect("both parsed");
+        assert_eq!(parsed.comment.as_deref(), Some("ExplicitComment"));
+
+        // Ogg Vorbis and Ogg Opus containers carrying DESCRIPTION parse comment cleanly.
+        let track = test_pcm(48_000, 2, 8_192, 440.0);
+        let raw_fields = vec![
+            ("TITLE".to_owned(), "OrigTitle".to_owned()),
+            ("ARTIST".to_owned(), "OrigArtist".to_owned()),
+            ("DESCRIPTION".to_owned(), "OrigDescComment".to_owned()),
+        ];
+        let vorbis_bytes = audio_codecs::ogg::encode_ogg_vorbis_with_comments(
+            std::slice::from_ref(&track),
+            160,
+            &raw_fields,
+        )
+        .unwrap();
+        let parsed_vorbis = tags::parse_ogg_tags(&vorbis_bytes).expect("vorbis tags parsed");
+        assert_eq!(parsed_vorbis.comment.as_deref(), Some("OrigDescComment"));
+
+        let opus_bytes = audio_codecs::opus::encode_ogg_opus(
+            std::slice::from_ref(&track),
+            128,
+            &raw_fields,
+        )
+        .unwrap();
+        let parsed_opus = tags::parse_ogg_tags(&opus_bytes).expect("opus tags parsed");
+        assert_eq!(parsed_opus.comment.as_deref(), Some("OrigDescComment"));
+    }
 }
