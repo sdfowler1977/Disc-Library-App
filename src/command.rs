@@ -350,7 +350,11 @@ pub fn cli(a: &[String]) -> R<String> {
  cfg.queen=true;if a.iter().any(|s|s=="--cpu"){cfg.hw=false;crate::overrides::set_cli_override("force_software", "--cpu", "true");}cfg.remote=false;cfg.detail=false;cfg.height=if a.iter().any(|x|x=="--4k"){2160}else{1080};if a.iter().any(|s|s=="--no-eject"){cfg.eject=false;}
  cfg.quality.cli(a)?;
  let drive=drives().into_iter().find(|d|d.root==src&&d.kind=="DVD").ok_or("Choose a mounted DVD drive")?;
- let mut j=Job::new(src,Some(drive));if a.iter().any(|s|s=="--menu"){j.manual.store(true,std::sync::atomic::Ordering::Relaxed);}if let Some(title)=a.get(4).filter(|v|!v.starts_with("--")){j.name=clean(title)}
+ let mut j=Job::new(src,Some(drive));
+ if a.iter().any(|s|s=="--menu"){j.manual.store(true,std::sync::atomic::Ordering::Relaxed);}
+ if a.iter().any(|s|s=="--overwrite"){j.duplicate_resolution=crate::queue::DuplicateResolution::ReplaceExisting;}
+ else if a.iter().any(|s|s=="--side-by-side"){j.duplicate_resolution=crate::queue::DuplicateResolution::SaveSideBySide;}
+ if let Some(title)=a.get(4).filter(|v|!v.starts_with("--")){j.name=clean(title)}
  let(tx,rx)=mpsc::channel();j.spawn(tx,cfg,false);
  let mut last=None;for x in rx{eprintln!("{} {:.0}% {}",x.phase,x.pct*100.,x.note);last=Some(x)}
  let end=last.ok_or("Missing DVD job")?;if end.phase=="Saved"{Ok(end.saved.display().to_string())}else{Err(end.note)}
