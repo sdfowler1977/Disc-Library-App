@@ -1349,24 +1349,15 @@ fn validate_strict_operation_fields(
                 "report" => &[
                     "action",
                     "source",
-                    "source_path",
                     "source_frame_rate",
                     "target_frame_rate",
                     "max_chars_per_line",
                     "max_lines",
                 ],
-                "convert" => &[
-                    "action",
-                    "source",
-                    "source_path",
-                    "output",
-                    "format",
-                    "overwrite",
-                ],
+                "convert" => &["action", "source", "output", "format", "overwrite"],
                 "conform" => &[
                     "action",
                     "source",
-                    "source_path",
                     "output",
                     "format",
                     "source_frame_rate",
@@ -1376,7 +1367,6 @@ fn validate_strict_operation_fields(
                 "shift" => &[
                     "action",
                     "source",
-                    "source_path",
                     "output",
                     "format",
                     "timing_offset_ms",
@@ -1385,7 +1375,6 @@ fn validate_strict_operation_fields(
                 "fix_overlaps" => &[
                     "action",
                     "source",
-                    "source_path",
                     "output",
                     "format",
                     "overlap_policy",
@@ -1394,7 +1383,6 @@ fn validate_strict_operation_fields(
                 "layout" => &[
                     "action",
                     "source",
-                    "source_path",
                     "output",
                     "format",
                     "max_chars_per_line",
@@ -1404,7 +1392,6 @@ fn validate_strict_operation_fields(
                 "decode_cea" => &[
                     "action",
                     "source",
-                    "source_path",
                     "output",
                     "format",
                     "cea_channel",

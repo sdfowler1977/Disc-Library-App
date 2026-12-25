@@ -8,19 +8,23 @@
 //! them. It reads real caption files and real media that carries CEA caption
 //! data, performs the work the captions operation asks for and writes a real
 //! caption file back. Every setting of the `captions.` group is read here,
-//! and an output that already exists, is a symlink or walks above its own
-//! directory is refused unless the request carries an explicit overwrite.
+//! and an output that already exists, is a symlink, matches the source, or
+//! walks above its own directory is refused.
 
-use std::fs::File;
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 
 use crate::captions_engine::{
-    conform_track, decode_cea608, decode_cea708, find_overlaps, format_ass_time, layout_cues,
-    parse_ass, parse_mcc, parse_scc, parse_srt, parse_ttml, parse_vtt, resolve_overlaps,
-    shift_track, snap_track, sort_cues, try_write_mcc, try_write_scc, write_srt, write_ttml,
-    write_vtt, AssDocument, AssEvent, Cue, FrameRate, LayoutSettings, OverlapPolicy, R,
+    conform_track, decode_cea608, decode_cea708, escape_ass_text, find_overlaps, format_ass_time,
+    layout_cues, parse_ass, parse_mcc, parse_scc, parse_srt, parse_ttml, parse_vtt,
+    resolve_overlaps, shift_track, snap_track, sort_cues, strip_ass_markup, try_write_mcc,
+    try_write_scc, write_srt, write_ttml, write_vtt, AssDocument, AssEvent, Cue, FrameRate,
+    LayoutSettings, OverlapPolicy, R,
 };
 use crate::media_pipeline::{mp4, transport};
 
@@ -35,17 +39,42 @@ pub const ACTIONS: [&str; 7] = [
     "decode_cea",
 ];
 
-/// The ITU-T T.35 country code the ATSC and DVB caption services use.
-const CAPTION_COUNTRY_CODE: u8 = 0xB5;
+/// ITU-T T.35 country code for United States (ATSC / SCTE / CEA-708).
+const T35_COUNTRY_USA: u8 = 0xB5;
 
-/// The ITU-T T.35 terminal provider code of the ATSC and DVB caption service.
-const CAPTION_PROVIDER_CODE: u16 = 0x001A;
+/// ITU-T T.35 provider code for ATSC (ATSC A/53 Part 4).
+const T35_PROVIDER_ATSC: u16 = 0x0031;
 
-/// The SEI payload type of an ITU-T T.35 registered user data message.
+/// ITU-T T.35 provider code for DirecTV / legacy ATSC caption payloads.
+const T35_PROVIDER_DIRECTV: u16 = 0x002F;
+
+/// ATSC A/53 Part 4 `ATSC1_data()` user identifier (`"GA94"`).
+const ATSC_USER_ID_GA94: &[u8; 4] = b"GA94";
+
+/// ATSC A/53 `user_data_type_code` for `cc_data()` (`0x03`).
+const ATSC_USER_DATA_TYPE_CC: u8 = 0x03;
+
+/// SEI payload type for `user_data_registered_itu_t_t35`.
 const SEI_USER_DATA_REGISTERED_ITU_T_T35: u8 = 4;
 
-/// The H.264 NAL unit type of a supplemental enhancement information message.
-const NAL_SEI: u8 = 6;
+/// H.264 NAL unit type for supplemental enhancement information.
+const H264_NAL_SEI: u8 = 6;
+
+/// HEVC NAL unit types for prefix and suffix SEI messages.
+const HEVC_NAL_PREFIX_SEI: u8 = 39;
+const HEVC_NAL_SUFFIX_SEI: u8 = 40;
+
+/// MPEG-2 video `user_data_start_code` (`00 00 01 B2`).
+const MPEG2_USER_DATA_START_CODE: u8 = 0xB2;
+
+/// Bounded container header sniff window (64 KiB).
+const SNIFF_BYTES: usize = 64 * 1024;
+
+/// Default streaming read chunk size for MPEG-TS scanning (256 KiB).
+const DEFAULT_TS_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Counter for unique atomic temp-file suffixes.
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The reference picture the layout pass measures against when the source
 /// document states no resolution of its own.
@@ -198,10 +227,8 @@ impl Document {
 /// Replace an ASS document's timed dialogue records with `cues`, keeping every
 /// other record of the document exactly as it was parsed.
 ///
-/// A cue list longer than the document's timed dialogue gains the extra cues
-/// as new dialogue records on the document's own format line; a shorter one
-/// drops the trailing dialogue records and keeps the comments and the other
-/// event kinds in place.
+/// Line breaks inside cue text are escaped as `\N` so every `Dialogue:` record
+/// stays a single valid ASS line.
 fn ass_with_cues(document: &AssDocument, cues: &[Cue]) -> AssDocument {
     let format = document.event_format.clone();
     let mut out = AssDocument {
@@ -217,7 +244,6 @@ fn ass_with_cues(document: &AssDocument, cues: &[Cue]) -> AssDocument {
     let end = format.iter().position(|name| name.eq_ignore_ascii_case("End"));
     let text = format.iter().position(|name| name.eq_ignore_ascii_case("Text"));
     let (Some(start), Some(end), Some(text)) = (start, end, text) else {
-        // A document whose format line carries no timing keeps its own events.
         out.events = document.events.clone();
         return out;
     };
@@ -237,7 +263,7 @@ fn ass_with_cues(document: &AssDocument, cues: &[Cue]) -> AssDocument {
             *slot = format_ass_time(cue.end_ms);
         }
         if let Some(slot) = fields.get_mut(text) {
-            *slot = cue.text.clone();
+            *slot = escape_ass_text(&cue.text);
         }
         out.events.push(AssEvent {
             kind: event.kind.clone(),
@@ -251,7 +277,7 @@ fn ass_with_cues(document: &AssDocument, cues: &[Cue]) -> AssDocument {
         let mut fields = vec![String::new(); format.len()];
         fields[start] = format_ass_time(cue.start_ms);
         fields[end] = format_ass_time(cue.end_ms);
-        fields[text] = cue.text.clone();
+        fields[text] = escape_ass_text(&cue.text);
         out.events.push(AssEvent {
             kind: "Dialogue".to_owned(),
             format: format.clone(),
@@ -308,11 +334,69 @@ fn sniff_format(text: &str) -> &'static str {
     }
 }
 
-/// Write a caption document and prove the bytes that landed parse back.
+/// Write a caption document atomically (never following symlinks) and prove
+/// the bytes that landed parse back.
 fn write_document(path: &Path, document: &Document) -> R<u64> {
     let text = document.render()?;
-    std::fs::write(path, text.as_bytes())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "the output {} is a symlink and cannot be overwritten",
+                path.display()
+            ));
+        }
+    }
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("captions");
+    let pid = std::process::id();
+    let mut temp_path = None;
+    let mut temp_file = None;
+    for _ in 0..32 {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.tmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                temp_path = Some(candidate);
+                temp_file = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot write {}: {e}", path.display())),
+        }
+    }
+    let (temp_path, mut file) = match (temp_path, temp_file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => {
+            return Err(format!(
+                "cannot create temporary file for {}",
+                path.display()
+            ))
+        }
+    };
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("cannot write {}: {e}", path.display()));
+    }
+    if let Err(e) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("cannot write {}: {e}", path.display()));
+    }
     let bytes = std::fs::read(path)
         .map_err(|e| format!("cannot read back {}: {e}", path.display()))?;
     let text = String::from_utf8(bytes)
@@ -380,13 +464,56 @@ fn overwrite_flag(input: &Value) -> bool {
     input.get("overwrite").and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// Compare two filesystem paths semantically (resolving symlinks, `.`,
+/// relative prefixes, parent directories, and Unix `(dev, ino)` identity).
+fn same_path(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(left), std::fs::metadata(right)) {
+            if a.dev() == b.dev() && a.ino() == b.ino() {
+                return true;
+            }
+        }
+    }
+    fn resolve(path: &Path) -> PathBuf {
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            return canon;
+        }
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                return canon_parent.join(name);
+            }
+        }
+        let mut normalized = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        normalized
+    }
+    resolve(left) == resolve(right)
+}
+
 /// Refuse an output the operator did not clearly choose.
 ///
 /// A path that walks above its own directory with `..` is refused, an output
-/// that is the source itself is refused, and an output that already exists -
-/// a file, a directory or a symlink, live or dangling alike - is refused
-/// unless the request carries an explicit overwrite. A dangling symlink counts
-/// as existing because its target is a real place the write would land.
+/// that resolves to the source itself is refused, any symlink output (live or
+/// dangling) is refused even when `overwrite` is true so arbitrary symlink
+/// targets are never clobbered, a directory output is refused, and an existing
+/// regular file is refused unless the request carries an explicit overwrite.
 fn check_output(output: &Path, source: &Path, overwrite: bool) -> R<()> {
     if output
         .components()
@@ -397,13 +524,17 @@ fn check_output(output: &Path, source: &Path, overwrite: bool) -> R<()> {
             output.display()
         ));
     }
-    if output == source {
+    if same_path(output, source) {
         return Err(format!(
             "the output {} is the source itself",
             output.display()
         ));
     }
     match std::fs::symlink_metadata(output) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "the output {} is a symlink and cannot be overwritten",
+            output.display()
+        )),
         Ok(meta) if meta.is_dir() => Err(format!(
             "the output {} is a directory",
             output.display()
@@ -420,21 +551,33 @@ fn check_output(output: &Path, source: &Path, overwrite: bool) -> R<()> {
 ///
 /// A conversion into the format the source already arrived in keeps the
 /// source document itself, so a same-format rewrite never rebuilds an ASS
-/// header the source carried.
+/// header the source carried. When converting out of ASS into a non-ASS
+/// format, ASS override tags are stripped and `\N`/`\n` escapes become real
+/// line breaks.
 fn target(document: &Document, format: &str, cues: &[Cue]) -> Document {
     if format == document.format() {
         return document.with_cues(cues);
     }
+    let converted: Vec<Cue> = if matches!(document, Document::Ass(_)) && format != "ass" {
+        cues.iter()
+            .map(|cue| Cue {
+                text: strip_ass_markup(&cue.text),
+                ..cue.clone()
+            })
+            .collect()
+    } else {
+        cues.to_vec()
+    };
     match format {
-        "vtt" => Document::Vtt(cues.to_vec()),
+        "vtt" => Document::Vtt(converted),
         "ass" => match document {
             Document::Ass(source) => Document::Ass(ass_with_cues(source, cues)),
-            _ => Document::Ass(AssDocument::from_cues(cues, "Default")),
+            _ => Document::Ass(AssDocument::from_cues(&converted, "Default")),
         },
-        "ttml" => Document::Ttml(cues.to_vec()),
-        "scc" => Document::Scc(cues.to_vec()),
-        "mcc" => Document::Mcc(cues.to_vec()),
-        _ => Document::Srt(cues.to_vec()),
+        "ttml" => Document::Ttml(converted),
+        "scc" => Document::Scc(converted),
+        "mcc" => Document::Mcc(converted),
+        _ => Document::Srt(converted),
     }
 }
 
@@ -493,7 +636,7 @@ fn overlap_policy(input: &Value) -> Option<OverlapPolicy> {
 
 /// The CEA-608 channel or CEA-708 service the settings select.
 enum CeaSelection {
-    /// A CEA-608 channel, one to four.
+    /// A CEA-608 channel, one to four (CC1/CC2 on Field 1, CC3/CC4 on Field 2).
     Channel(u8),
     /// Every CEA-708 service the media carries.
     Services,
@@ -552,9 +695,6 @@ fn layout_settings(picture: (u32, u32), columns: usize) -> R<LayoutSettings> {
         line_spacing,
         0.0,
     )?;
-    // The column count the safe area holds falls as the glyph grows, so the
-    // glyph is walked one step at a time until the count lands on the
-    // operator's.
     while settings.max_chars_per_line() < columns {
         glyph = f32::from_bits(glyph.to_bits().wrapping_sub(1));
         settings = LayoutSettings::new(
@@ -584,12 +724,62 @@ fn layout_settings(picture: (u32, u32), columns: usize) -> R<LayoutSettings> {
     Ok(settings)
 }
 
+/// Partition `cue`'s time interval proportionally across split text chunks so
+/// split cues are monotonic, contiguous, and strictly non-overlapping.
+fn split_cue_timing(cue: &Cue, chunks: &[String]) -> Vec<Cue> {
+    let n = chunks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        let mut only = cue.clone();
+        only.text = chunks[0].clone();
+        return vec![only];
+    }
+    let weights: Vec<u128> = chunks
+        .iter()
+        .map(|text| text.chars().filter(|c| !c.is_whitespace()).count().max(1) as u128)
+        .collect();
+    let total_weight: u128 = weights.iter().sum();
+    let total_ms = cue.end_ms.saturating_sub(cue.start_ms);
+    let mut boundaries = Vec::with_capacity(n + 1);
+    boundaries.push(cue.start_ms);
+    let mut cumulative = 0u128;
+    for (idx, weight) in weights.iter().enumerate().take(n - 1) {
+        cumulative += *weight;
+        let offset = (u128::from(total_ms) * cumulative + total_weight / 2) / total_weight;
+        let raw = cue.start_ms.saturating_add(offset as u64);
+        let prev = *boundaries.last().unwrap_or(&cue.start_ms);
+        let remaining = (n - 1 - idx) as u64;
+        let clamped = if total_ms >= n as u64 {
+            let min_t = prev.saturating_add(1);
+            let max_t = cue.end_ms.saturating_sub(remaining);
+            raw.clamp(min_t, max_t.max(min_t))
+        } else {
+            raw.clamp(prev, cue.end_ms)
+        };
+        boundaries.push(clamped);
+    }
+    boundaries.push(cue.end_ms);
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let mut part = cue.clone();
+            part.start_ms = boundaries[i];
+            part.end_ms = boundaries[i + 1];
+            part.text = text.clone();
+            part
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------
 
 fn report(input: &Value) -> R<Value> {
-    let source = path_field(input, &["source", "source_path"])?;
+    let source = path_field(input, &["source"])?;
     let document = read_document(&source)?;
     let cues = document.cues();
     let columns = positive(input, "max_chars_per_line", 42, 1);
@@ -635,12 +825,9 @@ fn report(input: &Value) -> R<Value> {
 /// Run one writing action and report what landed.
 fn finish(input: &Value, action: &str, document: &Document, cues: &[Cue], extra: Value) -> R<Value> {
     let output = path_field(input, &["output"])?;
-    let source = path_field(input, &["source", "source_path"])?;
+    let source = path_field(input, &["source"])?;
     let format = output_format(input, &output)?;
     check_output(&output, &source, overwrite_flag(input))?;
-    // A caption reader plays cues in display order, so the track is put back
-    // into it whatever order the action left the cues in. Cues that share a
-    // start time keep the order the action gave them.
     let mut ordered = cues.to_vec();
     sort_cues(&mut ordered);
     let written = write_document(&output, &target(document, format, &ordered))?;
@@ -655,22 +842,18 @@ fn finish(input: &Value, action: &str, document: &Document, cues: &[Cue], extra:
 }
 
 fn convert(input: &Value) -> R<Value> {
-    let source = path_field(input, &["source", "source_path"])?;
+    let source = path_field(input, &["source"])?;
     let document = read_document(&source)?;
     let cues = document.cues();
     finish(input, "convert", &document, &cues, json!({}))
 }
 
 fn conform(input: &Value) -> R<Value> {
-    let source = path_field(input, &["source", "source_path"])?;
+    let source = path_field(input, &["source"])?;
     let document = read_document(&source)?;
     let from = frame_rate(input, "source_frame_rate", "29.97")?;
     let to = frame_rate(input, "target_frame_rate", "25")?;
     let conformed = conform_track(&document.cues(), from, to);
-    // A conform maps a cue onto the same frame index of the target timeline,
-    // but a source timestamp that sat between frames conforms to a
-    // millisecond value the target's clock never strikes. Every timestamp is
-    // therefore validated onto the target frame grid before it is written.
     let snapped = snap_track(&conformed, to);
     finish(
         input,
@@ -682,7 +865,7 @@ fn conform(input: &Value) -> R<Value> {
 }
 
 fn shift(input: &Value) -> R<Value> {
-    let source = path_field(input, &["source", "source_path"])?;
+    let source = path_field(input, &["source"])?;
     let document = read_document(&source)?;
     let offset = offset_ms(input);
     let shifted = shift_track(&document.cues(), offset);
@@ -696,7 +879,7 @@ fn shift(input: &Value) -> R<Value> {
 }
 
 fn fix_overlaps(input: &Value) -> R<Value> {
-    let source = path_field(input, &["source", "source_path"])?;
+    let source = path_field(input, &["source"])?;
     let document = read_document(&source)?;
     let cues = document.cues();
     let overlaps = find_overlaps(&cues);
@@ -728,7 +911,7 @@ fn fix_overlaps(input: &Value) -> R<Value> {
 }
 
 fn layout(input: &Value) -> R<Value> {
-    let source = path_field(input, &["source", "source_path"])?;
+    let source = path_field(input, &["source"])?;
     let document = read_document(&source)?;
     let cues = document.cues();
     let columns = positive(input, "max_chars_per_line", 42, 1);
@@ -738,18 +921,19 @@ fn layout(input: &Value) -> R<Value> {
     let mut laid_out: Vec<Cue> = Vec::with_capacity(cues.len());
     let mut splits = 0usize;
     for (cue, placement) in cues.iter().zip(layouts.iter()) {
-        let mut next = cue.clone();
         if placement.lines.len() <= max_lines {
+            let mut next = cue.clone();
             next.text = placement.lines.join("\n");
             laid_out.push(next);
             continue;
         }
-        for chunk in placement.lines.chunks(max_lines) {
-            let mut part = next.clone();
-            part.text = chunk.join("\n");
-            laid_out.push(part);
-        }
-        splits += placement.lines.len().div_ceil(max_lines) - 1;
+        let chunks: Vec<String> = placement
+            .lines
+            .chunks(max_lines)
+            .map(|chunk| chunk.join("\n"))
+            .collect();
+        splits += chunks.len().saturating_sub(1);
+        laid_out.extend(split_cue_timing(cue, &chunks));
     }
     finish(
         input,
@@ -765,54 +949,45 @@ fn layout(input: &Value) -> R<Value> {
 }
 
 fn decode_cea(input: &Value) -> R<Value> {
-    let source = path_field(input, &["source", "source_path"])?;
+    let source = path_field(input, &["source"])?;
     let selection = cea_selection(input)?;
-    let segments = cea_segments(&source)?;
+    let stream = extract_cea_stream(&source)?;
     let (cues, decoded) = match selection {
         CeaSelection::Channel(channel) => {
-            let packets: Vec<(Vec<u8>, u64)> = segments
-                .iter()
-                .flat_map(|segment| {
-                    segment
-                        .cea608
-                        .iter()
-                        .map(|data| (data.clone(), segment.at_ms))
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            let found = decode_cea608(&packets, channel);
+            // CEA-608 Field 1 carries CC1/CC2 (channels 1/2);
+            // Field 2 carries CC3/CC4 (channels 1/2 of Field 2).
+            let (packets, decoder_channel) = if channel <= 2 {
+                (&stream.cea608_field1, channel)
+            } else {
+                (&stream.cea608_field2, channel - 2)
+            };
+            let found = decode_cea608(packets, decoder_channel);
             let cues = found
                 .iter()
                 .map(|cue| {
-                    // The channel the operator selected names the decoded
-                    // track, so a conversion into SCC or MCC keeps the cue on
-                    // the channel it was lifted from.
-                    let mut cue = Cue::new(cue.start_ms, cue.end_ms, cue.rows.join("\n"));
-                    cue.identifier = Some(format!("CC{channel}"));
-                    cue
+                    let mut out = Cue::new(cue.start_ms, cue.end_ms, cue.rows.join("\n"));
+                    out.identifier = Some(format!("CC{channel}"));
+                    out
                 })
-                .collect::<Vec<_>>();
-            (cues, json!({ "cea": "608", "channel": channel, "packets": packets.len() }))
-        }
-        CeaSelection::Services => {
-            let packets: Vec<(Vec<u8>, u64, u8)> = segments
-                .iter()
-                .flat_map(|segment| {
-                    segment
-                        .cea708
-                        .iter()
-                        .map(|(data, service)| (data.clone(), segment.at_ms, *service))
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            let found = decode_cea708(&packets);
-            let cues = found
-                .iter()
-                .map(|cue| Cue::new(cue.start_ms, cue.end_ms, cue.text.clone()))
                 .collect::<Vec<_>>();
             (
                 cues,
-                json!({ "cea": "708", "services": packets.len() }),
+                json!({ "cea": "608", "channel": channel, "packets": packets.len() }),
+            )
+        }
+        CeaSelection::Services => {
+            let found = decode_cea708(&stream.cea708);
+            let cues = found
+                .iter()
+                .map(|cue| {
+                    let mut out = Cue::new(cue.start_ms, cue.end_ms, cue.text.clone());
+                    out.identifier = Some(format!("SERVICE{}", cue.service));
+                    out
+                })
+                .collect::<Vec<_>>();
+            (
+                cues,
+                json!({ "cea": "708", "services": stream.cea708.len() }),
             )
         }
     };
@@ -831,159 +1006,502 @@ fn decode_cea(input: &Value) -> R<Value> {
 }
 
 // ---------------------------------------------------------------------------
-// Media carrying CEA caption data
+// Standards-compliant streaming CEA-608 / CEA-708 extraction
 // ---------------------------------------------------------------------------
 
-/// The CEA caption packets one picture of a media file carries.
-struct CeaSegment {
-    at_ms: u64,
-    cea608: Vec<Vec<u8>>,
-    cea708: Vec<(Vec<u8>, u8)>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoCodec {
+    H264,
+    Hevc,
+    Mpeg2,
 }
 
-/// One picture of a media file: its presentation time and its Annex B bytes.
-struct Picture {
+/// Extracted caption triplets for one presentation timestamp (no video pixels
+/// or compressed picture slices are retained in memory).
+struct RawCaptionFrame {
     at_ms: u64,
-    annexb: Vec<u8>,
+    triplets: Vec<[u8; 3]>,
 }
 
-/// Read the CEA caption packets a media file carries.
-///
-/// The media is read with the product's own demuxers: an MPEG transport stream
-/// through [`transport::demux`] and an MP4 through [`mp4::read_tracks`]. The
-/// caption bytes are the ITU-T T.35 user data of the picture's supplemental
-/// enhancement information messages.
-fn cea_segments(path: &Path) -> R<Vec<CeaSegment>> {
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let pictures = match transport::demux(&bytes) {
-        Ok(tracks) => {
-            let mut out = Vec::new();
-            for track in tracks.iter().filter(|track| track.codec == transport::Codec::Video) {
-                out.extend(picture_segments(&bytes, track.pid));
-            }
-            out
+/// Reassembled CEA-608 (Field 1 & Field 2) and CEA-708 service packets.
+struct CeaStream {
+    cea608_field1: Vec<(Vec<u8>, u64)>,
+    cea608_field2: Vec<(Vec<u8>, u64)>,
+    cea708: Vec<(Vec<u8>, u64, u8)>,
+}
+
+/// Extract CEA-608/708 packets from an MPEG-TS or MP4 file using bounded
+/// streaming reads compliant with the active memory budget policy.
+fn extract_cea_stream(path: &Path) -> R<CeaStream> {
+    let mut file =
+        File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut sniff = vec![0u8; SNIFF_BYTES];
+    let mut sniff_len = 0usize;
+    while sniff_len < sniff.len() {
+        let n = file
+            .read(&mut sniff[sniff_len..])
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
         }
-        Err(_) => mp4_pictures(path)?,
-    };
-    if pictures.is_empty() {
-        return Err(format!("{} carries no picture track", path.display()));
+        sniff_len += n;
     }
-    let mut out = Vec::new();
-    for picture in pictures {
-        let mut segment = CeaSegment {
-            at_ms: picture.at_ms,
-            cea608: Vec::new(),
-            cea708: Vec::new(),
-        };
-        for nal in annexb_nal_units(&picture.annexb) {
-            if nal.is_empty() || nal[0] & 0x1F != NAL_SEI {
+    sniff.truncate(sniff_len);
+
+    let raw_frames = if let Some((pkt_size, pkt_prefix)) = transport::packet_layout(&sniff) {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("cannot rewind {}: {e}", path.display()))?;
+        extract_ts_cea(file, path, pkt_size, pkt_prefix)?
+    } else {
+        drop(file);
+        extract_mp4_cea(path)?
+    };
+
+    Ok(assemble_cea_stream(raw_frames))
+}
+
+/// Stream an MPEG-TS (188-byte) or M2TS (192-byte) file in bounded chunks,
+/// parsing PAT/PMT, assembling video PES packets for H.264, HEVC, and MPEG-2,
+/// and extracting ATSC A/53 GA94, DirecTV, and SCTE-20 caption triplets on the
+/// fly without buffering the whole file in RAM.
+fn extract_ts_cea(
+    file: File,
+    path: &Path,
+    pkt_size: usize,
+    pkt_prefix: usize,
+) -> R<Vec<RawCaptionFrame>> {
+    let policy = crate::memory_budget::shared_policy();
+    let raw_chunk = crate::memory_budget::delivery_chunk_bytes(&policy, DEFAULT_TS_CHUNK_BYTES);
+    let chunk_packets = (raw_chunk / pkt_size).max(64);
+    let chunk_bytes = chunk_packets * pkt_size;
+    let max_pes_bytes: usize = if policy.bounded() {
+        let quarter = (policy.system_ceiling() / 4).min(usize::MAX as u64) as usize;
+        quarter.clamp(16 * 1024 * 1024, 256 * 1024 * 1024)
+    } else {
+        usize::MAX
+    };
+
+    let mut reader = BufReader::with_capacity(chunk_bytes, file);
+    let mut buf = vec![0u8; chunk_bytes];
+    let mut carry = 0usize;
+
+    let mut pmt_pid: Option<u16> = None;
+    let mut tables: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+    let mut video_tracks: BTreeMap<u16, VideoCodec> = BTreeMap::new();
+    let mut pending_pes: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+    let mut last_pts_ms: BTreeMap<u16, u64> = BTreeMap::new();
+    let mut frames: Vec<RawCaptionFrame> = Vec::new();
+
+    loop {
+        let mut filled = carry;
+        while filled < buf.len() {
+            let n = reader
+                .read(&mut buf[filled..])
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled < pkt_size {
+            break;
+        }
+        let usable = (filled / pkt_size) * pkt_size;
+        for packet in buf[..usable].chunks_exact(pkt_size) {
+            let p = &packet[pkt_prefix..pkt_prefix + 188];
+            if p[0] != 0x47 || (p[1] & 0x80) != 0 {
                 continue;
             }
-            for (payload_type, payload) in sei_messages(&nal) {
-                if payload_type != SEI_USER_DATA_REGISTERED_ITU_T_T35 {
-                    continue;
+            let pid = (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]);
+            let start = (p[1] & 0x40) != 0;
+            let control = (p[3] >> 4) & 3;
+            if (control & 1) == 0 {
+                continue;
+            }
+            let offset = if (control & 2) != 0 {
+                5 + usize::from(p[4])
+            } else {
+                4
+            };
+            let Some(payload) = p.get(offset..) else {
+                continue;
+            };
+            if payload.is_empty() {
+                continue;
+            }
+
+            if pid == 0 {
+                for table in ts_table_sections(pid, start, payload, &mut tables) {
+                    if table[0] == 0 && table.len() >= 12 && (table[5] & 1) != 0 && pmt_pid.is_none()
+                    {
+                        for entry in table[8..table.len() - 4].chunks_exact(4) {
+                            let program = u16::from_be_bytes([entry[0], entry[1]]);
+                            if program != 0 {
+                                pmt_pid = Some(
+                                    (u16::from(entry[2] & 0x1F) << 8) | u16::from(entry[3]),
+                                );
+                                break;
+                            }
+                        }
+                    }
                 }
-                let Some(user_data) = t35_caption_data(&payload) else {
-                    continue;
-                };
-                for (service, data) in cc_capsules(user_data) {
-                    match service {
-                        0 => segment.cea608.push(data),
-                        number => segment.cea708.push((data, number)),
+            } else if Some(pid) == pmt_pid {
+                for table in ts_table_sections(pid, start, payload, &mut tables) {
+                    if table[0] != 2 || table.len() < 16 || (table[5] & 1) == 0 {
+                        continue;
+                    }
+                    let info_len =
+                        (usize::from(table[10] & 0x0F) << 8) | usize::from(table[11]);
+                    let mut pos = 12 + info_len;
+                    while pos + 5 <= table.len() - 4 {
+                        let kind = table[pos];
+                        let stream_pid = (u16::from(table[pos + 1] & 0x1F) << 8)
+                            | u16::from(table[pos + 2]);
+                        let desc_len = (usize::from(table[pos + 3] & 0x0F) << 8)
+                            | usize::from(table[pos + 4]);
+                        let end = pos + 5 + desc_len;
+                        if end > table.len() - 4 {
+                            break;
+                        }
+                        let codec = match kind {
+                            0x01 | 0x02 => Some(VideoCodec::Mpeg2),
+                            0x1B => Some(VideoCodec::H264),
+                            0x24 => Some(VideoCodec::Hevc),
+                            _ => None,
+                        };
+                        if let Some(codec) = codec {
+                            video_tracks.entry(stream_pid).or_insert(codec);
+                        }
+                        pos = end;
+                    }
+                }
+            } else if let Some(&codec) = video_tracks.get(&pid) {
+                if start {
+                    if let Some(previous) = pending_pes.get_mut(&pid) {
+                        if !previous.is_empty() {
+                            flush_pes_captions(
+                                pid,
+                                codec,
+                                previous,
+                                &mut last_pts_ms,
+                                &mut frames,
+                            );
+                            previous.clear();
+                        }
+                    }
+                    pending_pes
+                        .entry(pid)
+                        .or_default()
+                        .extend_from_slice(payload);
+                } else if let Some(current) = pending_pes.get_mut(&pid) {
+                    if !current.is_empty() {
+                        if current.len().saturating_add(payload.len()) > max_pes_bytes {
+                            return Err(format!(
+                                "{} PES packet on PID {pid} exceeds active memory budget ({max_pes_bytes} bytes)",
+                                path.display()
+                            ));
+                        }
+                        current.extend_from_slice(payload);
                     }
                 }
             }
         }
-        if !segment.cea608.is_empty() || !segment.cea708.is_empty() {
-            out.push(segment);
+        carry = filled - usable;
+        if carry > 0 {
+            buf.copy_within(usable..filled, 0);
+        }
+        if filled < buf.len() {
+            break;
         }
     }
-    Ok(out)
+
+    for (pid, mut previous) in pending_pes {
+        if !previous.is_empty() {
+            if let Some(&codec) = video_tracks.get(&pid) {
+                flush_pes_captions(pid, codec, &previous, &mut last_pts_ms, &mut frames);
+            }
+            previous.clear();
+        }
+    }
+
+    if video_tracks.is_empty() {
+        return Err(format!("{} carries no picture track", path.display()));
+    }
+    Ok(frames)
 }
 
-/// The pictures of an MP4 file, each with its presentation time.
-fn mp4_pictures(path: &Path) -> R<Vec<Picture>> {
-    let mut file = File::open(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let tracks = mp4::read_tracks(path)?;
+fn flush_pes_captions(
+    pid: u16,
+    codec: VideoCodec,
+    pes: &[u8],
+    last_pts_ms: &mut BTreeMap<u16, u64>,
+    out: &mut Vec<RawCaptionFrame>,
+) {
+    let pts = match pes_pts(pes) {
+        Some(at_ms) => {
+            last_pts_ms.insert(pid, at_ms);
+            Some(at_ms)
+        }
+        None => last_pts_ms.get(&pid).copied(),
+    };
+    let Some(at_ms) = pts else {
+        return;
+    };
+    let body = pes_body(pes);
+    if body.is_empty() {
+        return;
+    }
+    let triplets = match codec {
+        VideoCodec::H264 => extract_annexb_sei_triplets(body, false),
+        VideoCodec::Hevc => extract_annexb_sei_triplets(body, true),
+        VideoCodec::Mpeg2 => extract_mpeg2_user_data_triplets(body),
+    };
+    if !triplets.is_empty() {
+        out.push(RawCaptionFrame { at_ms, triplets });
+    }
+}
+
+/// Extract PAT/PMT sections incrementally from transport stream packets.
+fn ts_table_sections(
+    pid: u16,
+    start: bool,
+    payload: &[u8],
+    buffers: &mut BTreeMap<u16, Vec<u8>>,
+) -> Vec<Vec<u8>> {
+    fn drain_sections(buffer: &mut Vec<u8>, data: &[u8], out: &mut Vec<Vec<u8>>) {
+        buffer.extend_from_slice(data);
+        let mut pos = 0usize;
+        while pos < buffer.len() {
+            if buffer[pos] == 0xFF {
+                pos = buffer.len();
+                break;
+            }
+            let section = &buffer[pos..];
+            if section.len() < 3 {
+                break;
+            }
+            let length = (usize::from(section[1] & 0x0F) << 8) | usize::from(section[2]);
+            if !(4..=1021).contains(&length) {
+                pos = buffer.len();
+                break;
+            }
+            let total = 3 + length;
+            if section.len() < total {
+                break;
+            }
+            out.push(section[..total].to_vec());
+            pos += total;
+        }
+        buffer.drain(..pos);
+    }
+
+    let buffer = buffers.entry(pid).or_default();
     let mut out = Vec::new();
+    if start {
+        let Some(&pointer) = payload.first() else {
+            return out;
+        };
+        let ptr = usize::from(pointer);
+        if 1 + ptr > payload.len() {
+            buffer.clear();
+            return out;
+        }
+        if !buffer.is_empty() {
+            drain_sections(buffer, &payload[1..1 + ptr], &mut out);
+            buffer.clear();
+        }
+        drain_sections(buffer, &payload[1 + ptr..], &mut out);
+    } else if !buffer.is_empty() {
+        drain_sections(buffer, payload, &mut out);
+    }
+    out
+}
+
+/// Stream video samples from an MP4 file one sample at a time (reusing a
+/// single sample buffer) and extract ATSC A/53 GA94 / DirecTV caption triplets
+/// from H.264 or HEVC SEI NAL units, respecting `ctts` composition timestamps.
+fn extract_mp4_cea(path: &Path) -> R<Vec<RawCaptionFrame>> {
+    let policy = crate::memory_budget::shared_policy();
+    let max_sample_bytes: usize = if policy.bounded() {
+        let quarter = (policy.system_ceiling() / 4).min(usize::MAX as u64) as usize;
+        quarter.clamp(16 * 1024 * 1024, 256 * 1024 * 1024)
+    } else {
+        usize::MAX
+    };
+
+    let mut file =
+        File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let tracks = mp4::read_tracks(path)?;
+    let mut saw_video = false;
+    let mut sample_buf = Vec::new();
+    let mut frames = Vec::new();
+
     for track in tracks.iter().filter(|track| track.is_video()) {
-        let scale = u64::from(track.timescale.max(1));
+        saw_video = true;
+        let is_hevc = track.codec.starts_with("hvc") || track.codec.starts_with("hev");
+        let length_size = if is_hevc {
+            track
+                .avcc_record
+                .get(21)
+                .map(|byte| usize::from(byte & 0x03) + 1)
+                .unwrap_or(4)
+        } else {
+            track
+                .avcc_record
+                .get(4)
+                .map(|byte| usize::from(byte & 0x03) + 1)
+                .unwrap_or(4)
+        };
+        let scale = u128::from(track.timescale.max(1));
         let mut ticks = track.media_start;
         for index in 0..track.sizes.len() {
-            let sample = mp4::read_sample(&mut file, track, index)?;
-            out.push(Picture {
-                at_ms: ticks * 1000 / scale,
-                annexb: avcc_to_annexb(&sample, &track.avcc_record),
-            });
-            ticks += u64::from(
+            let sample_len = usize::try_from(track.sizes[index]).unwrap_or(usize::MAX);
+            if sample_len > max_sample_bytes {
+                return Err(format!(
+                    "{} sample {index} ({sample_len} bytes) exceeds active memory budget",
+                    path.display()
+                ));
+            }
+            mp4::read_sample_into(&mut file, track, index, &mut sample_buf)?;
+            let ctts = track.composition_offsets.get(index).copied().unwrap_or(0);
+            let pts_ticks = (i128::from(ticks) + i128::from(ctts)).max(0) as u128;
+            let at_ms = (pts_ticks * 1000 / scale).min(u128::from(u64::MAX)) as u64;
+            let triplets =
+                extract_length_prefixed_sei_triplets(&sample_buf, length_size, is_hevc);
+            if !triplets.is_empty() {
+                frames.push(RawCaptionFrame { at_ms, triplets });
+            }
+            ticks = ticks.saturating_add(u64::from(
                 track
                     .sample_durations
                     .get(index)
                     .copied()
                     .unwrap_or(track.sample_delta),
-            );
+            ));
         }
     }
-    Ok(out)
+    if !saw_video {
+        return Err(format!("{} carries no picture track", path.display()));
+    }
+    Ok(frames)
 }
 
-/// The pictures one transport stream's PID carries, each with the presentation
-/// time its PES header states.
-///
-/// [`transport::demux`] concatenates the payload of every PES packet of a PID
-/// and does not keep the timestamps, so the packets are re-assembled here to
-/// time the caption data they carry.
-fn picture_segments(bytes: &[u8], pid: u16) -> Vec<Picture> {
-    let Some((size, prefix)) = transport::packet_layout(bytes) else {
-        return Vec::new();
-    };
-    if bytes.len() % size != 0 {
-        return Vec::new();
-    }
-    let mut out: Vec<Picture> = Vec::new();
-    let mut pending: Vec<u8> = Vec::new();
-    for packet in bytes.chunks_exact(size) {
-        let p = &packet[prefix..prefix + 188];
-        if p[0] != 0x47 {
-            break;
+/// Reorder picture caption triplets into presentation order, separate CEA-608
+/// Field 1 (`cc_type == 0`) from Field 2 (`cc_type == 1`), and reassemble
+/// multi-triplet / multi-picture CTA-708 DTVCC caption channel packets.
+fn assemble_cea_stream(mut raw_frames: Vec<RawCaptionFrame>) -> CeaStream {
+    raw_frames.sort_by_key(|frame| frame.at_ms);
+
+    let mut cea608_field1: Vec<(Vec<u8>, u64)> = Vec::new();
+    let mut cea608_field2: Vec<(Vec<u8>, u64)> = Vec::new();
+    let mut cea708: Vec<(Vec<u8>, u64, u8)> = Vec::new();
+
+    let mut dtv_buf: Vec<u8> = Vec::new();
+    let mut dtv_expected: usize = 0;
+    let mut dtv_pts_ms: u64 = 0;
+
+    let flush_dtvcc = |buf: &mut Vec<u8>,
+                       expected: &mut usize,
+                       pts_ms: u64,
+                       out: &mut Vec<(Vec<u8>, u64, u8)>| {
+        if *expected == 0 || buf.len() < *expected {
+            return;
         }
-        if ((u16::from(p[1] & 0x1f) << 8) | u16::from(p[2])) != pid {
-            continue;
-        }
-        let control = (p[3] >> 4) & 3;
-        if control & 1 == 0 {
-            continue;
-        }
-        let offset = if control & 2 != 0 {
-            5 + usize::from(p[4])
-        } else {
-            4
-        };
-        let Some(payload) = p.get(offset..) else {
-            continue;
-        };
-        if p[1] & 0x40 != 0 {
-            if let Some(at_ms) = pes_pts(&pending) {
-                out.push(Picture {
-                    at_ms,
-                    annexb: pes_body(&pending).to_vec(),
-                });
-                pending.clear();
+        buf.truncate(*expected);
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let start = pos;
+            let header = buf[pos];
+            pos += 1;
+            let mut service = (header >> 5) & 0x07;
+            let block_len = usize::from(header & 0x1F);
+            if service == 0 {
+                // Null Service Block Header terminates active service blocks.
+                break;
             }
-            pending.extend_from_slice(payload);
-        } else {
-            pending.extend_from_slice(payload);
+            if service == 7 {
+                let Some(&ext) = buf.get(pos) else {
+                    break;
+                };
+                service = ext & 0x3F;
+                pos += 1;
+                if service < 7 {
+                    break;
+                }
+            }
+            let Some(end) = pos.checked_add(block_len).filter(|&end| end <= buf.len()) else {
+                break;
+            };
+            if block_len > 0 {
+                out.push((buf[start..end].to_vec(), pts_ms, service));
+            }
+            pos = end;
+        }
+        buf.clear();
+        *expected = 0;
+    };
+
+    for frame in raw_frames {
+        let mut f1 = Vec::new();
+        let mut f2 = Vec::new();
+        for [hdr, d1, d2] in frame.triplets {
+            let valid = (hdr & 0x04) != 0;
+            if !valid {
+                continue;
+            }
+            match hdr & 0x03 {
+                0 => {
+                    f1.push(d1);
+                    f1.push(d2);
+                }
+                1 => {
+                    f2.push(d1);
+                    f2.push(d2);
+                }
+                3 => {
+                    // DTVCC_PACKET_START: d1 = (seq<<6) | packet_size_code, d2 = first payload byte.
+                    let size_code = usize::from(d1 & 0x3F);
+                    dtv_expected = if size_code == 0 { 127 } else { size_code * 2 - 1 };
+                    dtv_buf.clear();
+                    dtv_buf.push(d2);
+                    dtv_pts_ms = frame.at_ms;
+                    if dtv_buf.len() >= dtv_expected {
+                        flush_dtvcc(&mut dtv_buf, &mut dtv_expected, dtv_pts_ms, &mut cea708);
+                    }
+                }
+                2 => {
+                    // DTVCC_PACKET_DATA: continuation bytes of the active DTVCC packet.
+                    if dtv_expected > 0 && dtv_buf.len() < dtv_expected {
+                        dtv_buf.push(d1);
+                        if dtv_buf.len() < dtv_expected {
+                            dtv_buf.push(d2);
+                        }
+                        if dtv_buf.len() >= dtv_expected {
+                            flush_dtvcc(
+                                &mut dtv_buf,
+                                &mut dtv_expected,
+                                dtv_pts_ms,
+                                &mut cea708,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !f1.is_empty() {
+            cea608_field1.push((f1, frame.at_ms));
+        }
+        if !f2.is_empty() {
+            cea608_field2.push((f2, frame.at_ms));
         }
     }
-    if let Some(at_ms) = pes_pts(&pending) {
-        out.push(Picture {
-            at_ms,
-            annexb: pes_body(&pending).to_vec(),
-        });
+
+    CeaStream {
+        cea608_field1,
+        cea608_field2,
+        cea708,
     }
-    out
 }
 
 /// The body of an assembled PES packet, without its header.
@@ -1002,13 +1520,19 @@ fn pes_body(pes: &[u8]) -> &[u8] {
 }
 
 /// The presentation time of an assembled PES packet in milliseconds.
+///
+/// Accepts both `PTS_DTS_flags == 0b10` (`0x80`, PTS only) and `0b11` (`0xC0`,
+/// PTS followed by DTS) per ISO/IEC 13818-1 Table 2-21.
 fn pes_pts(pes: &[u8]) -> Option<u64> {
     if pes.len() < 14 || pes[..3] != [0, 0, 1] {
         return None;
     }
-    // The PTS flags sit in the first optional field byte; a set high bit means
-    // a presentation timestamp follows the header data length.
-    if pes[7] & 0xC0 != 0x80 {
+    let pts_dts_flags = pes[7] & 0xC0;
+    if pts_dts_flags != 0x80 && pts_dts_flags != 0xC0 {
+        return None;
+    }
+    let min_header_len = if pts_dts_flags == 0xC0 { 10 } else { 5 };
+    if pes[8] < min_header_len || pes.len() < 9 + usize::from(min_header_len) {
         return None;
     }
     let head = &pes[9..14];
@@ -1020,11 +1544,105 @@ fn pes_pts(pes: &[u8]) -> Option<u64> {
     Some(ticks / 90)
 }
 
-/// The NAL units of an Annex B elementary stream.
+/// Extract caption triplets from Annex B H.264 or HEVC SEI NAL units.
+fn extract_annexb_sei_triplets(stream: &[u8], is_hevc: bool) -> Vec<[u8; 3]> {
+    let mut out = Vec::new();
+    for nal in annexb_nal_units(stream) {
+        extract_sei_nal_triplets(nal, is_hevc, &mut out);
+    }
+    out
+}
+
+/// Extract caption triplets from length-prefixed (AVCC / HVCC) MP4 samples
+/// without copying the whole picture into an Annex B buffer.
+fn extract_length_prefixed_sei_triplets(
+    sample: &[u8],
+    length_size: usize,
+    is_hevc: bool,
+) -> Vec<[u8; 3]> {
+    let mut out = Vec::new();
+    let mut position = 0usize;
+    while position + length_size <= sample.len() {
+        let mut length = 0usize;
+        for offset in 0..length_size {
+            length = (length << 8) | usize::from(sample[position + offset]);
+        }
+        position += length_size;
+        let end = position.saturating_add(length).min(sample.len());
+        if length == 0 || end <= position {
+            break;
+        }
+        extract_sei_nal_triplets(&sample[position..end], is_hevc, &mut out);
+        position = end;
+    }
+    out
+}
+
+fn extract_sei_nal_triplets(nal: &[u8], is_hevc: bool, out: &mut Vec<[u8; 3]>) {
+    let rbsp_offset = if is_hevc {
+        if nal.len() < 2 {
+            return;
+        }
+        let nal_type = (nal[0] >> 1) & 0x3F;
+        if nal_type != HEVC_NAL_PREFIX_SEI && nal_type != HEVC_NAL_SUFFIX_SEI {
+            return;
+        }
+        2
+    } else {
+        if nal.is_empty() || (nal[0] & 0x1F) != H264_NAL_SEI {
+            return;
+        }
+        1
+    };
+    for (payload_type, payload) in sei_messages(&nal[rbsp_offset..]) {
+        if payload_type == SEI_USER_DATA_REGISTERED_ITU_T_T35 {
+            out.extend(t35_cc_triplets(&payload));
+        }
+    }
+}
+
+/// Extract caption triplets from MPEG-2 video `user_data_start_code` (`00 00 01 B2`).
 ///
-/// A start code is the three byte `00 00 01` or the four byte `00 00 00 01`,
-/// and the NAL unit of either begins after it. The zero bytes that belong to
-/// the next start code are not part of the unit they precede.
+/// Supports ATSC A/53 GA94 (`"GA94" 0x03 cc_data()`), wrapped ITU-T T.35
+/// (`0xB5 0x00 0x31 "GA94" 0x03`), and ANSI/SCTE-20 (`0x03`).
+fn extract_mpeg2_user_data_triplets(stream: &[u8]) -> Vec<[u8; 3]> {
+    let mut out = Vec::new();
+    let mut ud_start: Option<usize> = None;
+    let mut index = 0usize;
+    while index + 3 < stream.len() {
+        if stream[index] == 0 && stream[index + 1] == 0 && stream[index + 2] == 1 {
+            if let Some(start) = ud_start.take() {
+                parse_mpeg2_user_data(&stream[start..index], &mut out);
+            }
+            let code = stream[index + 3];
+            if code == MPEG2_USER_DATA_START_CODE {
+                ud_start = Some(index + 4);
+            }
+            index += 4;
+        } else {
+            index += 1;
+        }
+    }
+    if let Some(start) = ud_start {
+        parse_mpeg2_user_data(&stream[start..], &mut out);
+    }
+    out
+}
+
+fn parse_mpeg2_user_data(payload: &[u8], out: &mut Vec<[u8; 3]>) {
+    if payload.len() >= 5
+        && &payload[..4] == ATSC_USER_ID_GA94
+        && payload[4] == ATSC_USER_DATA_TYPE_CC
+    {
+        out.extend(parse_cc_data(&payload[5..]));
+    } else if payload.first() == Some(&T35_COUNTRY_USA) {
+        out.extend(t35_cc_triplets(payload));
+    } else if payload.first() == Some(&ATSC_USER_DATA_TYPE_CC) {
+        out.extend(parse_scte20_triplets(payload));
+    }
+}
+
+/// The NAL units of an Annex B elementary stream.
 fn annexb_nal_units(stream: &[u8]) -> Vec<&[u8]> {
     let mut out: Vec<&[u8]> = Vec::new();
     let mut start: Option<usize> = None;
@@ -1059,17 +1677,14 @@ fn annexb_nal_units(stream: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-/// The supplemental enhancement information messages of one SEI NAL unit.
-///
-/// The NAL header byte is skipped, the emulation prevention bytes are removed
-/// and each message is read as its payload type, its payload size and its
-/// payload.
-fn sei_messages(nal: &[u8]) -> Vec<(u8, Vec<u8>)> {
+/// Parse SEI messages from an SEI NAL unit's RBSP bytes (after the 1-byte
+/// H.264 or 2-byte HEVC NAL header).
+fn sei_messages(ebsp_body: &[u8]) -> Vec<(u8, Vec<u8>)> {
     let mut out: Vec<(u8, Vec<u8>)> = Vec::new();
-    if nal.is_empty() {
+    if ebsp_body.is_empty() {
         return out;
     }
-    let rbsp = de_emulate(&nal[1..]);
+    let rbsp = de_emulate(ebsp_body);
     let mut position = 0usize;
     while position + 1 < rbsp.len() {
         let (payload_type, next) = match ff_byte(&rbsp, position) {
@@ -1082,41 +1697,36 @@ fn sei_messages(nal: &[u8]) -> Vec<(u8, Vec<u8>)> {
             None => break,
         };
         position = next;
-        let end = position + payload_size;
+        let end = position.saturating_add(payload_size);
         if end > rbsp.len() {
             break;
         }
-        let Ok(payload_type) = u8::try_from(payload_type) else {
-            break;
-        };
-        out.push((payload_type, rbsp[position..end].to_vec()));
-        position = end;
-        // The RBSP trailing bits end the message list.
-        if position >= rbsp.len() {
-            break;
+        if let Ok(payload_type) = u8::try_from(payload_type) {
+            out.push((payload_type, rbsp[position..end].to_vec()));
         }
-        if rbsp[position] == 0x80 {
+        position = end;
+        if position >= rbsp.len() || rbsp[position] == 0x80 {
             break;
         }
     }
     out
 }
 
-/// Remove the emulation prevention bytes of an RBSP.
-fn de_emulate(rbsp: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(rbsp.len());
+/// Remove H.264/HEVC emulation prevention bytes (`00 00 03` -> `00 00`).
+fn de_emulate(ebsp: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(ebsp.len());
     let mut index = 0usize;
-    while index < rbsp.len() {
-        if index + 2 < rbsp.len()
-            && rbsp[index] == 0
-            && rbsp[index + 1] == 0
-            && rbsp[index + 2] == 3
+    while index < ebsp.len() {
+        if index + 2 < ebsp.len()
+            && ebsp[index] == 0
+            && ebsp[index + 1] == 0
+            && ebsp[index + 2] == 3
         {
             out.push(0);
             out.push(0);
             index += 3;
         } else {
-            out.push(rbsp[index]);
+            out.push(ebsp[index]);
             index += 1;
         }
     }
@@ -1138,75 +1748,132 @@ fn ff_byte(bytes: &[u8], mut position: usize) -> Option<(usize, usize)> {
     Some((value, position + 1))
 }
 
-/// The user data of an ITU-T T.35 registered user data message, when the
-/// message is the ATSC and DVB caption service.
+/// Parse ITU-T T.35 `user_data_registered_itu_t_t35` SEI payloads into
+/// ATSC A/53 / CTA-708 `cc_data()` 3-byte triplets.
 ///
-/// The message opens with the country code 0xB5 and the extension byte that
-/// follows it, then the sixteen bit provider code and the sixteen bit provider
-/// oriented code that name the caption service, then a one byte user data
-/// type. The caption packets follow.
-fn t35_caption_data(payload: &[u8]) -> Option<&[u8]> {
-    // The country code, its extension byte, the provider code, the provider
-    // oriented code and the user data type.
-    const HEADER: usize = 1 + 1 + 2 + 2 + 1;
-    if payload.len() < HEADER || payload[0] != CAPTION_COUNTRY_CODE {
-        return None;
+/// Per ITU-T T.35, `itu_t_t35_country_code = 0xB5` is 1 byte (an extension
+/// byte follows ONLY when `country_code == 0xFF`), followed directly by the
+/// 16-bit big-endian provider code:
+/// - `0x0031` (ATSC A/53 Part 4): `"GA94"` + `0x03` + `cc_data()`
+/// - `0x002F` (DirecTV / legacy ATSC): `0x03` + optional length byte + `cc_data()`
+fn t35_cc_triplets(payload: &[u8]) -> Vec<[u8; 3]> {
+    if payload.is_empty() {
+        return Vec::new();
     }
-    if u16::from_be_bytes([payload[2], payload[3]]) != CAPTION_PROVIDER_CODE {
-        return None;
+    let country = payload[0];
+    let mut pos = 1usize;
+    if country == 0xFF {
+        pos += 1;
     }
-    payload.get(HEADER..)
+    if country != T35_COUNTRY_USA || payload.len() < pos + 2 {
+        return Vec::new();
+    }
+    let provider = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
+    pos += 2;
+    match provider {
+        T35_PROVIDER_ATSC => {
+            if payload.len() < pos + 5 {
+                return Vec::new();
+            }
+            if &payload[pos..pos + 4] != ATSC_USER_ID_GA94 {
+                return Vec::new();
+            }
+            if payload[pos + 4] != ATSC_USER_DATA_TYPE_CC {
+                return Vec::new();
+            }
+            parse_cc_data(&payload[pos + 5..])
+        }
+        T35_PROVIDER_DIRECTV => {
+            if payload.len() < pos + 2 || payload[pos] != ATSC_USER_DATA_TYPE_CC {
+                return Vec::new();
+            }
+            let body = &payload[pos + 1..];
+            if body.len() >= 3 && usize::from(body[0]) == body.len() - 1 {
+                parse_cc_data(&body[1..])
+            } else if body.len() >= 3 && (body[0] & 0x40) == 0 && (body[1] & 0x40) != 0 {
+                parse_cc_data(&body[1..])
+            } else {
+                parse_cc_data(body)
+            }
+        }
+        _ => Vec::new(),
+    }
 }
 
-/// The CC data capsules of a caption service's user data.
-///
-/// Each capsule carries one byte holding its length followed by that many CEA
-/// caption bytes. A capsule whose first caption byte has its three high bits
-/// set is a CEA-708 service packet whose low five bits name the service; every
-/// other capsule carries CEA-608 data, whose bytes are control/character
-/// pairs.
-fn cc_capsules(user_data: &[u8]) -> Vec<(u8, Vec<u8>)> {
-    let mut out: Vec<(u8, Vec<u8>)> = Vec::new();
-    let mut position = 0usize;
-    while position < user_data.len() {
-        let length = usize::from(user_data[position]);
-        position += 1;
-        let end = position + length;
-        if length == 0 || end > user_data.len() {
+/// Parse an ATSC A/53 Part 4 `cc_data()` structure into 3-byte triplets.
+fn parse_cc_data(data: &[u8]) -> Vec<[u8; 3]> {
+    if data.len() < 2 {
+        return Vec::new();
+    }
+    let flags = data[0];
+    if (flags & 0x40) == 0 {
+        // process_cc_data_flag == 0
+        return Vec::new();
+    }
+    let cc_count = usize::from(flags & 0x1F);
+    let body = &data[2..]; // skip flags + em_data
+    let mut out = Vec::with_capacity(cc_count);
+    for i in 0..cc_count {
+        let off = i * 3;
+        if off + 3 > body.len() {
             break;
         }
-        let capsule = &user_data[position..end];
-        position = end;
-        if capsule[0] & 0xE0 == 0xE0 {
-            out.push((capsule[0] & 0x1F, capsule[1..].to_vec()));
-        } else {
-            out.push((0, capsule.to_vec()));
-        }
+        out.push([body[off], body[off + 1], body[off + 2]]);
     }
     out
 }
 
-/// One MP4 sample as an Annex B elementary stream.
-fn avcc_to_annexb(sample: &[u8], avcc: &[u8]) -> Vec<u8> {
-    let length_size = match avcc.get(4) {
-        Some(byte) => usize::from(byte & 0x03) + 1,
-        None => 4,
+/// Parse an ANSI/SCTE-20 MPEG-2 `user_data` payload (`0x03`) into Field 1 and
+/// Field 2 CEA-608 triplets.
+fn parse_scte20_triplets(data: &[u8]) -> Vec<[u8; 3]> {
+    if data.len() < 3 || data[0] != ATSC_USER_DATA_TYPE_CC || (data[1] & 0x01) == 0 {
+        return Vec::new();
+    }
+    let read_bits = |bit_pos: usize, count: usize| -> Option<u32> {
+        if bit_pos + count > data.len() * 8 {
+            return None;
+        }
+        let mut val = 0u32;
+        for k in 0..count {
+            let idx = bit_pos + k;
+            let bit = (data[idx / 8] >> (7 - (idx % 8))) & 1;
+            val = (val << 1) | u32::from(bit);
+        }
+        Some(val)
     };
-    let mut out: Vec<u8> = Vec::with_capacity(sample.len() + sample.len() / 4);
-    let mut position = 0usize;
-    while position + length_size <= sample.len() {
-        let mut length = 0usize;
-        for offset in 0..length_size {
-            length = (length << 8) | usize::from(sample[position + offset]);
-        }
-        position += length_size;
-        let end = (position + length).min(sample.len());
-        if length == 0 || end <= position {
+    let mut bit_pos = 16usize;
+    let Some(cc_count) = read_bits(bit_pos, 5) else {
+        return Vec::new();
+    };
+    bit_pos += 5;
+    let mut out = Vec::with_capacity(cc_count as usize);
+    for _ in 0..cc_count {
+        let Some(_priority) = read_bits(bit_pos, 2) else {
             break;
+        };
+        let Some(field_number) = read_bits(bit_pos + 2, 2) else {
+            break;
+        };
+        let Some(_line_offset) = read_bits(bit_pos + 4, 5) else {
+            break;
+        };
+        let Some(raw1) = read_bits(bit_pos + 9, 8) else {
+            break;
+        };
+        let Some(raw2) = read_bits(bit_pos + 17, 8) else {
+            break;
+        };
+        let Some(_marker) = read_bits(bit_pos + 25, 1) else {
+            break;
+        };
+        bit_pos += 26;
+        let d1 = (raw1 as u8).reverse_bits();
+        let d2 = (raw2 as u8).reverse_bits();
+        match field_number {
+            1 | 3 => out.push([0xFC, d1, d2]),
+            2 => out.push([0xFD, d1, d2]),
+            _ => {}
         }
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(&sample[position..end]);
-        position = end;
     }
     out
 }

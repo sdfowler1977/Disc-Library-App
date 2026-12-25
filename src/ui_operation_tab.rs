@@ -2087,6 +2087,119 @@ fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_captions_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("report");
+    let format = response["format"]
+        .as_str()
+        .unwrap_or("srt")
+        .to_ascii_uppercase();
+    let cues = response["cues"].as_u64().unwrap_or(0);
+    let cue_word = if cues == 1 { "cue" } else { "cues" };
+    let extra = &response["extra"];
+
+    let headline = match action {
+        "report" => {
+            let chars = response["characters"].as_u64().unwrap_or(0);
+            let overlaps = response["overlaps"].as_array().map_or(0, Vec::len);
+            let overlap_word = if overlaps == 1 { "overlap" } else { "overlaps" };
+            format!(
+                "Caption report · Format: {format} · {cues} {cue_word} · {chars} chars · {overlaps} {overlap_word}"
+            )
+        }
+        "convert" => format!("Converted captions · Format: {format} · {cues} {cue_word}"),
+        "conform" => {
+            let from = extra["from"]["label"].as_str().unwrap_or("?");
+            let to = extra["to"]["label"].as_str().unwrap_or("?");
+            format!(
+                "Conformed captions · {from} -> {to} fps · Format: {format} · {cues} {cue_word}"
+            )
+        }
+        "shift" => {
+            let offset = extra["offset_ms"].as_i64().unwrap_or(0);
+            format!(
+                "Shifted captions ({offset:+} ms) · Format: {format} · {cues} {cue_word}"
+            )
+        }
+        "fix_overlaps" => {
+            let policy = extra["policy"].as_str().unwrap_or("report");
+            let found = extra["overlaps"].as_array().map_or(0, Vec::len);
+            let resolved = extra["resolved_to"].as_u64().unwrap_or(cues);
+            format!(
+                "Overlap repair ({policy}) · {found} found -> {resolved} {cue_word} · Format: {format}"
+            )
+        }
+        "layout" => {
+            let cols = extra["columns"].as_u64().unwrap_or(42);
+            let max_lines = extra["max_lines"].as_u64().unwrap_or(2);
+            let splits = extra["split_cues"].as_u64().unwrap_or(0);
+            format!(
+                "Caption layout · {cols} cols · max {max_lines} lines · {splits} splits · {cues} {cue_word} ({format})"
+            )
+        }
+        "decode_cea" => match extra["cea"].as_str() {
+            Some("708") => {
+                let services = extra["services"].as_u64().unwrap_or(0);
+                format!(
+                    "Decoded CEA-708 · {services} service packets -> {cues} {cue_word} · Format: {format}"
+                )
+            }
+            _ => {
+                let channel = extra["channel"].as_u64().unwrap_or(1);
+                let packets = extra["packets"].as_u64().unwrap_or(0);
+                format!(
+                    "Decoded CEA-608 (CC{channel}) · {packets} packets -> {cues} {cue_word} · Format: {format}"
+                )
+            }
+        },
+        other => format!("Captions ({other}) · Format: {format} · {cues} {cue_word}"),
+    };
+    push_wrapped(&mut lines, headline);
+
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    if action == "report" {
+        if let (Some(first), Some(last)) = (
+            response["first_start_ms"].as_u64(),
+            response["last_end_ms"].as_u64(),
+        ) {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Span: {} -> {}",
+                    crate::captions_engine::format_vtt_time(first),
+                    crate::captions_engine::format_vtt_time(last),
+                ),
+            );
+        }
+        let rates = &response["frame_rates"];
+        if let (Some(src), Some(dst)) = (
+            rates["source"]["label"].as_str(),
+            rates["target"]["label"].as_str(),
+        ) {
+            push_wrapped(&mut lines, format!("Frame rates: {src} -> {dst} fps"));
+        }
+        let layout = &response["layout"];
+        if layout.is_object() {
+            let cols = layout["columns"].as_u64().unwrap_or(0);
+            let max_l = layout["max_lines"].as_u64().unwrap_or(0);
+            let over = layout["over_max_lines"].as_u64().unwrap_or(0);
+            let outside = layout["outside_safe_area"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Safe area: {cols} cols · max {max_l} lines · {over} over line limit · {outside} outside safe area"
+                ),
+            );
+        }
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -2208,6 +2321,12 @@ fn operation_result_lines(
             let lines = format_scene_collections_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Results"));
+            }
+        }
+        if kind == "captions" {
+            let lines = format_captions_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
             }
         }
         if resp
@@ -3535,6 +3654,8 @@ impl App {
                         }
                         if self.operation.kind == "layout_scaling" {
                             format_layout_scaling_lines(&v).join("\n")
+                        } else if self.operation.kind == "captions" {
+                            format_captions_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -3882,6 +4003,13 @@ impl App {
                 (_, "resume") => "Resume",
                 (_, "toggle") => "Toggle",
                 (_, "status") => "Status",
+                ("captions", "report") => "Report",
+                ("captions", "convert") => "Convert",
+                ("captions", "conform") => "Conform",
+                ("captions", "shift") => "Shift",
+                ("captions", "fix_overlaps") => "Fix overlaps",
+                ("captions", "layout") => "Layout",
+                ("captions", "decode_cea") => "Decode CEA",
                 ("scene_collections", "list") => "List",
                 ("scene_collections", "create") => "New col",
                 ("scene_collections", "show") => "Show",
@@ -7674,5 +7802,107 @@ mod operation_tests {
             lines.iter().any(|line| line.contains("Resource mode: STANDARD")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn format_captions_lines_renders_human_readable_summary_for_all_actions() {
+        let samples = [
+            serde_json::json!({
+                "action": "report",
+                "format": "srt",
+                "source": "/tmp/movie.srt",
+                "cues": 5,
+                "characters": 180,
+                "first_start_ms": 1000,
+                "last_end_ms": 24000,
+                "overlaps": [{"earlier": 0, "later": 1}],
+                "frame_rates": {
+                    "source": {"label": "29.97"},
+                    "target": {"label": "25"}
+                },
+                "layout": {
+                    "columns": 42,
+                    "max_lines": 2,
+                    "over_max_lines": 1,
+                    "outside_safe_area": 0
+                }
+            }),
+            serde_json::json!({
+                "action": "convert",
+                "format": "vtt",
+                "source": "/tmp/in.srt",
+                "output": "/tmp/out.vtt",
+                "cues": 5,
+                "extra": {}
+            }),
+            serde_json::json!({
+                "action": "conform",
+                "format": "srt",
+                "source": "/tmp/in.srt",
+                "output": "/tmp/out.srt",
+                "cues": 5,
+                "extra": {"from": {"label": "29.97"}, "to": {"label": "25"}}
+            }),
+            serde_json::json!({
+                "action": "shift",
+                "format": "srt",
+                "source": "/tmp/in.srt",
+                "output": "/tmp/out.srt",
+                "cues": 5,
+                "extra": {"offset_ms": 250}
+            }),
+            serde_json::json!({
+                "action": "fix_overlaps",
+                "format": "srt",
+                "source": "/tmp/in.srt",
+                "output": "/tmp/out.srt",
+                "cues": 4,
+                "extra": {"policy": "merge", "overlaps": [{"earlier": 0, "later": 1}], "resolved_to": 4}
+            }),
+            serde_json::json!({
+                "action": "layout",
+                "format": "srt",
+                "source": "/tmp/in.srt",
+                "output": "/tmp/out.srt",
+                "cues": 7,
+                "extra": {"columns": 20, "max_lines": 1, "split_cues": 2}
+            }),
+            serde_json::json!({
+                "action": "decode_cea",
+                "format": "srt",
+                "source": "/tmp/broadcast.ts",
+                "output": "/tmp/cc1.srt",
+                "cues": 2,
+                "extra": {"cea": "608", "channel": 1, "packets": 8}
+            }),
+            serde_json::json!({
+                "action": "decode_cea",
+                "format": "mcc",
+                "source": "/tmp/broadcast.ts",
+                "output": "/tmp/dtv.mcc",
+                "cues": 3,
+                "extra": {"cea": "708", "services": 4}
+            }),
+        ];
+        for sample in &samples {
+            let (lines, heading) = operation_result_lines("captions", Some(sample), "")
+                .expect("captions result formats human-readable lines");
+            assert_eq!(heading, "Details");
+            assert!(!lines.is_empty(), "{sample}");
+            for line in &lines {
+                assert!(
+                    !line.contains('{') && !line.contains('}'),
+                    "captions formatter leaked raw JSON: {line:?}"
+                );
+            }
+        }
+        let report_lines = format_captions_lines(&samples[0]);
+        assert!(report_lines[0].contains("Caption report"), "{report_lines:?}");
+        assert!(
+            report_lines.iter().any(|l| l.contains("00:00:01.000 -> 00:00:24.000")),
+            "{report_lines:?}"
+        );
+        let cea708_lines = format_captions_lines(&samples[7]);
+        assert!(cea708_lines[0].contains("Decoded CEA-708"), "{cea708_lines:?}");
     }
 }

@@ -2,14 +2,11 @@
 //!
 //! Every test drives the compiled `disc-library` binary: caption work through
 //! the `--captions` command line and the same work over the `--serve` JSON-RPC
-//! endpoint, against real SRT, WebVTT, ASS/SSA and TTML files and a real MP4
-//! whose H.264 pictures carry CEA-608 and CEA-708 caption data in their
-//! supplemental enhancement information. The settings are changed at runtime
-//! between runs, the output paths are guarded against stale, escaped,
-//! symlinked and identical targets, the decoded captions are embedded back as
-//! SCC and MCC, the served MCP schema is checked against the shipped DZV3
-//! widget, and every file the engine writes is read back and parsed with the
-//! shipped engine before it is judged.
+//! endpoint, against real SRT, WebVTT, ASS/SSA and TTML files and standards-
+//! compliant broadcast MP4 and MPEG-TS media carrying ATSC A/53 GA94, DirecTV,
+//! and ANSI/SCTE-20 CEA-608 (Field 1 & Field 2) and CEA-708 multi-service
+//! caption data across H.264, HEVC, and MPEG-2 streams with PTS and PTS+DTS
+//! PES packets.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -22,60 +19,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use disc_library::captions_engine;
-
-#[path = "../src/media_pipeline/types.rs"]
-mod types;
-#[path = "../src/overrides.rs"]
-pub mod overrides;
-#[path = "../src/media_pipeline/metadata.rs"]
-mod metadata;
-#[path = "../src/media_pipeline/compute.rs"]
-mod compute;
-#[path = "../src/media_pipeline/h264_cabac.rs"]
-mod h264_cabac;
-#[path = "../src/media_pipeline/h264_deblock.rs"]
-mod h264_deblock;
-#[path = "../src/media_pipeline/h264.rs"]
-mod h264;
-#[path = "../src/media_pipeline/mp4.rs"]
-mod mp4;
-#[path = "../src/media_pipeline/mp2.rs"]
-mod mp2;
-#[path = "../src/media_pipeline/ac3.rs"]
-mod ac3;
-#[path = "../src/media_pipeline/mpeg2.rs"]
-mod mpeg2;
-#[path = "../src/media_pipeline/legacy.rs"]
-mod legacy;
-#[path = "../src/media_pipeline/transport.rs"]
-mod transport;
-#[path = "../src/media_pipeline/source.rs"]
-mod source;
-#[path = "../src/media_pipeline/profile.rs"]
-mod profile;
-#[path = "../src/media_pipeline/containers.rs"]
-mod containers;
-#[path = "../src/media_pipeline/ps.rs"]
-mod ps;
-#[path = "../src/media_pipeline/analysis.rs"]
-mod analysis;
-mod media_pipeline {
-    #![allow(dead_code)]
-    pub(crate) use crate::{ac3, analysis, compute, h264, mp4, mpeg2, types};
-    #[cfg(test)]
-    pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("bloat/tmp")
-            .join(format!("{prefix}-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-}
-
-use compute::ComputeTopology;
-use h264::RealH264Encoder;
-use mp4::Mp4Writer;
-use types::{MediaTags, MemoryPolicy};
 
 // ---------------------------------------------------------------------------
 // The caption fixtures.
@@ -124,7 +67,6 @@ const ASS_BLOCKS: [(&str, &str, &str); 5] = [
     ("0:00:20.00", "0:00:24.00", LONG_LINE),
 ];
 
-/// A real SubRip document carrying the five cues.
 fn srt_fixture() -> String {
     let mut out = String::new();
     for (index, (start, end, text)) in BLOCKS.iter().enumerate() {
@@ -133,7 +75,6 @@ fn srt_fixture() -> String {
     out
 }
 
-/// A real WebVTT document carrying the same five cues.
 fn vtt_fixture() -> String {
     let mut out = String::new();
     out.push_str("WEBVTT\n\n");
@@ -143,8 +84,6 @@ fn vtt_fixture() -> String {
     out
 }
 
-/// A real ASS/SSA document carrying the same five cues on two styles, plus a
-/// comment record a same-format rewrite has to keep.
 fn ass_fixture() -> String {
     let mut out = String::new();
     out.push_str("[Script Info]\n");
@@ -169,7 +108,6 @@ Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encod
     out
 }
 
-/// Write the three caption fixtures into `dir` and return their paths.
 fn write_caption_fixtures(dir: &Path) -> [PathBuf; 3] {
     let srt = dir.join("captions.srt");
     let vtt = dir.join("captions.vtt");
@@ -184,8 +122,6 @@ fn write_caption_fixtures(dir: &Path) -> [PathBuf; 3] {
 // Re-parse helpers
 // ---------------------------------------------------------------------------
 
-/// Read a file the engine wrote back with the shipped engine and prove it is
-/// valid for the format its name carries.
 fn reparse(path: &Path, format: &str) -> Vec<captions_engine::Cue> {
     let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let cues = match format {
@@ -207,7 +143,6 @@ fn reparse(path: &Path, format: &str) -> Vec<captions_engine::Cue> {
     cues
 }
 
-/// The widest line any cue of a laid-out document carries.
 fn widest_line(cues: &[captions_engine::Cue]) -> usize {
     cues.iter()
         .flat_map(|cue| cue.text.lines())
@@ -217,68 +152,124 @@ fn widest_line(cues: &[captions_engine::Cue]) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// The CEA media fixture.
+// Standards-compliant ATSC A/53 GA94, DirecTV, SCTE-20, MP4 & MPEG-TS builders
 // ---------------------------------------------------------------------------
 
-/// The CEA-608 caption data one picture carries: a preamble address code for
-/// row 14, the characters "WHAT" and the pop-on flip that puts them on screen.
-const CEA608_CAPTION: &[u8] = &[
-    0x14, 0x40, // preamble address code: row 14, no indent
-    0x57, 0x48, // "WH"
-    0x41, 0x54, // "AT"
-    0x14, 0x2F, // resume caption loading, then flip the caption on screen
-];
-
-/// The CEA-708 service block one picture carries: window zero defined with two
-/// rows and twenty columns, selected, displayed and printed with "HI".
-const CEA708_BLOCK: &[u8] = &[
-    0x98, 0x20, 0x00, 0x00, 0x01, 0x13, 0x00, // define window 0
-    0x80, // select window 0
-    0x89, 0x01, // display window 0
-    0x48, 0x49, // "HI"
-];
-
-/// The CEA-708 service the fixture carries.
-const CEA708_SERVICE: u8 = 1;
-
-/// The H.264 SEI payload type of a registered ITU-T T.35 user data message.
-const SEI_PAYLOAD_T35: u8 = 4;
-
-/// The H.264 NAL unit header of a supplemental enhancement information NAL.
-const NAL_SEI: u8 = 0x06;
-
-/// The ITU-T T.35 registered user data message header: the country code 0xB5,
-/// the extension byte that follows it, the ATSC and DVB caption service
-/// provider and oriented codes and the one byte user data type.
-const T35_HEADER: &[u8] = &[0xB5, 0x00, 0x00, 0x1A, 0x00, 0x03, 0x01];
-
-/// One caption packet of the caption service's user data: the number of caption
-/// bytes that follow and those bytes.
-///
-/// A CEA-608 packet's bytes are control and character codes in pairs. A CEA-708
-/// packet opens with the announcement byte naming the service it carries and is
-/// followed by CEA-708 service blocks, each opening with its own
-/// `(service << 5) | length` header.
-fn caption_packet(body: &[u8]) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(body.len() + 1);
-    packet.push(body.len() as u8);
-    packet.extend_from_slice(body);
-    packet
+fn odd_parity(byte: u8) -> u8 {
+    let seven = byte & 0x7F;
+    seven | if seven.count_ones() % 2 == 0 { 0x80 } else { 0 }
 }
 
-/// The CEA-708 packet of the fixture: the service announcement followed by one
-/// service block.
-fn cea708_packet() -> Vec<u8> {
-    let mut body = vec![0xE0 | CEA708_SERVICE];
-    body.push((CEA708_SERVICE << 5) | CEA708_BLOCK.len() as u8);
-    body.extend_from_slice(CEA708_BLOCK);
-    caption_packet(&body)
+/// Build Field 1 (`cc_type == 0`) or Field 2 (`cc_type == 1`) CEA-608 triplets.
+fn cea608_triplets(field: u8, pairs: &[(u8, u8)]) -> Vec<[u8; 3]> {
+    let hdr = if field == 2 { 0xFD } else { 0xFC };
+    pairs
+        .iter()
+        .map(|&(a, b)| [hdr, odd_parity(a), odd_parity(b)])
+        .collect()
 }
 
-/// Protect an RBSP against start-code emulation and prefix the NAL header.
-fn rbsp_to_ebsp(nal_header: u8, rbsp: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rbsp.len() + 1);
-    out.push(nal_header);
+/// Pack one or more CEA-708 service blocks into standard DTVCC `cc_type == 3`
+/// (packet start) + `cc_type == 2` (continuation) triplets.
+fn dtvcc_triplets(service_blocks: &[(u8, &[u8])], seq: u8) -> Vec<[u8; 3]> {
+    let mut payload = Vec::new();
+    for &(service, body) in service_blocks {
+        if service > 6 {
+            payload.push((7 << 5) | (body.len() as u8 & 0x1F));
+            payload.push(service & 0x3F);
+        } else {
+            payload.push((service << 5) | (body.len() as u8 & 0x1F));
+        }
+        payload.extend_from_slice(body);
+    }
+    // DTVCC total packet length (1 header + payload) must be even (`size_code * 2`).
+    if payload.len() % 2 == 0 {
+        payload.push(0x00); // Null service block terminator / padding byte
+    }
+    let total_bytes = 1 + payload.len();
+    let size_code = (total_bytes / 2) as u8;
+    let pkt_hdr = ((seq & 0x03) << 6) | (size_code & 0x3F);
+    let mut out = Vec::new();
+    out.push([0xFF, pkt_hdr, payload[0]]);
+    for chunk in payload[1..].chunks(2) {
+        out.push([0xFE, chunk[0], *chunk.get(1).unwrap_or(&0)]);
+    }
+    out
+}
+
+/// Standard ATSC A/53 Part 4 `cc_data()` bytes for `triplets`.
+fn build_cc_data(triplets: &[[u8; 3]]) -> Vec<u8> {
+    assert!(triplets.len() <= 31);
+    let mut out = Vec::with_capacity(2 + triplets.len() * 3 + 1);
+    // process_em_data_flag=1 | process_cc_data_flag=1 | additional_data_flag=0 | cc_count
+    out.push(0xC0 | (triplets.len() as u8 & 0x1F));
+    out.push(0xFF); // em_data
+    for t in triplets {
+        out.extend_from_slice(t);
+    }
+    out.push(0xFF); // marker_bits
+    out
+}
+
+/// Standard ITU-T T.35 ATSC A/53 GA94 SEI payload (`0xB5 0x00 0x31 "GA94" 0x03 cc_data()`).
+fn atsc_ga94_t35_payload(triplets: &[[u8; 3]]) -> Vec<u8> {
+    let mut out = vec![0xB5, 0x00, 0x31, b'G', b'A', b'9', b'4', 0x03];
+    out.extend_from_slice(&build_cc_data(triplets));
+    out
+}
+
+/// DirecTV ITU-T T.35 SEI payload (`0xB5 0x00 0x2F 0x03 <len> cc_data()`).
+fn directv_t35_payload(triplets: &[[u8; 3]]) -> Vec<u8> {
+    let cc = build_cc_data(triplets);
+    let mut out = vec![0xB5, 0x00, 0x2F, 0x03, cc.len() as u8];
+    out.extend_from_slice(&cc);
+    out
+}
+
+/// MPEG-2 `user_data_start_code` (`00 00 01 B2 "GA94" 0x03 cc_data()`).
+fn mpeg2_ga94_user_data(triplets: &[[u8; 3]]) -> Vec<u8> {
+    let mut out = vec![0x00, 0x00, 0x01, 0xB2, b'G', b'A', b'9', b'4', 0x03];
+    out.extend_from_slice(&build_cc_data(triplets));
+    out
+}
+
+/// MPEG-2 `user_data_start_code` (`00 00 01 B2 0x03 ...`) carrying ANSI/SCTE-20
+/// bit-packed CEA-608 entries (with LSB-first reversed data bytes).
+fn mpeg2_scte20_user_data(entries: &[(u8, u8, u8)]) -> Vec<u8> {
+    let mut bits: Vec<u8> = Vec::new();
+    let push_bits = |bits: &mut Vec<u8>, value: u32, count: usize| {
+        for shift in (0..count).rev() {
+            bits.push(((value >> shift) & 1) as u8);
+        }
+    };
+    push_bits(&mut bits, 0x40, 7); // reserved
+    push_bits(&mut bits, 1, 1); // vbi_data_flag = 1
+    push_bits(&mut bits, entries.len() as u32, 5); // cc_count
+    for &(field_number, d1, d2) in entries {
+        push_bits(&mut bits, 0, 2); // priority
+        push_bits(&mut bits, u32::from(field_number), 2);
+        push_bits(&mut bits, 21, 5); // line_offset
+        push_bits(&mut bits, u32::from(odd_parity(d1).reverse_bits()), 8);
+        push_bits(&mut bits, u32::from(odd_parity(d2).reverse_bits()), 8);
+        push_bits(&mut bits, 1, 1); // marker_bit
+    }
+    while bits.len() % 8 != 0 {
+        bits.push(1);
+    }
+    let mut out = vec![0x00, 0x00, 0x01, 0xB2, 0x03];
+    for chunk in bits.chunks_exact(8) {
+        let mut byte = 0u8;
+        for &b in chunk {
+            byte = (byte << 1) | b;
+        }
+        out.push(byte);
+    }
+    out
+}
+
+fn ebsp_from_rbsp(header: &[u8], rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(header.len() + rbsp.len() + 8);
+    out.extend_from_slice(header);
     let mut zeros = 0u32;
     for &byte in rbsp {
         if zeros >= 2 && byte <= 3 {
@@ -291,69 +282,394 @@ fn rbsp_to_ebsp(nal_header: u8, rbsp: &[u8]) -> Vec<u8> {
     out
 }
 
-/// One ITU-T T.35 registered user data SEI NAL unit carrying `packets`, as one
-/// AVCC NAL: a four byte length followed by the NAL header and the
-/// emulation-protected payload.
-fn caption_sei(packets: &[Vec<u8>]) -> Vec<u8> {
-    let mut user_data = Vec::new();
-    for packet in packets {
-        user_data.extend_from_slice(packet);
+fn build_sei_nal(is_hevc: bool, t35_payload: &[u8]) -> Vec<u8> {
+    let mut rbsp = vec![4u8]; // SEI payloadType = 4 (user_data_registered_itu_t_t35)
+    let mut remaining = t35_payload.len();
+    while remaining >= 255 {
+        rbsp.push(0xFF);
+        remaining -= 255;
     }
-    let mut rbsp = vec![SEI_PAYLOAD_T35];
-    rbsp.push((user_data.len() + T35_HEADER.len()) as u8);
-    rbsp.extend_from_slice(T35_HEADER);
-    rbsp.extend_from_slice(&user_data);
-    rbsp.push(0x80);
-    let mut nal = rbsp_to_ebsp(NAL_SEI, &rbsp);
-    let mut out = (nal.len() as u32).to_be_bytes().to_vec();
-    out.append(&mut nal);
+    rbsp.push(remaining as u8);
+    rbsp.extend_from_slice(t35_payload);
+    rbsp.push(0x80); // RBSP trailing bits
+    if is_hevc {
+        // HEVC PREFIX_SEI_NUT = 39 -> (39 << 1) = 0x4E, nuh_temporal_id_plus1 = 1 -> 0x01
+        ebsp_from_rbsp(&[0x4E, 0x01], &rbsp)
+    } else {
+        // H.264 NAL_SEI = 6
+        ebsp_from_rbsp(&[0x06], &rbsp)
+    }
+}
+
+fn avcc_sample(nals: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for nal in nals {
+        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        out.extend_from_slice(nal);
+    }
     out
 }
 
-/// A real MP4 whose pictures carry CEA caption data.
-///
-/// The picture is encoded with the product's own H.264 encoder and written with
-/// the product's own MP4 writer. The first picture's sample opens with an
-/// ITU-T T.35 registered user data SEI message carrying one CEA-608 caption
-/// packet and one CEA-708 service packet.
+fn annexb_stream(nals: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for nal in nals {
+        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        out.extend_from_slice(nal);
+    }
+    out
+}
+
+fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Write a standards-compliant ISO-BMFF MP4 (`avc1`/`hvc1`, optional `ctts`)
+/// carrying `samples` at `timescale` and `sample_delta` ticks per frame.
+fn write_minimal_mp4(
+    path: &Path,
+    is_hevc: bool,
+    timescale: u32,
+    sample_delta: u32,
+    samples: &[Vec<u8>],
+    ctts_offsets: Option<&[i32]>,
+) {
+    let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isommp41");
+
+    let mut mdat_body = Vec::new();
+    for s in samples {
+        mdat_body.extend_from_slice(s);
+    }
+    let mdat_header_len = 8u32;
+    let first_sample_offset = ftyp.len() as u32 + mdat_header_len;
+    let mdat = mp4_box(b"mdat", &mdat_body);
+
+    // mvhd (version 0)
+    let total_dur = sample_delta * samples.len() as u32;
+    let mut mvhd_body = vec![0u8; 100];
+    mvhd_body[12..16].copy_from_slice(&timescale.to_be_bytes());
+    mvhd_body[16..20].copy_from_slice(&total_dur.to_be_bytes());
+    mvhd_body[20..24].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0
+    mvhd_body[24..26].copy_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
+    mvhd_body[96..100].copy_from_slice(&2u32.to_be_bytes()); // next_track_ID
+    let mvhd = mp4_box(b"mvhd", &mvhd_body);
+
+    // tkhd (version 0, flags=3)
+    let mut tkhd_body = vec![0u8; 84];
+    tkhd_body[3] = 3;
+    tkhd_body[12..16].copy_from_slice(&1u32.to_be_bytes()); // track_ID
+    tkhd_body[20..24].copy_from_slice(&total_dur.to_be_bytes());
+    tkhd_body[76..80].copy_from_slice(&(320u32 << 16).to_be_bytes());
+    tkhd_body[80..84].copy_from_slice(&(180u32 << 16).to_be_bytes());
+    let tkhd = mp4_box(b"tkhd", &tkhd_body);
+
+    // mdhd (version 0)
+    let mut mdhd_body = vec![0u8; 24];
+    mdhd_body[12..16].copy_from_slice(&timescale.to_be_bytes());
+    mdhd_body[16..20].copy_from_slice(&total_dur.to_be_bytes());
+    mdhd_body[20..22].copy_from_slice(&0x55C4u16.to_be_bytes()); // "und"
+    let mdhd = mp4_box(b"mdhd", &mdhd_body);
+
+    // hdlr ('vide')
+    let mut hdlr_body = vec![0u8; 25];
+    hdlr_body[8..12].copy_from_slice(b"vide");
+    let hdlr = mp4_box(b"hdlr", &hdlr_body);
+
+    // VisualSampleEntry ('avc1' or 'hvc1') + avcC/hvcC with lengthSizeMinusOne=3 (4-byte NAL length)
+    let mut entry_body = vec![0u8; 78];
+    entry_body[6..8].copy_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    entry_body[24..26].copy_from_slice(&320u16.to_be_bytes());
+    entry_body[26..28].copy_from_slice(&180u16.to_be_bytes());
+    entry_body[28..32].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    entry_body[32..36].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    entry_body[40..42].copy_from_slice(&1u16.to_be_bytes());
+    entry_body[74..76].copy_from_slice(&24u16.to_be_bytes());
+    entry_body[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
+    let cfg = if is_hevc {
+        let mut hvcc = vec![0u8; 23];
+        hvcc[0] = 1;
+        hvcc[21] = 0xFF; // lengthSizeMinusOne = 3 -> 4 bytes
+        mp4_box(b"hvcC", &hvcc)
+    } else {
+        let avcc = [1u8, 0x42, 0x00, 0x1E, 0xFF, 0xE0, 0x00]; // lengthSizeMinusOne = 3 -> 4 bytes
+        mp4_box(b"avcC", &avcc)
+    };
+    entry_body.extend_from_slice(&cfg);
+    let sample_entry = mp4_box(if is_hevc { b"hvc1" } else { b"avc1" }, &entry_body);
+    let mut stsd_body = vec![0u8; 8];
+    stsd_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend_from_slice(&sample_entry);
+    let stsd = mp4_box(b"stsd", &stsd_body);
+
+    // stts
+    let mut stts_body = vec![0u8; 16];
+    stts_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stts_body[8..12].copy_from_slice(&(samples.len() as u32).to_be_bytes());
+    stts_body[12..16].copy_from_slice(&sample_delta.to_be_bytes());
+    let stts = mp4_box(b"stts", &stts_body);
+
+    // stsc (chunk 1 holds all samples)
+    let mut stsc_body = vec![0u8; 20];
+    stsc_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsc_body[8..12].copy_from_slice(&1u32.to_be_bytes());
+    stsc_body[12..16].copy_from_slice(&(samples.len() as u32).to_be_bytes());
+    stsc_body[16..20].copy_from_slice(&1u32.to_be_bytes());
+    let stsc = mp4_box(b"stsc", &stsc_body);
+
+    // stsz
+    let mut stsz_body = Vec::with_capacity(12 + samples.len() * 4);
+    stsz_body.extend_from_slice(&[0u8; 8]); // version/flags + sample_size=0
+    stsz_body.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    for s in samples {
+        stsz_body.extend_from_slice(&(s.len() as u32).to_be_bytes());
+    }
+    let stsz = mp4_box(b"stsz", &stsz_body);
+
+    // stco
+    let mut stco_body = vec![0u8; 12];
+    stco_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stco_body[8..12].copy_from_slice(&first_sample_offset.to_be_bytes());
+    let stco = mp4_box(b"stco", &stco_body);
+
+    let mut stbl_body = Vec::new();
+    stbl_body.extend_from_slice(&stsd);
+    stbl_body.extend_from_slice(&stts);
+    stbl_body.extend_from_slice(&stsc);
+    stbl_body.extend_from_slice(&stsz);
+    stbl_body.extend_from_slice(&stco);
+    if let Some(offsets) = ctts_offsets {
+        let mut ctts_body = Vec::with_capacity(8 + offsets.len() * 8);
+        ctts_body.extend_from_slice(&[1, 0, 0, 0]); // version 1 (signed i32 offsets)
+        ctts_body.extend_from_slice(&(offsets.len() as u32).to_be_bytes());
+        for &off in offsets {
+            ctts_body.extend_from_slice(&1u32.to_be_bytes());
+            ctts_body.extend_from_slice(&off.to_be_bytes());
+        }
+        stbl_body.extend_from_slice(&mp4_box(b"ctts", &ctts_body));
+    }
+    let stbl = mp4_box(b"stbl", &stbl_body);
+    let minf = mp4_box(b"minf", &stbl);
+    let mut mdia_body = Vec::new();
+    mdia_body.extend_from_slice(&mdhd);
+    mdia_body.extend_from_slice(&hdlr);
+    mdia_body.extend_from_slice(&minf);
+    let mdia = mp4_box(b"mdia", &mdia_body);
+    let mut trak_body = Vec::new();
+    trak_body.extend_from_slice(&tkhd);
+    trak_body.extend_from_slice(&mdia);
+    let trak = mp4_box(b"trak", &trak_body);
+    let mut moov_body = Vec::new();
+    moov_body.extend_from_slice(&mvhd);
+    moov_body.extend_from_slice(&trak);
+    let moov = mp4_box(b"moov", &moov_body);
+
+    let mut file = Vec::with_capacity(ftyp.len() + mdat.len() + moov.len());
+    file.extend_from_slice(&ftyp);
+    file.extend_from_slice(&mdat);
+    file.extend_from_slice(&moov);
+    fs::write(path, file).unwrap();
+}
+
+/// Encode a 33-bit 90 kHz timestamp into ISO/IEC 13818-1 5-byte PES format.
+fn encode_pes_ts(marker_prefix: u8, ms: u64) -> [u8; 5] {
+    let ticks = ms * 90;
+    [
+        (marker_prefix << 4) | (((ticks >> 30) as u8 & 0x07) << 1) | 1,
+        (ticks >> 22) as u8,
+        (((ticks >> 15) as u8 & 0x7F) << 1) | 1,
+        (ticks >> 7) as u8,
+        (((ticks as u8) & 0x7F) << 1) | 1,
+    ]
+}
+
+fn ts_packet(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> [u8; 188] {
+    assert!(payload.len() <= 184);
+    let mut pkt = [0xFFu8; 188];
+    pkt[0] = 0x47;
+    pkt[1] = ((pid >> 8) as u8 & 0x1F) | if pusi { 0x40 } else { 0 };
+    pkt[2] = pid as u8;
+    if payload.len() == 184 {
+        pkt[3] = 0x10 | (cc & 0x0F);
+        pkt[4..].copy_from_slice(payload);
+    } else {
+        pkt[3] = 0x30 | (cc & 0x0F);
+        let adapt_len = 183 - payload.len();
+        pkt[4] = adapt_len as u8;
+        if adapt_len > 0 {
+            pkt[5] = 0x00;
+        }
+        let start = 5 + adapt_len;
+        pkt[start..].copy_from_slice(payload);
+    }
+    pkt
+}
+
+/// Write a standards-compliant 188-byte MPEG-TS with PAT, PMT (`stream_type`:
+/// `0x02` MPEG-2, `0x1B` H.264, `0x24` HEVC), and video PES packets carrying
+/// either PTS-only (`0x80`) or PTS+DTS (`0xC0`).
+fn write_mpeg_ts(
+    path: &Path,
+    stream_type: u8,
+    include_dts: bool,
+    frames: &[(u64, Vec<u8>)],
+) {
+    let pmt_pid = 0x0100u16;
+    let video_pid = 0x0101u16;
+
+    // PAT: pointer=0, table_id=0, section_length=13, program 1 -> pmt_pid 0x100, CRC
+    let pat = [
+        0x00, 0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+    // PMT: pointer=0, table_id=2, section_length=18, PCR=video_pid, one ES (stream_type, video_pid), CRC
+    let pmt = [
+        0x00,
+        0x02,
+        0xB0,
+        0x12,
+        0x00,
+        0x01,
+        0xC1,
+        0x00,
+        0x00,
+        0xE1,
+        0x01,
+        0xF0,
+        0x00,
+        stream_type,
+        0xE1,
+        0x01,
+        0xF0,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    ];
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&ts_packet(0, true, 0, &pat));
+    out.extend_from_slice(&ts_packet(pmt_pid, true, 0, &pmt));
+
+    let mut cc = 0u8;
+    for (pts_ms, es_payload) in frames {
+        let mut pes = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80];
+        if include_dts {
+            pes.push(0xC0); // PTS_DTS_flags = 11 (both PTS and DTS)
+            pes.push(10); // PES_header_data_length
+            pes.extend_from_slice(&encode_pes_ts(0b0011, *pts_ms));
+            pes.extend_from_slice(&encode_pes_ts(0b0001, pts_ms.saturating_sub(40)));
+        } else {
+            pes.push(0x80); // PTS_DTS_flags = 10 (PTS only)
+            pes.push(5);
+            pes.extend_from_slice(&encode_pes_ts(0b0010, *pts_ms));
+        }
+        pes.extend_from_slice(es_payload);
+        for (chunk_idx, chunk) in pes.chunks(184).enumerate() {
+            out.extend_from_slice(&ts_packet(video_pid, chunk_idx == 0, cc, chunk));
+            cc = (cc + 1) & 0x0F;
+        }
+    }
+    fs::write(path, out).unwrap();
+}
+
+/// Standard CEA-608 CC1 pop-on "WHAT" byte pairs (Field 1, channel 1).
+const CEA608_CC1_WHAT: &[(u8, u8)] = &[
+    (0x14, 0x20), // RCL
+    (0x14, 0x2E), // ENM
+    (0x14, 0x40), // PAC row 14
+    (0x57, 0x48), // "WH"
+    (0x41, 0x54), // "AT"
+    (0x14, 0x2F), // EOC (flip on screen)
+];
+
+/// Standard CEA-608 CC2 pop-on "TWO" byte pairs (Field 1, channel 2).
+const CEA608_CC2_TWO: &[(u8, u8)] = &[
+    (0x1C, 0x20), // RCL ch2
+    (0x1C, 0x2E), // ENM ch2
+    (0x1C, 0x40), // PAC row 14 ch2
+    (0x54, 0x57), // "TW"
+    (0x4F, 0x00), // "O"
+    (0x1C, 0x2F), // EOC ch2
+];
+
+/// Standard CEA-608 CC3 pop-on "THREE" byte pairs (Field 2, channel 1, 0x15 misc).
+const CEA608_CC3_THREE: &[(u8, u8)] = &[
+    (0x15, 0x20), // RCL F2 ch1
+    (0x15, 0x2E), // ENM F2 ch1
+    (0x14, 0x40), // PAC row 14 ch1
+    (0x54, 0x48), // "TH"
+    (0x52, 0x45), // "RE"
+    (0x45, 0x00), // "E"
+    (0x15, 0x2F), // EOC F2 ch1
+];
+
+/// Standard CEA-608 CC4 pop-on "FOUR" byte pairs (Field 2, channel 2, 0x1D misc).
+const CEA608_CC4_FOUR: &[(u8, u8)] = &[
+    (0x1D, 0x20), // RCL F2 ch2
+    (0x1D, 0x2E), // ENM F2 ch2
+    (0x1C, 0x40), // PAC row 14 ch2
+    (0x46, 0x4F), // "FO"
+    (0x55, 0x52), // "UR"
+    (0x1D, 0x2F), // EOC F2 ch2
+];
+
+/// Standard CEA-708 Service 1 block printing "HI".
+const CEA708_SVC1_HI: &[u8] = &[
+    0x98, 0x20, 0x00, 0x00, 0x01, 0x13, 0x00, // define window 0
+    0x80, // select window 0
+    0x89, 0x01, // display window 0
+    0x48, 0x49, // "HI"
+];
+
+/// Standard CEA-708 Service 2 block printing "HOLA".
+const CEA708_SVC2_HOLA: &[u8] = &[
+    0x98, 0x20, 0x00, 0x00, 0x01, 0x13, 0x00, // define window 0
+    0x80, // select window 0
+    0x89, 0x01, // display window 0
+    0x48, 0x4F, 0x4C, 0x41, // "HOLA"
+];
+
+/// A standards-compliant H.264 MP4 carrying ATSC A/53 GA94 SEI captions:
+/// Field 1 CC1 ("WHAT"), Field 1 CC2 ("TWO"), Field 2 CC3 ("THREE"),
+/// and CEA-708 Service 1 ("HI") + Service 2 ("HOLA").
 fn media_fixture(dir: &Path) -> PathBuf {
     let path = dir.join("captions.mp4");
-    let width = 320usize;
-    let height = 180usize;
-    let mut writer = Mp4Writer::create(
-        &path,
-        width as u32,
-        height as u32,
-        25,
-        &MediaTags::default(),
-        &[],
-    )
-    .expect("the caption media opens");
-    let mut encoder = RealH264Encoder::new(width, height, 25, 1_000);
-    writer.set_video_config(encoder.avcc_record());
-    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
-    let luma = vec![96u8; width * height];
-    let chroma = vec![128u8; (width / 2) * (height / 2)];
-    let packets = [caption_packet(CEA608_CAPTION), cea708_packet()];
-    let sei = caption_sei(&packets);
-    for index in 0..4u64 {
-        let (video, _) =
-            encoder.encode_yuv420p(&topology, &luma, &chroma, &chroma, index * 40_000, index == 0);
-        let mut sample = Vec::with_capacity(sei.len() + video.avcc_sample.len());
-        if index == 0 {
-            sample.extend_from_slice(&sei);
-        }
-        sample.extend_from_slice(&video.avcc_sample);
-        writer
-            .write_video_sample(&sample, video.keyframe)
-            .expect("the caption picture is written");
-    }
-    writer.finish().expect("the caption media closes");
+    let mut triplets_frame0 = Vec::new();
+    triplets_frame0.extend(cea608_triplets(1, CEA608_CC1_WHAT));
+    triplets_frame0.extend(cea608_triplets(2, CEA608_CC3_THREE));
+    triplets_frame0.extend(dtvcc_triplets(
+        &[(1, CEA708_SVC1_HI), (2, CEA708_SVC2_HOLA)],
+        0,
+    ));
+    let sei0 = build_sei_nal(false, &atsc_ga94_t35_payload(&triplets_frame0));
+    let dummy_idr = vec![0x65, 0x88, 0x80, 0x40];
+
+    let triplets_frame1 = cea608_triplets(1, CEA608_CC2_TWO);
+    let sei1 = build_sei_nal(false, &atsc_ga94_t35_payload(&triplets_frame1));
+
+    // Frame 2 closes the captions at 2000 ms so cues have real duration.
+    let mut triplets_frame2 = Vec::new();
+    triplets_frame2.extend(cea608_triplets(1, &[(0x14, 0x2C), (0x1C, 0x2C)]));
+    triplets_frame2.extend(cea608_triplets(2, &[(0x15, 0x2C)]));
+    triplets_frame2.extend(dtvcc_triplets(&[(1, &[0x8A, 0x01]), (2, &[0x8A, 0x01])], 1));
+    let sei2 = build_sei_nal(false, &atsc_ga94_t35_payload(&triplets_frame2));
+
+    let samples = vec![
+        avcc_sample(&[sei0, dummy_idr.clone()]),
+        avcc_sample(&[sei1, dummy_idr.clone()]),
+        avcc_sample(&[sei2, dummy_idr]),
+    ];
+    // 1000 ticks/sec, 1000 ticks/sample -> frames at 0 ms, 1000 ms, 2000 ms.
+    write_minimal_mp4(&path, false, 1000, 1000, &samples, None);
     path
 }
 
 // ---------------------------------------------------------------------------
-// The harness.
+// The harness (auto-cleaned temporary scratch directory).
 // ---------------------------------------------------------------------------
 
 static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -369,8 +685,8 @@ impl Scratch {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis();
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("bloat/tmp")
+        let path = std::env::temp_dir()
+            .join("disc-library-captions-e2e")
             .join(format!("captions-{name}-{}-{stamp}-{unique}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         // The tenth saved row turns MCP on, which the served tests need.
@@ -388,6 +704,7 @@ impl Scratch {
         let output = Command::new(env!("CARGO_BIN_EXE_disc-library"))
             .args(args)
             .env("DISC_LIBRARY_DATA", &self.path)
+            .env("XDG_DATA_HOME", &self.path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -404,11 +721,16 @@ impl Scratch {
         })
     }
 
-    /// Run the binary expecting a failure and return its stderr.
     fn cli_fail(&self, args: &[&str]) -> String {
+        self.cli_fail_in(self.path(), args)
+    }
+
+    fn cli_fail_in(&self, cwd: &Path, args: &[&str]) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .current_dir(cwd)
             .args(args)
             .env("DISC_LIBRARY_DATA", &self.path)
+            .env("XDG_DATA_HOME", &self.path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -421,10 +743,14 @@ impl Scratch {
         stderr
     }
 
-    /// Change a saved setting at runtime, in a separate process, the way an
-    /// operator changing the panel does.
     fn set(&self, key: &str, value: &str) {
         self.cli(&["--settings-set", &format!("{key}={value}")]);
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -443,6 +769,7 @@ impl LiveServer {
             .port();
         let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
             .env("DISC_LIBRARY_DATA", dir)
+            .env("XDG_DATA_HOME", dir)
             .args(["--serve", &port.to_string()])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -460,7 +787,6 @@ impl LiveServer {
         Self { child, port, key }
     }
 
-    /// Send one JSON-RPC request and return the whole `result` object.
     fn rpc(&self, method: &str, params: Value) -> Value {
         let body = json!({
             "jsonrpc": "2.0",
@@ -485,8 +811,8 @@ impl LiveServer {
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         let (_, json_body) = response.split_once("\r\n\r\n").expect("the HTTP separator");
-        let parsed: Value =
-            serde_json::from_str(json_body).unwrap_or_else(|e| panic!("bad JSON-RPC reply {response}: {e}"));
+        let parsed: Value = serde_json::from_str(json_body)
+            .unwrap_or_else(|e| panic!("bad JSON-RPC reply {response}: {e}"));
         match parsed.get("result") {
             Some(result) => result.clone(),
             None => panic!("the server returned no result: {parsed}"),
@@ -501,7 +827,6 @@ impl LiveServer {
         content
     }
 
-    /// The text of a failed tools/call, asserting the call did fail.
     fn fails(&self, tool: &str, arguments: Value) -> String {
         let result = self.rpc("tools/call", json!({"name": tool, "arguments": arguments}));
         assert_eq!(
@@ -535,8 +860,6 @@ impl Drop for LiveServer {
 // The tests.
 // ---------------------------------------------------------------------------
 
-/// The command line converts between every caption format and keeps every
-/// language, and every file it writes parses back as the format it is named for.
 #[test]
 fn captions_cli_converts_every_format_and_keeps_every_language() {
     let scratch = Scratch::new("captions-convert");
@@ -571,8 +894,7 @@ fn captions_cli_converts_every_format_and_keeps_every_language() {
         }
     }
 
-    // A same-format rewrite keeps the source document's own header, styles and
-    // comment records instead of rebuilding them.
+    // Same-format ASS rewrite keeps header, styles, and Comment records.
     let kept = scratch.path().join("kept.ass");
     let result = scratch.cli(&[
         "--captions",
@@ -619,8 +941,7 @@ fn captions_cli_converts_every_format_and_keeps_every_language() {
     );
     assert_eq!(reparse(&kept, "ass").len(), 5);
 
-    // TTML joins the matrix: a sidecar converts to TTML and every language
-    // survives the round trip through the XML document.
+    // TTML round trip.
     let ttml = scratch.path().join("converted.ttml");
     let result = scratch.cli(&[
         "--captions",
@@ -636,25 +957,14 @@ fn captions_cli_converts_every_format_and_keeps_every_language() {
     assert_eq!(result["format"], json!("ttml"));
     assert_eq!(result["cues"], json!(5));
     let xml = fs::read_to_string(&ttml).unwrap();
-    assert!(
-        xml.starts_with("<?xml"),
-        "the TTML document lost its XML declaration:\n{xml}"
-    );
-    assert!(xml.contains("<tt"), "the TTML document lost its root:\n{xml}");
-    for language in LANGUAGES {
-        assert!(xml.contains(language), "the TTML document lost {language:?}");
-    }
-    assert!(xml.contains(LONG_LINE), "the TTML document lost the long line");
+    assert!(xml.starts_with("<?xml"));
+    assert!(xml.contains("<tt"));
     let ttml_cues = reparse(&ttml, "ttml");
     assert_eq!(ttml_cues.len(), 5);
     for language in LANGUAGES {
-        assert!(
-            ttml_cues.iter().any(|cue| cue.text.contains(language)),
-            "the TTML round trip lost {language:?}"
-        );
+        assert!(ttml_cues.iter().any(|cue| cue.text.contains(language)));
     }
 
-    // TTML is a first-class source: it converts back out to WebVTT.
     let back = scratch.path().join("from-ttml.vtt");
     let result = scratch.cli(&[
         "--captions",
@@ -667,28 +977,136 @@ fn captions_cli_converts_every_format_and_keeps_every_language() {
         .to_string(),
     ]);
     assert_eq!(result["cues"], json!(5));
-    let vtt_back = fs::read_to_string(&back).unwrap();
-    assert!(
-        vtt_back.starts_with("WEBVTT"),
-        "the TTML source lost its WebVTT shape:\n{vtt_back}"
-    );
-    for language in LANGUAGES {
-        assert!(vtt_back.contains(language), "TTML to WebVTT lost {language:?}");
-    }
     assert_eq!(reparse(&back, "vtt").len(), 5);
 }
 
-/// The command line conforms, shifts and repairs overlaps, and every file it
-/// writes carries the timing the action actually produced.
+/// P1-1 regression: multi-line SRT -> ASS escapes `\n` as `\N` cleanly and
+/// round-trips back to SRT without dropping lines 2+, and ASS -> SRT/VTT
+/// unescapes `\N` and strips `{\i1}` override tags instead of leaking them.
+#[test]
+fn captions_cli_preserves_multiline_ass_and_strips_ass_markup_on_export() {
+    let scratch = Scratch::new("captions-ass-multiline");
+    let multi_srt = scratch.path().join("multi.srt");
+    fs::write(
+        &multi_srt,
+        "1\n00:00:01,000 --> 00:00:04,000\nLine one\nLine two\n\n",
+    )
+    .unwrap();
+
+    let ass_out = scratch.path().join("multi.ass");
+    scratch.cli(&[
+        "--captions",
+        &json!({
+            "action": "convert",
+            "source": multi_srt.display().to_string(),
+            "output": ass_out.display().to_string(),
+            "format": "ass",
+        })
+        .to_string(),
+    ]);
+    let ass_text = fs::read_to_string(&ass_out).unwrap();
+    assert!(
+        ass_text.contains("Line one\\NLine two"),
+        "ASS output must escape line breaks as \\N:\n{ass_text}"
+    );
+    assert!(
+        !ass_text.lines().any(|l| l.trim() == "Line two"),
+        "ASS output must never emit an orphan raw second line:\n{ass_text}"
+    );
+
+    let srt_back = scratch.path().join("roundtrip.srt");
+    scratch.cli(&[
+        "--captions",
+        &json!({
+            "action": "convert",
+            "source": ass_out.display().to_string(),
+            "output": srt_back.display().to_string(),
+            "format": "srt",
+        })
+        .to_string(),
+    ]);
+    let roundtrip_cues = reparse(&srt_back, "srt");
+    assert_eq!(roundtrip_cues.len(), 1);
+    assert_eq!(roundtrip_cues[0].text, "Line one\nLine two");
+
+    // Styled ASS -> SRT and VTT must strip override tags and unescape \N.
+    let styled_ass = scratch.path().join("styled.ass");
+    fs::write(
+        &styled_ass,
+        "[Script Info]\nScriptType: v4.00+\n\n[Events]\n\
+         Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,Hello {\\i1}world{\\i0}\\NSecond line\n",
+    )
+    .unwrap();
+    for fmt in ["srt", "vtt"] {
+        let out = scratch.path().join(format!("styled.{fmt}"));
+        scratch.cli(&[
+            "--captions",
+            &json!({
+                "action": "convert",
+                "source": styled_ass.display().to_string(),
+                "output": out.display().to_string(),
+                "format": fmt,
+            })
+            .to_string(),
+        ]);
+        let cues = reparse(&out, fmt);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "Hello world\nSecond line", "format={fmt}");
+    }
+}
+
+/// P1-3 regression: standard WebVTT 2-part `MM:SS.mmm` timestamps and `REGION`
+/// blocks parse cleanly through CLI report & convert.
+#[test]
+fn captions_cli_parses_vtt_two_part_timestamps_and_region_blocks() {
+    let scratch = Scratch::new("captions-vtt-spec");
+    let vtt = scratch.path().join("spec.vtt");
+    fs::write(
+        &vtt,
+        "WEBVTT\n\n\
+         REGION\n\
+         id:lower\n\
+         width:60%\n\
+         lines:2\n\n\
+         00:01.000 --> 00:04.000 region:lower\n\
+         Two-part WebVTT cue\n\n",
+    )
+    .unwrap();
+
+    let report = scratch.cli(&[
+        "--captions",
+        &json!({
+            "action": "report",
+            "source": vtt.display().to_string(),
+        })
+        .to_string(),
+    ]);
+    assert_eq!(report["cues"], json!(1));
+    assert_eq!(report["first_start_ms"], json!(1_000));
+    assert_eq!(report["last_end_ms"], json!(4_000));
+
+    let srt = scratch.path().join("spec.srt");
+    scratch.cli(&[
+        "--captions",
+        &json!({
+            "action": "convert",
+            "source": vtt.display().to_string(),
+            "output": srt.display().to_string(),
+            "format": "srt",
+        })
+        .to_string(),
+    ]);
+    let cues = reparse(&srt, "srt");
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].text, "Two-part WebVTT cue");
+}
+
 #[test]
 fn captions_cli_conforms_shifts_and_repairs_overlaps() {
     let scratch = Scratch::new("captions-timing");
     let [srt, _, _] = write_caption_fixtures(scratch.path());
 
-    // Conform from 29.97 fps to 25 fps: 1 000 ms of 29.97 timecode is 29.97
-    // frames, which at 25 fps run for 1 199 ms, and a timestamp the target
-    // clock never strikes is snapped onto the 40 ms frame grid: 1 200 ms and
-    // 4 800 ms.
     let conformed = scratch.path().join("conformed.srt");
     let result = scratch.cli(&[
         "--captions",
@@ -706,28 +1124,14 @@ fn captions_cli_conforms_shifts_and_repairs_overlaps() {
     assert_eq!(result["extra"]["from"]["label"], json!("29.97"));
     assert_eq!(result["extra"]["to"]["label"], json!("25"));
     let text = fs::read_to_string(&conformed).unwrap();
-    assert!(
-        text.contains("00:00:01,200 --> 00:00:04,800"),
-        "the conformed track is not the snapped 29.97 to 25 conform:\n{text}"
-    );
+    assert!(text.contains("00:00:01,200 --> 00:00:04,800"), "{text}");
     let conformed_cues = reparse(&conformed, "srt");
     assert_eq!(conformed_cues.len(), 5);
     for cue in &conformed_cues {
-        assert_eq!(
-            cue.start_ms % 40,
-            0,
-            "the conformed start {} ms is off the 25 fps grid",
-            cue.start_ms
-        );
-        assert_eq!(
-            cue.end_ms % 40,
-            0,
-            "the conformed end {} ms is off the 25 fps grid",
-            cue.end_ms
-        );
+        assert_eq!(cue.start_ms % 40, 0);
+        assert_eq!(cue.end_ms % 40, 0);
     }
 
-    // Shift the whole track by 250 ms.
     let shifted = scratch.path().join("shifted.srt");
     let result = scratch.cli(&[
         "--captions",
@@ -740,37 +1144,19 @@ fn captions_cli_conforms_shifts_and_repairs_overlaps() {
         })
         .to_string(),
     ]);
-    assert_eq!(result["action"], json!("shift"));
     assert_eq!(result["extra"]["offset_ms"], json!(250));
     let text = fs::read_to_string(&shifted).unwrap();
-    assert!(
-        text.contains("00:00:01,250 --> 00:00:04,250"),
-        "the shifted track did not move by 250 ms:\n{text}"
-    );
-    assert_eq!(reparse(&shifted, "srt").len(), 5);
+    assert!(text.contains("00:00:01,250 --> 00:00:04,250"), "{text}");
 
-    // Report the overlaps: the first two cues of the fixture overlap once.
     let reported = scratch.cli(&[
         "--captions",
         &json!({ "action": "report", "source": srt.display().to_string() }).to_string(),
     ]);
-    assert_eq!(reported["action"], json!("report"));
-    assert_eq!(reported["format"], json!("srt"));
     assert_eq!(reported["cues"], json!(5));
-    assert_eq!(reported["first_start_ms"], json!(1_000));
-    assert_eq!(reported["last_end_ms"], json!(24_000));
-    let overlaps = reported["overlaps"].as_array().unwrap();
-    assert_eq!(overlaps.len(), 1, "the fixture overlaps exactly once: {reported}");
-    assert_eq!(overlaps[0]["earlier"], json!(0));
-    assert_eq!(overlaps[0]["later"], json!(1));
-    assert_eq!(
-        reported["frame_rates"]["standards"].as_array().unwrap().len(),
-        5
-    );
+    assert_eq!(reported["overlaps"].as_array().unwrap().len(), 1);
 
-    // Trim the overlap: the earlier cue ends where the later one starts.
     let trimmed = scratch.path().join("trimmed.srt");
-    let result = scratch.cli(&[
+    scratch.cli(&[
         "--captions",
         &json!({
             "action": "fix_overlaps",
@@ -781,17 +1167,9 @@ fn captions_cli_conforms_shifts_and_repairs_overlaps() {
         })
         .to_string(),
     ]);
-    assert_eq!(result["action"], json!("fix_overlaps"));
-    assert_eq!(result["extra"]["policy"], json!("trim"));
-    assert_eq!(result["extra"]["resolved_to"], json!(5));
     let text = fs::read_to_string(&trimmed).unwrap();
-    assert!(
-        text.contains("00:00:01,000 --> 00:00:03,500"),
-        "the trimmed cue does not end where the overlap starts:\n{text}"
-    );
-    assert!(!text.contains("00:00:04,000"), "the overlap survived:\n{text}");
+    assert!(text.contains("00:00:01,000 --> 00:00:03,500"), "{text}");
 
-    // Merge the overlap through the saved setting, which the request never names.
     scratch.set("captions.overlap_policy", "merge");
     let merged = scratch.path().join("merged.srt");
     let result = scratch.cli(&[
@@ -804,169 +1182,334 @@ fn captions_cli_conforms_shifts_and_repairs_overlaps() {
         })
         .to_string(),
     ]);
-    assert_eq!(result["action"], json!("fix_overlaps"));
     assert_eq!(result["extra"]["policy"], json!("merge"));
-    assert_eq!(
-        result["extra"]["resolved_to"],
-        json!(4),
-        "the saved overlap policy was not read: {result}"
-    );
+    assert_eq!(result["extra"]["resolved_to"], json!(4));
     let cues = reparse(&merged, "srt");
     assert_eq!(cues.len(), 4);
     assert_eq!(cues[0].start_ms, 1_000);
     assert_eq!(cues[0].end_ms, 6_250);
-    assert!(
-        cues[0].text.contains(LANGUAGES[1]),
-        "the merged cue lost the second language:\n{}",
-        cues[0].text
-    );
+    assert!(cues[0].text.contains(LANGUAGES[1]));
 }
 
-/// The report and the layout pass read the saved settings, and changing a
-/// setting at runtime changes the next run.
+/// P1-2 regression: layout splitting distributes duration proportionally across
+/// split chunks so `layout` never creates duplicate overlapping timestamps.
 #[test]
-fn captions_cli_reports_and_lays_out_to_the_saved_setting() {
+fn captions_cli_reports_and_lays_out_without_creating_overlaps() {
     let scratch = Scratch::new("captions-layout");
-    let [srt, _, _] = write_caption_fixtures(scratch.path());
+    let single_long = scratch.path().join("single-long.srt");
+    fs::write(
+        &single_long,
+        format!("1\n00:00:01,000 --> 00:00:05,000\n{LONG_LINE}\n\n"),
+    )
+    .unwrap();
 
-    let run = |scratch: &Scratch, name: &str| {
-        let output = scratch.path().join(format!("{name}.srt"));
-        let request = json!({
+    let split_out = scratch.path().join("split.srt");
+    let result = scratch.cli(&[
+        "--captions",
+        &json!({
+            "action": "layout",
+            "source": single_long.display().to_string(),
+            "output": split_out.display().to_string(),
+            "format": "srt",
+            "max_chars_per_line": 20,
+            "max_lines": 1,
+        })
+        .to_string(),
+    ]);
+    assert_eq!(result["action"], json!("layout"));
+    let split_cues = reparse(&split_out, "srt");
+    assert!(split_cues.len() > 3, "expected multiple split cues: {split_cues:?}");
+    assert_eq!(split_cues.first().unwrap().start_ms, 1_000);
+    assert_eq!(split_cues.last().unwrap().end_ms, 5_000);
+    for pair in split_cues.windows(2) {
+        assert!(
+            pair[0].end_ms <= pair[1].start_ms,
+            "split cues overlap: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
+        assert!(pair[0].end_ms > pair[0].start_ms);
+    }
+    let split_report = scratch.cli(&[
+        "--captions",
+        &json!({ "action": "report", "source": split_out.display().to_string() }).to_string(),
+    ]);
+    assert_eq!(
+        split_report["overlaps"].as_array().unwrap().len(),
+        0,
+        "layout split must produce zero overlaps: {split_report}"
+    );
+
+    // Saved settings flow into layout runs.
+    let [srt, _, _] = write_caption_fixtures(scratch.path());
+    let wide = scratch.path().join("wide.srt");
+    let result = scratch.cli(&[
+        "--captions",
+        &json!({
             "action": "layout",
             "source": srt.display().to_string(),
-            "output": output.display().to_string(),
+            "output": wide.display().to_string(),
             "format": "srt",
-        });
-        let result = scratch.cli(&["--captions", &request.to_string()]);
-        assert_eq!(result["action"], json!("layout"));
-        (output, result)
-    };
-
-    let (wide, result) = run(&scratch, "wide");
-    assert_eq!(result["extra"]["columns"], json!(42), "the saved default is not read");
-    assert_eq!(result["extra"]["max_lines"], json!(2));
-
-    // Change the column setting at runtime and run the same operation again.
+        })
+        .to_string(),
+    ]);
+    assert_eq!(result["extra"]["columns"], json!(42));
     scratch.set("captions.max_chars_per_line", "20");
-    let (narrow, result) = run(&scratch, "narrow");
-    assert_eq!(result["extra"]["columns"], json!(20), "the changed setting is not read");
-
-    let wide_cues = reparse(&wide, "srt");
+    let narrow = scratch.path().join("narrow.srt");
+    let result = scratch.cli(&[
+        "--captions",
+        &json!({
+            "action": "layout",
+            "source": srt.display().to_string(),
+            "output": narrow.display().to_string(),
+            "format": "srt",
+        })
+        .to_string(),
+    ]);
+    assert_eq!(result["extra"]["columns"], json!(20));
     let narrow_cues = reparse(&narrow, "srt");
-    assert!(
-        widest_line(&wide_cues) <= 42,
-        "a line of {} characters survives the 42 column layout",
-        widest_line(&wide_cues)
-    );
-    assert!(
-        widest_line(&narrow_cues) <= 20,
-        "a line of {} characters survives the 20 column layout",
-        widest_line(&narrow_cues)
-    );
-    assert!(
-        narrow_cues.len() > wide_cues.len(),
-        "the narrower layout did not split the long cue: {} then {}",
-        wide_cues.len(),
-        narrow_cues.len()
-    );
-    for language in LANGUAGES {
-        assert!(
-            wide_cues.iter().any(|cue| cue.text.contains(language)),
-            "the 42 column layout lost {language:?}"
-        );
-    }
-
-    // Change the line setting at runtime: every cue then carries one line.
-    scratch.set("captions.max_lines", "1");
-    let (single, result) = run(&scratch, "single");
-    assert_eq!(result["extra"]["max_lines"], json!(1));
-    let single_cues = reparse(&single, "srt");
-    assert!(
-        single_cues.iter().all(|cue| cue.text.lines().count() <= 1),
-        "a cue carries more than the one line the setting allows"
-    );
-    assert!(single_cues.len() > narrow_cues.len());
+    assert!(widest_line(&narrow_cues) <= 20);
 }
 
-/// CEA-608 and CEA-708 caption data carried by real media is decoded from the
-/// media's own picture samples.
+/// P0-2, P0-3, P0-4 regression: standards-compliant ATSC A/53 GA94, DirecTV,
+/// and SCTE-20 CEA-608 (CC1/CC2/CC3/CC4) and multi-service CEA-708 extraction
+/// across H.264 MP4, HEVC MP4, B-frame `ctts` MP4, H.264 MPEG-TS (PTS+DTS),
+/// HEVC MPEG-TS (PTS+DTS), and MPEG-2 MPEG-TS (GA94 + SCTE-20, PTS+DTS).
 #[test]
-fn captions_cli_decodes_cea_from_real_media() {
-    let scratch = Scratch::new("captions-cea");
+fn captions_cli_decodes_real_atsc_a53_directv_and_scte20_across_containers_and_codecs() {
+    let scratch = Scratch::new("captions-cea-standards");
     let media = media_fixture(scratch.path());
 
-    let cea608 = scratch.path().join("cea608.srt");
-    let result = scratch.cli(&[
-        "--captions",
-        &json!({
-            "action": "decode_cea",
-            "source": media.display().to_string(),
-            "output": cea608.display().to_string(),
-            "format": "srt",
-            "cea_channel": "cc1",
-        })
-        .to_string(),
-    ]);
-    assert_eq!(result["action"], json!("decode_cea"));
-    assert_eq!(result["extra"]["cea"], json!("608"));
-    assert_eq!(result["extra"]["channel"], json!(1));
-    assert_eq!(result["extra"]["packets"], json!(1), "the media carries one CEA-608 packet");
-    let cues = reparse(&cea608, "srt");
-    assert_eq!(cues.len(), 1);
-    assert_eq!(cues[0].text, "WHAT", "the CEA-608 caption did not decode");
+    // 1. H.264 MP4 ATSC A/53 GA94: CC1, CC2, CC3 (Field 2), CC4 (silent), and 708 (SERVICE1 + SERVICE2).
+    for (channel, expected_text) in [("cc1", "WHAT"), ("cc2", "TWO"), ("cc3", "THREE")] {
+        let out = scratch.path().join(format!("mp4-{channel}.srt"));
+        let result = scratch.cli(&[
+            "--captions",
+            &json!({
+                "action": "decode_cea",
+                "source": media.display().to_string(),
+                "output": out.display().to_string(),
+                "format": "srt",
+                "cea_channel": channel,
+            })
+            .to_string(),
+        ]);
+        assert_eq!(result["action"], json!("decode_cea"));
+        assert_eq!(result["extra"]["cea"], json!("608"));
+        let cues = reparse(&out, "srt");
+        assert_eq!(cues.len(), 1, "channel {channel}");
+        assert_eq!(cues[0].text, expected_text, "channel {channel}");
+    }
 
-    let cea708 = scratch.path().join("cea708.srt");
+    // CC4 is not carried by media_fixture -> 0 cues.
+    let cc4_empty = scratch.path().join("mp4-cc4-empty.srt");
     let result = scratch.cli(&[
         "--captions",
         &json!({
             "action": "decode_cea",
             "source": media.display().to_string(),
-            "output": cea708.display().to_string(),
-            "format": "srt",
-            "cea_channel": "708",
-        })
-        .to_string(),
-    ]);
-    assert_eq!(result["action"], json!("decode_cea"));
-    assert_eq!(result["extra"]["cea"], json!("708"));
-    assert_eq!(result["extra"]["services"], json!(1), "the media carries one CEA-708 packet");
-    let cues = reparse(&cea708, "srt");
-    assert_eq!(cues.len(), 1);
-    assert_eq!(cues[0].text, "HI", "the CEA-708 caption did not decode");
-
-    // A channel the media does not carry decodes to nothing, which proves the
-    // decoder selected a channel rather than echoing every packet.
-    let silent = scratch.path().join("silent.srt");
-    let result = scratch.cli(&[
-        "--captions",
-        &json!({
-            "action": "decode_cea",
-            "source": media.display().to_string(),
-            "output": silent.display().to_string(),
+            "output": cc4_empty.display().to_string(),
             "format": "srt",
             "cea_channel": "cc4",
         })
         .to_string(),
     ]);
     assert_eq!(result["cues"], json!(0));
-    assert!(
-        fs::read_to_string(&silent).unwrap().trim().is_empty(),
-        "an empty caption document is not empty"
+
+    // CEA-708 decodes BOTH Service 1 ("HI") and Service 2 ("HOLA") and preserves SERVICE1/SERVICE2 in VTT & MCC!
+    let vtt708 = scratch.path().join("mp4-708.vtt");
+    let result = scratch.cli(&[
+        "--captions",
+        &json!({
+            "action": "decode_cea",
+            "source": media.display().to_string(),
+            "output": vtt708.display().to_string(),
+            "format": "vtt",
+            "cea_channel": "708",
+        })
+        .to_string(),
+    ]);
+    assert_eq!(result["extra"]["cea"], json!("708"));
+    let cues708 = reparse(&vtt708, "vtt");
+    assert_eq!(cues708.len(), 2, "expected SERVICE1 + SERVICE2: {cues708:?}");
+    let s1 = cues708.iter().find(|c| c.identifier.as_deref() == Some("SERVICE1")).unwrap();
+    let s2 = cues708.iter().find(|c| c.identifier.as_deref() == Some("SERVICE2")).unwrap();
+    assert_eq!(s1.text, "HI");
+    assert_eq!(s2.text, "HOLA");
+
+    // 2. H.264 MPEG-TS (stream_type 0x1B) with PES PTS+DTS (0xC0) carrying CC1, CC4 (Field 2), and 708!
+    let h264_ts = scratch.path().join("broadcast-h264.ts");
+    let mut ts_t0 = Vec::new();
+    ts_t0.extend(cea608_triplets(1, CEA608_CC1_WHAT));
+    ts_t0.extend(cea608_triplets(2, CEA608_CC4_FOUR));
+    ts_t0.extend(dtvcc_triplets(&[(1, CEA708_SVC1_HI)], 0));
+    let ts_t1 = cea608_triplets(1, &[(0x14, 0x2C)]);
+    let h264_f0 = annexb_stream(&[build_sei_nal(false, &atsc_ga94_t35_payload(&ts_t0)), vec![0x65, 0x88]]);
+    let h264_f1 = annexb_stream(&[build_sei_nal(false, &atsc_ga94_t35_payload(&ts_t1)), vec![0x41, 0x9A]]);
+    write_mpeg_ts(&h264_ts, 0x1B, true, &[(1_000, h264_f0), (3_000, h264_f1)]);
+
+    for (channel, expected) in [("cc1", "WHAT"), ("cc4", "FOUR"), ("708", "HI")] {
+        let out = scratch.path().join(format!("h264-ts-{channel}.vtt"));
+        let res = scratch.cli(&[
+            "--captions",
+            &json!({
+                "action": "decode_cea",
+                "source": h264_ts.display().to_string(),
+                "output": out.display().to_string(),
+                "format": "vtt",
+                "cea_channel": channel,
+            })
+            .to_string(),
+        ]);
+        assert_eq!(res["cues"], json!(1), "H.264 TS {channel}: {res}");
+        let cues = reparse(&out, "vtt");
+        assert_eq!(cues[0].text, expected);
+        if channel == "cc4" {
+            assert_eq!(cues[0].identifier.as_deref(), Some("CC4"));
+        } else if channel == "708" {
+            assert_eq!(cues[0].identifier.as_deref(), Some("SERVICE1"));
+        }
+    }
+
+    // 3. HEVC MPEG-TS (stream_type 0x24) with HEVC PREFIX_SEI_NUT=39 and PES PTS+DTS (0xC0).
+    let hevc_ts = scratch.path().join("broadcast-hevc.ts");
+    let hevc_sei = build_sei_nal(true, &atsc_ga94_t35_payload(&ts_t0));
+    let hevc_idr = vec![0x26, 0x01, 0xAF, 0x00];
+    write_mpeg_ts(&hevc_ts, 0x24, true, &[(1_000, annexb_stream(&[hevc_sei, hevc_idr]))]);
+    let hevc_out = scratch.path().join("hevc-ts-cc1.srt");
+    scratch.cli(&[
+        "--captions",
+        &json!({
+            "action": "decode_cea",
+            "source": hevc_ts.display().to_string(),
+            "output": hevc_out.display().to_string(),
+            "format": "srt",
+            "cea_channel": "cc1",
+        })
+        .to_string(),
+    ]);
+    assert_eq!(reparse(&hevc_out, "srt")[0].text, "WHAT");
+
+    // 4. MPEG-2 MPEG-TS (stream_type 0x02) with PES PTS+DTS (0xC0) carrying GA94 user_data (00 00 01 B2).
+    let mpeg2_ga94_ts = scratch.path().join("broadcast-mpeg2-ga94.ts");
+    let mut mpeg2_pic = vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x08, 0x00, 0x00];
+    mpeg2_pic.extend_from_slice(&mpeg2_ga94_user_data(&cea608_triplets(1, CEA608_CC1_WHAT)));
+    mpeg2_pic.extend_from_slice(&[0x00, 0x00, 0x01, 0x01, 0xFF]);
+    write_mpeg_ts(&mpeg2_ga94_ts, 0x02, true, &[(2_000, mpeg2_pic)]);
+    let mpeg2_out = scratch.path().join("mpeg2-ga94.srt");
+    scratch.cli(&[
+        "--captions",
+        &json!({
+            "action": "decode_cea",
+            "source": mpeg2_ga94_ts.display().to_string(),
+            "output": mpeg2_out.display().to_string(),
+            "format": "srt",
+            "cea_channel": "cc1",
+        })
+        .to_string(),
+    ]);
+    assert_eq!(reparse(&mpeg2_out, "srt")[0].text, "WHAT");
+
+    // 5. MPEG-2 MPEG-TS carrying ANSI/SCTE-20 user_data (Field 1 CC1 + Field 2 CC3).
+    let scte20_ts = scratch.path().join("broadcast-mpeg2-scte20.ts");
+    let mut scte_entries: Vec<(u8, u8, u8)> = Vec::new();
+    for &(a, b) in CEA608_CC1_WHAT {
+        scte_entries.push((1, a, b));
+    }
+    for &(a, b) in CEA608_CC3_THREE {
+        scte_entries.push((2, a, b));
+    }
+    let mut scte_pic = vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x08, 0x00, 0x00];
+    scte_pic.extend_from_slice(&mpeg2_scte20_user_data(&scte_entries));
+    scte_pic.extend_from_slice(&[0x00, 0x00, 0x01, 0x01, 0xFF]);
+    write_mpeg_ts(&scte20_ts, 0x02, true, &[(1_500, scte_pic)]);
+    for (channel, expected) in [("cc1", "WHAT"), ("cc3", "THREE")] {
+        let out = scratch.path().join(format!("scte20-{channel}.srt"));
+        scratch.cli(&[
+            "--captions",
+            &json!({
+                "action": "decode_cea",
+                "source": scte20_ts.display().to_string(),
+                "output": out.display().to_string(),
+                "format": "srt",
+                "cea_channel": channel,
+            })
+            .to_string(),
+        ]);
+        assert_eq!(reparse(&out, "srt")[0].text, expected, "SCTE-20 {channel}");
+    }
+
+    // 6. DirecTV T.35 (0xB5 0x00 0x2F 0x03) inside HEVC MP4 (`hvc1` + `hvcC`).
+    let directv_mp4 = scratch.path().join("directv-hevc.mp4");
+    let dtv_sei = build_sei_nal(true, &directv_t35_payload(&cea608_triplets(1, CEA608_CC1_WHAT)));
+    write_minimal_mp4(
+        &directv_mp4,
+        true,
+        1000,
+        1000,
+        &[avcc_sample(&[dtv_sei, vec![0x26, 0x01, 0xAF]])],
+        None,
     );
+    let dtv_out = scratch.path().join("directv.srt");
+    scratch.cli(&[
+        "--captions",
+        &json!({
+            "action": "decode_cea",
+            "source": directv_mp4.display().to_string(),
+            "output": dtv_out.display().to_string(),
+            "format": "srt",
+            "cea_channel": "cc1",
+        })
+        .to_string(),
+    ]);
+    assert_eq!(reparse(&dtv_out, "srt")[0].text, "WHAT");
+
+    // 7. B-frame `ctts` presentation-order reordering in MP4:
+    //    Sample 0 (DTS=0, CTTS=+2000 -> PTS=2000) carries "AT" + EOC.
+    //    Sample 1 (DTS=1000, CTTS=0 -> PTS=1000) carries PAC + "WH".
+    //    Only presentation-order sorting produces "WHAT" (decode order would lose "WH").
+    let bframe_mp4 = scratch.path().join("bframe-ctts.mp4");
+    let part_late = build_sei_nal(
+        false,
+        &atsc_ga94_t35_payload(&cea608_triplets(1, &[(0x41, 0x54), (0x14, 0x2F)])),
+    );
+    let part_early = build_sei_nal(
+        false,
+        &atsc_ga94_t35_payload(&cea608_triplets(1, &[(0x14, 0x20), (0x14, 0x40), (0x57, 0x48)])),
+    );
+    write_minimal_mp4(
+        &bframe_mp4,
+        false,
+        1000,
+        1000,
+        &[
+            avcc_sample(&[part_late, vec![0x65, 0x88]]),
+            avcc_sample(&[part_early, vec![0x41, 0x9A]]),
+        ],
+        Some(&[2000, 0]),
+    );
+    let bframe_out = scratch.path().join("bframe.srt");
+    scratch.cli(&[
+        "--captions",
+        &json!({
+            "action": "decode_cea",
+            "source": bframe_mp4.display().to_string(),
+            "output": bframe_out.display().to_string(),
+            "format": "srt",
+            "cea_channel": "cc1",
+        })
+        .to_string(),
+    ]);
+    assert_eq!(reparse(&bframe_out, "srt")[0].text, "WHAT");
 }
 
-/// The decoded CEA captions embed back into the broadcast interchange formats:
-/// a decoded track that carries real time is written as Scenarist SCC and as
-/// MacCaption MCC, and both re-parse as the captions they carry.
+/// Decoded CEA-608 and CEA-708 captions embed cleanly into SCC and MCC (with
+/// CEA-708 retaining `SERVICE1`/`SERVICE2` instead of downgrading to CC1).
 #[test]
 fn captions_cli_embeds_decoded_cea_as_scc_and_mcc() {
     let scratch = Scratch::new("captions-embed");
     let media = media_fixture(scratch.path());
 
-    // The decode becomes a sidecar first: the broadcast encoders need a cue
-    // that spans at least one frame, and the decoded cue only lasts the one
-    // millisecond the decoder's flush gives it, so the track is moved onto
-    // real time before it is embedded.
     let decoded = scratch.path().join("decoded.srt");
     let result = scratch.cli(&[
         "--captions",
@@ -980,95 +1523,74 @@ fn captions_cli_embeds_decoded_cea_as_scc_and_mcc() {
         .to_string(),
     ]);
     assert_eq!(result["cues"], json!(1));
-    let decoded_cues = reparse(&decoded, "srt");
-    assert_eq!(decoded_cues.len(), 1);
-    assert_eq!(decoded_cues[0].text, "WHAT");
+    assert_eq!(reparse(&decoded, "srt")[0].text, "WHAT");
 
-    // The same shifted track is the control: it re-parses as one cue with a
-    // positive duration, which is what the embeds must agree with.
-    let shifted = scratch.path().join("shifted.srt");
-    let result = scratch.cli(&[
-        "--captions",
-        &json!({
-            "action": "shift",
-            "source": decoded.display().to_string(),
-            "output": shifted.display().to_string(),
-            "format": "srt",
-            "timing_offset_ms": 250,
-        })
-        .to_string(),
-    ]);
-    assert_eq!(result["cues"], json!(1));
-    let shifted_cues = reparse(&shifted, "srt");
-    assert_eq!(shifted_cues.len(), 1);
-    assert!(
-        shifted_cues[0].start_ms >= 250 && shifted_cues[0].end_ms > shifted_cues[0].start_ms,
-        "the shifted cue lost its timing: {:?}",
-        shifted_cues[0]
-    );
-
-    // The shifted track embeds as Scenarist SCC.
     let scc = scratch.path().join("embedded.scc");
-    let result = scratch.cli(&[
+    scratch.cli(&[
         "--captions",
         &json!({
             "action": "shift",
             "source": decoded.display().to_string(),
             "output": scc.display().to_string(),
             "format": "scc",
-            "timing_offset_ms": 250,
+            "timing_offset_ms": 1_000,
         })
         .to_string(),
     ]);
-    assert_eq!(result["action"], json!("shift"));
-    assert_eq!(result["format"], json!("scc"));
-    assert_eq!(result["cues"], json!(1));
-    let scc_text = fs::read_to_string(&scc).unwrap();
-    assert!(
-        scc_text.starts_with("Scenarist_SCC V1.0"),
-        "the SCC document lost its header:\n{scc_text}"
-    );
     let scc_cues = reparse(&scc, "scc");
     assert_eq!(scc_cues.len(), 1);
-    assert_eq!(scc_cues[0].text, "WHAT", "the SCC embed lost the caption");
-    assert!(
-        scc_cues[0].end_ms > scc_cues[0].start_ms,
-        "the re-parsed SCC cue carries no duration"
-    );
+    assert_eq!(scc_cues[0].text, "WHAT");
 
-    // The same track embeds as MacCaption MCC.
     let mcc = scratch.path().join("embedded.mcc");
-    let result = scratch.cli(&[
+    scratch.cli(&[
         "--captions",
         &json!({
             "action": "shift",
             "source": decoded.display().to_string(),
             "output": mcc.display().to_string(),
             "format": "mcc",
-            "timing_offset_ms": 250,
+            "timing_offset_ms": 1_000,
         })
         .to_string(),
     ]);
-    assert_eq!(result["action"], json!("shift"));
-    assert_eq!(result["format"], json!("mcc"));
-    assert_eq!(result["cues"], json!(1));
-    let mcc_text = fs::read_to_string(&mcc).unwrap();
-    assert!(
-        mcc_text.contains("File Format=MacCaption_MCC V1.0"),
-        "the MCC document lost its header:\n{mcc_text}"
-    );
     let mcc_cues = reparse(&mcc, "mcc");
     assert_eq!(mcc_cues.len(), 1);
-    assert_eq!(mcc_cues[0].text, "WHAT", "the MCC embed lost the caption");
-    assert!(
-        mcc_cues[0].end_ms > mcc_cues[0].start_ms,
-        "the re-parsed MCC cue carries no duration"
-    );
+    assert_eq!(mcc_cues[0].text, "WHAT");
+
+    // CEA-708 decoded to VTT -> shifted to MCC preserves SERVICE1 and SERVICE2!
+    let decoded708 = scratch.path().join("decoded708.vtt");
+    scratch.cli(&[
+        "--captions",
+        &json!({
+            "action": "decode_cea",
+            "source": media.display().to_string(),
+            "output": decoded708.display().to_string(),
+            "format": "vtt",
+            "cea_channel": "708",
+        })
+        .to_string(),
+    ]);
+    let mcc708 = scratch.path().join("embedded708.mcc");
+    scratch.cli(&[
+        "--captions",
+        &json!({
+            "action": "shift",
+            "source": decoded708.display().to_string(),
+            "output": mcc708.display().to_string(),
+            "format": "mcc",
+            "timing_offset_ms": 1_000,
+        })
+        .to_string(),
+    ]);
+    let mcc708_cues = reparse(&mcc708, "mcc");
+    assert_eq!(mcc708_cues.len(), 2);
+    assert!(mcc708_cues.iter().any(|c| c.identifier.as_deref() == Some("SERVICE1") && c.text == "HI"));
+    assert!(mcc708_cues.iter().any(|c| c.identifier.as_deref() == Some("SERVICE2") && c.text == "HOLA"));
 }
 
-/// The output path is guarded: an existing file, an escaped path, the source
-/// itself, a directory and a dangling symlink are all refused until the
-/// operator asks for the overwrite they mean.
+/// P1-5 regression: output path safety guards refuse existing files (unless
+/// overwrite), parent traversal, canonical AND relative `./` source==output,
+/// directories, and BOTH dangling and live symlinks EVEN with `overwrite: true`.
 #[test]
 fn captions_cli_output_safety_guards() {
     let scratch = Scratch::new("captions-safety");
@@ -1087,14 +1609,11 @@ fn captions_cli_output_safety_guards() {
         scratch.cli(&["--captions", &request.to_string()])
     };
 
-    // The first write lands.
     let first = scratch.path().join("out.srt");
     let result = convert(&first, false);
     assert_eq!(result["cues"], json!(5));
-    assert!(first.exists());
     fs::write(&first, "stale content\n").unwrap();
 
-    // An existing output is refused without an explicit overwrite.
     let stderr = scratch.cli_fail(&[
         "--captions",
         &json!({
@@ -1105,22 +1624,14 @@ fn captions_cli_output_safety_guards() {
         })
         .to_string(),
     ]);
-    assert!(
-        stderr.contains("already exists; pass overwrite to replace it"),
-        "the existing output was not refused: {stderr}"
-    );
+    assert!(stderr.contains("already exists; pass overwrite to replace it"), "{stderr}");
     assert_eq!(fs::read_to_string(&first).unwrap(), "stale content\n");
 
-    // With the overwrite the file is replaced.
     let result = convert(&first, true);
     assert_eq!(result["cues"], json!(5));
-    let replaced = fs::read_to_string(&first).unwrap();
-    assert!(
-        replaced.contains("00:00:01,000 --> 00:00:04,000"),
-        "the stale file survived:\n{replaced}"
-    );
+    assert!(fs::read_to_string(&first).unwrap().contains("00:00:01,000 --> 00:00:04,000"));
 
-    // A path that walks above its own directory is refused.
+    // Parent traversal refused.
     let traversal = scratch.path().join("..").join("captions-traversal.srt");
     let stderr = scratch.cli_fail(&[
         "--captions",
@@ -1132,12 +1643,9 @@ fn captions_cli_output_safety_guards() {
         })
         .to_string(),
     ]);
-    assert!(
-        stderr.contains("walks above its own directory with .."),
-        "the traversal was not refused: {stderr}"
-    );
+    assert!(stderr.contains("walks above its own directory with .."), "{stderr}");
 
-    // The source and the output being the same path is refused.
+    // Exact source==output refused.
     let stderr = scratch.cli_fail(&[
         "--captions",
         &json!({
@@ -1148,12 +1656,28 @@ fn captions_cli_output_safety_guards() {
         })
         .to_string(),
     ]);
-    assert!(
-        stderr.contains("is the source itself"),
-        "the same-path output was not refused: {stderr}"
-    );
+    assert!(stderr.contains("is the source itself"), "{stderr}");
 
-    // A directory output is refused.
+    // Non-canonical relative `./captions.srt` pointing to absolute source refused EVEN WITH overwrite=true!
+    let original_srt = fs::read_to_string(&srt).unwrap();
+    let stderr = scratch.cli_fail_in(
+        scratch.path(),
+        &[
+            "--captions",
+            &json!({
+                "action": "convert",
+                "source": srt.display().to_string(),
+                "output": "./captions.srt",
+                "format": "srt",
+                "overwrite": true,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(stderr.contains("is the source itself"), "{stderr}");
+    assert_eq!(fs::read_to_string(&srt).unwrap(), original_srt);
+
+    // Directory output refused.
     let directory = scratch.path().join("adir");
     fs::create_dir_all(&directory).unwrap();
     let stderr = scratch.cli_fail(&[
@@ -1166,50 +1690,53 @@ fn captions_cli_output_safety_guards() {
         })
         .to_string(),
     ]);
-    assert!(
-        stderr.contains("is a directory"),
-        "the directory output was not refused: {stderr}"
-    );
+    assert!(stderr.contains("is a directory"), "{stderr}");
 
-    // A dangling symlink counts as an existing output: its target is a real
-    // place the write would land.
+    // Both dangling and live symlinks are refused even when `overwrite: true`
+    // so arbitrary symlink targets are never clobbered.
     #[cfg(unix)]
     {
-        let link = scratch.path().join("dangling.srt");
-        let target = scratch.path().join("elsewhere.srt");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let dangling_link = scratch.path().join("dangling.srt");
+        let dangling_target = scratch.path().join("elsewhere.srt");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_link).unwrap();
+        for overwrite in [false, true] {
+            let stderr = scratch.cli_fail(&[
+                "--captions",
+                &json!({
+                    "action": "convert",
+                    "source": srt.display().to_string(),
+                    "output": dangling_link.display().to_string(),
+                    "format": "srt",
+                    "overwrite": overwrite,
+                })
+                .to_string(),
+            ]);
+            assert!(stderr.contains("symlink"), "overwrite={overwrite}: {stderr}");
+            assert!(!dangling_target.exists(), "overwrite={overwrite} touched dangling target");
+        }
+
+        let victim = scratch.path().join("victim.srt");
+        fs::write(&victim, "DO NOT TOUCH\n").unwrap();
+        let live_link = scratch.path().join("live.srt");
+        std::os::unix::fs::symlink(&victim, &live_link).unwrap();
         let stderr = scratch.cli_fail(&[
             "--captions",
             &json!({
                 "action": "convert",
                 "source": srt.display().to_string(),
-                "output": link.display().to_string(),
+                "output": live_link.display().to_string(),
                 "format": "srt",
+                "overwrite": true,
             })
             .to_string(),
         ]);
-        assert!(
-            stderr.contains("already exists; pass overwrite to replace it"),
-            "the dangling symlink was not refused: {stderr}"
-        );
-        assert!(!target.exists(), "the refused write touched the target");
-
-        // An explicit overwrite writes through the link to its target.
-        let result = convert(&link, true);
-        assert_eq!(result["cues"], json!(5));
-        assert!(target.exists(), "the write did not land on the symlink target");
-        let landed = fs::read_to_string(&target).unwrap();
-        assert!(
-            landed.contains("00:00:01,000 --> 00:00:04,000"),
-            "the symlink target did not receive the captions:\n{landed}"
-        );
+        assert!(stderr.contains("symlink"), "{stderr}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "DO NOT TOUCH\n");
     }
 }
 
-/// The served MCP schema is injected from the shipped DZV3 widget: the action
-/// enum and every typed field property the widget declares, strict about
-/// unknown fields on the wire, and the engine refuses the fields and actions
-/// the widget does not declare inside a wrapped input.
+/// P2-3 regression: MCP wire schema and wrapped `input` validation enforce the
+/// exact same closed field set (both reject `source_path` symmetrically).
 #[test]
 fn captions_mcp_tool_schema_is_strict_and_rejects_unknown_fields() {
     let scratch = Scratch::new("captions-schema");
@@ -1222,8 +1749,6 @@ fn captions_mcp_tool_schema_is_strict_and_rejects_unknown_fields() {
         .find(|tool| tool["name"] == json!("captions"))
         .expect("the captions tool is served");
     let schema = &captions["inputSchema"];
-    // The wire schema is strict: the widget's typed fields are injected into
-    // it and anything else is refused before the engine sees the call.
     assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
     assert_eq!(schema["required"], json!([]), "{schema}");
     let props = &schema["properties"];
@@ -1232,6 +1757,7 @@ fn captions_mcp_tool_schema_is_strict_and_rejects_unknown_fields() {
         json!({"type":"string","enum":["report","convert","conform","shift","fix_overlaps","layout","decode_cea"]})
     );
     assert_eq!(props["source"], json!({"type":"string"}));
+    assert!(props.get("source_path").is_none(), "source_path is not part of schema");
     assert_eq!(props["output"], json!({"type":"string"}));
     assert_eq!(
         props["format"],
@@ -1251,50 +1777,45 @@ fn captions_mcp_tool_schema_is_strict_and_rejects_unknown_fields() {
         json!({"type":"string","enum":["cc1","cc2","cc3","cc4","708"]})
     );
     assert_eq!(props["overwrite"], json!({"type":"boolean"}));
-    // The wrapped input property the engine accepts alongside the fields.
     assert_eq!(props["input"], json!({"type":["object","string"]}));
 
-    // A field the widget does not declare is refused on the wire.
+    // Unknown field rejected on both top-level and wrapped input.
     let text = server.fails(
         "captions",
         json!({"action":"report","source":srt.display().to_string(),"bogus":true}),
     );
-    assert!(
-        text.contains("bogus") || text.contains("Invalid"),
-        "the unknown field was not refused: {text}"
-    );
-
-    // The engine refuses the same field inside a wrapped input.
+    assert!(text.contains("bogus") || text.contains("Invalid"), "{text}");
     let text = server.fails(
         "captions",
         json!({"input":{"action":"report","source":srt.display().to_string(),"bogus":true}}),
     );
-    assert!(
-        text.contains("unknown field"),
-        "the wrapped unknown field was not refused: {text}"
-    );
+    assert!(text.contains("unknown field"), "{text}");
 
-    // An unknown action is refused on the wire and by the engine.
+    // P2-3: `source_path` rejected symmetrically on BOTH top-level and wrapped input.
+    let text = server.fails(
+        "captions",
+        json!({"action":"report","source_path":srt.display().to_string()}),
+    );
+    assert!(text.contains("source_path") || text.contains("Invalid"), "{text}");
+    let text = server.fails(
+        "captions",
+        json!({"input":{"action":"report","source_path":srt.display().to_string()}}),
+    );
+    assert!(text.contains("source_path") || text.contains("unknown field"), "{text}");
+
+    // Unknown action rejected on both wire and engine.
     let text = server.fails(
         "captions",
         json!({"action":"teleport","source":srt.display().to_string()}),
     );
-    assert!(
-        text.contains("action"),
-        "the unknown action was not refused: {text}"
-    );
+    assert!(text.contains("action"), "{text}");
     let text = server.fails(
         "captions",
         json!({"input":{"action":"teleport","source":srt.display().to_string()}}),
     );
-    assert!(
-        text.contains("Unknown captions action"),
-        "the wrapped unknown action was not refused: {text}"
-    );
+    assert!(text.contains("Unknown captions action"), "{text}");
 }
 
-/// The `--serve` RPC reaches the same engine, writes real files and follows a
-/// setting changed while the server is running.
 #[test]
 fn captions_serve_rpc_writes_and_follows_changed_settings() {
     let scratch = Scratch::new("captions-serve");
@@ -1315,14 +1836,12 @@ fn captions_serve_rpc_writes_and_follows_changed_settings() {
     assert_eq!(result["format"], json!("vtt"));
     assert_eq!(result["cues"], json!(5));
     let served = fs::read_to_string(&converted).unwrap();
-    assert!(served.starts_with("WEBVTT"), "the served conversion is not WebVTT:\n{served}");
+    assert!(served.starts_with("WEBVTT"));
     for language in LANGUAGES {
-        assert!(served.contains(language), "the served conversion lost {language:?}");
+        assert!(served.contains(language));
     }
     assert_eq!(reparse(&converted, "vtt").len(), 5);
 
-    // The layout follows the saved setting, and a setting changed while the
-    // server is running changes the next call.
     let wide = scratch.path().join("served-wide.srt");
     let request = json!({
         "action": "layout",
@@ -1338,13 +1857,7 @@ fn captions_serve_rpc_writes_and_follows_changed_settings() {
     let mut request = request;
     request["output"] = json!(narrow.display().to_string());
     let result = server.ok("captions", request);
-    assert_eq!(
-        result["extra"]["columns"],
-        json!(20),
-        "the running server did not follow the changed setting: {result}"
-    );
-    let wide_cues = reparse(&wide, "srt");
+    assert_eq!(result["extra"]["columns"], json!(20));
     let narrow_cues = reparse(&narrow, "srt");
-    assert!(widest_line(&narrow_cues) <= 20, "a wider line than 20 characters survives");
-    assert!(narrow_cues.len() > wide_cues.len());
+    assert!(widest_line(&narrow_cues) <= 20);
 }

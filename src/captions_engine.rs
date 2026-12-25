@@ -1,6 +1,6 @@
 //! # Captions engine
 //!
-//! Pure-Rust subtitles and captions engine for the Premiere track workflow:
+//! Pure-Rust subtitles and captions engine for broadcast and sidecar caption workflows:
 //!
 //! * Bidirectional parsers and serializers for SRT, WebVTT, ASS/SSA
 //!   (SubStation Alpha and Advanced SubStation Alpha), TTML timed text and
@@ -210,15 +210,16 @@ pub fn conform_track(cues: &[Cue], from: FrameRate, to: FrameRate) -> Vec<Cue> {
 /// nearest is the one whose distance to the timestamp is the smaller, and a
 /// timestamp exactly between two frames goes to the later of the two.
 pub fn snap_ms(ms: u64, rate: FrameRate) -> u64 {
-    let frame_ms = rate.seconds_per_frame() * 1000.0;
-    if frame_ms <= 0.0 {
+    let num = u128::from(rate.numerator);
+    let den_ms = u128::from(rate.denominator) * 1_000;
+    if num == 0 || den_ms == 0 {
         return ms;
     }
-    let frames = (ms as f64 / frame_ms).round();
-    let snapped = (frames * frame_ms).round();
-    if snapped < 0.0 {
-        0
-    } else if snapped > u64::MAX as f64 {
+    // Nearest frame index to ms * num / den_ms using exact rational arithmetic;
+    // den_ms is always even so den_ms / 2 breaks exact half-frame ties upward.
+    let frames = (u128::from(ms) * num + den_ms / 2) / den_ms;
+    let snapped = (frames * den_ms + num / 2) / num;
+    if snapped > u128::from(u64::MAX) {
         u64::MAX
     } else {
         snapped as u64
@@ -309,11 +310,14 @@ pub fn parse_timecode(text: &str) -> Option<u64> {
     let mut parts = text.split(':');
     let first = parts.next()?;
     let second = parts.next()?;
-    let third = parts.next()?;
+    let third = parts.next();
     if parts.next().is_some() {
         return None;
     }
-    let seconds_part = third;
+    let (hours_str, mins_str, seconds_part) = match third {
+        Some(secs) => (Some(first), second, secs),
+        None => (None, first, second),
+    };
     let (seconds_part, milli) = match seconds_part.find([',', '.']) {
         Some(dot) => {
             let frac = &seconds_part[dot + 1..];
@@ -332,14 +336,19 @@ pub fn parse_timecode(text: &str) -> Option<u64> {
         return None;
     }
     let secs: u64 = seconds_part.parse().ok()?;
-    if second.is_empty() || !second.bytes().all(|b| b.is_ascii_digit()) {
+    if mins_str.is_empty() || !mins_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let mins: u64 = second.parse().ok()?;
-    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let hours: u64 = first.parse().ok()?;
+    let mins: u64 = mins_str.parse().ok()?;
+    let hours: u64 = match hours_str {
+        Some(h) => {
+            if h.is_empty() || !h.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            h.parse().ok()?
+        }
+        None => 0,
+    };
     hours.checked_mul(3600)?
         .checked_add(mins.checked_mul(60)?)?
         .checked_add(secs)?
@@ -436,6 +445,13 @@ impl Cue {
 /// Stable-sort cues by start time so later processing sees document order.
 pub fn sort_cues(cues: &mut [Cue]) {
     cues.sort_by(|a, b| a.start_ms.cmp(&b.start_ms));
+}
+
+/// Escape line breaks in cue text for single-line ASS/SSA `Dialogue:` records.
+pub fn escape_ass_text(text: &str) -> String {
+    text.replace("\r\n", "\\N")
+        .replace('\r', "\\N")
+        .replace('\n', "\\N")
 }
 
 /// Strip ASS/SSA markup from cue text.
@@ -544,6 +560,12 @@ pub fn parse_srt(input: &str) -> R<Vec<Cue>> {
                 end_field
             )
         })?;
+        if end_ms < start_ms {
+            return Err(format!(
+                "captions_engine: srt block {}: end timecode precedes start timecode",
+                block_no
+            ));
+        }
         let text = if ts_line_idx + 1 < block.len() {
             block[ts_line_idx + 1..].join("\n")
         } else {
@@ -585,11 +607,26 @@ pub fn write_srt(cues: &[Cue]) -> String {
 // WebVTT.
 // ---------------------------------------------------------------------------
 
+/// True when a WebVTT block opens with a `NOTE`, `STYLE` or `REGION` metadata header.
+fn is_vtt_metadata_block(first_line: &str) -> bool {
+    let trimmed = first_line.trim();
+    for keyword in ["NOTE", "STYLE", "REGION"] {
+        if trimmed == keyword
+            || trimmed
+                .strip_prefix(keyword)
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parse a WebVTT document into cues.
 ///
 /// The document must open with a `WEBVTT` header line; header metadata and
-/// `NOTE` and `STYLE` blocks are skipped. Cue blocks carry an optional cue
-/// identifier (every line before the timing line), a timing line
+/// `NOTE`, `STYLE` and `REGION` blocks are skipped. Cue blocks carry an
+/// optional cue identifier (every line before the timing line), a timing line
 /// `start --> end` with optional cue settings after the end timestamp, and cue
 /// text. Identifiers and settings are preserved on [`Cue`] so the document
 /// survives a round trip; cue text is preserved verbatim including nested cue
@@ -622,8 +659,7 @@ pub fn parse_vtt(input: &str) -> R<Vec<Cue>> {
             block.push(lines[i]);
             i += 1;
         }
-        let first_trimmed = block[0].trim_start();
-        if first_trimmed.starts_with("NOTE") || first_trimmed.starts_with("STYLE") {
+        if is_vtt_metadata_block(block[0]) {
             continue;
         }
         let ts_idx = block
@@ -661,6 +697,12 @@ pub fn parse_vtt(input: &str) -> R<Vec<Cue>> {
                 end_field
             )
         })?;
+        if end_ms < start_ms {
+            return Err(format!(
+                "captions_engine: vtt block {}: end timecode precedes start timecode",
+                block_no
+            ));
+        }
         let settings: Vec<String> = rest_tokens.map(|token| token.to_string()).collect();
         let identifier = if ts_idx > 0 {
             Some(block[..ts_idx].join("\n"))
@@ -1042,7 +1084,7 @@ impl AssDocument {
                     "0".to_string(),
                     "0".to_string(),
                     String::new(),
-                    cue.text.clone(),
+                    escape_ass_text(&cue.text),
                 ],
             });
         }
@@ -1064,7 +1106,13 @@ fn write_event_records(out: &mut String, format: &[String], events: &[AssEvent])
         out.push_str(&format!("Format: {}\n", format.join(", ")));
     }
     for event in events {
-        out.push_str(&format!("{}: {}\n", event.kind, event.fields.join(", ")));
+        let joined = event
+            .fields
+            .iter()
+            .map(|f| escape_ass_text(f))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("{}: {}\n", event.kind, joined));
     }
 }
 
@@ -1573,7 +1621,7 @@ impl Cea608 {
         self.last_c2 = c2 as i32;
         if (0x10..=0x17).contains(&c1) {
             self.new_channel = 1;
-        } else if (0x18..=0x1E).contains(&c1) {
+        } else if (0x18..=0x1F).contains(&c1) {
             self.new_channel = 2;
         }
         self.channel = self.new_channel;
@@ -1656,7 +1704,7 @@ impl Cea608 {
                 continue;
             }
             if (0x01..=0x0E).contains(&c1) {
-                self.channel = 3;
+                self.channel = 0;
                 self.last_c1 = -1;
                 self.last_c2 = -1;
                 continue;
@@ -1729,6 +1777,59 @@ const CEA708_WINDOW_COLUMNS: usize = 64;
 
 /// The musical-note symbol that replaces the ASCII delete code in the G0 set.
 const CEA708_MUSICAL_NOTE: u16 = 9836;
+
+/// Private-use single-cell marker for the ANSI/CTA-708-E G3 `[CC]` icon (`0xA0`).
+const CEA708_CC_ICON: u16 = 0xE000;
+
+/// Decode a CEA-708 2-bit-per-channel colour byte (`oo_rr_gg_bb`) into `0x00RRGGBB`.
+fn cea708_color_2bit_to_rgb(byte: u8) -> u32 {
+    let r = u32::from((byte >> 4) & 0x03) * 0x55;
+    let g = u32::from((byte >> 2) & 0x03) * 0x55;
+    let b = u32::from(byte & 0x03) * 0x55;
+    (r << 16) | (g << 8) | b
+}
+
+/// ANSI/CTA-708-E Table 11 (G2 Extended Control Code Set, `EXT1` + `0x20..=0x7F`).
+fn cea708_g2(code: u8) -> u16 {
+    match code {
+        0x20 => ' ' as u16,
+        0x21 => '\u{00A0}' as u16,
+        0x25 => '…' as u16,
+        0x2A => 'Š' as u16,
+        0x2C => 'Œ' as u16,
+        0x30 => '█' as u16,
+        0x31 => '‘' as u16,
+        0x32 => '’' as u16,
+        0x33 => '“' as u16,
+        0x34 => '”' as u16,
+        0x35 => '•' as u16,
+        0x39 => '™' as u16,
+        0x3A => 'š' as u16,
+        0x3C => 'œ' as u16,
+        0x3D => '℠' as u16,
+        0x3F => 'Ÿ' as u16,
+        0x76 => '⅛' as u16,
+        0x77 => '⅜' as u16,
+        0x78 => '⅝' as u16,
+        0x79 => '⅞' as u16,
+        0x7A => '│' as u16,
+        0x7B => '┐' as u16,
+        0x7C => '└' as u16,
+        0x7D => '─' as u16,
+        0x7E => '┘' as u16,
+        0x7F => '┌' as u16,
+        _ => ' ' as u16,
+    }
+}
+
+/// ANSI/CTA-708-E Table 12 (G3 Future Characters and Icons, `EXT1` + `0xA0..=0xFF`).
+fn cea708_g3(code: u8) -> u16 {
+    if code == 0xA0 {
+        CEA708_CC_ICON
+    } else {
+        ' ' as u16
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cea708PrintDir {
@@ -2086,8 +2187,7 @@ impl Cea708 {
             }
             0x91 => {
                 if data.len() >= 4 {
-                    self.pen_color =
-                        ((data[1] as u32) << 16) | ((data[2] as u32) << 8) | data[3] as u32;
+                    self.pen_color = cea708_color_2bit_to_rgb(data[1]);
                 }
             }
             0x92 => {
@@ -2167,14 +2267,7 @@ impl Cea708 {
                 4
             }
         } else if code <= 0x7F {
-            let sym = if (0x20..=0x3F).contains(&code) {
-                (code - 0x20) as u16
-            } else if (0x60..=0x7F).contains(&code) {
-                (code + 0x20) as u16
-            } else {
-                0x20
-            };
-            self.write_symbol(sym);
+            self.write_symbol(cea708_g2(code));
             1
         } else if code <= 0x9F {
             if code <= 0x87 {
@@ -2182,11 +2275,11 @@ impl Cea708 {
             } else if code <= 0x8F {
                 6
             } else {
-                1
+                let extra = usize::from(data.get(1).copied().unwrap_or(0) & 0x3F);
+                (2 + extra).min(data.len())
             }
         } else {
-            let sym = if code == 0xA0 { 0x06 } else { 0x20 };
-            self.write_symbol(sym);
+            self.write_symbol(cea708_g3(code));
             1
         }
     }
@@ -2238,6 +2331,10 @@ impl Cea708 {
                     }
                     let sym = win.cells[at];
                     if sym == 0 {
+                        continue;
+                    }
+                    if sym == CEA708_CC_ICON {
+                        text.push_str("[CC]");
                         continue;
                     }
                     if let Some(c) = char::from_u32(sym as u32) {
@@ -2331,17 +2428,20 @@ impl Cea708 {
 /// decoder is stateful across packets and releases the final composition at
 /// the last timestamp.
 pub fn decode_cea708(packets: &[(Vec<u8>, u64, u8)]) -> Vec<Cea708Cue> {
-    let mut decoder = Cea708::new();
+    let mut decoders: std::collections::BTreeMap<u8, (Cea708, u64)> =
+        std::collections::BTreeMap::new();
     let mut out = Vec::new();
-    let mut last = 0u64;
     for (data, at_ms, service) in packets {
-        last = *at_ms;
-        out.extend(decoder.feed(data, *at_ms, *service));
+        let entry = decoders
+            .entry(*service)
+            .or_insert_with(|| (Cea708::new(), *at_ms));
+        entry.1 = entry.1.max(*at_ms);
+        out.extend(entry.0.feed(data, *at_ms, *service));
     }
-    out.extend(decoder.flush(
-        last.saturating_add(1),
-        packets.last().map(|p| p.2).unwrap_or(1),
-    ));
+    for (service, (mut decoder, last)) in decoders {
+        out.extend(decoder.flush(last.saturating_add(1), service));
+    }
+    out.sort_by_key(|cue| cue.start_ms);
     out
 }
 

@@ -590,3 +590,168 @@ fn no_track_or_cue_count_cap_exists() {
     assert_eq!(merged.len(), 4_096);
     assert!(find_overlaps(&merged).is_empty(), "no overlap remains after merge");
 }
+
+// ---------------------------------------------------------------------------
+// Audit regression coverage (P0-4, P1-1, P1-3, P1-6, P2-4).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ass_from_cues_escapes_multiline_cues_with_backslash_n() {
+    let cues = vec![Cue::new(1_000, 4_000, "Line one\nLine two\nLine three")];
+    let doc = AssDocument::from_cues(&cues, "Default");
+    let written = doc.write();
+    let dialogue_lines: Vec<&str> = written
+        .lines()
+        .filter(|line| line.starts_with("Dialogue:"))
+        .collect();
+    assert_eq!(dialogue_lines.len(), 1, "one Dialogue line:\n{written}");
+    assert!(
+        dialogue_lines[0].contains("Line one\\NLine two\\NLine three"),
+        "newlines must be escaped as \\N:\n{written}"
+    );
+    let reparsed = parse_ass(&written).expect("escaped ASS parses");
+    let back = reparsed.to_cues();
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].plain_text(), "Line one\nLine two\nLine three");
+}
+
+#[test]
+fn vtt_accepts_two_part_timestamps_and_region_blocks() {
+    let vtt = "WEBVTT\n\n\
+               REGION\n\
+               id:top\n\
+               width:40%\n\
+               lines:2\n\n\
+               00:01.000 --> 00:04.250 region:top\n\
+               Two-part timing\n\n\
+               REGION1\n\
+               05:12.500 --> 05:15.000\n\
+               Cue named REGION1\n\n";
+    let cues = parse_vtt(vtt).expect("two-part VTT and REGION block parse");
+    assert_eq!(cues.len(), 2);
+    assert_eq!(cues[0].start_ms, 1_000);
+    assert_eq!(cues[0].end_ms, 4_250);
+    assert_eq!(cues[0].text, "Two-part timing");
+    assert_eq!(cues[0].settings, vec!["region:top".to_string()]);
+    assert_eq!(cues[1].identifier.as_deref(), Some("REGION1"));
+    assert_eq!(cues[1].start_ms, 312_500);
+    assert_eq!(cues[1].end_ms, 315_000);
+    assert_eq!(cues[1].text, "Cue named REGION1");
+}
+
+#[test]
+fn srt_and_vtt_reject_inverted_cues() {
+    let srt_err = parse_srt("1\n00:00:05,000 --> 00:00:02,000\nBackwards\n\n")
+        .expect_err("inverted SRT must fail");
+    assert!(srt_err.contains("precedes"), "{srt_err}");
+    let vtt_err = parse_vtt("WEBVTT\n\n00:05.000 --> 00:02.000\nBackwards\n\n")
+        .expect_err("inverted VTT must fail");
+    assert!(vtt_err.contains("precedes"), "{vtt_err}");
+}
+
+#[test]
+fn snap_ms_uses_exact_rational_arithmetic_without_float_drift() {
+    // 100 hours at 29.97 fps: exact frame 10_789_200 -> 10_789_200 * 1001 / 30 = 359_999_604 ms.
+    let at_100h = 360_000_000u64;
+    let snapped = snap_ms(at_100h, FrameRate::RATE_2997);
+    assert_eq!(snap_ms(snapped, FrameRate::RATE_2997), snapped);
+    // Very large timeline beyond f64's 53-bit exact integer range for frame * 1001000:
+    let huge = 9_007_199_254_740_000u64; // ~9e15 ms
+    let snapped_25 = snap_ms(huge, FrameRate::RATE_25);
+    assert_eq!(snapped_25 % 40, 0);
+    assert_eq!(snapped_25, huge);
+    let snapped_25_tie = snap_ms(huge + 20, FrameRate::RATE_25);
+    assert_eq!(snapped_25_tie, huge + 40);
+}
+
+#[test]
+fn cea708_g2_g3_unicode_and_set_pen_color_decode_per_cta708() {
+    // Define visible window 0 (2x40), select it, set pen colour (fg=0x30 solid red,
+    // bg=0x00, edge=0x00), then emit G2 characters and G3 [CC] icon in a second
+    // service block (CTA-708 service blocks carry at most 31 bytes each).
+    let setup = [
+        0x98, 0x20, 0x00, 0x00, 0x01, 0x27, 0x00, // define window 0
+        0x80, // select window 0
+        0x89, 0x01, // display window 0
+        0x91, 0x30, 0x00, 0x00, // SetPenColor: solid red (r=3, g=0, b=0 -> 0xFF0000)
+    ];
+    let text_block = [
+        0x10, 0x33, // “
+        0x48, 0x69, // Hi
+        0x10, 0x25, // …
+        0x10, 0x34, // ”
+        0x10, 0x39, // ™
+        0x10, 0x2A, // Š
+        0x10, 0x2C, // Œ
+        0x10, 0x30, // █
+        0x10, 0xA0, // G3 [CC]
+    ];
+    let mut payload = vec![(1u8 << 5) | setup.len() as u8];
+    payload.extend_from_slice(&setup);
+    payload.push((1u8 << 5) | text_block.len() as u8);
+    payload.extend_from_slice(&text_block);
+    let cues = decode_cea708(&[(payload, 1_000, 1)]);
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].text, "“Hi…”™ŠŒ█[CC]");
+    assert_eq!(cues[0].color, 0x00FF0000);
+
+    // Translucent cyan foreground: opacity=2 (0b10), r=0, g=3, b=3 => 0x8F -> 0x00FFFF.
+    let block2 = [
+        0x98, 0x20, 0x00, 0x00, 0x00, 0x0F, 0x00,
+        0x80,
+        0x89, 0x01,
+        0x91, 0x8F, 0x00, 0x00,
+        0x10, 0x31, 0x41, 0x10, 0x32, 0x10, 0x35, // ‘A’•
+    ];
+    let mut payload2 = vec![(1u8 << 5) | block2.len() as u8];
+    payload2.extend_from_slice(&block2);
+    let cues2 = decode_cea708(&[(payload2, 2_000, 1)]);
+    assert_eq!(cues2.len(), 1);
+    assert_eq!(cues2[0].text, "‘A’•");
+    assert_eq!(cues2[0].color, 0x0000FFFF);
+}
+
+#[test]
+fn decode_cea708_isolates_multiple_services() {
+    let make_packet = |service: u8, letters: &[u8]| {
+        let mut block = vec![
+            0x98, 0x20, 0x00, 0x00, 0x01, 0x13, 0x00,
+            0x80,
+            0x89, 0x01,
+        ];
+        block.extend_from_slice(letters);
+        let mut payload = vec![(service << 5) | block.len() as u8];
+        payload.append(&mut block);
+        payload
+    };
+    let packets = vec![
+        (make_packet(1, b"ENG"), 1_000, 1),
+        (make_packet(2, b"ESP"), 1_500, 2),
+        // Hide service 1 window at 3_000 — must NOT disturb service 2!
+        (vec![(1u8 << 5) | 2, 0x8A, 0x01], 3_000, 1),
+        // Hide service 2 window at 4_000.
+        (vec![(2u8 << 5) | 2, 0x8A, 0x01], 4_000, 2),
+    ];
+    let cues = decode_cea708(&packets);
+    assert_eq!(cues.len(), 2, "both services decoded cleanly: {cues:?}");
+    let s1 = cues.iter().find(|c| c.service == 1).expect("service 1 cue");
+    let s2 = cues.iter().find(|c| c.service == 2).expect("service 2 cue");
+    assert_eq!(s1.text, "ENG");
+    assert_eq!((s1.start_ms, s1.end_ms), (1_000, 3_000));
+    assert_eq!(s2.text, "ESP");
+    assert_eq!((s2.start_ms, s2.end_ms), (1_500, 4_000));
+}
+
+#[test]
+fn cea608_channel2_handles_0x1f_and_xds_does_not_collide() {
+    let mut cc2 = Cea608::new(2);
+    // 0x1F 0x40 is Channel 2 Row 9 PAC (0x17 + 8 = 0x1F).
+    cc2.feed(&[(0x1F, 0x40), (0x4F, 0x4B)], 1_000);
+    // XDS packet 0x01..0x0F must not write garbage to CC2.
+    cc2.feed(&[(0x01, 0x02), (0x58, 0x58), (0x0F, 0x00)], 1_010);
+    // Channel 2 flip on screen (0x1C 0x2F).
+    cc2.feed(&[(0x1C, 0x2F)], 1_020);
+    let cues = cc2.flush(2_000);
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].rows, vec!["OK".to_string()]);
+}
