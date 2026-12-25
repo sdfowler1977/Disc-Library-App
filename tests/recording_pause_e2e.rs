@@ -96,14 +96,15 @@ pub mod media_pipeline {
 
 #[path = "../src/output_audit.rs"]
 pub mod output_audit;
+
+pub use disc_library::live_chapter_markers;
+pub use disc_library::recording_pause;
 #[path = "../src/hevc_av1.rs"]
 pub mod hevc_av1;
 #[path = "../src/crash_safe_mp4.rs"]
 pub mod crash_safe_mp4;
 #[path = "../src/container_recording.rs"]
 pub mod container_recording;
-#[path = "../src/recording_pause.rs"]
-pub mod recording_pause;
 
 use container_recording::{ContainerEncodeOptions, ContainerMediaSink, RecordingContainer};
 use recording_pause::{
@@ -1438,7 +1439,7 @@ fn operations_ui_formatter_and_widget_control() {
     let controls = widget["controls"].as_object().unwrap();
     assert!(
         controls.len() >= 47,
-        "44 existing controls plus recording_pause, scene_collections, and whep_studio, got {}",
+        "44 existing controls plus recording_pause, scene_collections, live_chapter_markers, and whep_studio, got {}",
         controls.len()
     );
     assert!(controls.contains_key("library_catalog"));
@@ -1449,6 +1450,7 @@ fn operations_ui_formatter_and_widget_control() {
         "legacy_intake",
         "restore_presets",
         "scene_collections",
+        "live_chapter_markers",
         "whep_studio",
     ] {
         assert!(controls.contains_key(kept), "master control {kept} must survive the merge");

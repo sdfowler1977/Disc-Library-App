@@ -3374,3 +3374,292 @@ fn remediation_p2_closed_mcp_schemas_preview_deinterlace_and_all_8_container_aud
         );
     }
 }
+
+#[test]
+fn deleting_active_custom_default_preset_and_stale_studio_json_never_brick_workflows() {
+    let scratch = Scratch::new("delete-custom-default-isolation");
+    let data = scratch.data();
+    let source = source_clip(&data);
+    seed_settings(&data);
+    let server = Server::start(&data);
+    server.handshake();
+
+    // Case A: Active custom default_preset set via studio.json dotted key, then deleted via MCP.
+    let dup = server.call(
+        "restore_presets",
+        json!({
+            "action": "duplicate",
+            "id": "film-grain",
+            "new_id": "bob-test-preset",
+            "label": "Bob test preset",
+        }),
+    );
+    assert_eq!(dup["preset"]["id"], json!("bob-test-preset"));
+
+    let exported_path = data.join("bob-export.json");
+    let exp = server.call(
+        "restore_presets",
+        json!({
+            "action": "export",
+            "id": "bob-test-preset",
+            "output": exported_path.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(exp["count"], json!(1));
+
+    let set_custom = settings_set(&data, "restore_presets.default_preset=bob-test-preset");
+    assert_eq!(set_custom["value"], json!("bob-test-preset"));
+    let st_before = server.call("restore_presets", json!({"action": "status"}));
+    assert_eq!(st_before["defaults"]["default_preset"], json!("bob-test-preset"));
+    assert_eq!(st_before["defaults"]["default_preset_resolves"], json!(true));
+
+    let del = server.call(
+        "restore_presets",
+        json!({"action": "delete", "id": "bob-test-preset"}),
+    );
+    assert_eq!(del["deleted"], json!("bob-test-preset"));
+    assert_eq!(del["default_preset_reset"], json!(true));
+
+    // Unrelated workflows, restore_presets operations, and settings commands all keep working.
+    let mb_cli = cli_ok(&data, &["--memory-budget", r#"{"action":"status"}"#]);
+    assert!(mb_cli["mode"].is_string(), "{mb_cli}");
+    let mb_mcp = server.call("memory_budget", json!({"action": "status"}));
+    assert!(mb_mcp["mode"].is_string(), "{mb_mcp}");
+
+    let st_after_cli = restore(&data, json!({"action": "status"}));
+    assert_eq!(
+        st_after_cli["defaults"]["default_preset"],
+        json!("dvd-480-to-1080")
+    );
+    assert_eq!(st_after_cli["defaults"]["default_preset_resolves"], json!(true));
+    let st_after_mcp = server.call("restore_presets", json!({"action": "status"}));
+    assert_eq!(st_after_mcp, st_after_cli);
+
+    let list_after = restore(&data, json!({"action": "list"}));
+    assert_eq!(list_after["count"], json!(7));
+
+    let got_mode = cli_ok(&data, &["--settings-get", "memory_budget.mode"]);
+    assert!(got_mode["value"].is_string());
+    let set_mode = settings_set(&data, "memory_budget.mode=yolo");
+    assert_eq!(set_mode["value"], json!("yolo"));
+
+    // User can re-import the deleted preset and change default_preset cleanly.
+    let reimported = restore(
+        &data,
+        json!({"action": "import", "source": exported_path.to_str().unwrap()}),
+    );
+    assert_eq!(reimported["count"], json!(1));
+    let repair_set = settings_set(&data, "restore_presets.default_preset=dvd-480-to-1080");
+    assert_eq!(repair_set["value"], json!("dvd-480-to-1080"));
+
+    // Case B: Deleting custom preset also clears `overrides["restore_presets"]` JSON blob
+    // default_preset while preserving unrelated blob fields like target_height.
+    let set_blob = server.call(
+        "settings_set",
+        json!({
+            "key": "restore_presets",
+            "value": r#"{"default_preset":"bob-test-preset","target_height":720}"#,
+        }),
+    );
+    assert!(set_blob["value"].as_str().unwrap().contains("bob-test-preset"));
+    let del_blob = server.call(
+        "restore_presets",
+        json!({"action": "delete", "id": "bob-test-preset"}),
+    );
+    assert_eq!(del_blob["default_preset_reset"], json!(true));
+    let st_blob = server.call("restore_presets", json!({"action": "status"}));
+    assert_eq!(st_blob["defaults"]["default_preset"], json!("dvd-480-to-1080"));
+    assert_eq!(st_blob["defaults"]["default_preset_resolves"], json!(true));
+    assert_eq!(st_blob["defaults"]["target_height"], json!(720));
+
+    // Case C (defense-in-depth): Manually remove restore-presets.json while studio.json
+    // still points at a custom preset slug. Global workflows must stay healthy,
+    // status must report default_preset_resolves=false, and plan without explicit id
+    // must fail locally while explicit id + settings repair both succeed.
+    let _ = server.call(
+        "restore_presets",
+        json!({"action": "import", "source": exported_path.to_str().unwrap()}),
+    );
+    let _ = settings_set(&data, "restore_presets.default_preset=bob-test-preset");
+    fs::remove_file(data.join("restore-presets.json")).expect("remove custom presets file");
+
+    let mb_stale_cli = cli_ok(&data, &["--memory-budget", r#"{"action":"status"}"#]);
+    assert!(mb_stale_cli["mode"].is_string());
+    let mb_stale_mcp = server.call("memory_budget", json!({"action": "status"}));
+    assert!(mb_stale_mcp["mode"].is_string());
+
+    let st_stale = server.call("restore_presets", json!({"action": "status"}));
+    assert_eq!(st_stale["defaults"]["default_preset"], json!("bob-test-preset"));
+    assert_eq!(st_stale["defaults"]["default_preset_resolves"], json!(false));
+
+    let list_stale = server.call("restore_presets", json!({"action": "list"}));
+    assert_eq!(list_stale["count"], json!(7));
+
+    // Scoped failure: plan with no explicit id fails locally on the missing custom preset.
+    let local_err = server.fails(
+        "restore_presets",
+        json!({"action": "plan", "source": source.to_str().unwrap()}),
+    );
+    assert!(
+        local_err.contains("not in the catalog"),
+        "expected local missing-default diagnostic, got: {local_err:?}"
+    );
+    // Explicit id still succeeds even while default_preset is dangling.
+    let explicit_plan = server.call(
+        "restore_presets",
+        json!({
+            "action": "plan",
+            "id": "film-grain",
+            "source": source.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(explicit_plan["id"], json!("film-grain"));
+
+    // Unrelated settings write AND repairing default_preset both succeed.
+    let unrelated_write = server.call(
+        "settings_set",
+        json!({"key": "memory_budget.mode", "value": "performance"}),
+    );
+    assert_eq!(unrelated_write["value"], json!("performance"));
+    let repaired = settings_set(&data, "restore_presets.default_preset=dvd-480-to-1080");
+    assert_eq!(repaired["value"], json!("dvd-480-to-1080"));
+    let st_repaired = server.call("restore_presets", json!({"action": "status"}));
+    assert_eq!(st_repaired["defaults"]["default_preset_resolves"], json!(true));
+}
+
+#[test]
+fn save_based_on_resolves_custom_parent_and_rejects_unknown_parent() {
+    let scratch = Scratch::new("save-based-on-custom-parent");
+    let data = scratch.data();
+    seed_settings(&data);
+    let server = Server::start(&data);
+    server.handshake();
+
+    // 1. Author a custom parent preset with distinctive class, heights, tags, and recipe.
+    let parent = restore(
+        &data,
+        json!({
+            "action": "save",
+            "id": "my-custom-base",
+            "label": "My Custom Tape Base",
+            "description": "Custom interlaced tape master recipe",
+            "class": "tape",
+            "source_height": 480,
+            "default_height": 1080,
+            "max_height": 2160,
+            "tags": ["vhs", "master"],
+            "recipe": {
+                "block": 2,
+                "denoise_luma": 2.1,
+                "denoise_chroma": 2.3,
+                "denoise_temporal": 2.8,
+                "deband": 0.015,
+                "sharpen": 0.12,
+                "grain_preserved": true,
+                "resampler": "lanczos3",
+                "field_policy": "bob",
+            }
+        }),
+    );
+    assert_eq!(parent["saved"], json!(true));
+
+    // 2. Derive a child preset using `based_on: "my-custom-base"` via CLI, overriding only sharpen.
+    let child = restore(
+        &data,
+        json!({
+            "action": "save",
+            "id": "derived-custom-child",
+            "based_on": "my-custom-base",
+            "recipe": {
+                "sharpen": 0.25,
+            }
+        }),
+    );
+    assert_eq!(child["saved"], json!(true));
+    assert_eq!(child["preset"]["based_on"], json!("my-custom-base"));
+    assert_eq!(child["preset"]["class"], json!("tape"));
+    assert_eq!(child["preset"]["source_height"], json!(480));
+    assert_eq!(child["preset"]["default_height"], json!(1080));
+    assert_eq!(child["preset"]["max_height"], json!(2160));
+    assert_eq!(child["preset"]["tags"], json!(["vhs", "master"]));
+    assert_eq!(child["preset"]["recipe"]["block"], json!(2));
+    assert_eq!(child["preset"]["recipe"]["denoise_luma"], json!(2.1));
+    assert_eq!(child["preset"]["recipe"]["denoise_chroma"], json!(2.3));
+    assert_eq!(child["preset"]["recipe"]["denoise_temporal"], json!(2.8));
+    assert_eq!(child["preset"]["recipe"]["deband"], json!(0.015));
+    assert_eq!(child["preset"]["recipe"]["sharpen"], json!(0.25));
+    assert_eq!(child["preset"]["recipe"]["grain_preserved"], json!(true));
+    assert_eq!(child["preset"]["recipe"]["resampler"], json!("lanczos3"));
+    assert_eq!(child["preset"]["recipe"]["field_policy"], json!("bob"));
+
+    // 3. Derive a grandchild via live MCP from the custom child.
+    let grandchild = server.call(
+        "restore_presets",
+        json!({
+            "action": "save",
+            "id": "derived-custom-grandchild",
+            "based_on": "derived-custom-child",
+            "label": "Grandchild Tape",
+        }),
+    );
+    assert_eq!(grandchild["preset"]["based_on"], json!("derived-custom-child"));
+    assert_eq!(grandchild["preset"]["class"], json!("tape"));
+    assert_eq!(grandchild["preset"]["recipe"]["sharpen"], json!(0.25));
+    assert_eq!(grandchild["preset"]["recipe"]["field_policy"], json!("bob"));
+
+    // 4. Reject nonexistent `based_on` ids clearly on both CLI and live MCP.
+    let cli_err = cli_fails(
+        &data,
+        &[
+            "--restore-presets",
+            r#"{"action":"save","id":"orphan-bad","based_on":"does-not-exist"}"#,
+        ],
+    );
+    assert!(
+        cli_err.contains("does-not-exist") && cli_err.contains("based_on"),
+        "expected clear nonexistent based_on error on CLI, got: {cli_err:?}"
+    );
+    let mcp_err = server.fails(
+        "restore_presets",
+        json!({
+            "action": "save",
+            "id": "orphan-bad",
+            "based_on": "does-not-exist",
+        }),
+    );
+    assert!(
+        mcp_err.contains("does-not-exist") && mcp_err.contains("based_on"),
+        "expected clear nonexistent based_on error on MCP, got: {mcp_err:?}"
+    );
+    // Confirm rejected save never persisted `orphan-bad`.
+    let show_err = server.fails("restore_presets", json!({"action": "show", "id": "orphan-bad"}));
+    assert!(show_err.contains("no preset"), "{show_err:?}");
+
+    // 5. Standalone `import` of an exported preset still works when its informational
+    //    `based_on` parent is absent on the destination.
+    let exported = data.join("child-export.json");
+    let _ = server.call(
+        "restore_presets",
+        json!({
+            "action": "export",
+            "id": "derived-custom-child",
+            "output": exported.to_str().unwrap(),
+        }),
+    );
+    for id in ["derived-custom-grandchild", "derived-custom-child", "my-custom-base"] {
+        let _ = server.call("restore_presets", json!({"action": "delete", "id": id}));
+    }
+    let imported = server.call(
+        "restore_presets",
+        json!({"action": "import", "source": exported.to_str().unwrap()}),
+    );
+    assert_eq!(imported["count"], json!(1));
+    let shown = server.call(
+        "restore_presets",
+        json!({"action": "show", "id": "derived-custom-child"}),
+    );
+    assert_eq!(shown["based_on"], json!("my-custom-base"));
+    assert_eq!(shown["class"], json!("tape"));
+    assert_eq!(shown["recipe"]["field_policy"], json!("bob"));
+    assert_eq!(shown["recipe"]["sharpen"], json!(0.25));
+}

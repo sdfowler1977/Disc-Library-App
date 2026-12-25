@@ -1571,10 +1571,16 @@ pub fn load_custom_presets() -> R<Vec<OwnedPreset>> {
         .ok_or("Custom presets file must contain a JSON array or {\"presets\": [...]}")?;
     let mut out = Vec::with_capacity(list.len());
     for entry in list {
-        out.push(parse_custom_preset_value(entry, None)?);
+        out.push(parse_custom_preset_value(
+            entry,
+            None,
+            BaseResolutionMode::StoredOnlyBuiltinFallback,
+        )?);
     }
     Ok(out)
 }
+
+static CUSTOM_PRESETS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn save_custom_presets(presets: &[OwnedPreset]) -> R<()> {
     let dir = crate::queue::home();
@@ -1585,8 +1591,9 @@ fn save_custom_presets(presets: &[OwnedPreset]) -> R<()> {
         "presets": presets.iter().map(OwnedPreset::describe_json).collect::<Vec<_>>(),
     });
     let bytes = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    let seq = CUSTOM_PRESETS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(
-        "restore-presets.json.tmp-{}-{}",
+        "restore-presets.json.tmp-{}-{}-{seq}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1594,7 +1601,32 @@ fn save_custom_presets(presets: &[OwnedPreset]) -> R<()> {
             .unwrap_or(0)
     ));
     {
-        let mut f = File::create(&tmp).map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "aarch64",
+                    target_arch = "arm"
+                )
+            ),
+            target_os = "macos"
+        ))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+            opts.custom_flags(0o400000);
+            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+            opts.custom_flags(0o100000);
+            #[cfg(target_os = "macos")]
+            opts.custom_flags(0x0100);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
         f.write_all(bytes.as_bytes())
             .map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
         f.sync_data()
@@ -1711,9 +1743,25 @@ fn parse_recipe_value(value: &Value, base: Recipe) -> R<Recipe> {
     Ok(recipe)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BaseResolutionMode {
+    /// Deserializing already-persisted custom presets (`restore-presets.json`):
+    /// avoids recursive reads and treats `based_on` as informational metadata
+    /// with built-in fallback only.
+    StoredOnlyBuiltinFallback,
+    /// Importing external presets: resolves built-in or installed custom parent
+    /// presets when available, while still permitting standalone imports whose
+    /// informational `based_on` parent is absent on the destination machine.
+    BestEffortAny,
+    /// Authoring a preset via `save`: `based_on` must resolve to an existing
+    /// built-in or custom preset via `resolve_any_preset`, or fail explicitly.
+    RequireResolvable,
+}
+
 fn parse_custom_preset_value(
     value: &Value,
     fallback_base: Option<&OwnedPreset>,
+    base_mode: BaseResolutionMode,
 ) -> R<OwnedPreset> {
     let obj = value
         .as_object()
@@ -1739,10 +1787,17 @@ fn parse_custom_preset_value(
     let resolved_base = if let Some(b) = fallback_base {
         Some(b.clone())
     } else if let Some(ref base_id) = based_on {
-        if let Some(builtin) = by_id(base_id) {
-            Some(OwnedPreset::from_builtin(builtin))
-        } else {
-            None
+        match base_mode {
+            BaseResolutionMode::StoredOnlyBuiltinFallback => {
+                by_id(base_id).map(OwnedPreset::from_builtin)
+            }
+            BaseResolutionMode::BestEffortAny => resolve_any_preset(base_id)?,
+            BaseResolutionMode::RequireResolvable => {
+                let parent = resolve_any_preset(base_id)?.ok_or_else(|| {
+                    format!("The catalog has no preset {base_id} for based_on")
+                })?;
+                Some(parent)
+            }
         }
     } else {
         None
@@ -1868,6 +1923,8 @@ fn parse_custom_preset_value(
                 tags.push(s.to_owned());
             }
         }
+    } else if let Some(base) = &resolved_base {
+        tags = base.tags.clone();
     }
     Ok(OwnedPreset {
         id: id.to_owned(),
@@ -2229,7 +2286,7 @@ fn status_operation(fields: &Value, registry: &Registry) -> R<Value> {
 /// Create or update a user-authored custom preset.
 fn save_preset_operation(fields: &Value) -> R<Value> {
     let overwrite = bool_field(fields, "overwrite")?;
-    let preset = parse_custom_preset_value(fields, None)?;
+    let preset = parse_custom_preset_value(fields, None, BaseResolutionMode::RequireResolvable)?;
     if by_id(&preset.id).is_some() {
         return Err(format!(
             "Built-in preset {} cannot be modified; save under a custom id or duplicate it",
@@ -2322,6 +2379,71 @@ fn duplicate_preset_operation(fields: &Value) -> R<Value> {
     }))
 }
 
+/// Clear any persisted `studio.json` default restoration preset reference that
+/// pointed at a custom preset which was just deleted, so `studio.json` falls
+/// back cleanly to the built-in default without leaving a dangling preset id.
+fn clear_deleted_default_preset(deleted_id: &str) -> R<bool> {
+    use crate::settings_registry::{Origin, SettingValue};
+    let studio_path = crate::engine_cli::studio_settings_path();
+    if !studio_path.is_file() {
+        return Ok(false);
+    }
+    let mut reg = crate::engine_cli::runtime_settings()?;
+    let mut changed = false;
+    for origin in [Origin::UserOverride, Origin::Profile, Origin::AiProposal] {
+        if reg
+            .layer_value(origin, "restore_presets.default_preset")
+            .and_then(|v| v.as_text().map(str::to_owned))
+            .as_deref()
+            == Some(deleted_id)
+        {
+            reg.clear_layer(origin, "restore_presets.default_preset");
+            changed = true;
+        }
+        if let Some(raw_blob) = reg
+            .layer_value(origin, "restore_presets")
+            .and_then(|v| v.as_text().map(str::to_owned))
+        {
+            if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&raw_blob) {
+                let mut blob_changed = false;
+                for field in ["default_preset", "preset"] {
+                    if map
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        == Some(deleted_id)
+                    {
+                        map.remove(field);
+                        blob_changed = true;
+                    }
+                }
+                if blob_changed {
+                    changed = true;
+                    if map.is_empty() {
+                        reg.clear_layer(origin, "restore_presets");
+                    } else {
+                        let updated = Value::Object(map).to_string();
+                        match origin {
+                            Origin::UserOverride | Origin::Profile => {
+                                reg.set("restore_presets", SettingValue::Text(updated), origin)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            Origin::AiProposal => {
+                                reg.clear_layer(origin, "restore_presets");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if changed {
+        crate::engine_cli::save_runtime_settings(&reg)?;
+    }
+    Ok(changed)
+}
+
 /// Delete a user-authored custom preset (built-in catalog presets are protected).
 fn delete_preset_operation(fields: &Value) -> R<Value> {
     let id = preset_id_field(fields)?.ok_or("Name the custom preset to delete with id or preset")?;
@@ -2337,9 +2459,11 @@ fn delete_preset_operation(fields: &Value) -> R<Value> {
         return Err(format!("No custom preset {id} exists"));
     }
     save_custom_presets(&customs)?;
+    let default_preset_reset = clear_deleted_default_preset(id)?;
     Ok(json!({
         "action": "delete",
         "deleted": id,
+        "default_preset_reset": default_preset_reset,
         "custom_presets": customs.len(),
     }))
 }
@@ -2458,7 +2582,7 @@ fn import_preset_operation(fields: &Value) -> R<Value> {
                 return Err(format!("Unknown imported preset field {key:?}"));
             }
         }
-        let preset = parse_custom_preset_value(entry, None)?;
+        let preset = parse_custom_preset_value(entry, None, BaseResolutionMode::BestEffortAny)?;
         if by_id(&preset.id).is_some() {
             return Err(format!(
                 "Cannot import preset over built-in id {}; rename it before importing",
@@ -4454,12 +4578,26 @@ fn parse_preset_u32(x: &Value, name: &str) -> Result<Option<u32>, String> {
     }
 }
 
-/// Validate saved default settings for `restore_presets`.
+/// Validate saved default settings for `restore_presets` at write time.
 ///
 /// Accepts both the action-surface defaults (`default_preset`, `target_height`,
 /// `ai_refine`) and the geometry-plan defaults (`preset`, `width`, `height`,
-/// `target`, `ask`) while rejecting unknown keys and out-of-range values.
+/// `target`, `ask`) while rejecting unknown keys, nonexistent preset ids, and
+/// out-of-range values.
 pub fn validate_defaults(x: &Value) -> R<()> {
+    validate_defaults_inner(x, true)
+}
+
+/// Validate already-persisted default settings for `restore_presets` on read.
+///
+/// Preserves strict schema, syntax, and numeric validation while allowing a
+/// previously saved custom preset slug whose `restore-presets.json` entry was
+/// externally removed or moved so unrelated commands remain operational.
+pub fn validate_persisted_defaults(x: &Value) -> R<()> {
+    validate_defaults_inner(x, false)
+}
+
+fn validate_defaults_inner(x: &Value, require_preset_exists: bool) -> R<()> {
     let obj = x
         .as_object()
         .ok_or("restore_presets defaults must be a JSON object")?;
@@ -4490,9 +4628,12 @@ pub fn validate_defaults(x: &Value) -> R<()> {
             ));
         }
         if resolve_any_preset(preset)?.is_none() {
-            return Err(format!(
-                "The default preset {preset} is not in the catalog"
-            ));
+            if require_preset_exists {
+                return Err(format!(
+                    "The default preset {preset} is not in the catalog"
+                ));
+            }
+            validate_preset_slug(preset)?;
         }
     }
     if let Some(value) = obj.get("target_height") {
@@ -4528,10 +4669,16 @@ pub fn validate_defaults(x: &Value) -> R<()> {
                 "The preset field exceeds {MAX_PRESET_ID_LEN} bytes"
             ));
         }
-        Some(
-            resolve_any_preset(s)?
-                .ok_or_else(|| format!("The catalog has no preset {s}"))?,
-        )
+        match resolve_any_preset(s)? {
+            Some(found) => Some(found),
+            None if require_preset_exists => {
+                return Err(format!("The catalog has no preset {s}"));
+            }
+            None => {
+                validate_preset_slug(s)?;
+                None
+            }
+        }
     } else {
         None
     };
@@ -4545,18 +4692,17 @@ pub fn validate_defaults(x: &Value) -> R<()> {
         return Err("target requires width and height".into());
     }
     if let (Some(sw), Some(sh)) = (sw, sh) {
-        let chosen = match preset_obj {
-            Some(p) => p,
-            None => {
-                let class = match sh {
-                    0..=576 => SourceClass::Dvd,
-                    577..=1080 => SourceClass::Hd,
-                    _ => SourceClass::Uhd,
-                };
-                OwnedPreset::from_builtin(select(class, target)?)
-            }
-        };
-        let _ = plan_owned(&chosen, (sw, sh), target)?;
+        if let Some(chosen) = preset_obj {
+            let _ = plan_owned(&chosen, (sw, sh), target)?;
+        } else if obj.get("preset").is_none() {
+            let class = match sh {
+                0..=576 => SourceClass::Dvd,
+                577..=1080 => SourceClass::Hd,
+                _ => SourceClass::Uhd,
+            };
+            let chosen = OwnedPreset::from_builtin(select(class, target)?);
+            let _ = plan_owned(&chosen, (sw, sh), target)?;
+        }
     }
     if let Some(value) = obj.get("ask") {
         if value.is_null() {

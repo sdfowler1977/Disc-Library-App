@@ -1530,6 +1530,16 @@ impl Studio {
         }
         let auto_rules = limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
         sync_auto_switcher(&st.control, st.hotkeys.as_ref(), auto_rules);
+        // A recording that is already running picks up the marker settings the
+        // operator just changed, so a persisted choice takes effect without
+        // stopping the recording.
+        if let Some(session) = crate::live_chapter_markers::current() {
+            if let Ok(mut held) = session.lock() {
+                held.set_settings(crate::live_chapter_markers::LiveSettings::from_registry(
+                    &limits,
+                ));
+            }
+        }
         st.limits = limits;
         st.sync_replay_budget();
         Ok(())
@@ -2277,6 +2287,32 @@ impl Studio {
                 Err(err)
             }
         }
+    }
+
+    /// Drop a chapter marker on the recording running in this process.
+    fn add_chapter_marker(
+        &self,
+        label: Option<&str>,
+        source: crate::live_chapter_markers::MarkerSource,
+    ) -> R<V> {
+        let mut input = serde_json::Map::new();
+        input.insert("action".into(), json!("add_marker"));
+        input.insert("source".into(), json!(source.as_str()));
+        if let Some(label) = label.filter(|label| !label.trim().is_empty()) {
+            input.insert("label".into(), json!(label));
+        }
+        crate::engine_cli::operation(
+            crate::live_chapter_markers::OPERATION,
+            &V::Object(input).to_string(),
+        )
+    }
+
+    /// Split the recording running in this process at the current position.
+    fn split_recording(&self) -> R<V> {
+        crate::engine_cli::operation(
+            crate::live_chapter_markers::OPERATION,
+            &json!({"action": "split_now"}).to_string(),
+        )
     }
 
     fn stream_start(&self, endpoint: Option<&str>) -> R<V> {
@@ -3285,6 +3321,13 @@ impl Studio {
                 }
             }
             Operation::ToggleStreaming => self.stream_toggle(context["endpoint"].as_str()),
+            Operation::AddChapterMarker { label } => {
+                self.add_chapter_marker(
+                    Some(label.as_str()),
+                    crate::live_chapter_markers::MarkerSource::Hotkey,
+                )
+            }
+            Operation::SplitRecording => self.split_recording(),
         }
     }
 
@@ -3484,7 +3527,7 @@ impl Studio {
                 .limits
                 .get_text("hotkeys.focus_behavior")
                 .unwrap_or_else(|_| "never_disable".to_owned());
-            let builtin = [
+            let mut builtin: Vec<(&str, String)> = [
                 ("start_record", st.limits.get_text("hotkeys.start_record").unwrap_or_default()),
                 ("stop_record", st.limits.get_text("hotkeys.stop_record").unwrap_or_default()),
                 ("pause_record", st.limits.get_text("hotkeys.pause_record").unwrap_or_default()),
@@ -3495,7 +3538,18 @@ impl Studio {
                 ("save_replay", st.limits.get_text("hotkeys.save_replay").unwrap_or_default()),
                 ("studio_transition", st.limits.get_text("hotkeys.studio_transition").unwrap_or_default()),
                 ("mute_master", st.limits.get_text("hotkeys.mute_master").unwrap_or_default()),
-            ];
+            ]
+            .to_vec();
+            // The two live recording operations bind the settings the marker
+            // module names, so the stroke a user edits and the operation the
+            // stroke runs cannot drift apart.
+            builtin.extend(
+                crate::live_chapter_markers::HOTKEY_SETTING_KEYS
+                    .iter()
+                    .map(|(operation, key)| {
+                        (*operation, st.limits.get_text(key).unwrap_or_default())
+                    }),
+            );
             (
                 enabled,
                 focus_policy,
@@ -3551,6 +3605,11 @@ impl Studio {
                                     self.scene_switch(&next.to_string())?
                                 }
                                 "mute_master" => self.audio_mute(1, None)?,
+                                "add_chapter_marker" => self.add_chapter_marker(
+                                    None,
+                                    crate::live_chapter_markers::MarkerSource::Hotkey,
+                                )?,
+                                "split_recording" => self.split_recording()?,
                                 _ => continue,
                             };
                             return Ok(json!({
@@ -4568,6 +4627,39 @@ impl State {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.export()
     }
+    /// Drop a chapter marker on the recording running in this process.
+    pub(crate) fn studio_add_chapter_marker(&self, label: Option<&str>) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared
+            .studio
+            .add_chapter_marker(label, crate::live_chapter_markers::MarkerSource::Button)
+    }
+    /// Split the recording running in this process at the current position.
+    pub(crate) fn studio_split_recording(&self) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.split_recording()
+    }
+    /// The markers the recording running in this process carries, so the
+    /// Controls dock can show the count while it runs.
+    pub(crate) fn studio_chapter_marker_count(&self) -> usize {
+        let Some(session) = crate::live_chapter_markers::current() else {
+            return 0;
+        };
+        let Ok(held) = session.lock() else {
+            return 0;
+        };
+        held.status()["marker_count"].as_u64().unwrap_or(0) as usize
+    }
+    /// Whether the recording running in this process is paused.
+    pub(crate) fn studio_recording_paused(&self) -> bool {
+        let Some(session) = crate::live_chapter_markers::current() else {
+            return false;
+        };
+        let Ok(held) = session.lock() else {
+            return false;
+        };
+        held.is_paused()
+    }
     pub(crate) fn studio_action(&self, name: String, input: V, result: mpsc::Sender<R<V>>) {
         let shared = self.shared.clone();
         thread::spawn(move || {
@@ -5390,6 +5482,24 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == crate::live_chapter_markers::OPERATION {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": [
+                        "add_marker", "list_markers", "rename_marker", "remove_marker",
+                        "split_now", "pause", "resume", "status", "embed_chapters", "recover"
+                    ]},
+                    "label": {"type": "string"},
+                    "id": {"type": "integer", "minimum": 0},
+                    "metadata": {"type": "object"},
+                    "source": {"type": "string"},
+                    "output": {"type": "string"},
+                    "directory": {"type": "string"},
+                    "markers": {"type": "array", "items": {"type": "object"}},
+                    "journal": {"type": "string"},
+                    "finalize": {"type": "boolean"}
+                });
             } else if name == "whep_studio" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -5552,6 +5662,7 @@ impl App for Desktop {
                     | "legacy_intake"
                     | "restore_presets"
                     | "recording_pause"
+                    | "live_chapter_markers"
                     | "scene_collections"
                     | "whep_studio"
             ) {
@@ -5571,6 +5682,7 @@ impl App for Desktop {
                             | "memory_budget"
                             | "layout_scaling"
                             | "restore_presets"
+                            | "live_chapter_markers"
                             | "scene_collections"
                             | "whep_studio"
                     ) =>
@@ -5654,6 +5766,11 @@ impl App for Desktop {
                         self.studio.clear_replay_mode_override();
                     }
                 }
+                self.studio.refresh_settings()?;
+            }
+            if k == "restore_presets"
+                && out.get("default_preset_reset").and_then(V::as_bool) == Some(true)
+            {
                 self.studio.refresh_settings()?;
             }
             return Ok(out);
@@ -7577,5 +7694,49 @@ audio_mute track=1 mute=false
         );
 
         let _ = studio.capture_stop();
+    }
+
+    #[test]
+    fn builtin_chapter_marker_hotkey_attributes_hotkey_source() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("builtin-chapter-hotkey-source");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "recording.chapter_marker_hotkey=Ctrl+Alt+M".to_owned(),
+        ])
+        .unwrap();
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        let dummy_rec = data.path.join("builtin-hk.mp4");
+        let session = crate::live_chapter_markers::LiveMarkerSession::start(
+            dummy_rec,
+            crate::live_chapter_markers::LiveSettings::default(),
+        )
+        .unwrap();
+        let journal_path = session.lock().unwrap().journal().unwrap().path().to_path_buf();
+        crate::live_chapter_markers::register(session);
+
+        let stroke = crate::hotkey_macros::KeyStroke::parse("Ctrl+Alt+M").unwrap();
+        let key_event = crate::hotkey_macros::KeyEvent {
+            pressed: true,
+            stroke,
+        };
+        let res = studio
+            .dispatch_key_event(&key_event, &json!({"focused": true}))
+            .unwrap();
+        crate::live_chapter_markers::clear();
+
+        assert_eq!(res["matched"], json!(true), "{res}");
+        assert_eq!(res["builtin_action"], json!("add_chapter_marker"), "{res}");
+        assert_eq!(
+            res["results"][0]["marker"]["source"],
+            json!("hotkey"),
+            "builtin chapter marker hotkey must attribute source=hotkey: {res}"
+        );
+        let journal_text = fs::read_to_string(&journal_path).unwrap();
+        assert!(
+            journal_text.contains("\"source\":\"hotkey\""),
+            "journal must record source=hotkey: {journal_text}"
+        );
     }
 }

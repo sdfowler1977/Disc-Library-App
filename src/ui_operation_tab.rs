@@ -49,7 +49,7 @@ fn list_columns(kind: &str, key: &str) -> Vec<(&'static str, &'static str)> {
         })
         .unwrap_or_default()
 }
-fn format_duration_ms(ms: u64) -> String {
+pub(crate) fn format_duration_ms(ms: u64) -> String {
     let total_secs = ms / 1000;
     let hours = total_secs / 3600;
     let mins = (total_secs % 3600) / 60;
@@ -974,6 +974,193 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
             &mut lines,
             format!("Engine {name}: {status}  ·  Vector width: {vec_bytes} B  ·  Workgroup: {wg}"),
         );
+    }
+    lines
+}
+
+/// Turn a chapter marker result into the lines the operations page shows.
+fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if response["recording"].is_boolean() {
+        let state = if response["recording"].as_bool().unwrap_or(false) {
+            "running"
+        } else {
+            "stopped"
+        };
+        let markers = response["marker_count"].as_u64().unwrap_or(0);
+        let paused = response["paused"].as_bool().unwrap_or(false);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Recording {state}  ·  {markers} chapter marker{}  ·  paused: {paused}",
+                if markers == 1 { "" } else { "s" }
+            ),
+        );
+        if let Some(markers) = response["markers"].as_array() {
+            for marker in markers {
+                let at = marker["at_ms"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "  #{}  {}  {}",
+                        marker["id"].as_u64().unwrap_or(0),
+                        format_duration_ms(at),
+                        marker["label"].as_str().unwrap_or("")
+                    ),
+                );
+            }
+        }
+        if let Some(path) = response["output"].as_str() {
+            push_wrapped(&mut lines, format!("File: {path}"));
+        }
+        if let Some(path) = response["journal"].as_str() {
+            push_wrapped(&mut lines, format!("Journal: {path}"));
+        }
+        return lines;
+    }
+    if let Some(markers) = response["markers"].as_array() {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{} chapter marker{} on the recording.",
+                markers.len(),
+                if markers.len() == 1 { "" } else { "s" }
+            ),
+        );
+        for marker in markers {
+            let at = marker["at_ms"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "  #{}  {}  {}",
+                    marker["id"].as_u64().unwrap_or(0),
+                    format_duration_ms(at),
+                    marker["label"].as_str().unwrap_or("")
+                ),
+            );
+        }
+        return lines;
+    }
+    if let Some(recordings) = response["recordings"].as_array() {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{} unfinished recording{} found for recovery.",
+                recordings.len(),
+                if recordings.len() == 1 { "" } else { "s" }
+            ),
+        );
+        for entry in recordings {
+            let count = entry["marker_count"].as_u64().unwrap_or(0);
+            let media_state = if entry["media_present"].as_bool().unwrap_or(false) {
+                "media present"
+            } else {
+                "media missing"
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "  {}  ·  {count} marker{}  ·  {media_state}",
+                    entry["recording"].as_str().unwrap_or(""),
+                    if count == 1 { "" } else { "s" }
+                ),
+            );
+        }
+        return lines;
+    }
+    if let Some(finalized) = response["finalized"].as_array() {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{} unfinished recording{} finalized.",
+                finalized.len(),
+                if finalized.len() == 1 { "" } else { "s" }
+            ),
+        );
+        for entry in finalized {
+            let chapters = entry["chapters"].as_u64().unwrap_or(0);
+            let detail = if let Some(note) = entry["note"].as_str() {
+                note.to_owned()
+            } else if let Some(dur) = entry["duration_ms"].as_u64() {
+                format!("duration {}", format_duration_ms(dur))
+            } else {
+                "finalized".to_owned()
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "  {}  ·  {chapters} chapter{}  ·  {detail}",
+                    entry["recording"].as_str().unwrap_or(""),
+                    if chapters == 1 { "" } else { "s" }
+                ),
+            );
+        }
+        return lines;
+    }
+    if let Some(written) = response["chapters"].as_u64() {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{written} chapter{} written into {}.",
+                if written == 1 { "" } else { "s" },
+                response["output"].as_str().unwrap_or("the recording")
+            ),
+        );
+        if let Some(list) = response["chapter_list"].as_array() {
+            for chapter in list {
+                let start = chapter["start_ms"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "  {}  {}",
+                        format_duration_ms(start),
+                        chapter["label"].as_str().unwrap_or("")
+                    ),
+                );
+            }
+        }
+        return lines;
+    }
+    if let Some(action) = response["action"].as_str() {
+        if matches!(action, "pause" | "resume") {
+            let paused_ms = response["paused_ms"].as_u64().unwrap_or(0);
+            let verb = if action == "pause" { "paused" } else { "resumed" };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Recording {verb}  ·  total paused {}.",
+                    format_duration_ms(paused_ms)
+                ),
+            );
+            return lines;
+        }
+    }
+    let marker_obj = response
+        .get("marker")
+        .filter(|v| v.is_object())
+        .unwrap_or(response);
+    if let Some(id) = marker_obj["id"].as_u64() {
+        let verb = match response["action"].as_str() {
+            Some("rename_marker") => "Renamed chapter marker",
+            Some("remove_marker") => "Removed chapter marker",
+            _ => "Chapter marker",
+        };
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{verb} #{id} at {} labelled {}.",
+                format_duration_ms(marker_obj["at_ms"].as_u64().unwrap_or(0)),
+                marker_obj["label"].as_str().unwrap_or("")
+            ),
+        );
+        return lines;
+    }
+    if let Some(at) = response["at_ms"].as_u64() {
+        push_wrapped(
+            &mut lines,
+            format!("Recording split at {}.", format_duration_ms(at)),
+        );
+        return lines;
     }
     lines
 }
@@ -1999,6 +2186,11 @@ fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
             "delete" => {
                 let id = response["deleted"].as_str().unwrap_or("?");
                 lines.push(format!("Deleted custom preset {id}"));
+                if response["default_preset_reset"].as_bool().unwrap_or(false) {
+                    lines.push(
+                        "Reset saved default restoration preset to built-in default".to_owned(),
+                    );
+                }
             }
             "import" => {
                 let count = response["count"].as_u64().unwrap_or(0);
@@ -2274,6 +2466,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "live_chapter_markers" {
+            let lines = format_live_chapter_marker_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "scene_collections" {
             let lines = format_scene_collections_lines(resp);
             if !lines.is_empty() {
@@ -2463,6 +2661,19 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "live_chapter_markers" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" | "list_markers" | "split_now" | "pause" | "resume" => false,
+                    "add_marker" => key == "label",
+                    "rename_marker" => matches!(key, "id" | "label"),
+                    "remove_marker" => key == "id",
+                    "embed_chapters" => matches!(key, "source" | "output" | "journal" | "markers"),
+                    "recover" => matches!(key, "directory" | "finalize"),
+                    _ => false,
+                }
+            });
         } else if self.kind == "scene_collections" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
@@ -2570,6 +2781,7 @@ impl OperationPanel {
                 | "memory_budget"
                 | "library_catalog"
                 | "recording_pause"
+                | "live_chapter_markers"
                 | "scene_collections"
                 | "whep_studio"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
@@ -2769,10 +2981,27 @@ impl OperationPanel {
                     continue;
                 }
             }
+            if self.kind == "live_chapter_markers" {
+                let keep = match self.action {
+                    "status" | "list_markers" | "split_now" | "pause" | "resume" => false,
+                    "add_marker" => key == "label",
+                    "rename_marker" => matches!(key, "id" | "label"),
+                    "remove_marker" => key == "id",
+                    "embed_chapters" => matches!(key, "source" | "output" | "journal"),
+                    "recover" => matches!(key, "directory" | "finalize"),
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
             values.insert(key.to_owned(), value);
         }
         for (key, rows) in &self.rows {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
+            if self.kind == "live_chapter_markers" && (self.action != "embed_chapters" || key != "markers") {
+                continue;
+            }
             if self.kind == "scene_collections" && (self.action != "relink" || key != "replacements") {
                 continue;
             }
@@ -2784,6 +3013,18 @@ impl OperationPanel {
                             row["path"].as_str().ok_or("Enter reel path")?.into());
                     }
                     values.insert(key.clone(), OperationValue::Object(map));
+                } else if self.kind == "live_chapter_markers" && key == "markers" {
+                    let markers: Vec<OperationValue> = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(index, row)| {
+                            let mut obj = row.as_object().cloned().unwrap_or_default();
+                            obj.entry("id".to_owned())
+                                .or_insert_with(|| OperationValue::from((index + 1) as u64));
+                            OperationValue::Object(obj)
+                        })
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(markers));
                 } else if self.kind == "scene_collections" && key == "replacements" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
@@ -2819,6 +3060,8 @@ impl OperationPanel {
                         "stream" => serde_json::json!({"kind":"toggle_streaming"}),
                         "scene" => serde_json::json!({"kind":"switch_scene","scene":row["scene"]}),
                         "macro" => serde_json::json!({"kind":"run_macro","name":row["macro_name"]}),
+                        "chapter_marker" | "add_chapter_marker" => serde_json::json!({"kind":"add_chapter_marker","label":row["scene"].as_str().unwrap_or("")}),
+                        "split" | "split_recording" => serde_json::json!({"kind":"split_recording"}),
                         _ => return Err("Unknown macro operation".into()),
                     };
                     grouped.entry(name).or_default().push(serde_json::json!({"delay_ms":row["delay_ms"].as_u64().unwrap_or(0),"operation":operation}));
@@ -2870,6 +3113,8 @@ impl OperationPanel {
                     Some("mute") => serde_json::json!({"kind":"toggle_source_mute"}),
                     Some("stream") => serde_json::json!({"kind":"toggle_streaming"}),
                     Some("macro") => serde_json::json!({"kind":"run_macro","name":self.field("name")}),
+                    Some("chapter_marker") => serde_json::json!({"kind":"add_chapter_marker","label":self.field("name")}),
+                    Some("split") => serde_json::json!({"kind":"split_recording"}),
                     _ => return Err("Unknown shortcut".into()),
                 };
                 values.insert("bindings".into(), serde_json::json!({(stroke): action}));
@@ -3145,6 +3390,7 @@ impl App {
             } else if value == "memory_budget"
                 || value == "library_catalog"
                 || value == "recording_pause"
+                || value == "live_chapter_markers"
             {
                 "status"
             } else if value == "restore_presets" || value == "scene_collections" {
@@ -3361,6 +3607,12 @@ impl App {
                 "pause" => "pause",
                 "resume" => "resume",
                 "toggle" => "toggle",
+                "add_marker" => "add_marker",
+                "list_markers" => "list_markers",
+                "rename_marker" => "rename_marker",
+                "remove_marker" => "remove_marker",
+                "split_now" => "split_now",
+                "embed_chapters" => "embed_chapters",
                 "start" => "start",
                 "stop" => "stop",
                 "sessions" => "sessions",
@@ -4436,6 +4688,7 @@ impl App {
                                     | "vhs_restore"
                                     | "legacy_intake"
                                     | "restore_presets"
+                                    | "live_chapter_markers"
                             )
                         {
                             CYAN
@@ -7623,6 +7876,117 @@ mod operation_tests {
             "op:row invalid numeric input must clear last_response"
         );
         assert_eq!(app.operation.result, "Error: Invalid at_seconds");
+    }
+
+    #[test]
+    fn live_chapter_markers_operations_panel_payloads_and_formatter_match_backend() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("lcm-op-panel");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:live_chapter_markers").unwrap();
+
+        // Pause and resume actions must be selectable in Operations UI.
+        app.action("op:action:pause").unwrap();
+        let pause_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(pause_payload, serde_json::json!({"action": "pause"}));
+        app.action("op:action:resume").unwrap();
+        let resume_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(resume_payload, serde_json::json!({"action": "resume"}));
+
+        // add_marker must emit label without rejected at_ms.
+        app.action("op:action:add_marker").unwrap();
+        app.action("op:field:label").unwrap();
+        app.input("Scene One");
+        let add_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(add_payload["action"], "add_marker");
+        assert_eq!(add_payload["label"], "Scene One");
+        assert!(add_payload.get("at_ms").is_none());
+
+        // embed_chapters must emit `markers` (with id, at_ms, label), never `chapters`.
+        app.action("op:action:embed_chapters").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input("/tmp/in.mp4");
+        app.action("op:field:output").unwrap();
+        app.input("/tmp/out.mp4");
+        app.action("op:list:markers").unwrap();
+        for (cell, val) in [("at_ms", "500"), ("label", "Opening")] {
+            app.action(&format!("op:cell:{cell}")).unwrap();
+            app.input(val);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let embed_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(embed_payload.get("chapters").is_none());
+        assert_eq!(embed_payload["markers"][0]["id"], 1);
+        assert_eq!(embed_payload["markers"][0]["at_ms"], 500);
+        assert_eq!(embed_payload["markers"][0]["label"], "Opening");
+
+        // Switching to status/add_marker must not leak `markers` rows into other actions.
+        app.action("op:action:status").unwrap();
+        let status_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(status_payload, serde_json::json!({"action": "status"}));
+
+        // recover supports directory + finalize bool.
+        app.action("op:action:recover").unwrap();
+        app.action("op:field:directory").unwrap();
+        app.input("/tmp/captures");
+        app.action("op:toggle:finalize").unwrap();
+        let recover_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(recover_payload["directory"], "/tmp/captures");
+        assert_eq!(recover_payload["finalize"], true);
+
+        // Formatter must read real backend response shapes (nested `marker`,
+        // `recordings`, `finalized`, `pause`/`resume`).
+        let added_lines = format_live_chapter_marker_lines(&serde_json::json!({
+            "action": "add_marker",
+            "marker": {"id": 3, "at_ms": 4500, "label": "Act One"},
+            "marker_count": 3
+        }));
+        assert!(
+            added_lines.iter().any(|l| l.contains("#3") && l.contains("Act One") && l.contains("00:00:04")),
+            "unexpected add_marker lines: {added_lines:?}"
+        );
+        let rec_list_lines = format_live_chapter_marker_lines(&serde_json::json!({
+            "directory": "/tmp/captures",
+            "recordings": [{"recording": "/tmp/captures/a.mp4", "marker_count": 2, "media_present": true}]
+        }));
+        assert!(
+            rec_list_lines.iter().any(|l| l.contains("a.mp4") && l.contains("2")),
+            "unexpected recover(list) lines: {rec_list_lines:?}"
+        );
+        let rec_fin_lines = format_live_chapter_marker_lines(&serde_json::json!({
+            "directory": "/tmp/captures",
+            "unfinished": 1,
+            "finalized": [{"recording": "/tmp/captures/a.mp4", "chapters": 2, "duration_ms": 5000}]
+        }));
+        assert!(
+            rec_fin_lines.iter().any(|l| l.contains("a.mp4") && l.contains("2")),
+            "unexpected recover(finalize) lines: {rec_fin_lines:?}"
+        );
+        let pause_lines = format_live_chapter_marker_lines(&serde_json::json!({
+            "action": "pause",
+            "paused_ms": 1200
+        }));
+        assert!(
+            pause_lines.iter().any(|l| l.to_ascii_lowercase().contains("paused")),
+            "unexpected pause lines: {pause_lines:?}"
+        );
+
+        // hotkey_macros panel must also support chapter_marker and split.
+        app.action("op:kind:hotkey_macros").unwrap();
+        app.action("op:field:stroke").unwrap();
+        app.input("Ctrl+Shift+C");
+        app.action("op:choice:shortcut:chapter_marker").unwrap();
+        let hk_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(hk_payload["bindings"]["Ctrl+Shift+C"]["kind"], "add_chapter_marker");
     }
 
     #[test]

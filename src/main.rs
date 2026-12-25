@@ -30,7 +30,6 @@ mod command;
 mod content_match;
 mod crash_safe_mp4;
 mod container_recording;
-mod recording_pause;
 mod dazzle_queue_widgets;
 #[allow(dead_code)] mod dazzle_restore_widgets;
 #[allow(dead_code)] mod disc_optical;
@@ -116,10 +115,10 @@ mod picture_clock;
 mod dazzle_viewport;
 mod queue;
 #[allow(dead_code)] mod serve_controls;
-use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, settings_registry, transport_srt};
+use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, transport_srt};
 use disc_library::{dazzle_scaling_widgets, memory_budget};
 use disc_library::{streaming_outputs, dazzle_hdr_replay_widgets, dazzle_monitor_picker, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, render_queue, scene_collections};
+use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_organizer, motion_graphics, audio_restoration, render_queue, scene_collections};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]

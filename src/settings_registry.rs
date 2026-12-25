@@ -1666,7 +1666,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Recurrent occlusion anti-smear margin",
             ValueType::Float,
             Unit::Fraction,
-            SettingValue::Float(0.22),
+            SettingValue::Float(0.08),
             Rule::Fraction,
             PROFESSIONAL_ONLY,
             2,
@@ -1716,7 +1716,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Temporal AI motion anchor threshold",
             ValueType::Float,
             Unit::Level,
-            SettingValue::Float(7.5),
+            SettingValue::Float(5.5),
             Rule::Positive,
             PROFESSIONAL_ONLY,
             2,
@@ -1746,7 +1746,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Temporal anti-flicker strength",
             ValueType::Float,
             Unit::Fraction,
-            SettingValue::Float(0.45),
+            SettingValue::Float(0.25),
             Rule::Fraction,
             PROFESSIONAL_ONLY,
             2,
@@ -2374,6 +2374,29 @@ impl SettingsRegistry {
         descriptor: &SettingDescriptor,
         value: &SettingValue,
     ) -> Result<(), RegistryError> {
+        self.check_value_with_mode(descriptor, value, true)
+    }
+
+    /// Check an already-persisted value read from `studio.json`.
+    ///
+    /// Keeps full type, syntax, and range validation while ensuring that a
+    /// previously saved custom `restore_presets.default_preset` slug whose
+    /// `restore-presets.json` entry was later deleted or moved never bricks
+    /// unrelated workflows on load.
+    fn check_persisted_value(
+        &self,
+        descriptor: &SettingDescriptor,
+        value: &SettingValue,
+    ) -> Result<(), RegistryError> {
+        self.check_value_with_mode(descriptor, value, false)
+    }
+
+    fn check_value_with_mode(
+        &self,
+        descriptor: &SettingDescriptor,
+        value: &SettingValue,
+        strict_write: bool,
+    ) -> Result<(), RegistryError> {
         if value.kind() != descriptor.kind {
             return Err(RegistryError::TypeMismatch {
                 key: descriptor.key.to_owned(),
@@ -2394,7 +2417,12 @@ impl SettingsRegistry {
             }
             return Ok(());
         }
-        validate_descriptor_value(descriptor, value).map_err(|reason| RegistryError::Refused {
+        let validated = if strict_write {
+            validate_descriptor_value(descriptor, value)
+        } else {
+            validate_persisted_descriptor_value(descriptor, value)
+        };
+        validated.map_err(|reason| RegistryError::Refused {
             key: descriptor.key.to_owned(),
             reason,
         })?;
@@ -2741,7 +2769,7 @@ impl SettingsRegistry {
                                 ),
                             });
                         }
-                        if let Err(reason) = validate_descriptor_value(d, value) {
+                        if let Err(reason) = validate_persisted_descriptor_value(d, value) {
                             findings.push(AuditFinding {
                                 key: key.clone(),
                                 reason: format!("the {label} layer breaks the rule: {reason}"),
@@ -2856,7 +2884,7 @@ impl SettingsRegistry {
                     descriptor.key,
                     SettingValue::from_json(value, descriptor.kind)?,
                 );
-                registry.check_value(descriptor, &parsed)?;
+                registry.check_persisted_value(descriptor, &parsed)?;
                 registry.write_layer(key, parsed, origin);
             }
             if values.contains_key("replay.retention_seconds")
@@ -2901,7 +2929,7 @@ impl SettingsRegistry {
                     descriptor.key,
                     SettingValue::from_json(value, descriptor.kind)?,
                 );
-                registry.check_value(descriptor, &parsed)?;
+                registry.check_persisted_value(descriptor, &parsed)?;
                 registry.proposals.insert(key.to_owned(), parsed);
             }
         }
@@ -3001,9 +3029,21 @@ fn custom_restore_presets_path() -> Option<std::path::PathBuf> {
     Some(default_dir.join("restore-presets.json"))
 }
 
+/// Syntactic rule for custom restoration preset slugs:
+/// `^[a-z0-9][a-z0-9_-]{0,63}$`.
+fn is_valid_restore_preset_slug(id: &str) -> bool {
+    if id.is_empty() || id.len() > 64 {
+        return false;
+    }
+    let bytes = id.as_bytes();
+    (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
 fn custom_restore_preset_exists(id: &str) -> bool {
-    let trimmed = id.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
+    if !is_valid_restore_preset_slug(id) {
         return false;
     }
     let Some(path) = custom_restore_presets_path() else {
@@ -3026,8 +3066,33 @@ fn custom_restore_preset_exists(id: &str) -> bool {
         entry
             .get("id")
             .and_then(Value::as_str)
-            .is_some_and(|saved_id| saved_id == trimmed)
+            .is_some_and(|saved_id| saved_id == id)
     })
+}
+
+/// Validate an already-persisted setting value read from `studio.json`.
+///
+/// For `restore_presets.default_preset`, accepts built-in catalog ids and any
+/// syntactically valid custom preset slug (`^[a-z0-9][a-z0-9_-]{0,63}$`) so a
+/// removed or relocated `restore-presets.json` entry stays local to
+/// `restore_presets` instead of failing global settings loads.
+pub fn validate_persisted_descriptor_value(
+    descriptor: &SettingDescriptor,
+    value: &SettingValue,
+) -> Result<(), String> {
+    if descriptor.key == "restore_presets.default_preset" {
+        if descriptor.rule.check(descriptor.kind, value).is_ok() {
+            return Ok(());
+        }
+        if value
+            .as_text()
+            .is_some_and(is_valid_restore_preset_slug)
+        {
+            return Ok(());
+        }
+        return descriptor.rule.check(descriptor.kind, value);
+    }
+    validate_descriptor_value(descriptor, value)
 }
 
 /// Validate a parsed setting value against its descriptor rule and any
@@ -3455,6 +3520,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "restore_presets",
         "Restoration and upscale presets (list, show, plan, apply, status; id, source, output, preset, target_height, container, width, height, target, ask)",
         r#"{}"#,
+    ),
+    (
+        "live_chapter_markers",
+        "Live recording chapter markers and manual split (add_marker, list_markers, rename_marker, remove_marker, split_now, pause, resume, status; embed_chapters and recover offline)",
+        "{}",
     ),
 ];
 
@@ -4294,6 +4364,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("nle.proxy_timecode_overlay", "Burn timecode overlay on proxies", false),
         ("nle.gop_aligned_render", "GOP-aligned pass-through render", true),
         ("nle.chapter_markers", "Embed chapter markers and text track", true),
+        (
+            "recording.chapter_markers_enabled",
+            "Drop chapter markers while recording",
+            true,
+        ),
+        (
+            "recording.embed_chapters_on_stop",
+            "Write the dropped markers into the recording as chapters",
+            true,
+        ),
         ("disc.prefer_widescreen", "Prefer widescreen DVD aspect", true),
         ("disc.multi_language_audio", "Save multiple audio language tracks", true),
         ("disc.keep_subtitles", "Preserve disc subtitle tracks", true),
@@ -4412,6 +4492,21 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("hotkeys.save_replay", "Hotkey: Save replay clip", "Ctrl+Shift+B"),
         ("hotkeys.studio_transition", "Hotkey: Execute transition", "Ctrl+Space"),
         ("hotkeys.mute_master", "Hotkey: Mute master bus", "Ctrl+Shift+M"),
+        (
+            "recording.chapter_marker_hotkey",
+            "Hotkey: Add chapter marker",
+            "Ctrl+Shift+C",
+        ),
+        (
+            "recording.split_hotkey",
+            "Hotkey: Split recording",
+            "Ctrl+Shift+X",
+        ),
+        (
+            "recording.chapter_default_label",
+            "Default label for a chapter marker",
+            "",
+        ),
         ("automation.playbook_dir", "Playbook scripts folder", ""),
         ("automation.startup_playbook", "Playbook to run on start", ""),
         ("video.overlay_lower_third", "Live motion-graphics lower-third banner (Headline | Subtitle)", ""),
@@ -4470,6 +4565,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("playbooks.")
         || key.starts_with("automation.")
         || key.starts_with("cap.")
+        || key.starts_with("recording.")
         || key == MODE_KEY
     {
         "broadcast_output"

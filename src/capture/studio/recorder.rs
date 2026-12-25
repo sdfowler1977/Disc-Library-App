@@ -41,6 +41,7 @@ use super::stream::{
     StreamTracks,
 };
 use super::StudioSession;
+use crate::live_chapter_markers;
 use crate::recording_pause::{PauseController, PauseState, PauseStatus};
 use crate::replay_buffer::{ReplayBuffer, ReplayPacket, PacketKind as ReplayKind};
 
@@ -567,6 +568,9 @@ struct Recording {
     sink: Box<dyn PacketSink>,
     output: PathBuf,
     backend: String,
+    /// RAII guard for the live chapter marker session of a recording whose
+    /// writer does not own its own `Drop` cleanup (Windows Media Foundation).
+    markers: Option<live_chapter_markers::LiveSessionGuard>,
 }
 
 /// The presentation timestamp and the duration of one audio block, in the
@@ -625,10 +629,11 @@ fn run(
 
     // The recording file: the platform encoder writes the composited
     // picture into a real media file, optionally gated by Audials-grade ad auto-skip.
-    let recording = open_recording(&mut session, settings, &out_dir, name)?;
+    let recording = open_recording(&mut session, settings, &out_dir, name, &pause)?;
     let output = recording.output.clone();
     let mut backend = recording.backend.clone();
     let ad_skip_gate = Arc::new(AtomicBool::new(false));
+    let trailing_markers = recording.markers;
     session.add_sink(Box::new(AdGateSink {
         inner: Box::new(PausingSink {
             inner: recording.sink,
@@ -1147,6 +1152,8 @@ fn run(
         }
     }
     ad_skip_gate.store(false, Ordering::Relaxed);
+    // If `session.finish()` fails, `trailing_markers` (a `LiveSessionGuard`)
+    // drops automatically, marking the session stopped and clearing `CURRENT`.
     session.finish()?;
     if auto_chapter_markers && !chapter_markers.is_empty() {
         let sidecar = output.with_extension("chapters.json");
@@ -1168,6 +1175,9 @@ fn run(
         if let Ok(text) = serde_json::to_string_pretty(&payload) {
             let _ = std::fs::write(sidecar, text);
         }
+    }
+    if let Some(guard) = trailing_markers {
+        guard.finalize(&output)?;
     }
 
     let failed_notes: Vec<String> = destination_failures
@@ -3112,6 +3122,7 @@ fn open_recording(
     settings: &EngineSettings,
     out_dir: &Path,
     name: &str,
+    pause: &Arc<Mutex<PauseController>>,
 ) -> R<Recording> {
     use std::time::SystemTime;
 
@@ -3127,7 +3138,13 @@ fn open_recording(
         SystemTime::now(),
         parsed_container.key(),
     );
-    if parsed_container != crate::container_recording::RecordingContainer::Mp4 {
+    let registry = crate::engine_cli::runtime_settings().ok();
+    let live_settings = live_chapter_markers::LiveSettings::from_registry(
+        registry.as_ref().unwrap_or(&crate::settings_registry::SettingsRegistry::default()),
+    );
+    let needs_split = !live_settings.split_mode.trim().is_empty()
+        && !live_settings.split_mode.eq_ignore_ascii_case("none");
+    if parsed_container != crate::container_recording::RecordingContainer::Mp4 || needs_split {
         let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
             parsed_container,
             config.width as usize,
@@ -3136,18 +3153,25 @@ fn open_recording(
             settings.studio.video_bitrate_kbps.max(64),
             Some((48_000, 2)),
         );
-        if let Ok(reg) = crate::engine_cli::runtime_settings() {
-            opts.apply_registry(&reg)?;
+        if let Some(reg) = registry.as_ref() {
+            opts.apply_registry(reg)?;
         }
         opts.container = parsed_container;
         opts.rate_control = settings.studio.rate_control.clone();
         opts.video_codec =
             crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
-        let sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
+        let mut sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
+        let markers = live_chapter_markers::LiveMarkerSession::start(
+            output.clone(),
+            live_settings,
+        )?;
+        live_chapter_markers::attach_pause_controller(&markers, pause);
+        sink.attach_markers(markers)?;
         return Ok(Recording {
             sink: Box::new(OwnedContainerSink { sink: Some(sink) }),
             output,
             backend: format!("Studio compositor + owned Rust {}", parsed_container.label()),
+            markers: None,
         });
     }
     let mut video = settings::video_settings(
@@ -3199,6 +3223,22 @@ fn open_recording(
         profile.bit_depth,
         profile.pixel_format.label(),
     );
+    let markers = live_chapter_markers::LiveMarkerSession::start(
+        output.clone(),
+        live_settings,
+    )?;
+    live_chapter_markers::attach_pause_controller(&markers, pause);
+    // The Media Foundation writer holds no marker session of its own and does
+    // not support segment rotation, so the recording registers the session
+    // itself, marks splitting unsupported, and guards it with an RAII guard.
+    {
+        let mut held = markers
+            .lock()
+            .map_err(|_| "The marker session is busy".to_owned())?;
+        held.set_split_supported(false);
+        held.begin_segment(output.clone(), 0);
+    }
+    live_chapter_markers::register(markers.clone());
     Ok(Recording {
         sink: Box::new(Mp4Sink::new(
             writer,
@@ -3210,6 +3250,7 @@ fn open_recording(
         )),
         output,
         backend,
+        markers: Some(live_chapter_markers::LiveSessionGuard::new(markers)),
     })
 }
 
@@ -3257,6 +3298,7 @@ fn open_recording(
     settings: &EngineSettings,
     out_dir: &Path,
     name: &str,
+    pause: &Arc<Mutex<PauseController>>,
 ) -> R<Recording> {
     let config = *session.encoder_config();
     std::fs::create_dir_all(out_dir).map_err(|error| error.to_string())?;
@@ -3281,11 +3323,21 @@ fn open_recording(
     if settings.studio.keyframe_interval_frames > 0 {
         opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
     }
-    let sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
+    let mut sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
+    let markers = live_chapter_markers::LiveMarkerSession::start(
+        output.clone(),
+        live_chapter_markers::LiveSettings::from_registry(
+            &crate::engine_cli::runtime_settings()
+                .unwrap_or_default(),
+        ),
+    )?;
+    live_chapter_markers::attach_pause_controller(&markers, pause);
+    sink.attach_markers(markers)?;
     Ok(Recording {
         sink: Box::new(OwnedContainerSink { sink: Some(sink) }),
         output,
         backend: format!("Product video encoder ({})", container.label()),
+        markers: None,
     })
 }
 

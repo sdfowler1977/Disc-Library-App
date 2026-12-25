@@ -1274,6 +1274,17 @@ pub struct ContainerMediaSink {
     last_hevc_sample: Option<Vec<u8>>,
     last_bgra: Option<Vec<u8>>,
     force_keyframe_next: bool,
+    /// The live chapter marker session of this recording, when one is attached.
+    markers: Option<crate::live_chapter_markers::SharedMarkers>,
+    /// Where the segment being written begins on the whole-recording timeline.
+    segment_base_ms: u64,
+    /// The picture time of the segment being written, so a finished segment can
+    /// be given the chapters that fall inside it.
+    segment_video_ms: u64,
+    /// The file the segment being written lives in.
+    segment_path: PathBuf,
+    /// Cumulative chapter markers embedded across completed segments.
+    chapters_written: usize,
 }
 
 fn reject_symlink_ancestors(path: &Path) -> R<()> {
@@ -1734,6 +1745,11 @@ impl ContainerMediaSink {
             last_hevc_sample: None,
             last_bgra: None,
             force_keyframe_next: false,
+            markers: None,
+            segment_base_ms: 0,
+            segment_video_ms: 0,
+            segment_path: path.to_path_buf(),
+            chapters_written: 0,
         })
     }
 
@@ -1785,6 +1801,92 @@ impl ContainerMediaSink {
     /// Active compute topology discovered for this sink.
     pub fn topology(&self) -> &ComputeTopology {
         &self.topology
+    }
+
+    /// Attach the live chapter marker session of this recording: the session
+    /// becomes the one this process serves live actions for, and the segment
+    /// being written is recorded as the first of the recording.
+    pub fn attach_markers(&mut self, session: crate::live_chapter_markers::SharedMarkers) -> R<()> {
+        if self.markers.is_some() {
+            return Ok(());
+        }
+        let base_ms = self.segment_base_ms;
+        let path = self.segment_path.clone();
+        {
+            let mut held = session.lock().map_err(|_| "The marker session is busy".to_string())?;
+            held.set_split_supported(true);
+            held.begin_segment(path, base_ms);
+        }
+        crate::live_chapter_markers::register(session.clone());
+        self.markers = Some(session);
+        Ok(())
+    }
+
+    /// Whether the control surface asked for a split on the next picture.
+    fn split_requested(&self) -> bool {
+        match &self.markers {
+            Some(session) => session
+                .lock()
+                .map(|held| held.take_split())
+                .unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// Write the chapters that fall inside the segment that just closed into
+    /// its own file, when the recording is set to embed them. The count
+    /// written is what the journal records as final.
+    ///
+    /// `end_ms` is snapshotted before file I/O begins so that rotating to the
+    /// next segment at `base_ms = end_ms` loses no markers dropped during disk
+    /// I/O.
+    fn embed_segment_chapters(
+        &mut self,
+        base_ms: u64,
+        end_ms: u64,
+        inclusive_end: bool,
+    ) -> R<usize> {
+        let Some(session) = &self.markers else {
+            return Ok(0);
+        };
+        let path = self.segment_path.clone();
+        let chapters = {
+            let held = session.lock().map_err(|_| "The marker session is busy".to_string())?;
+            if !held.settings().embed_on_stop {
+                return Ok(0);
+            }
+            held.chapters_for_range(base_ms, end_ms, inclusive_end)?
+        };
+        if chapters.is_empty() {
+            return Ok(0);
+        }
+        if !crate::live_chapter_markers::container_of(&path)?.carries_chapters() {
+            return Ok(0);
+        }
+        crate::live_chapter_markers::embed_in_place(&path, &chapters)
+    }
+
+    /// Snapshot the active marker session clock (or frame position when no
+    /// session is attached), clamped to at least `floor_ms`.
+    fn marker_clock_ms(&self, floor_ms: u64) -> u64 {
+        match &self.markers {
+            Some(session) => session
+                .lock()
+                .map(|held| held.now_ms().max(floor_ms))
+                .unwrap_or_else(|_| self.segment_video_ms.max(floor_ms)),
+            None => self.segment_video_ms.max(floor_ms),
+        }
+    }
+
+    /// Stop serving live marker actions for this sink without finalizing its
+    /// journal (used on zero-frame aborts or error paths).
+    pub fn abort_marker_session(&mut self) {
+        if let Some(session) = self.markers.take() {
+            if let Ok(mut held) = session.lock() {
+                held.mark_stopped();
+            }
+            crate::live_chapter_markers::clear_if_same(&session);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2065,19 +2167,18 @@ impl ContainerMediaSink {
             / u128::from(self.options.fps.0)) as u64;
         let pts_ms = pts_us / 1_000;
 
-        let split_due = if self.segment_frames > 0 {
-            match self.options.split_mode.as_str() {
-                "time" if self.options.split_minutes > 0 => {
-                    pts_ms >= u64::from(self.options.split_minutes) * 60_000
-                }
-                "size" if self.options.split_megabytes > 0 => {
-                    self.segment_bytes >= u64::from(self.options.split_megabytes) * 1_048_576
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
+        // Automatic or manual segment splitting (`output.split_mode` = `manual`, `time`, or `size`).
+        let split_due = self.segment_frames > 0
+            && (self.split_requested()
+                || match self.options.split_mode.as_str() {
+                    "time" if self.options.split_minutes > 0 => {
+                        pts_ms >= u64::from(self.options.split_minutes) * 60_000
+                    }
+                    "size" if self.options.split_megabytes > 0 => {
+                        self.segment_bytes >= u64::from(self.options.split_megabytes) * 1_048_576
+                    }
+                    _ => false,
+                });
         if split_due {
             self.rotate_segment()?;
         }
@@ -2153,19 +2254,17 @@ impl ContainerMediaSink {
         let pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
             / u128::from(self.options.fps.0)) as u64;
         let pts_ms = pts_us / 1_000;
-        let split_due = if self.segment_frames > 0 {
-            match self.options.split_mode.as_str() {
-                "time" if self.options.split_minutes > 0 => {
-                    pts_ms >= u64::from(self.options.split_minutes) * 60_000
-                }
-                "size" if self.options.split_megabytes > 0 => {
-                    self.segment_bytes >= u64::from(self.options.split_megabytes) * 1_048_576
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
+        let split_due = self.segment_frames > 0
+            && (self.split_requested()
+                || match self.options.split_mode.as_str() {
+                    "time" if self.options.split_minutes > 0 => {
+                        pts_ms >= u64::from(self.options.split_minutes) * 60_000
+                    }
+                    "size" if self.options.split_megabytes > 0 => {
+                        self.segment_bytes >= u64::from(self.options.split_megabytes) * 1_048_576
+                    }
+                    _ => false,
+                });
         if split_due {
             self.rotate_segment()?;
         }
@@ -2240,19 +2339,17 @@ impl ContainerMediaSink {
             )
         };
 
-        let split_due = if self.segment_frames > 0 {
-            match self.options.split_mode.as_str() {
-                "time" if self.options.split_minutes > 0 => {
-                    self.vfr_total_us / 1_000 >= u64::from(self.options.split_minutes) * 60_000
-                }
-                "size" if self.options.split_megabytes > 0 => {
-                    self.segment_bytes >= u64::from(self.options.split_megabytes) * 1_048_576
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
+        let split_due = self.segment_frames > 0
+            && (self.split_requested()
+                || match self.options.split_mode.as_str() {
+                    "time" if self.options.split_minutes > 0 => {
+                        self.vfr_total_us / 1_000 >= u64::from(self.options.split_minutes) * 60_000
+                    }
+                    "size" if self.options.split_megabytes > 0 => {
+                        self.segment_bytes >= u64::from(self.options.split_megabytes) * 1_048_576
+                    }
+                    _ => false,
+                });
         if split_due {
             self.rotate_segment()?;
         }
@@ -2340,6 +2437,11 @@ impl ContainerMediaSink {
         }
         self.frame_index += 1;
         self.segment_frames += 1;
+        let at_ms = self
+            .segment_base_ms
+            .saturating_add(seg_pts_ms)
+            .saturating_add(u64::from(duration_ticks) / 90);
+        self.segment_video_ms = at_ms;
         Ok(())
     }
 
@@ -2360,6 +2462,14 @@ impl ContainerMediaSink {
             }
             Self::finalize_backend(prev, seg_video_ms)?;
         }
+        let closed_base_ms = self.segment_base_ms;
+        // Snapshot the split boundary BEFORE disk I/O so markers dropped while
+        // the closed segment is being embedded land cleanly in the next segment
+        // with zero loss window and zero overlap.
+        let split_at_ms = self.marker_clock_ms(closed_base_ms);
+        self.chapters_written += self.embed_segment_chapters(closed_base_ms, split_at_ms, false)?;
+        self.segment_base_ms = split_at_ms;
+        self.segment_video_ms = self.segment_base_ms;
         self.segment_index += 1;
         self.segment_frames = 0;
         self.segment_bytes = 0;
@@ -2394,6 +2504,12 @@ impl ContainerMediaSink {
             self.output_rate,
             self.audio_channels,
         )?);
+        self.segment_path = next_path;
+        if let Some(session) = &self.markers {
+            let mut held =
+                session.lock().map_err(|_| "The marker session is busy".to_string())?;
+            held.begin_segment(self.segment_path.clone(), self.segment_base_ms);
+        }
         Ok(())
     }
 
@@ -2770,7 +2886,38 @@ impl ContainerMediaSink {
                 writer.set_video_durations(&self.vfr_durations)?;
             }
         }
-        Self::finalize_backend(backend, total_video_ms)
+        if let Err(err) = Self::finalize_backend(backend, total_video_ms) {
+            self.abort_marker_session();
+            return Err(err);
+        }
+        self.close_marker_session()
+    }
+
+    /// Give the last segment of the recording its chapters, close its journal,
+    /// and stop serving live actions for it. Always clears the active session
+    /// even when chapter embedding fails so the global slot cannot stay stuck.
+    fn close_marker_session(&mut self) -> R<()> {
+        let Some(session) = self.markers.clone() else {
+            return Ok(());
+        };
+        let base_ms = self.segment_base_ms;
+        let end_ms = self.marker_clock_ms(base_ms);
+        match self.embed_segment_chapters(base_ms, end_ms, true) {
+            Ok(written) => {
+                let total_written = self.chapters_written + written;
+                let stop_res = match session.lock() {
+                    Ok(mut held) => held.stop(total_written),
+                    Err(_) => Err("The marker session is busy".to_string()),
+                };
+                self.markers = None;
+                crate::live_chapter_markers::clear_if_same(&session);
+                stop_res
+            }
+            Err(err) => {
+                self.abort_marker_session();
+                Err(err)
+            }
+        }
     }
 
     fn finalize_backend(backend: MuxBackend, total_video_ms: f64) -> R<()> {
@@ -2801,6 +2948,12 @@ impl ContainerMediaSink {
             MuxBackend::MpegTs(ts) => ts.finish(),
             MuxBackend::Flv(flv) => flv.finish(total_video_ms / 1_000.0),
         }
+    }
+}
+
+impl Drop for ContainerMediaSink {
+    fn drop(&mut self) {
+        self.abort_marker_session();
     }
 }
 
@@ -4221,7 +4374,12 @@ impl MatroskaWriter {
 
     fn ensure_cluster(&mut self, pts_ms: u64, force_new_for_keyframe: bool) -> R<()> {
         let rel = pts_ms as i64 - self.cluster_start_ms as i64;
-        if self.cluster_open && (force_new_for_keyframe || !(-30_000..=30_000).contains(&rel)) {
+        if self.cluster_open
+            && (force_new_for_keyframe
+                || !(-30_000..=30_000).contains(&rel)
+                || rel >= 1_000
+                || self.cluster_buf.len() >= 256 * 1024)
+        {
             self.flush_cluster()?;
         }
         if !self.cluster_open {
@@ -5271,6 +5429,91 @@ mod tests {
             assert!(ContainerMediaSink::create(&escaped, opts).is_err());
             assert!(!victim_dir.join("nested").exists());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_split_before_first_frame_waits_for_frame_and_rotates_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-split-zero-frame-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let out = dir.join("early_split.mp4");
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::HybridMp4,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((48_000, 2)),
+        );
+        opts.split_mode = "manual".to_owned();
+        let mut sink = ContainerMediaSink::create(&out, opts).unwrap();
+        let session = crate::live_chapter_markers::LiveMarkerSession::start(
+            out.clone(),
+            crate::live_chapter_markers::LiveSettings {
+                split_mode: "manual".to_owned(),
+                ..crate::live_chapter_markers::LiveSettings::default()
+            },
+        )
+        .unwrap();
+        let journal_path = session.lock().unwrap().journal().unwrap().path().to_path_buf();
+        sink.attach_markers(session.clone()).unwrap();
+
+        // Request a manual split BEFORE any video frame has been pushed!
+        // The flag must NOT be consumed on frame 0 (which would rotate an empty
+        // 0-frame segment); instead frame 0 lands in segment 1 and frame 1
+        // rotates cleanly to segment 2.
+        session.lock().unwrap().request_split();
+        session
+            .lock()
+            .unwrap()
+            .add_marker(Some("SegOneMark"), None, crate::live_chapter_markers::MarkerSource::Rpc)
+            .unwrap();
+        let audio = test_tone_f32(1600, 2);
+        sink.push_bgra(&test_frame_bgra(64, 48, 0)).unwrap();
+        sink.push_audio(&audio).unwrap();
+        assert_eq!(sink.segment_index, 1, "frame 0 must not rotate an empty segment");
+
+        // Second frame sees segment_frames > 0, consumes the preserved split flag,
+        // and opens part 2 cleanly.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        sink.push_bgra(&test_frame_bgra(64, 48, 1)).unwrap();
+        assert_eq!(sink.segment_index, 2, "preserved split flag must rotate after frame 0");
+        session
+            .lock()
+            .unwrap()
+            .add_marker(Some("SegTwoMark"), None, crate::live_chapter_markers::MarkerSource::Rpc)
+            .unwrap();
+        for f in 2..8 {
+            sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+            sink.push_audio(&audio).unwrap();
+        }
+        sink.finish().unwrap();
+
+        let part2 = dir.join("early_split_part2.mp4");
+        assert!(out.is_file(), "segment 1 must exist");
+        assert!(part2.is_file(), "segment 2 must exist");
+        let ch1 = crate::live_chapter_markers::read_chapters(&out).unwrap();
+        let ch2 = crate::live_chapter_markers::read_chapters(&part2).unwrap();
+        assert_eq!(ch1.len(), 1);
+        assert_eq!(ch1[0].label, "SegOneMark");
+        assert_eq!(ch2.len(), 1);
+        assert_eq!(ch2[0].label, "SegTwoMark");
+
+        let journal_text = std::fs::read_to_string(&journal_path).unwrap();
+        assert!(
+            journal_text.contains("\"kind\":\"final\"") && journal_text.contains("\"chapters\":2"),
+            "final journal must record cumulative chapters across split segments: {journal_text}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
