@@ -21,8 +21,8 @@ use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The file the projector sessions persist in, under the data folder.
 const STATE_FILE_NAME: &str = "output_projector.json";
@@ -102,6 +102,7 @@ impl Frame {
         })
     }
 
+    #[cfg(test)]
     fn get(&self, x: u32, y: u32) -> [u8; 4] {
         let offset = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         [
@@ -126,7 +127,7 @@ impl Frame {
 fn source_frame(target: &str) -> R<(Frame, String)> {
     if crate::projector_feed::ProjectorFeed::show_exists() {
         let mut feed = crate::projector_feed::ProjectorFeed::load()?;
-        feed.refresh_live();
+        feed.refresh_live_targets(&[target.to_owned()]);
         let picture = feed.raw_picture_for(target)?;
         return Ok((
             Frame {
@@ -1108,15 +1109,30 @@ fn paeth_predictor(left: u32, up: u32, up_left: u32) -> u32 {
 // ---------------------------------------------------------------------------
 
 fn read_ppm_bytes(data: &[u8], path: &Path) -> R<Frame> {
-    fn skip_ws(data: &[u8], cursor: &mut usize) {
-        while *cursor < data.len() && data[*cursor].is_ascii_whitespace() {
-            *cursor += 1;
+    fn is_ppm_ws(byte: u8) -> bool {
+        matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
+    }
+    fn skip_ws_and_comments(data: &[u8], cursor: &mut usize) {
+        loop {
+            while *cursor < data.len() && is_ppm_ws(data[*cursor]) {
+                *cursor += 1;
+            }
+            if *cursor < data.len() && data[*cursor] == b'#' {
+                while *cursor < data.len() && data[*cursor] != b'\n' && data[*cursor] != b'\r' {
+                    *cursor += 1;
+                }
+                if *cursor < data.len() {
+                    *cursor += 1;
+                }
+            } else {
+                break;
+            }
         }
     }
     fn token(data: &[u8], cursor: &mut usize) -> R<String> {
-        skip_ws(data, cursor);
+        skip_ws_and_comments(data, cursor);
         let start = *cursor;
-        while *cursor < data.len() && !data[*cursor].is_ascii_whitespace() {
+        while *cursor < data.len() && !is_ppm_ws(data[*cursor]) && data[*cursor] != b'#' {
             *cursor += 1;
         }
         if start == *cursor {
@@ -1139,24 +1155,104 @@ fn read_ppm_bytes(data: &[u8], path: &Path) -> R<Frame> {
     let height: u32 = token(data, &mut cursor)?
         .parse()
         .map_err(|_| "projector picture PPM height is invalid".to_owned())?;
-    let _max: u32 = token(data, &mut cursor)?
+    let maxval: u32 = token(data, &mut cursor)?
         .parse()
         .map_err(|_| "projector picture PPM maximum value is invalid".to_owned())?;
-    skip_ws(data, &mut cursor);
+    if maxval == 0 || maxval > 65_535 {
+        return Err(format!(
+            "{}: projector picture PPM maximum value {maxval} is out of range (1..=65535)",
+            path.display()
+        ));
+    }
+    // Per Netpbm P6, consume exactly ONE whitespace delimiter byte after maxval
+    // (or an immediately attached `#...\n` header comment whose line ending acts
+    // as that single delimiter) so binary pixels starting with 0x09/0x0A/0x0B/
+    // 0x0C/0x0D/0x20 or `#` (0x23) are never consumed as header whitespace.
+    if cursor >= data.len() {
+        return Err("projector picture PPM header is truncated before pixel data".to_owned());
+    }
+    if data[cursor] == b'#' {
+        while cursor < data.len() && data[cursor] != b'\n' && data[cursor] != b'\r' {
+            cursor += 1;
+        }
+        if cursor >= data.len() {
+            return Err("projector picture PPM header comment is unterminated".to_owned());
+        }
+        cursor += 1;
+    } else if is_ppm_ws(data[cursor]) {
+        cursor += 1;
+    } else {
+        return Err(
+            "projector picture PPM header is missing whitespace before pixel data".to_owned(),
+        );
+    }
     if width == 0 || height == 0 {
         return Err("projector picture PPM carries a zero dimension".to_owned());
     }
     validate_pixel_budget(width, height, default_operation_budget_bytes())?;
-    let mut frame = Frame::new(width, height)?;
-    for y in 0..height {
-        for x in 0..width {
-            if cursor + 3 > data.len() {
-                return Err("projector picture PPM pixel data is truncated".to_owned());
-            }
-            frame.put(x, y, [data[cursor], data[cursor + 1], data[cursor + 2], 255]);
-            cursor += 3;
-        }
+    let bytes_per_sample: usize = if maxval > 255 { 2 } else { 1 };
+    let bytes_per_pixel = bytes_per_sample * 3;
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "projector picture PPM dimensions overflow".to_owned())?;
+    let required = pixel_count
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| "projector picture PPM pixel data size overflows".to_owned())?;
+    if data.len().saturating_sub(cursor) < required {
+        return Err("projector picture PPM pixel data is truncated".to_owned());
     }
+    let raster = &data[cursor..cursor + required];
+    let mut frame = Frame::new(width, height)?;
+    let workers = crate::projector_window::projector_worker_count(height as usize, pixel_count);
+    let dst_row_bytes = width as usize * 4;
+    let src_row_bytes = width as usize * bytes_per_pixel;
+    let scale_sample = move |sample: u32| -> u8 {
+        if maxval == 255 {
+            sample as u8
+        } else {
+            let clamped = sample.min(maxval);
+            ((clamped * 255 + (maxval / 2)) / maxval) as u8
+        }
+    };
+    crate::projector_window::run_row_bands(
+        &mut frame.pixels,
+        dst_row_bytes,
+        height as usize,
+        workers,
+        |start_y, band| {
+            for (local_y, dst_row) in band.chunks_exact_mut(dst_row_bytes).enumerate() {
+                let y = start_y + local_y;
+                let src_row = &raster[y * src_row_bytes..(y + 1) * src_row_bytes];
+                if bytes_per_sample == 1 {
+                    if maxval == 255 {
+                        for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(3)) {
+                            dst[0] = src[0];
+                            dst[1] = src[1];
+                            dst[2] = src[2];
+                            dst[3] = 255;
+                        }
+                    } else {
+                        for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(3)) {
+                            dst[0] = scale_sample(u32::from(src[0]));
+                            dst[1] = scale_sample(u32::from(src[1]));
+                            dst[2] = scale_sample(u32::from(src[2]));
+                            dst[3] = 255;
+                        }
+                    }
+                } else {
+                    for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(6)) {
+                        let r = u16::from_be_bytes([src[0], src[1]]);
+                        let g = u16::from_be_bytes([src[2], src[3]]);
+                        let b = u16::from_be_bytes([src[4], src[5]]);
+                        dst[0] = scale_sample(u32::from(r));
+                        dst[1] = scale_sample(u32::from(g));
+                        dst[2] = scale_sample(u32::from(b));
+                        dst[3] = 255;
+                    }
+                }
+            }
+        },
+    );
     Ok(frame)
 }
 
@@ -1230,53 +1326,86 @@ fn decode_bmp_bytes(data: &[u8], path: &Path) -> R<Frame> {
         return Err(format!("{}: BMP pixel data is truncated", path.display()));
     }
     let mut frame = Frame::new(width, height)?;
-    for row in 0..height {
-        let source_row = if top_down { row } else { height - 1 - row };
-        let base = pixel_offset + source_row as usize * stride;
-        for x in 0..width {
-            let pixel = base + x as usize * channels;
-            let b = data[pixel];
-            let g = data[pixel + 1];
-            let r = data[pixel + 2];
-            let a = if channels == 4 { data[pixel + 3] } else { 255 };
-            frame.put(x, row, [r, g, b, a]);
-        }
-    }
+    let workers = crate::projector_window::projector_worker_count(
+        height as usize,
+        width as usize * height as usize,
+    );
+    let dst_row_bytes = width as usize * 4;
+    crate::projector_window::run_row_bands(
+        &mut frame.pixels,
+        dst_row_bytes,
+        height as usize,
+        workers,
+        |start_y, band| {
+            for (local_y, dst_row) in band.chunks_exact_mut(dst_row_bytes).enumerate() {
+                let row = (start_y + local_y) as u32;
+                let source_row = if top_down { row } else { height - 1 - row };
+                let base = pixel_offset + source_row as usize * stride;
+                for x in 0..width as usize {
+                    let pixel = base + x * channels;
+                    let dst = x * 4;
+                    dst_row[dst] = data[pixel + 2];
+                    dst_row[dst + 1] = data[pixel + 1];
+                    dst_row[dst + 2] = data[pixel];
+                    dst_row[dst + 3] = if channels == 4 { data[pixel + 3] } else { 255 };
+                }
+            }
+        },
+    );
     Ok(frame)
 }
 
-/// Encode an RGBA frame as a 24-bit bottom-up BMP.
+/// Encode an RGBA frame as a 24-bit bottom-up BMP using bounded multicore row bands.
 fn encode_bmp(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let workers = crate::projector_window::projector_worker_count(
+        height as usize,
+        width as usize * height as usize,
+    );
+    encode_bmp_with_workers(width, height, rgba, workers)
+}
+
+fn encode_bmp_with_workers(width: u32, height: u32, rgba: &[u8], workers: usize) -> Vec<u8> {
     let row_bytes = (width as usize * 3 + 3) / 4 * 4;
     let pixel_bytes = row_bytes * height as usize;
     let file_size = 14 + 40 + pixel_bytes;
-    let mut out = Vec::with_capacity(file_size);
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&(file_size as u32).to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&54u32.to_le_bytes());
-    out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&(width as i32).to_le_bytes());
-    out.extend_from_slice(&(height as i32).to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&24u16.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
-    out.extend_from_slice(&0i32.to_le_bytes());
-    out.extend_from_slice(&0i32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    for y in (0..height).rev() {
-        for x in 0..width {
-            let offset = (y as usize * width as usize + x as usize) * 4;
-            out.push(rgba[offset + 2]);
-            out.push(rgba[offset + 1]);
-            out.push(rgba[offset]);
-        }
-        for _ in 0..row_bytes - width as usize * 3 {
-            out.push(0);
-        }
-    }
+    let mut out = vec![0u8; file_size];
+    out[0..2].copy_from_slice(b"BM");
+    out[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
+    out[6..10].copy_from_slice(&0u32.to_le_bytes());
+    out[10..14].copy_from_slice(&54u32.to_le_bytes());
+    out[14..18].copy_from_slice(&40u32.to_le_bytes());
+    out[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+    out[22..26].copy_from_slice(&(height as i32).to_le_bytes());
+    out[26..28].copy_from_slice(&1u16.to_le_bytes());
+    out[28..30].copy_from_slice(&24u16.to_le_bytes());
+    out[30..34].copy_from_slice(&0u32.to_le_bytes());
+    out[34..38].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out[38..42].copy_from_slice(&0i32.to_le_bytes());
+    out[42..46].copy_from_slice(&0i32.to_le_bytes());
+    out[46..50].copy_from_slice(&0u32.to_le_bytes());
+    out[50..54].copy_from_slice(&0u32.to_le_bytes());
+    let src_row_bytes = width as usize * 4;
+    let h = height as usize;
+    crate::projector_window::run_row_bands(
+        &mut out[54..],
+        row_bytes,
+        h,
+        workers,
+        |start_dst_row, band| {
+            for (local_row, dst_row) in band.chunks_exact_mut(row_bytes).enumerate() {
+                let dst_idx = start_dst_row + local_row;
+                let src_y = h - 1 - dst_idx;
+                let src_row = &rgba[src_y * src_row_bytes..(src_y + 1) * src_row_bytes];
+                for x in 0..width as usize {
+                    let s = x * 4;
+                    let d = x * 3;
+                    dst_row[d] = src_row[s + 2];
+                    dst_row[d + 1] = src_row[s + 1];
+                    dst_row[d + 2] = src_row[s];
+                }
+            }
+        },
+    );
     out
 }
 
@@ -1299,13 +1428,7 @@ fn decode_input_picture(path: &Path) -> R<Frame> {
     let format = parse_input_format(path)?;
     let data = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     match format {
-        "png" => {
-            if data.starts_with(&PNG_SIGNATURE) {
-                decode_png(&data)
-            } else {
-                read_ppm_bytes(&data, path)
-            }
-        }
+        "png" => decode_png(&data).map_err(|err| format!("{}: {err}", path.display())),
         "bmp" => decode_bmp_bytes(&data, path),
         _ => read_ppm_bytes(&data, path),
     }
@@ -1394,30 +1517,54 @@ struct Framing {
     right: u32,
 }
 
-/// Fit a source frame into the canvas. With aspect preservation the source
-/// is scaled to fit and centred, leaving black letterbox or pillarbox bars;
-/// without it the source is stretched to fill.
+/// Fit a source frame into the canvas using bounded multicore row bands.
+/// With aspect preservation the source is scaled to fit and centred, leaving
+/// black letterbox or pillarbox bars; without it the source is stretched to fill.
 fn frame_fitted(
     frame: &Frame,
     canvas_width: u32,
     canvas_height: u32,
     preserve: bool,
 ) -> (Vec<u8>, Framing) {
-    let mut out = vec![0u8; canvas_width as usize * canvas_height as usize * 4];
+    let pixels = (canvas_width as usize).saturating_mul(canvas_height as usize);
+    let workers = crate::projector_window::projector_worker_count(canvas_height as usize, pixels);
+    frame_fitted_with_workers(frame, canvas_width, canvas_height, preserve, workers)
+}
+
+fn frame_fitted_with_workers(
+    frame: &Frame,
+    canvas_width: u32,
+    canvas_height: u32,
+    preserve: bool,
+    workers: usize,
+) -> (Vec<u8>, Framing) {
+    let canvas_row_bytes = canvas_width as usize * 4;
+    let src_row_bytes = frame.width as usize * 4;
+    let mut out = vec![0u8; canvas_row_bytes * canvas_height as usize];
     if !preserve {
-        for y in 0..canvas_height {
-            let source_y =
-                ((u64::from(y) * u64::from(frame.height)) / u64::from(canvas_height)) as u32;
-            let source_y = source_y.min(frame.height - 1);
-            for x in 0..canvas_width {
-                let source_x =
-                    ((u64::from(x) * u64::from(frame.width)) / u64::from(canvas_width)) as u32;
-                let source_x = source_x.min(frame.width - 1);
-                let source = frame.get(source_x, source_y);
-                let offset = (y as usize * canvas_width as usize + x as usize) * 4;
-                out[offset..offset + 4].copy_from_slice(&source);
-            }
-        }
+        crate::projector_window::run_row_bands(
+            &mut out,
+            canvas_row_bytes,
+            canvas_height as usize,
+            workers,
+            |start_y, band| {
+                for (local_y, dst_row) in band.chunks_exact_mut(canvas_row_bytes).enumerate() {
+                    let y = (start_y + local_y) as u32;
+                    let source_y =
+                        ((u64::from(y) * u64::from(frame.height)) / u64::from(canvas_height)) as u32;
+                    let source_y = source_y.min(frame.height - 1) as usize;
+                    let src_row = &frame.pixels[source_y * src_row_bytes..(source_y + 1) * src_row_bytes];
+                    for x in 0..canvas_width {
+                        let source_x =
+                            ((u64::from(x) * u64::from(frame.width)) / u64::from(canvas_width)) as u32;
+                        let source_x = source_x.min(frame.width - 1) as usize;
+                        let s = source_x * 4;
+                        let d = x as usize * 4;
+                        dst_row[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
+                    }
+                }
+            },
+        );
         return (
             out,
             Framing {
@@ -1441,19 +1588,31 @@ fn frame_fitted(
     let top = (canvas_height - drawn_height) / 2;
     let right = canvas_width - drawn_width - left;
     let bottom = canvas_height - drawn_height - top;
-    for y in 0..drawn_height {
-        let source_y = (y as f64 / scale) as u32;
-        let source_y = source_y.min(frame.height - 1);
-        for x in 0..drawn_width {
-            let source_x = (x as f64 / scale) as u32;
-            let source_x = source_x.min(frame.width - 1);
-            let source = frame.get(source_x, source_y);
-            let offset =
-                ((top as usize + y as usize) * canvas_width as usize + left as usize + x as usize)
-                    * 4;
-            out[offset..offset + 4].copy_from_slice(&source);
-        }
-    }
+    let drawn_start = top as usize * canvas_row_bytes;
+    let drawn_end = (top as usize + drawn_height as usize) * canvas_row_bytes;
+    let left_bytes = left as usize * 4;
+    crate::projector_window::run_row_bands(
+        &mut out[drawn_start..drawn_end],
+        canvas_row_bytes,
+        drawn_height as usize,
+        workers,
+        |start_y, band| {
+            for (local_y, dst_row) in band.chunks_exact_mut(canvas_row_bytes).enumerate() {
+                let y = (start_y + local_y) as u32;
+                let source_y = (y as f64 / scale) as u32;
+                let source_y = source_y.min(frame.height - 1) as usize;
+                let src_row = &frame.pixels[source_y * src_row_bytes..(source_y + 1) * src_row_bytes];
+                let dst_strip = &mut dst_row[left_bytes..left_bytes + drawn_width as usize * 4];
+                for x in 0..drawn_width {
+                    let source_x = (x as f64 / scale) as u32;
+                    let source_x = source_x.min(frame.width - 1) as usize;
+                    let s = source_x * 4;
+                    let d = x as usize * 4;
+                    dst_strip[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
+                }
+            }
+        },
+    );
     let mode = if left > 0 || right > 0 {
         "pillarbox"
     } else if top > 0 || bottom > 0 {
@@ -2479,6 +2638,8 @@ struct OpenWindow {
     pinned_frame: bool,
     /// Last `capture-scenes` content stamp presented onto this window.
     last_scene_stamp: Option<(u64, u64)>,
+    /// Last presented `(width, height)` so user resizes trigger an immediate re-compose.
+    last_size: (u32, u32),
     /// The window itself.
     window: ProjectorWindow,
 }
@@ -2487,10 +2648,24 @@ struct OpenWindow {
 static OPEN_WINDOWS: Mutex<Vec<OpenWindow>> = Mutex::new(Vec::new());
 /// Serialises concurrent `output_projector.json` state mutations across RPC, CLI, and callbacks.
 static STATE_LOCK: Mutex<()> = Mutex::new(());
+/// Push wakeup signal for the live projector refresh thread whenever studio
+/// scenes or open projector windows change.
+static LIVE_REFRESH_WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
 /// Set when this process has restored, opened, or mutated projector sessions.
 /// Unrelated CLI commands and read-only queries never set this flag so their
 /// process exit never rewrites `output_projector.json`.
 static SESSION_MUTATED_OR_RESTORED: AtomicBool = AtomicBool::new(false);
+
+/// Wake the live projector refresh loop immediately after a studio scene edit,
+/// scene switch, or projector window lifecycle change.
+pub(crate) fn notify_live_refresh() {
+    if let Some((lock, condvar)) = LIVE_REFRESH_WAKE.get() {
+        if let Ok(mut generation) = lock.lock() {
+            *generation = generation.wrapping_add(1);
+            condvar.notify_all();
+        }
+    }
+}
 
 /// Whether this process has owned, restored, or mutated projector sessions.
 pub fn has_session_activity() -> bool {
@@ -2525,101 +2700,196 @@ fn compose_surface_picture(
     }
 }
 
-/// Ensure the lightweight background refresh thread for live studio scenes is running.
+/// Studio frame cadence (60 Hz) used while any open unpinned projector views a
+/// live capture source (`Screen`, `Window`, `Srt`, `NetworkStream`, `WhepStream`).
+const LIVE_CAPTURE_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+/// Fast stamp-check cadence (40 Hz) used when open projectors view static
+/// color/media scenes without in-process push notifications (e.g., cross-process edits).
+const STATIC_SCENE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Idle wait cadence when no live unpinned projector window is open.
+const IDLE_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Ensure the adaptive background refresh thread for live studio scenes is running.
+///
+/// Reuses one `ProjectorFeed` (and its persistent capture handles + in-memory
+/// `SceneSet` cache keyed by `scene_file_stamp()`) across ticks, paces live
+/// capture sources at 60 Hz with deadline compensation, and wakes immediately
+/// via `Condvar` when in-process studio scenes switch or windows open.
 fn ensure_live_refresh_started() {
+    let wake = LIVE_REFRESH_WAKE.get_or_init(|| (Mutex::new(0u64), Condvar::new()));
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new()
             .name("projector-live-feed".to_owned())
-            .spawn(|| loop {
-                std::thread::sleep(Duration::from_millis(100));
-                let targets: Vec<(
-                    String,
-                    String,
-                    bool,
-                    bool,
-                    String,
-                    Option<(u64, u64)>,
-                    u32,
-                    u32,
-                )> = {
-                    let Ok(mut windows) = OPEN_WINDOWS.lock() else {
-                        continue;
-                    };
-                    windows.retain(|open| !open.window.is_closed_by_user());
-                    windows
-                        .iter()
-                        .filter(|open| !open.pinned_frame)
-                        .map(|open| {
-                            let (_, _, w, h) = open.window.geometry();
-                            (
-                                open.id.clone(),
-                                open.source.clone(),
-                                open.aspect_locked,
-                                open.safe_guides,
-                                open.badge.clone(),
-                                open.last_scene_stamp,
-                                w.max(1),
-                                h.max(1),
-                            )
-                        })
-                        .collect()
-                };
-                if targets.is_empty() || !crate::projector_feed::ProjectorFeed::show_exists() {
-                    continue;
-                }
-                let stamp = crate::projector_feed::ProjectorFeed::scene_file_stamp();
-                let mut feed_cache: Option<crate::projector_feed::ProjectorFeed> = None;
-                for (id, source, aspect_locked, safe_guides, badge, last_stamp, w, h) in targets {
-                    let scene_changed = stamp != last_stamp;
-                    if !scene_changed {
-                        let feed = match feed_cache.as_mut() {
-                            Some(feed) => feed,
-                            None => match crate::projector_feed::ProjectorFeed::load() {
-                                Ok(loaded) => feed_cache.insert(loaded),
-                                Err(_) => continue,
-                            },
-                        };
-                        if !feed.has_live_capture_sources() {
+            .spawn(move || {
+                let mut cached_feed: Option<crate::projector_feed::ProjectorFeed> = None;
+                let mut observed_gen = 0u64;
+                loop {
+                    let tick_start = Instant::now();
+                    let targets: Vec<(
+                        String,
+                        String,
+                        bool,
+                        bool,
+                        String,
+                        Option<(u64, u64)>,
+                        (u32, u32),
+                        u32,
+                        u32,
+                    )> = {
+                        let Ok(mut windows) = OPEN_WINDOWS.lock() else {
+                            std::thread::sleep(IDLE_REFRESH_INTERVAL);
                             continue;
+                        };
+                        windows.retain(|open| !open.window.is_closed_by_user());
+                        windows
+                            .iter()
+                            .filter(|open| !open.pinned_frame)
+                            .map(|open| {
+                                let (_, _, w, h) = open.window.geometry();
+                                (
+                                    open.id.clone(),
+                                    open.source.clone(),
+                                    open.aspect_locked,
+                                    open.safe_guides,
+                                    open.badge.clone(),
+                                    open.last_scene_stamp,
+                                    open.last_size,
+                                    w.max(1),
+                                    h.max(1),
+                                )
+                            })
+                            .collect()
+                    };
+
+                    if targets.is_empty() || !crate::projector_feed::ProjectorFeed::show_exists() {
+                        // Release any persistent capture handles while idle.
+                        cached_feed = None;
+                        let (lock, condvar) = wake;
+                        if let Ok(guard) = lock.lock() {
+                            if *guard == observed_gen {
+                                let (guard, _) = condvar
+                                    .wait_timeout(guard, IDLE_REFRESH_INTERVAL)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                observed_gen = *guard;
+                            } else {
+                                observed_gen = *guard;
+                            }
                         }
+                        continue;
                     }
-                    let feed = match feed_cache.as_mut() {
-                        Some(feed) => feed,
+
+                    let stamp = crate::projector_feed::ProjectorFeed::scene_file_stamp();
+                    let feed_ready = match cached_feed.as_mut() {
+                        Some(feed) => {
+                            if feed.sync_scenes(stamp).is_err() {
+                                cached_feed = None;
+                                false
+                            } else {
+                                true
+                            }
+                        }
                         None => match crate::projector_feed::ProjectorFeed::load() {
-                            Ok(loaded) => feed_cache.insert(loaded),
-                            Err(_) => continue,
+                            Ok(loaded) => {
+                                cached_feed = Some(loaded);
+                                true
+                            }
+                            Err(_) => false,
                         },
                     };
-                    feed.refresh_live();
-                    let Ok(raw) = feed.raw_picture_for(&source) else {
-                        continue;
+
+                    let mut any_live_capture = false;
+                    if feed_ready {
+                        if let Some(feed) = cached_feed.as_mut() {
+                            let active_sources: Vec<String> = if feed.has_live_capture_sources() {
+                                targets
+                                    .iter()
+                                    .filter(|(_, source, _, _, _, _, _, _, _)| {
+                                        feed.has_live_capture_for_target(source)
+                                    })
+                                    .map(|(_, source, _, _, _, _, _, _, _)| source.clone())
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            any_live_capture = !active_sources.is_empty();
+                            if any_live_capture {
+                                feed.refresh_live_targets(&active_sources);
+                            }
+
+                            for (
+                                id,
+                                source,
+                                aspect_locked,
+                                safe_guides,
+                                badge,
+                                last_stamp,
+                                last_size,
+                                w,
+                                h,
+                            ) in targets
+                            {
+                                let scene_changed = stamp != last_stamp;
+                                let size_changed = (w, h) != last_size;
+                                let target_is_live = feed.has_live_capture_for_target(&source);
+                                if !scene_changed && !size_changed && !target_is_live {
+                                    continue;
+                                }
+                                let Ok(raw) = feed.raw_picture_for(&source) else {
+                                    continue;
+                                };
+                                let frame = Frame {
+                                    width: raw.width,
+                                    height: raw.height,
+                                    pixels: raw.rgba,
+                                };
+                                let picture = compose_surface_picture(
+                                    &frame,
+                                    w,
+                                    h,
+                                    aspect_locked,
+                                    safe_guides,
+                                    &badge,
+                                );
+                                if let Ok(mut windows) = OPEN_WINDOWS.lock() {
+                                    if let Some(open) = windows.iter_mut().find(|open| {
+                                        open.id == id
+                                            && !open.pinned_frame
+                                            && !open.window.is_closed_by_user()
+                                    }) {
+                                        if open.window.present(&picture).is_ok() {
+                                            open.last_scene_stamp = stamp;
+                                            open.last_size = (w, h);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let interval = if any_live_capture {
+                        LIVE_CAPTURE_FRAME_INTERVAL
+                    } else {
+                        STATIC_SCENE_POLL_INTERVAL
                     };
-                    let frame = Frame {
-                        width: raw.width,
-                        height: raw.height,
-                        pixels: raw.rgba,
-                    };
-                    let picture = compose_surface_picture(
-                        &frame,
-                        w,
-                        h,
-                        aspect_locked,
-                        safe_guides,
-                        &badge,
-                    );
-                    if let Ok(mut windows) = OPEN_WINDOWS.lock() {
-                        if let Some(open) = windows.iter_mut().find(|open| {
-                            open.id == id && !open.pinned_frame && !open.window.is_closed_by_user()
-                        }) {
-                            if open.window.present(&picture).is_ok() {
-                                open.last_scene_stamp = stamp;
+                    let remaining = interval.saturating_sub(tick_start.elapsed());
+                    if !remaining.is_zero() {
+                        let (lock, condvar) = wake;
+                        if let Ok(guard) = lock.lock() {
+                            if *guard == observed_gen {
+                                let (guard, _) = condvar
+                                    .wait_timeout(guard, remaining)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                observed_gen = *guard;
+                            } else {
+                                observed_gen = *guard;
                             }
                         }
                     }
                 }
             });
     });
+    notify_live_refresh();
 }
 
 /// The window style a session asks for.
@@ -2642,7 +2912,7 @@ fn projector_picture(session: &ProjectorSession) -> R<ProjectorPicture> {
     let height = session.height.max(1) as u32;
     let frame = if crate::projector_feed::ProjectorFeed::show_exists() {
         let mut feed = crate::projector_feed::ProjectorFeed::load()?;
-        feed.refresh_live();
+        feed.refresh_live_targets(&[session.source.clone()]);
         let raw = feed.raw_picture_for(&session.source)?;
         Frame {
             width: raw.width,
@@ -2728,6 +2998,7 @@ fn open_native_window(session: &ProjectorSession) -> Value {
             badge: session.badge.clone(),
             pinned_frame: false,
             last_scene_stamp: scene_stamp,
+            last_size: (spec.width, spec.height),
             window,
         });
     }
@@ -2755,11 +3026,15 @@ fn present_native_window(
     let open = windows.iter_mut().find(|open| open.id == session.id)?;
     open.pinned_frame = pin_frame;
     open.last_scene_stamp = crate::projector_feed::ProjectorFeed::scene_file_stamp();
+    open.last_size = (picture.width, picture.height);
     let shown = open.window.present(picture).is_ok();
+    let window_id = open.window.id();
     let traits = open.window.traits();
+    drop(windows);
+    notify_live_refresh();
     Some(json!({
         "native": true,
-        "window_id": open.window.id(),
+        "window_id": window_id,
         "shown": shown,
         "style": traits.style.name(),
         "always_on_top": traits.always_on_top,
@@ -4265,5 +4540,123 @@ mod projector_regression_tests {
             (9000, 8000),
             "non-saved session canvas dimensions must not be overwritten on exit"
         );
+    }
+
+    #[test]
+    fn read_ppm_bytes_handles_whitespace_first_pixels_comments_and_maxval_scaling() {
+        // 1. Dark gray [32, 32, 32] (0x20 space bytes) immediately following single `\n` delimiter.
+        let mut dark_gray = b"P6\n4 4\n255\n".to_vec();
+        for _ in 0..16 {
+            dark_gray.extend_from_slice(&[32, 32, 32]);
+        }
+        let decoded = read_ppm_bytes(&dark_gray, Path::new("dark_gray.ppm"))
+            .expect("P6 PPM starting with 0x20 pixel bytes must decode cleanly");
+        assert_eq!((decoded.width, decoded.height), (4, 4));
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(decoded.get(x, y), [32, 32, 32, 255]);
+            }
+        }
+
+        // 2. First pixel starting with LF (0x0A), TAB (0x09), VT (0x0B), FF (0x0C), CR (0x0D), and `#` (0x23).
+        let special_pixels: [[u8; 3]; 6] = [
+            [10, 128, 200],
+            [9, 11, 12],
+            [13, 32, 35],
+            [35, 100, 200],
+            [0x0b, 0x0c, 0x0d],
+            [255, 0, 10],
+        ];
+        for (idx, first) in special_pixels.iter().enumerate() {
+            let mut ppm = b"P6\n2 1\n255\n".to_vec();
+            ppm.extend_from_slice(first);
+            ppm.extend_from_slice(&[200, 150, 100]);
+            let frame = read_ppm_bytes(&ppm, Path::new("ws_pixel.ppm"))
+                .unwrap_or_else(|e| panic!("case {idx} first={first:?} failed: {e}"));
+            assert_eq!(frame.get(0, 0), [first[0], first[1], first[2], 255]);
+            assert_eq!(frame.get(1, 0), [200, 150, 100, 255]);
+        }
+
+        // 3. Netpbm `#` comments in multiple header positions (including inline after tokens).
+        let mut commented = b"P6\n# Created by Netpbm\n# Second comment\n2 # width\n2 # height\n255\n".to_vec();
+        commented.extend_from_slice(&[
+            10, 20, 30, 32, 32, 32,
+            35, 40, 45, 250, 251, 252,
+        ]);
+        let frame = read_ppm_bytes(&commented, Path::new("commented.ppm"))
+            .expect("P6 PPM with header comments must decode cleanly");
+        assert_eq!(frame.get(0, 0), [10, 20, 30, 255]);
+        assert_eq!(frame.get(1, 0), [32, 32, 32, 255]);
+        assert_eq!(frame.get(0, 1), [35, 40, 45, 255]);
+        assert_eq!(frame.get(1, 1), [250, 251, 252, 255]);
+
+        // 4. Non-255 8-bit maxval (15) and 16-bit big-endian maxval (65535) scaling.
+        let mut max15 = b"P6 2 1 15 ".to_vec();
+        max15.extend_from_slice(&[0, 15, 8, 15, 0, 5]);
+        let scaled8 = read_ppm_bytes(&max15, Path::new("max15.ppm")).expect("maxval=15 PPM");
+        assert_eq!(scaled8.get(0, 0), [0, 255, 136, 255]);
+        assert_eq!(scaled8.get(1, 0), [255, 0, 85, 255]);
+
+        let mut max16 = b"P6\n# 16-bit big-endian\n2 1\n65535\n".to_vec();
+        // Pixel (0,0): R=0x0A00 (2560 -> 10), G=0x8000 (32768 -> 128), B=0xFFFF (65535 -> 255)
+        max16.extend_from_slice(&[0x0A, 0x00, 0x80, 0x00, 0xFF, 0xFF]);
+        // Pixel (1,0): R=0x2020 (8224 -> 32), G=0x0000 (0), B=0xC8C8 (51400 -> 200)
+        max16.extend_from_slice(&[0x20, 0x20, 0x00, 0x00, 0xC8, 0xC8]);
+        let scaled16 = read_ppm_bytes(&max16, Path::new("max16.ppm")).expect("16-bit P6 PPM");
+        assert_eq!(scaled16.get(0, 0), [10, 128, 255, 255]);
+        assert_eq!(scaled16.get(1, 0), [32, 0, 200, 255]);
+
+        // 5. Out-of-range maxval (0 or 65536) is rejected cleanly.
+        assert!(read_ppm_bytes(b"P6\n1 1\n0\n\x00\x00\x00", Path::new("z.ppm")).is_err());
+        assert!(read_ppm_bytes(b"P6\n1 1\n65536\n\x00\x00\x00\x00\x00\x00", Path::new("hi.ppm")).is_err());
+
+        // 6. Corrupt `.png` file returns a PNG error instead of falling back to PPM.
+        let dir = crate::overrides::TestDataDir::new("corrupt-png-no-ppm-fallback");
+        let corrupt_png = dir.path.join("broken.png");
+        fs::write(&corrupt_png, b"not-a-valid-png-payload").unwrap();
+        let err = decode_input_picture(&corrupt_png).unwrap_err();
+        assert!(
+            err.contains("PNG") && !err.contains("PPM"),
+            "corrupt .png must fail with a PNG error rather than PPM fallback: {err}"
+        );
+    }
+
+    #[test]
+    fn frame_fitted_and_encode_bmp_multicore_match_single_worker_bit_for_bit() {
+        let mut src = Frame::new(320, 200).expect("source frame");
+        for y in 0..src.height {
+            for x in 0..src.width {
+                src.put(
+                    x,
+                    y,
+                    [
+                        ((x * 5 + y * 3) & 0xff) as u8,
+                        ((y * 9 + x) & 0xff) as u8,
+                        ((x ^ y) & 0xff) as u8,
+                        255,
+                    ],
+                );
+            }
+        }
+        // Stretch, letterbox, and pillarbox canvases all exceed PARALLEL_PIXEL_THRESHOLD (65_536).
+        for (cw, ch, preserve) in [
+            (512u32, 384u32, false),
+            (640u32, 240u32, true),
+            (256u32, 480u32, true),
+        ] {
+            let (px1, fr1) = frame_fitted_with_workers(&src, cw, ch, preserve, 1);
+            let (px4, fr4) = frame_fitted_with_workers(&src, cw, ch, preserve, 4);
+            let (px_auto, fr_auto) = frame_fitted(&src, cw, ch, preserve);
+            assert_eq!(fr1, fr4);
+            assert_eq!(fr1, fr_auto);
+            assert_eq!(px1, px4, "frame_fitted {cw}x{ch} preserve={preserve} mismatch");
+            assert_eq!(px1, px_auto);
+
+            let bmp1 = encode_bmp_with_workers(cw, ch, &px1, 1);
+            let bmp4 = encode_bmp_with_workers(cw, ch, &px1, 4);
+            let bmp_auto = encode_bmp(cw, ch, &px1);
+            assert_eq!(bmp1, bmp4, "encode_bmp {cw}x{ch} multicore mismatch");
+            assert_eq!(bmp1, bmp_auto);
+        }
     }
 }

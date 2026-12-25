@@ -2480,6 +2480,7 @@ impl Studio {
                 ctrl.pending_transition = Some((tr_kind.clone(), tr_dur));
             }
             st.scenes.save()?;
+            crate::output_projector::notify_live_refresh();
             let event = self.log(
                 &mut st,
                 "scene_switched",
@@ -2551,6 +2552,7 @@ impl Studio {
             st.scenes.scenes.push(scene);
             st.scenes.active = st.scenes.scenes.len() - 1;
             st.scenes.save()?;
+            crate::output_projector::notify_live_refresh();
             let event = self.log(
                 &mut st,
                 "scene_created",
@@ -2613,6 +2615,7 @@ impl Studio {
                 canvas.1,
             ));
             st.scenes.save()?;
+            crate::output_projector::notify_live_refresh();
             if index == st.scenes.active {
                 st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
             }

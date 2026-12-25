@@ -85,6 +85,44 @@ fn safe_xgetwindowproperty_and_blank_cursor_work_against_live_xvfb() {
     assert_eq!(read_back.format, 32);
     assert_eq!(read_back.atoms, vec![above]);
 
+    // XMapWindow + XPutImage + safe_read_drawable_rgb reads exact RGB pixels natively without external tools.
+    x11::safe_XMapWindow(display, win);
+    x11::safe_XSync(display, 0);
+    let screen = x11::safe_XDefaultScreen(display);
+    let visual = x11::safe_XDefaultVisual(display, screen);
+    let depth = x11::safe_XDefaultDepth(display, screen).max(24) as u32;
+    let gc = x11::safe_XDefaultGC(display, screen);
+    let (rm, gm, bm) = x11::visual_rgb_masks(visual);
+    let pixel = (220u32 << rm.trailing_zeros())
+        | (40u32 << gm.trailing_zeros())
+        | (180u32 << bm.trailing_zeros());
+    let mut pixels = vec![pixel; 16 * 16];
+    let img = x11::safe_XCreateImage(
+        display,
+        visual,
+        depth,
+        2,
+        0,
+        pixels.as_mut_ptr() as x11::P,
+        16,
+        16,
+        32,
+        16 * 4,
+    );
+    assert!(!img.is_null(), "XCreateImage failed");
+    x11::safe_XPutImage(display, win, gc, img, 0, 0, 0, 0, 16, 16);
+    x11::ximage_detach_data(img);
+    x11::safe_XDestroyImage(img);
+    x11::safe_XSync(display, 0);
+    let grabbed = x11::safe_read_drawable_rgb(display, win, 4, 4, 4, 4)
+        .expect("safe_read_drawable_rgb must read mapped window pixels");
+    assert_eq!(grabbed.len(), 16);
+    assert!(
+        grabbed.iter().all(|px| *px == [220, 40, 180]),
+        "unexpected XGetImage pixels: {:?}",
+        &grabbed[..4]
+    );
+
     x11::safe_XDestroyWindow(display, win);
     x11::safe_XCloseDisplay(display);
     let _ = child.kill();

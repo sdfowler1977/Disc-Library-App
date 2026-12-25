@@ -1408,38 +1408,38 @@ fn the_server_owns_a_native_projector_window() {
         }),
     );
     assert_eq!(drawn["format"], json!("bmp"));
-    let shot = std::process::Command::new("import")
-        .args([
-            "-display",
-            &display,
-            "-window",
-            &format!("0x{window:x}"),
-            data.join("screen.png").to_string_lossy().as_ref(),
-        ])
-        .output();
-    if let Ok(shot) = shot {
-        if shot.status.success() {
-            let mean = std::process::Command::new("convert")
-                .args([
-                    data.join("screen.png").to_string_lossy().as_ref(),
-                    "-crop",
-                    "64x64+128+88",
-                    "+repage",
-                    "-format",
-                    "%[fx:mean]",
-                    "info:",
-                ])
-                .output();
-            if let Ok(mean) = mean {
-                let mean = String::from_utf8_lossy(&mean.stdout);
-                let mean: f64 = mean.trim().parse().unwrap_or(0.0);
-                assert!(
-                    mean > 0.9,
-                    "the projector window does not show the frame: mean {mean}"
-                );
-            }
-        }
-    }
+    let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
+    let sum: u64 = region
+        .iter()
+        .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
+        .sum();
+    let mean = sum as f64 / ((region.len() * 3) as f64 * 255.0);
+    assert!(
+        mean > 0.9,
+        "the projector window does not show the frame: mean {mean}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn read_x11_window_rgb(
+    display: &str,
+    window_id: u64,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Vec<[u8; 3]> {
+    use disc_os_ffi::platform_linux as x11;
+    x11::init_threads();
+    let cs_disp = x11::make_cstring(display);
+    let d = x11::safe_XOpenDisplay(cs_disp.as_ptr() as x11::P);
+    assert!(!d.is_null(), "XOpenDisplay failed on {display}");
+    x11::safe_XSync(d, 0);
+    let pixels = x11::safe_read_drawable_rgb(d, window_id as x11::H, x, y, width, height);
+    x11::safe_XCloseDisplay(d);
+    pixels.unwrap_or_else(|| {
+        panic!("native X11 XGetImage failed for display={display} window=0x{window_id:x} ({x},{y} {width}x{height})")
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1966,20 +1966,10 @@ fn x11_exclusive_override_redirect_properties_colors_and_openbox_sizing() {
         }),
     );
     std::thread::sleep(std::time::Duration::from_millis(100));
-    let shot_red = data.join("shot_red.png");
-    let st = Command::new("import")
-        .args(["-display", &xvfb.display, "-window", &format!("0x{wid:x}"), shot_red.to_string_lossy().as_ref()])
-        .status()
-        .expect("import red");
-    assert!(st.success(), "import red screenshot failed");
-    let px = Command::new("convert")
-        .args([shot_red.to_string_lossy().as_ref(), "-crop", "1x1+320+180", "+repage", "txt:-"])
-        .output()
-        .expect("convert red");
-    let px_text = String::from_utf8_lossy(&px.stdout);
-    assert!(
-        px_text.contains("#FF0000") || px_text.contains("(255,0,0)"),
-        "pure red frame must display as RED on X11, not blue:\n{px_text}"
+    let px = read_x11_window_rgb(&xvfb.display, wid, 320, 180, 1, 1)[0];
+    assert_eq!(
+        px, [255, 0, 0],
+        "pure red frame must display as RED on X11, not blue: got {px:?}"
     );
 
     let blue = write_ppm(&data, "pure_blue.ppm", 640, 360, [0, 0, 255]);
@@ -1996,20 +1986,10 @@ fn x11_exclusive_override_redirect_properties_colors_and_openbox_sizing() {
         }),
     );
     std::thread::sleep(std::time::Duration::from_millis(100));
-    let shot_blue = data.join("shot_blue.png");
-    let st = Command::new("import")
-        .args(["-display", &xvfb.display, "-window", &format!("0x{wid:x}"), shot_blue.to_string_lossy().as_ref()])
-        .status()
-        .expect("import blue");
-    assert!(st.success(), "import blue screenshot failed");
-    let px = Command::new("convert")
-        .args([shot_blue.to_string_lossy().as_ref(), "-crop", "1x1+320+180", "+repage", "txt:-"])
-        .output()
-        .expect("convert blue");
-    let px_text = String::from_utf8_lossy(&px.stdout);
-    assert!(
-        px_text.contains("#0000FF") || px_text.contains("(0,0,255)"),
-        "pure blue frame must display as BLUE on X11, not red:\n{px_text}"
+    let px = read_x11_window_rgb(&xvfb.display, wid, 320, 180, 1, 1)[0];
+    assert_eq!(
+        px, [0, 0, 255],
+        "pure blue frame must display as BLUE on X11, not red: got {px:?}"
     );
 
     // 4. Finding 5 (non-resizable): resizable=false sets fixed min=max=width x height.
@@ -2110,20 +2090,15 @@ fn live_feed_connects_to_studio_scenes_and_refreshes_on_scene_switch() {
 
     // Switch live studio scene to GreenRoom and verify the native projector window refreshes automatically.
     tool_call(port, &key, "scene_switch", json!({"scene": "GreenRoom"}));
-    std::thread::sleep(std::time::Duration::from_millis(450));
-    let shot = data.join("live_green.png");
-    let st = Command::new("import")
-        .args(["-display", &xvfb.display, "-window", &format!("0x{wid:x}"), shot.to_string_lossy().as_ref()])
-        .status()
-        .expect("import live green");
-    assert!(st.success());
-    let rgb = Command::new("convert")
-        .args([shot.to_string_lossy().as_ref(), "-crop", "1x1+160+120", "+repage", "-format", "%[fx:int(255*r)],%[fx:int(255*g)],%[fx:int(255*b)]", "info:"])
-        .output()
-        .expect("convert live green");
-    let rgb_str = String::from_utf8_lossy(&rgb.stdout);
-    let parts: Vec<u32> = rgb_str.trim().split(',').filter_map(|s| s.parse().ok()).collect();
-    assert_eq!(parts.len(), 3, "unexpected rgb output: {rgb_str:?}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+    let mut parts = [0u8; 3];
+    while std::time::Instant::now() < deadline {
+        parts = read_x11_window_rgb(&xvfb.display, wid, 160, 120, 1, 1)[0];
+        if parts[1] > 150 && parts[0] < 80 && parts[2] < 80 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     assert!(
         parts[1] > 150 && parts[0] < 80 && parts[2] < 80,
         "live projector window should auto-refresh to GreenRoom after scene_switch, got RGB {parts:?}"
@@ -3046,4 +3021,86 @@ fn operations_widget_preserves_output_projector_and_scene_collections_with_valid
     let canonical = serde_json::to_string(&body).unwrap();
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
     assert_eq!(declared, computed, "operations.dzv3 canonical content_digest mismatch");
+}
+
+#[test]
+fn render_frame_decodes_p6_ppm_with_whitespace_first_pixels_and_comments_and_rejects_corrupt_png() {
+    let data = scratch_dir("ppm-whitespace-comments-e2e");
+    let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+    let (x, y) = window_origin(&targets);
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": x,
+            "y": y,
+            "width": 64,
+            "height": 64,
+            "badge": ""
+        }),
+    );
+
+    // 1. P6 PPM whose first pixel is [32, 32, 32] (0x20 space bytes).
+    let dark_ppm = data.join("dark_gray.ppm");
+    let mut dark_bytes = b"P6\n4 4\n255\n".to_vec();
+    for _ in 0..16 {
+        dark_bytes.extend_from_slice(&[32, 32, 32]);
+    }
+    fs::write(&dark_ppm, dark_bytes).unwrap();
+    let dark_out = data.join("dark_out.bmp");
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": dark_ppm.to_string_lossy(),
+            "output": dark_out.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    let bmp = Bmp::parse(&fs::read(&dark_out).unwrap());
+    assert_eq!(bmp.pixel(32, 32), [32, 32, 32]);
+
+    // 2. P6 PPM with Netpbm `#` header comments and LF-leading pixel [10, 128, 200].
+    let comment_ppm = data.join("comment_lf.ppm");
+    let mut comment_bytes = b"P6\n# Created by Netpbm\n2 1\n255\n".to_vec();
+    comment_bytes.extend_from_slice(&[10, 128, 200, 10, 128, 200]);
+    fs::write(&comment_ppm, comment_bytes).unwrap();
+    let comment_out = data.join("comment_out.bmp");
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": comment_ppm.to_string_lossy(),
+            "output": comment_out.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    let cbmp = Bmp::parse(&fs::read(&comment_out).unwrap());
+    assert_eq!(cbmp.pixel(16, 32), [10, 128, 200]);
+
+    // 3. Corrupt `.png` fails cleanly with a PNG error (never falls through to PPM).
+    let bad_png = data.join("corrupt.png");
+    fs::write(&bad_png, b"corrupt-png-bytes").unwrap();
+    let stderr = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": bad_png.to_string_lossy(),
+            "output": data.join("should_not_exist.bmp").to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert!(
+        stderr.contains("PNG") && !stderr.contains("PPM"),
+        "corrupt .png error should cite PNG rather than PPM fallback: {stderr}"
+    );
 }

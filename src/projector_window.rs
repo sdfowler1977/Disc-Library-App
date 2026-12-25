@@ -96,6 +96,73 @@ pub struct ProjectorPicture {
     pub rgba: Vec<u8>,
 }
 
+/// Pixel count threshold above which independent row-band CPU pixel loops
+/// fan out across usable cores under R4 (below this, thread synchronization
+/// overhead outweighs compute).
+pub(crate) const PARALLEL_PIXEL_THRESHOLD: usize = 65_536;
+
+/// Bounded multicore CPU worker count for independent row-band pixel work.
+///
+/// Honors R4's mandatory multicore CPU baseline (never defaults to 1 core when
+/// >1 usable core is available and the canvas reaches `PARALLEL_PIXEL_THRESHOLD`)
+/// while respecting R16 resource modes (`Standard` / `Performance` / `Yolo`)
+/// and preventing oversubscription beyond usable CPU cores or rows.
+pub(crate) fn projector_worker_count(rows: usize, pixels: usize) -> usize {
+    if rows <= 1 || pixels < PARALLEL_PIXEL_THRESHOLD {
+        return 1;
+    }
+    let policy = crate::memory_budget::shared_policy();
+    let cores = policy.runtime_limits().cpu_cores.max(1);
+    if cores <= 1 {
+        return 1;
+    }
+    if policy.mode.is_yolo() {
+        cores.min(rows)
+    } else {
+        let useful_bands = (rows / 16).max(1);
+        cores.min(useful_bands).min(rows)
+    }
+}
+
+/// Execute deterministic row-band work across `workers` scoped threads (or
+/// inline when `workers <= 1`), handing each worker its starting row index and
+/// a disjoint mutable byte slice covering its rows.
+pub(crate) fn run_row_bands<F>(
+    out: &mut [u8],
+    row_bytes: usize,
+    rows: usize,
+    workers: usize,
+    work: F,
+) where
+    F: Fn(usize, &mut [u8]) + Sync,
+{
+    if rows == 0 || row_bytes == 0 {
+        return;
+    }
+    let total = rows * row_bytes;
+    let effective = workers.max(1).min(rows);
+    if effective <= 1 {
+        work(0, &mut out[..total]);
+        return;
+    }
+    let rows_per_band = rows.div_ceil(effective);
+    let band_bytes = rows_per_band * row_bytes;
+    thread::scope(|scope| {
+        let mut row_start = 0usize;
+        for chunk in out[..total].chunks_mut(band_bytes) {
+            let start = row_start;
+            let band_rows = chunk.len() / row_bytes;
+            row_start += band_rows;
+            let work_ref = &work;
+            scope.spawn(move || {
+                work_ref(start, chunk);
+            });
+        }
+    });
+}
+
+/// Resize the picture to `(target_width, target_height)` via bounded multicore
+/// row-band sampling when a resizable projector window changes size.
 impl ProjectorPicture {
     /// The picture of a plain colour.
     pub fn solid(width: u32, height: u32, colour: [u8; 4]) -> R<Self> {
@@ -114,9 +181,20 @@ impl ProjectorPicture {
         })
     }
 
-    /// Resize the picture to `(target_width, target_height)` via nearest sampling
-    /// when a resizable projector window changes size.
+    /// Resize the picture to `(target_width, target_height)` across usable CPU
+    /// cores when a resizable projector window changes size.
     pub fn resized(&self, target_width: u32, target_height: u32) -> R<Self> {
+        let pixels = (target_width as usize).saturating_mul(target_height as usize);
+        let workers = projector_worker_count(target_height as usize, pixels);
+        self.resized_with_workers(target_width, target_height, workers)
+    }
+
+    pub(crate) fn resized_with_workers(
+        &self,
+        target_width: u32,
+        target_height: u32,
+        workers: usize,
+    ) -> R<Self> {
         if self.width == target_width && self.height == target_height {
             return Ok(self.clone());
         }
@@ -128,20 +206,32 @@ impl ProjectorPicture {
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or("projector picture dimensions overflow".to_owned())?;
         let mut rgba = vec![0u8; area];
-        for y in 0..target_height {
-            let sy = ((u64::from(y) * u64::from(self.height)) / u64::from(target_height)) as usize;
-            let sy = sy.min(self.height as usize - 1);
-            let src_row = sy * self.width as usize * 4;
-            let dst_row = y as usize * target_width as usize * 4;
-            for x in 0..target_width {
-                let sx =
-                    ((u64::from(x) * u64::from(self.width)) / u64::from(target_width)) as usize;
-                let sx = sx.min(self.width as usize - 1);
-                let src = src_row + sx * 4;
-                let dst = dst_row + x as usize * 4;
-                rgba[dst..dst + 4].copy_from_slice(&self.rgba[src..src + 4]);
-            }
-        }
+        let src_w = self.width;
+        let src_h = self.height;
+        let src_row_bytes = src_w as usize * 4;
+        let dst_row_bytes = target_width as usize * 4;
+        let src_pixels = &self.rgba;
+        run_row_bands(
+            &mut rgba,
+            dst_row_bytes,
+            target_height as usize,
+            workers,
+            |start_y, band| {
+                for (local_y, dst_row) in band.chunks_exact_mut(dst_row_bytes).enumerate() {
+                    let y = start_y + local_y;
+                    let sy = ((y as u64 * u64::from(src_h)) / u64::from(target_height)) as usize;
+                    let sy = sy.min(src_h as usize - 1);
+                    let src_row = &src_pixels[sy * src_row_bytes..(sy + 1) * src_row_bytes];
+                    for x in 0..target_width as usize {
+                        let sx = ((x as u64 * u64::from(src_w)) / u64::from(target_width)) as usize;
+                        let sx = sx.min(src_w as usize - 1);
+                        let src = sx * 4;
+                        let dst = x * 4;
+                        dst_row[dst..dst + 4].copy_from_slice(&src_row[src..src + 4]);
+                    }
+                }
+            },
+        );
         Ok(Self {
             width: target_width,
             height: target_height,
@@ -598,13 +688,34 @@ mod platform {
             };
             let pixels = (self.width as usize) * (self.height as usize);
             self.buffer.resize(pixels, 0);
-            for (index, chunk) in fitted.rgba.chunks_exact(4).enumerate() {
-                self.buffer[index] = pack_x11_pixel(
-                    [chunk[0], chunk[1], chunk[2], chunk[3]],
-                    self.red_mask,
-                    self.green_mask,
-                    self.blue_mask,
-                );
+            let workers = super::projector_worker_count(self.height as usize, pixels);
+            let rm = self.red_mask;
+            let gm = self.green_mask;
+            let bm = self.blue_mask;
+            if workers <= 1 {
+                for (dst, chunk) in self.buffer.iter_mut().zip(fitted.rgba.chunks_exact(4)) {
+                    *dst = pack_x11_pixel([chunk[0], chunk[1], chunk[2], chunk[3]], rm, gm, bm);
+                }
+            } else {
+                let chunk_pixels = pixels.div_ceil(workers);
+                std::thread::scope(|scope| {
+                    for (dst_band, src_band) in self
+                        .buffer
+                        .chunks_mut(chunk_pixels)
+                        .zip(fitted.rgba.chunks(chunk_pixels * 4))
+                    {
+                        scope.spawn(move || {
+                            for (dst, chunk) in dst_band.iter_mut().zip(src_band.chunks_exact(4)) {
+                                *dst = pack_x11_pixel(
+                                    [chunk[0], chunk[1], chunk[2], chunk[3]],
+                                    rm,
+                                    gm,
+                                    bm,
+                                );
+                            }
+                        });
+                    }
+                });
             }
             self.last_picture = Some(fitted);
             self.blit_buffer()
@@ -1039,13 +1150,33 @@ mod platform {
                 picture.clone()
             };
             let pixels = win::dib_pixels(self.pixels, self.width, self.height);
-            for (index, chunk) in fitted.rgba.chunks_exact(4).enumerate() {
-                // Top-down 32-bit BI_RGB DIB stores B, G, R, A in memory:
-                // little-endian u32 is (A << 24) | (R << 16) | (G << 8) | B.
-                pixels[index] = (u32::from(chunk[3]) << 24)
-                    | (u32::from(chunk[0]) << 16)
-                    | (u32::from(chunk[1]) << 8)
-                    | u32::from(chunk[2]);
+            let workers = super::projector_worker_count(self.height.max(0) as usize, pixels.len());
+            if workers <= 1 {
+                for (dst, chunk) in pixels.iter_mut().zip(fitted.rgba.chunks_exact(4)) {
+                    // Top-down 32-bit BI_RGB DIB stores B, G, R, A in memory:
+                    // little-endian u32 is (A << 24) | (R << 16) | (G << 8) | B.
+                    *dst = (u32::from(chunk[3]) << 24)
+                        | (u32::from(chunk[0]) << 16)
+                        | (u32::from(chunk[1]) << 8)
+                        | u32::from(chunk[2]);
+                }
+            } else {
+                let chunk_pixels = pixels.len().div_ceil(workers);
+                std::thread::scope(|scope| {
+                    for (dst_band, src_band) in pixels
+                        .chunks_mut(chunk_pixels)
+                        .zip(fitted.rgba.chunks(chunk_pixels * 4))
+                    {
+                        scope.spawn(move || {
+                            for (dst, chunk) in dst_band.iter_mut().zip(src_band.chunks_exact(4)) {
+                                *dst = (u32::from(chunk[3]) << 24)
+                                    | (u32::from(chunk[0]) << 16)
+                                    | (u32::from(chunk[1]) << 8)
+                                    | u32::from(chunk[2]);
+                            }
+                        });
+                    }
+                });
             }
             self.last_picture = Some(fitted);
             win::gdi_flush();
@@ -1190,5 +1321,37 @@ mod window_unit_tests {
         assert!(!moved);
         assert_eq!(resize, Some((800, 600)));
         assert_eq!((x, y), (50, 75));
+    }
+
+    #[test]
+    fn picture_resized_multicore_matches_single_worker_bit_for_bit() {
+        let (sw, sh) = (320u32, 240u32);
+        let mut rgba = Vec::with_capacity((sw * sh * 4) as usize);
+        for y in 0..sh {
+            for x in 0..sw {
+                rgba.extend_from_slice(&[
+                    ((x * 7 + y * 3) & 0xff) as u8,
+                    ((y * 11 + x) & 0xff) as u8,
+                    ((x ^ y) & 0xff) as u8,
+                    255,
+                ]);
+            }
+        }
+        let pic = ProjectorPicture {
+            width: sw,
+            height: sh,
+            rgba,
+        };
+        let single = pic.resized_with_workers(512, 384, 1).expect("single-worker resize");
+        let multi = pic.resized_with_workers(512, 384, 4).expect("4-worker resize");
+        let auto = pic.resized(512, 384).expect("auto multicore resize");
+        assert_eq!(single, multi);
+        assert_eq!(single, auto);
+        if crate::memory_budget::host_cpu_cores() > 1 {
+            assert!(
+                projector_worker_count(384, 512 * 384) > 1,
+                "R4 multicore baseline must fan out above PARALLEL_PIXEL_THRESHOLD on multi-core hosts"
+            );
+        }
     }
 }

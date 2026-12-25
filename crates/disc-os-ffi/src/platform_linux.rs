@@ -88,6 +88,26 @@ struct XVisual {
     map_entries: c_int,
 }
 
+/// Xlib `XImage` header prefix matching `<X11/Xlib.h>`.
+#[repr(C)]
+struct XImageHeader {
+    width: c_int,
+    height: c_int,
+    xoffset: c_int,
+    format: c_int,
+    data: *mut u8,
+    byte_order: c_int,
+    bitmap_unit: c_int,
+    bitmap_bit_order: c_int,
+    bitmap_pad: c_int,
+    depth: c_int,
+    bytes_per_line: c_int,
+    bits_per_pixel: c_int,
+    red_mask: c_ulong,
+    green_mask: c_ulong,
+    blue_mask: c_ulong,
+}
+
 /// Xlib `XConfigureEvent` matching `<X11/Xlib.h>`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -222,6 +242,7 @@ api!(xlib,
  XLookupString(e:*mut i64,s:*mut u8,n:i32,sym:*mut H,compose:P)->i32;
  XGetGeometry(d:P,w:H,r:*mut H,x:*mut i32,y:*mut i32,a:*mut i32,b:*mut i32,bw:*mut i32,depth:*mut i32)->i32;
  XCreateImage(d:P,vis:P,depth:u32,format:i32,offset:i32,data:P,w:u32,h:u32,pad:i32,line:i32)->P;
+ XGetImage(d:P,drawable:H,x:i32,y:i32,width:u32,height:u32,plane_mask:c_ulong,format:i32)->P;
  XPutImage(d:P,w:H,gc:P,im:P,x:i32,y:i32,a:i32,b:i32,width:u32,height:u32)->i32;
  XDestroyImage(im:P)->i32;
  XKeysymToKeycode(d:P,ks:H)->u8;
@@ -445,6 +466,118 @@ pub fn safe_XPutImage(d:P, w:H, gc:P, im:P, x:i32, y:i32, a:i32, b:i32, width:u3
 pub fn safe_XDestroyImage(im:P) -> i32 {
     // SAFETY: arguments are forwarded unchanged from the original XDestroyImage call sites; callers pass handles and buffers valid for the call.
     unsafe { XDestroyImage(im) }
+}
+/// Read a `(width x height)` RGB24 rectangle directly from an X11 drawable
+/// (`Window` or `Pixmap`) via `XGetImage` (`ZPixmap`), unpacking pixels using
+/// the `XImage`'s channel masks and byte order before destroying the `XImage`.
+pub fn safe_read_drawable_rgb(
+    d: P,
+    drawable: H,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Option<Vec<[u8; 3]>> {
+    if d.is_null() || drawable == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    const ZPIXMAP: i32 = 2;
+    let (img, had_err) = safe_with_nonfatal_xerror(d, || {
+        // SAFETY: `d` is a live X11 display; non-fatal error handling prevents Xlib abort on BadMatch/BadWindow.
+        unsafe { XGetImage(d, drawable, x, y, width, height, !0 as c_ulong, ZPIXMAP) }
+    });
+    if had_err || img.is_null() {
+        if !img.is_null() {
+            safe_XDestroyImage(img);
+        }
+        return None;
+    }
+    let result = (|| -> Option<Vec<[u8; 3]>> {
+        // SAFETY: `img` is a non-null `XImage*` returned by `XGetImage` matching `XImageHeader`.
+        let hdr = unsafe { &*(img as *const XImageHeader) };
+        if hdr.data.is_null()
+            || hdr.width < width as i32
+            || hdr.height < height as i32
+            || hdr.bytes_per_line <= 0
+        {
+            return None;
+        }
+        let bpp = match hdr.bits_per_pixel {
+            32 => 4usize,
+            24 => 3usize,
+            16 => 2usize,
+            _ => return None,
+        };
+        let stride = hdr.bytes_per_line as usize;
+        let row_bytes = (width as usize).checked_mul(bpp)?;
+        if stride < row_bytes {
+            return None;
+        }
+        let (r_mask, g_mask, b_mask) =
+            if hdr.red_mask == 0 && hdr.green_mask == 0 && hdr.blue_mask == 0 {
+                let screen = safe_XDefaultScreen(d);
+                visual_rgb_masks(safe_XDefaultVisual(d, screen))
+            } else {
+                (hdr.red_mask as u64, hdr.green_mask as u64, hdr.blue_mask as u64)
+            };
+        let extract = |pixel: u32, mask: u64| -> u8 {
+            if mask == 0 {
+                return 0;
+            }
+            let shift = mask.trailing_zeros();
+            let norm = (mask >> shift) as u32;
+            if norm == 0 {
+                return 0;
+            }
+            let raw = (pixel >> shift) & norm;
+            if norm == 0xff {
+                raw as u8
+            } else {
+                ((u64::from(raw) * 255 + u64::from(norm) / 2) / u64::from(norm)) as u8
+            }
+        };
+        let total_bytes = stride.checked_mul(height as usize)?;
+        // SAFETY: `XGetImage` allocated at least `bytes_per_line * height` readable bytes at `hdr.data`.
+        let raw = unsafe { std::slice::from_raw_parts(hdr.data, total_bytes) };
+        let msb = hdr.byte_order != 0;
+        let mut out = Vec::with_capacity((width as usize).checked_mul(height as usize)?);
+        for row in 0..height as usize {
+            let base = row * stride;
+            for col in 0..width as usize {
+                let off = base + col * bpp;
+                let pixel = match bpp {
+                    4 => {
+                        let b = [raw[off], raw[off + 1], raw[off + 2], raw[off + 3]];
+                        if msb { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+                    }
+                    3 => {
+                        if msb {
+                            (u32::from(raw[off]) << 16)
+                                | (u32::from(raw[off + 1]) << 8)
+                                | u32::from(raw[off + 2])
+                        } else {
+                            u32::from(raw[off])
+                                | (u32::from(raw[off + 1]) << 8)
+                                | (u32::from(raw[off + 2]) << 16)
+                        }
+                    }
+                    2 => {
+                        let b = [raw[off], raw[off + 1]];
+                        u32::from(if msb { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) })
+                    }
+                    _ => unreachable!(),
+                };
+                out.push([
+                    extract(pixel, r_mask),
+                    extract(pixel, g_mask),
+                    extract(pixel, b_mask),
+                ]);
+            }
+        }
+        Some(out)
+    })();
+    safe_XDestroyImage(img);
+    result
 }
 /// Safe wrapper for XCreatePixmapCursor (xlib).
 ///
@@ -896,5 +1029,11 @@ mod x11_abi_tests {
         assert_eq!(offset_of!(XSetWindowAttributes, colormap), 96);
         assert_eq!(offset_of!(XSetWindowAttributes, cursor), 104);
         assert_eq!(size_of::<XSizeHints>(), 80);
+        assert_eq!(offset_of!(XImageHeader, data), 16);
+        assert_eq!(offset_of!(XImageHeader, bytes_per_line), 44);
+        assert_eq!(offset_of!(XImageHeader, bits_per_pixel), 48);
+        assert_eq!(offset_of!(XImageHeader, red_mask), 56);
+        assert_eq!(offset_of!(XImageHeader, green_mask), 64);
+        assert_eq!(offset_of!(XImageHeader, blue_mask), 72);
     }
 }
