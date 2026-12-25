@@ -35,7 +35,6 @@ const fn g(v: u128) -> G {
 
 const CLSID_MMDEVICE_ENUMERATOR: G = g(0xbcde0395e52f467c8e3dc4579291692e);
 const IID_IMMDEVICE_ENUMERATOR: G = g(0xa95664d296144f35a746de8db63617e6);
-const IID_IPROPERTY_STORE: G = g(0x886d8eeb8cf244468d02cdba1dbdcf99);
 const IID_IAUDIO_CLIENT: G = g(0x1cb9ad4cdbfa4c32b178c2f568a703b2);
 const IID_IAUDIO_RENDER_CLIENT: G = g(0xf294acfc31464483a7bfaddca7c260e2);
 const PKEY_FRIENDLY_NAME: G = g(0xa45c254edf1c4efd802067d146a850e0);
@@ -50,8 +49,10 @@ const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
 
 /// The data flow an endpoint belongs to; render is the output direction.
 const DATA_FLOW_RENDER: u32 = 0;
-/// The role that names the default multimedia endpoint.
-const ROLE_MULTIMEDIA: u32 = 0;
+/// `ERole::eConsole` (default system playback endpoint).
+const ROLE_CONSOLE: u32 = 0;
+/// `ERole::eMultimedia` (default multimedia playback endpoint).
+const ROLE_MULTIMEDIA: u32 = 1;
 /// The state mask that selects endpoints the system reports as active.
 const DEVICE_STATE_ACTIVE: u32 = 1;
 /// The shared share mode, the one the system mixes for monitoring.
@@ -88,8 +89,9 @@ const FRIENDLY_NAME: PropertyKey = PropertyKey {
     pid: PKEY_FRIENDLY_NAME_PID,
 };
 
-/// The wave format header the audio client publishes for an endpoint.
-#[repr(C)]
+/// The wave format header the audio client publishes for an endpoint
+/// (Win32 `WAVEFORMATEX` under `pshpack1.h`: exact 18-byte packed ABI).
+#[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct WaveFormatEx {
     format_tag: u16,
@@ -101,8 +103,9 @@ struct WaveFormatEx {
     cb_size: u16,
 }
 
-/// Extended wave format block (`WAVEFORMATEXTENSIBLE`, 40 bytes).
-#[repr(C)]
+/// Extended wave format block (Win32 `WAVEFORMATEXTENSIBLE` under `pshpack1.h`:
+/// exact 40-byte packed ABI).
+#[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct WaveFormatExtensible {
     format: WaveFormatEx,
@@ -110,6 +113,12 @@ struct WaveFormatExtensible {
     channel_mask: u32,
     sub_format: G,
 }
+
+/// Aligned stack carrier for passing a packed `WaveFormatExtensible` into
+/// `IAudioClient::Initialize` without altering its 40-byte wire layout.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct AlignedWaveFormatExtensible(WaveFormatExtensible);
 
 /// The variant a property store value arrives in.
 #[repr(C)]
@@ -121,6 +130,32 @@ struct PropVariant {
     #[cfg(target_pointer_width = "64")]
     tail: u64,
 }
+
+// Compile-time Win32 WASAPI ABI layout verification: prevents heap buffer
+// overreads on 18-byte WAVEFORMATEX / 40-byte WAVEFORMATEXTENSIBLE buffers.
+const _: () = {
+    assert!(std::mem::size_of::<G>() == 16);
+    assert!(std::mem::size_of::<PropertyKey>() == 20);
+    assert!(std::mem::size_of::<WaveFormatEx>() == 18);
+    assert!(std::mem::align_of::<WaveFormatEx>() == 1);
+    assert!(std::mem::size_of::<WaveFormatExtensible>() == 40);
+    assert!(std::mem::align_of::<WaveFormatExtensible>() == 1);
+    assert!(std::mem::offset_of!(WaveFormatEx, format_tag) == 0);
+    assert!(std::mem::offset_of!(WaveFormatEx, channels) == 2);
+    assert!(std::mem::offset_of!(WaveFormatEx, samples_per_sec) == 4);
+    assert!(std::mem::offset_of!(WaveFormatEx, avg_bytes_per_sec) == 8);
+    assert!(std::mem::offset_of!(WaveFormatEx, block_align) == 12);
+    assert!(std::mem::offset_of!(WaveFormatEx, bits_per_sample) == 14);
+    assert!(std::mem::offset_of!(WaveFormatEx, cb_size) == 16);
+    assert!(std::mem::offset_of!(WaveFormatExtensible, format) == 0);
+    assert!(std::mem::offset_of!(WaveFormatExtensible, valid_bits_per_sample) == 18);
+    assert!(std::mem::offset_of!(WaveFormatExtensible, channel_mask) == 20);
+    assert!(std::mem::offset_of!(WaveFormatExtensible, sub_format) == 24);
+    #[cfg(target_pointer_width = "64")]
+    assert!(std::mem::size_of::<PropVariant>() == 24);
+    #[cfg(target_pointer_width = "32")]
+    assert!(std::mem::size_of::<PropVariant>() == 16);
+};
 
 struct Com(P);
 impl Default for Com {
@@ -262,12 +297,12 @@ unsafe fn wide_cotaskmem_to_string(pointer: *mut u16) -> String {
 /// Read the friendly name an endpoint's property store publishes.
 fn friendly_name(device: &Com) -> String {
     let mut store = Com::default();
-    // SAFETY: the device is a live IMMDevice; slot 4 is OpenPropertyStore.
+    // SAFETY: the device is a live IMMDevice; slot 4 is
+    // `IMMDevice::OpenPropertyStore(DWORD stgmAccess, IPropertyStore **ppProperties)`.
     let hr = vcall!(
         device,
         4,
         u32 => STGM_READ,
-        *const G => &IID_IPROPERTY_STORE,
         *mut P => &mut store.0
     );
     if hr < 0 || store.0.is_null() {
@@ -312,15 +347,26 @@ fn enumerate_with_apartment() -> Vec<Device> {
     let mut default_id = String::new();
     let mut default_device = Com::default();
     // SAFETY: the enumerator is live; slot 4 is GetDefaultAudioEndpoint.
-    if vcall!(
+    let default_ok = (vcall!(
         enumerator,
         4,
         u32 => DATA_FLOW_RENDER,
         u32 => ROLE_MULTIMEDIA,
         *mut P => &mut default_device.0
     ) >= 0
-        && !default_device.0.is_null()
-    {
+        && !default_device.0.is_null())
+        || {
+            default_device = Com::default();
+            vcall!(
+                enumerator,
+                4,
+                u32 => DATA_FLOW_RENDER,
+                u32 => ROLE_CONSOLE,
+                *mut P => &mut default_device.0
+            ) >= 0
+                && !default_device.0.is_null()
+        };
+    if default_ok {
         let mut id: *mut u16 = std::ptr::null_mut();
         // SAFETY: the device is live; slot 5 is GetId.
         if vcall!(default_device, 5, *mut *mut u16 => &mut id) >= 0 {
@@ -462,26 +508,43 @@ fn build_requested_pcm16_format(rate: u32, channels: u16) -> WaveFormatExtensibl
     }
 }
 
-/// Inspect a live `GetMixFormat` pointer (which may be a 40-byte
-/// `WAVEFORMATEXTENSIBLE`) and determine whether its sample encoding is IEEE
-/// floating point or integer PCM.
+/// Inspect a live `GetMixFormat` pointer (which may be an 18-byte
+/// `WAVEFORMATEX` or a 40-byte `WAVEFORMATEXTENSIBLE`) and determine whether
+/// its sample encoding is IEEE floating point or integer PCM.
+///
+/// Uses `read_unaligned` and copies packed fields into aligned locals so no
+/// unaligned reference or overread beyond the 18-byte / 40-byte Win32 ABI
+/// structs can ever occur.
 unsafe fn classify_mix_format(format_ptr: P) -> R<(WaveFormatEx, bool)> {
-    let format = std::ptr::read(format_ptr as *const WaveFormatEx);
-    match format.format_tag {
+    if format_ptr.is_null() {
+        return Err("The endpoint published no mix format".into());
+    }
+    let format = std::ptr::read_unaligned(format_ptr as *const WaveFormatEx);
+    let format_tag = format.format_tag;
+    let cb_size = format.cb_size;
+    let channels = format.channels;
+    let samples_per_sec = format.samples_per_sec;
+    let block_align = format.block_align;
+    let bits_per_sample = format.bits_per_sample;
+    if channels == 0 || samples_per_sec == 0 || block_align == 0 || bits_per_sample == 0 {
+        return Err("The endpoint published an invalid zero-geometry mix format".into());
+    }
+    match format_tag {
         WAVE_FORMAT_PCM => Ok((format, false)),
         WAVE_FORMAT_IEEE_FLOAT => Ok((format, true)),
         WAVE_FORMAT_EXTENSIBLE => {
-            if format.cb_size < 22 {
+            if cb_size < 22 {
                 return Err(format!(
-                    "The endpoint published a truncated extensible format (cb_size={})",
-                    format.cb_size
+                    "The endpoint published a truncated extensible format (cb_size={cb_size})"
                 ));
             }
-            let ext = std::ptr::read(format_ptr as *const WaveFormatExtensible);
-            if ext.sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
-                Ok((ext.format, true))
-            } else if ext.sub_format == KSDATAFORMAT_SUBTYPE_PCM {
-                Ok((ext.format, false))
+            let ext = std::ptr::read_unaligned(format_ptr as *const WaveFormatExtensible);
+            let sub_format = ext.sub_format;
+            let base_format = ext.format;
+            if sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                Ok((base_format, true))
+            } else if sub_format == KSDATAFORMAT_SUBTYPE_PCM {
+                Ok((base_format, false))
             } else {
                 Err("The endpoint published an unsupported extensible audio sub-format".into())
             }
@@ -497,7 +560,8 @@ unsafe fn classify_mix_format(format_ptr: P) -> R<(WaveFormatEx, bool)> {
 struct WasapiInner {
     render: Com,
     client: Com,
-    format: WaveFormatEx,
+    block_align: u16,
+    bits_per_sample: u16,
     is_float: bool,
     buffer_frames: u32,
     sample_rate: u32,
@@ -557,17 +621,31 @@ impl WasapiInner {
                 )
             };
             ck(hr, "The device enumerator")?;
+            if enumerator.0.is_null() {
+                return Err("The device enumerator returned null".into());
+            }
             let mut endpoint = Com::default();
             let wanted = device.trim();
             let selected = if wanted.is_empty() || wanted.eq_ignore_ascii_case("default") {
                 // SAFETY: the enumerator is live; slot 4 is GetDefaultAudioEndpoint.
-                vcall!(
+                let mut hr = vcall!(
                     enumerator,
                     4,
                     u32 => DATA_FLOW_RENDER,
                     u32 => ROLE_MULTIMEDIA,
                     *mut P => &mut endpoint.0
-                )
+                );
+                if hr < 0 || endpoint.0.is_null() {
+                    endpoint = Com::default();
+                    hr = vcall!(
+                        enumerator,
+                        4,
+                        u32 => DATA_FLOW_RENDER,
+                        u32 => ROLE_CONSOLE,
+                        *mut P => &mut endpoint.0
+                    );
+                }
+                hr
             } else {
                 let mut collection = Com::default();
                 // SAFETY: the enumerator is live; slot 3 is EnumAudioEndpoints.
@@ -579,6 +657,9 @@ impl WasapiInner {
                     *mut P => &mut collection.0
                 );
                 ck(hr, "Enumerating the render endpoints")?;
+                if collection.0.is_null() {
+                    return Err("Enumerating the render endpoints returned null".into());
+                }
                 let mut count: u32 = 0;
                 // SAFETY: the collection is live; slot 3 is GetCount.
                 ck(vcall!(collection, 3, *mut u32 => &mut count), "Counting the endpoints")?;
@@ -610,19 +691,23 @@ impl WasapiInner {
                 0
             };
             ck(selected, "Selecting the render endpoint")?;
+            if endpoint.0.is_null() {
+                return Err("Selecting the render endpoint returned null".into());
+            }
             endpoint
         };
 
         let buffer_hns = i64::from(latency_ms.max(1)) * 10_000;
-        let requested = build_requested_pcm16_format(rate, channels as u16);
+        let requested = AlignedWaveFormatExtensible(build_requested_pcm16_format(rate, channels as u16));
 
         // First attempt: initialize in shared mode at the caller's exact sample
         // rate and channel geometry using WASAPI's built-in AUTOCONVERTPCM + SRC.
         let mut client = activate_client(&endpoint)?;
         let auto_flags =
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        // SAFETY: `requested` is a valid, properly sized WaveFormatEx (cb_size=0)
-        // or WaveFormatExtensible (cb_size=22) kept live across Initialize.
+        // SAFETY: `requested.0` is a valid, 8-byte-aligned packed WaveFormatEx
+        // (cb_size=0, 18 bytes) or WaveFormatExtensible (cb_size=22, 40 bytes)
+        // kept live across Initialize.
         let auto_hr = vcall!(
             client,
             3,
@@ -630,12 +715,13 @@ impl WasapiInner {
             u32 => auto_flags,
             i64 => buffer_hns,
             i64 => 0,
-            P => &requested as *const WaveFormatExtensible as P,
+            P => &requested.0 as *const WaveFormatExtensible as P,
             P => nil()
         );
 
         let (format, is_float) = if auto_hr >= 0 {
-            (requested.format, false)
+            let requested_format = requested.0.format;
+            (requested_format, false)
         } else {
             // Fall back to the endpoint's native shared-mode mix format.
             // Re-activate a clean IAudioClient and keep the CoTaskMemAlloc'd
@@ -686,18 +772,28 @@ impl WasapiInner {
         // SAFETY: the client is live; slot 4 is GetBufferSize.
         let hr = vcall!(client, 4, *mut u32 => &mut buffer_frames);
         ck(hr, "Reading the buffer size")?;
+        if buffer_frames == 0 {
+            return Err("The audio client reported a zero-frame render buffer".into());
+        }
         // SAFETY: the client is live; slot 10 is Start.
         let hr = vcall!(client, 10);
         ck(hr, "Starting the audio client")?;
+        drop(endpoint);
+
+        let sample_rate = format.samples_per_sec;
+        let format_channels = format.channels;
+        let block_align = format.block_align;
+        let bits_per_sample = format.bits_per_sample;
 
         Ok(Self {
             render,
             client,
+            block_align: block_align.max(1),
+            bits_per_sample,
             is_float,
-            buffer_frames: buffer_frames.max(1),
-            sample_rate: format.samples_per_sec.max(1),
-            channels: u32::from(format.channels.max(1)),
-            format,
+            buffer_frames,
+            sample_rate: sample_rate.max(1),
+            channels: u32::from(format_channels.max(1)),
             frames_written: 0,
             underruns: 0,
             started: true,
@@ -716,7 +812,7 @@ impl WasapiInner {
                 samples.len()
             ));
         }
-        let frame_bytes = usize::from(self.format.block_align.max(1));
+        let frame_bytes = usize::from(self.block_align.max(1));
         let total_frames = samples.len() / channels;
         let mut written_frames = 0usize;
         let mut offset = 0usize;
@@ -747,6 +843,9 @@ impl WasapiInner {
             }
             stall_started = None;
             let take = available.min(total_frames - written_frames);
+            let byte_len = take
+                .checked_mul(frame_bytes)
+                .ok_or("Render buffer byte length overflowed")?;
             let mut data: P = nil();
             // SAFETY: the render client is live; slot 3 is GetBuffer.
             let hr = vcall!(self.render, 3, u32 => take as u32, *mut P => &mut data);
@@ -757,15 +856,14 @@ impl WasapiInner {
             // SAFETY: data points at `take` frames of `frame_bytes` bytes the
             // render client reserved; `write_frame_samples` zeroes and fills it.
             unsafe {
-                let destination =
-                    std::slice::from_raw_parts_mut(data as *mut u8, take * frame_bytes);
+                let destination = std::slice::from_raw_parts_mut(data as *mut u8, byte_len);
                 write_frame_samples(
                     destination,
                     &samples[offset..],
                     channels,
                     take,
                     self.is_float,
-                    self.format.bits_per_sample,
+                    self.bits_per_sample,
                 );
             }
             // SAFETY: the render client is live; slot 4 is ReleaseBuffer.
@@ -908,9 +1006,17 @@ impl PcmStream {
                 run_wasapi_worker(owned_device, rate, channels, latency_ms, init_tx, cmd_rx);
             })
             .map_err(|error| format!("Could not start the Windows audio output thread: {error}"))?;
-        let meta = init_rx
-            .recv()
-            .map_err(|_| "The Windows audio output thread terminated during open".to_string())??;
+        let meta = match init_rx.recv() {
+            Ok(Ok(meta)) => meta,
+            Ok(Err(error)) => {
+                let _ = worker.join();
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = worker.join();
+                return Err("The Windows audio output thread terminated during open".into());
+            }
+        };
         Ok(Self {
             tx: cmd_tx,
             worker: Some(worker),
@@ -1093,6 +1199,167 @@ fn write_frame_samples(
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn wasapi_wave_format_structs_match_exact_win32_abi() {
+        assert_eq!(size_of::<G>(), 16);
+        assert_eq!(size_of::<PropertyKey>(), 20);
+        assert_eq!(size_of::<WaveFormatEx>(), 18);
+        assert_eq!(align_of::<WaveFormatEx>(), 1);
+        assert_eq!(size_of::<WaveFormatExtensible>(), 40);
+        assert_eq!(align_of::<WaveFormatExtensible>(), 1);
+
+        assert_eq!(offset_of!(WaveFormatEx, format_tag), 0);
+        assert_eq!(offset_of!(WaveFormatEx, channels), 2);
+        assert_eq!(offset_of!(WaveFormatEx, samples_per_sec), 4);
+        assert_eq!(offset_of!(WaveFormatEx, avg_bytes_per_sec), 8);
+        assert_eq!(offset_of!(WaveFormatEx, block_align), 12);
+        assert_eq!(offset_of!(WaveFormatEx, bits_per_sample), 14);
+        assert_eq!(offset_of!(WaveFormatEx, cb_size), 16);
+
+        assert_eq!(offset_of!(WaveFormatExtensible, format), 0);
+        assert_eq!(offset_of!(WaveFormatExtensible, valid_bits_per_sample), 18);
+        assert_eq!(offset_of!(WaveFormatExtensible, channel_mask), 20);
+        assert_eq!(offset_of!(WaveFormatExtensible, sub_format), 24);
+
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<PropVariant>(), 24);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(size_of::<PropVariant>(), 16);
+
+        // Verify byte-exact Win32 wire layout for 6-channel WAVEFORMATEXTENSIBLE.
+        let ext = build_requested_pcm16_format(48_000, 6);
+        // SAFETY: WaveFormatExtensible is #[repr(C, packed)] with no padding bytes.
+        let bytes: [u8; 40] = unsafe { std::mem::transmute(ext) };
+        assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]), WAVE_FORMAT_EXTENSIBLE);
+        assert_eq!(u16::from_le_bytes([bytes[2], bytes[3]]), 6);
+        assert_eq!(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]), 48_000);
+        assert_eq!(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]), 48_000 * 12);
+        assert_eq!(u16::from_le_bytes([bytes[12], bytes[13]]), 12);
+        assert_eq!(u16::from_le_bytes([bytes[14], bytes[15]]), 16);
+        assert_eq!(u16::from_le_bytes([bytes[16], bytes[17]]), 22);
+        assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 16);
+        assert_eq!(u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]), 0x0000_003f);
+        let subtype: G = unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(24) as *const G) };
+        assert!(subtype == KSDATAFORMAT_SUBTYPE_PCM);
+    }
+
+    #[test]
+    fn classify_mix_format_reads_exact_18_and_40_byte_buffers_including_unaligned() {
+        // Null pointer refused cleanly.
+        assert!(unsafe { classify_mix_format(nil()) }.is_err());
+
+        // Exact 18-byte heap buffer for WAVE_FORMAT_PCM (no overread beyond 18 bytes).
+        let pcm_buf: Box<[u8; 18]> = Box::new({
+            let mut b = [0u8; 18];
+            b[0..2].copy_from_slice(&WAVE_FORMAT_PCM.to_le_bytes());
+            b[2..4].copy_from_slice(&2u16.to_le_bytes());
+            b[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+            b[8..12].copy_from_slice(&(48_000u32 * 4).to_le_bytes());
+            b[12..14].copy_from_slice(&4u16.to_le_bytes());
+            b[14..16].copy_from_slice(&16u16.to_le_bytes());
+            b[16..18].copy_from_slice(&0u16.to_le_bytes());
+            b
+        });
+        let (fmt, is_float) = unsafe { classify_mix_format(pcm_buf.as_ptr() as P) }.unwrap();
+        let sr = fmt.samples_per_sec;
+        let ch = fmt.channels;
+        assert!(!is_float);
+        assert_eq!(sr, 48_000);
+        assert_eq!(ch, 2);
+
+        // Exact 40-byte heap buffer for WAVE_FORMAT_EXTENSIBLE IEEE float (offset 24 subtype).
+        let mut ext_buf: Box<[u8; 40]> = Box::new([0u8; 40]);
+        ext_buf[0..2].copy_from_slice(&WAVE_FORMAT_EXTENSIBLE.to_le_bytes());
+        ext_buf[2..4].copy_from_slice(&2u16.to_le_bytes());
+        ext_buf[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+        ext_buf[8..12].copy_from_slice(&(48_000u32 * 8).to_le_bytes());
+        ext_buf[12..14].copy_from_slice(&8u16.to_le_bytes());
+        ext_buf[14..16].copy_from_slice(&32u16.to_le_bytes());
+        ext_buf[16..18].copy_from_slice(&22u16.to_le_bytes());
+        ext_buf[18..20].copy_from_slice(&32u16.to_le_bytes());
+        ext_buf[20..24].copy_from_slice(&0x0000_0003u32.to_le_bytes());
+        let float_guid_bytes: [u8; 16] = unsafe { std::mem::transmute(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) };
+        ext_buf[24..40].copy_from_slice(&float_guid_bytes);
+
+        let (ext_fmt, ext_float) = unsafe { classify_mix_format(ext_buf.as_ptr() as P) }.unwrap();
+        let ext_sr = ext_fmt.samples_per_sec;
+        let ext_bits = ext_fmt.bits_per_sample;
+        let ext_ba = ext_fmt.block_align;
+        assert!(ext_float);
+        assert_eq!(ext_sr, 48_000);
+        assert_eq!(ext_bits, 32);
+        assert_eq!(ext_ba, 8);
+
+        // Unaligned (+1 byte offset) 40-byte WAVE_FORMAT_EXTENSIBLE PCM buffer.
+        let mut unaligned = [0u8; 41];
+        let pcm_ext = build_requested_pcm16_format(44_100, 6);
+        let pcm_ext_bytes: [u8; 40] = unsafe { std::mem::transmute(pcm_ext) };
+        unaligned[1..41].copy_from_slice(&pcm_ext_bytes);
+        let (u_fmt, u_float) =
+            unsafe { classify_mix_format(unaligned.as_ptr().add(1) as P) }.unwrap();
+        let u_sr = u_fmt.samples_per_sec;
+        let u_ch = u_fmt.channels;
+        assert!(!u_float);
+        assert_eq!(u_sr, 44_100);
+        assert_eq!(u_ch, 6);
+
+        // Truncated extensible cb_size < 22 must be refused before reading past byte 18.
+        let mut trunc = *pcm_buf;
+        trunc[0..2].copy_from_slice(&WAVE_FORMAT_EXTENSIBLE.to_le_bytes());
+        trunc[16..18].copy_from_slice(&10u16.to_le_bytes());
+        let Err(err) = (unsafe { classify_mix_format(trunc.as_ptr() as P) }) else {
+            panic!("truncated extensible format must be refused");
+        };
+        assert!(err.contains("truncated extensible format"), "{err}");
+
+        // Zero-channel / zero-rate mix format must be refused.
+        let mut zero_ch = *pcm_buf;
+        zero_ch[2..4].copy_from_slice(&0u16.to_le_bytes());
+        assert!(unsafe { classify_mix_format(zero_ch.as_ptr() as P) }.is_err());
+    }
+
+    #[test]
+    fn write_frame_samples_converts_pcm_and_float_formats_accurately() {
+        let src = [16384i16, -16384i16];
+        // 32-bit float stereo
+        let mut f32_dst = [0xAAu8; 8];
+        write_frame_samples(&mut f32_dst, &src, 2, 1, true, 32);
+        let l = f32::from_le_bytes([f32_dst[0], f32_dst[1], f32_dst[2], f32_dst[3]]);
+        let r = f32::from_le_bytes([f32_dst[4], f32_dst[5], f32_dst[6], f32_dst[7]]);
+        assert!((l - 0.5).abs() < 1e-6 && (r + 0.5).abs() < 1e-6);
+
+        // 24-bit packed PCM stereo (MSB aligned, LSB zero)
+        let mut p24_dst = [0xAAu8; 6];
+        write_frame_samples(&mut p24_dst, &src, 2, 1, false, 24);
+        assert_eq!(p24_dst[0], 0);
+        assert_eq!(i16::from_le_bytes([p24_dst[1], p24_dst[2]]), 16384);
+        assert_eq!(p24_dst[3], 0);
+        assert_eq!(i16::from_le_bytes([p24_dst[4], p24_dst[5]]), -16384);
+
+        // 32-bit PCM stereo (MSB aligned in 32-bit container)
+        let mut p32_dst = [0xAAu8; 8];
+        write_frame_samples(&mut p32_dst, &src, 2, 1, false, 32);
+        assert_eq!(i32::from_le_bytes([p32_dst[0], p32_dst[1], p32_dst[2], p32_dst[3]]), 16384i32 << 16);
+        assert_eq!(i32::from_le_bytes([p32_dst[4], p32_dst[5], p32_dst[6], p32_dst[7]]), (-16384i32) << 16);
+    }
+
+    #[test]
+    fn enumerate_windows_render_endpoints_safely() {
+        // Exercises COM MTA initialization, IMMDeviceEnumerator, IMMDevice::GetId,
+        // and IMMDevice::OpenPropertyStore(STGM_READ, &mut store) + PropVariantClear.
+        let devices = enumerate();
+        for dev in &devices {
+            assert!(!dev.id.is_empty());
+            assert!(!dev.name.is_empty());
         }
     }
 }

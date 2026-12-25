@@ -510,6 +510,7 @@ pub fn push_live_monitor_pcm(sample_rate: u32, channels: u32, samples: &[i16]) -
         return false;
     };
     handle.enqueue_nonblocking(RingChunk {
+        seq: 0,
         sample_rate,
         channels,
         samples: samples.to_vec(),
@@ -696,7 +697,15 @@ pub fn write_wave_pcm16(path: &Path, wave: &WavePcm16, overwrite: bool) -> R<()>
     let stride = 2u16;
     // The data chunk counts bytes, and every sample is two of them; declaring
     // the sample count instead would leave the reader half a file short.
-    let body_len = (wave.samples.len() * 2) as u32;
+    let body_bytes = wave
+        .samples
+        .len()
+        .checked_mul(2)
+        .ok_or("Wave data length overflowed")?;
+    let body_len = u32::try_from(body_bytes)
+        .ok()
+        .filter(|len| len.checked_add(36).is_some())
+        .ok_or("Wave output exceeds the 4 GiB RIFF size limit")?;
     let byte_rate = wave.sample_rate.saturating_mul(u32::from(channels)) * u32::from(stride);
     let block_align = channels * stride;
     let mut out = Vec::with_capacity(44 + body_len as usize);
@@ -1201,6 +1210,7 @@ pub fn render_monitor(
 // ---------------------------------------------------------------------------
 
 struct RingChunk {
+    seq: u64,
     sample_rate: u32,
     channels: u32,
     samples: Vec<i16>,
@@ -1290,7 +1300,7 @@ impl LivePumpHandle {
 
     /// Push a chunk into the bounded ring buffer without blocking. Drops the
     /// oldest chunk when full so real-time capture never stalls.
-    fn enqueue_nonblocking(&self, chunk: RingChunk) -> bool {
+    fn enqueue_nonblocking(&self, mut chunk: RingChunk) -> bool {
         let frames = chunk.samples.len() / chunk.channels.max(1) as usize;
         if frames == 0 {
             return false;
@@ -1299,10 +1309,13 @@ impl LivePumpHandle {
         if queue.stop {
             return false;
         }
+        let mut dropped_any = false;
         while queue.queued_frames + frames > queue.max_frames {
             if let Some(oldest) = queue.chunks.pop_front() {
                 let dropped = oldest.samples.len() / oldest.channels.max(1) as usize;
                 queue.queued_frames = queue.queued_frames.saturating_sub(dropped);
+                queue.processed_seq = queue.processed_seq.max(oldest.seq);
+                dropped_any = true;
                 self.stats
                     .live_frames_dropped
                     .fetch_add(dropped as u64, Ordering::Relaxed);
@@ -1310,8 +1323,12 @@ impl LivePumpHandle {
                 break;
             }
         }
+        if dropped_any {
+            self.flushed.notify_all();
+        }
         queue.queued_frames += frames;
         queue.enqueued_seq += 1;
+        chunk.seq = queue.enqueued_seq;
         queue.chunks.push_back(chunk);
         self.stats
             .live_chunks_received
@@ -1322,7 +1339,7 @@ impl LivePumpHandle {
 
     /// Enqueue a chunk and wait briefly for the pump thread to submit it to
     /// the device (used by direct `MonitorEngine::write_monitor` calls).
-    fn write_and_wait(&self, chunk: RingChunk) -> R<u64> {
+    fn write_and_wait(&self, mut chunk: RingChunk) -> R<u64> {
         let frames = chunk.samples.len() / chunk.channels.max(1) as usize;
         if frames == 0 {
             return Ok(0);
@@ -1335,6 +1352,7 @@ impl LivePumpHandle {
             queue.queued_frames += frames;
             queue.enqueued_seq += 1;
             let seq = queue.enqueued_seq;
+            chunk.seq = seq;
             queue.chunks.push_back(chunk);
             self.wake.notify_one();
             seq
@@ -1425,12 +1443,13 @@ fn run_monitor_pump(
             let chunk = queue.chunks.pop_front().map(|chunk| {
                 let frames = chunk.samples.len() / chunk.channels.max(1) as usize;
                 queue.queued_frames = queue.queued_frames.saturating_sub(frames);
-                (chunk, queue.enqueued_seq)
+                let seq = chunk.seq;
+                (chunk, seq)
             });
             (chunk, queue.keepalive_enabled)
         };
 
-        let write_result = if let Some((chunk, _)) = maybe_chunk {
+        let write_result = if let Some((chunk, chunk_seq)) = maybe_chunk {
             let (volume_db, muted) = {
                 let params = handle.params.lock().unwrap_or_else(|e| e.into_inner());
                 (params.volume_db, params.muted)
@@ -1461,7 +1480,7 @@ fn run_monitor_pump(
             *handle.stats.state.lock().unwrap_or_else(|e| e.into_inner()) = stream.state();
             {
                 let mut queue = handle.ring.lock().unwrap_or_else(|e| e.into_inner());
-                queue.processed_seq = queue.processed_seq.saturating_add(1);
+                queue.processed_seq = queue.processed_seq.max(chunk_seq);
                 if let Err(ref err) = res {
                     queue.last_error = Some(err.clone());
                 } else {
@@ -1700,6 +1719,7 @@ impl MonitorEngine {
             return Ok(0);
         }
         pump.write_and_wait(RingChunk {
+            seq: 0,
             sample_rate: pump.sample_rate,
             channels: pump.channels,
             samples: samples.to_vec(),

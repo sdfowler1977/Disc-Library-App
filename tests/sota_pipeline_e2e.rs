@@ -128,6 +128,10 @@ mod media_pipeline {
     pub mod source;
     #[path = "../../src/media_pipeline/types.rs"]
     pub mod types;
+    #[path = "../../src/media_pipeline/vorbis.rs"]
+    pub mod vorbis;
+    #[path = "../../src/media_pipeline/vp8.rs"]
+    pub mod vp8;
     #[cfg(test)]
     #[path = "../../src/media_pipeline/tests.rs"]
     mod tests;
@@ -3591,7 +3595,24 @@ mod stream;
 #[cfg(windows)]
 #[path = "../src/audio_mastering.rs"]
 mod audio_mastering;
+#[cfg(windows)]
+#[path = "../src/audio_monitor.rs"]
+mod audio_monitor;
+#[cfg(windows)]
+mod streaming_backend {
+    pub(crate) fn publish_live_recorder_vcam_frame(
+        _frame_index: u64,
+        _width: u32,
+        _height: u32,
+        _fps: u32,
+        _pts_ms: u64,
+        _bgra: &[u8],
+    ) {
+    }
+}
 
+#[path = "../src/output_audit.rs"]
+mod output_audit;
 #[path = "../src/hevc_av1.rs"]
 mod hevc_av1;
 #[path = "../src/crash_safe_mp4.rs"]
@@ -3682,6 +3703,14 @@ mod engine_cli {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         std::fs::write(&path, registry.to_json_string()).map_err(|e| e.to_string())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn sync_audio_monitor_routing_from_settings() {}
+
+    #[cfg(windows)]
+    pub(crate) fn auto_start_audio_monitor_from_settings() -> Result<(), String> {
+        Ok(())
     }
 }
 

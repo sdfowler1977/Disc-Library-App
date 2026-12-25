@@ -390,20 +390,23 @@ fn video_colour(file: &mut File, moov: &Box) -> R<Option<(Colour, Option<(u32, u
         };
         let mut colour = Colour::default();
         let mut aspect = None;
-        for inner in boxes(file, first.start, first.end)? {
-            match &inner.code {
-                b"colr" => colour = read_colour(&payload(file, &inner)?),
-                b"pasp" => {
-                    let body = payload(file, &inner)?;
-                    if body.len() >= 8 {
-                        let h = u32::from_be_bytes(body[0..4].try_into().unwrap_or([0; 4]));
-                        let v = u32::from_be_bytes(body[4..8].try_into().unwrap_or([0; 4]));
-                        if h > 0 && v > 0 {
-                            aspect = Some((h, v));
+        let child_start = first.start.saturating_add(78);
+        if child_start < first.end {
+            for inner in boxes(file, child_start, first.end)? {
+                match &inner.code {
+                    b"colr" => colour = read_colour(&payload(file, &inner)?),
+                    b"pasp" => {
+                        let body = payload(file, &inner)?;
+                        if body.len() >= 8 {
+                            let h = u32::from_be_bytes(body[0..4].try_into().unwrap_or([0; 4]));
+                            let v = u32::from_be_bytes(body[4..8].try_into().unwrap_or([0; 4]));
+                            if h > 0 && v > 0 {
+                                aspect = Some((h, v));
+                            }
                         }
                     }
+                    _ => (),
                 }
-                _ => (),
             }
         }
         return Ok(Some((colour, aspect)));
