@@ -70,6 +70,7 @@ extern "system" {
     fn DefWindowProcW(w: H, m: u32, a: usize, b: H) -> H;
     fn ShowWindow(w: H, n: i32) -> i32;
     fn GetClientRect(w: H, r: *mut Rect) -> i32;
+    fn GetWindowRect(w: H, r: *mut Rect) -> i32;
     fn PeekMessageW(m: *mut Msg, w: H, x: u32, y: u32, f: u32) -> i32;
     fn TranslateMessage(m: *const Msg) -> i32;
     fn DispatchMessageW(m: *const Msg) -> H;
@@ -190,11 +191,19 @@ pub fn dvd_window_proc() -> WindowProc {
 }
 
 /// Per-HWND state tracked for native Win32 projector windows.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct ProjectorWinEvents {
     pub close_requested: bool,
     pub needs_repaint: bool,
+    pub moved: Option<(i32, i32)>,
     pub resized: Option<(u32, u32)>,
+}
+
+/// Unpack signed 16-bit `(x, y)` coordinates from a Win32 `WM_MOVE` `lParam`.
+pub fn unpack_signed_lparam_coords(lparam: H) -> (i32, i32) {
+    let x = ((lparam as usize) & 0xFFFF) as u16 as i16 as i32;
+    let y = (((lparam as usize) >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
 }
 
 #[derive(Clone, Copy)]
@@ -255,7 +264,7 @@ pub fn take_projector_events(hwnd: H) -> ProjectorWinEvents {
 
 /// The window procedure of a projector window: honors per-window cursor
 /// hiding over the client area, avoids background flicker, and records
-/// close, Escape, resize, and paint events for the projector event loop.
+/// close, Escape, move, resize, and paint events for the projector event loop.
 unsafe extern "system" fn projector_proc(w: H, m: u32, a: usize, b: H) -> H {
     match m {
         // WM_SETCURSOR: hide the pointer only over the client area (HTCLIENT == 1)
@@ -275,6 +284,19 @@ unsafe extern "system" fn projector_proc(w: H, m: u32, a: usize, b: H) -> H {
         }
         // WM_ERASEBKGND: the window paints every pixel itself.
         0x0014 => 1,
+        // WM_MOVE: record outer window origin matching CreateWindowExW / SetWindowPos,
+        // falling back to signed client coordinates from lParam if GetWindowRect fails.
+        0x0003 => {
+            let coords = get_window_rect(w)
+                .map(|r| (r.l, r.t))
+                .unwrap_or_else(|| unpack_signed_lparam_coords(b));
+            if let Ok(mut list) = projector_windows().lock() {
+                if let Some(entry) = list.iter_mut().find(|e| e.hwnd == w) {
+                    entry.events.moved = Some(coords);
+                }
+            }
+            0
+        }
         // WM_PAINT: validate the dirty region and signal the presenter to re-blit.
         0x000F => {
             ValidateRect(w, std::ptr::null());
@@ -366,6 +388,13 @@ pub fn get_client_rect(w: H) -> Rect {
         GetClientRect(w, &mut r);
     }
     r
+}
+/// Read the outer screen bounding rectangle of a window.
+pub fn get_window_rect(w: H) -> Option<Rect> {
+    let mut r = Rect::default();
+    // SAFETY: r is a valid writable Rect pointer; Win32 returns 0 on failure without writing out of bounds.
+    let ok = unsafe { GetWindowRect(w, &mut r) };
+    (ok != 0).then_some(r)
 }
 pub fn post_key_message(hwnd: H, key: usize) -> bool {
     // SAFETY: WM_KEYDOWN (0x100) takes only scalar wParam/lParam values and no pointers.
@@ -822,5 +851,35 @@ pub fn set_window_size(w: H, cw: i32, ch: i32, style: u32) {
             r.b - r.t,
             swp_nomove | swp_nozorder | swp_noactivate,
         );
+    }
+}
+
+#[cfg(test)]
+mod win_projector_tests {
+    use super::*;
+
+    #[test]
+    fn unpack_signed_lparam_coords_preserves_negative_multimonitor_positions() {
+        let pack = |x: i16, y: i16| -> H {
+            (((y as u16 as usize) << 16) | (x as u16 as usize)) as H
+        };
+        assert_eq!(unpack_signed_lparam_coords(pack(0, 0)), (0, 0));
+        assert_eq!(unpack_signed_lparam_coords(pack(1440, 900)), (1440, 900));
+        assert_eq!(unpack_signed_lparam_coords(pack(-1920, -120)), (-1920, -120));
+        assert_eq!(unpack_signed_lparam_coords(pack(-1, 250)), (-1, 250));
+    }
+
+    #[test]
+    fn projector_proc_records_wm_move_for_registered_window() {
+        let fake_hwnd: H = 0x1234_5678;
+        register_projector_window(fake_hwnd, false);
+        let lparam: H = ((((-120i16) as u16 as usize) << 16) | ((-1920i16) as u16 as usize)) as H;
+        // SAFETY: fake_hwnd is unregistered with Win32 so GetWindowRect returns 0 and projector_proc
+        // falls back cleanly to unpacking signed lParam coordinates without dereferencing any pointer.
+        let handled = unsafe { projector_proc(fake_hwnd, 0x0003, 0, lparam) };
+        assert_eq!(handled, 0);
+        let ev = take_projector_events(fake_hwnd);
+        assert_eq!(ev.moved, Some((-1920, -120)));
+        unregister_projector_window(fake_hwnd);
     }
 }

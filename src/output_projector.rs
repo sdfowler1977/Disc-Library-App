@@ -20,6 +20,7 @@ use crate::screen_capture::studio::scene::SceneSet;
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Component, Path};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1503,8 +1504,9 @@ fn draw_safe_guides(pixels: &mut [u8], canvas_width: u32, canvas_height: u32) {
 // ---------------------------------------------------------------------------
 
 /// A 5x7 bitmap font for the on-screen badge. Each glyph carries seven row
-/// bytes; bit 0 is the leftmost pixel of the row. The table covers every
-/// printable ASCII code point from space to tilde.
+/// bytes; bit 4 (`0x10`) is the leftmost pixel of the row and bit 0 (`0x01`)
+/// is the rightmost pixel. The table covers every printable ASCII code point
+/// from space to tilde.
 const FONT: [[u8; 7]; 95] = [
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // space
     [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04], // !
@@ -1521,7 +1523,7 @@ const FONT: [[u8; 7]; 95] = [
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08], // ,
     [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00], // -
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04], // .
-    [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01], // /
+    [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10], // /
     [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E], // 0
     [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E], // 1
     [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F], // 2
@@ -1548,7 +1550,7 @@ const FONT: [[u8; 7]; 95] = [
     [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E], // G
     [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11], // H
     [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E], // I
-    [0x10, 0x10, 0x10, 0x10, 0x11, 0x11, 0x0E], // J
+    [0x01, 0x01, 0x01, 0x01, 0x11, 0x11, 0x0E], // J
     [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11], // K
     [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F], // L
     [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11], // M
@@ -1566,7 +1568,7 @@ const FONT: [[u8; 7]; 95] = [
     [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04], // Y
     [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F], // Z
     [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E], // [
-    [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10], // backslash
+    [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01], // backslash
     [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E], // ]
     [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00], // ^
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F], // _
@@ -1626,7 +1628,7 @@ fn draw_text(
         let glyph = glyph_for(character);
         for row in 0..7u32 {
             for column in 0..5u32 {
-                if glyph[row as usize] & (1u8 << column) == 0 {
+                if glyph[row as usize] & (1u8 << (4 - column)) == 0 {
                     continue;
                 }
                 for dy in 0..scale {
@@ -2485,6 +2487,19 @@ struct OpenWindow {
 static OPEN_WINDOWS: Mutex<Vec<OpenWindow>> = Mutex::new(Vec::new());
 /// Serialises concurrent `output_projector.json` state mutations across RPC, CLI, and callbacks.
 static STATE_LOCK: Mutex<()> = Mutex::new(());
+/// Set when this process has restored, opened, or mutated projector sessions.
+/// Unrelated CLI commands and read-only queries never set this flag so their
+/// process exit never rewrites `output_projector.json`.
+static SESSION_MUTATED_OR_RESTORED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process has owned, restored, or mutated projector sessions.
+pub fn has_session_activity() -> bool {
+    SESSION_MUTATED_OR_RESTORED.load(Ordering::Acquire)
+        || OPEN_WINDOWS
+            .lock()
+            .map(|windows| !windows.is_empty())
+            .unwrap_or(false)
+}
 
 /// Compose a live frame onto a `(width, height)` projector surface with the
 /// session's aspect lock, safe guides, and badge applied consistently.
@@ -2716,6 +2731,7 @@ fn open_native_window(session: &ProjectorSession) -> Value {
             window,
         });
     }
+    SESSION_MUTATED_OR_RESTORED.store(true, Ordering::Release);
     ensure_live_refresh_started();
     json!({
         "native": true,
@@ -2799,6 +2815,53 @@ fn pending_layout_count(state: &ProjectorState) -> usize {
         .count()
 }
 
+fn apply_live_geometries_and_save_layouts(live_geometries: &[(String, i64, i64, i64, i64)]) {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !state_path().exists() {
+        return;
+    }
+    let Ok(mut state) = load_state() else {
+        return;
+    };
+    let mut changed = false;
+    // Persist live moved/resized window geometries back onto `state.projectors`
+    // for `save_on_exit` sessions before deriving `saved_layouts` so subsequent
+    // saves after windows close remain idempotent and never revert to open-time
+    // geometry, while leaving non-saved session geometry untouched.
+    for (id, x, y, w, h) in live_geometries {
+        if let Some(session) = state
+            .projectors
+            .iter_mut()
+            .find(|s| s.id == *id && s.save_on_exit)
+        {
+            if session.x != *x
+                || session.y != *y
+                || session.width != *w
+                || session.height != *h
+            {
+                session.x = *x;
+                session.y = *y;
+                session.width = *w;
+                session.height = *h;
+                changed = true;
+            }
+        }
+    }
+    let layouts: Vec<ProjectorSession> = state
+        .projectors
+        .iter()
+        .filter(|session| session.save_on_exit)
+        .cloned()
+        .collect();
+    if state.saved_layouts != layouts {
+        state.saved_layouts = layouts;
+        changed = true;
+    }
+    if changed {
+        let _ = save_state(&state);
+    }
+}
+
 /// Saves the layout of every projector that asked for it when this
 /// process ends, pruning any previously saved layout whose projector was
 /// closed before exit.
@@ -2830,31 +2893,7 @@ pub fn save_layouts_on_exit() {
                 .collect()
         })
         .unwrap_or_default();
-    let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !state_path().exists() {
-        return;
-    }
-    let Ok(mut state) = load_state() else {
-        return;
-    };
-    let mut layouts: Vec<ProjectorSession> = state
-        .projectors
-        .iter()
-        .filter(|session| session.save_on_exit)
-        .cloned()
-        .collect();
-    for (id, x, y, w, h) in live_geometries {
-        if let Some(session) = layouts.iter_mut().find(|s| s.id == id) {
-            session.x = x;
-            session.y = y;
-            session.width = w;
-            session.height = h;
-        }
-    }
-    if state.saved_layouts != layouts {
-        state.saved_layouts = layouts;
-        let _ = save_state(&state);
-    }
+    apply_live_geometries_and_save_layouts(&live_geometries);
 }
 
 /// Opens the projectors whose layout was saved when the last process ended
@@ -2897,6 +2936,9 @@ pub fn restore_saved_layouts() {
             }
             saved
         };
+        if !layouts_to_open.is_empty() {
+            SESSION_MUTATED_OR_RESTORED.store(true, Ordering::Release);
+        }
         for layout in &layouts_to_open {
             let _ = open_native_window(layout);
         }
@@ -3050,6 +3092,7 @@ fn action_open(fields: &Map<String, Value>) -> R<Value> {
         // projector had when it was last on the screen.
         state.projectors.push(session.clone());
         save_state(&state)?;
+        SESSION_MUTATED_OR_RESTORED.store(true, Ordering::Release);
         (session, state.projectors.len(), pending_layout_count(&state))
     };
     let window = open_native_window(&session);
@@ -3408,6 +3451,7 @@ fn action_close(fields: &Map<String, Value>) -> R<Value> {
             .saved_layouts
             .retain(|layout| layout.id != projector_id);
         save_state(&state)?;
+        SESSION_MUTATED_OR_RESTORED.store(true, Ordering::Release);
         (closed, state.projectors.len(), pending_layout_count(&state))
     };
     let window_closed = close_native_window(projector_id);
@@ -3432,6 +3476,7 @@ fn action_close_all() -> R<Value> {
         state.projectors.clear();
         state.saved_layouts.clear();
         save_state(&state)?;
+        SESSION_MUTATED_OR_RESTORED.store(true, Ordering::Release);
         (closed, pending_layout_count(&state))
     };
     let windows_closed = close_all_native_windows();
@@ -4059,5 +4104,166 @@ mod projector_regression_tests {
         bad[10..14].copy_from_slice(&40u32.to_le_bytes());
         let err = decode_bmp_bytes(&bad, Path::new("bad.bmp")).unwrap_err();
         assert!(err.contains("pixel offset"), "expected offset error, got {err}");
+    }
+
+    #[test]
+    fn badge_glyphs_render_left_to_right_without_horizontal_mirroring() {
+        let sample = "LFPJ/\\2()";
+        let width = (sample.len() as u32) * 6 + 4;
+        let height = 10u32;
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        draw_text(&mut pixels, width, sample, 0, 0, 1, [255, 255, 255, 255]);
+        let lit = |glyph_idx: u32, col: u32, row: u32| -> bool {
+            let x = glyph_idx * 6 + col;
+            let off = ((row * width + x) * 4) as usize;
+            pixels[off] == 255
+        };
+        let glyph_rows = |glyph_idx: u32| -> Vec<String> {
+            (0..7u32)
+                .map(|row| {
+                    (0..5u32)
+                        .map(|col| if lit(glyph_idx, col, row) { '#' } else { '.' })
+                        .collect::<String>()
+                })
+                .collect()
+        };
+        assert_eq!(
+            glyph_rows(0),
+            vec!["#....", "#....", "#....", "#....", "#....", "#....", "#####"],
+            "'L' must have its stem on the left (col 0)"
+        );
+        assert_eq!(
+            glyph_rows(1),
+            vec!["#####", "#....", "#....", "####.", "#....", "#....", "#...."],
+            "'F' must have its stem on the left and middle bar leaving col 4 dark"
+        );
+        assert_eq!(
+            glyph_rows(2),
+            vec!["####.", "#...#", "#...#", "####.", "#....", "#....", "#...."],
+            "'P' must open on the right"
+        );
+        assert_eq!(
+            glyph_rows(3),
+            vec!["....#", "....#", "....#", "....#", "#...#", "#...#", ".###."],
+            "'J' must have its vertical stem on the right (col 4)"
+        );
+        assert_eq!(
+            glyph_rows(4),
+            vec!["....#", "...#.", "...#.", "..#..", ".#...", ".#...", "#...."],
+            "'/' must slant top-right to bottom-left"
+        );
+        assert_eq!(
+            glyph_rows(5),
+            vec!["#....", ".#...", ".#...", "..#..", "...#.", "...#.", "....#"],
+            "'\\' must slant top-left to bottom-right"
+        );
+        assert_eq!(
+            glyph_rows(6),
+            vec![".###.", "#...#", "....#", "..##.", ".#...", "#....", "#####"],
+            "'2' must render unmirrored"
+        );
+        assert_eq!(
+            glyph_rows(7),
+            vec!["...#.", "..#..", ".#...", ".#...", ".#...", "..#..", "...#."],
+            "'(' must curve left"
+        );
+        assert_eq!(
+            glyph_rows(8),
+            vec![".#...", "..#..", "...#.", "...#.", "...#.", "..#..", ".#..."],
+            "')' must curve right"
+        );
+
+        // Verify draw_badge at scale 2 renders 'L' and 'F' unmirrored at expected offsets.
+        let (bw, bh) = (128u32, 64u32);
+        let mut badge_px = vec![0u8; (bw * bh * 4) as usize];
+        draw_badge(&mut badge_px, bw, bh, "LF");
+        let badge_lit = |glyph_idx: u32, col: u32, row: u32| -> bool {
+            let x = 14 + (glyph_idx * 6 + col) * 2;
+            let y = 14 + row * 2;
+            let off = ((y * bw + x) * 4) as usize;
+            badge_px[off] == 255
+        };
+        assert!(badge_lit(0, 0, 0) && !badge_lit(0, 4, 0), "badge 'L' top-left stem");
+        assert!(badge_lit(1, 0, 3) && !badge_lit(1, 4, 3), "badge 'F' mid bar left-aligned");
+    }
+
+    #[test]
+    fn save_layouts_on_exit_preserves_live_resized_geometry_across_close_and_second_save() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("projector-double-save-exit");
+        let session = ProjectorSession {
+            id: "projector-0".to_owned(),
+            mode: "windowed".to_owned(),
+            source: "program".to_owned(),
+            badge: String::new(),
+            safe_guides: false,
+            monitor: None,
+            style: None,
+            x: 10,
+            y: 20,
+            width: 320,
+            height: 180,
+            always_on_top: true,
+            hide_cursor: false,
+            save_on_exit: true,
+            resizable: true,
+            aspect_locked: true,
+            monitor_live: false,
+            opened_ms: 1,
+            frames: 0,
+            last_frame: None,
+        };
+        let transient = ProjectorSession {
+            id: "projector-1".to_owned(),
+            width: 9000,
+            height: 8000,
+            save_on_exit: false,
+            ..session.clone()
+        };
+        {
+            let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let state = ProjectorState {
+                next_id: 2,
+                projectors: vec![session, transient],
+                saved_layouts: Vec::new(),
+            };
+            save_state(&state).expect("write initial state");
+        }
+
+        // First exit save captures the user-moved & resized live geometry for
+        // save_on_exit sessions while leaving non-saved sessions untouched.
+        apply_live_geometries_and_save_layouts(&[
+            ("projector-0".to_owned(), 240, 150, 960, 540),
+            ("projector-1".to_owned(), 0, 0, 1920, 1080),
+        ]);
+        // Closing native windows drains OPEN_WINDOWS before a potential second exit save.
+        close_all_native_windows_on_exit();
+        // A second save_layouts_on_exit() with empty OPEN_WINDOWS must never revert geometry.
+        save_layouts_on_exit();
+
+        let state = {
+            let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            load_state().expect("reload state")
+        };
+        assert_eq!(state.saved_layouts.len(), 1);
+        let saved = &state.saved_layouts[0];
+        assert_eq!(
+            (saved.x, saved.y, saved.width, saved.height),
+            (240, 150, 960, 540),
+            "saved_layouts must keep moved/resized geometry after window close and second save"
+        );
+        assert_eq!(state.projectors.len(), 2);
+        let proj = &state.projectors[0];
+        assert_eq!(
+            (proj.x, proj.y, proj.width, proj.height),
+            (240, 150, 960, 540),
+            "projectors must keep moved/resized geometry after first save"
+        );
+        let non_saved = &state.projectors[1];
+        assert_eq!(
+            (non_saved.width, non_saved.height),
+            (9000, 8000),
+            "non-saved session canvas dimensions must not be overwritten on exit"
+        );
     }
 }

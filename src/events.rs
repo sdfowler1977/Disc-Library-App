@@ -438,7 +438,9 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             16
         }));
     }
-    crate::output_projector::save_layouts_on_exit();
-    crate::output_projector::close_all_native_windows_on_exit();
+    if crate::output_projector::has_session_activity() {
+        crate::output_projector::save_layouts_on_exit();
+        crate::output_projector::close_all_native_windows_on_exit();
+    }
     Ok(())
 }

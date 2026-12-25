@@ -2829,6 +2829,192 @@ fn png_and_bmp_input_roundtrip_and_all_filters_preserve_exact_pixels() {
 }
 
 #[test]
+fn badge_text_renders_unmirrored_in_exported_bmp() {
+    let data = scratch_dir("badge-orientation");
+    let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+    let (x, y) = window_origin(&targets);
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": x,
+            "y": y,
+            "width": 128,
+            "height": 64,
+            "badge": ""
+        }),
+    );
+    let black_ppm = write_ppm(&data, "black.ppm", 128, 64, [0, 0, 0]);
+    let out_bmp = data.join("badge_lf.bmp");
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": black_ppm.to_string_lossy(),
+            "output": out_bmp.to_string_lossy(),
+            "badge": "LF/"
+        }),
+    );
+    let bmp = Bmp::parse(&fs::read(&out_bmp).expect("read rendered badge BMP"));
+    let glyph_rows = |glyph_idx: u32| -> Vec<String> {
+        (0..7u32)
+            .map(|row| {
+                (0..5u32)
+                    .map(|col| {
+                        let px = bmp.pixel(14 + (glyph_idx * 6 + col) * 2, 14 + row * 2);
+                        if px == [255, 255, 255] { '#' } else { '.' }
+                    })
+                    .collect::<String>()
+            })
+            .collect()
+    };
+    assert_eq!(
+        glyph_rows(0),
+        vec!["#....", "#....", "#....", "#....", "#....", "#....", "#####"],
+        "BMP badge 'L' must not be horizontally mirrored"
+    );
+    assert_eq!(
+        glyph_rows(1),
+        vec!["#####", "#....", "#....", "####.", "#....", "#....", "#...."],
+        "BMP badge 'F' must not be horizontally mirrored"
+    );
+    assert_eq!(
+        glyph_rows(2),
+        vec!["....#", "...#.", "...#.", "..#..", ".#...", ".#...", "#...."],
+        "BMP badge '/' must slant top-right to bottom-left"
+    );
+}
+
+#[test]
+fn configure_ignores_prior_user_overrides_and_env_overrides() {
+    let data = scratch_dir("configure-isolation");
+
+    // 1. Empty configure fails before any UserOverride exists.
+    let err = run_cli_failure(&data, "--output-projector", json!({"action": "configure"}));
+    assert!(
+        err.contains("configure requires at least one output_projector setting"),
+        "expected empty configure refusal, got: {err}"
+    );
+
+    // 2. Persist one UserOverride (`default_mode = "windowed"`).
+    let first = run_cli(
+        &data,
+        "--output-projector",
+        json!({"action": "configure", "default_mode": "windowed"}),
+    );
+    assert_eq!(first["saved"], json!(["output_projector.default_mode"]));
+
+    // 3. Empty configure MUST STILL FAIL after a prior UserOverride exists.
+    let err_after = run_cli_failure(&data, "--output-projector", json!({"action": "configure"}));
+    assert!(
+        err_after.contains("configure requires at least one output_projector setting"),
+        "empty configure must still fail after prior UserOverride, got: {err_after}"
+    );
+
+    // 4. Configuring a single setting while an ephemeral env override is present must
+    //    save and report ONLY the requested key and must NOT persist the env override.
+    let out = Command::new(BIN)
+        .args([
+            "--output-projector",
+            &json!({"action": "configure", "always_on_top": false}).to_string(),
+        ])
+        .env("DISC_LIBRARY_DATA", &data)
+        .env("DISC_LIBRARY_OUTPUT_PROJECTOR_HIDE_CURSOR", "true")
+        .output()
+        .expect("run configure with env override");
+    assert!(
+        out.status.success(),
+        "single-field configure failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let second: Value = serde_json::from_slice(&out.stdout).expect("configure JSON");
+    assert_eq!(
+        second["saved"],
+        json!(["output_projector.always_on_top"]),
+        "configure must report only the requested field: {second}"
+    );
+    assert_eq!(second["settings"], json!({"always_on_top": false}));
+
+    // 5. Without the env var, hide_cursor remains false (never leaked into studio.json),
+    //    while prior default_mode="windowed" and always_on_top=false remain persisted and
+    //    continue seeding `open`.
+    let status = run_cli(&data, "--output-projector", json!({"action": "status"}));
+    assert_eq!(status["settings"]["default_mode"]["value"], json!("windowed"));
+    assert_eq!(status["settings"]["always_on_top"]["value"], json!(false));
+    assert_eq!(status["settings"]["hide_cursor"]["value"], json!(false));
+    assert_eq!(
+        status["settings"]["hide_cursor"]["origin"],
+        json!("BuiltInDefault")
+    );
+
+    let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+    let (x, y) = window_origin(&targets);
+    let opened = run_cli(
+        &data,
+        "--output-projector",
+        json!({"action": "open", "source": "program", "x": x, "y": y, "width": 64, "height": 64}),
+    );
+    assert_eq!(opened["projector"]["mode"], json!("windowed"));
+    assert_eq!(opened["projector"]["always_on_top"], json!(false));
+}
+
+#[test]
+fn unrelated_cli_subcommands_never_mutate_output_projector_state() {
+    let data = scratch_dir("unrelated-cli-nonmutation");
+    let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+    let (x, y) = window_origin(&targets);
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": x,
+            "y": y,
+            "width": 64,
+            "height": 64,
+            "save_on_exit": true
+        }),
+    );
+
+    // Simulate persisted saved_layouts with empty active projectors and custom resized geometry.
+    let state_path = data.join("output_projector.json");
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    doc["projectors"] = json!([]);
+    doc["saved_layouts"][0]["x"] = json!(333);
+    doc["saved_layouts"][0]["y"] = json!(222);
+    doc["saved_layouts"][0]["width"] = json!(800);
+    doc["saved_layouts"][0]["height"] = json!(450);
+    let expected_bytes = serde_json::to_string_pretty(&doc).unwrap();
+    fs::write(&state_path, &expected_bytes).unwrap();
+
+    // Run unrelated CLI commands and read-only output_projector queries.
+    let mem = run_cli(&data, "--memory-budget", json!({"action": "status"}));
+    assert!(
+        mem["mode"].is_string() && mem["system_ceiling"].is_u64(),
+        "unexpected memory_budget status: {mem}"
+    );
+    let help = run_cli_args(&data, &["--help"]);
+    assert!(help.status.success());
+    let st = run_cli(&data, "--output-projector", json!({"action": "status"}));
+    assert_eq!(st["saved_layout_count"], json!(1));
+    let _t = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+
+    // output_projector.json must remain byte-for-byte untouched.
+    let after_bytes = fs::read_to_string(&state_path).unwrap();
+    assert_eq!(
+        after_bytes, expected_bytes,
+        "unrelated CLI subcommands or read-only queries must never mutate output_projector.json"
+    );
+}
+
+#[test]
 fn operations_widget_preserves_output_projector_and_scene_collections_with_valid_digest() {
     use sha2::{Digest, Sha256};
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2836,14 +3022,15 @@ fn operations_widget_preserves_output_projector_and_scene_collections_with_valid
     let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     let controls = doc["controls"].as_object().unwrap();
     assert!(
-        controls.len() >= 47,
-        "expected >= 47 merged controls (including output_projector and scene_collections), got {}",
+        controls.len() >= 48,
+        "expected >= 48 merged controls (including output_projector, scene_collections, and whep_studio), got {}",
         controls.len()
     );
     for key in [
         "output_projector",
         "scene_collections",
         "recording_pause",
+        "whep_studio",
         "layout_scaling",
         "vhs_calibration",
         "vhs_restore",

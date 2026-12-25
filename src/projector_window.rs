@@ -215,6 +215,35 @@ pub(crate) fn win32_window_styles(spec: &ProjectorWindowSpec) -> (u32, u32, bool
     }
 }
 
+/// Apply drained Win32 `WM_MOVE` and `WM_SIZE` events to tracked `(x, y)` window
+/// coordinates, returning `(moved_changed, pending_resize)`.
+#[cfg(any(windows, test))]
+pub(crate) fn apply_win32_move_resize(
+    x: &mut i32,
+    y: &mut i32,
+    width: i32,
+    height: i32,
+    moved: Option<(i32, i32)>,
+    resized: Option<(u32, u32)>,
+) -> (bool, Option<(i32, i32)>) {
+    let mut moved_changed = false;
+    if let Some((nx, ny)) = moved {
+        if nx != *x || ny != *y {
+            *x = nx;
+            *y = ny;
+            moved_changed = true;
+        }
+    }
+    let pending_resize = resized.and_then(|(nw, nh)| {
+        if nw > 0 && nh > 0 && (nw as i32 != width || nh as i32 != height) {
+            Some((nw as i32, nh as i32))
+        } else {
+            None
+        }
+    });
+    (moved_changed, pending_resize)
+}
+
 enum WindowCmd {
     Present(ProjectorPicture, mpsc::SyncSender<R<()>>),
     Close(mpsc::SyncSender<R<()>>),
@@ -831,8 +860,8 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::{
-        win32_window_styles, ProjectorPicture, ProjectorWindowSpec, WindowEvents, WindowStyle,
-        WindowTraits,
+        apply_win32_move_resize, win32_window_styles, ProjectorPicture, ProjectorWindowSpec,
+        WindowEvents, WindowStyle, WindowTraits,
     };
     use crate::disc::R;
     use disc_os_ffi::platform_win as win;
@@ -1035,17 +1064,30 @@ mod platform {
                 close_requested: ev.close_requested,
                 geometry: None,
             };
-            if let Some((nw, nh)) = ev.resized {
-                if nw as i32 != self.width || nh as i32 != self.height {
-                    if self.resize_surface(nw as i32, nh as i32).is_ok() {
-                        out.geometry = Some((self.x, self.y, nw, nh));
-                        if let Some(picture) = self.last_picture.clone() {
-                            let _ = self.present(&picture);
-                        }
+            let (moved_changed, pending_resize) = apply_win32_move_resize(
+                &mut self.x,
+                &mut self.y,
+                self.width,
+                self.height,
+                ev.moved,
+                ev.resized,
+            );
+            if let Some((nw, nh)) = pending_resize {
+                if self.resize_surface(nw, nh).is_ok() {
+                    out.geometry = Some((self.x, self.y, self.width as u32, self.height as u32));
+                    if let Some(picture) = self.last_picture.clone() {
+                        let _ = self.present(&picture);
                     }
+                } else if moved_changed && self.width > 0 && self.height > 0 {
+                    out.geometry = Some((self.x, self.y, self.width as u32, self.height as u32));
                 }
-            } else if ev.needs_repaint && !ev.close_requested {
-                win::blit_to_window(self.hwnd, self.dc, self.width, self.height);
+            } else {
+                if moved_changed && self.width > 0 && self.height > 0 {
+                    out.geometry = Some((self.x, self.y, self.width as u32, self.height as u32));
+                }
+                if ev.needs_repaint && !ev.close_requested {
+                    win::blit_to_window(self.hwnd, self.dc, self.width, self.height);
+                }
             }
             out
         }
@@ -1110,5 +1152,43 @@ mod window_unit_tests {
         assert_ne!(e_ex & 0x0000_0008, 0);
         assert_ne!(e_ex & 0x0004_0000, 0);
         assert!(e_act);
+    }
+
+    #[test]
+    fn win32_move_and_resize_events_propagate_moved_coordinates() {
+        let (mut x, mut y) = (100, 120);
+        // Move-only updates (x, y) and flags moved_changed with no surface resize.
+        let (moved, resize) =
+            apply_win32_move_resize(&mut x, &mut y, 640, 360, Some((320, 180)), None);
+        assert!(moved);
+        assert_eq!(resize, None);
+        assert_eq!((x, y), (320, 180));
+
+        // Negative multi-monitor move propagates accurately.
+        let (moved, resize) =
+            apply_win32_move_resize(&mut x, &mut y, 640, 360, Some((-1920, -120)), None);
+        assert!(moved);
+        assert_eq!(resize, None);
+        assert_eq!((x, y), (-1920, -120));
+
+        // Identical coordinates emit no spurious geometry change.
+        let (moved, resize) =
+            apply_win32_move_resize(&mut x, &mut y, 640, 360, Some((-1920, -120)), Some((640, 360)));
+        assert!(!moved);
+        assert_eq!(resize, None);
+
+        // Simultaneous move + resize updates (x, y) and requests surface resize.
+        let (moved, resize) =
+            apply_win32_move_resize(&mut x, &mut y, 640, 360, Some((50, 75)), Some((1280, 720)));
+        assert!(moved);
+        assert_eq!(resize, Some((1280, 720)));
+        assert_eq!((x, y), (50, 75));
+
+        // Resize-only preserves moved (x, y).
+        let (moved, resize) =
+            apply_win32_move_resize(&mut x, &mut y, 1280, 720, None, Some((800, 600)));
+        assert!(!moved);
+        assert_eq!(resize, Some((800, 600)));
+        assert_eq!((x, y), (50, 75));
     }
 }

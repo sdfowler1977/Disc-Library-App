@@ -159,8 +159,10 @@ fn main() {
         }
         // The projectors that asked for their layout to be saved keep it
         // when the server stops.
-        output_projector::save_layouts_on_exit();
-        output_projector::close_all_native_windows_on_exit();
+        if output_projector::has_session_activity() {
+            output_projector::save_layouts_on_exit();
+            output_projector::close_all_native_windows_on_exit();
+        }
         return;
     }
     if a.get(1).is_some_and(|s| s == "--providers") {
@@ -370,10 +372,7 @@ fn main() {
             std::process::exit(1);
         }
     } else if a.len() == 3 && a[1] == "--skip-disc" {
-        let result = ui::run(Some(&a[2]), None, "");
-        output_projector::save_layouts_on_exit();
-        output_projector::close_all_native_windows_on_exit();
-        if let Err(e) = result {
+        if let Err(e) = ui::run(Some(&a[2]), None, "") {
             eprintln!("{e}");
             std::process::exit(1);
         }
@@ -417,10 +416,13 @@ fn main() {
         }
     } else if a.len() > 1 {
         let result = command::cli(&a);
-        // The projectors that asked for their layout to be saved keep it
-        // when this process ends.
-        output_projector::save_layouts_on_exit();
-        output_projector::close_all_native_windows_on_exit();
+        // Only persist/close projector layouts if this CLI process actually
+        // opened, restored, or mutated projector sessions; unrelated commands
+        // and read-only queries never touch output_projector.json.
+        if output_projector::has_session_activity() {
+            output_projector::save_layouts_on_exit();
+            output_projector::close_all_native_windows_on_exit();
+        }
         match result {
             Ok(s) => println!("{s}"),
             Err(e) => {
@@ -429,10 +431,7 @@ fn main() {
             }
         }
     } else {
-        let result = ui::run(None, None, "");
-        output_projector::save_layouts_on_exit();
-        output_projector::close_all_native_windows_on_exit();
-        if let Err(e) = result {
+        if let Err(e) = ui::run(None, None, "") {
             eprintln!("{e}");
             std::process::exit(1);
         }

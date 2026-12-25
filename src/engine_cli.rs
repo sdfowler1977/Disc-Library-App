@@ -4989,6 +4989,15 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         String::new()
     };
+    let output_projector_action = if name == "output_projector" {
+        explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status")
+            .to_owned()
+    } else {
+        String::new()
+    };
     let scene_collections_action = if name == "scene_collections" {
         Some(
             explicit
@@ -5051,6 +5060,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     fields.insert(k, v);
                 }
             }
+        } else if name == "output_projector" && output_projector_action == "configure" {
+            // `configure` writes only the settings explicitly supplied in this request;
+            // prior persisted defaults must never masquerade as newly configured fields.
         } else {
             fields.extend(saved_map);
         }
@@ -5061,7 +5073,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "time_remap" => Some("time_remap."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
-        "output_projector" => Some("output_projector."),
+        "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "scene_collections" => Some("scene_collections."),
         _ => None,
     } {
