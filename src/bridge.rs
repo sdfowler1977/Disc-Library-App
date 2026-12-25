@@ -5141,6 +5141,10 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "disc_mastering" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] =
+                    crate::disc_mastering::mcp_input_properties();
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5289,6 +5293,7 @@ impl App for Desktop {
                     | "restore_presets"
                     | "recording_pause"
                     | "scene_collections"
+                    | "disc_mastering"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {

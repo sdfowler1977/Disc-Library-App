@@ -172,6 +172,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "layout_scaling"
                 | "recording_pause"
                 | "scene_collections"
+                | "disc_mastering"
         ) {
             continue;
         }
@@ -372,6 +373,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 | "restore_presets"
                 | "recording_pause"
                 | "scene_collections"
+                | "disc_mastering"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
@@ -606,6 +608,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "restore_presets"
                             | "recording_pause"
                             | "scene_collections"
+                            | "disc_mastering"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,

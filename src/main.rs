@@ -37,12 +37,12 @@ mod dazzle_queue_widgets;
 mod drive_health;
 #[allow(dead_code)] mod legacy_intake;
 mod drive_watcher;
-#[allow(dead_code)] mod overrides;
+pub use disc_library::overrides;
 mod css;
 #[allow(dead_code)] mod aacs;
 mod dvd_reader;
 #[allow(dead_code)] mod dvd_subtitles;
-#[allow(dead_code)] mod pgs_subtitles;
+pub use disc_library::pgs_subtitles;
 mod library;
 mod library_catalog;
 #[allow(dead_code)] mod mp4_mux;
@@ -119,7 +119,7 @@ mod queue;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, settings_registry, transport_srt};
 use disc_library::{dazzle_scaling_widgets, memory_budget};
 use disc_library::{streaming_outputs, dazzle_hdr_replay_widgets, dazzle_monitor_picker, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, render_queue, scene_collections};
+use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, disc_mastering, render_queue, scene_collections};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]
