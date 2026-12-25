@@ -60,6 +60,8 @@ pub mod media_pipeline {
     pub mod mp4;
     #[path = "../../src/media_pipeline/mpeg2.rs"]
     pub mod mpeg2;
+    #[path = "../../src/media_pipeline/picture_clock.rs"]
+    pub mod picture_clock;
     #[path = "../../src/media_pipeline/profile.rs"]
     pub mod profile;
     #[path = "../../src/media_pipeline/ps.rs"]
@@ -70,6 +72,10 @@ pub mod media_pipeline {
     pub mod transport;
     #[path = "../../src/media_pipeline/types.rs"]
     pub mod types;
+    #[path = "../../src/media_pipeline/vorbis.rs"]
+    pub mod vorbis;
+    #[path = "../../src/media_pipeline/vp8.rs"]
+    pub mod vp8;
 
     /// A scratch directory for a test, emptied before the test uses it.
     ///
@@ -88,14 +94,17 @@ pub mod media_pipeline {
     }
 }
 
+#[path = "../src/output_audit.rs"]
+pub mod output_audit;
+
+pub use disc_library::live_chapter_markers;
+pub use disc_library::recording_pause;
 #[path = "../src/hevc_av1.rs"]
 pub mod hevc_av1;
 #[path = "../src/crash_safe_mp4.rs"]
 pub mod crash_safe_mp4;
 #[path = "../src/container_recording.rs"]
 pub mod container_recording;
-#[path = "../src/recording_pause.rs"]
-pub mod recording_pause;
 
 use container_recording::{ContainerEncodeOptions, ContainerMediaSink, RecordingContainer};
 use recording_pause::{
@@ -350,7 +359,7 @@ fn assert_magic(path: &Path, container: RecordingContainer) {
         | RecordingContainer::QuickTime => {
             assert_eq!(&bytes[4..8], b"ftyp", "{} is an ISO BMFF file", path.display());
         }
-        RecordingContainer::Matroska => {
+        RecordingContainer::Matroska | RecordingContainer::WebM => {
             assert_eq!(&bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3], "{} is EBML", path.display());
         }
         RecordingContainer::MpegTs => {
@@ -1428,9 +1437,26 @@ fn operations_ui_formatter_and_widget_control() {
         .join("design/widgets/widget.disc-library.operations.dzv3");
     let widget: Value = serde_json::from_str(&fs::read_to_string(&widget_path).unwrap()).unwrap();
     let controls = widget["controls"].as_object().unwrap();
-    assert_eq!(controls.len(), 46, "the 45 controls before this lane plus studio_compositor");
+    assert_eq!(
+        controls.len(),
+        55,
+        "all 54 controls master shipped plus studio_compositor"
+    );
     assert!(controls.contains_key("library_catalog"));
-    for kept in ["layout_scaling", "vhs_calibration", "vhs_restore", "legacy_intake", "restore_presets"] {
+    for kept in [
+        "layout_scaling",
+        "vhs_calibration",
+        "vhs_restore",
+        "legacy_intake",
+        "restore_presets",
+        "captions",
+        "streaming_outputs",
+        "scene_collections",
+        "disc_mastering",
+        "live_chapter_markers",
+        "whep_studio",
+        "studio_compositor",
+    ] {
         assert!(controls.contains_key(kept), "master control {kept} must survive the merge");
     }
     let control = &controls["recording_pause"];
