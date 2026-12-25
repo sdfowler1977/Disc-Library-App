@@ -33,6 +33,8 @@ pub mod mpeg2;
 pub mod source;
 #[path = "../src/media_pipeline/containers.rs"]
 pub mod containers;
+#[path = "../src/media_pipeline/picture_clock.rs"]
+pub mod picture_clock;
 #[path = "../src/media_pipeline/ps.rs"]
 pub mod ps;
 #[path = "../src/media_pipeline/legacy.rs"]
@@ -1905,4 +1907,108 @@ fn he_aac_and_he_aac_ps_rejected_cleanly_while_aac_lc_controls_decode() {
         db_440 > db_noise + 35.0 && db_9k > db_noise + 35.0,
         "AAC-LC multi-tone control must retain both 440 Hz ({db_440:.1} dB) and 9 kHz ({db_9k:.1} dB) well above floor ({db_noise:.1} dB)"
     );
+}
+
+/// Write a depth-aware PCM WAV whose channels each carry a distinct sine, so
+/// a misrouted or swapped channel shows up as the wrong frequency content.
+fn write_alac_tone_wav(path: &Path, rate: u32, channels: usize, frames: usize, depth: u16) {
+    let full_scale = if depth == 16 { 32_767.0f64 } else { 8_388_607.0 };
+    let samples: Vec<i32> = (0..frames)
+        .flat_map(|i| {
+            let t = i as f64 / f64::from(rate);
+            (0..channels).map(move |c| {
+                let freq = 331.0 + 211.0 * f64::from(c as u32);
+                ((2.0 * std::f64::consts::PI * freq * t).sin() * 0.6 * full_scale).round() as i32
+            })
+        })
+        .collect();
+    let sample_bytes = usize::from(depth / 8);
+    let block_align = (sample_bytes * channels) as u16;
+    let data_bytes = (samples.len() * sample_bytes) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&(channels as u16).to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * u32::from(block_align)).to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&depth.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in &samples {
+        let bytes = s.to_le_bytes();
+        out.extend_from_slice(&bytes[..sample_bytes]);
+    }
+    fs::write(path, out).unwrap();
+}
+
+#[test]
+fn alac_decode_matches_the_ffmpeg_oracle_across_layouts_and_depths() {
+    let rate = 48_000u32;
+    // Twelve thousand frames are two full 4096-sample ALAC frames plus a
+    // short trailing frame, exercising both the cookie frame length and the
+    // per-packet sample count paths.
+    let frames = 12_000usize;
+    for (channels, depth) in [
+        (1, 16),
+        (2, 16),
+        (6, 16),
+        (8, 16),
+        (1, 24),
+        (2, 24),
+        (6, 24),
+        (8, 24),
+    ] {
+        let tag = format!("alac-{channels}ch-{depth}bit");
+        let work = WorkDir::new(&tag);
+        let wav = work.path("tone.wav");
+        write_alac_tone_wav(&wav, rate, channels, frames, depth);
+        let m4a = work.path("tone.m4a");
+        // An eight-channel WAV carries no mask, so ffmpeg guesses plain 7.1,
+        // but the ALAC encoder only accepts 7.1(wide) at eight channels and
+        // would silently drop one; pin the layout for that case.
+        let mut encode = vec!["-i", wav.to_str().unwrap()];
+        if channels == 8 {
+            encode.extend_from_slice(&["-channel_layout", "7.1(wide)"]);
+        }
+        encode.extend_from_slice(&["-c:a", "alac", m4a.to_str().unwrap()]);
+        run_ffmpeg(&encode);
+        let oracle = ffmpeg_decode_f32_pcm(&m4a, channels, rate);
+
+        let tracks = mp4::read_tracks(&m4a).expect("read_tracks");
+        let track = tracks.iter().find(|t| t.is_audio()).expect("audio track");
+        assert_eq!(track.codec, "alac", "unexpected codec {}", track.codec);
+        assert!(
+            !track.alac_cookie.is_empty(),
+            "ALAC track lost its magic cookie for {tag}"
+        );
+        let mut file = fs::File::open(&m4a).unwrap();
+        let mut packets = Vec::with_capacity(track.sizes.len());
+        for idx in 0..track.sizes.len() {
+            packets.push(mp4::read_sample(&mut file, track, idx).expect("read_sample"));
+        }
+        let pcm =
+            disc_library::audio_codecs::alac::decode_alac_packets(&track.alac_cookie, &packets)
+                .unwrap_or_else(|e| panic!("lane ALAC decode failed for {tag}: {e}"));
+        assert_eq!(pcm.sample_rate, rate, "sample rate mismatch for {tag}");
+        assert_eq!(pcm.channels, channels, "channel count mismatch for {tag}");
+        assert_eq!(
+            pcm.samples.len(),
+            oracle.len(),
+            "lane and ffmpeg disagree on decoded length for {tag}"
+        );
+        let max_diff = pcm
+            .samples
+            .iter()
+            .zip(oracle.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            max_diff, 0.0,
+            "lane ALAC decode diverges from the ffmpeg oracle for {tag} (max |diff| = {max_diff:e})"
+        );
+    }
 }

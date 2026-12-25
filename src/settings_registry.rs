@@ -533,8 +533,20 @@ pub enum Rule {
     Port,
     /// A fraction of the picture, from nothing to all of it.
     Fraction,
-    /// A sound level, never above full scale.
+    /// A sound level between the EBU R128 absolute silence gate (-70 dB) and full scale (0 dB).
     SoundLevel,
+    /// A monitor cue volume level between silence (-96 dB) and hot cue headroom (+24 dB).
+    MonitorVolumeDb,
+    /// An audio monitoring buffer latency between 1 and 4000 milliseconds.
+    MonitorBufferMs,
+    /// A compressed audio stream bitrate across supported lossy codecs (16..=2304 kbps).
+    AudioBitrate,
+    /// A peak-limiter attack window in milliseconds ((0.0, 1000.0]).
+    LimiterAttackMs,
+    /// A peak-limiter release window in milliseconds ((0.0, 5000.0]).
+    LimiterReleaseMs,
+    /// A peak-limiter look-ahead window in milliseconds ([0.0, 250.0]).
+    LimiterLookaheadMs,
     /// One of a fixed set of names.
     Choice(&'static [&'static str]),
     /// A current picture compute route, including an exact discovered device.
@@ -625,8 +637,53 @@ impl Rule {
                 _ => Ok(()),
             },
             Rule::SoundLevel => match value {
-                SettingValue::Float(v) if !v.is_finite() || *v > 0.0 => {
+                SettingValue::Float(v) if !v.is_finite() => {
+                    Err("the level must be a finite number".to_owned())
+                }
+                SettingValue::Float(v) if *v > 0.0 => {
                     Err("the level must not be above full scale".to_owned())
+                }
+                SettingValue::Float(v) if *v < -70.0 => {
+                    Err("the level must not be below -70.0 dB".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::MonitorVolumeDb => match value {
+                SettingValue::Float(v) if !v.is_finite() => {
+                    Err("the monitor volume must be a finite number".to_owned())
+                }
+                SettingValue::Float(v) if *v < -96.0 || *v > 24.0 => {
+                    Err("the monitor volume must sit between -96.0 and 24.0 dB".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::MonitorBufferMs => match value {
+                SettingValue::Int(v) if !(1..=4000).contains(v) => {
+                    Err("the monitor buffer latency must sit between 1 and 4000 milliseconds".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::AudioBitrate => match value {
+                SettingValue::Int(v) if !(16..=2304).contains(v) => {
+                    Err("bitrate_kbps must be between 16 and 2304 kbps".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::LimiterAttackMs => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 || *v > 1000.0 => {
+                    Err("limiter attack_ms must be greater than 0 and at most 1000 ms".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::LimiterReleaseMs => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 || *v > 5000.0 => {
+                    Err("limiter release_ms must be greater than 0 and at most 5000 ms".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::LimiterLookaheadMs => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 250.0 => {
+                    Err("limiter lookahead_ms must be between 0 and 250 ms".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -940,6 +997,13 @@ fn descriptor(
     }
 }
 
+/// All audio and container format choices accepted for `audio.format` and
+/// `audio.stem_format`.
+const AUDIO_FORMAT_CHOICES: &[&str] = &[
+    "auto", "wav", "wave", "flac", "alac", "m4a", "m4b", "mp3", "mp2", "aac", "ac3", "aif",
+    "aiff", "aifc", "ogg", "oga", "opus", "mp4", "m4v", "mkv", "mka", "mov",
+];
+
 /// The bound a rule implies.
 fn bound_for(rule: &Rule) -> UpperBound {
     match rule {
@@ -966,6 +1030,22 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::PixelExtent { max, .. } => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i64::from(*max)),
             quantity: "the supported physical window and display coordinate extent",
+        },
+        Rule::AudioBitrate => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(2304),
+            quantity: "8-channel compressed audio stream bitrate",
+        },
+        Rule::LimiterAttackMs => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(1000.0),
+            quantity: "one-second peak limiter attack window",
+        },
+        Rule::LimiterReleaseMs => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(5000.0),
+            quantity: "five-second peak limiter release window",
+        },
+        Rule::LimiterLookaheadMs => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(250.0),
+            quantity: "quarter-second peak limiter look-ahead buffer",
         },
         _ => UpperBound::Unbounded,
     }
@@ -1499,7 +1579,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Int,
             Unit::KilobitsPerSecond,
             SettingValue::Int(192),
-            Rule::Positive,
+            Rule::AudioBitrate,
             BOTH_MODES,
             2,
         ),
@@ -1529,7 +1609,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Float,
             Unit::Milliseconds,
             SettingValue::Float(1.0),
-            Rule::Positive,
+            Rule::LimiterAttackMs,
             BOTH_MODES,
             2,
         ),
@@ -1539,7 +1619,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Float,
             Unit::Milliseconds,
             SettingValue::Float(60.0),
-            Rule::Positive,
+            Rule::LimiterReleaseMs,
             BOTH_MODES,
             2,
         ),
@@ -1549,7 +1629,27 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Float,
             Unit::Milliseconds,
             SettingValue::Float(5.0),
-            Rule::Positive,
+            Rule::LimiterLookaheadMs,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "audio.format",
+            "Output format (auto follows output extension)",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(AUDIO_FORMAT_CHOICES),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "audio.stem_format",
+            "Stem format",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(AUDIO_FORMAT_CHOICES),
             BOTH_MODES,
             2,
         ),
@@ -1666,7 +1766,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Recurrent occlusion anti-smear margin",
             ValueType::Float,
             Unit::Fraction,
-            SettingValue::Float(0.22),
+            SettingValue::Float(0.08),
             Rule::Fraction,
             PROFESSIONAL_ONLY,
             2,
@@ -1716,7 +1816,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Temporal AI motion anchor threshold",
             ValueType::Float,
             Unit::Level,
-            SettingValue::Float(7.5),
+            SettingValue::Float(5.5),
             Rule::Positive,
             PROFESSIONAL_ONLY,
             2,
@@ -1746,7 +1846,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Temporal anti-flicker strength",
             ValueType::Float,
             Unit::Fraction,
-            SettingValue::Float(0.45),
+            SettingValue::Float(0.25),
             Rule::Fraction,
             PROFESSIONAL_ONLY,
             2,
@@ -2059,6 +2159,52 @@ impl Default for SettingsRegistry {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Canonical scene collection / profile export formats advertised across
+/// settings, CLI, UI, and RPC.
+pub const SCENE_COLLECTION_EXPORT_FORMATS: [&str; 2] = ["studio_json", "interchange_json"];
+
+/// Bounded legacy input aliases for `scene_collections.export_format` and
+/// export requests so existing `studio.json` files and scripts continue to
+/// load without ever advertising or writing the obsolete identifiers.
+const LEGACY_SCENE_COLLECTION_EXPORT_FORMAT_ALIASES: [(&str, &str); 2] = [
+    ("native", "studio_json"),
+    ("obs_json", "interchange_json"),
+];
+
+/// Map a canonical scene-collection export format or bounded legacy alias onto
+/// its canonical neutral identifier (`"studio_json"` or `"interchange_json"`).
+pub fn normalize_scene_collection_export_format(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if let Some(&canonical) = SCENE_COLLECTION_EXPORT_FORMATS
+        .iter()
+        .find(|&&item| item == trimmed)
+    {
+        return Some(canonical);
+    }
+    LEGACY_SCENE_COLLECTION_EXPORT_FORMAT_ALIASES
+        .iter()
+        .find_map(|&(legacy, canonical)| (legacy == trimmed).then_some(canonical))
+}
+
+fn canonicalize_setting_value(key: &str, value: SettingValue) -> SettingValue {
+    if key == MODE_KEY {
+        return match value.as_text().and_then(Mode::parse) {
+            Some(mode) => SettingValue::Text(mode.key().to_owned()),
+            None => value,
+        };
+    }
+    if key == "scene_collections.export_format" {
+        return match value
+            .as_text()
+            .and_then(normalize_scene_collection_export_format)
+        {
+            Some(canonical) => SettingValue::Text(canonical.to_owned()),
+            None => value,
+        };
+    }
+    value
 }
 
 impl SettingsRegistry {
@@ -2415,17 +2561,10 @@ impl SettingsRegistry {
             }
             _ => {}
         }
+        // Canonicalize renamed choices before validation so legacy saved or
+        // scripted names stay readable while never surviving a round trip.
+        let value = canonicalize_setting_value(descriptor.key, value);
         self.check_value(descriptor, &value)?;
-        // The mode is stored in the name the registry uses now, so the name
-        // the earlier builds saved never survives a round trip.
-        let value = if descriptor.key == MODE_KEY {
-            match value.as_text().and_then(Mode::parse) {
-                Some(mode) => SettingValue::Text(mode.key().to_owned()),
-                None => value,
-            }
-        } else {
-            value
-        };
         if !descriptor.visible_modes.contains(&self.mode()) {
             let owner = descriptor
                 .visible_modes
@@ -2555,8 +2694,9 @@ impl SettingsRegistry {
                 .ok_or_else(|| RegistryError::UnknownKey {
                     key: key.clone(),
                 })?;
-            self.check_value(descriptor, value)?;
-            profile.insert(key.clone(), value.clone());
+            let value = canonicalize_setting_value(descriptor.key, value.clone());
+            self.check_value(descriptor, &value)?;
+            profile.insert(key.clone(), value);
         }
         self.profile = profile;
         Ok(())
@@ -2589,6 +2729,7 @@ impl SettingsRegistry {
                 key: descriptor.key.to_owned(),
             });
         }
+        let value = canonicalize_setting_value(descriptor.key, value);
         self.check_value(descriptor, &value)?;
         self.proposals.insert(key.to_owned(), value);
         Ok(())
@@ -2814,7 +2955,10 @@ impl SettingsRegistry {
                     .ok_or_else(|| RegistryError::UnknownKey {
                         key: key.to_owned(),
                     })?;
-                let parsed = SettingValue::from_json(value, descriptor.kind)?;
+                let parsed = canonicalize_setting_value(
+                    descriptor.key,
+                    SettingValue::from_json(value, descriptor.kind)?,
+                );
                 registry.check_value(descriptor, &parsed)?;
                 registry.write_layer(key, parsed, origin);
             }
@@ -2856,7 +3000,10 @@ impl SettingsRegistry {
                     .ok_or_else(|| RegistryError::UnknownKey {
                         key: key.to_owned(),
                     })?;
-                let parsed = SettingValue::from_json(value, descriptor.kind)?;
+                let parsed = canonicalize_setting_value(
+                    descriptor.key,
+                    SettingValue::from_json(value, descriptor.kind)?,
+                );
                 registry.check_value(descriptor, &parsed)?;
                 registry.proposals.insert(key.to_owned(), parsed);
             }
@@ -3201,6 +3348,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"shape":"equal_power"}"#,
     ),
     (
+        "scene_collections",
+        "Scene collections and profiles (list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import, profiles_apply)",
+        r#"{}"#,
+    ),
+    (
         "mixer_widgets",
         "WAV gain, EQ and loudness measurement",
         r#"{}"#,
@@ -3226,9 +3378,29 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "whep_studio",
+        "WHEP studio viewer client and WHIP/WHEP signaling endpoint (action, name, url, http_port, bind, token, yolo)",
+        r#"{}"#,
+    ),
+    (
         "audio_restoration",
         "Per-track audio restoration for video and WAV",
         r#"{}"#,
+    ),
+    (
+        "audio_loudness",
+        "EBU R128 loudness measurement and normalization across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (target_lufs, ceiling_db, dialogue, limit, format, bitrate_kbps)",
+        r#"{"target_lufs":-23,"ceiling_db":-1,"dialogue":true,"limit":true,"format":"auto"}"#,
+    ),
+    (
+        "audio_mastering",
+        "Mastering EQ, loudness normalization, arrangement folding and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (target_lufs, ceiling_db, limit, arrangement, low_frequency, cleanup, format, bitrate_kbps)",
+        r#"{"target_lufs":-16,"ceiling_db":-1,"limit":true,"arrangement":"source","low_frequency":"drop","cleanup":true,"format":"auto"}"#,
+    ),
+    (
+        "audio_route",
+        "Multi-bus routing and stem export across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (sources, buses, format, stem_format, bitrate_kbps)",
+        r#"{"buses":[],"format":"auto","stem_format":"auto"}"#,
     ),
     (
         "render_queue",
@@ -3309,6 +3481,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_monitor",
         "Per-track audio monitoring output (devices, start, stop, set_track_mode, set_volume, status, render_monitor; device, sample_rate, channels, buffer_ms, volume_db, muted, default_mode, tracks)",
         r#"{}"#,
+    ),
+    (
+        "live_chapter_markers",
+        "Live recording chapter markers and manual split (add_marker, list_markers, rename_marker, remove_marker, split_now, pause, resume, status; embed_chapters and recover offline)",
+        "{}",
     ),
 ];
 
@@ -3540,6 +3717,61 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             2,
         ));
     }
+    for (key, label, value_type, unit, default, rule) in [
+        (
+            "scene_collections.directory",
+            "Scene collections folder (blank uses the data folder's scene-collections)",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "scene_collections.active_collection",
+            "Active scene collection name",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "scene_collections.active_profile",
+            "Active profile name",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "scene_collections.relink_search_folder",
+            "Folder searched recursively when relinking missing media",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            value_type,
+            unit,
+            default,
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    entries.push(descriptor(
+        "scene_collections.export_format",
+        "Scene collection and profile export format",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text(SCENE_COLLECTION_EXPORT_FORMATS[0].into()),
+        Rule::Choice(&SCENE_COLLECTION_EXPORT_FORMATS),
+        BOTH_MODES,
+        1,
+    ));
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,
@@ -3976,6 +4208,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["auto", "mp4", "mkv"],
         ),
         (
+            "disc.duplicate_policy",
+            "Existing movie duplicate handling (Ask, Auto side-by-side on upgrade/mismatch, Auto-replace inferior, Always side-by-side)",
+            "ask",
+            &["ask", "auto_side_by_side", "auto_replace", "always_side_by_side"],
+        ),
+        (
             "vhs.tbc_line_lock",
             "Time base corrector line lock",
             "standard",
@@ -4000,6 +4238,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "film_grain",
                 "animation",
             ],
+        ),
+        (
+            "audio.monitoring_default_mode",
+            "Audio monitoring default mode",
+            "off",
+            &["off", "monitor_only", "monitor_and_output"],
         ),
     ];
     for &(key, label, default_val, choices) in studio_choices {
@@ -4045,6 +4289,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("nle.proxy_timecode_overlay", "Burn timecode overlay on proxies", false),
         ("nle.gop_aligned_render", "GOP-aligned pass-through render", true),
         ("nle.chapter_markers", "Embed chapter markers and text track", true),
+        (
+            "recording.chapter_markers_enabled",
+            "Drop chapter markers while recording",
+            true,
+        ),
+        (
+            "recording.embed_chapters_on_stop",
+            "Write the dropped markers into the recording as chapters",
+            true,
+        ),
         ("disc.prefer_widescreen", "Prefer widescreen DVD aspect", true),
         ("disc.multi_language_audio", "Save multiple audio language tracks", true),
         ("disc.keep_subtitles", "Preserve disc subtitle tracks", true),
@@ -4088,7 +4342,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.sample_rate_hz", "Audio sample rate", 48000, Unit::Hertz, Rule::Positive),
         ("audio.bit_depth", "Audio sample bit depth", 24, Unit::Count, Rule::Positive),
         ("audio.sync_offset_ms", "Audio sync offset", 0, Unit::Milliseconds, Rule::AnyInt),
-        ("audio.monitoring_buffer_ms", "Audio monitoring buffer latency", 40, Unit::Milliseconds, Rule::PositiveU32),
+        ("audio.monitoring_buffer_ms", "Audio monitoring buffer latency", 40, Unit::Milliseconds, Rule::MonitorBufferMs),
         ("video.canvas_width", "Base canvas width", 1920, Unit::Pixels, Rule::PictureSize),
         ("video.canvas_height", "Base canvas height", 1080, Unit::Pixels, Rule::PictureSize),
         ("video.output_width", "Output scaled width", 1920, Unit::Pixels, Rule::PictureSize),
@@ -4124,7 +4378,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.noise_gate_open_db", "Noise gate open threshold", -32.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.compressor_threshold_db", "Compressor threshold", -18.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.compressor_ratio", "Compressor ratio", 4.0, Unit::Ratio, Rule::Positive),
-        ("audio.monitoring_volume_db", "Audio monitoring output volume", 0.0, Unit::Decibels, Rule::SoundLevel),
+        ("audio.monitoring_volume_db", "Audio monitoring output volume", 0.0, Unit::Decibels, Rule::MonitorVolumeDb),
     ];
     for &(key, label, value, unit, rule) in studio_floats {
         entries.push(descriptor(
@@ -4146,11 +4400,11 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.whip_bearer_token", "WHIP ingest bearer token (RFC 9725 Authorization)", ""),
         ("stream.key_ref", "Stream key secret reference", ""),
         ("stream.bind_ip", "Outgoing network bind IP", ""),
+        ("output.directory", "Recording output folder", ""),
         ("output.filename_template", "Recording filename pattern", "%Y-%m-%d_%H-%M-%S"),
         ("output.record_audio_tracks", "Enabled recording audio tracks", "1,2,3,4,5,6"),
         ("output.replay_prefix", "Replay clip filename prefix", "Replay"),
         ("audio.monitoring_device", "Audio monitoring output device", "Default"),
-        ("audio.monitoring_default_mode", "Audio monitoring default mode", "off"),
         ("audio.desktop_device_1", "Desktop audio input 1", "Default"),
         ("audio.desktop_device_2", "Desktop audio input 2", "Disabled"),
         ("audio.mic_device_1", "Microphone auxiliary input 1", "Default"),
@@ -4165,6 +4419,21 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("hotkeys.save_replay", "Hotkey: Save replay clip", "Ctrl+Shift+B"),
         ("hotkeys.studio_transition", "Hotkey: Execute transition", "Ctrl+Space"),
         ("hotkeys.mute_master", "Hotkey: Mute master bus", "Ctrl+Shift+M"),
+        (
+            "recording.chapter_marker_hotkey",
+            "Hotkey: Add chapter marker",
+            "Ctrl+Shift+C",
+        ),
+        (
+            "recording.split_hotkey",
+            "Hotkey: Split recording",
+            "Ctrl+Shift+X",
+        ),
+        (
+            "recording.chapter_default_label",
+            "Default label for a chapter marker",
+            "",
+        ),
         ("automation.playbook_dir", "Playbook scripts folder", ""),
         ("automation.startup_playbook", "Playbook to run on start", ""),
         ("video.overlay_lower_third", "Live motion-graphics lower-third banner (Headline | Subtitle)", ""),
@@ -4223,6 +4492,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("playbooks.")
         || key.starts_with("automation.")
         || key.starts_with("cap.")
+        || key.starts_with("recording.")
         || key == MODE_KEY
     {
         "broadcast_output"

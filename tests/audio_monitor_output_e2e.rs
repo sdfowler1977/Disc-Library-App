@@ -16,6 +16,7 @@ mod audio_monitor;
 use audio_monitor::{Bus, MonitorConfig, MonitorMode, TrackConfig, TrackSource};
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+static LIVE_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A fresh folder inside the project work tree, removed when the guard drops.
 struct Scratch(PathBuf);
@@ -729,9 +730,14 @@ fn action_then_body_spelling_and_single_action() {
         "the routing table carries the change: {tracks:?}"
     );
 
-    // The action is carried once only.
-    let failed = cli_fails(&data, &["--audio-monitor", "status", r#"{"action":"status"}"#], &[]);
-    assert!(failed.contains("Supply the action only once"), "{failed}");
+    // Matching repeated action succeeds; disagreeing actions are refused.
+    let same = cli_ok(&data, &["--audio-monitor", "status", r#"{"action":"status"}"#], &[]);
+    assert_eq!(same["action"], "status");
+    let failed = cli_fails(&data, &["--audio-monitor", "status", r#"{"action":"stop"}"#], &[]);
+    assert!(
+        failed.contains("The action is supplied twice and the two disagree"),
+        "{failed}"
+    );
 
     // A bare call answers the default status.
     let bare = cli_ok(&data, &["--audio-monitor"], &[]);
@@ -937,6 +943,7 @@ fn live_session_writes_real_frames_to_the_device() {
     );
 
     // Inside one process the session carries level changes and stops cleanly.
+    let _live_guard = LIVE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let running = audio_monitor
         ::operation(&json!({
             "action": "start",
@@ -1146,6 +1153,377 @@ fn served_tools_list_and_call_drive_the_monitor() {
     let mixed = post(&json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"audio_monitor","arguments":{"input":{"action":"status"},"device":"x"}}}).to_string());
     assert_eq!(mixed["result"]["isError"], json!(true), "{mixed}");
 
+    let null_input = post(&json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"audio_monitor","arguments":{"input":null}}}).to_string());
+    assert_eq!(null_input["result"]["isError"], json!(true), "{null_input}");
+
     server.kill().expect("the serve process is stopped");
     let _ = server.wait();
+}
+
+#[test]
+fn stereo_antiphase_wav_preserves_channels_and_does_not_collapse_or_loop() {
+    let scratch = Scratch::new("stereo-antiphase");
+    let wav_path = scratch.file("antiphase_48k.wav");
+    let frames = 4_800usize; // 100 ms @ 48 kHz
+    let mut stereo_samples = Vec::with_capacity(frames * 2);
+    for n in 0..frames {
+        let s = ((2.0 * std::f64::consts::PI * 440.0 * n as f64 / 48_000.0).sin() * 0.5 * 32767.0)
+            .round() as i16;
+        stereo_samples.push(s);
+        stereo_samples.push(s.saturating_neg());
+    }
+    audio_monitor::write_wave_pcm16(
+        &wav_path,
+        &audio_monitor::WavePcm16 {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: stereo_samples,
+        },
+        false,
+    )
+    .expect("write stereo antiphase fixture");
+
+    let config = MonitorConfig {
+        sample_rate: 48_000,
+        channels: 2,
+        tracks: vec![TrackConfig {
+            track: 1,
+            mode: MonitorMode::MonitorOnly,
+            gain_db: 0.0,
+            muted: false,
+            source: TrackSource::File {
+                path: wav_path.clone(),
+            },
+        }],
+        ..MonitorConfig::default()
+    };
+    let out = scratch.file("out_stereo.wav");
+    let receipt =
+        audio_monitor::render_monitor(&config, Bus::Monitor, &out, 100, false).expect("render");
+    let peak = receipt["tracks"][0]["peak"].as_f64().unwrap();
+    assert!(
+        peak > 0.45,
+        "anti-phase stereo WAV must preserve full L/R amplitude, got peak={peak}"
+    );
+    let wave = audio_monitor::read_wave_pcm16(&out).expect("read back stereo render");
+    assert_eq!(wave.channels, 2);
+    let left: Vec<i16> = wave.samples.iter().step_by(2).copied().collect();
+    let right: Vec<i16> = wave.samples.iter().skip(1).step_by(2).copied().collect();
+    let pl = tone_power(&left, 440.0, 48_000);
+    let pr = tone_power(&right, 440.0, 48_000);
+    assert!(pl > 0.05 && pr > 0.05, "both L and R must carry 440 Hz: L={pl}, R={pr}");
+    for (&l, &r) in left.iter().zip(right.iter()) {
+        assert!(
+            (i32::from(l) + i32::from(r)).abs() <= 1,
+            "L and R must remain anti-phase: L={l}, R={r}"
+        );
+    }
+
+    // Resampling 44.1 kHz stereo anti-phase WAV -> 48 kHz stereo also preserves separation.
+    let wav_44k = scratch.file("antiphase_44k.wav");
+    let frames_44k = 4_410usize;
+    let mut s44 = Vec::with_capacity(frames_44k * 2);
+    for n in 0..frames_44k {
+        let s = ((2.0 * std::f64::consts::PI * 440.0 * n as f64 / 44_100.0).sin() * 0.5 * 32767.0)
+            .round() as i16;
+        s44.push(s);
+        s44.push(s.saturating_neg());
+    }
+    audio_monitor::write_wave_pcm16(
+        &wav_44k,
+        &audio_monitor::WavePcm16 {
+            sample_rate: 44_100,
+            channels: 2,
+            samples: s44,
+        },
+        false,
+    )
+    .expect("write 44.1 kHz stereo fixture");
+    let out_48k = scratch.file("out_resampled.wav");
+    let mut cfg44 = config.clone();
+    cfg44.tracks[0].source = TrackSource::File { path: wav_44k };
+    let r44 = audio_monitor::render_monitor(&cfg44, Bus::Monitor, &out_48k, 100, false)
+        .expect("render resampled");
+    assert!(
+        r44["tracks"][0]["peak"].as_f64().unwrap() > 0.40,
+        "resampled anti-phase stereo must preserve channel energy"
+    );
+
+    // Short file (20 ms) rendered for 100 ms must zero-pad the tail rather than silently looping.
+    let short_wav = scratch.file("short_20ms.wav");
+    write_tone_fixture(&short_wav, 440.0, 960, 48_000);
+    let out_short = scratch.file("out_short.wav");
+    let mut cfg_short = config;
+    cfg_short.tracks[0].source = TrackSource::File { path: short_wav };
+    audio_monitor::render_monitor(&cfg_short, Bus::Monitor, &out_short, 100, false)
+        .expect("render short file");
+    let short_back = audio_monitor::read_wave_pcm16(&out_short).expect("read short render");
+    let tail = &short_back.samples[2400 * 2..]; // after 50 ms
+    assert!(
+        tail.iter().all(|&s| s == 0),
+        "short file must zero-pad past EOF instead of silently looping"
+    );
+}
+
+#[test]
+fn settings_precedence_and_registry_validation_align_with_audio_monitor() {
+    let scratch = Scratch::new("settings-align");
+    let data = scratch.data();
+
+    // P2-1: set_volume must NOT be shadowed by an earlier audio.monitoring_volume_db setting.
+    cli_ok(&data, &["--settings-set", "audio.monitoring_volume_db=-2.0"], &[]);
+    let set_v = cli_ok(
+        &data,
+        &["--audio-monitor", "set_volume", r#"{"volume_db":-10.0}"#],
+        &[],
+    );
+    assert_eq!(set_v["volume_db"], -10.0);
+    let status = cli_ok(&data, &["--audio-monitor", r#"{"action":"status"}"#], &[]);
+    assert_eq!(
+        status["volume_db"], -10.0,
+        "persisted set_volume must not be reverted by audio.monitoring_volume_db"
+    );
+
+    // P2-2: Positive cue headroom up to +24 dB is accepted; out-of-range volume/buffer/mode are refused.
+    cli_ok(&data, &["--settings-set", "audio.monitoring_volume_db=6.0"], &[]);
+    let status_hot = cli_ok(&data, &["--audio-monitor", r#"{"action":"status"}"#], &[]);
+    assert_eq!(status_hot["volume_db"], 6.0);
+    cli_fails(&data, &["--settings-set", "audio.monitoring_volume_db=25.0"], &[]);
+    cli_fails(&data, &["--settings-set", "audio.monitoring_volume_db=-97.0"], &[]);
+
+    cli_fails(&data, &["--settings-set", "audio.monitoring_default_mode=garbage"], &[]);
+    cli_ok(&data, &["--settings-set", "audio.monitoring_default_mode=monitor_and_output"], &[]);
+    let status_mode = cli_ok(&data, &["--audio-monitor", r#"{"action":"status"}"#], &[]);
+    assert_eq!(status_mode["default_mode"], "monitor_and_output");
+
+    cli_fails(&data, &["--settings-set", "audio.monitoring_buffer_ms=5000"], &[]);
+    cli_ok(&data, &["--settings-set", "audio.monitoring_buffer_ms=4000"], &[]);
+    let status_buf = cli_ok(&data, &["--audio-monitor", r#"{"action":"status"}"#], &[]);
+    assert_eq!(status_buf["buffer_ms"], 4000);
+}
+
+#[test]
+fn strict_nested_tracks_source_and_malformed_wav_chunk_are_rejected() {
+    let scratch = Scratch::new("strict-nested");
+    let data = scratch.data();
+
+    // Non-array tracks must fail.
+    let err = cli_fails(
+        &data,
+        &["--audio-monitor", r#"{"action":"status","tracks":"not-an-array"}"#],
+        &[],
+    );
+    assert!(err.contains("tracks must be an array"), "{err}");
+
+    // Unknown track key must fail.
+    let err = cli_fails(
+        &data,
+        &["--audio-monitor", r#"{"action":"status","tracks":[{"track":1,"bogus":123}]}"#],
+        &[],
+    );
+    assert!(err.contains("Unknown audio monitor track 0 field \"bogus\""), "{err}");
+
+    // Unknown source key alongside valid key must fail.
+    let err = cli_fails(
+        &data,
+        &[
+            "--audio-monitor",
+            r#"{"action":"status","tracks":[{"track":1,"source":{"tone_hz":440,"bogus":true}}]}"#,
+        ],
+        &[],
+    );
+    assert!(err.contains("Unknown audio monitor track 1 source field \"bogus\""), "{err}");
+
+    // Conflicting tone_hz + file must fail.
+    let err = cli_fails(
+        &data,
+        &[
+            "--audio-monitor",
+            r#"{"action":"status","tracks":[{"track":1,"source":{"tone_hz":440,"file":"/tmp/nope.wav"}}]}"#,
+        ],
+        &[],
+    );
+    assert!(err.contains("must specify only one of tone_hz, file, or silence"), "{err}");
+
+    // Untrusted 4 GiB WAV chunk size in a 20-byte file must fail safely without OOM.
+    let mut bad_wav = Vec::new();
+    bad_wav.extend_from_slice(b"RIFF");
+    bad_wav.extend_from_slice(&12u32.to_le_bytes());
+    bad_wav.extend_from_slice(b"WAVE");
+    bad_wav.extend_from_slice(b"fmt ");
+    bad_wav.extend_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+    let err = audio_monitor::read_wave_pcm16_bytes(&bad_wav)
+        .expect_err("4 GiB chunk in 20-byte WAV must be rejected before allocation");
+    assert!(err.contains("truncated"), "{err}");
+}
+
+#[test]
+fn mono_and_multichannel_frame_accounting_and_continuous_live_pump() {
+    use std::sync::{Arc, Mutex};
+    let _live_guard = LIVE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+
+    struct MockPcm {
+        rate: u32,
+        channels: u32,
+        frames: u64,
+        written: Arc<Mutex<Vec<i16>>>,
+        stopped: bool,
+    }
+    impl audio_monitor::PcmOutput for MockPcm {
+        fn write_i16_interleaved(&mut self, samples: &[i16]) -> Result<u64, String> {
+            let ch = self.channels as usize;
+            if samples.len() % ch != 0 {
+                return Err("unaligned".into());
+            }
+            let f = (samples.len() / ch) as u64;
+            self.frames += f;
+            self.written.lock().unwrap().extend_from_slice(samples);
+            Ok(f)
+        }
+        fn drain(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), String> {
+            self.stopped = true;
+            Ok(())
+        }
+        fn state(&self) -> &'static str {
+            if self.stopped { "stopped" } else { "running" }
+        }
+        fn frames_written(&self) -> u64 {
+            self.frames
+        }
+        fn underruns(&self) -> u64 {
+            0
+        }
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+        fn channels(&self) -> u32 {
+            self.channels
+        }
+        fn is_float(&self) -> bool {
+            false
+        }
+    }
+
+    // 1. Verify exact frame accounting across 1ch (mono), 2ch (stereo), 6ch (5.1), 8ch (7.1).
+    for channels in [1u32, 2, 6, 8] {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mock = Box::new(MockPcm {
+            rate: 48_000,
+            channels,
+            frames: 0,
+            written: Arc::clone(&written),
+            stopped: false,
+        });
+        let config = MonitorConfig {
+            sample_rate: 48_000,
+            channels,
+            buffer_ms: 20,
+            tracks: vec![TrackConfig {
+                track: 1,
+                mode: MonitorMode::MonitorOnly,
+                gain_db: 0.0,
+                muted: false,
+                source: TrackSource::Tone { frequency_hz: 440.0 },
+            }],
+            ..MonitorConfig::default()
+        };
+        let mut engine = audio_monitor::MonitorEngine::new(config);
+        let start = engine.start_with_stream(mock, 100).expect("start mock stream");
+        assert_eq!(
+            start["frames_written"], 4800,
+            "channels={channels} must report exact 4800 frames for 100ms @ 48kHz"
+        );
+        // Let background pump run briefly to confirm continuous feeding without starvation.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let pushed: Vec<i16> = vec![12_000; 480 * channels as usize];
+        assert!(
+            audio_monitor::push_live_monitor_pcm(48_000, channels, &pushed),
+            "push_live_monitor_pcm must deliver live chunks while running"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let stopped = engine.stop();
+        assert_eq!(stopped["running"], false);
+        assert_eq!(stopped["state"], "stopped");
+        let total_frames = stopped["frames_written"].as_u64().unwrap();
+        assert!(
+            total_frames > 4800,
+            "continuous pump must keep writing frames after initial burst (got {total_frames})"
+        );
+        assert!(
+            written.lock().unwrap().iter().any(|&s| s == 12_000),
+            "pushed live PCM samples must reach the output stream"
+        );
+    }
+
+    // 2. Live CLI mono start must write exact 4800 frames (not truncated to 2400).
+    let scratch = Scratch::new("cli-mono-start");
+    let data = scratch.data();
+    let mono_start = cli_ok(
+        &data,
+        &[
+            "--audio-monitor",
+            "start",
+            r#"{"channels":1,"sample_rate":48000,"duration_ms":100,"tracks":[{"track":1,"mode":"monitor_only","source":{"tone_hz":440}}]}"#,
+        ],
+        &[],
+    );
+    assert_eq!(
+        mono_start["frames_written"], 4800,
+        "ALSA mono 100ms @ 48kHz must write exact 4800 frames, not 2400: {mono_start}"
+    );
+}
+
+#[test]
+fn live_set_track_mode_returns_sorted_live_session_tracks() {
+    let _live_guard = LIVE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = audio_monitor::operation(&json!({
+        "action": "start",
+        "duration_ms": 50,
+        "tracks": [
+            {"track": 3, "mode": "monitor_only", "source": {"tone_hz": 880.0}},
+            {"track": 1, "mode": "off", "source": {"tone_hz": 440.0}}
+        ]
+    }))
+    .expect("start live session");
+
+    let updated = audio_monitor::operation(&json!({
+        "action": "set_track_mode",
+        "track": 2,
+        "mode": "monitor_and_output"
+    }))
+    .expect("live set_track_mode");
+    let tracks = updated["tracks"].as_array().expect("tracks array");
+    let ids: Vec<u64> = tracks.iter().map(|t| t["track"].as_u64().unwrap()).collect();
+    assert_eq!(
+        ids,
+        vec![1, 2, 3],
+        "live set_track_mode must return sorted live tracks including newly added track 2: {tracks:?}"
+    );
+    assert_eq!(tracks[1]["mode"], "monitor_and_output");
+    let rev_before = audio_monitor::routing_revision();
+    let snap = audio_monitor::live_routing_snapshot();
+    assert_eq!(snap.track_modes.get(&2), Some(&MonitorMode::MonitorAndOutput));
+    assert!(snap.running);
+    let _ = audio_monitor::operation(&json!({"action": "stop"})).expect("stop live session");
+    assert!(audio_monitor::routing_revision() > rev_before);
+
+    // Sync routing from config + scoped refusal when device is disabled.
+    let mut disabled_cfg = MonitorConfig::default();
+    disabled_cfg.device = "disabled".into();
+    disabled_cfg.tracks.push(TrackConfig {
+        track: 4,
+        mode: MonitorMode::MonitorOnly,
+        gain_db: 0.0,
+        muted: false,
+        source: TrackSource::Silence,
+    });
+    audio_monitor::sync_routing_from_config(&disabled_cfg);
+    assert_eq!(
+        audio_monitor::live_routing_snapshot().track_modes.get(&4),
+        Some(&MonitorMode::MonitorOnly)
+    );
+    assert!(audio_monitor::ensure_live_started(disabled_cfg).is_err());
 }

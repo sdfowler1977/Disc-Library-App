@@ -48,8 +48,13 @@ const STREAM_PLAYBACK: i32 = 0;
 /// The sample format a monitor stream carries: signed sixteen bit little
 /// endian, the format the mixer and the container recording both use.
 const FORMAT_S16_LE: i32 = 2;
-/// Interleaved read/write access, one frame per sample pair.
+/// Interleaved read/write access, one frame per channel group.
 const ACCESS_RW_INTERLEAVED: i32 = 3;
+/// Allow ALSA's plug layer to resample/adapt sample rate and channel counts
+/// cleanly across mono, stereo, and multichannel streams.
+const SOFT_RESAMPLE_ALLOW: i32 = 1;
+/// Maximum consecutive error-recovery attempts on one write before failing.
+const MAX_RECOVER_RETRIES: u32 = 4;
 /// The PCM states a stream reports, in the order the library numbers them.
 const STATE_NAMES: [&str; 9] = [
     "closed",
@@ -214,6 +219,22 @@ pub fn enumerate() -> Vec<Device> {
     devices
 }
 
+/// Compute the exact interleaved frame count for `sample_len` samples across
+/// `channels` channels, refusing partial trailing frames so `snd_pcm_writei`
+/// can never read past the slice bounds.
+pub fn frame_count_for_channels(sample_len: usize, channels: u32) -> R<usize> {
+    let channels = channels as usize;
+    if channels == 0 {
+        return Err("The monitoring stream channel count must be at least 1".into());
+    }
+    if sample_len % channels != 0 {
+        return Err(format!(
+            "Interleaved sample count {sample_len} is not a multiple of channel count {channels}"
+        ));
+    }
+    Ok(sample_len / channels)
+}
+
 /// A live PCM output stream on one real device.
 pub struct PcmStream {
     alsa: Alsa,
@@ -227,7 +248,7 @@ pub struct PcmStream {
 
 // SAFETY: the handle is an ALSA device resource, not thread-affine state, and
 // ownership of the whole stream transfers with it; the engine only touches it
-// while its shared cell's mutex is held, so a move never aliases a write.
+// while its exclusive owner holds it, so a move never aliases a write.
 unsafe impl Send for PcmStream {}
 
 impl PcmStream {
@@ -236,8 +257,12 @@ impl PcmStream {
     /// latency in milliseconds. The plug-in layer negotiates the sample rate
     /// and channel count to the hardware and resamples as needed.
     pub fn open(device: &str, rate: u32, channels: u32, latency_ms: u32) -> R<Self> {
+        if rate == 0 || channels == 0 {
+            return Err("The monitoring stream needs a sample rate and a channel count".into());
+        }
         let alsa = Alsa::load()?;
-        let name = CString::new(device).map_err(|_| format!("The device name {device:?} is not valid"))?;
+        let name =
+            CString::new(device).map_err(|_| format!("The device name {device:?} is not valid"))?;
         let mut handle: P = std::ptr::null_mut();
         // SAFETY: name is NUL-terminated, the stream constant is valid, and
         // blocking mode (0) is what a monitoring stream wants.
@@ -245,7 +270,7 @@ impl PcmStream {
         if err < 0 {
             return Err(format!("Opening {device}: {}", alsa.message(err)));
         }
-        let latency_us = latency_ms.max(1) * 1_000;
+        let latency_us = latency_ms.max(1).saturating_mul(1_000);
         // SAFETY: the handle is open, the format and access constants are the
         // library's, and the rate, channel count and latency are the caller's.
         let err = unsafe {
@@ -253,9 +278,9 @@ impl PcmStream {
                 handle,
                 FORMAT_S16_LE,
                 ACCESS_RW_INTERLEAVED,
-                channels.max(1),
-                rate.max(1),
-                0,
+                channels,
+                rate,
+                SOFT_RESAMPLE_ALLOW,
                 latency_us,
             )
         };
@@ -276,8 +301,8 @@ impl PcmStream {
             handle,
             frames_written: 0,
             underruns: 0,
-            sample_rate: rate.max(1),
-            channels: channels.max(1),
+            sample_rate: rate,
+            channels,
             closed: false,
         })
     }
@@ -292,47 +317,76 @@ impl PcmStream {
         self.channels
     }
 
-    /// The number of times the stream recovered from an underrun.
+    /// The number of times the stream recovered from an underrun or suspend.
     pub fn underruns(&self) -> u64 {
         self.underruns
     }
 
-    /// Write interleaved signed sixteen bit samples and report the frames the
-    /// device accepted. An underrun is recovered and the write retried once,
-    /// the way a monitoring stream has to survive a late buffer.
+    /// Write interleaved signed sixteen bit samples across `self.channels`
+    /// channels and report the total frames accepted, looping over partial
+    /// writes and recovering from underruns cleanly.
     pub fn write_i16_interleaved(&mut self, samples: &[i16]) -> R<u64> {
         if self.closed {
             return Err("The monitoring stream is closed".into());
         }
-        let frames = (samples.len() / 2) as u64;
-        if frames == 0 {
+        let channels = self.channels as usize;
+        let total_frames = frame_count_for_channels(samples.len(), self.channels)?;
+        if total_frames == 0 {
             return Ok(0);
         }
-        let mut written = self.write_once(samples, frames);
-        if written < 0 {
-            let err = written as i32;
-            self.underruns += 1;
-            // SAFETY: the handle is open; recover clears the underrun and the
-            // silent flag lets a single underrun pass without stopping.
-            let recovered = unsafe { (self.alsa.recover)(self.handle, err, 1) };
-            if recovered < 0 && recovered != err {
-                return Err(format!("Writing the monitoring stream: {}", self.alsa.message(recovered)));
+        let mut written_frames = 0usize;
+        let mut consecutive_recoveries = 0u32;
+        while written_frames < total_frames {
+            let remaining_frames = total_frames - written_frames;
+            let slice = &samples[written_frames * channels..];
+            debug_assert!(slice.len() >= remaining_frames * channels);
+            let written = self.write_once(slice, remaining_frames as u64);
+            if written < 0 {
+                let err = written as i32;
+                if err == -EPIPE || err == -ESTRPIPE {
+                    self.underruns += 1;
+                }
+                consecutive_recoveries += 1;
+                if consecutive_recoveries > MAX_RECOVER_RETRIES {
+                    return Err(format!(
+                        "Writing the monitoring stream: {}",
+                        self.alsa.message(err)
+                    ));
+                }
+                // SAFETY: the handle is open; snd_pcm_recover prepares or
+                // resumes the stream in place for EPIPE/EINTR/ESTRPIPE.
+                let recovered = unsafe { (self.alsa.recover)(self.handle, err, 1) };
+                if recovered < 0 {
+                    return Err(format!(
+                        "Writing the monitoring stream: {}",
+                        self.alsa.message(recovered)
+                    ));
+                }
+                continue;
             }
-            written = self.write_once(samples, frames);
+            if written == 0 {
+                consecutive_recoveries += 1;
+                if consecutive_recoveries > MAX_RECOVER_RETRIES {
+                    return Err(
+                        "Writing the monitoring stream: ALSA accepted zero frames repeatedly"
+                            .into(),
+                    );
+                }
+                continue;
+            }
+            consecutive_recoveries = 0;
+            let accepted = (written as usize).min(remaining_frames);
+            written_frames += accepted;
+            self.frames_written += accepted as u64;
         }
-        if written < 0 {
-            return Err(format!(
-                "Writing the monitoring stream: {}",
-                self.alsa.message(written as i32)
-            ));
-        }
-        self.frames_written += written as u64;
-        Ok(written as u64)
+        Ok(written_frames as u64)
     }
 
     fn write_once(&self, samples: &[i16], frames: u64) -> i64 {
-        // SAFETY: the handle is open, the buffer holds `frames` interleaved
-        // stereo frames, and the library reads exactly that many.
+        debug_assert!(samples.len() >= (frames as usize) * (self.channels as usize));
+        // SAFETY: the handle is open, `samples` holds at least `frames * self.channels`
+        // interleaved signed 16-bit samples matching the configured channel count,
+        // and ALSA reads at most `frames` frames.
         unsafe { (self.alsa.writei)(self.handle, samples.as_ptr() as *const c_void, frames) }
     }
 
@@ -344,7 +398,10 @@ impl PcmStream {
         // SAFETY: the handle is open.
         let err = unsafe { (self.alsa.drain)(self.handle) };
         if err < 0 && err != -EPIPE {
-            return Err(format!("Draining the monitoring stream: {}", self.alsa.message(err)));
+            return Err(format!(
+                "Draining the monitoring stream: {}",
+                self.alsa.message(err)
+            ));
         }
         Ok(())
     }
@@ -366,7 +423,10 @@ impl PcmStream {
         // SAFETY: the handle is open; drop discards the pending frames.
         let err = unsafe { (self.alsa.drop)(self.handle) };
         if err < 0 && err != -EPIPE {
-            return Err(format!("Stopping the monitoring stream: {}", self.alsa.message(err)));
+            return Err(format!(
+                "Stopping the monitoring stream: {}",
+                self.alsa.message(err)
+            ));
         }
         Ok(())
     }
@@ -389,6 +449,8 @@ impl PcmStream {
 
 /// The underrun errno the ALSA library reports, recovered in place.
 const EPIPE: i32 = 32;
+/// The stream-suspended errno ALSA reports, recovered in place.
+const ESTRPIPE: i32 = 86;
 
 impl Drop for PcmStream {
     fn drop(&mut self) {
@@ -397,5 +459,23 @@ impl Drop for PcmStream {
             // SAFETY: the handle came from snd_pcm_open and is closed once.
             unsafe { (self.alsa.close)(self.handle) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame_count_for_channels;
+
+    #[test]
+    fn frame_count_accounts_for_mono_stereo_and_multichannel() {
+        assert_eq!(frame_count_for_channels(4800, 1).unwrap(), 4800);
+        assert_eq!(frame_count_for_channels(9600, 2).unwrap(), 4800);
+        assert_eq!(frame_count_for_channels(19200, 4).unwrap(), 4800);
+        assert_eq!(frame_count_for_channels(28800, 6).unwrap(), 4800);
+        assert_eq!(frame_count_for_channels(38400, 8).unwrap(), 4800);
+        assert_eq!(frame_count_for_channels(0, 6).unwrap(), 0);
+        assert!(frame_count_for_channels(5, 2).is_err());
+        assert!(frame_count_for_channels(10, 6).is_err());
+        assert!(frame_count_for_channels(8, 0).is_err());
     }
 }

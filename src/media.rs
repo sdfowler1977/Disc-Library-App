@@ -421,14 +421,26 @@ pub fn preview_audio(src: &Path, stats: &std::sync::Arc<PreviewAudio>) -> R<()> 
         if sample.is_null() {
             continue;
         }
-        let (count, peak) = sample.pixels(|p| {
+        let (count, peak, pcm_chunk) = sample.pixels(|p| {
             let mut peak = 0u32;
+            let feed_monitor = crate::audio_monitor::is_running();
+            let mut pcm = if feed_monitor {
+                Vec::with_capacity(p.len() / 2)
+            } else {
+                Vec::new()
+            };
             for s in p.chunks_exact(2) {
-                let v = i16::from_le_bytes([s[0], s[1]]).unsigned_abs() as u32;
-                peak = peak.max(v);
+                let sample_i16 = i16::from_le_bytes([s[0], s[1]]);
+                peak = peak.max(sample_i16.unsigned_abs() as u32);
+                if feed_monitor {
+                    pcm.push(sample_i16);
+                }
             }
-            Ok(((p.len() / 2 / channels) as u64, peak))
+            Ok(((p.len() / 2 / channels) as u64, peak, pcm))
         })?;
+        if !pcm_chunk.is_empty() {
+            let _ = crate::audio_monitor::push_live_monitor_pcm(hz as u32, channels as u32, &pcm_chunk);
+        }
         decoded += count;
         stats.samples.fetch_add(count * channels as u64, Relaxed);
         stats.peak.fetch_max(peak, Relaxed);

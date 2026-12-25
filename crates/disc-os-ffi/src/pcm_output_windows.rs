@@ -4,9 +4,13 @@
 //! the device enumerator, the audio client and the render client - declared
 //! here as local ABI so the product links against no third-party program. Real
 //! output devices are enumerated from the active render endpoint collection; a
-//! stream is opened in shared mode against the endpoint's mix format, which is
-//! how the system resamples and mixes the monitoring signal to the hardware.
+//! stream runs on a dedicated multithreaded-apartment worker thread so COM
+//! pointers and apartment lifetimes never cross threads and every interface
+//! releases strictly before `CoUninitialize`.
 use std::ffi::c_void;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 type P = *mut c_void;
 type H = isize;
@@ -17,7 +21,7 @@ const fn nil() -> P {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct G(u32, u16, u16, [u8; 8]);
 const fn g(v: u128) -> G {
     let b = v.to_be_bytes();
@@ -36,6 +40,13 @@ const IID_IAUDIO_CLIENT: G = g(0x1cb9ad4cdbfa4c32b178c2f568a703b2);
 const IID_IAUDIO_RENDER_CLIENT: G = g(0xf294acfc31464483a7bfaddca7c260e2);
 const PKEY_FRIENDLY_NAME: G = g(0xa45c254edf1c4efd802067d146a850e0);
 const PKEY_FRIENDLY_NAME_PID: u32 = 14;
+const KSDATAFORMAT_SUBTYPE_PCM: G = g(0x0000000100000010800000aa00389b71);
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: G = g(0x0000000300000010800000aa00389b71);
+
+/// COM concurrency flag for the multithreaded apartment.
+const COINIT_MULTITHREADED: u32 = 0;
+/// `RPC_E_CHANGED_MODE`: calling thread already holds an incompatible STA apartment.
+const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
 
 /// The data flow an endpoint belongs to; render is the output direction.
 const DATA_FLOW_RENDER: u32 = 0;
@@ -45,14 +56,26 @@ const ROLE_MULTIMEDIA: u32 = 0;
 const DEVICE_STATE_ACTIVE: u32 = 1;
 /// The shared share mode, the one the system mixes for monitoring.
 const SHARE_MODE_SHARED: u32 = 0;
+/// Shared-mode stream flags enabling built-in PCM format conversion and SRC.
+const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
+const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
 /// The context mask that activates an endpoint in any context.
 const CLSCTX_ALL: u32 = 23;
 /// The property store access mode that reads without a write intent.
 const STGM_READ: u32 = 0;
 /// The release flag that keeps the buffer's contents.
 const RELEASE_BUFFER_NONE: u32 = 0;
-/// The wave format tag of the extended format header.
+/// Standard PCM wave format tag.
+const WAVE_FORMAT_PCM: u16 = 1;
+/// IEEE floating point wave format tag.
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+/// Extended wave format header tag (`WAVEFORMATEXTENSIBLE`).
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
+/// `VT_LPWSTR` variant tag for wide strings owned by a `PROPVARIANT`.
+const VT_LPWSTR: u16 = 31;
+
+/// Maximum time to wait for render-buffer space before reporting a stalled endpoint.
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A property key: the format identifier plus the property number.
 #[repr(C)]
@@ -67,6 +90,7 @@ const FRIENDLY_NAME: PropertyKey = PropertyKey {
 
 /// The wave format header the audio client publishes for an endpoint.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct WaveFormatEx {
     format_tag: u16,
     channels: u16,
@@ -75,6 +99,16 @@ struct WaveFormatEx {
     block_align: u16,
     bits_per_sample: u16,
     cb_size: u16,
+}
+
+/// Extended wave format block (`WAVEFORMATEXTENSIBLE`, 40 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WaveFormatExtensible {
+    format: WaveFormatEx,
+    valid_bits_per_sample: u16,
+    channel_mask: u32,
+    sub_format: G,
 }
 
 /// The variant a property store value arrives in.
@@ -104,6 +138,20 @@ impl Drop for Com {
                 let rel: unsafe extern "system" fn(P) -> u32 = std::mem::transmute(*vtbl.add(2));
                 rel(self.0);
             }
+        }
+    }
+}
+
+/// RAII owner for a `CoTaskMemAlloc`-allocated block freed exactly once via
+/// `CoTaskMemFree`.
+struct CoTaskMemBlock(P);
+
+impl Drop for CoTaskMemBlock {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: self.0 was allocated by COM with CoTaskMemAlloc and has
+            // not been freed elsewhere.
+            unsafe { CoTaskMemFree(self.0 as *mut u16) };
         }
     }
 }
@@ -138,39 +186,39 @@ extern "system" {
     fn PropVariantClear(value: *mut PropVariant) -> i32;
 }
 
-/// A COM apartment for the calling thread, uninitialized on drop when this
-/// guard was the one that initialized it.
-struct Apartment {
+/// A multithreaded COM apartment pinned to the thread that created it,
+/// uninitialized on drop when this guard initialized it.
+struct MtaApartment {
     uninitialize: bool,
 }
 
-impl Apartment {
+impl MtaApartment {
     fn ensure() -> R<Self> {
-        // SAFETY: a null reserved parameter and the multithreaded concurrency
-        // model; RPC_E_CHANGED_MODE falls back to the single-threaded model.
-        let hr = unsafe { CoInitializeEx(nil(), 0) };
-        if hr == 0 {
-            return Ok(Self { uninitialize: true });
-        }
-        if hr == 1 {
-            return Ok(Self { uninitialize: false });
-        }
-        let hr = unsafe { CoInitializeEx(nil(), 2) };
+        // SAFETY: reserved pointer is null and COINIT_MULTITHREADED (0) is valid.
+        let hr = unsafe { CoInitializeEx(nil(), COINIT_MULTITHREADED) };
         if hr == 0 {
             Ok(Self { uninitialize: true })
         } else if hr == 1 {
-            Ok(Self { uninitialize: false })
+            // S_FALSE: COM is already initialized on this thread as MTA; per
+            // Win32 docs every S_OK or S_FALSE must be balanced with
+            // CoUninitialize on the same thread.
+            Ok(Self { uninitialize: true })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Err("The thread is already bound to a single-threaded COM apartment".into())
         } else {
-            Err(format!("The COM apartment could not start: HRESULT 0x{:08x}", hr as u32))
+            Err(format!(
+                "The COM multithreaded apartment could not start: HRESULT 0x{:08x}",
+                hr as u32
+            ))
         }
     }
 }
 
-impl Drop for Apartment {
+impl Drop for MtaApartment {
     fn drop(&mut self) {
         if self.uninitialize {
-            // SAFETY: this guard initialized the apartment and nothing has
-            // uninitialized it since.
+            // SAFETY: this guard initialized COM on this exact thread and all
+            // COM interface wrappers have already been released before this drops.
             unsafe { CoUninitialize() };
         }
     }
@@ -187,29 +235,41 @@ pub struct Device {
     pub is_default: bool,
 }
 
-fn wide_to_string(pointer: *mut u16) -> String {
+/// Read a NUL-terminated UTF-16 string without freeing the backing pointer.
+/// Used for buffers owned by a `PROPVARIANT` (freed by `PropVariantClear`).
+unsafe fn wide_ptr_to_string(pointer: *const u16) -> String {
     if pointer.is_null() {
         return String::new();
     }
-    // SAFETY: the pointer is a CoTaskMemAlloc'd NUL-terminated UTF-16 string.
     let mut length = 0usize;
-    // SAFETY: reading a NUL-terminated string; the loop stops at the terminator.
-    unsafe {
-        while *pointer.add(length) != 0 {
-            length += 1;
-        }
-        // SAFETY: the first `length` code units are the string's contents.
-        let owned = std::slice::from_raw_parts(pointer, length).to_vec();
-        CoTaskMemFree(pointer);
-        String::from_utf16_lossy(&owned)
+    while *pointer.add(length) != 0 {
+        length += 1;
     }
+    let slice = std::slice::from_raw_parts(pointer, length);
+    String::from_utf16_lossy(slice)
+}
+
+/// Read a `CoTaskMemAlloc`-allocated NUL-terminated UTF-16 string and free it
+/// exactly once via `CoTaskMemFree`. Used for `IMMDevice::GetId`.
+unsafe fn wide_cotaskmem_to_string(pointer: *mut u16) -> String {
+    if pointer.is_null() {
+        return String::new();
+    }
+    let _guard = CoTaskMemBlock(pointer as P);
+    wide_ptr_to_string(pointer)
 }
 
 /// Read the friendly name an endpoint's property store publishes.
 fn friendly_name(device: &Com) -> String {
     let mut store = Com::default();
     // SAFETY: the device is a live IMMDevice; slot 4 is OpenPropertyStore.
-    let hr = vcall!(device, 4, u32 => STGM_READ, *const G => &IID_IPROPERTY_STORE, *mut P => &mut store.0);
+    let hr = vcall!(
+        device,
+        4,
+        u32 => STGM_READ,
+        *const G => &IID_IPROPERTY_STORE,
+        *mut P => &mut store.0
+    );
     if hr < 0 || store.0.is_null() {
         return String::new();
     }
@@ -221,22 +281,19 @@ fn friendly_name(device: &Com) -> String {
         *const PropertyKey => &FRIENDLY_NAME,
         *mut PropVariant => &mut value
     );
-    let name = if hr >= 0 && value.vt == 31 {
-        // SAFETY: VT_LPWSTR (31) carries a CoTaskMemAlloc'd UTF-16 string.
-        wide_to_string(value.value as *mut u16)
+    let name = if hr >= 0 && value.vt == VT_LPWSTR {
+        // SAFETY: VT_LPWSTR carries a NUL-terminated UTF-16 string owned by
+        // `value`; we copy it without freeing so PropVariantClear frees it once.
+        unsafe { wide_ptr_to_string(value.value as *const u16) }
     } else {
         String::new()
     };
-    // SAFETY: the variant owned the string above; clearing releases it.
+    // SAFETY: releases any memory owned by the PROPVARIANT exactly once.
     unsafe { PropVariantClear(&mut value) };
     name
 }
 
-/// Enumerate the real active render endpoints the machine publishes.
-pub fn enumerate() -> Vec<Device> {
-    let Ok(_apartment) = Apartment::ensure() else {
-        return Vec::new();
-    };
+fn enumerate_with_apartment() -> Vec<Device> {
     let mut enumerator = Com::default();
     // SAFETY: CoCreateInstance takes the class and interface GUIDs, the
     // aggregation pointer, the context mask and an out pointer.
@@ -252,17 +309,23 @@ pub fn enumerate() -> Vec<Device> {
     if hr < 0 || enumerator.0.is_null() {
         return Vec::new();
     }
-    // The default endpoint, identified by id so it can be marked below.
     let mut default_id = String::new();
     let mut default_device = Com::default();
     // SAFETY: the enumerator is live; slot 4 is GetDefaultAudioEndpoint.
-    if vcall!(enumerator, 4, u32 => DATA_FLOW_RENDER, u32 => ROLE_MULTIMEDIA, *mut P => &mut default_device.0) >= 0
+    if vcall!(
+        enumerator,
+        4,
+        u32 => DATA_FLOW_RENDER,
+        u32 => ROLE_MULTIMEDIA,
+        *mut P => &mut default_device.0
+    ) >= 0
         && !default_device.0.is_null()
     {
         let mut id: *mut u16 = std::ptr::null_mut();
         // SAFETY: the device is live; slot 5 is GetId.
         if vcall!(default_device, 5, *mut *mut u16 => &mut id) >= 0 {
-            default_id = wide_to_string(id);
+            // SAFETY: GetId returns a CoTaskMemAlloc UTF-16 string owned by caller.
+            default_id = unsafe { wide_cotaskmem_to_string(id) };
         }
     }
     let mut collection = Com::default();
@@ -293,7 +356,12 @@ pub fn enumerate() -> Vec<Device> {
         let mut id: *mut u16 = std::ptr::null_mut();
         // SAFETY: the device is live; slot 5 is GetId.
         let hr = vcall!(device, 5, *mut *mut u16 => &mut id);
-        let device_id = if hr >= 0 { wide_to_string(id) } else { String::new() };
+        let device_id = if hr >= 0 {
+            // SAFETY: GetId returns a CoTaskMemAlloc UTF-16 string owned by caller.
+            unsafe { wide_cotaskmem_to_string(id) }
+        } else {
+            String::new()
+        };
         if device_id.is_empty() {
             continue;
         }
@@ -311,11 +379,124 @@ pub fn enumerate() -> Vec<Device> {
     devices
 }
 
-/// A live shared-mode render stream on one real endpoint.
-pub struct PcmStream {
-    _apartment: Apartment,
-    client: Com,
+/// Enumerate the real active render endpoints the machine publishes.
+/// Runs inside a dedicated MTA worker thread when the calling thread holds an
+/// STA apartment so COM concurrency is never violated.
+pub fn enumerate() -> Vec<Device> {
+    if let Ok(apartment) = MtaApartment::ensure() {
+        let devices = enumerate_with_apartment();
+        drop(apartment);
+        return devices;
+    }
+    thread::Builder::new()
+        .name("disc-wasapi-enum".into())
+        .spawn(|| {
+            let Ok(apartment) = MtaApartment::ensure() else {
+                return Vec::new();
+            };
+            let devices = enumerate_with_apartment();
+            drop(apartment);
+            devices
+        })
+        .ok()
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default()
+}
+
+/// Standard speaker channel mask for `WAVEFORMATEXTENSIBLE`.
+fn channel_mask_for(channels: u16) -> u32 {
+    match channels {
+        1 => 0x0000_0004, // FC
+        2 => 0x0000_0003, // FL | FR
+        3 => 0x0000_0007, // FL | FR | FC
+        4 => 0x0000_0033, // FL | FR | BL | BR
+        5 => 0x0000_0037, // FL | FR | FC | BL | BR
+        6 => 0x0000_003f, // 5.1: FL | FR | FC | LFE | BL | BR
+        7 => 0x0000_013f, // 6.1
+        8 => 0x0000_063f, // 7.1: FL | FR | FC | LFE | BL | BR | SL | SR
+        n => {
+            if n >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << n).saturating_sub(1)
+            }
+        }
+    }
+}
+
+/// Build a requested 16-bit PCM format header matching the caller's rate and
+/// channel count (using `WAVEFORMATEXTENSIBLE` for >2 channels).
+fn build_requested_pcm16_format(rate: u32, channels: u16) -> WaveFormatExtensible {
+    let block_align = channels.saturating_mul(2);
+    let avg_bytes_per_sec = rate.saturating_mul(u32::from(block_align));
+    if channels <= 2 {
+        WaveFormatExtensible {
+            format: WaveFormatEx {
+                format_tag: WAVE_FORMAT_PCM,
+                channels,
+                samples_per_sec: rate,
+                avg_bytes_per_sec,
+                block_align,
+                bits_per_sample: 16,
+                cb_size: 0,
+            },
+            valid_bits_per_sample: 16,
+            channel_mask: channel_mask_for(channels),
+            sub_format: KSDATAFORMAT_SUBTYPE_PCM,
+        }
+    } else {
+        WaveFormatExtensible {
+            format: WaveFormatEx {
+                format_tag: WAVE_FORMAT_EXTENSIBLE,
+                channels,
+                samples_per_sec: rate,
+                avg_bytes_per_sec,
+                block_align,
+                bits_per_sample: 16,
+                cb_size: 22,
+            },
+            valid_bits_per_sample: 16,
+            channel_mask: channel_mask_for(channels),
+            sub_format: KSDATAFORMAT_SUBTYPE_PCM,
+        }
+    }
+}
+
+/// Inspect a live `GetMixFormat` pointer (which may be a 40-byte
+/// `WAVEFORMATEXTENSIBLE`) and determine whether its sample encoding is IEEE
+/// floating point or integer PCM.
+unsafe fn classify_mix_format(format_ptr: P) -> R<(WaveFormatEx, bool)> {
+    let format = std::ptr::read(format_ptr as *const WaveFormatEx);
+    match format.format_tag {
+        WAVE_FORMAT_PCM => Ok((format, false)),
+        WAVE_FORMAT_IEEE_FLOAT => Ok((format, true)),
+        WAVE_FORMAT_EXTENSIBLE => {
+            if format.cb_size < 22 {
+                return Err(format!(
+                    "The endpoint published a truncated extensible format (cb_size={})",
+                    format.cb_size
+                ));
+            }
+            let ext = std::ptr::read(format_ptr as *const WaveFormatExtensible);
+            if ext.sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                Ok((ext.format, true))
+            } else if ext.sub_format == KSDATAFORMAT_SUBTYPE_PCM {
+                Ok((ext.format, false))
+            } else {
+                Err("The endpoint published an unsupported extensible audio sub-format".into())
+            }
+        }
+        other => Err(format!(
+            "The endpoint published an unsupported audio format tag 0x{other:04x}"
+        )),
+    }
+}
+
+/// Thread-confined WASAPI resources owned exclusively by the MTA audio worker
+/// thread. Never `Send`.
+struct WasapiInner {
     render: Com,
+    client: Com,
     format: WaveFormatEx,
     is_float: bool,
     buffer_frames: u32,
@@ -324,48 +505,70 @@ pub struct PcmStream {
     frames_written: u64,
     underruns: u64,
     started: bool,
+    // Declared LAST so Rust drops `render` and `client` (calling
+    // `IUnknown::Release`) strictly BEFORE `_apartment` calls `CoUninitialize`.
+    _apartment: MtaApartment,
 }
 
-// SAFETY: the render endpoints are shared-mode COM pointers under the
-// multithreaded apartment, not thread-affine state, and ownership of the whole
-// stream transfers with it; the engine only touches it while its shared cell's
-// mutex is held, so a move never aliases a write.
-unsafe impl Send for PcmStream {}
-
-impl PcmStream {
-    /// Open the named render endpoint in shared mode at `rate` Hz over
-    /// `channels` channels with the given buffer latency in milliseconds. An
-    /// empty name or `default` selects the machine's default endpoint. The
-    /// system mixes and resamples the monitoring signal to the endpoint's own
-    /// mix format.
-    pub fn open(device: &str, rate: u32, channels: u32, latency_ms: u32) -> R<Self> {
-        // The caller's rate and channel count describe the monitoring feed; the
-        // endpoint's mix format is what the system actually runs at, and shared
-        // mode resamples between the two. Both are checked here so a caller
-        // that asks for an empty geometry gets an honest refusal, not silence.
-        if rate == 0 || channels == 0 {
-            return Err("The monitoring stream needs a sample rate and a channel count".into());
+impl Drop for WasapiInner {
+    fn drop(&mut self) {
+        if self.started && !self.client.0.is_null() {
+            self.started = false;
+            // SAFETY: the client is live on this owning MTA thread; slot 11 is Stop.
+            let _ = vcall!(self.client, 11);
         }
-        let apartment = Apartment::ensure()?;
-        let mut enumerator = Com::default();
-        // SAFETY: CoCreateInstance takes the class and interface GUIDs, the
-        // aggregation pointer, the context mask and an out pointer.
-        let hr = unsafe {
-            CoCreateInstance(
-                &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
-                0,
-                CLSCTX_ALL,
-                &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
-                &mut enumerator.0 as *mut P as *mut H,
-            )
+    }
+}
+
+impl WasapiInner {
+    fn open(device: &str, rate: u32, channels: u32, latency_ms: u32) -> R<Self> {
+        if rate == 0 || channels == 0 || channels > u32::from(u16::MAX) {
+            return Err("The monitoring stream needs a valid sample rate and channel count".into());
+        }
+        let apartment = MtaApartment::ensure()?;
+        let activate_client = |endpoint: &Com| -> R<Com> {
+            let mut client = Com::default();
+            // SAFETY: the endpoint is live; slot 3 is Activate for IAudioClient.
+            let hr = vcall!(
+                endpoint,
+                3,
+                *const G => &IID_IAUDIO_CLIENT,
+                u32 => CLSCTX_ALL,
+                P => nil(),
+                *mut P => &mut client.0
+            );
+            ck(hr, "Activating the audio client")?;
+            if client.0.is_null() {
+                return Err("Activating the audio client returned null".into());
+            }
+            Ok(client)
         };
-        ck(hr, "The device enumerator")?;
-        let mut endpoint = Com::default();
-        let wanted = device.trim();
-        let selected = if wanted.is_empty() || wanted.eq_ignore_ascii_case("default") {
-            // SAFETY: the enumerator is live; slot 4 is GetDefaultAudioEndpoint.
-            vcall!(enumerator, 4, u32 => DATA_FLOW_RENDER, u32 => ROLE_MULTIMEDIA, *mut P => &mut endpoint.0)
-        } else {
+
+        let endpoint = {
+            let mut enumerator = Com::default();
+            // SAFETY: CoCreateInstance takes class & interface GUIDs and out ptr.
+            let hr = unsafe {
+                CoCreateInstance(
+                    &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
+                    0,
+                    CLSCTX_ALL,
+                    &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
+                    &mut enumerator.0 as *mut P as *mut H,
+                )
+            };
+            ck(hr, "The device enumerator")?;
+            let mut endpoint = Com::default();
+            let wanted = device.trim();
+            let selected = if wanted.is_empty() || wanted.eq_ignore_ascii_case("default") {
+                // SAFETY: the enumerator is live; slot 4 is GetDefaultAudioEndpoint.
+                vcall!(
+                    enumerator,
+                    4,
+                    u32 => DATA_FLOW_RENDER,
+                    u32 => ROLE_MULTIMEDIA,
+                    *mut P => &mut endpoint.0
+                )
+            } else {
                 let mut collection = Com::default();
                 // SAFETY: the enumerator is live; slot 3 is EnumAudioEndpoints.
                 let hr = vcall!(
@@ -393,7 +596,8 @@ impl PcmStream {
                     if vcall!(candidate, 5, *mut *mut u16 => &mut id) < 0 {
                         continue;
                     }
-                    let candidate_id = wide_to_string(id);
+                    // SAFETY: GetId returns a CoTaskMemAlloc UTF-16 string owned by caller.
+                    let candidate_id = unsafe { wide_cotaskmem_to_string(id) };
                     if candidate_id == wanted || candidate_id.ends_with(wanted) {
                         endpoint = candidate;
                         found = true;
@@ -404,51 +608,80 @@ impl PcmStream {
                     return Err(format!("There is no render endpoint named {wanted:?}"));
                 }
                 0
+            };
+            ck(selected, "Selecting the render endpoint")?;
+            endpoint
         };
-        ck(selected, "Selecting the render endpoint")?;
-        let mut client = Com::default();
-        // SAFETY: the endpoint is live; slot 3 is Activate for the audio client.
-        let hr = vcall!(
-            endpoint,
-            3,
-            *const G => &IID_IAUDIO_CLIENT,
-            u32 => CLSCTX_ALL,
-            P => nil(),
-            *mut P => &mut client.0
-        );
-        ck(hr, "Activating the audio client")?;
-        let mut format_ptr: P = nil();
-        // SAFETY: the client is live; slot 8 is GetMixFormat.
-        let hr = vcall!(client, 8, *mut P => &mut format_ptr);
-        ck(hr, "Reading the mix format")?;
-        if format_ptr.is_null() {
-            return Err("The endpoint published no mix format".into());
-        }
-        // SAFETY: format_ptr points at a CoTaskMemAlloc'd WAVEFORMATEX that is
-        // copied out below and freed exactly once.
-        let format = unsafe { std::ptr::read(format_ptr as *const WaveFormatEx) };
-        // SAFETY: the client allocated the format block.
-        unsafe { CoTaskMemFree(format_ptr as *mut u16) };
-        let is_float = format.format_tag == 3
-            || (format.format_tag == WAVE_FORMAT_EXTENSIBLE && format.bits_per_sample == 32);
+
         let buffer_hns = i64::from(latency_ms.max(1)) * 10_000;
-        // SAFETY: the client is live; slot 3 is Initialize with the shared mode,
-        // the buffer duration and the mix format just read.
-        let hr = vcall!(
+        let requested = build_requested_pcm16_format(rate, channels as u16);
+
+        // First attempt: initialize in shared mode at the caller's exact sample
+        // rate and channel geometry using WASAPI's built-in AUTOCONVERTPCM + SRC.
+        let mut client = activate_client(&endpoint)?;
+        let auto_flags =
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        // SAFETY: `requested` is a valid, properly sized WaveFormatEx (cb_size=0)
+        // or WaveFormatExtensible (cb_size=22) kept live across Initialize.
+        let auto_hr = vcall!(
             client,
             3,
             u32 => SHARE_MODE_SHARED,
-            u32 => 0,
+            u32 => auto_flags,
             i64 => buffer_hns,
             i64 => 0,
-            P => &format as *const WaveFormatEx as P,
+            P => &requested as *const WaveFormatExtensible as P,
             P => nil()
         );
-        ck(hr, "Initializing the audio client")?;
+
+        let (format, is_float) = if auto_hr >= 0 {
+            (requested.format, false)
+        } else {
+            // Fall back to the endpoint's native shared-mode mix format.
+            // Re-activate a clean IAudioClient and keep the CoTaskMemAlloc'd
+            // WAVEFORMATEXTENSIBLE pointer alive across IAudioClient::Initialize.
+            drop(client);
+            client = activate_client(&endpoint)?;
+            let mut format_ptr: P = nil();
+            // SAFETY: the client is live; slot 8 is GetMixFormat.
+            let hr = vcall!(client, 8, *mut P => &mut format_ptr);
+            ck(hr, "Reading the mix format")?;
+            if format_ptr.is_null() {
+                return Err("The endpoint published no mix format".into());
+            }
+            let mix_guard = CoTaskMemBlock(format_ptr);
+            // SAFETY: `mix_guard.0` points to the full live WAVEFORMATEX or
+            // WAVEFORMATEXTENSIBLE allocated by GetMixFormat.
+            let (mix_format, mix_is_float) = unsafe { classify_mix_format(mix_guard.0)? };
+            // SAFETY: pass the full un-truncated `mix_guard.0` pointer directly
+            // to IAudioClient::Initialize BEFORE `mix_guard` frees it.
+            let hr = vcall!(
+                client,
+                3,
+                u32 => SHARE_MODE_SHARED,
+                u32 => 0,
+                i64 => buffer_hns,
+                i64 => 0,
+                P => mix_guard.0,
+                P => nil()
+            );
+            drop(mix_guard);
+            ck(hr, "Initializing the audio client")?;
+            (mix_format, mix_is_float)
+        };
+
         let mut render = Com::default();
-        // SAFETY: the client is live; slot 14 is GetService for the render client.
-        let hr = vcall!(client, 14, *const G => &IID_IAUDIO_RENDER_CLIENT, *mut P => &mut render.0);
+        // SAFETY: the client is live; slot 14 is GetService for IAudioRenderClient.
+        let hr = vcall!(
+            client,
+            14,
+            *const G => &IID_IAUDIO_RENDER_CLIENT,
+            *mut P => &mut render.0
+        );
         ck(hr, "Getting the render client")?;
+        if render.0.is_null() {
+            return Err("Getting the render client returned null".into());
+        }
         let mut buffer_frames: u32 = 0;
         // SAFETY: the client is live; slot 4 is GetBufferSize.
         let hr = vcall!(client, 4, *mut u32 => &mut buffer_frames);
@@ -456,10 +689,10 @@ impl PcmStream {
         // SAFETY: the client is live; slot 10 is Start.
         let hr = vcall!(client, 10);
         ck(hr, "Starting the audio client")?;
+
         Ok(Self {
-            _apartment: apartment,
-            client,
             render,
+            client,
             is_float,
             buffer_frames: buffer_frames.max(1),
             sample_rate: format.samples_per_sec.max(1),
@@ -468,35 +701,51 @@ impl PcmStream {
             frames_written: 0,
             underruns: 0,
             started: true,
+            _apartment: apartment,
         })
     }
 
-    /// Write interleaved samples and report the frames the endpoint accepted.
-    ///
-    /// The samples arrive as signed sixteen bit interleaved frames at the
-    /// stream's own rate and channel count; they are converted to the mix
-    /// format - left as integer PCM or scaled to floating point - as the
-    /// endpoint requires.
-    pub fn write_i16_interleaved(&mut self, samples: &[i16]) -> R<u64> {
+    fn write_i16_interleaved(&mut self, samples: &[i16]) -> R<u64> {
         if !self.started {
             return Err("The monitoring stream is stopped".into());
         }
+        let channels = self.channels.max(1) as usize;
+        if samples.len() % channels != 0 {
+            return Err(format!(
+                "Interleaved sample count {} is not a multiple of channel count {channels}",
+                samples.len()
+            ));
+        }
         let frame_bytes = usize::from(self.format.block_align.max(1));
-        let total_frames = samples.len() / self.channels as usize;
+        let total_frames = samples.len() / channels;
         let mut written_frames = 0usize;
         let mut offset = 0usize;
+        let mut checked_underrun = false;
+        let mut stall_started: Option<Instant> = None;
         while written_frames < total_frames {
             let mut padding: u32 = 0;
             // SAFETY: the client is live; slot 6 is GetCurrentPadding.
             let hr = vcall!(self.client, 6, *mut u32 => &mut padding);
             ck(hr, "Reading the stream padding")?;
+            // A true underrun occurs when an active stream that already queued
+            // audio runs completely dry (`padding == 0`) before refilling.
+            if !checked_underrun {
+                checked_underrun = true;
+                if self.frames_written > 0 && padding == 0 {
+                    self.underruns += 1;
+                }
+            }
             let available = self.buffer_frames.saturating_sub(padding) as usize;
             if available == 0 {
-                // The buffer is full; wait for the endpoint to consume it.
-                self.underruns += 1;
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                // Render buffer full is normal backpressure, not an underrun.
+                let start = *stall_started.get_or_insert_with(Instant::now);
+                if start.elapsed() >= WRITE_STALL_TIMEOUT {
+                    return Err("The audio render endpoint stopped consuming frames".into());
+                }
+                thread::sleep(Duration::from_millis(2));
                 continue;
             }
+            stall_started = None;
             let take = available.min(total_frames - written_frames);
             let mut data: P = nil();
             // SAFETY: the render client is live; slot 3 is GetBuffer.
@@ -506,32 +755,213 @@ impl PcmStream {
                 return Err("The render buffer is unavailable".into());
             }
             // SAFETY: data points at `take` frames of `frame_bytes` bytes the
-            // render client reserved; the loop writes exactly that many.
+            // render client reserved; `write_frame_samples` zeroes and fills it.
             unsafe {
-                let destination = std::slice::from_raw_parts_mut(data as *mut u8, take * frame_bytes);
-                write_frame_samples(destination, &samples[offset..], self.channels as usize, take, self.is_float, self.format.bits_per_sample);
+                let destination =
+                    std::slice::from_raw_parts_mut(data as *mut u8, take * frame_bytes);
+                write_frame_samples(
+                    destination,
+                    &samples[offset..],
+                    channels,
+                    take,
+                    self.is_float,
+                    self.format.bits_per_sample,
+                );
             }
             // SAFETY: the render client is live; slot 4 is ReleaseBuffer.
             let hr = vcall!(self.render, 4, u32 => take as u32, u32 => RELEASE_BUFFER_NONE);
             ck(hr, "Releasing the render buffer")?;
-            offset += take * self.channels as usize;
+            offset += take * channels;
             written_frames += take;
         }
         self.frames_written += written_frames as u64;
         Ok(written_frames as u64)
     }
 
-    /// The sample rate the endpoint's mix format runs at.
+    fn stop(&mut self) -> R<()> {
+        if !self.started {
+            return Ok(());
+        }
+        self.started = false;
+        // SAFETY: the client is live; slot 11 is Stop.
+        let hr = vcall!(self.client, 11);
+        ck(hr, "Stopping the audio client")
+    }
+
+    fn drain(&mut self) -> R<()> {
+        if !self.started {
+            return Ok(());
+        }
+        let deadline = Instant::now()
+            + Duration::from_millis(
+                (u64::from(self.buffer_frames.max(1)).saturating_mul(1_000)
+                    / u64::from(self.sample_rate.max(1)))
+                    + 50,
+            );
+        loop {
+            let mut padding: u32 = 0;
+            // SAFETY: the client is live; slot 6 is GetCurrentPadding.
+            let hr = vcall!(self.client, 6, *mut u32 => &mut padding);
+            if hr < 0 || padding == 0 || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        self.stop()
+    }
+}
+
+struct OpenedMeta {
+    sample_rate: u32,
+    channels: u32,
+    is_float: bool,
+}
+
+enum StreamCommand {
+    Write {
+        samples: Vec<i16>,
+        reply: Sender<R<(u64, u64, u64)>>,
+    },
+    Drain {
+        reply: Sender<R<()>>,
+    },
+    Stop {
+        reply: Sender<R<()>>,
+    },
+    Shutdown,
+}
+
+fn run_wasapi_worker(
+    device: String,
+    rate: u32,
+    channels: u32,
+    latency_ms: u32,
+    init_tx: Sender<R<OpenedMeta>>,
+    rx: Receiver<StreamCommand>,
+) {
+    let mut inner = match WasapiInner::open(&device, rate, channels, latency_ms) {
+        Ok(inner) => {
+            let meta = OpenedMeta {
+                sample_rate: inner.sample_rate,
+                channels: inner.channels,
+                is_float: inner.is_float,
+            };
+            let _ = init_tx.send(Ok(meta));
+            inner
+        }
+        Err(error) => {
+            let _ = init_tx.send(Err(error));
+            return;
+        }
+    };
+
+    while let Ok(command) = rx.recv() {
+        match command {
+            StreamCommand::Write { samples, reply } => {
+                let res = inner
+                    .write_i16_interleaved(&samples)
+                    .map(|written| (written, inner.frames_written, inner.underruns));
+                let _ = reply.send(res);
+            }
+            StreamCommand::Drain { reply } => {
+                let _ = reply.send(inner.drain());
+            }
+            StreamCommand::Stop { reply } => {
+                let _ = reply.send(inner.stop());
+            }
+            StreamCommand::Shutdown => break,
+        }
+    }
+    // `inner` drops right here on this exact MTA thread:
+    // 1. WasapiInner::drop stops the audio client if still running.
+    // 2. `render` and `client` call IUnknown::Release.
+    // 3. `_apartment` calls CoUninitialize on this same thread.
+}
+
+/// A live shared-mode render stream backed by a thread-confined MTA WASAPI
+/// worker. Naturally `Send` with zero `unsafe impl Send`.
+pub struct PcmStream {
+    tx: Sender<StreamCommand>,
+    worker: Option<JoinHandle<()>>,
+    sample_rate: u32,
+    channels: u32,
+    is_float: bool,
+    frames_written: u64,
+    underruns: u64,
+    started: bool,
+}
+
+impl PcmStream {
+    /// Open the named render endpoint in shared mode at `rate` Hz over
+    /// `channels` channels with the given buffer latency in milliseconds. An
+    /// empty name or `default` selects the machine's default endpoint.
+    pub fn open(device: &str, rate: u32, channels: u32, latency_ms: u32) -> R<Self> {
+        if rate == 0 || channels == 0 {
+            return Err("The monitoring stream needs a sample rate and a channel count".into());
+        }
+        let (init_tx, init_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let owned_device = device.to_owned();
+        let worker = thread::Builder::new()
+            .name("disc-wasapi-out".into())
+            .spawn(move || {
+                run_wasapi_worker(owned_device, rate, channels, latency_ms, init_tx, cmd_rx);
+            })
+            .map_err(|error| format!("Could not start the Windows audio output thread: {error}"))?;
+        let meta = init_rx
+            .recv()
+            .map_err(|_| "The Windows audio output thread terminated during open".to_string())??;
+        Ok(Self {
+            tx: cmd_tx,
+            worker: Some(worker),
+            sample_rate: meta.sample_rate,
+            channels: meta.channels,
+            is_float: meta.is_float,
+            frames_written: 0,
+            underruns: 0,
+            started: true,
+        })
+    }
+
+    /// Write interleaved signed sixteen bit samples and report the frames the
+    /// endpoint accepted.
+    pub fn write_i16_interleaved(&mut self, samples: &[i16]) -> R<u64> {
+        if !self.started {
+            return Err("The monitoring stream is stopped".into());
+        }
+        let channels = self.channels.max(1) as usize;
+        if samples.len() % channels != 0 {
+            return Err(format!(
+                "Interleaved sample count {} is not a multiple of channel count {channels}",
+                samples.len()
+            ));
+        }
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(StreamCommand::Write {
+                samples: samples.to_vec(),
+                reply: reply_tx,
+            })
+            .map_err(|_| "The Windows audio output thread is no longer running".to_string())?;
+        let (written, total_written, underruns) = reply_rx
+            .recv()
+            .map_err(|_| "The Windows audio output thread closed during write".to_string())??;
+        self.frames_written = total_written;
+        self.underruns = underruns;
+        Ok(written)
+    }
+
+    /// The sample rate the stream runs at.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
 
-    /// The channel count the endpoint's mix format carries.
+    /// The channel count the stream carries.
     pub fn channels(&self) -> u32 {
         self.channels
     }
 
-    /// Whether the mix format carries floating point samples.
+    /// Whether the stream carries floating point samples.
     pub fn is_float(&self) -> bool {
         self.is_float
     }
@@ -541,8 +971,7 @@ impl PcmStream {
         self.frames_written
     }
 
-    /// The number of times the stream had to wait for the endpoint to consume
-    /// its buffer, the shared-mode counterpart of an underrun.
+    /// The number of times the endpoint drained dry before being refilled.
     pub fn underruns(&self) -> u64 {
         self.underruns
     }
@@ -553,19 +982,32 @@ impl PcmStream {
             return Ok(());
         }
         self.started = false;
-        // SAFETY: the client is live; slot 11 is Stop.
-        let hr = vcall!(self.client, 11);
-        ck(hr, "Stopping the audio client")
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self.tx.send(StreamCommand::Stop { reply: reply_tx }).is_ok() {
+            reply_rx
+                .recv()
+                .map_err(|_| "The Windows audio output thread closed during stop".to_string())??;
+        }
+        Ok(())
     }
 
-    /// Wait until the endpoint has consumed the queued frames, then stop. The
-    /// shared-mode client exposes no drain, so the buffer length at the current
-    /// rate is the bound on how long a caller waits.
+    /// Wait until the endpoint has consumed the queued frames, then stop.
     pub fn drain(&mut self) -> R<()> {
-        let frames = self.buffer_frames.max(1) as u64;
-        let millis = (frames.saturating_mul(1_000) / u64::from(self.sample_rate)) + 20;
-        std::thread::sleep(std::time::Duration::from_millis(millis));
-        self.stop()
+        if !self.started {
+            return Ok(());
+        }
+        self.started = false;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .tx
+            .send(StreamCommand::Drain { reply: reply_tx })
+            .is_ok()
+        {
+            reply_rx
+                .recv()
+                .map_err(|_| "The Windows audio output thread closed during drain".to_string())??;
+        }
+        Ok(())
     }
 
     /// The state the stream reports, as a plain word.
@@ -578,8 +1020,19 @@ impl PcmStream {
     }
 }
 
-/// Copy `take` interleaved frames from `source` into `destination`, converting
-/// signed sixteen bit samples to the mix format's sample width and kind.
+impl Drop for PcmStream {
+    fn drop(&mut self) {
+        self.started = false;
+        let _ = self.tx.send(StreamCommand::Shutdown);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Copy `take` interleaved frames from `source` into `destination`, zeroing
+/// the destination buffer first and converting signed 16-bit samples to the
+/// mix format's exact sample width and MSB alignment.
 fn write_frame_samples(
     destination: &mut [u8],
     source: &[i16],
@@ -588,45 +1041,57 @@ fn write_frame_samples(
     is_float: bool,
     bits_per_sample: u16,
 ) {
-    let frame_bytes = destination.len() / take.max(1);
+    destination.fill(0);
+    if take == 0 || channels == 0 {
+        return;
+    }
+    let frame_bytes = destination.len() / take;
+    let slot_bytes = frame_bytes / channels;
+    let sample_bytes = usize::from(bits_per_sample / 8).min(slot_bytes);
     for frame in 0..take {
         for channel in 0..channels {
             let sample = source
                 .get(frame * channels + channel)
                 .copied()
                 .unwrap_or(0);
-            let at = frame * frame_bytes + channel * (frame_bytes / channels.max(1));
+            let at = frame * frame_bytes + channel * slot_bytes;
+            if at + slot_bytes > destination.len() {
+                continue;
+            }
             if is_float {
-                let value = sample as f32 / 32768.0;
-                let bytes = value.to_le_bytes();
-                let width = (bits_per_sample / 8).max(4) as usize;
-                for (index, byte) in bytes.iter().take(width).enumerate() {
-                    if at + index < destination.len() {
-                        destination[at + index] = *byte;
-                    }
+                if sample_bytes >= 8 {
+                    let bytes = (f64::from(sample) / 32768.0).to_le_bytes();
+                    destination[at..at + 8].copy_from_slice(&bytes);
+                } else if sample_bytes >= 4 {
+                    let bytes = (f32::from(sample) / 32768.0).to_le_bytes();
+                    destination[at..at + 4].copy_from_slice(&bytes);
                 }
             } else {
-                let width = (bits_per_sample / 8).max(2) as usize;
-                let value = sample.to_le_bytes();
-                for (index, byte) in value.iter().take(width).enumerate() {
-                    if at + index < destination.len() {
-                        destination[at + index] = *byte;
+                match sample_bytes {
+                    0 => {}
+                    1 => {
+                        // Unsigned 8-bit PCM centered at 128.
+                        let u = ((i32::from(sample) >> 8) + 128).clamp(0, 255) as u8;
+                        destination[at] = u;
+                    }
+                    2 => {
+                        destination[at..at + 2].copy_from_slice(&sample.to_le_bytes());
+                    }
+                    3 => {
+                        // 24-bit signed little-endian PCM: MSB-aligned, LSB zeroed.
+                        let bytes = sample.to_le_bytes();
+                        destination[at] = 0;
+                        destination[at + 1] = bytes[0];
+                        destination[at + 2] = bytes[1];
+                    }
+                    _ => {
+                        // 32-bit (or wider container) signed LE PCM: MSB-aligned,
+                        // lower bits zeroed via destination.fill(0) above.
+                        let shifted = (i32::from(sample) << 16).to_le_bytes();
+                        let start = at + sample_bytes - 4;
+                        destination[start..start + 4].copy_from_slice(&shifted);
                     }
                 }
-            }
-        }
-    }
-}
-
-impl Drop for PcmStream {
-    fn drop(&mut self) {
-        if self.started {
-            self.started = false;
-            // SAFETY: the client is live; slot 11 is Stop.
-            unsafe {
-                let vtbl = *(self.client.0 as *const *const P);
-                let stop: unsafe extern "system" fn(P) -> i32 = std::mem::transmute(*vtbl.add(11));
-                stop(self.client.0);
             }
         }
     }

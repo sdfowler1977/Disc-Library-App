@@ -41,6 +41,7 @@ use super::stream::{
     StreamTracks,
 };
 use super::StudioSession;
+use crate::live_chapter_markers;
 use crate::recording_pause::{PauseController, PauseState, PauseStatus};
 use crate::replay_buffer::{ReplayBuffer, ReplayPacket, PacketKind as ReplayKind};
 
@@ -211,6 +212,7 @@ pub struct LiveCaptureControl {
     pub pending_transition: Option<(String, u64)>,
     pub tracks: std::collections::BTreeMap<u64, (bool, f64)>,
     pub solo_tracks: std::collections::BTreeSet<u64>,
+    pub monitor_modes: std::collections::BTreeMap<u64, crate::audio_monitor::MonitorMode>,
     pub track_levels: std::collections::BTreeMap<u64, (f32, f32)>,
     pub latest_program_frame: Option<Frame>,
     pub latest_metrics: Option<LiveCaptureMetrics>,
@@ -567,6 +569,9 @@ struct Recording {
     sink: Box<dyn PacketSink>,
     output: PathBuf,
     backend: String,
+    /// RAII guard for the live chapter marker session of a recording whose
+    /// writer does not own its own `Drop` cleanup (Windows Media Foundation).
+    markers: Option<live_chapter_markers::LiveSessionGuard>,
 }
 
 /// The presentation timestamp and the duration of one audio block, in the
@@ -623,10 +628,11 @@ fn run(
 
     // The recording file: the platform encoder writes the composited
     // picture into a real media file, optionally gated by Audials-grade ad auto-skip.
-    let recording = open_recording(&mut session, settings, &out_dir, name)?;
+    let recording = open_recording(&mut session, settings, &out_dir, name, &pause)?;
     let output = recording.output.clone();
     let mut backend = recording.backend.clone();
     let ad_skip_gate = Arc::new(AtomicBool::new(false));
+    let trailing_markers = recording.markers;
     session.add_sink(Box::new(AdGateSink {
         inner: Box::new(PausingSink {
             inner: recording.sink,
@@ -844,6 +850,8 @@ fn run(
         backend.push_str("; ");
         backend.push_str(&note);
     }
+    crate::engine_cli::sync_audio_monitor_routing_from_settings();
+    let mut last_monitor_autostart_rev: Option<u64> = None;
     let mut prev_canvas: Option<Frame> = None;
     let mut idle_since_ms: Option<u64> = None;
     let mut last_window_probe_ms: Option<u64> = None;
@@ -868,16 +876,17 @@ fn run(
                 os_window_process = fg_process;
             }
         }
-        let (scene, pending_tr, tracks, solo_tracks) = if let Some(control) = &control {
+        let (scene, pending_tr, tracks, solo_tracks, control_monitor_modes) = if let Some(control) = &control {
             let mut control = control.lock().map_err(|_| "Capture control lock failed".to_string())?;
             (
                 control.scene.take(),
                 control.pending_transition.take(),
                 control.tracks.clone(),
                 control.solo_tracks.clone(),
+                control.monitor_modes.clone(),
             )
         } else {
-            (None, None, Default::default(), Default::default())
+            (None, None, Default::default(), Default::default(), Default::default())
         };
         if let Some(name) = scene {
             let prev_active = session.scenes().active;
@@ -902,6 +911,11 @@ fn run(
                 session.begin_transition(prev_active, &tr_kind, tr_dur, Some(pts));
             }
         }
+        let live_routing = crate::audio_monitor::live_routing_snapshot();
+        let mut effective_monitor_modes = live_routing.track_modes.clone();
+        for (&tid, &mode) in &control_monitor_modes {
+            effective_monitor_modes.insert(tid, mode);
+        }
         let (loopback_chunk, mic_chunk) = audio.read_inputs();
         let mixed = mix_scene_audio(
             &mut session,
@@ -910,9 +924,26 @@ fn run(
             mic_chunk,
             &tracks,
             &solo_tracks,
+            &effective_monitor_modes,
+            live_routing.default_mode,
             &audio_dsp,
             &mut audio_dsp_state,
         )?;
+        if let Some(ref mon_chunk) = mixed.monitor {
+            if !crate::audio_monitor::is_running()
+                && last_monitor_autostart_rev != Some(live_routing.revision)
+            {
+                last_monitor_autostart_rev = Some(live_routing.revision);
+                // Scoped auto-start: missing/disabled playback hardware must
+                // never interrupt or fail live capture or recording.
+                let _ = crate::engine_cli::auto_start_audio_monitor_from_settings();
+            }
+            let _ = crate::audio_monitor::push_live_monitor_pcm(
+                mon_chunk.sample_rate,
+                u32::from(mon_chunk.channels),
+                &mon_chunk.samples,
+            );
+        }
         let chunk = mixed.program;
         let vod_replay_bytes = mixed.stream_override.as_ref().map(|c| {
             let mut bytes = Vec::with_capacity(c.samples.len() * 2);
@@ -1145,6 +1176,8 @@ fn run(
         }
     }
     ad_skip_gate.store(false, Ordering::Relaxed);
+    // If `session.finish()` fails, `trailing_markers` (a `LiveSessionGuard`)
+    // drops automatically, marking the session stopped and clearing `CURRENT`.
     session.finish()?;
     if auto_chapter_markers && !chapter_markers.is_empty() {
         let sidecar = output.with_extension("chapters.json");
@@ -1166,6 +1199,9 @@ fn run(
         if let Ok(text) = serde_json::to_string_pretty(&payload) {
             let _ = std::fs::write(sidecar, text);
         }
+    }
+    if let Some(guard) = trailing_markers {
+        guard.finalize(&output)?;
     }
 
     let failed_notes: Vec<String> = destination_failures
@@ -1520,6 +1556,7 @@ fn apply_live_audio_restoration(samples: &mut [f64], preset: &str) {
 
 struct MixedSceneAudio {
     program: Option<AudioChunk>,
+    monitor: Option<AudioChunk>,
     stream_override: Option<AudioChunk>,
     isolated_mic: Option<AudioChunk>,
     isolated_desktop: Option<AudioChunk>,
@@ -1539,6 +1576,7 @@ fn scale_pcm_chunk(audio: &AudioChunk, level: f64) -> AudioChunk {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mix_scene_audio(
     session: &mut StudioSession,
     pts_ms: u64,
@@ -1546,6 +1584,8 @@ fn mix_scene_audio(
     mic_input: Option<AudioChunk>,
     tracks: &std::collections::BTreeMap<u64, (bool, f64)>,
     solo_tracks: &std::collections::BTreeSet<u64>,
+    monitor_modes: &std::collections::BTreeMap<u64, crate::audio_monitor::MonitorMode>,
+    default_monitor_mode: crate::audio_monitor::MonitorMode,
     dsp: &AudioMixDspConfig,
     dsp_state: &mut AudioMixDspState,
 ) -> R<MixedSceneAudio> {
@@ -1583,9 +1623,16 @@ fn mix_scene_audio(
             None => 1.0,
         }
     };
+    let mode_for = |track: u64| -> crate::audio_monitor::MonitorMode {
+        monitor_modes
+            .get(&track)
+            .copied()
+            .unwrap_or(default_monitor_mode)
+    };
 
     let mut measured = std::collections::BTreeMap::<u64, (f32, f32)>::new();
     let mut samples = Vec::<f64>::new();
+    let mut monitor_samples = Vec::<f64>::new();
     let need_separate_stream = dsp.stream_audio_track > 1 || dsp.vod_track_enabled;
     let mut stream_samples = Vec::<f64>::new();
     let mut isolated_desktop: Option<AudioChunk> = None;
@@ -1603,6 +1650,7 @@ fn mix_scene_audio(
         Ok(())
     };
     if let Some(audio) = loopback {
+        let loop_mode = mode_for(1);
         let loop_gain = if !dsp.desktop_capture_enabled
             || (any_input_solo && !solo_tracks.contains(&1))
         {
@@ -1610,34 +1658,48 @@ fn mix_scene_audio(
         } else {
             1.0
         };
-        add_to(&mut samples, &audio, loop_gain)?;
-        if need_separate_stream && dsp.stream_audio_track == 1 {
-            add_to(&mut stream_samples, &audio, loop_gain)?;
+        if loop_mode.is_program() {
+            add_to(&mut samples, &audio, loop_gain)?;
+            if need_separate_stream && dsp.stream_audio_track == 1 {
+                add_to(&mut stream_samples, &audio, loop_gain)?;
+            }
+            if loop_gain > 0.0 {
+                isolated_desktop = Some(scale_pcm_chunk(&audio, loop_gain));
+            }
         }
-        if loop_gain > 0.0 {
-            isolated_desktop = Some(scale_pcm_chunk(&audio, loop_gain));
+        if loop_mode.is_monitored() {
+            let mon_gain = loop_gain * gain(1);
+            if mon_gain > 0.0 {
+                add_to(&mut monitor_samples, &audio, mon_gain)?;
+            }
         }
     }
     // Track 2: Live OS Microphone / Aux 1 capture (`WasapiMicCapture` on Windows, PipeWire/ALSA on Linux).
     let mut next_scene_track_id = 2u64;
     if let Some(mic_audio) = mic_input {
+        let mic_mode = mode_for(2);
         let mic_gain = gain(2);
         measured.insert(2, measure_pcm_meter(&mic_audio.samples, mic_gain, &dsp.meter_type));
-        add_to(&mut samples, &mic_audio, mic_gain)?;
-        if mic_gain > 0.0 {
-            isolated_mic = Some(scale_pcm_chunk(&mic_audio, mic_gain));
-        }
-        if need_separate_stream {
-            let include_in_stream = if dsp.stream_audio_track > 1 {
-                dsp.stream_audio_track == 2
-            } else {
-                !(dsp.vod_track_enabled && dsp.vod_track_index == 2)
-            };
-            if include_in_stream {
-                add_to(&mut stream_samples, &mic_audio, mic_gain)?;
-            } else if stream_samples.len() < mic_audio.samples.len() {
-                stream_samples.resize(mic_audio.samples.len(), 0.0);
+        if mic_mode.is_program() {
+            add_to(&mut samples, &mic_audio, mic_gain)?;
+            if mic_gain > 0.0 {
+                isolated_mic = Some(scale_pcm_chunk(&mic_audio, mic_gain));
             }
+            if need_separate_stream {
+                let include_in_stream = if dsp.stream_audio_track > 1 {
+                    dsp.stream_audio_track == 2
+                } else {
+                    !(dsp.vod_track_enabled && dsp.vod_track_index == 2)
+                };
+                if include_in_stream {
+                    add_to(&mut stream_samples, &mic_audio, mic_gain)?;
+                } else if stream_samples.len() < mic_audio.samples.len() {
+                    stream_samples.resize(mic_audio.samples.len(), 0.0);
+                }
+            }
+        }
+        if mic_mode.is_monitored() && mic_gain > 0.0 {
+            add_to(&mut monitor_samples, &mic_audio, mic_gain)?;
         }
         next_scene_track_id = 3;
     }
@@ -1649,25 +1711,40 @@ fn mix_scene_audio(
         let Some(audio) = source.take_audio(pts_ms)? else {
             continue;
         };
+        let tr_mode = mode_for(track_id);
         let tr_gain = gain(track_id);
         measured.insert(track_id, measure_pcm_meter(&audio.samples, tr_gain, &dsp.meter_type));
-        add_to(&mut samples, &audio, tr_gain)?;
-        if need_separate_stream {
-            let include_in_stream = if dsp.stream_audio_track > 1 {
-                track_id == dsp.stream_audio_track
-            } else {
-                !(dsp.vod_track_enabled && track_id == dsp.vod_track_index)
-            };
-            if include_in_stream {
-                add_to(&mut stream_samples, &audio, tr_gain)?;
-            } else if stream_samples.len() < audio.samples.len() {
-                stream_samples.resize(audio.samples.len(), 0.0);
+        if tr_mode.is_program() {
+            add_to(&mut samples, &audio, tr_gain)?;
+            if need_separate_stream {
+                let include_in_stream = if dsp.stream_audio_track > 1 {
+                    track_id == dsp.stream_audio_track
+                } else {
+                    !(dsp.vod_track_enabled && track_id == dsp.vod_track_index)
+                };
+                if include_in_stream {
+                    add_to(&mut stream_samples, &audio, tr_gain)?;
+                } else if stream_samples.len() < audio.samples.len() {
+                    stream_samples.resize(audio.samples.len(), 0.0);
+                }
             }
         }
+        if tr_mode.is_monitored() && tr_gain > 0.0 {
+            add_to(&mut monitor_samples, &audio, tr_gain)?;
+        }
     }
+    let monitor_out = (!monitor_samples.is_empty()).then(|| AudioChunk {
+        sample_rate: 48_000,
+        channels: 2,
+        samples: monitor_samples
+            .into_iter()
+            .map(|value| value.round().clamp(-32768.0, 32767.0) as i16)
+            .collect(),
+    });
     if samples.is_empty() {
         return Ok(MixedSceneAudio {
             program: None,
+            monitor: monitor_out,
             stream_override: None,
             isolated_mic,
             isolated_desktop,
@@ -1756,6 +1833,7 @@ fn mix_scene_audio(
             channels: 2,
             samples: out_samples,
         }),
+        monitor: monitor_out,
         stream_override: stream_out,
         isolated_mic,
         isolated_desktop,
@@ -1962,6 +2040,23 @@ fn register_scene_sources(
                 session
                     .registry_mut()
                     .register_network_stream(&id, &id, stop.clone())?;
+            }
+            SourceKind::WhepStream if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                match super::whep::parse_source_target(&id)? {
+                    super::whep::WhepSourceTarget::Local { endpoint, resource } => {
+                        session
+                            .registry_mut()
+                            .register_whep(&id, &endpoint, &resource, stop.clone())?;
+                    }
+                    super::whep::WhepSourceTarget::RemoteUrl(url) => {
+                        session
+                            .registry_mut()
+                            .register_whep_url(&id, &url, None, stop.clone())?;
+                    }
+                }
             }
             _ => {}
         }
@@ -3089,6 +3184,7 @@ fn open_recording(
     settings: &EngineSettings,
     out_dir: &Path,
     name: &str,
+    pause: &Arc<Mutex<PauseController>>,
 ) -> R<Recording> {
     use std::time::SystemTime;
 
@@ -3104,7 +3200,13 @@ fn open_recording(
         SystemTime::now(),
         parsed_container.key(),
     );
-    if parsed_container != crate::container_recording::RecordingContainer::Mp4 {
+    let registry = crate::engine_cli::runtime_settings().ok();
+    let live_settings = live_chapter_markers::LiveSettings::from_registry(
+        registry.as_ref().unwrap_or(&crate::settings_registry::SettingsRegistry::default()),
+    );
+    let needs_split = !live_settings.split_mode.trim().is_empty()
+        && !live_settings.split_mode.eq_ignore_ascii_case("none");
+    if parsed_container != crate::container_recording::RecordingContainer::Mp4 || needs_split {
         let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
             parsed_container,
             config.width as usize,
@@ -3113,18 +3215,25 @@ fn open_recording(
             settings.studio.video_bitrate_kbps.max(64),
             Some((48_000, 2)),
         );
-        if let Ok(reg) = crate::engine_cli::runtime_settings() {
-            opts.apply_registry(&reg)?;
+        if let Some(reg) = registry.as_ref() {
+            opts.apply_registry(reg)?;
         }
         opts.container = parsed_container;
         opts.rate_control = settings.studio.rate_control.clone();
         opts.video_codec =
             crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
-        let sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
+        let mut sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
+        let markers = live_chapter_markers::LiveMarkerSession::start(
+            output.clone(),
+            live_settings,
+        )?;
+        live_chapter_markers::attach_pause_controller(&markers, pause);
+        sink.attach_markers(markers)?;
         return Ok(Recording {
             sink: Box::new(OwnedContainerSink { sink: Some(sink) }),
             output,
             backend: format!("Studio compositor + owned Rust {}", parsed_container.label()),
+            markers: None,
         });
     }
     let mut video = settings::video_settings(
@@ -3176,6 +3285,22 @@ fn open_recording(
         profile.bit_depth,
         profile.pixel_format.label(),
     );
+    let markers = live_chapter_markers::LiveMarkerSession::start(
+        output.clone(),
+        live_settings,
+    )?;
+    live_chapter_markers::attach_pause_controller(&markers, pause);
+    // The Media Foundation writer holds no marker session of its own and does
+    // not support segment rotation, so the recording registers the session
+    // itself, marks splitting unsupported, and guards it with an RAII guard.
+    {
+        let mut held = markers
+            .lock()
+            .map_err(|_| "The marker session is busy".to_owned())?;
+        held.set_split_supported(false);
+        held.begin_segment(output.clone(), 0);
+    }
+    live_chapter_markers::register(markers.clone());
     Ok(Recording {
         sink: Box::new(Mp4Sink::new(
             writer,
@@ -3187,6 +3312,7 @@ fn open_recording(
         )),
         output,
         backend,
+        markers: Some(live_chapter_markers::LiveSessionGuard::new(markers)),
     })
 }
 
@@ -3234,6 +3360,7 @@ fn open_recording(
     settings: &EngineSettings,
     out_dir: &Path,
     name: &str,
+    pause: &Arc<Mutex<PauseController>>,
 ) -> R<Recording> {
     let config = *session.encoder_config();
     std::fs::create_dir_all(out_dir).map_err(|error| error.to_string())?;
@@ -3258,11 +3385,21 @@ fn open_recording(
     if settings.studio.keyframe_interval_frames > 0 {
         opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
     }
-    let sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
+    let mut sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
+    let markers = live_chapter_markers::LiveMarkerSession::start(
+        output.clone(),
+        live_chapter_markers::LiveSettings::from_registry(
+            &crate::engine_cli::runtime_settings()
+                .unwrap_or_default(),
+        ),
+    )?;
+    live_chapter_markers::attach_pause_controller(&markers, pause);
+    sink.attach_markers(markers)?;
     Ok(Recording {
         sink: Box::new(OwnedContainerSink { sink: Some(sink) }),
         output,
         backend: format!("Product video encoder ({})", container.label()),
+        markers: None,
     })
 }
 
@@ -3718,6 +3855,8 @@ mod tests {
             Some(mic),
             &Default::default(),
             &Default::default(),
+            &Default::default(),
+            crate::audio_monitor::MonitorMode::Off,
             &dsp,
             &mut state,
         )
@@ -3736,6 +3875,126 @@ mod tests {
             samples: vec![0; 256],
         };
         assert_eq!(measure_k_weighted_lufs(&silent), -70.0);
+    }
+
+    #[test]
+    fn mix_scene_audio_enforces_monitor_only_program_exclusion_and_feeds_monitor_bus() {
+        use crate::audio_monitor::MonitorMode;
+
+        let settings = EngineSettings::default();
+        let scenes = super::super::scene::SceneSet::default_set();
+        let mut session = StudioSession::new(&settings, scenes).unwrap();
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        dsp.limiter_enabled = false;
+        let mut state = AudioMixDspState::default();
+
+        // Track 1 (desktop loopback): 440 Hz tone; Track 2 (mic): 1000 Hz tone.
+        let make_tone = |hz: f64, amp: f64| -> AudioChunk {
+            let mut out = Vec::with_capacity(960);
+            for i in 0..480usize {
+                let s = ((2.0 * std::f64::consts::PI * hz * i as f64 / 48_000.0).sin() * amp)
+                    .round() as i16;
+                out.push(s);
+                out.push(s);
+            }
+            AudioChunk {
+                sample_rate: 48_000,
+                channels: 2,
+                samples: out,
+            }
+        };
+        let desktop = make_tone(440.0, 12_000.0);
+        let mic = make_tone(1_000.0, 10_000.0);
+
+        // Case 1: Track 2 (mic) is MonitorOnly; Track 1 (desktop) is Off.
+        // Expected: mic is EXCLUDED from program & isolated_mic, and DELIVERED on monitor bus.
+        let mut modes = std::collections::BTreeMap::new();
+        modes.insert(1, MonitorMode::Off);
+        modes.insert(2, MonitorMode::MonitorOnly);
+        let res = mix_scene_audio(
+            &mut session,
+            0,
+            Some(desktop.clone()),
+            Some(mic.clone()),
+            &Default::default(),
+            &Default::default(),
+            &modes,
+            MonitorMode::Off,
+            &dsp,
+            &mut state,
+        )
+        .unwrap();
+        assert!(
+            res.isolated_mic.is_none(),
+            "monitor_only mic track must be excluded from isolated recording tracks"
+        );
+        assert!(res.isolated_desktop.is_some());
+        let prog = res.program.expect("desktop track stays in program");
+        assert_eq!(
+            prog.samples, desktop.samples,
+            "program mix must contain only desktop audio and exclude monitor_only mic"
+        );
+        let mon = res.monitor.expect("monitor_only mic must reach monitor bus");
+        assert_eq!(
+            mon.samples, mic.samples,
+            "monitor bus must contain only the monitor_only mic"
+        );
+
+        // Case 2: Both Track 1 and Track 2 are MonitorOnly -> program is completely silent/None,
+        // while monitor bus carries the full sum of both tracks.
+        modes.insert(1, MonitorMode::MonitorOnly);
+        modes.insert(2, MonitorMode::MonitorOnly);
+        let res_all_mon = mix_scene_audio(
+            &mut session,
+            10,
+            Some(desktop.clone()),
+            Some(mic.clone()),
+            &Default::default(),
+            &Default::default(),
+            &modes,
+            MonitorMode::Off,
+            &dsp,
+            &mut state,
+        )
+        .unwrap();
+        assert!(
+            res_all_mon.program.is_none(),
+            "when all tracks are monitor_only, recorded program must have zero audio"
+        );
+        assert!(res_all_mon.isolated_mic.is_none());
+        assert!(res_all_mon.isolated_desktop.is_none());
+        let mon_both = res_all_mon
+            .monitor
+            .expect("monitor bus must still receive all monitor_only tracks");
+        assert_eq!(mon_both.samples.len(), desktop.samples.len());
+        assert!(
+            mon_both
+                .samples
+                .iter()
+                .zip(desktop.samples.iter().zip(mic.samples.iter()))
+                .all(|(&m, (&d, &k))| i32::from(m) == (i32::from(d) + i32::from(k)).clamp(-32768, 32767)),
+            "monitor bus must carry exact sum of both monitor_only tracks"
+        );
+
+        // Case 3: Track 2 is MonitorAndOutput -> appears in BOTH program and monitor.
+        modes.insert(1, MonitorMode::Off);
+        modes.insert(2, MonitorMode::MonitorAndOutput);
+        let res_both = mix_scene_audio(
+            &mut session,
+            20,
+            None,
+            Some(mic.clone()),
+            &Default::default(),
+            &Default::default(),
+            &modes,
+            MonitorMode::Off,
+            &dsp,
+            &mut state,
+        )
+        .unwrap();
+        assert!(res_both.isolated_mic.is_some());
+        assert_eq!(res_both.program.expect("program present").samples, mic.samples);
+        assert_eq!(res_both.monitor.expect("monitor present").samples, mic.samples);
     }
 
     #[test]
