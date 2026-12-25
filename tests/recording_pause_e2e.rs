@@ -1428,11 +1428,14 @@ fn operations_ui_formatter_and_widget_control() {
         .join("design/widgets/widget.disc-library.operations.dzv3");
     let widget: Value = serde_json::from_str(&fs::read_to_string(&widget_path).unwrap()).unwrap();
     let controls = widget["controls"].as_object().unwrap();
-    assert_eq!(controls.len(), 45, "44 existing controls plus recording_pause");
+    assert_eq!(controls.len(), 46, "44 existing controls plus recording_pause plus color_scopes");
     assert!(controls.contains_key("library_catalog"));
     for kept in ["layout_scaling", "vhs_calibration", "vhs_restore", "legacy_intake", "restore_presets"] {
         assert!(controls.contains_key(kept), "master control {kept} must survive the merge");
     }
+    let scopes = &controls["color_scopes"];
+    assert_eq!(scopes["label"], json!("Colour grading"));
+    assert_eq!(scopes["actions"], json!(["measure", "grade", "export_lut"]));
     let control = &controls["recording_pause"];
     assert_eq!(control["label"], json!("Recording pause"));
     assert_eq!(control["actions"], json!(["pause", "resume", "toggle", "status"]));
