@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:1752b24f1b41c43335c13e71bab4c66ef7dbaafcaca479353a3664f8e9d8248e",
+  "content_digest": "sha256:7cd3227e40470705d94fc9c6af790fc8aee3f3e89db42c28fc7388817bb0f990",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -77,6 +77,11 @@
       "label": "Chapter markers",
       "actions": ["status", "add_marker", "list_markers", "rename_marker", "remove_marker", "split_now", "pause", "resume", "embed_chapters", "recover"],
       "fields": ["label:text", "id:uint", "source:path", "output:path", "journal:path", "directory:path", "finalize:bool", "markers:list:at_ms.uint|label.text"]
+    },
+    "whep_studio": {
+      "label": "WHEP studio viewer",
+      "actions": ["start", "stop", "status", "sessions", "connect", "disconnect"],
+      "fields": ["name:text", "url:text", "http_port:uint", "bind:text", "token:secret", "yolo:bool"]
     }
   }
 }

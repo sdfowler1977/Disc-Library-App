@@ -1433,7 +1433,7 @@ fn operations_ui_formatter_and_widget_control() {
     let controls = widget["controls"].as_object().unwrap();
     assert!(
         controls.len() >= 47,
-        "44 existing controls plus recording_pause, scene_collections, and live_chapter_markers, got {}",
+        "44 existing controls plus recording_pause, scene_collections, live_chapter_markers, and whep_studio, got {}",
         controls.len()
     );
     assert!(controls.contains_key("library_catalog"));
@@ -1445,6 +1445,7 @@ fn operations_ui_formatter_and_widget_control() {
         "restore_presets",
         "scene_collections",
         "live_chapter_markers",
+        "whep_studio",
     ] {
         assert!(controls.contains_key(kept), "master control {kept} must survive the merge");
     }
