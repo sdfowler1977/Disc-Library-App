@@ -461,7 +461,8 @@ fn push_len_prefixed_nalu(out: &mut Vec<u8>, nalu: &[u8]) {
     }
 }
 
-fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
+/// Remove the emulation prevention bytes from a raw byte sequence payload.
+pub fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut zeros = 0u32;
     for &b in data {
@@ -722,14 +723,16 @@ pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
 // Pure-Rust Annex-B Packed Parameter Set Builders (for Linux VA-API Encoders)
 // ---------------------------------------------------------------------------
 
-struct RbspWriter {
+/// A bit writer that lays syntax elements down most significant bit first.
+pub struct RbspWriter {
     bytes: Vec<u8>,
     cur: u8,
     bits_in_cur: u8,
 }
 
 impl RbspWriter {
-    fn new() -> Self {
+    /// Start an empty bit writer.
+    pub fn new() -> Self {
         Self {
             bytes: Vec::with_capacity(64),
             cur: 0,
@@ -737,7 +740,8 @@ impl RbspWriter {
         }
     }
 
-    fn write_bits(&mut self, val: u32, count: u8) {
+    /// Write the low `count` bits of `val`, most significant bit first.
+    pub fn write_bits(&mut self, val: u32, count: u8) {
         for i in (0..count).rev() {
             let bit = ((val >> i) & 1) as u8;
             self.cur = (self.cur << 1) | bit;
@@ -750,11 +754,13 @@ impl RbspWriter {
         }
     }
 
-    fn write_bit(&mut self, b: bool) {
+    /// Write one bit.
+    pub fn write_bit(&mut self, b: bool) {
         self.write_bits(u32::from(b), 1);
     }
 
-    fn write_ue(&mut self, val: u32) {
+    /// Write an unsigned Exp-Golomb coded value.
+    pub fn write_ue(&mut self, val: u32) {
         let code_num = u64::from(val) + 1;
         let bits = 64 - code_num.leading_zeros() as u8;
         let leading_zeros = bits - 1;
@@ -764,7 +770,8 @@ impl RbspWriter {
         self.write_bits(code_num as u32, bits);
     }
 
-    fn write_se(&mut self, val: i32) {
+    /// Write a signed Exp-Golomb coded value.
+    pub fn write_se(&mut self, val: i32) {
         let mapped = if val <= 0 {
             ((-val) as u32) * 2
         } else {
@@ -773,7 +780,8 @@ impl RbspWriter {
         self.write_ue(mapped);
     }
 
-    fn finish_rbsp(mut self) -> Vec<u8> {
+    /// Finish the stream with a stop bit and pad it to a byte boundary.
+    pub fn finish_rbsp(mut self) -> Vec<u8> {
         self.write_bit(true); // rbsp_stop_one_bit
         if self.bits_in_cur > 0 {
             self.cur <<= 8 - self.bits_in_cur;
@@ -1038,7 +1046,8 @@ pub fn build_vaapi_hevc_pps_annex_b(init_qp: i32) -> Vec<u8> {
     out
 }
 
-fn write_obu_leb128(out: &mut Vec<u8>, mut val: usize) {
+/// Write an unsigned LEB128 number, the length prefix an AV1 OBU carries.
+pub fn write_obu_leb128(out: &mut Vec<u8>, mut val: usize) {
     loop {
         let mut b = (val & 0x7F) as u8;
         val >>= 7;
@@ -1053,7 +1062,7 @@ fn write_obu_leb128(out: &mut Vec<u8>, mut val: usize) {
 }
 
 /// Finish an AV1 OBU payload (trailing_one_bit + zero-pad to byte boundary, NO H.264 EPB).
-fn finish_av1_obu_bits(mut w: RbspWriter) -> Vec<u8> {
+pub fn finish_av1_obu_bits(mut w: RbspWriter) -> Vec<u8> {
     w.write_bit(true);
     if w.bits_in_cur > 0 {
         w.cur <<= 8 - w.bits_in_cur;
@@ -1062,7 +1071,8 @@ fn finish_av1_obu_bits(mut w: RbspWriter) -> Vec<u8> {
     w.bytes
 }
 
-fn av1_level_idx(width: u32, height: u32, fps: u32) -> u32 {
+/// The AV1 level a picture size and rate needs, as the sequence header index.
+pub fn av1_level_idx(width: u32, height: u32, fps: u32) -> u32 {
     let pixels_per_sec = u64::from(width) * u64::from(height) * u64::from(fps.max(1));
     if pixels_per_sec > 267_386_880 {
         13 // Level 5.1 (4K60)

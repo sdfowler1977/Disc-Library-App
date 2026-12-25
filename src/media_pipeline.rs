@@ -21,6 +21,7 @@ pub mod compute;
 pub mod containers;
 pub mod deinterlace;
 pub mod h264;
+pub mod hardware_decode;
 mod h264_cabac;
 mod h264_deblock;
 pub mod legacy;
@@ -2939,7 +2940,7 @@ fn encode_matroska_from(
     let resampler = request.resampler;
 
     let mut h264_dec = if is_h264 {
-        Some(h264::BaselineH264Decoder::from_avcc(&video.codec_private)?)
+        Some(hardware_decode::VideoDecoder::from_avcc(&video.codec_private)?)
     } else {
         None
     };

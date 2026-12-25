@@ -195,7 +195,7 @@ pub fn stream_ordered_avc_frames_from(
         }
         reordered
     };
-    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+    let mut decoder = super::hardware_decode::VideoDecoder::from_avcc(&video.avcc_record)?;
     let start = if has_reorder { 0 } else { start.min(video.sizes.len()) };
     if !has_reorder {
         for index in start..video.sizes.len() {
