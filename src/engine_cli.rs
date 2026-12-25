@@ -3480,6 +3480,16 @@ fn hdr_optional_choice(
     }
 }
 
+/// Validate an optional boolean field strictly (rejects null and non-booleans).
+fn hdr_optional_bool(fields: &serde_json::Map<String, Value>, key: &str) -> R<Option<bool>> {
+    match fields.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Err(format!("the {key} field of the request cannot be null")),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("the {key} field of the request must be a boolean")),
+    }
+}
+
 fn validate_hdr_tone_map_fields(
     fields: &serde_json::Map<String, Value>,
     is_defaults: bool,
@@ -3491,12 +3501,20 @@ fn validate_hdr_tone_map_fields(
         "target_peak_nits",
         "gamut",
         "transfer",
+        "operator",
+        "intensity",
+        "white_point",
+        "gamut_fit",
     ];
     const DEFAULT_FIELDS: &[&str] = &[
         "source_peak_nits",
         "target_peak_nits",
         "gamut",
         "transfer",
+        "operator",
+        "intensity",
+        "white_point",
+        "gamut_fit",
     ];
     let allowed = if is_defaults {
         DEFAULT_FIELDS
@@ -3525,6 +3543,18 @@ fn validate_hdr_tone_map_fields(
     }
     let _ = hdr_optional_choice(fields, "gamut", &["standard", "wide"])?;
     let _ = hdr_optional_choice(fields, "transfer", &["auto", "pq", "hlg", "sdr"])?;
+    let _ = hdr_optional_choice(fields, "operator", &["bt2390", "reinhard", "hable"])?;
+    if let Some(intensity) = hdr_optional_number(fields, "intensity")? {
+        if !(0.0..=1.0).contains(&intensity) {
+            return Err("the tone-map intensity must sit between zero and one".to_owned());
+        }
+    }
+    if let Some(wp) = hdr_optional_number(fields, "white_point")? {
+        if wp <= 0.0 {
+            return Err("the Reinhard white_point must stand above zero".to_owned());
+        }
+    }
+    let _ = hdr_optional_bool(fields, "gamut_fit")?;
     Ok(())
 }
 
@@ -3538,8 +3568,18 @@ fn validate_hdr_gainmap_fields(
         "source_peak_nits",
         "target_peak_nits",
         "intensity",
+        "transfer",
+        "curve",
+        "gamut",
     ];
-    const DEFAULT_FIELDS: &[&str] = &["source_peak_nits", "target_peak_nits", "intensity"];
+    const DEFAULT_FIELDS: &[&str] = &[
+        "source_peak_nits",
+        "target_peak_nits",
+        "intensity",
+        "transfer",
+        "curve",
+        "gamut",
+    ];
     let allowed = if is_defaults {
         DEFAULT_FIELDS
     } else {
@@ -3567,6 +3607,9 @@ fn validate_hdr_gainmap_fields(
             return Err("the intensity of the map must sit between zero and one".to_owned());
         }
     }
+    let _ = hdr_optional_choice(fields, "transfer", &["pq", "hlg"])?;
+    let _ = hdr_optional_choice(fields, "curve", &["highlight", "scene"])?;
+    let _ = hdr_optional_choice(fields, "gamut", &["wide", "standard"])?;
     if is_defaults {
         let effective_source = source_peak.unwrap_or(SDR_PEAK_NIT);
         let effective_target = target_peak.unwrap_or(HDR_PEAK_NIT);
@@ -3628,18 +3671,24 @@ fn changed_pixels(before: &[f32], after: &[f32]) -> usize {
 }
 
 /// The HDR tone map operation: bring an HDR picture down to the range of a
-/// display through the BT.2390 tone mapper.
+/// display through ITU-R BT.2390-11 EETF, Reinhard, or Hable tone mapping with
+/// exact BT.709/sRGB output colour encoding matching container and PNG signalling.
 fn hdr_tone_map_operation(x: &Value) -> R<Value> {
     let map = x.as_object().ok_or("Expected a JSON object")?;
     validate_hdr_tone_map_fields(map, false)?;
     let source_raw = hdr_required_text(map, "source")?;
     let output_raw = hdr_required_text(map, "output")?;
-    let source_peak = hdr_optional_number(map, "source_peak_nits")?.unwrap_or(1000.0);
+    let explicit_source_peak = hdr_optional_number(map, "source_peak_nits")?;
     let target_peak = hdr_optional_number(map, "target_peak_nits")?.unwrap_or(100.0);
     let gamut = hdr_optional_choice(map, "gamut", &["standard", "wide"])?
         .unwrap_or_else(|| "wide".to_owned());
     let transfer = hdr_optional_choice(map, "transfer", &["auto", "pq", "hlg", "sdr"])?
         .unwrap_or_else(|| "auto".to_owned());
+    let operator = hdr_optional_choice(map, "operator", &["bt2390", "reinhard", "hable"])?
+        .unwrap_or_else(|| "bt2390".to_owned());
+    let intensity = hdr_optional_number(map, "intensity")?.unwrap_or(1.0);
+    let white_point = hdr_optional_number(map, "white_point")?.unwrap_or(1.0);
+    let gamut_fit = hdr_optional_bool(map, "gamut_fit")?.unwrap_or(true);
 
     let source = crate::hdr_media::validate_source_path(&source_raw)?;
     let output = PathBuf::from(&output_raw);
@@ -3661,20 +3710,47 @@ fn hdr_tone_map_operation(x: &Value) -> R<Value> {
         ));
     }
 
+    // Honor explicit source_peak_nits first, otherwise derive from incoming
+    // mastering display / content light metadata when present, else 1000 nits.
+    let source_peak = explicit_source_peak
+        .or_else(|| {
+            src.incoming_hdr_meta
+                .mastering
+                .map(|m| m.max_luminance)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        })
+        .or_else(|| {
+            src.incoming_hdr_meta
+                .content_light
+                .map(|c| c.max_content)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        })
+        .unwrap_or(1000.0);
+
     // A named transfer overrides the source; "auto" reads the source's own
-    // transfer code: PQ (16), HLG (18), and anything else as standard.
+    // transfer code: PQ (16), HLG (18), sRGB (13), BT.601 (5/6), or BT.709 (1).
     let source_transfer = match transfer.as_str() {
         "pq" => crate::hdr_color::TransferFunction::PerceptualQuantiser,
         "hlg" => crate::hdr_color::TransferFunction::HybridLogarithmic,
-        "sdr" => crate::hdr_color::TransferFunction::StandardDefinition,
+        "sdr" => match src.transfer {
+            13 => crate::hdr_color::TransferFunction::Srgb,
+            5 | 6 => crate::hdr_color::TransferFunction::StandardDefinition,
+            _ => crate::hdr_color::TransferFunction::HighDefinition,
+        },
         _ => match src.transfer {
             16 => crate::hdr_color::TransferFunction::PerceptualQuantiser,
             18 => crate::hdr_color::TransferFunction::HybridLogarithmic,
-            _ => crate::hdr_color::TransferFunction::StandardDefinition,
+            13 => crate::hdr_color::TransferFunction::Srgb,
+            5 | 6 => crate::hdr_color::TransferFunction::StandardDefinition,
+            _ => crate::hdr_color::TransferFunction::HighDefinition,
         },
     };
     let source_space = if gamut == "standard" {
-        crate::hdr_color::ColourSpace::StandardDefinition
+        if matches!(src.primaries, 5 | 6) || matches!(src.matrix, 5 | 6) {
+            crate::hdr_color::ColourSpace::StandardDefinition
+        } else {
+            crate::hdr_color::ColourSpace::HighDefinition
+        }
     } else {
         crate::hdr_color::ColourSpace::WideGamut
     };
@@ -3691,26 +3767,39 @@ fn hdr_tone_map_operation(x: &Value) -> R<Value> {
             100.0
         },
     };
-    let target_settings = crate::hdr_color::PictureSettings {
-        space: crate::hdr_color::ColourSpace::StandardDefinition,
-        transfer: crate::hdr_color::TransferFunction::StandardDefinition,
-        content_peak: target_peak,
-        display_peak: target_peak,
-        white: target_peak,
+    // Exact BT.709 primaries + IEC 61966-2-1 piecewise sRGB transfer so output
+    // pixels match the (primaries=1, transfer=13, matrix=1) metadata signalled
+    // in PNG cICP/sRGB, H.264 VUI, MP4 colr/nclx, and MKV Colour.
+    let mut target_settings = crate::hdr_color::PictureSettings::display_standard();
+    target_settings.content_peak = target_peak;
+    target_settings.display_peak = target_peak;
+    target_settings.white = target_peak;
+
+    let tone_mapper = match operator.as_str() {
+        "reinhard" => crate::hdr_color::ToneMapper::Reinhard { white_point },
+        "hable" => crate::hdr_color::ToneMapper::Hable,
+        _ => crate::hdr_color::ToneMapper::Bt2390,
     };
 
-    let topo = crate::media_pipeline::active_topology(false);
+    let topo = crate::hdr_media::hdr_active_topology();
+    let work_items = if src.frames.len() > 1 {
+        src.frames.len()
+    } else {
+        src.width.saturating_mul(src.height)
+    };
     let converted: Vec<Vec<f32>> = if src.frames.len() > 1 {
         let (mapped, _) = crate::media_pipeline::compute::parallel_map(
             &topo,
             "hdr_tone_map.frames",
             &src.frames,
             |frame| {
-                crate::hdr_color::convert_picture(
+                crate::hdr_color::convert_picture_with_options(
                     frame,
                     source_settings,
                     target_settings,
-                    crate::hdr_color::ToneMapper::Bt2390,
+                    tone_mapper,
+                    intensity,
+                    gamut_fit,
                 )
             },
         );
@@ -3727,11 +3816,13 @@ fn hdr_tone_map_operation(x: &Value) -> R<Value> {
                 "hdr_tone_map.pixels",
                 &strips,
                 |strip| {
-                    crate::hdr_color::convert_picture(
+                    crate::hdr_color::convert_picture_with_options(
                         strip,
                         source_settings,
                         target_settings,
-                        crate::hdr_color::ToneMapper::Bt2390,
+                        tone_mapper,
+                        intensity,
+                        gamut_fit,
                     )
                 },
             );
@@ -3741,11 +3832,13 @@ fn hdr_tone_map_operation(x: &Value) -> R<Value> {
             }
             vec![merged]
         } else {
-            vec![crate::hdr_color::convert_picture(
+            vec![crate::hdr_color::convert_picture_with_options(
                 frame,
                 source_settings,
                 target_settings,
-                crate::hdr_color::ToneMapper::Bt2390,
+                tone_mapper,
+                intensity,
+                gamut_fit,
             )?]
         }
     };
@@ -3756,6 +3849,11 @@ fn hdr_tone_map_operation(x: &Value) -> R<Value> {
     let moved = changed_pixels(&src.frames[0], &converted[0]);
     let (width, height) =
         crate::hdr_media::write_sdr_tone_mapped_output(format, staged, &src, &converted)?;
+    let compute = crate::hdr_media::compute_execution_receipt(
+        &topo,
+        work_items,
+        width.saturating_mul(height).saturating_mul(frame_count),
+    );
 
     Ok(json!({
         "source": file_name(&source),
@@ -3767,8 +3865,13 @@ fn hdr_tone_map_operation(x: &Value) -> R<Value> {
         "target_peak_nits": target_peak,
         "gamut": gamut,
         "transfer": transfer,
+        "operator": operator,
+        "intensity": intensity,
+        "white_point": white_point,
+        "gamut_fit": gamut_fit,
         "source_signal": source_transfer.label().to_owned(),
         "target_signal": target_settings.transfer.label().to_owned(),
+        "target_colour_space": target_settings.space.label().to_owned(),
         "max_source_signal": before_max,
         "max_target_signal": after_max,
         "changed_pixels": moved,
@@ -3776,12 +3879,15 @@ fn hdr_tone_map_operation(x: &Value) -> R<Value> {
         "source_full_range": src.full_range,
         "frames": frame_count,
         "output_format": format.label().to_owned(),
+        "incoming_hdr_metadata": src.incoming_hdr_meta.to_json(),
+        "compute": compute.to_json(),
     }))
 }
 
-/// The HDR gain map operation: build per-frame gain maps, encode the frame-0
-/// map, expand every frame through its own gain map at the requested intensity,
-/// and verify collapse round-trip fidelity.
+/// The HDR gain map operation: build per-frame gain maps, pack all frames into
+/// a self-describing `GMAP` container when targeting `.map`/`.gainmap`, expand
+/// every frame through PQ or HLG with highlight or scene curves and wide or
+/// standard gamut control, and verify collapse round-trip fidelity.
 fn hdr_gainmap_operation(x: &Value) -> R<Value> {
     let map = x.as_object().ok_or("Expected a JSON object")?;
     validate_hdr_gainmap_fields(map, false)?;
@@ -3790,9 +3896,45 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
     let source_peak = hdr_optional_number(map, "source_peak_nits")?.unwrap_or(SDR_PEAK_NIT);
     let target_peak = hdr_optional_number(map, "target_peak_nits")?.unwrap_or(HDR_PEAK_NIT);
     let intensity = hdr_optional_number(map, "intensity")?.unwrap_or(1.0);
+    let transfer_choice = hdr_optional_choice(map, "transfer", &["pq", "hlg"])?
+        .unwrap_or_else(|| "pq".to_owned());
+    let curve_choice = hdr_optional_choice(map, "curve", &["highlight", "scene"])?
+        .unwrap_or_else(|| "highlight".to_owned());
+    let gamut_choice = hdr_optional_choice(map, "gamut", &["wide", "standard"])?
+        .unwrap_or_else(|| "wide".to_owned());
     if target_peak <= source_peak {
         return Err("the target peak must stand above the source peak".to_owned());
     }
+
+    // Drive the product ToneMapControls binding so peaks, roll-off knee/ceiling,
+    // and gamut selection follow the declared widget contract.
+    let mut widget_controls = crate::dazzle_hdr_replay_widgets::ToneMapControls::new();
+    if source_peak >= widget_controls.target_peak_nits() {
+        widget_controls
+            .set_target_peak(target_peak)
+            .map_err(|_| "the target peak must stand above the source peak".to_owned())?;
+        widget_controls
+            .set_source_peak(source_peak)
+            .map_err(|_| "the peaks of the conversion must stand above zero".to_owned())?;
+    } else {
+        widget_controls
+            .set_source_peak(source_peak)
+            .map_err(|_| "the peaks of the conversion must stand above zero".to_owned())?;
+        widget_controls
+            .set_target_peak(target_peak)
+            .map_err(|_| "the target peak must stand above the source peak".to_owned())?;
+    }
+    widget_controls
+        .set_gamut(&gamut_choice)
+        .map_err(|_| format!("unsupported gamut mode {gamut_choice:?}"))?;
+
+    let (gm_transfer, transfer_code) = match transfer_choice.as_str() {
+        "hlg" => (crate::hdr_gainmap::GainMapTransfer::HybridLogarithmic, 18u8),
+        _ => (crate::hdr_gainmap::GainMapTransfer::PerceptualQuantiser, 16u8),
+    };
+    let use_scene_curve = curve_choice == "scene";
+    let output_gamut = widget_controls.gamut();
+    let hlg_gamma = crate::hdr_color::display_gamma(target_peak);
 
     let source = crate::hdr_media::validate_source_path(&source_raw)?;
     let output = PathBuf::from(&output_raw);
@@ -3814,69 +3956,140 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
         ));
     }
 
-    // Raw .map/.gainmap stores a single 2D gain map (frame 0); video containers
-    // expand every frame with its own per-frame luminance-derived gain map.
+    // Preserve ALL frames across every multi-frame output format including
+    // self-describing `.map`/`.gainmap` containers.
     let width = src.width;
     let height = src.height;
-    let gamut = src.gamut();
-    let frame_count = if format == crate::hdr_media::HdrOutputFormat::RawGainMap {
-        1
-    } else {
-        src.frames.len()
+    let src_gamut = src.gamut();
+    let frame_count = src.frames.len();
+    let pixels = width * height;
+
+    let measure_expanded_nits = |pixel: &[f32]| -> f64 {
+        match gm_transfer {
+            crate::hdr_gainmap::GainMapTransfer::PerceptualQuantiser => {
+                let colour = [
+                    crate::hdr_gainmap::pq_to_light(pixel[0] as f64),
+                    crate::hdr_gainmap::pq_to_light(pixel[1] as f64),
+                    crate::hdr_gainmap::pq_to_light(pixel[2] as f64),
+                ];
+                crate::hdr_gainmap::luma_of(colour, crate::hdr_gainmap::Gamut::WideGamut)
+            }
+            crate::hdr_gainmap::GainMapTransfer::HybridLogarithmic => {
+                let tf = crate::hdr_color::TransferFunction::HybridLogarithmic;
+                let sr = tf.to_linear(pixel[0] as f64);
+                let sg = tf.to_linear(pixel[1] as f64);
+                let sb = tf.to_linear(pixel[2] as f64);
+                let y_scene = crate::hdr_gainmap::luma_of(
+                    [sr, sg, sb],
+                    crate::hdr_gainmap::Gamut::WideGamut,
+                );
+                if y_scene > 0.0 {
+                    target_peak * y_scene.powf(hlg_gamma)
+                } else {
+                    0.0
+                }
+            }
+        }
     };
 
-    let topo = crate::media_pipeline::active_topology(false);
+    let build_gain_map = |luma: &[f32], w: usize, h: usize| {
+        if use_scene_curve {
+            crate::hdr_gainmap::GainMap::from_scene_luma(luma, w, h, source_peak, target_peak)
+        } else {
+            crate::hdr_gainmap::GainMap::from_luma(luma, w, h, source_peak, target_peak)
+        }
+    };
+
+    let constrain_output_gamut = |expanded_frame: &mut [f32]| {
+        if output_gamut != crate::hdr_gainmap::Gamut::StandardDefinition {
+            return;
+        }
+        // Pull wide-gamut expanded RGB inside BT.709 standard gamut at constant
+        // luminance and re-encode with the active transfer function.
+        let wide_to_sd = crate::hdr_color::gamut_transform(
+            crate::hdr_color::ColourSpace::WideGamut,
+            crate::hdr_color::ColourSpace::HighDefinition,
+        );
+        let sd_to_wide = crate::hdr_color::gamut_transform(
+            crate::hdr_color::ColourSpace::HighDefinition,
+            crate::hdr_color::ColourSpace::WideGamut,
+        );
+        let (Ok(w2s), Ok(s2w)) = (wide_to_sd, sd_to_wide) else {
+            return;
+        };
+        let tf_hlg = crate::hdr_color::TransferFunction::HybridLogarithmic;
+        for pixel in expanded_frame.chunks_exact_mut(3) {
+            let lin_wide = match gm_transfer {
+                crate::hdr_gainmap::GainMapTransfer::PerceptualQuantiser => [
+                    crate::hdr_gainmap::pq_to_light(pixel[0] as f64),
+                    crate::hdr_gainmap::pq_to_light(pixel[1] as f64),
+                    crate::hdr_gainmap::pq_to_light(pixel[2] as f64),
+                ],
+                crate::hdr_gainmap::GainMapTransfer::HybridLogarithmic => [
+                    tf_hlg.to_linear(pixel[0] as f64),
+                    tf_hlg.to_linear(pixel[1] as f64),
+                    tf_hlg.to_linear(pixel[2] as f64),
+                ],
+            };
+            let sd = [
+                w2s[0][0] * lin_wide[0] + w2s[0][1] * lin_wide[1] + w2s[0][2] * lin_wide[2],
+                w2s[1][0] * lin_wide[0] + w2s[1][1] * lin_wide[1] + w2s[1][2] * lin_wide[2],
+                w2s[2][0] * lin_wide[0] + w2s[2][1] * lin_wide[1] + w2s[2][2] * lin_wide[2],
+            ];
+            let fitted_sd = crate::hdr_gainmap::fit_to_gamut(
+                sd,
+                crate::hdr_gainmap::Gamut::StandardDefinition,
+            );
+            let back_wide = [
+                (s2w[0][0] * fitted_sd[0] + s2w[0][1] * fitted_sd[1] + s2w[0][2] * fitted_sd[2])
+                    .max(0.0),
+                (s2w[1][0] * fitted_sd[0] + s2w[1][1] * fitted_sd[1] + s2w[1][2] * fitted_sd[2])
+                    .max(0.0),
+                (s2w[2][0] * fitted_sd[0] + s2w[2][1] * fitted_sd[1] + s2w[2][2] * fitted_sd[2])
+                    .max(0.0),
+            ];
+            match gm_transfer {
+                crate::hdr_gainmap::GainMapTransfer::PerceptualQuantiser => {
+                    pixel[0] = crate::hdr_gainmap::light_to_pq(back_wide[0]) as f32;
+                    pixel[1] = crate::hdr_gainmap::light_to_pq(back_wide[1]) as f32;
+                    pixel[2] = crate::hdr_gainmap::light_to_pq(back_wide[2]) as f32;
+                }
+                crate::hdr_gainmap::GainMapTransfer::HybridLogarithmic => {
+                    pixel[0] = tf_hlg.from_linear(back_wide[0].clamp(0.0, 1.0)) as f32;
+                    pixel[1] = tf_hlg.from_linear(back_wide[1].clamp(0.0, 1.0)) as f32;
+                    pixel[2] = tf_hlg.from_linear(back_wide[2].clamp(0.0, 1.0)) as f32;
+                }
+            }
+        }
+    };
+
+    let topo = crate::hdr_media::hdr_active_topology();
+    let work_items = if frame_count > 1 { frame_count } else { height };
     let mut max_gain = 1.0f64;
-    let mut encoded = Vec::new();
+    let mut per_frame_gains: Vec<Vec<f32>> = Vec::with_capacity(frame_count);
     let mut expanded = Vec::with_capacity(frame_count);
     let mut worst = 0.0f64;
     let mut max_cll = 0.0f64;
     let mut max_fall = 0.0f64;
 
     if frame_count > 1 {
-        let indexed: Vec<(usize, &[f32])> = src
-            .frames
-            .iter()
-            .take(frame_count)
-            .enumerate()
-            .map(|(idx, frame)| (idx, frame.as_slice()))
-            .collect();
         let (frame_results, _) = crate::media_pipeline::compute::parallel_map(
             &topo,
             "hdr_gainmap.frames",
-            &indexed,
-            |&(idx, frame)| -> R<(f64, Option<Vec<u8>>, Vec<f32>, f64, f64, f64)> {
+            &src.frames,
+            |frame| -> R<(f64, Vec<f32>, Vec<f32>, f64, f64, f64)> {
                 let luma: Vec<f32> = frame
                     .chunks_exact(3)
                     .map(|rgb| {
                         crate::hdr_gainmap::luma_of(
                             [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64],
-                            gamut,
+                            src_gamut,
                         ) as f32
                     })
                     .collect();
-                let gain_map = crate::hdr_gainmap::GainMap::from_luma(
-                    &luma,
-                    width,
-                    height,
-                    source_peak,
-                    target_peak,
-                )?;
+                let gain_map = build_gain_map(&luma, width, height)?;
                 let frame_max_gain = gain_map.max_gain();
-                let frame_encoded = if idx == 0 {
-                    let encoding_ceiling = if frame_max_gain > 1.0 {
-                        frame_max_gain
-                    } else {
-                        target_peak / source_peak
-                    };
-                    Some(crate::hdr_gainmap::encode_gain_map(
-                        gain_map.gains(),
-                        encoding_ceiling,
-                    )?)
-                } else {
-                    None
-                };
-                let expanded_frame = crate::hdr_gainmap::expand_picture_with_gain_map(
+                let mut expanded_frame = crate::hdr_gainmap::expand_picture_with_gain_map_transfer(
                     frame,
                     width,
                     height,
@@ -3884,11 +4097,14 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
                     intensity,
                     source_peak,
                     target_peak,
+                    gm_transfer,
                 )?;
-                let collapsed = crate::hdr_gainmap::collapse_hdr10_to_sdr(
+                constrain_output_gamut(&mut expanded_frame);
+                let collapsed = crate::hdr_gainmap::collapse_hdr_to_sdr_transfer(
                     &expanded_frame,
                     source_peak,
                     target_peak,
+                    gm_transfer,
                 )?;
                 let mut frame_worst = 0.0f64;
                 for (left, right) in frame.iter().zip(collapsed.iter()) {
@@ -3897,20 +4113,14 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
                 let mut frame_sum = 0.0f64;
                 let mut frame_peak = 0.0f64;
                 for pixel in expanded_frame.chunks_exact(3) {
-                    let colour = [
-                        crate::hdr_gainmap::pq_to_light(pixel[0] as f64),
-                        crate::hdr_gainmap::pq_to_light(pixel[1] as f64),
-                        crate::hdr_gainmap::pq_to_light(pixel[2] as f64),
-                    ];
-                    let light =
-                        crate::hdr_gainmap::luma_of(colour, crate::hdr_gainmap::Gamut::WideGamut);
+                    let light = measure_expanded_nits(pixel);
                     frame_sum += light;
                     frame_peak = frame_peak.max(light);
                 }
-                let frame_avg = frame_sum / (width * height) as f64;
+                let frame_avg = frame_sum / pixels as f64;
                 Ok((
                     frame_max_gain,
-                    frame_encoded,
+                    gain_map.gains().to_vec(),
                     expanded_frame,
                     frame_worst,
                     frame_peak,
@@ -3919,11 +4129,9 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
             },
         );
         for res in frame_results {
-            let (fg, fe, ef, fw, fp, fa) = res?;
+            let (fg, gains, ef, fw, fp, fa) = res?;
             max_gain = max_gain.max(fg);
-            if let Some(bytes) = fe {
-                encoded = bytes;
-            }
+            per_frame_gains.push(gains);
             worst = worst.max(fw);
             max_cll = max_cll.max(fp);
             max_fall = max_fall.max(fa);
@@ -3931,7 +4139,6 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
         }
     } else {
         let frame = &src.frames[0];
-        let pixels = width * height;
         let workers = topo.active_workers(height);
         if workers > 1 && pixels >= 4096 {
             let rows_per_band = height.div_ceil(workers);
@@ -3954,31 +4161,29 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
                         .map(|rgb| {
                             crate::hdr_gainmap::luma_of(
                                 [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64],
-                                gamut,
+                                src_gamut,
                             ) as f32
                         })
                         .collect();
-                    let band_map = crate::hdr_gainmap::GainMap::from_luma(
-                        &luma,
-                        width,
-                        band_h,
-                        source_peak,
-                        target_peak,
-                    )?;
+                    let band_map = build_gain_map(&luma, width, band_h)?;
                     let band_max_gain = band_map.max_gain();
-                    let band_expanded = crate::hdr_gainmap::expand_picture_with_gain_map(
-                        slice,
-                        width,
-                        band_h,
-                        &band_map,
-                        intensity,
-                        source_peak,
-                        target_peak,
-                    )?;
-                    let band_collapsed = crate::hdr_gainmap::collapse_hdr10_to_sdr(
+                    let mut band_expanded =
+                        crate::hdr_gainmap::expand_picture_with_gain_map_transfer(
+                            slice,
+                            width,
+                            band_h,
+                            &band_map,
+                            intensity,
+                            source_peak,
+                            target_peak,
+                            gm_transfer,
+                        )?;
+                    constrain_output_gamut(&mut band_expanded);
+                    let band_collapsed = crate::hdr_gainmap::collapse_hdr_to_sdr_transfer(
                         &band_expanded,
                         source_peak,
                         target_peak,
+                        gm_transfer,
                     )?;
                     let mut band_worst = 0.0f64;
                     for (left, right) in slice.iter().zip(band_collapsed.iter()) {
@@ -3987,15 +4192,7 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
                     let mut band_sum = 0.0f64;
                     let mut band_peak = 0.0f64;
                     for pixel in band_expanded.chunks_exact(3) {
-                        let colour = [
-                            crate::hdr_gainmap::pq_to_light(pixel[0] as f64),
-                            crate::hdr_gainmap::pq_to_light(pixel[1] as f64),
-                            crate::hdr_gainmap::pq_to_light(pixel[2] as f64),
-                        ];
-                        let light = crate::hdr_gainmap::luma_of(
-                            colour,
-                            crate::hdr_gainmap::Gamut::WideGamut,
-                        );
+                        let light = measure_expanded_nits(pixel);
                         band_sum += light;
                         band_peak = band_peak.max(light);
                     }
@@ -4022,12 +4219,7 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
                 total_sum += bs;
             }
             max_fall = total_sum / pixels as f64;
-            let encoding_ceiling = if max_gain > 1.0 {
-                max_gain
-            } else {
-                target_peak / source_peak
-            };
-            encoded = crate::hdr_gainmap::encode_gain_map(&all_gains, encoding_ceiling)?;
+            per_frame_gains.push(all_gains);
             expanded.push(full_expanded);
         } else {
             let luma: Vec<f32> = frame
@@ -4035,25 +4227,13 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
                 .map(|rgb| {
                     crate::hdr_gainmap::luma_of(
                         [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64],
-                        gamut,
+                        src_gamut,
                     ) as f32
                 })
                 .collect();
-            let gain_map = crate::hdr_gainmap::GainMap::from_luma(
-                &luma,
-                width,
-                height,
-                source_peak,
-                target_peak,
-            )?;
+            let gain_map = build_gain_map(&luma, width, height)?;
             max_gain = max_gain.max(gain_map.max_gain());
-            let encoding_ceiling = if gain_map.max_gain() > 1.0 {
-                gain_map.max_gain()
-            } else {
-                target_peak / source_peak
-            };
-            encoded = crate::hdr_gainmap::encode_gain_map(gain_map.gains(), encoding_ceiling)?;
-            let expanded_frame = crate::hdr_gainmap::expand_picture_with_gain_map(
+            let mut expanded_frame = crate::hdr_gainmap::expand_picture_with_gain_map_transfer(
                 frame,
                 width,
                 height,
@@ -4061,11 +4241,14 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
                 intensity,
                 source_peak,
                 target_peak,
+                gm_transfer,
             )?;
-            let collapsed = crate::hdr_gainmap::collapse_hdr10_to_sdr(
+            constrain_output_gamut(&mut expanded_frame);
+            let collapsed = crate::hdr_gainmap::collapse_hdr_to_sdr_transfer(
                 &expanded_frame,
                 source_peak,
                 target_peak,
+                gm_transfer,
             )?;
             for (left, right) in frame.iter().zip(collapsed.iter()) {
                 worst = worst.max((*left as f64 - *right as f64).abs());
@@ -4073,21 +4256,34 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
             let mut frame_sum = 0.0f64;
             let mut frame_peak = 0.0f64;
             for pixel in expanded_frame.chunks_exact(3) {
-                let colour = [
-                    crate::hdr_gainmap::pq_to_light(pixel[0] as f64),
-                    crate::hdr_gainmap::pq_to_light(pixel[1] as f64),
-                    crate::hdr_gainmap::pq_to_light(pixel[2] as f64),
-                ];
-                let light =
-                    crate::hdr_gainmap::luma_of(colour, crate::hdr_gainmap::Gamut::WideGamut);
+                let light = measure_expanded_nits(pixel);
                 frame_sum += light;
                 frame_peak = frame_peak.max(light);
             }
             max_cll = frame_peak;
             max_fall = frame_sum / pixels as f64;
+            per_frame_gains.push(gain_map.gains().to_vec());
             expanded.push(expanded_frame);
         }
     }
+
+    let encoding_ceiling = if max_gain > 1.0 {
+        max_gain
+    } else {
+        target_peak / source_peak
+    };
+    let gain_slices: Vec<&[f32]> = per_frame_gains.iter().map(Vec::as_slice).collect();
+    let encoded = crate::hdr_gainmap::encode_gain_map_container(
+        width,
+        height,
+        &gain_slices,
+        gm_transfer,
+        use_scene_curve,
+        output_gamut,
+        source_peak,
+        target_peak,
+        encoding_ceiling,
+    )?;
 
     let (out_width, out_height, _) = crate::hdr_media::write_hdr_gainmap_output(
         format,
@@ -4095,11 +4291,17 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
         &src,
         &expanded,
         &encoded,
-        16,
+        transfer_code,
         target_peak,
         max_cll,
         max_fall,
+        &[],
     )?;
+    let compute = crate::hdr_media::compute_execution_receipt(
+        &topo,
+        work_items,
+        out_width.saturating_mul(out_height).saturating_mul(frame_count),
+    );
 
     Ok(json!({
         "source": file_name(&source),
@@ -4112,16 +4314,24 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
         "intensity": intensity,
         "source_peak_nits": source_peak,
         "target_peak_nits": target_peak,
+        "transfer": transfer_choice,
+        "curve": curve_choice,
+        "gamut": gamut_choice,
+        "tone_map_knee_nits": widget_controls.tone_map_knee_nits(),
+        "roll_off_knee_nits": widget_controls.roll_off_knee_nits(),
+        "roll_off_ceiling_nits": widget_controls.roll_off_ceiling_nits(),
         "round_trip_worst_sample_error": worst,
         "source_bit_depth": src.bit_depth,
         "source_full_range": src.full_range,
         "frames": frame_count,
         "output_format": format.label().to_owned(),
+        "incoming_hdr_metadata": src.incoming_hdr_meta.to_json(),
+        "compute": compute.to_json(),
     }))
 }
 
 /// The HDR dynamic metadata operation: read-only scene luminance analysis and
-/// per-frame tone curves for a display peak.
+/// per-frame tone curves plus SMPTE ST 2094-40 (HDR10+) ITU-T T.35 SEI generation.
 fn hdr_dynamic_meta_operation(x: &Value) -> R<Value> {
     let map = x.as_object().ok_or("Expected a JSON object")?;
     validate_hdr_dynamic_meta_fields(map, false)?;
@@ -4160,6 +4370,19 @@ fn hdr_dynamic_meta_operation(x: &Value) -> R<Value> {
     } else {
         0
     };
+    let st2094_nals = payload.to_st2094_40_sei_nals(&scene);
+    if let Some(first_nal) = st2094_nals.first() {
+        let _ = crate::hdr_dynamic_meta::parse_st2094_40_prefix_sei_nal(first_nal)?;
+    }
+    let st2094_sei_bytes: usize = st2094_nals.iter().map(Vec::len).sum();
+    let topo = crate::hdr_media::hdr_active_topology();
+    let compute = crate::hdr_media::compute_execution_receipt(
+        &topo,
+        samples.len().max(src.width.saturating_mul(src.height)),
+        src.width
+            .saturating_mul(src.height)
+            .saturating_mul(samples.len()),
+    );
 
     Ok(json!({
         "source": file_name(&source),
@@ -4182,6 +4405,10 @@ fn hdr_dynamic_meta_operation(x: &Value) -> R<Value> {
         "source_bit_depth": src.bit_depth,
         "source_full_range": src.full_range,
         "payload_bytes": payload_bytes,
+        "st2094_40_sei_frames": st2094_nals.len(),
+        "st2094_40_sei_bytes": st2094_sei_bytes,
+        "incoming_hdr_metadata": src.incoming_hdr_meta.to_json(),
+        "compute": compute.to_json(),
         "frames": payload
             .frames
             .iter()
@@ -5434,7 +5661,7 @@ mod tests {
             let mut encoder =
                 crate::media_pipeline::h264::RealH264Encoder::new(w, h, 25, 2500);
             writer.set_video_config(encoder.avcc_record());
-            let topo = crate::media_pipeline::active_topology(false);
+            let topo = crate::hdr_media::hdr_active_topology();
             let y0: Vec<u8> = (0..w * h)
                 .map(|i| if (i % w) < w / 2 { 250 } else { 64 })
                 .collect();
@@ -5678,7 +5905,7 @@ pub fn help() -> String {
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, hdr.tone_map.source_peak_nits, hdr.tone_map.target_peak_nits, hdr.tone_map.gamut, hdr.tone_map.transfer, hdr.gain_map.source_peak_nits, hdr.gain_map.target_peak_nits, hdr.gain_map.intensity, hdr.dynamic_meta.display_peak_nits, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, hdr.tone_map.source_peak_nits, hdr.tone_map.target_peak_nits, hdr.tone_map.gamut, hdr.tone_map.transfer, hdr.tone_map.operator, hdr.tone_map.intensity, hdr.tone_map.white_point, hdr.tone_map.gamut_fit, hdr.gain_map.source_peak_nits, hdr.gain_map.target_peak_nits, hdr.gain_map.intensity, hdr.gain_map.transfer, hdr.gain_map.curve, hdr.gain_map.gamut, hdr.dynamic_meta.display_peak_nits, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -6537,6 +6764,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     && (fields.contains_key(field)
                         || saved.to_json() == ""
                         || (name == "network_delivery" && field == "chunk_bytes")
+                        || (name == "hdr_tone_map" && field == "source_peak_nits")
                         || (restore_presets_geometry_or_omitted && field == "default_preset")) =>
                 {
                     continue

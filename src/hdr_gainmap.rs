@@ -771,20 +771,196 @@ pub fn expand_sdr_to_hdr10(samples: &[f32], sdr_peak: f64, hdr_peak: f64) -> R<V
     Ok(out)
 }
 
+/// Magic header for the self-describing multi-frame gain map container (`GMAP`).
+pub const GAIN_MAP_CONTAINER_MAGIC: [u8; 4] = *b"GMAP";
+
+/// Fixed byte length of the self-describing gain map container header.
+pub const GAIN_MAP_CONTAINER_HEADER_BYTES: usize = 44;
+
+/// Decoded self-describing gain map container carrying geometry, peaks,
+/// transfer/curve metadata, and every frame's gain plane.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GainMapContainer {
+    pub width: usize,
+    pub height: usize,
+    pub transfer: GainMapTransfer,
+    pub scene_curve: bool,
+    pub gamut: Gamut,
+    pub source_peak_nits: f64,
+    pub target_peak_nits: f64,
+    pub max_gain: f64,
+    pub frames: Vec<Vec<f32>>,
+}
+
+/// Encode one or more gain map frames into a self-describing `GMAP` container
+/// carrying dimensions, frame count, transfer/curve/gamut flags, peaks,
+/// encoding ceiling (`max_gain`), and every frame's 16-bit logarithmic gains.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gain_map_container(
+    width: usize,
+    height: usize,
+    frames: &[&[f32]],
+    transfer: GainMapTransfer,
+    scene_curve: bool,
+    gamut: Gamut,
+    source_peak_nits: f64,
+    target_peak_nits: f64,
+    max_gain: f64,
+) -> R<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return Err("the gain map container needs positive dimensions".to_string());
+    }
+    if frames.is_empty() {
+        return Err("the gain map container needs at least one frame".to_string());
+    }
+    let width_u32 = u32::try_from(width)
+        .map_err(|_| "gain map width exceeds 32-bit container field".to_string())?;
+    let height_u32 = u32::try_from(height)
+        .map_err(|_| "gain map height exceeds 32-bit container field".to_string())?;
+    let frame_count_u32 = u32::try_from(frames.len())
+        .map_err(|_| "gain map frame count exceeds 32-bit container field".to_string())?;
+    if !source_peak_nits.is_finite() || source_peak_nits <= 0.0 {
+        return Err("the standard dynamic range needs a peak light".to_string());
+    }
+    if !target_peak_nits.is_finite() || target_peak_nits <= source_peak_nits {
+        return Err("the high dynamic range peak must stand above the standard peak".to_string());
+    }
+    if !max_gain.is_finite() || max_gain <= 1.0 {
+        return Err("the encoding needs a maximum gain above neutral".to_string());
+    }
+    let expected = width
+        .checked_mul(height)
+        .ok_or_else(|| "the gain map does not fit the stated dimensions".to_string())?;
+    let payload_bytes = expected
+        .checked_mul(2)
+        .and_then(|per_frame| per_frame.checked_mul(frames.len()))
+        .ok_or_else(|| "the gain map container byte size overflows".to_string())?;
+    let mut out = Vec::with_capacity(GAIN_MAP_CONTAINER_HEADER_BYTES + payload_bytes);
+    out.extend_from_slice(&GAIN_MAP_CONTAINER_MAGIC);
+    out.extend_from_slice(&width_u32.to_be_bytes());
+    out.extend_from_slice(&height_u32.to_be_bytes());
+    out.extend_from_slice(&frame_count_u32.to_be_bytes());
+    let transfer_code = match transfer {
+        GainMapTransfer::PerceptualQuantiser => 16u8,
+        GainMapTransfer::HybridLogarithmic => 18u8,
+    };
+    let curve_code = if scene_curve { 1u8 } else { 0u8 };
+    let gamut_code = match gamut {
+        Gamut::StandardDefinition => 1u8,
+        Gamut::WideGamut => 9u8,
+    };
+    out.extend_from_slice(&[transfer_code, curve_code, gamut_code, 0u8]);
+    out.extend_from_slice(&source_peak_nits.to_be_bytes());
+    out.extend_from_slice(&target_peak_nits.to_be_bytes());
+    out.extend_from_slice(&max_gain.to_be_bytes());
+    for frame in frames {
+        if frame.len() != expected {
+            return Err("the gain map frame does not match the stated dimensions".to_string());
+        }
+        let encoded = encode_gain_map(frame, max_gain)?;
+        out.extend_from_slice(&encoded);
+    }
+    Ok(out)
+}
+
+/// Decode a self-describing `GMAP` multi-frame gain map container.
+pub fn decode_gain_map_container(bytes: &[u8]) -> R<GainMapContainer> {
+    if bytes.len() < GAIN_MAP_CONTAINER_HEADER_BYTES {
+        return Err("the gain map container is shorter than its header".to_string());
+    }
+    if bytes[0..4] != GAIN_MAP_CONTAINER_MAGIC {
+        return Err("the gain map container has an unrecognized header signature".to_string());
+    }
+    let width = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let height = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let frame_count = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    if width == 0 || height == 0 || frame_count == 0 {
+        return Err("the gain map container declares zero dimensions or frames".to_string());
+    }
+    let transfer = match bytes[16] {
+        16 => GainMapTransfer::PerceptualQuantiser,
+        18 => GainMapTransfer::HybridLogarithmic,
+        other => return Err(format!("unknown gain map transfer code {other}")),
+    };
+    let scene_curve = match bytes[17] {
+        0 => false,
+        1 => true,
+        other => return Err(format!("unknown gain map curve mode {other}")),
+    };
+    let gamut = match bytes[18] {
+        1 => Gamut::StandardDefinition,
+        9 => Gamut::WideGamut,
+        other => return Err(format!("unknown gain map gamut code {other}")),
+    };
+    let source_peak_nits = f64::from_be_bytes(bytes[20..28].try_into().unwrap());
+    let target_peak_nits = f64::from_be_bytes(bytes[28..36].try_into().unwrap());
+    let max_gain = f64::from_be_bytes(bytes[36..44].try_into().unwrap());
+    if !source_peak_nits.is_finite()
+        || source_peak_nits <= 0.0
+        || !target_peak_nits.is_finite()
+        || target_peak_nits <= source_peak_nits
+        || !max_gain.is_finite()
+        || max_gain <= 1.0
+    {
+        return Err("the gain map container header carries invalid peaks or max_gain".to_string());
+    }
+    let per_frame_bytes = width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(2))
+        .ok_or_else(|| "gain map container frame size overflows".to_string())?;
+    let expected_total = GAIN_MAP_CONTAINER_HEADER_BYTES
+        .checked_add(
+            per_frame_bytes
+                .checked_mul(frame_count)
+                .ok_or_else(|| "gain map container byte length overflows".to_string())?,
+        )
+        .ok_or_else(|| "gain map container byte length overflows".to_string())?;
+    if bytes.len() != expected_total {
+        return Err(format!(
+            "gain map container length {} does not match header expectation {expected_total}",
+            bytes.len()
+        ));
+    }
+    let mut frames = Vec::with_capacity(frame_count);
+    let mut offset = GAIN_MAP_CONTAINER_HEADER_BYTES;
+    for _ in 0..frame_count {
+        let frame_gains = decode_gain_map(&bytes[offset..offset + per_frame_bytes], max_gain)?;
+        frames.push(frame_gains);
+        offset += per_frame_bytes;
+    }
+    Ok(GainMapContainer {
+        width,
+        height,
+        transfer,
+        scene_curve,
+        gamut,
+        source_peak_nits,
+        target_peak_nits,
+        max_gain,
+        frames,
+    })
+}
+
 /// The samples of a picture collapsed from the high dynamic range back into
 /// the standard dynamic range.
-///
-/// The samples carry the perceptual quantiser curve and the wide gamut. Each
-/// pixel is decoded to its absolute light, carried back into the standard
-/// definition gamut, released from the highlight roll-off, brought back
-/// through the inverse of the tone mapping, and encoded with the power curve
-/// of the standard definition range.
-///
-/// A picture that the expansion produced comes back as it was, to within the
-/// precision of the samples. Light at or above the ceiling of the expansion
-/// carries no information about the source light above it and returns the
-/// source peak.
 pub fn collapse_hdr10_to_sdr(samples: &[f32], sdr_peak: f64, hdr_peak: f64) -> R<Vec<f32>> {
+    collapse_hdr_to_sdr_transfer(
+        samples,
+        sdr_peak,
+        hdr_peak,
+        GainMapTransfer::PerceptualQuantiser,
+    )
+}
+
+/// Collapse a wide-gamut high dynamic range RGB picture encoded with either
+/// PQ (`PerceptualQuantiser`) or HLG (`HybridLogarithmic`) back into the
+/// standard dynamic range gamut with luminance-preserving gamut fitting.
+pub fn collapse_hdr_to_sdr_transfer(
+    samples: &[f32],
+    sdr_peak: f64,
+    hdr_peak: f64,
+    transfer: GainMapTransfer,
+) -> R<Vec<f32>> {
     if samples.len() % 3 != 0 {
         return Err("the picture does not hold whole colour values".to_string());
     }
@@ -798,9 +974,16 @@ pub fn collapse_hdr10_to_sdr(samples: &[f32], sdr_peak: f64, hdr_peak: f64) -> R
     for pixel in samples.chunks(3) {
         let mut absolute = [0.0; 3];
         for channel in 0..3 {
-            absolute[channel] = pq_to_light(pixel[channel] as f64);
+            let sig = pixel[channel] as f64;
+            absolute[channel] = match transfer {
+                GainMapTransfer::PerceptualQuantiser => pq_to_light(sig),
+                GainMapTransfer::HybridLogarithmic => hlg_to_light(sig, hdr_peak),
+            };
         }
-        let converted = convert_colour(absolute, Gamut::WideGamut, Gamut::StandardDefinition);
+        let converted = fit_to_gamut(
+            convert_colour(absolute, Gamut::WideGamut, Gamut::StandardDefinition),
+            Gamut::StandardDefinition,
+        );
         let luma = luma_of(converted, Gamut::StandardDefinition);
         let unrolled = roll_off_inverse(luma, hdr_peak * HIGHLIGHT_ROLL_OFF_KNEE, hdr_peak);
         let source = tone_map(unrolled, sdr_peak, hdr_peak);
@@ -1827,5 +2010,71 @@ mod tests {
         assert!(GainMap::from_luma(&[f32::NAN], 1, 1, 100.0, 1_000.0).is_err());
         assert!(GainMap::from_luma(&[0.5], 1, 1, f64::NAN, 1_000.0).is_err());
         assert!(GainMap::from_luma(&[0.5], 1, 1, 100.0, f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn self_describing_multi_frame_gain_map_container_round_trips_all_frames() {
+        let f0 = vec![1.0f32, 2.5, 4.0, 9.5];
+        let f1 = vec![1.2f32, 3.0, 5.5, 8.0];
+        let encoded = encode_gain_map_container(
+            2,
+            2,
+            &[&f0, &f1],
+            GainMapTransfer::HybridLogarithmic,
+            true,
+            Gamut::WideGamut,
+            100.0,
+            1000.0,
+            10.0,
+        )
+        .unwrap();
+        assert_eq!(encoded.len(), GAIN_MAP_CONTAINER_HEADER_BYTES + 2 * 4 * 2);
+        let decoded = decode_gain_map_container(&encoded).unwrap();
+        assert_eq!(decoded.width, 2);
+        assert_eq!(decoded.height, 2);
+        assert_eq!(decoded.frames.len(), 2);
+        assert_eq!(decoded.transfer, GainMapTransfer::HybridLogarithmic);
+        assert!(decoded.scene_curve);
+        assert_eq!(decoded.gamut, Gamut::WideGamut);
+        assert!((decoded.source_peak_nits - 100.0).abs() < 1e-12);
+        assert!((decoded.target_peak_nits - 1000.0).abs() < 1e-12);
+        assert!((decoded.max_gain - 10.0).abs() < 1e-12);
+        for (orig, back) in f0.iter().zip(&decoded.frames[0]) {
+            assert!((orig - back).abs() < 1e-3, "{orig} vs {back}");
+        }
+        for (orig, back) in f1.iter().zip(&decoded.frames[1]) {
+            assert!((orig - back).abs() < 1e-3, "{orig} vs {back}");
+        }
+    }
+
+    #[test]
+    fn hlg_gain_map_expand_and_collapse_round_trip() {
+        let rgb = vec![0.25f32, 0.5, 0.85, 0.95, 0.95, 0.95];
+        let luma = vec![
+            luma_of([0.25, 0.5, 0.85], Gamut::StandardDefinition) as f32,
+            0.95f32,
+        ];
+        let map = GainMap::from_luma(&luma, 2, 1, 100.0, 1000.0).unwrap();
+        let hlg = expand_picture_with_gain_map_transfer(
+            &rgb,
+            2,
+            1,
+            &map,
+            1.0,
+            100.0,
+            1000.0,
+            GainMapTransfer::HybridLogarithmic,
+        )
+        .unwrap();
+        let back = collapse_hdr_to_sdr_transfer(
+            &hlg,
+            100.0,
+            1000.0,
+            GainMapTransfer::HybridLogarithmic,
+        )
+        .unwrap();
+        for (a, b) in rgb.iter().zip(&back) {
+            assert!((a - b).abs() < 1e-3, "HLG round-trip drift: {a} -> {b}");
+        }
     }
 }

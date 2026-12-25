@@ -27,6 +27,19 @@ use crate::hevc_av1::{
 
 type R<T> = Result<T, String>;
 
+/// Incoming HDR SEI and Dolby Vision RPU metadata parsed from an HEVC stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HevcFrameHdrMeta {
+    /// Raw 24-byte ITU-T H.265 Annex D.2.28 Mastering Display Colour Volume (GBR order).
+    pub mdcv: Option<[u8; 24]>,
+    /// Raw 4-byte ITU-T H.265 Annex D.2.35 Content Light Level Info (`u16` MaxCLL, `u16` MaxFALL).
+    pub clli: Option<[u8; 4]>,
+    /// Raw ITU-T T.35 SMPTE ST 2094-40 (HDR10+) dynamic metadata payloads (`0xB5 0x003C 0x0001`).
+    pub hdr10_plus_t35: Vec<Vec<u8>>,
+    /// Raw Dolby Vision UNSPEC62 (NAL type 62) RPU NAL units attached to this picture.
+    pub dovi_rpu_nals: Vec<Vec<u8>>,
+}
+
 /// Decoded 8..=12-bit 4:2:0 HEVC picture after conformance cropping.
 #[derive(Clone)]
 pub struct DecodedHevcFrame {
@@ -35,6 +48,7 @@ pub struct DecodedHevcFrame {
     pub bit_depth_luma: u8,
     pub bit_depth_chroma: u8,
     pub colour: Option<crate::hevc_av1::ColourDescription>,
+    pub hdr_meta: HevcFrameHdrMeta,
     pub y: Vec<u16>,
     pub u: Vec<u16>,
     pub v: Vec<u16>,
@@ -42,6 +56,8 @@ pub struct DecodedHevcFrame {
 
 impl DecodedHevcFrame {
     /// Convert 8..=12-bit planar samples to 8-bit YUV420p planes with rounding.
+    /// Used by `disc_mastering` in the library crate.
+    #[allow(dead_code)]
     pub fn to_8bit_planes(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let shift_y = self.bit_depth_luma.saturating_sub(8);
         let shift_c = self.bit_depth_chroma.saturating_sub(8);
@@ -321,6 +337,7 @@ struct DpbPicture {
     bit_depth_luma: u8,
     bit_depth_chroma: u8,
     colour: Option<crate::hevc_av1::ColourDescription>,
+    hdr_meta: HevcFrameHdrMeta,
     y: Vec<u16>,
     u: Vec<u16>,
     v: Vec<u16>,
@@ -350,6 +367,7 @@ impl DpbPicture {
                 bit_depth_luma: self.bit_depth_luma,
                 bit_depth_chroma: self.bit_depth_chroma,
                 colour: self.colour,
+                hdr_meta: self.hdr_meta.clone(),
                 y: self.y.clone(),
                 u: self.u.clone(),
                 v: self.v.clone(),
@@ -377,6 +395,7 @@ impl DpbPicture {
             bit_depth_luma: self.bit_depth_luma,
             bit_depth_chroma: self.bit_depth_chroma,
             colour: self.colour,
+            hdr_meta: self.hdr_meta.clone(),
             y,
             u,
             v,
@@ -393,6 +412,7 @@ struct ActivePicture {
     pps: HevcPps,
     poc: i32,
     pic_output_flag: bool,
+    hdr_meta: HevcFrameHdrMeta,
     y: Vec<u16>,
     u: Vec<u16>,
     v: Vec<u16>,
@@ -471,6 +491,7 @@ impl ActivePicture {
         let mid_c = 1u16 << (sps.bit_depth_chroma - 1);
 
         Self {
+            hdr_meta: HevcFrameHdrMeta::default(),
             y: vec![mid_y; sps.width * sps.height],
             u: vec![mid_c; (sps.width / 2) * (sps.height / 2)],
             v: vec![mid_c; (sps.width / 2) * (sps.height / 2)],
@@ -627,6 +648,7 @@ impl ActivePicture {
             bit_depth_luma: self.sps.bit_depth_luma,
             bit_depth_chroma: self.sps.bit_depth_chroma,
             colour: self.sps.colour,
+            hdr_meta: self.hdr_meta,
             y: self.y,
             u: self.u,
             v: self.v,
@@ -658,6 +680,12 @@ pub(super) struct HevcMainDecoder {
     no_rasl_output: bool,
     output_queue: Vec<DecodedHevcFrame>,
     pub(super) frame_rate: Option<(u32, u32)>,
+    /// Sequence-level static HDR10 SEI metadata (MDCV/CLLI) persisted across frames.
+    seq_mdcv: Option<[u8; 24]>,
+    seq_clli: Option<[u8; 4]>,
+    /// Pending picture-level dynamic SEI / Dolby Vision RPU metadata for the next picture.
+    pending_hdr10_plus: Vec<Vec<u8>>,
+    pending_dovi_rpu: Vec<Vec<u8>>,
 }
 
 impl HevcMainDecoder {
@@ -677,6 +705,91 @@ impl HevcMainDecoder {
             no_rasl_output: true,
             output_queue: Vec::new(),
             frame_rate: None,
+            seq_mdcv: None,
+            seq_clli: None,
+            pending_hdr10_plus: Vec::new(),
+            pending_dovi_rpu: Vec::new(),
+        }
+    }
+
+    fn parse_sei_nal(&mut self, nal_body: &[u8], is_suffix: bool) {
+        let rbsp = remove_emulation_prevention(nal_body);
+        let Some(last_nz) = rbsp.iter().rposition(|&b| b != 0) else {
+            return;
+        };
+        let payload_area = if rbsp[last_nz] == 0x80 {
+            &rbsp[..last_nz]
+        } else {
+            &rbsp[..]
+        };
+        let mut off = 0usize;
+        while off < payload_area.len() {
+            let mut pt = 0u32;
+            while off < payload_area.len() && payload_area[off] == 0xFF {
+                pt = pt.saturating_add(255);
+                off += 1;
+            }
+            let Some(&last_t) = payload_area.get(off) else {
+                break;
+            };
+            pt = pt.saturating_add(u32::from(last_t));
+            off += 1;
+
+            let mut ps = 0usize;
+            while off < payload_area.len() && payload_area[off] == 0xFF {
+                ps = ps.saturating_add(255);
+                off += 1;
+            }
+            let Some(&last_s) = payload_area.get(off) else {
+                break;
+            };
+            ps = ps.saturating_add(usize::from(last_s));
+            off += 1;
+
+            let Some(end) = off.checked_add(ps).filter(|&e| e <= payload_area.len()) else {
+                break;
+            };
+            let payload = &payload_area[off..end];
+            off = end;
+
+            match pt {
+                137 if payload.len() >= 24 => {
+                    let mut arr = [0u8; 24];
+                    arr.copy_from_slice(&payload[..24]);
+                    self.seq_mdcv = Some(arr);
+                    if is_suffix {
+                        if let Some(active) = self.active.as_mut() {
+                            active.hdr_meta.mdcv = Some(arr);
+                        }
+                    }
+                }
+                144 if payload.len() >= 4 => {
+                    let mut arr = [0u8; 4];
+                    arr.copy_from_slice(&payload[..4]);
+                    self.seq_clli = Some(arr);
+                    if is_suffix {
+                        if let Some(active) = self.active.as_mut() {
+                            active.hdr_meta.clli = Some(arr);
+                        }
+                    }
+                }
+                4 if payload.len() >= 6
+                    && payload[0] == 0xB5
+                    && payload[1] == 0x00
+                    && payload[2] == 0x3C
+                    && payload[3] == 0x00
+                    && payload[4] == 0x01 =>
+                {
+                    if is_suffix {
+                        if let Some(active) = self.active.as_mut() {
+                            active.hdr_meta.hdr10_plus_t35.push(payload.to_vec());
+                        }
+                    } else {
+                        self.pending_hdr10_plus.push(payload.to_vec());
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -690,8 +803,27 @@ impl HevcMainDecoder {
         }
         let nal_type = hdr.unit_type;
         match nal_type {
-            VIDEO_PARAMETER_SET | 35..=40 => {
-                // VPS / AUD / EOS / EOB / FD / SEI
+            39 => {
+                // PREFIX_SEI_NUT (MDCV, CLLI, SMPTE ST 2094-40 HDR10+ T.35)
+                self.parse_sei_nal(&nal[2..], false);
+                Ok(())
+            }
+            40 => {
+                // SUFFIX_SEI_NUT
+                self.parse_sei_nal(&nal[2..], true);
+                Ok(())
+            }
+            62 => {
+                // Dolby Vision UNSPEC62 RPU NAL unit
+                if let Some(active) = self.active.as_mut() {
+                    active.hdr_meta.dovi_rpu_nals.push(nal.to_vec());
+                } else {
+                    self.pending_dovi_rpu.push(nal.to_vec());
+                }
+                Ok(())
+            }
+            VIDEO_PARAMETER_SET | 35..=38 => {
+                // VPS / AUD / EOS / EOB / FD
                 Ok(())
             }
             SEQUENCE_PARAMETER_SET => {
@@ -995,6 +1127,12 @@ impl HevcMainDecoder {
             self.first_pic_seen = true;
             let (ref_list, ref_poc, ref_is_lt) = self.build_ref_lists(&sps, &hdr, poc);
             let mut active = ActivePicture::new(sps.clone(), pps.clone(), poc, hdr.pic_output_flag);
+            active.hdr_meta = HevcFrameHdrMeta {
+                mdcv: self.seq_mdcv,
+                clli: self.seq_clli,
+                hdr10_plus_t35: std::mem::take(&mut self.pending_hdr10_plus),
+                dovi_rpu_nals: std::mem::take(&mut self.pending_dovi_rpu),
+            };
             active.ref_list = ref_list;
             active.ref_poc = ref_poc;
             active.ref_is_lt = ref_is_lt;

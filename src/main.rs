@@ -73,9 +73,9 @@ mod file_intake;
 mod file_convert;
 #[allow(dead_code)]
 mod hevc_av1;
-#[allow(dead_code)]
 mod hdr_color;
 mod hdr_dynamic_meta;
+mod hdr_hevc_enc;
 mod hdr_media;
 mod hw_encoder_tuning;
 mod hw_matrix;

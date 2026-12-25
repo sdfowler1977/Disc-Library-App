@@ -1605,6 +1605,9 @@ fn format_hdr_tone_map_lines(response: &OperationValue) -> Vec<String> {
     let target_peak = response["target_peak_nits"].as_f64().unwrap_or(0.0);
     let gamut = response["gamut"].as_str().unwrap_or("wide");
     let transfer = response["transfer"].as_str().unwrap_or("auto");
+    let operator = response["operator"].as_str().unwrap_or("bt2390");
+    let intensity = response["intensity"].as_f64().unwrap_or(1.0);
+    let gamut_fit = response["gamut_fit"].as_bool().unwrap_or(true);
     let source_signal = response["source_signal"].as_str().unwrap_or("—");
     let target_signal = response["target_signal"].as_str().unwrap_or("—");
     let max_source = response["max_source_signal"].as_f64().unwrap_or(0.0);
@@ -1618,15 +1621,23 @@ fn format_hdr_tone_map_lines(response: &OperationValue) -> Vec<String> {
     push_wrapped(
         &mut lines,
         format!(
-            "Peaks: {source_peak:.1} -> {target_peak:.1} nits  ·  Gamut: {gamut}  ·  Transfer: {transfer}"
+            "Peaks: {source_peak:.1} -> {target_peak:.1} nits  ·  Gamut: {gamut}  ·  Transfer: {transfer}  ·  Operator: {operator}"
         ),
     );
     push_wrapped(
         &mut lines,
         format!(
-            "Signal: {source_signal} -> {target_signal}  ·  Max {max_source:.4} -> {max_target:.4}"
+            "Signal: {source_signal} -> {target_signal}  ·  Intensity: {intensity:.2}  ·  Gamut fit: {gamut_fit}  ·  Max {max_source:.4} -> {max_target:.4}"
         ),
     );
+    if let Some(backend) = response["compute"]["executed_backend"].as_str() {
+        let isa = response["compute"]["simd_isa"].as_str().unwrap_or("scalar");
+        let workers = response["compute"]["worker_threads"].as_u64().unwrap_or(1);
+        push_wrapped(
+            &mut lines,
+            format!("Compute: {backend} ({isa}, {workers} workers)"),
+        );
+    }
     if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
         push_wrapped(&mut lines, format!("Source: {source}"));
     }
@@ -1646,6 +1657,9 @@ fn format_hdr_gainmap_lines(response: &OperationValue) -> Vec<String> {
     let intensity = response["intensity"].as_f64().unwrap_or(1.0);
     let source_peak = response["source_peak_nits"].as_f64().unwrap_or(0.0);
     let target_peak = response["target_peak_nits"].as_f64().unwrap_or(0.0);
+    let transfer = response["transfer"].as_str().unwrap_or("pq");
+    let curve = response["curve"].as_str().unwrap_or("highlight");
+    let gamut = response["gamut"].as_str().unwrap_or("wide");
     let worst_err = response["round_trip_worst_sample_error"]
         .as_f64()
         .unwrap_or(0.0);
@@ -1658,7 +1672,7 @@ fn format_hdr_gainmap_lines(response: &OperationValue) -> Vec<String> {
     push_wrapped(
         &mut lines,
         format!(
-            "Peaks: {source_peak:.1} -> {target_peak:.1} nits  ·  Intensity: {intensity:.2}"
+            "Peaks: {source_peak:.1} -> {target_peak:.1} nits  ·  Intensity: {intensity:.2}  ·  {transfer}/{curve}/{gamut}"
         ),
     );
     push_wrapped(
@@ -1667,6 +1681,14 @@ fn format_hdr_gainmap_lines(response: &OperationValue) -> Vec<String> {
             "Encoded map: {encoded_bytes} bytes  ·  Round-trip max error: {worst_err:.6}"
         ),
     );
+    if let Some(backend) = response["compute"]["executed_backend"].as_str() {
+        let isa = response["compute"]["simd_isa"].as_str().unwrap_or("scalar");
+        let workers = response["compute"]["worker_threads"].as_u64().unwrap_or(1);
+        push_wrapped(
+            &mut lines,
+            format!("Compute: {backend} ({isa}, {workers} workers)"),
+        );
+    }
     if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
         push_wrapped(&mut lines, format!("Source: {source}"));
     }
@@ -1695,6 +1717,7 @@ fn format_hdr_dynamic_meta_lines(response: &OperationValue) -> Vec<String> {
         .and_then(|arr| arr.first())
         .and_then(|f| f["points"].as_u64())
         .unwrap_or(0);
+    let st2094_frames = response["st2094_40_sei_frames"].as_u64().unwrap_or(0);
     push_wrapped(
         &mut lines,
         format!(
@@ -1717,7 +1740,7 @@ fn format_hdr_dynamic_meta_lines(response: &OperationValue) -> Vec<String> {
     );
     push_wrapped(
         &mut lines,
-        format!("Tone curves: {frames} frames  ·  {points} control points per frame"),
+        format!("Tone curves: {frames} frames  ·  {points} control points  ·  ST 2094-40 SEI: {st2094_frames} frames"),
     );
     if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
         push_wrapped(&mut lines, format!("Source: {source}"));
@@ -5007,6 +5030,39 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:hdr_widget:reset" {
+            let mut controls = crate::dazzle_hdr_replay_widgets::ToneMapControls::new();
+            controls.reset();
+            let gamut = controls.gamut_mode().to_owned();
+            if self.operation.kind == "hdr_tone_map" {
+                self.operation
+                    .fields
+                    .insert("source_peak_nits".into(), format!("{}", controls.target_peak_nits()));
+                self.operation
+                    .fields
+                    .insert("target_peak_nits".into(), format!("{}", controls.source_peak_nits()));
+                self.operation.fields.insert("gamut".into(), gamut);
+                self.operation.fields.insert("transfer".into(), "auto".into());
+                self.operation.fields.insert("operator".into(), "bt2390".into());
+                self.operation.fields.insert("intensity".into(), "1".into());
+                self.operation.fields.insert("gamut_fit".into(), "true".into());
+                self.operation.fields.insert("white_point".into(), "1".into());
+            } else if self.operation.kind == "hdr_gainmap" {
+                self.operation
+                    .fields
+                    .insert("source_peak_nits".into(), format!("{}", controls.source_peak_nits()));
+                self.operation
+                    .fields
+                    .insert("target_peak_nits".into(), format!("{}", controls.target_peak_nits()));
+                self.operation.fields.insert("intensity".into(), "1".into());
+                self.operation.fields.insert("transfer".into(), "pq".into());
+                self.operation.fields.insert("curve".into(), "highlight".into());
+                self.operation.fields.insert("gamut".into(), gamut);
+            }
+            self.operation.last_response = None;
+            self.operation.result = "HDR tone map widget controls reset to defaults.".into();
+            return Ok(());
+        }
         if let Some(rest) = key.strip_prefix("op:choice:") {
             let (field, choice) = rest.split_once(':').ok_or("Invalid choice")?;
             let spec = widget_list(self.operation.kind, "fields")
@@ -5800,6 +5856,96 @@ impl App {
                     if self.operation.role == *role { 2 } else { 0 },
                 );
             }
+        }
+        if matches!(self.operation.kind, "hdr_tone_map" | "hdr_gainmap") {
+            let decl = crate::dazzle_hdr_replay_widgets::hdr_tonemap_declaration();
+            let mut controls = crate::dazzle_hdr_replay_widgets::ToneMapControls::new();
+            let default_src = if self.operation.kind == "hdr_tone_map" {
+                controls.target_peak_nits()
+            } else {
+                controls.source_peak_nits()
+            };
+            let default_dst = if self.operation.kind == "hdr_tone_map" {
+                controls.source_peak_nits()
+            } else {
+                controls.target_peak_nits()
+            };
+            let live_src = self
+                .operation
+                .field("source_peak_nits")
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(default_src);
+            let live_dst = self
+                .operation
+                .field("target_peak_nits")
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(default_dst);
+            let low_peak = live_src.min(live_dst);
+            let high_peak = live_src.max(live_dst);
+            if high_peak > low_peak {
+                if low_peak >= controls.target_peak_nits() {
+                    let _ = controls.set_target_peak(high_peak);
+                    let _ = controls.set_source_peak(low_peak);
+                } else {
+                    let _ = controls.set_source_peak(low_peak);
+                    let _ = controls.set_target_peak(high_peak);
+                }
+            }
+            let live_gamut = match self.operation.field("gamut") {
+                "standard" => "standard",
+                _ => "wide",
+            };
+            let _ = controls.set_gamut(live_gamut);
+            let state_label = if self.operation.last_response.is_some() {
+                "measured"
+            } else {
+                controls.state().label()
+            };
+            c.panel(x + 24, 214, width - 48, 52, 8, FIELD, LINE);
+            c.txt(
+                x + 36,
+                220,
+                width - 246,
+                &format!(
+                    "{}  ·  Source {:.0} nits  ·  Target {:.0} nits  ·  Gamut: {}",
+                    decl.title,
+                    live_src,
+                    live_dst,
+                    controls.gamut_mode()
+                ),
+                13,
+                true,
+                CYAN,
+            );
+            c.txt(
+                x + 36,
+                240,
+                width - 246,
+                &format!(
+                    "Roll-off knee {:.0} nits  ·  Ceiling {:.0} nits  ·  Lift knee {:.0} nits  ·  State: {}",
+                    controls.roll_off_knee_nits(),
+                    controls.roll_off_ceiling_nits(),
+                    controls.tone_map_knee_nits(),
+                    state_label
+                ),
+                12,
+                false,
+                SOFT,
+            );
+            self.btn(
+                c,
+                x + width - 196,
+                222,
+                160,
+                34,
+                "op:hdr_widget:reset",
+                "Reset HDR defaults",
+                0,
+            );
         }
         let action_rows = actions.len().div_ceil(action_cols) as i32;
         let top = if self.operation.kind == "transport_srt" {
@@ -8549,10 +8695,11 @@ mod operation_tests {
         let mut canvas = Canvas::new(1200, 750);
         app.action("operations_page").unwrap();
 
-        // 1. hdr_tone_map controls, no Live Config rail, live overrides win, readable output, stale clear.
+        // 1. hdr_tone_map controls, mounted hdr-tonemap widget, no Live Config rail, live overrides win, readable output, stale clear.
         app.action("op:kind:hdr_tone_map").unwrap();
         app.draw(&mut canvas);
         for control in [
+            "op:hdr_widget:reset",
             "op:field:source",
             "op:field:output",
             "op:field:source_peak_nits",
@@ -8563,10 +8710,20 @@ mod operation_tests {
             "op:choice:transfer:pq",
             "op:choice:transfer:hlg",
             "op:choice:transfer:sdr",
+            "op:choice:operator:bt2390",
+            "op:choice:operator:reinhard",
+            "op:choice:operator:hable",
+            "op:field:intensity",
+            "op:toggle:gamut_fit",
             "op:execute",
         ] {
             assert!(app.hits.iter().any(|h| h.action == control), "missing {control}");
         }
+        app.action("op:choice:operator:hable").unwrap();
+        assert_eq!(app.operation.field("operator"), "hable");
+        app.action("op:hdr_widget:reset").unwrap();
+        assert_eq!(app.operation.field("operator"), "bt2390");
+        assert_eq!(app.operation.field("gamut"), "wide");
         for live_config_control in ["adv:open", "dest", "quality", "apply"] {
             assert!(
                 !app.hits.iter().any(|h| h.action == live_config_control),
@@ -8617,10 +8774,21 @@ mod operation_tests {
         assert!(tm_err_lines.iter().all(|l| !l.contains("HDR tone map")), "{tm_err_lines:?}");
         assert!(tm_err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{tm_err_lines:?}");
 
-        // 2. hdr_gainmap: live intensity overrides saved 0.25, readable output, clears stale output on out-of-range.
+        // 2. hdr_gainmap: mounted widget + transfer/curve/gamut segmented controls, live intensity overrides saved 0.25, readable output, clears stale output on out-of-range.
         let gm_out = data.path.join("gui-gain.map");
         app.action("op:kind:hdr_gainmap").unwrap();
         app.draw(&mut canvas);
+        for control in [
+            "op:hdr_widget:reset",
+            "op:choice:transfer:pq",
+            "op:choice:transfer:hlg",
+            "op:choice:curve:highlight",
+            "op:choice:curve:scene",
+            "op:choice:gamut:wide",
+            "op:choice:gamut:standard",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == control), "missing hdr_gainmap {control}");
+        }
         app.operation.source.clear();
         app.operation.output.clear();
         app.action("op:field:source").unwrap();

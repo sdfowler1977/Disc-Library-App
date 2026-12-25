@@ -614,7 +614,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
     }
     match k {
         "get_capabilities" => Ok(
-            json!({"server":a.name(),"version":VERSION,"max_chunk_bytes":CHUNK,"max_upload_bytes":137438953472u64,"upload":"PUT /video/upload/{upload_id} with Upload-Offset","download":"GET /video/output/{job_id} with Range: bytes=start-end","integrity":"SHA-256","resources":[QUEUE,EVENTS],"protocol_versions":["2025-03-26","2025-06-18",VERSION],"tools":catalog_for_command(a, k, x).iter().map(|v|v["name"].clone()).collect::<Vec<_>>()}),
+            json!({"server":a.name(),"version":VERSION,"max_chunk_bytes":CHUNK,"max_upload_bytes":137438953472u64,"upload":"PUT /video/upload/{upload_id} with Upload-Offset","download":"GET /video/output/{job_id} with Range: bytes=start-end","integrity":"SHA-256","resources":[QUEUE,EVENTS],"endpoints":{"mcp":"/mcp","acp":"/acp","a2a":"/a2a","agent_card":"/.well-known/agent-card.json"},"protocol_versions":["2025-03-26","2025-06-18",VERSION],"tools":catalog_for_command(a, k, x).iter().map(|v|v["name"].clone()).collect::<Vec<_>>()}),
         ),
         "begin_upload" => reserve(&a.root(), x),
         "upload_video" => write_part(
@@ -788,6 +788,285 @@ pub fn in_process(call: &V) -> Option<V> {
     }
 }
 
+#[derive(Default)]
+struct InteropState {
+    acp_sessions: Vec<String>,
+    a2a_tasks: std::collections::BTreeMap<String, V>,
+}
+
+type Interop = Mutex<InteropState>;
+
+fn agent_card(a: &dyn App) -> V {
+    let skills: Vec<V> = catalog(a)
+        .into_iter()
+        .map(|tool| {
+            json!({
+                "id": tool["name"],
+                "name": tool["name"],
+                "description": tool["description"],
+                "inputSchema": tool["inputSchema"],
+            })
+        })
+        .collect();
+    json!({
+        "protocolVersion": "1.0",
+        "name": a.name(),
+        "description": "Standalone media and HDR colour engine",
+        "url": "/a2a",
+        "endpoints": {
+            "mcp": "/mcp",
+            "acp": "/acp",
+            "a2a": "/a2a",
+            "agent_card": "/.well-known/agent-card.json"
+        },
+        "capabilities": {
+            "streaming": false,
+            "pushNotifications": false,
+            "stateTransitionHistory": true
+        },
+        "defaultInputModes": ["application/json", "text/plain"],
+        "defaultOutputModes": ["application/json", "text/plain"],
+        "skills": skills
+    })
+}
+
+fn parse_tool_from_json_value(v: &V) -> Option<(String, V)> {
+    let obj = v.as_object()?;
+    let tool = obj
+        .get("tool")
+        .or_else(|| obj.get("name"))
+        .or_else(|| obj.get("operation"))
+        .and_then(V::as_str)
+        .filter(|s| !s.trim().is_empty())?;
+    let args = obj
+        .get("arguments")
+        .or_else(|| obj.get("input"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    Some((tool.to_owned(), args))
+}
+
+fn extract_tool_invocation(params: &V) -> R<(String, V)> {
+    if let Some(found) = parse_tool_from_json_value(params) {
+        return Ok(found);
+    }
+    if let Some(prompt) = params.get("prompt") {
+        if let Some(text) = prompt.as_str() {
+            if let Ok(parsed) = serde_json::from_str::<V>(text) {
+                if let Some(found) = parse_tool_from_json_value(&parsed) {
+                    return Ok(found);
+                }
+            }
+        } else if let Some(found) = parse_tool_from_json_value(prompt) {
+            return Ok(found);
+        } else if let Some(blocks) = prompt.as_array() {
+            for block in blocks {
+                if let Some(found) = parse_tool_from_json_value(block) {
+                    return Ok(found);
+                }
+                if let Some(text) = block.get("text").and_then(V::as_str) {
+                    if let Ok(parsed) = serde_json::from_str::<V>(text) {
+                        if let Some(found) = parse_tool_from_json_value(&parsed) {
+                            return Ok(found);
+                        }
+                    }
+                }
+                if let Some(data) = block.get("data") {
+                    if let Some(found) = parse_tool_from_json_value(data) {
+                        return Ok(found);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(parts) = params.pointer("/message/parts").and_then(V::as_array) {
+        for part in parts {
+            if let Some(data) = part.get("data") {
+                if let Some(found) = parse_tool_from_json_value(data) {
+                    return Ok(found);
+                }
+            }
+            if let Some(text) = part.get("text").and_then(V::as_str) {
+                if let Ok(parsed) = serde_json::from_str::<V>(text) {
+                    if let Some(found) = parse_tool_from_json_value(&parsed) {
+                        return Ok(found);
+                    }
+                }
+            }
+        }
+    }
+    Err("Provide a tool invocation object {\"tool\":\"...\",\"arguments\":{...}}".into())
+}
+
+/// Built-in ACP (Agent Client Protocol) JSON-RPC 2.0 handler backed by the
+/// same deterministic `App` engine as `/mcp` and the CLI.
+fn rpc_acp(a: &dyn App, interop: &Interop, b: &V) -> Option<V> {
+    let id = &b["id"];
+    let err = |code: i64, m: &str| {
+        json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": m}})
+    };
+    if b["jsonrpc"] != "2.0" || !b["method"].is_string() {
+        return Some(err(-32600, "Invalid JSON-RPC request"));
+    }
+    if b.get("id").is_none() {
+        return None;
+    }
+    let empty = json!({});
+    let p = b
+        .get("params")
+        .filter(|value| !value.is_null())
+        .unwrap_or(&empty);
+    let value = match b["method"].as_str()? {
+        "initialize" => json!({
+            "protocolVersion": "1.0",
+            "agentInfo": {"name": a.name(), "version": VERSION},
+            "agentCapabilities": {"tools": true, "sessions": true}
+        }),
+        "session/new" => {
+            let sid = format!("acp-{}", &random()[..16]);
+            let mut state = interop.lock().unwrap();
+            if state.acp_sessions.len() >= 1024 {
+                state.acp_sessions.remove(0);
+            }
+            state.acp_sessions.push(sid.clone());
+            json!({"sessionId": sid})
+        }
+        "session/list" => {
+            let state = interop.lock().unwrap();
+            json!({"sessions": state.acp_sessions})
+        }
+        "tools/list" => json!({"tools": catalog(a)}),
+        "tools/call" => {
+            let args = p.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match command(a, p["name"].as_str().unwrap_or(""), &args) {
+                Ok(result) => json!({
+                    "content": [{"type": "text", "text": result.to_string()}],
+                    "structuredContent": result,
+                    "stopReason": "end_turn",
+                    "isError": false
+                }),
+                Err(e) => json!({
+                    "content": [{"type": "text", "text": e}],
+                    "stopReason": "end_turn",
+                    "isError": true
+                }),
+            }
+        }
+        "session/prompt" => {
+            let Some(session_id) = p
+                .get("sessionId")
+                .and_then(V::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Some(err(-32602, "session/prompt requires a non-empty sessionId"));
+            };
+            {
+                let mut state = interop.lock().unwrap();
+                if !state.acp_sessions.iter().any(|s| s == session_id) {
+                    if state.acp_sessions.len() >= 1024 {
+                        state.acp_sessions.remove(0);
+                    }
+                    state.acp_sessions.push(session_id.to_owned());
+                }
+            }
+            match extract_tool_invocation(p) {
+                Ok((tool, args)) => match command(a, &tool, &args) {
+                    Ok(result) => json!({
+                        "sessionId": session_id,
+                        "stopReason": "end_turn",
+                        "content": [{"type": "text", "text": result.to_string()}],
+                        "structuredContent": result,
+                        "isError": false
+                    }),
+                    Err(e) => json!({
+                        "sessionId": session_id,
+                        "stopReason": "end_turn",
+                        "content": [{"type": "text", "text": e}],
+                        "isError": true
+                    }),
+                },
+                Err(e) => return Some(err(-32602, &e)),
+            }
+        }
+        _ => return Some(err(-32601, "Unknown ACP method")),
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": value}))
+}
+
+/// Built-in A2A (Agent-to-Agent) JSON-RPC 2.0 handler backed by the same
+/// deterministic `App` engine as `/mcp` and the CLI.
+fn rpc_a2a(a: &dyn App, interop: &Interop, b: &V) -> Option<V> {
+    let id = &b["id"];
+    let err = |code: i64, m: &str| {
+        json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": m}})
+    };
+    if b["jsonrpc"] != "2.0" || !b["method"].is_string() {
+        return Some(err(-32600, "Invalid JSON-RPC request"));
+    }
+    if b.get("id").is_none() {
+        return None;
+    }
+    let empty = json!({});
+    let p = b
+        .get("params")
+        .filter(|value| !value.is_null())
+        .unwrap_or(&empty);
+    let value = match b["method"].as_str()? {
+        "agent/card" => agent_card(a),
+        "tasks/get" => {
+            let Some(task_id) = p.get("id").and_then(V::as_str).filter(|s| !s.trim().is_empty())
+            else {
+                return Some(err(-32602, "tasks/get requires a task id"));
+            };
+            let state = interop.lock().unwrap();
+            match state.a2a_tasks.get(task_id) {
+                Some(task) => task.clone(),
+                None => return Some(err(-32602, "Unknown A2A task id")),
+            }
+        }
+        "message/send" | "tasks/send" => {
+            let task_id = p
+                .get("id")
+                .and_then(V::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("task-{}", &random()[..16]));
+            let (tool, args) = match extract_tool_invocation(p) {
+                Ok(pair) => pair,
+                Err(e) => return Some(err(-32602, &e)),
+            };
+            let task = match command(a, &tool, &args) {
+                Ok(result) => json!({
+                    "id": task_id,
+                    "status": {"state": "completed"},
+                    "artifacts": [{
+                        "name": tool,
+                        "parts": [
+                            {"kind": "text", "text": result.to_string()},
+                            {"kind": "data", "data": result}
+                        ]
+                    }]
+                }),
+                Err(e) => json!({
+                    "id": task_id,
+                    "status": {"state": "failed", "message": e},
+                    "artifacts": []
+                }),
+            };
+            let mut state = interop.lock().unwrap();
+            if state.a2a_tasks.len() >= 256 {
+                if let Some(first_key) = state.a2a_tasks.keys().next().cloned() {
+                    state.a2a_tasks.remove(&first_key);
+                }
+            }
+            state.a2a_tasks.insert(task_id, task.clone());
+            task
+        }
+        _ => return Some(err(-32601, "Unknown A2A method")),
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": value}))
+}
+
 fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
     write!(s,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{h}\r\n",b.len()).s()?;
     s.write_all(b).s()
@@ -799,6 +1078,7 @@ fn serve(
     key: &str,
     live: &AtomicBool,
     subscriptions: &Subs,
+    interop: &Interop,
 ) -> R<()> {
     s.set_nonblocking(false).s()?;
     s.set_read_timeout(Some(Duration::from_secs(30))).s()?;
@@ -981,6 +1261,70 @@ fn serve(
             Some(x) => reply(&mut s, "200 OK", &reply_headers, x.to_string().as_bytes()),
         };
     }
+    if path == "/.well-known/agent-card.json" || (path == "/a2a" && method == "GET") {
+        if method != "GET" {
+            return reply(&mut s, "405 Method Not Allowed", "Allow: GET\r\n", b"");
+        }
+        let card = agent_card(a);
+        return reply(&mut s, "200 OK", json, card.to_string().as_bytes());
+    }
+    if path == "/acp" {
+        if method != "POST" {
+            return reply(&mut s, "405 Method Not Allowed", "Allow: POST\r\n", b"");
+        }
+        let call = match serde_json::from_slice::<V>(&b) {
+            Ok(x) => x,
+            Err(_) => {
+                return reply(
+                    &mut s,
+                    "400 Bad Request",
+                    json,
+                    br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#,
+                )
+            }
+        };
+        if let Err(dup_err) = check_no_duplicate_keys(&b) {
+            let id = call.get("id").cloned().unwrap_or(V::Null);
+            let err_payload =
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":dup_err}});
+            return reply(&mut s, "200 OK", json, err_payload.to_string().as_bytes());
+        }
+        return match rpc_acp(a, interop, &call) {
+            None => reply(&mut s, "202 Accepted", "", b""),
+            Some(x) => reply(&mut s, "200 OK", json, x.to_string().as_bytes()),
+        };
+    }
+    if path == "/a2a" {
+        if method != "POST" {
+            return reply(
+                &mut s,
+                "405 Method Not Allowed",
+                "Allow: POST, GET\r\n",
+                b"",
+            );
+        }
+        let call = match serde_json::from_slice::<V>(&b) {
+            Ok(x) => x,
+            Err(_) => {
+                return reply(
+                    &mut s,
+                    "400 Bad Request",
+                    json,
+                    br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#,
+                )
+            }
+        };
+        if let Err(dup_err) = check_no_duplicate_keys(&b) {
+            let id = call.get("id").cloned().unwrap_or(V::Null);
+            let err_payload =
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":dup_err}});
+            return reply(&mut s, "200 OK", json, err_payload.to_string().as_bytes());
+        }
+        return match rpc_a2a(a, interop, &call) {
+            None => reply(&mut s, "202 Accepted", "", b""),
+            Some(x) => reply(&mut s, "200 OK", json, x.to_string().as_bytes()),
+        };
+    }
     let action = (|| -> R<()> {
         if let Some(id) = path
             .strip_prefix("/video/upload/")
@@ -1078,6 +1422,7 @@ pub fn listen(
         }
     }
     let subs = Arc::new(Subs::default());
+    let interop = Arc::new(Interop::default());
     let count = Arc::new(AtomicUsize::new(0));
     let mut bound_port = port;
     for host in addresses {
@@ -1087,6 +1432,7 @@ pub fn listen(
         }
         sock.set_nonblocking(true).s()?;
         let subs = subs.clone();
+        let interop = interop.clone();
         let a = a.clone();
         let running = live.clone();
         let token = key.to_owned();
@@ -1096,13 +1442,16 @@ pub fn listen(
                 match sock.accept() {
                     Ok((s, _)) if count.load(Relaxed) < 24 => {
                         let subscribed = subs.clone();
+                        let interop_state = interop.clone();
                         let c = count.clone();
                         c.fetch_add(1, Relaxed);
                         let a = a.clone();
                         let k = token.clone();
                         let l = running.clone();
                         thread::spawn(move || {
-                            if let Err(e) = serve(s, a.as_ref(), &k, &l, &subscribed) {
+                            if let Err(e) =
+                                serve(s, a.as_ref(), &k, &l, &subscribed, &interop_state)
+                            {
                                 eprintln!("MCP connection closed: {e}")
                             }
                             c.fetch_sub(1, Relaxed);

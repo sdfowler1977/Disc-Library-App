@@ -129,6 +129,14 @@ impl ComputeTopology {
 }
 
 fn detect_total_memory_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        if let Some((total, _avail)) = disc_os_ffi::fs::system_memory_bytes() {
+            if total > 0 {
+                return total;
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {

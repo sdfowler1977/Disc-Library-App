@@ -65,7 +65,7 @@ fn idct_1d(src: &[i32], dst: &mut [i16], n: usize, shift: i32) {
 /// For `bit_depth`-bit HEVC (ITU-T H.265 Clause 8.6.4):
 /// - Vertical 1D pass shifts right by 7 (`+ 64`).
 /// - Horizontal 1D pass shifts right by `20 - bit_depth`.
-pub(super) fn inverse_transform_2d(
+pub(crate) fn inverse_transform_2d(
     coeffs: &mut [i16],
     log2_size: usize,
     use_dst4: bool,
@@ -149,7 +149,7 @@ pub(super) fn inverse_transform_2d(
 /// Build reference arrays (`top[0..2*n]`, `left[0..2*n]`, `top_left`) and predict an `n x n`
 /// block into `plane` at `(x0, y0)` with stride `stride`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn intra_predict_block(
+pub(crate) fn intra_predict_block(
     plane: &mut [u16],
     stride: usize,
     pic_w: usize,

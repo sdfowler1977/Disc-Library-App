@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:77b278aa3e27225a6a7a924be200f780d01880657cccfb5046d2068714d70629",
+  "content_digest": "sha256:e1396a9ad2aa79fb6097d492b056271c7d75fb346ecc274230768cf450eaa814",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -75,11 +75,11 @@
     },
     "hdr_tone_map": {
       "label": "HDR tone map",
-      "fields": ["source:path", "output:path", "source_peak_nits:float", "target_peak_nits:float", "gamut:choice:standard|wide", "transfer:choice:auto|pq|hlg|sdr"]
+      "fields": ["source:path", "output:path", "source_peak_nits:float", "target_peak_nits:float", "gamut:choice:standard|wide", "transfer:choice:auto|pq|hlg|sdr", "operator:choice:bt2390|reinhard|hable", "intensity:float", "gamut_fit:bool", "white_point:float"]
     },
     "hdr_gainmap": {
       "label": "HDR gain map",
-      "fields": ["source:path", "output:path", "source_peak_nits:float", "target_peak_nits:float", "intensity:float"]
+      "fields": ["source:path", "output:path", "source_peak_nits:float", "target_peak_nits:float", "intensity:float", "transfer:choice:pq|hlg", "curve:choice:highlight|scene", "gamut:choice:wide|standard"]
     },
     "hdr_dynamic_meta": {
       "label": "HDR dynamic metadata",

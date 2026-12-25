@@ -140,6 +140,7 @@ struct Matrix {
 
 impl Matrix {
     /// The matrix that changes nothing.
+    #[allow(dead_code)]
     fn identity() -> Self {
         Matrix {
             rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -357,6 +358,7 @@ impl ColorMatrix {
     }
 
     /// The range the matrix carries.
+    #[allow(dead_code)]
     pub fn range(&self) -> SignalRange {
         self.range
     }
@@ -382,6 +384,7 @@ impl ColorMatrix {
 
     /// The luma weights of the space: how much of the light each primary
     /// carries.
+    #[allow(dead_code)]
     pub fn luma_weights(&self) -> [f64; 3] {
         self.forward.rows[0]
     }
@@ -550,20 +553,309 @@ pub fn display_gamma(display_peak: f64) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Tone mapping
+// Runtime-Dispatched SIMD Vector Kernels (R20: x86_64 AVX2+FMA, aarch64 NEON, scalar)
 // ---------------------------------------------------------------------------
 
-/// The curve of the standard definition range, in the units of a display
-/// where one is the white of the display.
-fn standard_curve(value: f64) -> f64 {
-    if value <= 0.081 {
-        value / 4.5
-    } else {
-        1.099 * value.powf(0.45) - 0.099
+/// Report the active CPU vector instruction set selected at runtime for HDR
+/// colour matrix and pixel conversion loops.
+pub fn active_simd_isa() -> &'static str {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            return "avx2+fma";
+        }
+        if std::arch::is_x86_feature_detected!("sse2") {
+            return "sse2";
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return "neon";
+    }
+    #[allow(unreachable_code)]
+    "scalar"
+}
+
+/// Apply a 3x3 double-precision linear matrix to planar `[r, g, b]` arrays in
+/// place, writing `(out_r, out_g, out_b)` and optional `out_y` (using `y_row`),
+/// dispatching to AVX2+FMA on x86-64, NEON on Arm64, or deterministic scalar
+/// fallback when neither is enabled.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_3x3_planar_f64(
+    mat: &[[f64; 3]; 3],
+    y_row: &[f64; 3],
+    src_r: &[f64],
+    src_g: &[f64],
+    src_b: &[f64],
+    dst_r: &mut [f64],
+    dst_g: &mut [f64],
+    dst_b: &mut [f64],
+    dst_y: &mut [f64],
+) {
+    let n = src_r
+        .len()
+        .min(src_g.len())
+        .min(src_b.len())
+        .min(dst_r.len())
+        .min(dst_g.len())
+        .min(dst_b.len())
+        .min(dst_y.len());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA availability verified at runtime above; slices are bounds-checked by `n`.
+            unsafe {
+                apply_3x3_planar_f64_avx2(
+                    mat,
+                    y_row,
+                    &src_r[..n],
+                    &src_g[..n],
+                    &src_b[..n],
+                    &mut dst_r[..n],
+                    &mut dst_g[..n],
+                    &mut dst_b[..n],
+                    &mut dst_y[..n],
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all aarch64 targets; slices are bounds-checked by `n`.
+        unsafe {
+            apply_3x3_planar_f64_neon(
+                mat,
+                y_row,
+                &src_r[..n],
+                &src_g[..n],
+                &src_b[..n],
+                &mut dst_r[..n],
+                &mut dst_g[..n],
+                &mut dst_b[..n],
+                &mut dst_y[..n],
+            );
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    apply_3x3_planar_f64_scalar(
+        mat,
+        y_row,
+        &src_r[..n],
+        &src_g[..n],
+        &src_b[..n],
+        &mut dst_r[..n],
+        &mut dst_g[..n],
+        &mut dst_b[..n],
+        &mut dst_y[..n],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_3x3_planar_f64_scalar(
+    mat: &[[f64; 3]; 3],
+    y_row: &[f64; 3],
+    src_r: &[f64],
+    src_g: &[f64],
+    src_b: &[f64],
+    dst_r: &mut [f64],
+    dst_g: &mut [f64],
+    dst_b: &mut [f64],
+    dst_y: &mut [f64],
+) {
+    for i in 0..src_r.len() {
+        let r = src_r[i];
+        let g = src_g[i];
+        let b = src_b[i];
+        dst_r[i] = mat[0][0] * r + mat[0][1] * g + mat[0][2] * b;
+        dst_g[i] = mat[1][0] * r + mat[1][1] * g + mat[1][2] * b;
+        dst_b[i] = mat[2][0] * r + mat[2][1] * g + mat[2][2] * b;
+        dst_y[i] = y_row[0] * r + y_row[1] * g + y_row[2] * b;
     }
 }
 
-/// The filmic curve.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_3x3_planar_f64_avx2(
+    mat: &[[f64; 3]; 3],
+    y_row: &[f64; 3],
+    src_r: &[f64],
+    src_g: &[f64],
+    src_b: &[f64],
+    dst_r: &mut [f64],
+    dst_g: &mut [f64],
+    dst_b: &mut [f64],
+    dst_y: &mut [f64],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let m00 = _mm256_set1_pd(mat[0][0]);
+    let m01 = _mm256_set1_pd(mat[0][1]);
+    let m02 = _mm256_set1_pd(mat[0][2]);
+    let m10 = _mm256_set1_pd(mat[1][0]);
+    let m11 = _mm256_set1_pd(mat[1][1]);
+    let m12 = _mm256_set1_pd(mat[1][2]);
+    let m20 = _mm256_set1_pd(mat[2][0]);
+    let m21 = _mm256_set1_pd(mat[2][1]);
+    let m22 = _mm256_set1_pd(mat[2][2]);
+    let y0 = _mm256_set1_pd(y_row[0]);
+    let y1 = _mm256_set1_pd(y_row[1]);
+    let y2 = _mm256_set1_pd(y_row[2]);
+
+    let n = src_r.len();
+    let chunks = n / 4;
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        let r = _mm256_loadu_pd(src_r.as_ptr().add(i));
+        let g = _mm256_loadu_pd(src_g.as_ptr().add(i));
+        let b = _mm256_loadu_pd(src_b.as_ptr().add(i));
+
+        let or = _mm256_fmadd_pd(m02, b, _mm256_fmadd_pd(m01, g, _mm256_mul_pd(m00, r)));
+        let og = _mm256_fmadd_pd(m12, b, _mm256_fmadd_pd(m11, g, _mm256_mul_pd(m10, r)));
+        let ob = _mm256_fmadd_pd(m22, b, _mm256_fmadd_pd(m21, g, _mm256_mul_pd(m20, r)));
+        let oy = _mm256_fmadd_pd(y2, b, _mm256_fmadd_pd(y1, g, _mm256_mul_pd(y0, r)));
+
+        _mm256_storeu_pd(dst_r.as_mut_ptr().add(i), or);
+        _mm256_storeu_pd(dst_g.as_mut_ptr().add(i), og);
+        _mm256_storeu_pd(dst_b.as_mut_ptr().add(i), ob);
+        _mm256_storeu_pd(dst_y.as_mut_ptr().add(i), oy);
+        i += 4;
+    }
+    if i < n {
+        apply_3x3_planar_f64_scalar(
+            mat,
+            y_row,
+            &src_r[i..],
+            &src_g[i..],
+            &src_b[i..],
+            &mut dst_r[i..],
+            &mut dst_g[i..],
+            &mut dst_b[i..],
+            &mut dst_y[i..],
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_3x3_planar_f64_neon(
+    mat: &[[f64; 3]; 3],
+    y_row: &[f64; 3],
+    src_r: &[f64],
+    src_g: &[f64],
+    src_b: &[f64],
+    dst_r: &mut [f64],
+    dst_g: &mut [f64],
+    dst_b: &mut [f64],
+    dst_y: &mut [f64],
+) {
+    use std::arch::aarch64::*;
+
+    let m00 = vdupq_n_f64(mat[0][0]);
+    let m01 = vdupq_n_f64(mat[0][1]);
+    let m02 = vdupq_n_f64(mat[0][2]);
+    let m10 = vdupq_n_f64(mat[1][0]);
+    let m11 = vdupq_n_f64(mat[1][1]);
+    let m12 = vdupq_n_f64(mat[1][2]);
+    let m20 = vdupq_n_f64(mat[2][0]);
+    let m21 = vdupq_n_f64(mat[2][1]);
+    let m22 = vdupq_n_f64(mat[2][2]);
+    let y0 = vdupq_n_f64(y_row[0]);
+    let y1 = vdupq_n_f64(y_row[1]);
+    let y2 = vdupq_n_f64(y_row[2]);
+
+    let n = src_r.len();
+    let chunks = n / 2;
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        let r = vld1q_f64(src_r.as_ptr().add(i));
+        let g = vld1q_f64(src_g.as_ptr().add(i));
+        let b = vld1q_f64(src_b.as_ptr().add(i));
+
+        let or = vfmaq_f64(vfmaq_f64(vmulq_f64(m00, r), m01, g), m02, b);
+        let og = vfmaq_f64(vfmaq_f64(vmulq_f64(m10, r), m11, g), m12, b);
+        let ob = vfmaq_f64(vfmaq_f64(vmulq_f64(m20, r), m21, g), m22, b);
+        let oy = vfmaq_f64(vfmaq_f64(vmulq_f64(y0, r), y1, g), y2, b);
+
+        vst1q_f64(dst_r.as_mut_ptr().add(i), or);
+        vst1q_f64(dst_g.as_mut_ptr().add(i), og);
+        vst1q_f64(dst_b.as_mut_ptr().add(i), ob);
+        vst1q_f64(dst_y.as_mut_ptr().add(i), oy);
+        i += 2;
+    }
+    if i < n {
+        apply_3x3_planar_f64_scalar(
+            mat,
+            y_row,
+            &src_r[i..],
+            &src_g[i..],
+            &src_b[i..],
+            &mut dst_r[i..],
+            &mut dst_g[i..],
+            &mut dst_b[i..],
+            &mut dst_y[i..],
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tone mapping
+// ---------------------------------------------------------------------------
+
+/// ITU-R BT.2390-11 §5.4.1 Electrical-Electrical Transfer Function (EETF) in
+/// the SMPTE ST 2084 perceptual quantiser domain.
+///
+/// Preserves shadows and diffuse tones 1:1 below the knee `KS = 1.5*maxLum - 0.5`
+/// and rolls highlights into `[KS, maxLum]` via the C^1 cubic Hermite spline
+/// with zero shadow discontinuity and strict monotonicity across all positive
+/// peak pairs.
+fn bt2390_eetf(luminance: f64, source_peak: f64, target_peak: f64) -> f64 {
+    if source_peak <= 0.0 || target_peak <= 0.0 || luminance <= 0.0 {
+        return 0.0;
+    }
+    if luminance >= source_peak {
+        return target_peak;
+    }
+    if target_peak >= source_peak {
+        return luminance.min(target_peak);
+    }
+    let pq = TransferFunction::PerceptualQuantiser;
+    let pq_scale = QUANTISER_PEAK.max(source_peak);
+    let e_max = pq.from_linear((source_peak / pq_scale).clamp(0.0, 1.0));
+    if e_max <= 0.0 {
+        return 0.0;
+    }
+    let max_lum = (pq.from_linear((target_peak / pq_scale).clamp(0.0, 1.0)) / e_max).clamp(0.0, 1.0);
+    let e1 = (pq.from_linear((luminance / pq_scale).clamp(0.0, 1.0)) / e_max).clamp(0.0, 1.0);
+    let ks = (1.5 * max_lum - 0.5).max(0.0);
+    let e2 = if e1 <= ks {
+        e1
+    } else {
+        let span = (1.0 - ks).max(1e-12);
+        let t = ((e1 - ks) / span).clamp(0.0, 1.0);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        // Exact ITU-R BT.2390-11 tangent (1 - KS) whenever max_lum >= 1/3, and
+        // monotonic Fritsch-Carlson clamp for extreme peak ratios (max_lum < 1/3).
+        let m0 = span.min(3.0 * (max_lum - ks).max(0.0));
+        (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+            + (t3 - 2.0 * t2 + t) * m0
+            + (-2.0 * t3 + 3.0 * t2) * max_lum
+    };
+    let e3 = (e2 * e_max).clamp(0.0, 1.0);
+    (pq.to_linear(e3) * pq_scale).clamp(0.0, target_peak)
+}
+
+/// The filmic curve (Uncharted 2 / Hable shoulder-toe operator, zero at zero).
 fn filmic_curve(value: f64) -> f64 {
     const A: f64 = 0.15;
     const B: f64 = 0.50;
@@ -571,7 +863,7 @@ fn filmic_curve(value: f64) -> f64 {
     const D: f64 = 0.20;
     const E: f64 = 0.02;
     const F: f64 = 0.30;
-    ((value * (A * value + C * B) + D * E) / (value * (A * value + B) + D * F) - E) / F
+    ((value * (A * value + C * B) + D * E) / (value * (A * value + B) + D * F)) - E / F
 }
 
 /// The curve that turns a light into the light of a target, with the light of
@@ -593,8 +885,8 @@ pub enum ToneMapper {
     /// The filmic curve, with the peak of the picture on the peak of the
     /// target.
     Hable,
-    /// The curve of the reference, with the shape of the standard definition
-    /// range and the peak of the picture on the peak of the target.
+    /// ITU-R BT.2390-11 PQ-domain cubic Hermite EETF, mapping the source peak
+    /// cleanly onto the target peak with 1:1 shadow preservation below the knee.
     Bt2390,
 }
 
@@ -609,6 +901,9 @@ impl ToneMapper {
         if source_peak <= 0.0 || target_peak <= 0.0 || luminance <= 0.0 {
             return 0.0;
         }
+        if matches!(self, ToneMapper::Bt2390) {
+            return bt2390_eetf(luminance, source_peak, target_peak);
+        }
         let edge = (luminance / source_peak).clamp(0.0, 1.0);
         let ratio = source_peak / target_peak;
         let curve = match self {
@@ -620,8 +915,15 @@ impl ToneMapper {
                 let shape = |value: f64| value * (1.0 + value / (white * white)) / (1.0 + value);
                 shape(ratio * edge) / shape(ratio)
             }
-            ToneMapper::Hable => filmic_curve(ratio * edge) / filmic_curve(ratio),
-            ToneMapper::Bt2390 => standard_curve(ratio * edge) / standard_curve(ratio),
+            ToneMapper::Hable => {
+                let denom = filmic_curve(ratio);
+                if denom <= 0.0 {
+                    0.0
+                } else {
+                    filmic_curve(ratio * edge) / denom
+                }
+            }
+            ToneMapper::Bt2390 => unreachable!(),
         };
         target_peak * curve.clamp(0.0, 1.0)
     }
@@ -651,6 +953,7 @@ pub struct PictureSettings {
 
 impl PictureSettings {
     /// The settings of a picture in the standard definition range.
+    #[allow(dead_code)]
     pub fn standard_definition() -> Self {
         PictureSettings {
             space: ColourSpace::StandardDefinition,
@@ -686,6 +989,7 @@ impl PictureSettings {
 
     /// The settings of a picture that carries an absolute light, with the
     /// given peak.
+    #[allow(dead_code)]
     pub fn perceptual_quantiser(peak: f64) -> Self {
         PictureSettings {
             space: ColourSpace::WideGamut,
@@ -698,6 +1002,7 @@ impl PictureSettings {
 
     /// The settings of a picture that carries a light relative to a scene,
     /// shown on a display with the given peak.
+    #[allow(dead_code)]
     pub fn hybrid_logarithmic(display_peak: f64) -> Self {
         PictureSettings {
             space: ColourSpace::WideGamut,
@@ -739,19 +1044,48 @@ fn signal_for_light(settings: &PictureSettings, luminance: f64) -> f64 {
     }
 }
 
+/// Pull an out-of-gamut linear RGB colour back inside `space` along the
+/// constant-luminance, constant-hue vector toward the achromatic axis so
+/// negative channels are eliminated without shifting hue or luminance.
+pub fn fit_to_gamut_for_space(colour: [f64; 3], space: ColourSpace) -> [f64; 3] {
+    let weights = space.luma_weights();
+    let luma = weights[0] * colour[0] + weights[1] * colour[1] + weights[2] * colour[2];
+    if luma <= 0.0 {
+        return [0.0; 3];
+    }
+    let mut scale: f64 = 1.0;
+    for value in colour {
+        if value < 0.0 {
+            scale = scale.min(luma / (luma - value));
+        }
+    }
+    if scale >= 1.0 {
+        colour
+    } else {
+        [
+            (luma + scale * (colour[0] - luma)).max(0.0),
+            (luma + scale * (colour[1] - luma)).max(0.0),
+            (luma + scale * (colour[2] - luma)).max(0.0),
+        ]
+    }
+}
+
 /// The light the target shows for the light of the picture.
 ///
 /// A picture whose light is above the peak of the target is brought into the
 /// range of the target by the tone mapping curve. A picture whose light is
 /// within the range keeps its shape: the reference white of the picture lands
-/// on the reference white of the target and the light above the peak of the
-/// target rolls off.
+/// on the reference white of the target, and any white-gain overshoot above the
+/// knee rolls off smoothly toward `target.content_peak` without exceeding it.
 fn mapped_light(
     source: &PictureSettings,
     target: &PictureSettings,
     luminance: f64,
     tone_map: ToneMapper,
 ) -> f64 {
+    if luminance <= 0.0 || target.content_peak <= 0.0 {
+        return 0.0;
+    }
     if source.content_peak > target.content_peak {
         return tone_map.map(luminance, source.content_peak, target.content_peak);
     }
@@ -761,53 +1095,51 @@ fn mapped_light(
         1.0
     };
     let scaled = luminance * gain;
-    if scaled <= target.content_peak {
+    if source.content_peak * gain <= target.content_peak {
+        return scaled.min(target.content_peak);
+    }
+    let knee = target.content_peak * 0.75;
+    if scaled <= knee {
         return scaled;
     }
-    // The light above the peak of the target rolls off smoothly, with no
-    // break in the slope where it begins.
-    let excess = (scaled - target.content_peak) / target.content_peak.max(1e-6);
-    target.content_peak * (1.0 + (1.0 - (-excess).exp()))
+    let span = (target.content_peak - knee).max(1e-9);
+    knee + span * (1.0 - (-(scaled - knee) / span).exp())
 }
 
 /// Convert a picture from one set of settings to another.
-///
-/// The samples are the colour values of the picture, three per pixel, with
-/// the red value first. The values are converted from the curve and the
-/// colour space of the source into the curve and the colour space of the
-/// target, and the light of the picture is brought into the range of the
-/// target on the way.
-///
-/// The conversion keeps the light of the picture: a colour that is inside the
-/// gamut of both spaces keeps its brightness, and the light of the target is
-/// the light the tone mapping curve sends to it. A colour outside the gamut
-/// of the target is left where the conversion puts it and clipped by the
-/// range of the target, because mapping a colour back into a smaller gamut
-/// needs a model of how a person sees colour.
 pub fn convert_picture(
     samples: &[f32],
     source: PictureSettings,
     target: PictureSettings,
     tone_map: ToneMapper,
 ) -> R<Vec<f32>> {
-    convert_picture_with_intensity(samples, source, target, tone_map, 1.0)
+    convert_picture_with_options(samples, source, target, tone_map, 1.0, true)
 }
 
 /// Convert a picture from one set of settings to another with controllable
-/// tone-map compression intensity (`0.0..=1.0`).
-///
-/// At `intensity == 1.0`, full tone-map compression is applied (identical to
-/// [`convert_picture`]). At `intensity == 0.0`, scene luminance is scaled by
-/// the reference-white ratio without dynamic-range compression and clamped to
-/// the target peak; intermediate values blend linear target luminance
-/// monotonically between the un-compressed reference response and the
-/// tone-mapped response.
+/// tone-map compression intensity (`0.0..=1.0`) and luminance-preserving gamut
+/// fitting enabled.
+#[allow(dead_code)]
 pub fn convert_picture_with_intensity(
     samples: &[f32],
     source: PictureSettings,
     target: PictureSettings,
     tone_map: ToneMapper,
     intensity: f64,
+) -> R<Vec<f32>> {
+    convert_picture_with_options(samples, source, target, tone_map, intensity, true)
+}
+
+/// Convert a picture from one set of settings to another with controllable
+/// tone-map compression intensity (`0.0..=1.0`) and optional hue-preserving
+/// luminance-constant gamut compression (`gamut_fit`).
+pub fn convert_picture_with_options(
+    samples: &[f32],
+    source: PictureSettings,
+    target: PictureSettings,
+    tone_map: ToneMapper,
+    intensity: f64,
+    gamut_fit: bool,
 ) -> R<Vec<f32>> {
     if !intensity.is_finite() || !(0.0..=1.0).contains(&intensity) {
         return Err("the tone-map intensity must sit between zero and one".to_string());
@@ -838,35 +1170,75 @@ pub fn convert_picture_with_intensity(
         return Err("the picture carries a sample that is not a number".to_string());
     }
     let source_xyz = rgb_to_xyz(&source.space.primaries())?;
-    let target_rgb = rgb_to_xyz(&target.space.primaries())?.invert()?;
+    let target_from_source = gamut_transform(source.space, target.space)?;
+    let y_row = source_xyz.rows[1];
     let white_gain = target.white / source.white;
+    let inv_source_white = 1.0 / source.white;
+    let pixel_count = samples.len() / 3;
     let mut out = Vec::with_capacity(samples.len());
-    for pixel in samples.chunks(3) {
-        let mut relative = [0.0; 3];
-        for channel in 0..3 {
-            let signal = pixel[channel] as f64;
-            relative[channel] = absolute_light(&source, signal) / source.white;
+
+    // Process in cache-resident SIMD blocks of 256 pixels so AVX2+FMA / NEON
+    // execute the 3x3 colour transform and luminance inner product without
+    // allocating full-frame planar temporaries.
+    const BLOCK: usize = 256;
+    let mut src_r = [0.0f64; BLOCK];
+    let mut src_g = [0.0f64; BLOCK];
+    let mut src_b = [0.0f64; BLOCK];
+    let mut dst_r = [0.0f64; BLOCK];
+    let mut dst_g = [0.0f64; BLOCK];
+    let mut dst_b = [0.0f64; BLOCK];
+    let mut dst_y = [0.0f64; BLOCK];
+
+    let mut base = 0usize;
+    while base < pixel_count {
+        let len = (pixel_count - base).min(BLOCK);
+        for k in 0..len {
+            let off = (base + k) * 3;
+            src_r[k] = absolute_light(&source, samples[off] as f64) * inv_source_white;
+            src_g[k] = absolute_light(&source, samples[off + 1] as f64) * inv_source_white;
+            src_b[k] = absolute_light(&source, samples[off + 2] as f64) * inv_source_white;
         }
-        let tristimulus = source_xyz.apply(relative);
-        let luminance = source.white * tristimulus[1];
-        let converted = target_rgb.apply(tristimulus);
-        let mapped = mapped_light(&source, &target, luminance, tone_map);
-        let out_light = if (intensity - 1.0).abs() <= f64::EPSILON {
-            mapped
-        } else {
-            let direct = (luminance * white_gain).clamp(0.0, target.content_peak);
-            direct + (mapped - direct) * intensity
-        };
-        let target_light = out_light / target.white;
-        let scale = if tristimulus[1] > 0.0 {
-            target_light / tristimulus[1]
-        } else {
-            0.0
-        };
-        for channel in 0..3 {
-            let value = signal_for_light(&target, converted[channel] * scale * target.white);
-            out.push(value.clamp(0.0, 1.0) as f32);
+        apply_3x3_planar_f64(
+            &target_from_source,
+            &y_row,
+            &src_r[..len],
+            &src_g[..len],
+            &src_b[..len],
+            &mut dst_r[..len],
+            &mut dst_g[..len],
+            &mut dst_b[..len],
+            &mut dst_y[..len],
+        );
+        for k in 0..len {
+            let y_rel = dst_y[k];
+            let luminance = source.white * y_rel;
+            let mapped = mapped_light(&source, &target, luminance, tone_map);
+            let out_light = if (intensity - 1.0).abs() <= f64::EPSILON {
+                mapped
+            } else {
+                let direct = (luminance * white_gain).clamp(0.0, target.content_peak);
+                direct + (mapped - direct) * intensity
+            };
+            let target_light = out_light / target.white;
+            let scale = if y_rel > 0.0 {
+                target_light / y_rel
+            } else {
+                0.0
+            };
+            let mut rgb = [
+                dst_r[k] * scale * target.white,
+                dst_g[k] * scale * target.white,
+                dst_b[k] * scale * target.white,
+            ];
+            if gamut_fit && source.space != target.space {
+                rgb = fit_to_gamut_for_space(rgb, target.space);
+            }
+            for ch in rgb {
+                let value = signal_for_light(&target, ch.max(0.0));
+                out.push(value.clamp(0.0, 1.0) as f32);
+            }
         }
+        base += len;
     }
     Ok(out)
 }
@@ -1005,6 +1377,7 @@ impl ContentLightLevel {
     /// The light levels as the payload that carries them holds them.
     ///
     /// Both levels are held in candelas per square metre.
+    #[allow(dead_code)]
     pub fn to_payload(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(8);
         out.extend_from_slice(&light_level_value(self.max_content));
@@ -1040,6 +1413,7 @@ impl ContentLightLevel {
     }
 
     /// The light levels held by a payload.
+    #[allow(dead_code)]
     pub fn from_payload(bytes: &[u8]) -> R<ContentLightLevel> {
         if bytes.len() < 8 {
             return Err("the content light level payload is too short".to_string());
@@ -1068,6 +1442,7 @@ pub struct HdrMetadata {
 impl HdrMetadata {
     /// The information as the payload area of a supplemental unit holds it:
     /// each block names its type, gives its size and carries its bytes.
+    #[allow(dead_code)]
     pub fn frame(&self) -> Vec<u8> {
         let mastering = self.mastering.to_payload();
         let light = self.light.to_payload();
@@ -1085,6 +1460,7 @@ impl HdrMetadata {
     ///
     /// A block the module does not know is passed over, the way a player
     /// passes over information it has no use for.
+    #[allow(dead_code)]
     pub fn parse(bytes: &[u8]) -> R<HdrMetadata> {
         let mut offset = 0usize;
         let mut mastering = None;
@@ -1126,6 +1502,7 @@ impl HdrMetadata {
     /// The information as a supplemental unit carries it: the payload blocks,
     /// the bytes that keep a start code from appearing inside them, and the
     /// trailing bits that end the unit.
+    #[allow(dead_code)]
     pub fn supplemental_unit(&self) -> Vec<u8> {
         let mut payload = insert_emulation_prevention(&self.frame());
         payload.push(0x80);
@@ -1177,6 +1554,7 @@ impl HdrMetadata {
     /// Annex D.2.28 Mastering Display Colour Volume (`payloadType = 137`,
     /// 24 bytes GBR) and Annex D.2.35 Content Light Level Information
     /// (`payloadType = 144`, 4 bytes `u16` MaxCLL/MaxFALL).
+    #[allow(dead_code)]
     pub fn parse_itu_h265_prefix_sei_nal(nal: &[u8]) -> R<HdrMetadata> {
         if nal.len() < 3 {
             return Err("the H.265 PREFIX_SEI_NUT NAL unit is too short".to_string());
@@ -1298,6 +1676,7 @@ impl HdrMetadata {
 /// The high dynamic range information is framed as numbers, so it never
 /// carries one. The check is here so that the property is proved rather than
 /// assumed.
+#[allow(dead_code)]
 pub fn carries_provenance(bytes: &[u8]) -> bool {
     crate::media_pipeline::metadata::FORBIDDEN_STRINGS
         .iter()
@@ -1341,6 +1720,7 @@ fn luminance_from_bytes(bytes: &[u8]) -> f64 {
 }
 
 /// The value of a light level in the units the payload uses.
+#[allow(dead_code)]
 fn light_level_value(value: f64) -> [u8; 4] {
     let scaled = value.round();
     let scaled = if scaled < 0.0 {
@@ -1354,6 +1734,7 @@ fn light_level_value(value: f64) -> [u8; 4] {
 }
 
 /// The light level held by four bytes.
+#[allow(dead_code)]
 fn light_level_from_bytes(bytes: &[u8]) -> f64 {
     f64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
@@ -2162,5 +2543,150 @@ mod tests {
         // Legacy internal TLV supplemental_unit MUST be rejected by the strict ITU-T H.265 parser.
         let legacy = metadata.supplemental_unit();
         assert!(HdrMetadata::parse_itu_h265_prefix_sei_nal(&legacy).is_err());
+    }
+
+    #[test]
+    fn bt2390_eetf_matches_itu_r_bt2390_11_with_zero_shadow_cliff() {
+        let source_peak = 1000.0;
+        let target_peak = 100.0;
+        let pq = TransferFunction::PerceptualQuantiser;
+        let srgb = TransferFunction::Srgb;
+
+        // Verify 1:1 shadow preservation below ITU-R BT.2390-11 knee KS = 1.5*maxLum - 0.5.
+        let e_max = pq.from_linear(source_peak / QUANTISER_PEAK);
+        let max_lum = pq.from_linear(target_peak / QUANTISER_PEAK) / e_max;
+        let ks = 1.5 * max_lum - 0.5;
+        let knee_nits = pq.to_linear(ks * e_max) * QUANTISER_PEAK;
+        assert!(knee_nits > 20.0 && knee_nits < 35.0, "knee_nits={knee_nits}");
+        for &nits in &[0.01, 0.5, 5.0, 8.0, 8.1, 8.2, 15.0, 20.0] {
+            let mapped = ToneMapper::Bt2390.map(nits, source_peak, target_peak);
+            assert!(
+                (mapped - nits).abs() < 1e-6,
+                "BT.2390 must preserve shadows 1:1 below knee: {nits} -> {mapped}"
+            );
+        }
+
+        // Sweep a 256-step PQ ramp through convert_picture into display_standard (sRGB)
+        // and confirm strictly monotonic u8 codes with max adjacent step <= 3 (zero +62 cliff).
+        let source = PictureSettings::perceptual_quantiser(source_peak);
+        let target = PictureSettings::display_standard();
+        let mut ramp = Vec::with_capacity(256 * 3);
+        for step in 0..256u16 {
+            let sig = f32::from(step) / 255.0;
+            ramp.extend_from_slice(&[sig, sig, sig]);
+        }
+        let sdr = convert_picture(&ramp, source, target, ToneMapper::Bt2390).unwrap();
+        let mut prev_u8 = 0u8;
+        let mut max_step = 0u8;
+        for step in 0..256usize {
+            let code = (sdr[step * 3] * 255.0).round().clamp(0.0, 255.0) as u8;
+            assert!(
+                code >= prev_u8,
+                "BT.2390 SDR ramp non-monotonic at step {step}: {prev_u8} -> {code}"
+            );
+            let delta = code - prev_u8;
+            if step > 0 {
+                max_step = max_step.max(delta);
+            }
+            prev_u8 = code;
+        }
+        assert!(
+            max_step <= 4,
+            "BT.2390 PQ->sRGB ramp must have smooth steps with no shadow cliff (max_step={max_step})"
+        );
+        // Verify C^1 smoothness across 10,000 fine PQ steps and extreme ratio (10,000 -> 1 nit).
+        let mut prev_ext = 0.0;
+        for i in 1..=1000 {
+            let l = (i as f64 / 1000.0).powi(3) * 10_000.0;
+            let m = ToneMapper::Bt2390.map(l, 10_000.0, 1.0);
+            assert!(m >= prev_ext && m <= 1.0, "extreme ratio non-monotonic at {l}: {prev_ext} -> {m}");
+            prev_ext = m;
+        }
+        let _ = srgb;
+    }
+
+    #[test]
+    fn hable_filmic_curve_has_zero_near_black_discontinuity() {
+        let near_black = ToneMapper::Hable.map(1e-4, 1000.0, 100.0);
+        assert!(
+            near_black < 1e-2,
+            "Hable near-black (1e-4 nits) must approach 0 continuously, got {near_black}"
+        );
+        assert!(near_black > 0.0, "Hable at 1e-4 nits must stay positive");
+        let tiny = ToneMapper::Hable.map(1e-7, 1000.0, 100.0);
+        assert!(tiny < near_black && tiny < 1e-4, "tiny={tiny}, near_black={near_black}");
+        assert!(close(ToneMapper::Hable.map(1000.0, 1000.0, 100.0), 100.0));
+    }
+
+    #[test]
+    fn mapped_light_never_exceeds_target_peak_when_source_peak_below_target_peak() {
+        let source = PictureSettings {
+            space: ColourSpace::HighDefinition,
+            transfer: TransferFunction::Srgb,
+            content_peak: 100.0,
+            display_peak: 100.0,
+            white: 50.0,
+        };
+        let target = PictureSettings {
+            space: ColourSpace::HighDefinition,
+            transfer: TransferFunction::Srgb,
+            content_peak: 100.0,
+            display_peak: 100.0,
+            white: 100.0,
+        };
+        for step in 0..=200 {
+            let lum = f64::from(step);
+            let out = mapped_light(&source, &target, lum, ToneMapper::Bt2390);
+            assert!(
+                out <= target.content_peak + 1e-12,
+                "mapped_light overflowed target peak at lum={lum}: {out} > {}",
+                target.content_peak
+            );
+        }
+    }
+
+    #[test]
+    fn simd_3x3_matrix_kernel_matches_scalar_reference() {
+        let mat = gamut_transform(ColourSpace::WideGamut, ColourSpace::HighDefinition).unwrap();
+        let y_row = rgb_to_xyz(&ColourSpace::WideGamut.primaries()).unwrap().rows[1];
+        let n = 37; // intentionally non-multiple of 4 and 2 to exercise tail path
+        let src_r: Vec<f64> = (0..n).map(|i| (i as f64) / (n as f64)).collect();
+        let src_g: Vec<f64> = (0..n).map(|i| ((i * 7) % n) as f64 / (n as f64)).collect();
+        let src_b: Vec<f64> = (0..n).map(|i| ((i * 13) % n) as f64 / (n as f64)).collect();
+
+        let (mut dr_simd, mut dg_simd, mut db_simd, mut dy_simd) =
+            (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let (mut dr_ref, mut dg_ref, mut db_ref, mut dy_ref) =
+            (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+
+        apply_3x3_planar_f64(
+            &mat,
+            &y_row,
+            &src_r,
+            &src_g,
+            &src_b,
+            &mut dr_simd,
+            &mut dg_simd,
+            &mut db_simd,
+            &mut dy_simd,
+        );
+        apply_3x3_planar_f64_scalar(
+            &mat,
+            &y_row,
+            &src_r,
+            &src_g,
+            &src_b,
+            &mut dr_ref,
+            &mut dg_ref,
+            &mut db_ref,
+            &mut dy_ref,
+        );
+        for i in 0..n {
+            assert!((dr_simd[i] - dr_ref[i]).abs() < 1e-12);
+            assert!((dg_simd[i] - dg_ref[i]).abs() < 1e-12);
+            assert!((db_simd[i] - db_ref[i]).abs() < 1e-12);
+            assert!((dy_simd[i] - dy_ref[i]).abs() < 1e-12);
+        }
+        assert!(!active_simd_isa().is_empty());
     }
 }

@@ -1,10 +1,10 @@
 //! ITU-T H.265 / HEVC specification constant tables for Main Profile 8-bit 4:2:0 decoding.
 
 /// Number of CABAC context slots in the Main profile context table.
-pub(super) const HEVC_CONTEXT_COUNT: usize = 199;
+pub(crate) const HEVC_CONTEXT_COUNT: usize = 199;
 
 /// Context table base offsets for every CABAC-coded HEVC syntax element.
-pub(super) mod ctx {
+pub(crate) mod ctx {
     pub const SAO_MERGE_FLAG: usize = 0; // 1
     pub const SAO_TYPE_IDX: usize = 1; // 1
     pub const SPLIT_CU_FLAG: usize = 2; // 3
@@ -41,7 +41,7 @@ pub(super) mod ctx {
 const CNU: u8 = 154;
 
 /// CABAC `initValue` table indexed by `initType` (0=I, 1=P/default-B, 2=B/alt-P).
-pub(super) const CABAC_INIT_VALUES: [[u8; HEVC_CONTEXT_COUNT]; 3] = [
+pub(crate) const CABAC_INIT_VALUES: [[u8; HEVC_CONTEXT_COUNT]; 3] = [
     // initType = 0 (I slice)
     [
         153, // sao_merge_flag (0)
@@ -180,7 +180,7 @@ pub(super) const CABAC_INIT_VALUES: [[u8; HEVC_CONTEXT_COUNT]; 3] = [
 ];
 
 /// ITU-T H.265 Table 9-44: `rangeTabLps[pStateIdx][qRangeIdx]`.
-pub(super) const RANGE_TAB_LPS: [[u16; 4]; 64] = [
+pub(crate) const RANGE_TAB_LPS: [[u16; 4]; 64] = [
     [128, 176, 208, 240], [128, 167, 197, 227], [128, 158, 187, 216], [123, 150, 178, 205],
     [116, 142, 169, 195], [111, 135, 160, 185], [105, 128, 152, 175], [100, 122, 144, 166],
     [95, 116, 137, 158],  [90, 110, 130, 150],  [85, 104, 123, 142],  [81, 99, 117, 135],
@@ -200,7 +200,7 @@ pub(super) const RANGE_TAB_LPS: [[u16; 4]; 64] = [
 ];
 
 /// ITU-T H.265 Table 9-45: `transIdxLps`.
-pub(super) const TRANS_IDX_LPS: [u8; 64] = [
+pub(crate) const TRANS_IDX_LPS: [u8; 64] = [
     0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12,
     13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21, 21, 22, 22, 23, 24,
     24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33,
@@ -208,7 +208,7 @@ pub(super) const TRANS_IDX_LPS: [u8; 64] = [
 ];
 
 /// ITU-T H.265 Table 9-45: `transIdxMps`.
-pub(super) const TRANS_IDX_MPS: [u8; 64] = [
+pub(crate) const TRANS_IDX_MPS: [u8; 64] = [
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
     17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
     33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
@@ -216,14 +216,14 @@ pub(super) const TRANS_IDX_MPS: [u8; 64] = [
 ];
 
 /// Up-right diagonal scan coordinates for 2x2 sub-blocks.
-pub(super) const DIAG_SCAN_2X2_X: [u8; 4] = [0, 0, 1, 1];
-pub(super) const DIAG_SCAN_2X2_Y: [u8; 4] = [0, 1, 0, 1];
+pub(crate) const DIAG_SCAN_2X2_X: [u8; 4] = [0, 0, 1, 1];
+pub(crate) const DIAG_SCAN_2X2_Y: [u8; 4] = [0, 1, 0, 1];
 
 /// Up-right diagonal scan coordinates for 4x4 blocks.
-pub(super) const DIAG_SCAN_4X4_X: [u8; 16] = [
+pub(crate) const DIAG_SCAN_4X4_X: [u8; 16] = [
     0, 0, 1, 0, 1, 2, 0, 1, 2, 3, 1, 2, 3, 2, 3, 3,
 ];
-pub(super) const DIAG_SCAN_4X4_Y: [u8; 16] = [
+pub(crate) const DIAG_SCAN_4X4_Y: [u8; 16] = [
     0, 1, 0, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 3, 2, 3,
 ];
 
@@ -242,18 +242,18 @@ pub(super) const DIAG_SCAN_8X8_Y: [u8; 64] = [
 ];
 
 /// Horizontal scan coordinates for 2x2 and 4x4 blocks.
-pub(super) const HORIZ_SCAN_2X2_X: [u8; 4] = [0, 1, 0, 1];
-pub(super) const HORIZ_SCAN_2X2_Y: [u8; 4] = [0, 0, 1, 1];
-pub(super) const HORIZ_SCAN_4X4_X: [u8; 16] = [
+pub(crate) const HORIZ_SCAN_2X2_X: [u8; 4] = [0, 1, 0, 1];
+pub(crate) const HORIZ_SCAN_2X2_Y: [u8; 4] = [0, 0, 1, 1];
+pub(crate) const HORIZ_SCAN_4X4_X: [u8; 16] = [
     0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3,
 ];
-pub(super) const HORIZ_SCAN_4X4_Y: [u8; 16] = [
+pub(crate) const HORIZ_SCAN_4X4_Y: [u8; 16] = [
     0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
 ];
 
 /// `sig_coeff_flag` context increment map indexed by `[scan_idx][row * 16 + pos_in_cg]`:
 /// row 0 = 4x4 TB; rows 1..4 = larger TB for `prev_csbf` 0..3.
-pub(super) const SIG_CTX_MAP: [[u8; 80]; 3] = [
+pub(crate) const SIG_CTX_MAP: [[u8; 80]; 3] = [
     // SCAN_DIAG
     [
         0, 2, 1, 6, 3, 4, 7, 6, 4, 5, 7, 8, 5, 8, 8, 8,
@@ -305,7 +305,7 @@ pub(super) const DEFAULT_SCALING_LIST_INTER: [u8; 64] = [
 ];
 
 /// Dequantization scale factors `levelScale[qp % 6]`.
-pub(super) const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
+pub(crate) const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
 
 /// Chroma QP mapping table for 4:2:0 (Table 8-10, indices `qPi = 30..=43`).
 pub(super) const CHROMA_QP_TABLE: [i32; 14] = [
@@ -313,7 +313,7 @@ pub(super) const CHROMA_QP_TABLE: [i32; 14] = [
 ];
 
 /// Map `qPi` to `Qp_C` for 4:2:0 (Clause 8.6.1).
-pub(super) fn map_chroma_qp_420(q_pi: i32) -> i32 {
+pub(crate) fn map_chroma_qp_420(q_pi: i32) -> i32 {
     let q = q_pi.clamp(0, 57);
     if q < 30 {
         q
@@ -326,7 +326,7 @@ pub(super) fn map_chroma_qp_420(q_pi: i32) -> i32 {
 
 /// ITU-T H.265 Clause 8.6.4.2 32-point inverse DCT matrix (rows 0..31).
 /// Smaller DCTs use strided rows: 16-pt = `row * 2`, 8-pt = `row * 4`, 4-pt = `row * 8`.
-pub(super) const IDCT_MATRIX_32: [[i32; 32]; 32] = [
+pub(crate) const IDCT_MATRIX_32: [[i32; 32]; 32] = [
     [ 64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
       64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64],
     [ 90,  90,  88,  85,  82,  78,  73,  67,  61,  54,  46,  38,  31,  22,  13,   4,

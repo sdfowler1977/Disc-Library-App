@@ -3972,6 +3972,20 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Rule::Positive,
         ),
         (
+            "hdr.tone_map.intensity",
+            "Tone-map blend intensity between linear display mapping and tone-mapped curve",
+            1.0,
+            Unit::None,
+            Rule::Fraction,
+        ),
+        (
+            "hdr.tone_map.white_point",
+            "Reinhard extended white point multiplier",
+            1.0,
+            Unit::None,
+            Rule::Positive,
+        ),
+        (
             "hdr.gain_map.source_peak_nits",
             "Source peak light of the gain map in candelas per square metre",
             100.0,
@@ -4011,6 +4025,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    entries.push(descriptor(
+        "hdr.tone_map.gamut_fit",
+        "Preserve hue and luminance when fitting wide-gamut colours into BT.709/sRGB",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
     for (key, label, value, rule) in [
         (
             "hdr.tone_map.gamut",
@@ -4023,6 +4047,30 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "Transfer function the HDR source carries",
             "auto",
             Rule::Choice(&["auto", "pq", "hlg", "sdr"]),
+        ),
+        (
+            "hdr.tone_map.operator",
+            "Tone-mapping curve operator",
+            "bt2390",
+            Rule::Choice(&["bt2390", "reinhard", "hable"]),
+        ),
+        (
+            "hdr.gain_map.transfer",
+            "HDR output transfer curve for gain map expansion",
+            "pq",
+            Rule::Choice(&["pq", "hlg"]),
+        ),
+        (
+            "hdr.gain_map.curve",
+            "Gain map luma lift curve mode",
+            "highlight",
+            Rule::Choice(&["highlight", "scene"]),
+        ),
+        (
+            "hdr.gain_map.gamut",
+            "Output colour gamut for gain map expansion",
+            "wide",
+            Rule::Choice(&["wide", "standard"]),
         ),
     ] {
         entries.push(descriptor(

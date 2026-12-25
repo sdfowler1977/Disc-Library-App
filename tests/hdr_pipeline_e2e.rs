@@ -469,15 +469,24 @@ fn the_gain_map_operation_builds_the_map_and_expands_it() {
     assert_eq!(answer["width"], json!(64));
     assert_eq!(answer["height"], json!(48));
     assert_eq!(answer["pixels"], json!(64 * 48));
+    assert_eq!(answer["frames"], json!(6));
     assert!(answer["max_gain"].as_f64().unwrap_or(0.0) > 1.0, "{answer}");
-    assert_eq!(answer["encoded_bytes"], json!(64 * 48 * 2));
+    let expected_container_bytes = 44 + 6 * 64 * 48 * 2;
+    assert_eq!(answer["encoded_bytes"], json!(expected_container_bytes));
     assert!(
         answer["round_trip_worst_sample_error"].as_f64().unwrap_or(1.0) < 0.05,
         "round trip holds the picture: {answer}"
     );
     let encoded_bytes = fs::read(&output).unwrap();
-    assert_eq!(encoded_bytes.len(), 64 * 48 * 2);
-    assert!(encoded_bytes.iter().any(|&b| b != 0), "encoded gain map holds non-zero gain codes");
+    assert_eq!(encoded_bytes.len(), expected_container_bytes);
+    assert_eq!(&encoded_bytes[0..4], b"GMAP", "self-describing GMAP container header");
+    assert_eq!(u32::from_be_bytes(encoded_bytes[4..8].try_into().unwrap()), 64);
+    assert_eq!(u32::from_be_bytes(encoded_bytes[8..12].try_into().unwrap()), 48);
+    assert_eq!(u32::from_be_bytes(encoded_bytes[12..16].try_into().unwrap()), 6);
+    assert!(
+        encoded_bytes[44..].iter().any(|&b| b != 0),
+        "encoded gain map payload holds non-zero gain codes"
+    );
 
     // Midtone/dark clip without highlights above the knee encodes cleanly at neutral gain.
     let dark_out = dir.path().join("dark.map");
@@ -489,7 +498,7 @@ fn the_gain_map_operation_builds_the_map_and_expands_it() {
         ],
     );
     assert_eq!(dark_answer["max_gain"].as_f64().unwrap_or(0.0), 1.0);
-    assert_eq!(fs::read(&dark_out).unwrap().len(), 64 * 48 * 2);
+    assert_eq!(fs::read(&dark_out).unwrap().len(), expected_container_bytes);
 
     // Positional CLI form matches operation form and writes real map.
     let positional_output = dir.path().join("positional.map");
@@ -720,13 +729,26 @@ fn mcp_serve_schemas_call_forms_and_validation_match_cli() {
     let tm_props = tm["inputSchema"]["properties"].as_object().unwrap();
     assert_eq!(
         tm_props.keys().cloned().collect::<BTreeSet<_>>(),
-        ["gamut", "input", "output", "source", "source_peak_nits", "target_peak_nits", "transfer"]
-            .into_iter()
-            .map(String::from)
-            .collect()
+        [
+            "gamut",
+            "gamut_fit",
+            "input",
+            "intensity",
+            "operator",
+            "output",
+            "source",
+            "source_peak_nits",
+            "target_peak_nits",
+            "transfer",
+            "white_point",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
     );
     assert_eq!(tm_props["gamut"]["enum"], json!(["standard", "wide"]));
     assert_eq!(tm_props["transfer"]["enum"], json!(["auto", "pq", "hlg", "sdr"]));
+    assert_eq!(tm_props["operator"]["enum"], json!(["bt2390", "reinhard", "hable"]));
     assert_eq!(tm_props["source_peak_nits"]["exclusiveMinimum"], json!(0));
 
     let gm = find_tool("hdr_gainmap");
@@ -734,13 +756,26 @@ fn mcp_serve_schemas_call_forms_and_validation_match_cli() {
     let gm_props = gm["inputSchema"]["properties"].as_object().unwrap();
     assert_eq!(
         gm_props.keys().cloned().collect::<BTreeSet<_>>(),
-        ["input", "intensity", "output", "source", "source_peak_nits", "target_peak_nits"]
-            .into_iter()
-            .map(String::from)
-            .collect()
+        [
+            "curve",
+            "gamut",
+            "input",
+            "intensity",
+            "output",
+            "source",
+            "source_peak_nits",
+            "target_peak_nits",
+            "transfer",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
     );
     assert_eq!(gm_props["intensity"]["minimum"], json!(0));
     assert_eq!(gm_props["intensity"]["maximum"], json!(1));
+    assert_eq!(gm_props["transfer"]["enum"], json!(["pq", "hlg"]));
+    assert_eq!(gm_props["curve"]["enum"], json!(["highlight", "scene"]));
+    assert_eq!(gm_props["gamut"]["enum"], json!(["wide", "standard"]));
 
     let dm = find_tool("hdr_dynamic_meta");
     assert_eq!(dm["inputSchema"]["additionalProperties"], json!(false));
@@ -1827,4 +1862,396 @@ fn gainmap_hevc_outputs_emit_spec_compliant_itu_h265_prefix_sei_across_all_conta
             "{ext}: {dm}"
         );
     }
+}
+
+#[test]
+fn tone_map_pixel_continuity_has_zero_shadow_cliff_for_bt2390_hable_and_reinhard() {
+    let dir = ScratchDir::new("tonemap-continuity");
+    let media_dir = ScratchDir::new("tonemap-continuity-media");
+
+    // 256x2 16-bit smooth PQ grayscale ramp spanning 0..=65535 (0..10,000 nits).
+    let w = 256usize;
+    let h = 2usize;
+    let ramp_path = media_dir.path().join("pq_ramp16.ppm");
+    let mut ppm = format!("P6\n{w} {h}\n65535\n").into_bytes();
+    for _row in 0..h {
+        for x in 0..w {
+            let code = ((x * 65_535) / (w - 1)) as u16;
+            let be = code.to_be_bytes();
+            ppm.extend_from_slice(&be);
+            ppm.extend_from_slice(&be);
+            ppm.extend_from_slice(&be);
+        }
+    }
+    fs::write(&ramp_path, &ppm).unwrap();
+
+    for op in ["bt2390", "hable", "reinhard"] {
+        let out_ppm = media_dir.path().join(format!("sdr_{op}.ppm"));
+        let res = cli(
+            dir.path(),
+            &[
+                "--hdr-tone-map",
+                &json!({
+                    "source": ramp_path.to_str().unwrap(),
+                    "output": out_ppm.to_str().unwrap(),
+                    "source_peak_nits": 1000.0,
+                    "target_peak_nits": 100.0,
+                    "gamut": "wide",
+                    "transfer": "pq",
+                    "operator": op,
+                    "intensity": 1.0,
+                    "gamut_fit": true
+                })
+                .to_string(),
+            ],
+        );
+        assert_eq!(res["operator"], json!(op), "{res}");
+        assert_eq!(res["target_signal"], json!("piecewise display curve"), "{res}");
+        assert_eq!(res["target_colour_space"], json!("high definition"), "{res}");
+        assert_eq!(res["compute"]["accelerators_enabled"], json!(true), "{res}");
+
+        let raw = fs::read(&out_ppm).unwrap();
+        let header_end = raw
+            .windows(4)
+            .position(|w4| w4 == b"255\n")
+            .expect("P6 255 header")
+            + 4;
+        let pixels = &raw[header_end..];
+        assert_eq!(pixels.len(), w * h * 3);
+
+        let row0: Vec<u8> = (0..w).map(|x| pixels[x * 3]).collect();
+        assert_eq!(row0[0], 0, "{op}: black must remain 0");
+        assert!(
+            row0[1] <= 4,
+            "{op}: near-black step 1 must not jump abruptly (got {})",
+            row0[1]
+        );
+        let mut max_step = 0u8;
+        for pair in row0.windows(2) {
+            assert!(
+                pair[1] >= pair[0],
+                "{op}: tone-map ramp must be monotonic non-decreasing ({} -> {})",
+                pair[0],
+                pair[1]
+            );
+            max_step = max_step.max(pair[1] - pair[0]);
+        }
+        assert!(
+            max_step <= 8,
+            "{op}: tone-map ramp must have zero shadow cliff (max adjacent u8 step = {max_step})"
+        );
+        assert!(
+            row0[255] >= 240,
+            "{op}: peak highlight must reach near-white (got {})",
+            row0[255]
+        );
+    }
+}
+
+#[test]
+fn hdr_gainmap_compressed_hevc_main10_hlg_and_metadata_preservation_e2e() {
+    let dir = ScratchDir::new("hevc-compressed-e2e");
+    let media_dir = ScratchDir::new("hevc-compressed-e2e-media");
+    let clip = bright_clip(media_dir.path());
+    let clip_s = clip.to_str().unwrap().to_owned();
+
+    // 1. Compressed 10-bit HEVC Main 10 HDR10 MKV must be far smaller than raw 10-bit PCM.
+    let hdr_mkv = media_dir.path().join("compressed-hdr10.mkv");
+    let gm_pq = cli(
+        dir.path(),
+        &[
+            "--hdr-gainmap",
+            &json!({
+                "source": clip_s,
+                "output": hdr_mkv.to_str().unwrap(),
+                "source_peak_nits": 100.0,
+                "target_peak_nits": 1000.0,
+                "intensity": 1.0,
+                "transfer": "pq",
+                "curve": "scene",
+                "gamut": "wide"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(gm_pq["transfer"], json!("pq"), "{gm_pq}");
+    assert_eq!(gm_pq["curve"], json!("scene"), "{gm_pq}");
+    assert_eq!(gm_pq["gamut"], json!("wide"), "{gm_pq}");
+    assert!(gm_pq["roll_off_knee_nits"].as_f64().unwrap_or(0.0) > 0.0, "{gm_pq}");
+    let mkv_size = fs::metadata(&hdr_mkv).unwrap().len() as usize;
+    // 6 frames of 64x48 = 6 * (4*3 CTUs) * 480 B = 34,560 bytes uncompressed PCM video alone.
+    let raw_pcm_video_bytes = 6 * (64 / 16) * (48 / 16) * 480;
+    assert!(
+        mkv_size < raw_pcm_video_bytes / 2,
+        "compressed 10-bit HEVC Main 10 MKV ({mkv_size} B) must beat raw PCM ({raw_pcm_video_bytes} B)"
+    );
+
+    // 2. Round-trip HDR metadata preservation & ST 2094-40 SEI generation via hdr_dynamic_meta.
+    let dm = cli(dir.path(), &["--hdr-dynamic-meta", hdr_mkv.to_str().unwrap()]);
+    assert_eq!(dm["incoming_hdr_metadata"]["present"], json!(true), "{dm}");
+    assert_eq!(
+        dm["incoming_hdr_metadata"]["mastering_display"]["max_luminance"],
+        json!(1000.0),
+        "{dm}"
+    );
+    assert_eq!(dm["st2094_40_sei_frames"], json!(6), "{dm}");
+    assert!(dm["st2094_40_sei_bytes"].as_u64().unwrap_or(0) > 100, "{dm}");
+
+    // 3. HLG 10-bit HEVC MP4 + standard-gamut option end-to-end.
+    let hlg_mp4 = media_dir.path().join("compressed-hlg.mp4");
+    let gm_hlg = cli(
+        dir.path(),
+        &[
+            "--hdr-gainmap",
+            &json!({
+                "source": clip_s,
+                "output": hlg_mp4.to_str().unwrap(),
+                "source_peak_nits": 100.0,
+                "target_peak_nits": 1000.0,
+                "intensity": 1.0,
+                "transfer": "hlg",
+                "curve": "highlight",
+                "gamut": "standard"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(gm_hlg["transfer"], json!("hlg"), "{gm_hlg}");
+    assert_eq!(gm_hlg["gamut"], json!("standard"), "{gm_hlg}");
+    let hlg_dm = cli(dir.path(), &["--hdr-dynamic-meta", hlg_mp4.to_str().unwrap()]);
+    assert_eq!(hlg_dm["pictures"], json!(6), "{hlg_dm}");
+    assert_eq!(hlg_dm["source_bit_depth"], json!(10), "{hlg_dm}");
+    assert_eq!(hlg_dm["incoming_hdr_metadata"]["present"], json!(true), "{hlg_dm}");
+}
+
+#[test]
+fn hdr_r20_default_on_accelerator_discovery_and_cpu_override() {
+    let dir = ScratchDir::new("r20-accel-e2e");
+    let media_dir = ScratchDir::new("r20-accel-media");
+    let clip = bright_clip(media_dir.path());
+    let clip_s = clip.to_str().unwrap().to_owned();
+
+    let default_res = cli(dir.path(), &["--hdr-dynamic-meta", &clip_s]);
+    assert_eq!(default_res["compute"]["accelerator_policy"], json!("auto"), "{default_res}");
+    assert_eq!(default_res["compute"]["accelerators_enabled"], json!(true), "{default_res}");
+    assert!(default_res["compute"]["cpu_cores"].as_u64().unwrap_or(0) >= 1, "{default_res}");
+
+    let cpu_res = cli(
+        dir.path(),
+        &["--accelerator", "cpu", "--hdr-dynamic-meta", &clip_s],
+    );
+    assert_eq!(cpu_res["compute"]["accelerator_policy"], json!("cpu_only"), "{cpu_res}");
+    assert_eq!(cpu_res["compute"]["accelerators_enabled"], json!(false), "{cpu_res}");
+    assert_eq!(
+        cpu_res["compute"]["fallback_reason"],
+        json!("accelerators_disabled_by_user_policy"),
+        "{cpu_res}"
+    );
+}
+
+#[test]
+fn hdr_operations_work_over_live_mcp_acp_a2a_and_agent_card() {
+    let dir = ScratchDir::new("interop-e2e");
+    let media_dir = ScratchDir::new("interop-e2e-media");
+    let clip = tricolor_clip(media_dir.path());
+    let clip_s = clip.to_str().unwrap().to_owned();
+    let server = McpServer::start(dir.path());
+
+    let http_req = |method: &str, path: &str, body: Option<&str>| -> Value {
+        let mut stream = TcpStream::connect(&server.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let payload = body.unwrap_or("");
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{payload}",
+            server.addr,
+            server.key.trim(),
+            payload.len()
+        )
+        .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{method} {path}: {resp}");
+        serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+
+    // 1. A2A Agent Card discovery (/.well-known/agent-card.json)
+    let card = http_req("GET", "/.well-known/agent-card.json", None);
+    assert_eq!(card["protocolVersion"], json!("1.0"), "{card}");
+    assert_eq!(card["endpoints"]["acp"], json!("/acp"), "{card}");
+    assert_eq!(card["endpoints"]["a2a"], json!("/a2a"), "{card}");
+    let skills = card["skills"].as_array().unwrap();
+    for hdr_tool in ["hdr_tone_map", "hdr_gainmap", "hdr_dynamic_meta"] {
+        assert!(
+            skills.iter().any(|s| s["id"] == hdr_tool),
+            "Agent Card missing {hdr_tool}"
+        );
+    }
+
+    // 2. ACP session lifecycle + hdr_dynamic_meta execution + scoped failure isolation
+    let acp_init = http_req(
+        "POST",
+        "/acp",
+        Some(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).to_string()),
+    );
+    assert_eq!(acp_init["result"]["protocolVersion"], json!("1.0"), "{acp_init}");
+    let acp_sess = http_req(
+        "POST",
+        "/acp",
+        Some(&json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}}).to_string()),
+    );
+    let sid = acp_sess["result"]["sessionId"].as_str().unwrap().to_owned();
+    let acp_run = http_req(
+        "POST",
+        "/acp",
+        Some(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "prompt": [{"type": "text", "text": json!({"tool": "hdr_dynamic_meta", "arguments": {"source": clip_s}}).to_string()}]
+                }
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(acp_run["result"]["isError"], json!(false), "{acp_run}");
+    assert_eq!(acp_run["result"]["stopReason"], json!("end_turn"), "{acp_run}");
+    assert_eq!(acp_run["result"]["structuredContent"]["pictures"], json!(4), "{acp_run}");
+
+    // Scoped failure over ACP leaves server healthy.
+    let acp_err = http_req(
+        "POST",
+        "/acp",
+        Some(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "tool": "hdr_dynamic_meta",
+                    "arguments": {"source": clip_s, "display_peak_nits": -10.0}
+                }
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(acp_err["result"]["isError"], json!(true), "{acp_err}");
+
+    // 3. A2A message/send + tasks/get executing hdr_tone_map
+    let a2a_out = media_dir.path().join("a2a-tonemap.mkv");
+    let a2a_run = http_req(
+        "POST",
+        "/a2a",
+        Some(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "role": "user",
+                        "parts": [{
+                            "kind": "data",
+                            "data": {
+                                "tool": "hdr_tone_map",
+                                "arguments": {
+                                    "source": clip_s,
+                                    "output": a2a_out.to_str().unwrap(),
+                                    "operator": "hable",
+                                    "transfer": "pq"
+                                }
+                            }
+                        }]
+                    }
+                }
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(a2a_run["result"]["status"]["state"], json!("completed"), "{a2a_run}");
+    let task_id = a2a_run["result"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        a2a_run["result"]["artifacts"][0]["parts"][1]["data"]["operator"],
+        json!("hable"),
+        "{a2a_run}"
+    );
+    assert!(a2a_out.is_file(), "A2A hdr_tone_map wrote real MKV output");
+
+    let a2a_get = http_req(
+        "POST",
+        "/a2a",
+        Some(&json!({"jsonrpc": "2.0", "id": 6, "method": "tasks/get", "params": {"id": task_id}}).to_string()),
+    );
+    assert_eq!(a2a_get["result"]["id"], json!(task_id), "{a2a_get}");
+    assert_eq!(a2a_get["result"]["status"]["state"], json!("completed"), "{a2a_get}");
+}
+
+#[test]
+fn untagged_16bit_png_defaults_to_sdr_srgb_not_10000nit_pq() {
+    let dir = ScratchDir::new("png16-sdr-e2e");
+    let media_dir = ScratchDir::new("png16-sdr-media");
+    // Build a genuine untagged 16-bit RGB PNG (IHDR + uncompressed zlib IDAT + IEND, mid-gray 0x8000).
+    let w = 4u32;
+    let h = 4u32;
+    let mut raw = Vec::new();
+    for _ in 0..h {
+        raw.push(0u8); // filter None
+        for _ in 0..w {
+            raw.extend_from_slice(&[0x80, 0x00, 0x80, 0x00, 0x80, 0x00]);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01, 0x01];
+    let len = raw.len() as u16;
+    zlib.extend_from_slice(&len.to_le_bytes());
+    zlib.extend_from_slice(&(!len).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in tag.iter().chain(data.iter()) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        out.extend_from_slice(&(!crc).to_be_bytes());
+    };
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 16;
+    ihdr[9] = 2;
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    let png_path = media_dir.path().join("untagged16.png");
+    fs::write(&png_path, &png).unwrap();
+
+    // Untouched untagged 16-bit PNG mid-gray (~0.5 sRGB) must measure ~21 nits SDR, NOT ~92 nits PQ!
+    let dm = cli(dir.path(), &["--hdr-dynamic-meta", png_path.to_str().unwrap()]);
+    let max_cll = dm["max_content_light_level"].as_f64().unwrap_or(0.0);
+    assert!(
+        max_cll > 15.0 && max_cll < 30.0,
+        "untagged 16-bit mid-gray PNG must decode as sRGB (~21.4 nits), not PQ (~92 nits): {dm}"
+    );
 }

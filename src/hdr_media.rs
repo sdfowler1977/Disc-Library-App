@@ -10,12 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::hdr_color::{
-    ColorMatrix, ColourSpace, ContentLightLevel, HdrMetadata, MasteringDisplay, SignalRange,
+    Chromaticity, ColorMatrix, ColourSpace, ContentLightLevel, HdrMetadata, MasteringDisplay,
+    SignalRange,
 };
+use crate::hdr_hevc_enc::HevcMain10Encoder;
 use crate::hevc_av1::{
-    build_hvcc, insert_emulation_prevention, parse_hvcc, parse_nal_header, HevcConfiguration,
-    NalArray, ProfileTierLevel, PICTURE_PARAMETER_SET, SEQUENCE_PARAMETER_SET,
-    VIDEO_PARAMETER_SET,
+    build_hvcc, parse_hvcc, parse_nal_header, HevcConfiguration, NalArray, ProfileTierLevel,
+    PICTURE_PARAMETER_SET, SEQUENCE_PARAMETER_SET, VIDEO_PARAMETER_SET,
 };
 use crate::legacy_footage::hevc::{self, dec::DecodedHevcFrame};
 use crate::media_pipeline::h264::{
@@ -28,32 +29,109 @@ use crate::media_pipeline::types::MediaTags;
 type R<T> = Result<T, String>;
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+static LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------------------
-// R16 Memory Budget Lease
+// R20 Default-On Accelerator Discovery & Deterministic Execution Receipt
+// ---------------------------------------------------------------------------
+
+/// Discover the active compute topology honoring R20 (accelerators enabled by
+/// default unless explicitly disabled via `--accelerator cpu` / `adv.accelerator`).
+pub fn hdr_active_topology() -> crate::media_pipeline::compute::ComputeTopology {
+    crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled())
+}
+
+/// Deterministic R20 compute execution receipt reporting the discovered
+/// topology, active SIMD ISA, multicore worker count, and truthful fallback
+/// status for an HDR operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputeExecutionReceipt {
+    pub accelerator_policy: &'static str,
+    pub accelerators_enabled: bool,
+    pub executed_backend: &'static str,
+    pub simd_isa: &'static str,
+    pub worker_threads: usize,
+    pub cpu_cores: usize,
+    pub fallback_reason: Option<&'static str>,
+    pub pixels_processed: usize,
+}
+
+impl ComputeExecutionReceipt {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "accelerator_policy": self.accelerator_policy,
+            "accelerators_enabled": self.accelerators_enabled,
+            "executed_backend": self.executed_backend,
+            "simd_isa": self.simd_isa,
+            "worker_threads": self.worker_threads,
+            "cpu_cores": self.cpu_cores,
+            "fallback_reason": self.fallback_reason,
+            "pixels_processed": self.pixels_processed,
+        })
+    }
+}
+
+pub fn compute_execution_receipt(
+    topo: &crate::media_pipeline::compute::ComputeTopology,
+    work_items: usize,
+    pixels_processed: usize,
+) -> ComputeExecutionReceipt {
+    let simd_isa = crate::hdr_color::active_simd_isa();
+    let workers = topo.active_workers(work_items.max(1));
+    let executed_backend = match (simd_isa != "scalar", workers > 1) {
+        (true, true) => "cpu_simd_multicore",
+        (true, false) => "cpu_simd",
+        (false, true) => "cpu_multicore",
+        (false, false) => "cpu_scalar",
+    };
+    let (accelerator_policy, fallback_reason) = if topo.accelerators_enabled {
+        (
+            "auto",
+            Some("no_compatible_gpu_npu_accelerator_detected_cpu_fallback"),
+        )
+    } else {
+        ("cpu_only", Some("accelerators_disabled_by_user_policy"))
+    };
+    ComputeExecutionReceipt {
+        accelerator_policy,
+        accelerators_enabled: topo.accelerators_enabled,
+        executed_backend,
+        simd_isa,
+        worker_threads: workers,
+        cpu_cores: topo.cpu_cores,
+        fallback_reason,
+        pixels_processed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R16 Memory Budget Lease (Unique Key Per Operation Instance)
 // ---------------------------------------------------------------------------
 
 pub struct HdrBudgetLease {
+    key: String,
     active: bool,
 }
 
 impl HdrBudgetLease {
     pub fn acquire(working_set_bytes: u64) -> R<Self> {
         let bytes = working_set_bytes.max(4096);
-        crate::memory_budget::load_shared("hdr_pipeline_working_set", bytes, 0).map_err(|failure| {
+        let seq = LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let key = format!("hdr_pipeline_working_set_{seq}");
+        crate::memory_budget::load_shared(&key, bytes, 0).map_err(|failure| {
             format!(
                 "HDR pipeline working set ({bytes} bytes) exceeds active memory budget ({} bytes ceiling)",
                 failure.ceiling
             )
         })?;
-        Ok(Self { active: true })
+        Ok(Self { key, active: true })
     }
 }
 
 impl Drop for HdrBudgetLease {
     fn drop(&mut self) {
         if self.active {
-            let _ = crate::memory_budget::unload_shared("hdr_pipeline_working_set");
+            let _ = crate::memory_budget::unload_shared(&self.key);
             self.active = false;
         }
     }
@@ -355,6 +433,64 @@ pub struct PassthroughAudioTrack {
     pub packets: Vec<(Vec<u8>, u32)>,
 }
 
+/// Incoming HDR static and dynamic metadata parsed from container boxes,
+/// Matroska Colour elements, PNG HDR chunks, and HEVC SEI / Dolby Vision RPU
+/// NAL units so outputs preserve source mastering and dynamic metadata.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IncomingHdrMetadata {
+    pub mastering: Option<MasteringDisplay>,
+    pub content_light: Option<ContentLightLevel>,
+    /// Per-frame ITU-T T.35 SMPTE ST 2094-40 (HDR10+) payloads (`0xB5 0x003C 0x0001`).
+    pub hdr10_plus_t35: Vec<Vec<u8>>,
+    /// ISO BMFF Dolby Vision configuration box (`*b"dvcC"` or `*b"dvvC"`, payload bytes).
+    pub dovi_config: Option<([u8; 4], Vec<u8>)>,
+    /// Per-frame Dolby Vision UNSPEC62 RPU NAL units.
+    pub dovi_rpu_nals: Vec<Vec<u8>>,
+}
+
+impl IncomingHdrMetadata {
+    pub fn is_present(&self) -> bool {
+        self.mastering.is_some()
+            || self.content_light.is_some()
+            || !self.hdr10_plus_t35.is_empty()
+            || self.dovi_config.is_some()
+            || !self.dovi_rpu_nals.is_empty()
+    }
+
+    /// Wrap preserved ITU-T T.35 ST 2094-40 payloads as spec-compliant HEVC
+    /// `PREFIX_SEI_NUT` NAL units for bitstream injection.
+    pub fn st2094_40_prefix_sei_nals(&self) -> Vec<Vec<u8>> {
+        self.hdr10_plus_t35
+            .iter()
+            .map(|payload| crate::hdr_dynamic_meta::wrap_t35_prefix_sei_nal(payload))
+            .collect()
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "present": self.is_present(),
+            "mastering_display": self.mastering.map(|m| serde_json::json!({
+                "red": [m.red.x, m.red.y],
+                "green": [m.green.x, m.green.y],
+                "blue": [m.blue.x, m.blue.y],
+                "white": [m.white.x, m.white.y],
+                "max_luminance": m.max_luminance,
+                "min_luminance": m.min_luminance,
+            })),
+            "content_light_level": self.content_light.map(|c| serde_json::json!({
+                "max_content": c.max_content,
+                "max_frame_average": c.max_frame_average,
+            })),
+            "hdr10_plus_frames": self.hdr10_plus_t35.len(),
+            "dolby_vision_config": self.dovi_config.as_ref().map(|(tag, bytes)| serde_json::json!({
+                "box": String::from_utf8_lossy(tag).into_owned(),
+                "bytes": bytes.len(),
+            })),
+            "dolby_vision_rpu_frames": self.dovi_rpu_nals.len(),
+        })
+    }
+}
+
 pub struct DecodedHdrSource {
     pub width: usize,
     pub height: usize,
@@ -365,6 +501,7 @@ pub struct DecodedHdrSource {
     pub transfer: u8,
     pub matrix: u8,
     pub full_range: bool,
+    pub incoming_hdr_meta: IncomingHdrMetadata,
     /// Normalized `[0.0..=1.0]` encoded `[R', G', B']` samples for every frame in display order.
     pub frames: Vec<Vec<f32>>,
     pub audio_tracks: Vec<PassthroughAudioTrack>,
@@ -485,7 +622,7 @@ impl DecodedHdrSource {
             (pq, colour)
         };
 
-        let topo = crate::media_pipeline::active_topology(false);
+        let topo = hdr_active_topology();
         let mut pq_frames = Vec::with_capacity(self.frames.len());
         let mut colour_frames = Vec::with_capacity(self.frames.len());
 
@@ -580,21 +717,48 @@ fn yuv420p16_to_encoded_rgb(
     } else {
         (255u32 << (bd_c - 8)) as f64
     };
-    let mut rgb = Vec::with_capacity(pixels * 3);
-    for row in 0..height {
-        let crow = (row / 2).min(ch - 1);
-        for col in 0..width {
-            let ccol = (col / 2).min(cw - 1);
-            let y_val = f64::from(y_plane[row * width + col]) / norm_y;
-            let u_val = f64::from(u_plane[crow * cw + ccol]) / norm_c;
-            let v_val = f64::from(v_plane[crow * cw + ccol]) / norm_c;
-            let out = cm.luma_chroma_to_rgb([y_val, u_val, v_val]);
-            rgb.push(out[0].clamp(0.0, 1.0) as f32);
-            rgb.push(out[1].clamp(0.0, 1.0) as f32);
-            rgb.push(out[2].clamp(0.0, 1.0) as f32);
+    let convert_rows = |row_start: usize, row_end: usize| -> Vec<f32> {
+        let mut out_rgb = Vec::with_capacity((row_end - row_start) * width * 3);
+        for row in row_start..row_end {
+            let crow = (row / 2).min(ch - 1);
+            for col in 0..width {
+                let ccol = (col / 2).min(cw - 1);
+                let y_val = f64::from(y_plane[row * width + col]) / norm_y;
+                let u_val = f64::from(u_plane[crow * cw + ccol]) / norm_c;
+                let v_val = f64::from(v_plane[crow * cw + ccol]) / norm_c;
+                let out = cm.luma_chroma_to_rgb([y_val, u_val, v_val]);
+                out_rgb.push(out[0].clamp(0.0, 1.0) as f32);
+                out_rgb.push(out[1].clamp(0.0, 1.0) as f32);
+                out_rgb.push(out[2].clamp(0.0, 1.0) as f32);
+            }
         }
+        out_rgb
+    };
+    let topo = hdr_active_topology();
+    let workers = topo.active_workers(height);
+    if workers > 1 && pixels >= 4096 {
+        let rows_per_band = height.div_ceil(workers);
+        let mut bands = Vec::new();
+        let mut y0 = 0usize;
+        while y0 < height {
+            let y1 = (y0 + rows_per_band).min(height);
+            bands.push((y0, y1));
+            y0 = y1;
+        }
+        let (parts, _) = crate::media_pipeline::compute::parallel_map(
+            &topo,
+            "hdr_media.yuv_to_rgb_rows",
+            &bands,
+            |&(y0, y1)| convert_rows(y0, y1),
+        );
+        let mut rgb = Vec::with_capacity(pixels * 3);
+        for part in parts {
+            rgb.extend_from_slice(&part);
+        }
+        Ok(rgb)
+    } else {
+        Ok(convert_rows(0, height))
     }
-    Ok(rgb)
 }
 
 fn merge_colour_hints(
@@ -961,7 +1125,20 @@ fn decode_mp4_source(path: &Path, file_len: u64) -> R<DecodedHdrSource> {
             let bit_depth = first.bit_depth_luma;
             let (primaries, transfer, matrix, full_range) =
                 merge_colour_hints(video.nclx_colour, first.colour, bit_depth);
-            let topo = crate::media_pipeline::active_topology(false);
+            let container_hdr_meta = IncomingHdrMetadata {
+                mastering: video
+                    .mdcv
+                    .as_deref()
+                    .and_then(|b| MasteringDisplay::from_itu_h265_payload(b).ok()),
+                content_light: video
+                    .clli
+                    .as_deref()
+                    .and_then(|b| ContentLightLevel::from_itu_h265_payload(b).ok()),
+                hdr10_plus_t35: Vec::new(),
+                dovi_config: video.dovi_config.clone(),
+                dovi_rpu_nals: Vec::new(),
+            };
+            let topo = hdr_active_topology();
             let (mapped, _) = crate::media_pipeline::compute::parallel_map(
                 &topo,
                 "hdr_media.mp4_avc_rgb",
@@ -992,6 +1169,7 @@ fn decode_mp4_source(path: &Path, file_len: u64) -> R<DecodedHdrSource> {
                 transfer,
                 matrix,
                 full_range,
+                incoming_hdr_meta: container_hdr_meta,
                 frames,
                 audio_tracks,
                 _budget_lease: lease,
@@ -1007,12 +1185,26 @@ fn decode_mp4_source(path: &Path, file_len: u64) -> R<DecodedHdrSource> {
             if hevc_frames.is_empty() {
                 return Err("HEVC video track decoded zero frames".into());
             }
+            let container_hdr_meta = IncomingHdrMetadata {
+                mastering: video
+                    .mdcv
+                    .as_deref()
+                    .and_then(|b| MasteringDisplay::from_itu_h265_payload(b).ok()),
+                content_light: video
+                    .clli
+                    .as_deref()
+                    .and_then(|b| ContentLightLevel::from_itu_h265_payload(b).ok()),
+                hdr10_plus_t35: Vec::new(),
+                dovi_config: video.dovi_config.clone(),
+                dovi_rpu_nals: Vec::new(),
+            };
             hevc_frames_to_hdr_source(
                 width,
                 height,
                 fps_num,
                 fps_den,
                 video.nclx_colour,
+                container_hdr_meta,
                 hevc_frames,
                 audio_tracks,
                 lease,
@@ -1029,6 +1221,7 @@ fn hevc_frames_to_hdr_source(
     fps_num: u32,
     fps_den: u32,
     container_colour: Option<(u16, u16, u16, bool)>,
+    mut incoming_hdr_meta: IncomingHdrMetadata,
     hevc_frames: Vec<DecodedHevcFrame>,
     audio_tracks: Vec<PassthroughAudioTrack>,
     lease: HdrBudgetLease,
@@ -1045,7 +1238,30 @@ fn hevc_frames_to_hdr_source(
     });
     let (primaries, transfer, matrix, full_range) =
         merge_colour_hints(container_colour, bs_colour, bit_depth);
-    let topo = crate::media_pipeline::active_topology(false);
+    // Merge bitstream-level SEI / Dolby Vision RPU metadata from decoded HEVC frames.
+    for frame in &hevc_frames {
+        if incoming_hdr_meta.mastering.is_none() {
+            if let Some(mdcv) = frame.hdr_meta.mdcv {
+                if let Ok(md) = MasteringDisplay::from_itu_h265_payload(&mdcv) {
+                    incoming_hdr_meta.mastering = Some(md);
+                }
+            }
+        }
+        if incoming_hdr_meta.content_light.is_none() {
+            if let Some(clli) = frame.hdr_meta.clli {
+                if let Ok(cl) = ContentLightLevel::from_itu_h265_payload(&clli) {
+                    incoming_hdr_meta.content_light = Some(cl);
+                }
+            }
+        }
+        for t35 in &frame.hdr_meta.hdr10_plus_t35 {
+            incoming_hdr_meta.hdr10_plus_t35.push(t35.clone());
+        }
+        for rpu in &frame.hdr_meta.dovi_rpu_nals {
+            incoming_hdr_meta.dovi_rpu_nals.push(rpu.clone());
+        }
+    }
+    let topo = hdr_active_topology();
     let (mapped, _) = crate::media_pipeline::compute::parallel_map(
         &topo,
         "hdr_media.hevc_rgb",
@@ -1076,6 +1292,7 @@ fn hevc_frames_to_hdr_source(
         transfer,
         matrix,
         full_range,
+        incoming_hdr_meta,
         frames,
         audio_tracks,
         _budget_lease: lease,
@@ -1166,8 +1383,69 @@ struct MkvTrackMeta {
     transfer: Option<u16>,
     primaries: Option<u16>,
     full_range: Option<bool>,
+    max_cll: Option<f64>,
+    max_fall: Option<f64>,
+    mastering: Option<MasteringDisplay>,
     sample_rate: u32,
     channels: u16,
+}
+
+fn parse_mkv_mastering_metadata(buf: &[u8]) -> Option<MasteringDisplay> {
+    let mut rx = None;
+    let mut ry = None;
+    let mut gx = None;
+    let mut gy = None;
+    let mut bx = None;
+    let mut by = None;
+    let mut wx = None;
+    let mut wy = None;
+    let mut lum_max = None;
+    let mut lum_min = None;
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let Some((id, il)) = read_ebml_id(buf, pos) else {
+            break;
+        };
+        let Some((so, sl)) = read_ebml_size(buf, pos + il) else {
+            break;
+        };
+        let s = pos + il + sl;
+        let e = so.map(|n| s.saturating_add(n).min(buf.len())).unwrap_or(buf.len());
+        let v = &buf[s..e];
+        match id {
+            0x55D1 => rx = Some(ebml_float_val(v)),
+            0x55D2 => ry = Some(ebml_float_val(v)),
+            0x55D3 => gx = Some(ebml_float_val(v)),
+            0x55D4 => gy = Some(ebml_float_val(v)),
+            0x55D5 => bx = Some(ebml_float_val(v)),
+            0x55D6 => by = Some(ebml_float_val(v)),
+            0x55D7 => wx = Some(ebml_float_val(v)),
+            0x55D8 => wy = Some(ebml_float_val(v)),
+            0x55D9 => lum_max = Some(ebml_float_val(v)),
+            0x55DA => lum_min = Some(ebml_float_val(v)),
+            _ => {}
+        }
+        pos = e;
+    }
+    let max_luminance = lum_max.filter(|v| v.is_finite() && *v > 0.0)?;
+    let default_p = ColourSpace::WideGamut.primaries();
+    Some(MasteringDisplay {
+        red: Chromaticity::new(rx.unwrap_or(default_p.red.x), ry.unwrap_or(default_p.red.y)),
+        green: Chromaticity::new(
+            gx.unwrap_or(default_p.green.x),
+            gy.unwrap_or(default_p.green.y),
+        ),
+        blue: Chromaticity::new(
+            bx.unwrap_or(default_p.blue.x),
+            by.unwrap_or(default_p.blue.y),
+        ),
+        white: Chromaticity::new(
+            wx.unwrap_or(default_p.white.x),
+            wy.unwrap_or(default_p.white.y),
+        ),
+        max_luminance,
+        min_luminance: lum_min.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.005),
+    })
 }
 
 fn parse_mkv_track_entry(body: &[u8]) -> MkvTrackMeta {
@@ -1235,6 +1513,9 @@ fn parse_mkv_track_entry(body: &[u8]) -> MkvTrackMeta {
                                     }
                                     0x55BA => t.transfer = Some(ebml_uint_val(cv) as u16),
                                     0x55BB => t.primaries = Some(ebml_uint_val(cv) as u16),
+                                    0x55BC => t.max_cll = Some(ebml_uint_val(cv) as f64),
+                                    0x55BD => t.max_fall = Some(ebml_uint_val(cv) as f64),
+                                    0x55D0 => t.mastering = parse_mkv_mastering_metadata(cv),
                                     _ => {}
                                 }
                                 cp = ce;
@@ -1432,15 +1713,28 @@ fn decode_mkv_source(data: &[u8]) -> R<DecodedHdrSource> {
                 }
             }
             0x1F43_B675 => {
-                // Cluster (note: unknown-size clusters end at next Cluster/top-level element)
+                // Cluster: unknown-size clusters end at any next top-level Matroska Segment element.
                 let mut cp = start;
                 let mut cluster_ts = 0i64;
+                let mut broke_at_sibling = false;
                 while cp < end {
                     let Some((cid, cil)) = read_ebml_id(data, cp) else {
                         break;
                     };
-                    if sz_opt.is_none() && cid == 0x1F43_B675 && cp > start {
+                    let is_segment_top_level = matches!(
+                        cid,
+                        0x1F43_B675 // Cluster
+                            | 0x1C53_BB6B // Cues
+                            | 0x1254_C367 // Tags
+                            | 0x1043_A770 // Chapters
+                            | 0x1941_A469 // Attachments
+                            | 0x114D_9B74 // SeekHead
+                            | 0x1549_A966 // Info
+                            | 0x1654_AE6B // Tracks
+                    );
+                    if sz_opt.is_none() && is_segment_top_level && cp > start {
                         pos = cp;
+                        broke_at_sibling = true;
                         break;
                     }
                     let Some((cso, csl)) = read_ebml_size(data, cp + cil) else {
@@ -1489,7 +1783,7 @@ fn decode_mkv_source(data: &[u8]) -> R<DecodedHdrSource> {
                     }
                     cp = ce;
                 }
-                if sz_opt.is_none() && cp < end {
+                if broke_at_sibling {
                     continue;
                 }
             }
@@ -1578,6 +1872,21 @@ fn decode_mkv_source(data: &[u8]) -> R<DecodedHdrSource> {
         None
     };
 
+    let mkv_hdr_meta = IncomingHdrMetadata {
+        mastering: vtrack.mastering,
+        content_light: if vtrack.max_cll.is_some() || vtrack.max_fall.is_some() {
+            Some(ContentLightLevel {
+                max_content: vtrack.max_cll.unwrap_or(0.0),
+                max_frame_average: vtrack.max_fall.unwrap_or(0.0),
+            })
+        } else {
+            None
+        },
+        hdr10_plus_t35: Vec::new(),
+        dovi_config: None,
+        dovi_rpu_nals: Vec::new(),
+    };
+
     let est_pixels = (vtrack.width.max(16) as u64) * (vtrack.height.max(16) as u64);
     let est_bytes = (v_packets.len() as u64)
         .saturating_mul(est_pixels.saturating_mul(12))
@@ -1620,6 +1929,7 @@ fn decode_mkv_source(data: &[u8]) -> R<DecodedHdrSource> {
                 fps_num,
                 fps_den,
                 container_colour,
+                mkv_hdr_meta,
                 hevc_frames,
                 audio_tracks,
                 lease,
@@ -1644,7 +1954,7 @@ fn decode_mkv_source(data: &[u8]) -> R<DecodedHdrSource> {
             let bit_depth = first.bit_depth_luma;
             let (primaries, transfer, matrix, full_range) =
                 merge_colour_hints(container_colour, first.colour, bit_depth);
-            let topo = crate::media_pipeline::active_topology(false);
+            let topo = hdr_active_topology();
             let (mapped, _) = crate::media_pipeline::compute::parallel_map(
                 &topo,
                 "hdr_media.mkv_avc_rgb",
@@ -1675,6 +1985,7 @@ fn decode_mkv_source(data: &[u8]) -> R<DecodedHdrSource> {
                 transfer,
                 matrix,
                 full_range,
+                incoming_hdr_meta: mkv_hdr_meta,
                 frames,
                 audio_tracks,
                 _budget_lease: lease,
@@ -1718,6 +2029,7 @@ fn decode_annexb_or_mpeg2_source(bytes: &[u8], source: &Path) -> R<DecodedHdrSou
             fps_num,
             fps_den,
             None,
+            IncomingHdrMetadata::default(),
             hevc_frames,
             Vec::new(),
             lease,
@@ -1740,21 +2052,27 @@ fn decode_annexb_or_mpeg2_source(bytes: &[u8], source: &Path) -> R<DecodedHdrSou
         let bit_depth = first.bit_depth_luma;
         let (primaries, transfer, matrix, full_range) =
             merge_colour_hints(None, first.colour, bit_depth);
-        let mut frames = Vec::with_capacity(h264_frames.len());
-        for f in h264_frames {
-            frames.push(yuv420p16_to_encoded_rgb(
-                &f.y16,
-                &f.u16,
-                &f.v16,
-                f.width,
-                f.height,
-                f.bit_depth_luma,
-                f.bit_depth_chroma,
-                primaries,
-                matrix,
-                full_range,
-            )?);
-        }
+        let topo = hdr_active_topology();
+        let (mapped, _) = crate::media_pipeline::compute::parallel_map(
+            &topo,
+            "hdr_media.annexb_avc_rgb",
+            &h264_frames,
+            |f| {
+                yuv420p16_to_encoded_rgb(
+                    &f.y16,
+                    &f.u16,
+                    &f.v16,
+                    f.width,
+                    f.height,
+                    f.bit_depth_luma,
+                    f.bit_depth_chroma,
+                    primaries,
+                    matrix,
+                    full_range,
+                )
+            },
+        );
+        let frames = mapped.into_iter().collect::<R<Vec<_>>>()?;
         return Ok(DecodedHdrSource {
             width,
             height,
@@ -1765,6 +2083,7 @@ fn decode_annexb_or_mpeg2_source(bytes: &[u8], source: &Path) -> R<DecodedHdrSou
             transfer,
             matrix,
             full_range,
+            incoming_hdr_meta: IncomingHdrMetadata::default(),
             frames,
             audio_tracks: Vec::new(),
             _budget_lease: lease,
@@ -1795,15 +2114,21 @@ fn decode_annexb_or_mpeg2_source(bytes: &[u8], source: &Path) -> R<DecodedHdrSou
         }
         let width = m2_frames[0].width;
         let height = m2_frames[0].height;
-        let mut frames = Vec::with_capacity(m2_frames.len());
-        for f in m2_frames {
-            let y16: Vec<u16> = f.y.into_iter().map(u16::from).collect();
-            let u16p: Vec<u16> = f.cb.into_iter().map(u16::from).collect();
-            let v16p: Vec<u16> = f.cr.into_iter().map(u16::from).collect();
-            frames.push(yuv420p16_to_encoded_rgb(
-                &y16, &u16p, &v16p, f.width, f.height, 8, 8, 6, 6, false,
-            )?);
-        }
+        let topo = hdr_active_topology();
+        let (mapped, _) = crate::media_pipeline::compute::parallel_map(
+            &topo,
+            "hdr_media.mpeg2_rgb",
+            &m2_frames,
+            |f| {
+                let y16: Vec<u16> = f.y.iter().map(|&b| u16::from(b)).collect();
+                let u16p: Vec<u16> = f.cb.iter().map(|&b| u16::from(b)).collect();
+                let v16p: Vec<u16> = f.cr.iter().map(|&b| u16::from(b)).collect();
+                yuv420p16_to_encoded_rgb(
+                    &y16, &u16p, &v16p, f.width, f.height, 8, 8, 6, 6, false,
+                )
+            },
+        );
+        let frames = mapped.into_iter().collect::<R<Vec<_>>>()?;
         return Ok(DecodedHdrSource {
             width,
             height,
@@ -1814,6 +2139,7 @@ fn decode_annexb_or_mpeg2_source(bytes: &[u8], source: &Path) -> R<DecodedHdrSou
             transfer: 6,
             matrix: 6,
             full_range: false,
+            incoming_hdr_meta: IncomingHdrMetadata::default(),
             frames,
             audio_tracks: Vec::new(),
             _budget_lease: lease,
@@ -1887,7 +2213,7 @@ fn decode_y4m_source(bytes: &[u8]) -> R<DecodedHdrSource> {
         (1, 1, 1)
     };
     let mut pos = nl + 1;
-    let mut frames = Vec::new();
+    let mut raw_slices: Vec<&[u8]> = Vec::new();
     while pos < bytes.len() {
         if !bytes[pos..].starts_with(b"FRAME") {
             return Err("Invalid Y4M FRAME marker".into());
@@ -1900,39 +2226,48 @@ fn decode_y4m_source(bytes: &[u8]) -> R<DecodedHdrSource> {
         if pos + frame_bytes > bytes.len() {
             return Err("Truncated Y4M frame payload".into());
         }
-        let raw = &bytes[pos..pos + frame_bytes];
+        raw_slices.push(&bytes[pos..pos + frame_bytes]);
         pos += frame_bytes;
-        let read_plane = |slice: &[u8]| -> Vec<u16> {
-            if bps == 1 {
-                slice.iter().map(|&b| u16::from(b)).collect()
-            } else {
-                slice
-                    .chunks_exact(2)
-                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                    .collect()
-            }
-        };
-        let y_end = y_samples * bps;
-        let u_end = y_end + c_samples * bps;
-        let y16 = read_plane(&raw[..y_end]);
-        let u16p = read_plane(&raw[y_end..u_end]);
-        let v16p = read_plane(&raw[u_end..]);
-        frames.push(yuv420p16_to_encoded_rgb(
-            &y16,
-            &u16p,
-            &v16p,
-            width,
-            height,
-            bit_depth,
-            bit_depth,
-            primaries,
-            matrix,
-            full_range,
-        )?);
     }
-    if frames.is_empty() {
+    if raw_slices.is_empty() {
         return Err("Y4M file contains zero frames".into());
     }
+    let y_end = y_samples * bps;
+    let u_end = y_end + c_samples * bps;
+    let topo = hdr_active_topology();
+    let (mapped, _) = crate::media_pipeline::compute::parallel_map(
+        &topo,
+        "hdr_media.y4m_rgb",
+        &raw_slices,
+        |&raw| {
+            let read_plane = |slice: &[u8]| -> Vec<u16> {
+                if bps == 1 {
+                    slice.iter().map(|&b| u16::from(b)).collect()
+                } else {
+                    slice
+                        .chunks_exact(2)
+                        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                        .collect()
+                }
+            };
+            let y16 = read_plane(&raw[..y_end]);
+            let u16p = read_plane(&raw[y_end..u_end]);
+            let v16p = read_plane(&raw[u_end..]);
+            yuv420p16_to_encoded_rgb(
+                &y16,
+                &u16p,
+                &v16p,
+                width,
+                height,
+                bit_depth,
+                bit_depth,
+                primaries,
+                matrix,
+                full_range,
+            )
+        },
+    );
+    let frames = mapped.into_iter().collect::<R<Vec<_>>>()?;
     Ok(DecodedHdrSource {
         width,
         height,
@@ -1943,6 +2278,7 @@ fn decode_y4m_source(bytes: &[u8]) -> R<DecodedHdrSource> {
         transfer,
         matrix,
         full_range,
+        incoming_hdr_meta: IncomingHdrMetadata::default(),
         frames,
         audio_tracks: Vec::new(),
         _budget_lease: lease,
@@ -2026,6 +2362,7 @@ fn decode_ppm_source(bytes: &[u8]) -> R<DecodedHdrSource> {
         transfer,
         matrix: 0,
         full_range: true,
+        incoming_hdr_meta: IncomingHdrMetadata::default(),
         frames: vec![rgb],
         audio_tracks: Vec::new(),
         _budget_lease: lease,
@@ -2468,8 +2805,9 @@ fn decode_png_source(bytes: &[u8]) -> R<DecodedHdrSource> {
     let mut idat = Vec::new();
     let mut cicp: Option<(u8, u8, u8, bool)> = None;
     let mut has_srgb = false;
-    let mut gama: Option<u32> = None;
     let mut chrm_bt2020 = false;
+    let mut mdcv_meta: Option<MasteringDisplay> = None;
+    let mut clli_meta: Option<ContentLightLevel> = None;
     let mut saw_iend = false;
 
     while pos + 12 <= bytes.len() {
@@ -2491,7 +2829,7 @@ fn decode_png_source(bytes: &[u8]) -> R<DecodedHdrSource> {
             bytes[data_end + 3],
         ]);
         let is_critical = (ctype[0] & 0x20) == 0;
-        if (is_critical || matches!(&ctype, b"cICP" | b"sRGB" | b"gAMA" | b"cHRM"))
+        if (is_critical || matches!(&ctype, b"cICP" | b"sRGB" | b"gAMA" | b"cHRM" | b"mDCV" | b"cLLI"))
             && png_crc32(&ctype, cdata) != crc
         {
             return Err(format!(
@@ -2542,14 +2880,28 @@ fn decode_png_source(bytes: &[u8]) -> R<DecodedHdrSource> {
             b"sRGB" if len == 1 => {
                 has_srgb = true;
             }
-            b"gAMA" if len == 4 => {
-                gama = Some(u32::from_be_bytes([cdata[0], cdata[1], cdata[2], cdata[3]]));
-            }
             b"cHRM" if len == 32 => {
                 let rx = u32::from_be_bytes([cdata[8], cdata[9], cdata[10], cdata[11]]);
                 let gy = u32::from_be_bytes([cdata[20], cdata[21], cdata[22], cdata[23]]);
                 if rx > 68_000 && gy > 75_000 {
                     chrm_bt2020 = true;
+                }
+            }
+            b"mDCV" if len == 24 => {
+                if let Ok(md) = MasteringDisplay::from_payload(cdata) {
+                    mdcv_meta = Some(md);
+                }
+            }
+            b"cLLI" if len == 8 => {
+                let max_cll = f64::from(u32::from_be_bytes([cdata[0], cdata[1], cdata[2], cdata[3]]))
+                    / 10_000.0;
+                let max_fall = f64::from(u32::from_be_bytes([cdata[4], cdata[5], cdata[6], cdata[7]]))
+                    / 10_000.0;
+                if max_cll.is_finite() && max_fall.is_finite() {
+                    clli_meta = Some(ContentLightLevel {
+                        max_content: max_cll,
+                        max_frame_average: max_fall,
+                    });
                 }
             }
             b"IEND" => {
@@ -2739,14 +3091,15 @@ fn decode_png_source(bytes: &[u8]) -> R<DecodedHdrSource> {
         }
     }
 
+    // W3C PNG 3rd Edition colour precedence: explicit `cICP` first, then `sRGB`,
+    // then explicit HDR chunks (`mDCV`/`cLLI`) or BT.2020 `cHRM`. Untagged 16-bit
+    // PNGs without HDR chunks default truthfully to SDR sRGB (1, 13).
     let (primaries, transfer) = if let Some((p, t, _, _)) = cicp {
         (p, t)
     } else if has_srgb {
         (1, 13)
-    } else if chrm_bt2020 {
+    } else if chrm_bt2020 || mdcv_meta.is_some() || clli_meta.is_some() {
         (9, if bit_depth == 16 { 16 } else { 13 })
-    } else if bit_depth == 16 && gama.is_none() {
-        (9, 16)
     } else {
         (1, 13)
     };
@@ -2761,6 +3114,13 @@ fn decode_png_source(bytes: &[u8]) -> R<DecodedHdrSource> {
         transfer,
         matrix: 0,
         full_range: true,
+        incoming_hdr_meta: IncomingHdrMetadata {
+            mastering: mdcv_meta,
+            content_light: clli_meta,
+            hdr10_plus_t35: Vec::new(),
+            dovi_config: None,
+            dovi_rpu_nals: Vec::new(),
+        },
         frames: vec![rgb],
         audio_tracks: Vec::new(),
         _budget_lease: lease,
@@ -2965,12 +3325,13 @@ fn encode_sdr_srgb_png_bytes(width: usize, height: usize, rgb: &[f32]) -> R<Vec<
     Ok(png)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_hdr16_png_bytes(
     width: usize,
     height: usize,
     rgb: &[f32],
     transfer_code: u8,
-    hdr_peak: f64,
+    mastering: MasteringDisplay,
     max_cll: f64,
     max_fall: f64,
 ) -> R<Vec<u8>> {
@@ -3000,8 +3361,7 @@ fn encode_hdr16_png_bytes(
         chrm.extend_from_slice(&v.to_be_bytes());
     }
     push_png_chunk(&mut png, b"cHRM", &chrm);
-    let md = MasteringDisplay::for_space(ColourSpace::WideGamut, hdr_peak, 0.005);
-    push_png_chunk(&mut png, b"mDCV", &md.to_payload());
+    push_png_chunk(&mut png, b"mDCV", &mastering.to_payload());
     let mut clli = Vec::with_capacity(8);
     clli.extend_from_slice(&((max_cll * 10_000.0).round().clamp(0.0, u32::MAX as f64) as u32).to_be_bytes());
     clli.extend_from_slice(&((max_fall * 10_000.0).round().clamp(0.0, u32::MAX as f64) as u32).to_be_bytes());
@@ -3010,378 +3370,6 @@ fn encode_hdr16_png_bytes(
     push_png_chunk(&mut png, b"IEND", &[]);
     verify_clean_metadata(&png)?;
     Ok(png)
-}
-
-// ---------------------------------------------------------------------------
-// 10-bit HEVC Main 10 Intra Encoder (with VUI Colour + Mastering/CLL SEI)
-// ---------------------------------------------------------------------------
-
-struct HevcBitWriter {
-    bytes: Vec<u8>,
-    bit_pos: usize,
-}
-
-impl HevcBitWriter {
-    fn new() -> Self {
-        Self {
-            bytes: Vec::new(),
-            bit_pos: 0,
-        }
-    }
-
-    fn bit(&mut self, value: bool) {
-        if self.bit_pos & 7 == 0 {
-            self.bytes.push(0);
-        }
-        if value {
-            let last = self.bytes.len() - 1;
-            self.bytes[last] |= 1 << (7 - (self.bit_pos & 7));
-        }
-        self.bit_pos += 1;
-    }
-
-    fn bits(&mut self, count: usize, value: u64) {
-        for shift in (0..count).rev() {
-            self.bit((value >> shift) & 1 != 0);
-        }
-    }
-
-    fn zeroes(&mut self, count: usize) {
-        for _ in 0..count {
-            self.bit(false);
-        }
-    }
-
-    fn ue(&mut self, value: u32) {
-        let code = u64::from(value) + 1;
-        let width = 64 - code.leading_zeros() as usize;
-        self.zeroes(width - 1);
-        self.bits(width, code);
-    }
-
-    fn se(&mut self, value: i32) {
-        let mapped = if value <= 0 {
-            (-value as u32) * 2
-        } else {
-            (value as u32) * 2 - 1
-        };
-        self.ue(mapped);
-    }
-
-    fn byte_align_one(&mut self) {
-        self.bit(true);
-        while self.bit_pos & 7 != 0 {
-            self.bit(false);
-        }
-    }
-
-    fn finish_rbsp(mut self) -> Vec<u8> {
-        self.byte_align_one();
-        self.bytes
-    }
-}
-
-struct HevcMain10Encoder {
-    coded_w: usize,
-    coded_h: usize,
-    display_w: usize,
-    display_h: usize,
-    hvcc: Vec<u8>,
-    sei_nal: Vec<u8>,
-}
-
-impl HevcMain10Encoder {
-    fn new(
-        display_w: usize,
-        display_h: usize,
-        fps: (u32, u32),
-        primaries: u8,
-        transfer: u8,
-        matrix: u8,
-        hdr_meta: HdrMetadata,
-    ) -> Self {
-        let coded_w = display_w.div_ceil(16) * 16;
-        let coded_h = display_h.div_ceil(16) * 16;
-        let vps = Self::build_vps();
-        let sps = Self::build_sps(
-            coded_w, display_w, coded_h, display_h, fps, primaries, transfer, matrix,
-        );
-        let pps = Self::build_pps();
-        let sei_nal = hdr_meta.itu_h265_prefix_sei_nal();
-        // The record carries the same parameter set the in-band VPS and SPS
-        // write: Main 10 compatibility, progressive, non-packed and
-        // frame-only constraints.
-        let hvcc = build_hvcc(&HevcConfiguration {
-            profile_tier_level: ProfileTierLevel {
-                profile_idc: 2, // Main 10
-                compatibility_flags: 0x2000_0000,
-                constraint_flags: 0xB000_0000_0000,
-                level_idc: if coded_w * coded_h > 2_088_960 { 150 } else { 120 },
-                ..ProfileTierLevel::default()
-            },
-            min_spatial_segmentation_idc: 0,
-            parallelism_type: 0,
-            chroma_format: 1,
-            bit_depth_luma: 10,
-            bit_depth_chroma: 10,
-            average_frame_rate: 0,
-            constant_frame_rate: 0,
-            temporal_layers: 1,
-            temporal_id_nested: true,
-            nal_length_size: 4,
-            arrays: vec![
-                NalArray {
-                    unit_type: VIDEO_PARAMETER_SET,
-                    complete: true,
-                    units: vec![vps],
-                },
-                NalArray {
-                    unit_type: SEQUENCE_PARAMETER_SET,
-                    complete: true,
-                    units: vec![sps],
-                },
-                NalArray {
-                    unit_type: PICTURE_PARAMETER_SET,
-                    complete: true,
-                    units: vec![pps],
-                },
-            ],
-        });
-        Self {
-            coded_w,
-            coded_h,
-            display_w,
-            display_h,
-            hvcc,
-            sei_nal,
-        }
-    }
-
-    fn wrap_nal(unit_type: u8, rbsp: &[u8]) -> Vec<u8> {
-        let mut out = vec![unit_type << 1, 1];
-        out.extend_from_slice(&insert_emulation_prevention(rbsp));
-        out
-    }
-
-    fn build_vps() -> Vec<u8> {
-        let mut b = HevcBitWriter::new();
-        b.bits(4, 0);
-        b.bit(true);
-        b.bit(true);
-        b.bits(6, 0);
-        b.bits(3, 0);
-        b.bit(true);
-        b.bits(16, 0xFFFF);
-        b.zeroes(3);
-        b.bits(5, 2); // general_profile_idc = 2 (Main 10)
-        b.bits(32, 0x2000_0000);
-        b.bits(48, 0xB000_0000_0000);
-        b.bits(8, 120);
-        b.bit(true);
-        b.ue(0);
-        b.ue(0);
-        b.ue(0);
-        b.bits(6, 0);
-        b.ue(0);
-        b.bit(false);
-        b.bit(false);
-        Self::wrap_nal(VIDEO_PARAMETER_SET, &b.finish_rbsp())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_sps(
-        coded_w: usize,
-        display_w: usize,
-        coded_h: usize,
-        display_h: usize,
-        fps: (u32, u32),
-        primaries: u8,
-        transfer: u8,
-        matrix: u8,
-    ) -> Vec<u8> {
-        let mut b = HevcBitWriter::new();
-        b.bits(4, 0);
-        b.bits(3, 0);
-        b.bit(true);
-        b.zeroes(3);
-        b.bits(5, 2); // Main 10
-        b.bits(32, 0x2000_0000);
-        b.bits(48, 0xB000_0000_0000);
-        b.bits(8, if coded_w * coded_h > 2_088_960 { 150 } else { 120 });
-        b.ue(0); // sps_seq_parameter_set_id
-        b.ue(1); // chroma_format_idc = 1 (4:2:0)
-        b.ue(coded_w as u32);
-        b.ue(coded_h as u32);
-        let need_crop = coded_w != display_w || coded_h != display_h;
-        b.bit(need_crop);
-        if need_crop {
-            b.ue(0);
-            b.ue(((coded_w - display_w) / 2) as u32);
-            b.ue(0);
-            b.ue(((coded_h - display_h) / 2) as u32);
-        }
-        b.ue(2); // bit_depth_luma_minus8 = 2 (10-bit)
-        b.ue(2); // bit_depth_chroma_minus8 = 2 (10-bit)
-        b.ue(0); // log2_max_pic_order_cnt_lsb_minus4
-        b.bit(true);
-        b.ue(0);
-        b.ue(0);
-        b.ue(0);
-        b.ue(1); // min CB = 16x16
-        b.ue(0); // CTB = 16x16
-        b.ue(0);
-        b.ue(2);
-        b.ue(0);
-        b.ue(0);
-        b.bit(false);
-        b.bit(false);
-        b.bit(false);
-        b.bit(true); // pcm_enabled_flag
-        b.bits(4, 9); // pcm_sample_bit_depth_luma_minus1 = 9 (10-bit)
-        b.bits(4, 9); // pcm_sample_bit_depth_chroma_minus1 = 9 (10-bit)
-        b.ue(1); // min PCM CB = 16x16
-        b.ue(0); // max PCM CB = 16x16
-        b.bit(true); // pcm_loop_filter_disabled_flag
-        b.ue(0);
-        b.bit(false);
-        b.bit(false);
-        b.bit(false);
-        b.bit(true); // vui_parameters_present_flag
-        b.bit(false); // aspect_ratio_info_present_flag
-        b.bit(false); // overscan_info_present_flag
-        b.bit(true); // video_signal_type_present_flag
-        b.bits(3, 5); // video_format = unspecified
-        b.bit(false); // video_full_range_flag = studio range
-        b.bit(true); // colour_description_present_flag
-        b.bits(8, u64::from(primaries));
-        b.bits(8, u64::from(transfer));
-        b.bits(8, u64::from(matrix));
-        b.bit(false); // chroma_loc_info_present_flag
-        b.bit(false); // neutral_chroma_indication_flag
-        b.bit(false); // field_seq_flag
-        b.bit(false); // frame_field_info_present_flag
-        b.bit(false); // default_display_window_flag
-        b.bit(true); // vui_timing_info_present_flag
-        b.bits(32, u64::from(fps.1.max(1)));
-        b.bits(32, u64::from(fps.0.max(1)));
-        b.bit(false);
-        b.bit(false);
-        b.bit(false);
-        b.bit(false);
-        Self::wrap_nal(SEQUENCE_PARAMETER_SET, &b.finish_rbsp())
-    }
-
-    fn build_pps() -> Vec<u8> {
-        let mut b = HevcBitWriter::new();
-        b.ue(0);
-        b.ue(0);
-        b.bit(false);
-        b.bit(false);
-        b.bits(3, 0);
-        b.bit(false);
-        b.bit(false);
-        b.ue(0);
-        b.ue(0);
-        b.se(0);
-        b.bit(false);
-        b.bit(false);
-        b.bit(false);
-        b.se(0);
-        b.se(0);
-        b.zeroes(10);
-        b.ue(0);
-        b.bit(false);
-        b.bit(false);
-        Self::wrap_nal(PICTURE_PARAMETER_SET, &b.finish_rbsp())
-    }
-
-    fn encode_idr_hvcc(&self, y: &[u16], u: &[u16], v: &[u16], include_sei: bool) -> Vec<u8> {
-        let idr_nal = self.encode_idr_nal(y, u, v);
-        let extra = if include_sei {
-            4 + self.sei_nal.len()
-        } else {
-            0
-        };
-        let mut out = Vec::with_capacity(extra + 4 + idr_nal.len());
-        if include_sei {
-            out.extend_from_slice(&(self.sei_nal.len() as u32).to_be_bytes());
-            out.extend_from_slice(&self.sei_nal);
-        }
-        out.extend_from_slice(&(idr_nal.len() as u32).to_be_bytes());
-        out.extend_from_slice(&idr_nal);
-        out
-    }
-
-    fn encode_idr_nal(&self, y: &[u16], u: &[u16], v: &[u16]) -> Vec<u8> {
-        let mut b = HevcBitWriter::new();
-        b.bit(true); // first_slice_segment_in_pic_flag = 1
-        b.bit(false); // no_output_of_prior_pics_flag = 0
-        b.ue(0); // slice_pic_parameter_set_id = 0
-        b.ue(2); // slice_type = I (2)
-        b.se(0); // slice_qp_delta = 0
-        b.byte_align_one();
-
-        let src_w = self.display_w;
-        let src_h = self.display_h;
-        let src_cw = src_w / 2;
-        let src_ch = src_h / 2;
-        let ctu_cols = self.coded_w / 16;
-        let ctu_rows = self.coded_h / 16;
-        let total_ctus = ctu_cols * ctu_rows;
-
-        // ITU-T H.265 Table 9-40 `rangeTabLps[pStateIdx][3]` (qRangeIdx = 3 for range 508..=510).
-        const RANGE_TAB_LPS_Q3: [u16; 64] = [
-            240, 227, 216, 205, 195, 185, 175, 166, 158, 150, 142, 135, 128, 122, 116, 110,
-            104, 99, 94, 89, 85, 80, 76, 72, 69, 65, 62, 59, 56, 53, 50, 48,
-            45, 43, 41, 39, 37, 35, 33, 31, 30, 28, 27, 25, 24, 23, 22, 21,
-            20, 19, 18, 17, 16, 15, 14, 14, 13, 12, 12, 11, 11, 10, 9, 2,
-        ];
-
-        // Every 16x16 CTU (log2CbSize == MinCbLog2SizeY == 4) codes:
-        // - `end_of_slice_segment_flag = 0` (for idx > 0, terminate bin 0: range 510 -> 508)
-        // - `part_mode = PART_2Nx2N` (bin 1 = MPS on ctx::PART_MODE, initValue 184 @ QP 26 => state 0, mps 1)
-        // - `pcm_flag = 1` (terminate bin 1: flush 9-bit code + 7 alignment zero bits)
-        // followed by 384 10-bit PCM samples (480 exact bytes) and CABAC arithmetic re-init.
-        let mut part_mode_state = 0usize;
-        for idx in 0..total_ctus {
-            let cy = idx / ctu_cols;
-            let cx = idx % ctu_cols;
-            let r_lps = RANGE_TAB_LPS_Q3[part_mode_state];
-            let code9 = if idx == 0 {
-                (508 - r_lps) | 1
-            } else {
-                (506 - r_lps) | 1
-            };
-            part_mode_state = (part_mode_state + 1).min(62);
-            let prefix = [(code9 >> 1) as u8, 0x80];
-            b.bytes.extend_from_slice(&prefix);
-            b.bit_pos += 16;
-            for dy in 0..16 {
-                let py = (cy * 16 + dy).min(src_h - 1);
-                for dx in 0..16 {
-                    let px = (cx * 16 + dx).min(src_w - 1);
-                    b.bits(10, u64::from(y[py * src_w + px].min(1023)));
-                }
-            }
-            for dy in 0..8 {
-                let py = (cy * 8 + dy).min(src_ch - 1);
-                for dx in 0..8 {
-                    let px = (cx * 8 + dx).min(src_cw - 1);
-                    b.bits(10, u64::from(u[py * src_cw + px].min(1023)));
-                }
-            }
-            for dy in 0..8 {
-                let py = (cy * 8 + dy).min(src_ch - 1);
-                for dx in 0..8 {
-                    let px = (cx * 8 + dx).min(src_cw - 1);
-                    b.bits(10, u64::from(v[py * src_cw + px].min(1023)));
-                }
-            }
-        }
-        b.bytes.extend_from_slice(&[0xFE, 0x80]);
-        b.bit_pos += 16;
-        Self::wrap_nal(19, &b.bytes)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3398,38 +3386,69 @@ fn rgb_to_bt709_yuv420p8_padded(
     let cm = ColorMatrix::for_space(ColourSpace::HighDefinition, SignalRange::Studio)?;
     let cw = enc_w / 2;
     let ch = enc_h / 2;
-    let mut y = vec![16u8; enc_w * enc_h];
-    let mut u = vec![128u8; cw * ch];
-    let mut v = vec![128u8; cw * ch];
-    let sample_at = |x: usize, row: usize| -> [f64; 3] {
-        let sx = x.min(src_w - 1);
-        let sy = row.min(src_h - 1);
-        let idx = (sy * src_w + sx) * 3;
-        [
-            f64::from(rgb[idx].clamp(0.0, 1.0)),
-            f64::from(rgb[idx + 1].clamp(0.0, 1.0)),
-            f64::from(rgb[idx + 2].clamp(0.0, 1.0)),
-        ]
-    };
-    for by in 0..ch {
-        for bx in 0..cw {
-            let mut u_sum = 0.0;
-            let mut v_sum = 0.0;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let px = bx * 2 + dx;
-                    let py = by * 2 + dy;
-                    let ycbcr = cm.rgb_to_luma_chroma(sample_at(px, py));
-                    y[py * enc_w + px] = (ycbcr[0] * 255.0).round().clamp(16.0, 235.0) as u8;
-                    u_sum += ycbcr[1];
-                    v_sum += ycbcr[2];
+    let convert_band = |by_start: usize, by_end: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let band_ch = by_end - by_start;
+        let mut by_y = vec![16u8; band_ch * 2 * enc_w];
+        let mut by_u = vec![128u8; band_ch * cw];
+        let mut by_v = vec![128u8; band_ch * cw];
+        for (local_by, by) in (by_start..by_end).enumerate() {
+            for bx in 0..cw {
+                let mut u_sum = 0.0;
+                let mut v_sum = 0.0;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let px = bx * 2 + dx;
+                        let py = by * 2 + dy;
+                        let sx = px.min(src_w - 1);
+                        let sy = py.min(src_h - 1);
+                        let idx = (sy * src_w + sx) * 3;
+                        let sample = [
+                            f64::from(rgb[idx].clamp(0.0, 1.0)),
+                            f64::from(rgb[idx + 1].clamp(0.0, 1.0)),
+                            f64::from(rgb[idx + 2].clamp(0.0, 1.0)),
+                        ];
+                        let ycbcr = cm.rgb_to_luma_chroma(sample);
+                        by_y[(local_by * 2 + dy) * enc_w + px] =
+                            (ycbcr[0] * 255.0).round().clamp(16.0, 235.0) as u8;
+                        u_sum += ycbcr[1];
+                        v_sum += ycbcr[2];
+                    }
                 }
+                by_u[local_by * cw + bx] = ((u_sum * 0.25) * 255.0).round().clamp(16.0, 240.0) as u8;
+                by_v[local_by * cw + bx] = ((v_sum * 0.25) * 255.0).round().clamp(16.0, 240.0) as u8;
             }
-            u[by * cw + bx] = ((u_sum * 0.25) * 255.0).round().clamp(16.0, 240.0) as u8;
-            v[by * cw + bx] = ((v_sum * 0.25) * 255.0).round().clamp(16.0, 240.0) as u8;
         }
+        (by_y, by_u, by_v)
+    };
+    let topo = hdr_active_topology();
+    let workers = topo.active_workers(ch);
+    if workers > 1 && enc_w * enc_h >= 4096 {
+        let rows_per_band = ch.div_ceil(workers);
+        let mut bands = Vec::new();
+        let mut b0 = 0usize;
+        while b0 < ch {
+            let b1 = (b0 + rows_per_band).min(ch);
+            bands.push((b0, b1));
+            b0 = b1;
+        }
+        let (parts, _) = crate::media_pipeline::compute::parallel_map(
+            &topo,
+            "hdr_media.rgb_to_yuv8_rows",
+            &bands,
+            |&(b0, b1)| convert_band(b0, b1),
+        );
+        let mut y = Vec::with_capacity(enc_w * enc_h);
+        let mut u = Vec::with_capacity(cw * ch);
+        let mut v = Vec::with_capacity(cw * ch);
+        for (py, pu, pv) in parts {
+            y.extend_from_slice(&py);
+            u.extend_from_slice(&pu);
+            v.extend_from_slice(&pv);
+        }
+        Ok((y, u, v))
+    } else {
+        Ok(convert_band(0, ch))
     }
-    Ok((y, u, v))
 }
 
 fn rgb_to_bt2020_yuv420p10_even(
@@ -3442,40 +3461,73 @@ fn rgb_to_bt2020_yuv420p10_even(
     let cm = ColorMatrix::for_space(ColourSpace::WideGamut, SignalRange::Studio)?;
     let cw = even_w / 2;
     let ch = even_h / 2;
-    let mut y = vec![64u16; even_w * even_h];
-    let mut u = vec![512u16; cw * ch];
-    let mut v = vec![512u16; cw * ch];
-    let sample_at = |x: usize, row: usize| -> [f64; 3] {
-        let sx = x.min(src_w - 1);
-        let sy = row.min(src_h - 1);
-        let idx = (sy * src_w + sx) * 3;
-        [
-            f64::from(rgb[idx].clamp(0.0, 1.0)),
-            f64::from(rgb[idx + 1].clamp(0.0, 1.0)),
-            f64::from(rgb[idx + 2].clamp(0.0, 1.0)),
-        ]
-    };
     // Exact ITU-R BT.2100 10-bit studio scale (`255 << 2 = 1020`, mapping 16/255..235/255 -> 64..940, 128/255 -> 512).
     const SCALE_10: f64 = 1020.0;
-    for by in 0..ch {
-        for bx in 0..cw {
-            let mut u_sum = 0.0;
-            let mut v_sum = 0.0;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let px = bx * 2 + dx;
-                    let py = by * 2 + dy;
-                    let ycbcr = cm.rgb_to_luma_chroma(sample_at(px, py));
-                    y[py * even_w + px] = (ycbcr[0] * SCALE_10).round().clamp(64.0, 940.0) as u16;
-                    u_sum += ycbcr[1];
-                    v_sum += ycbcr[2];
+    let convert_band = |by_start: usize, by_end: usize| -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+        let band_ch = by_end - by_start;
+        let mut by_y = vec![64u16; band_ch * 2 * even_w];
+        let mut by_u = vec![512u16; band_ch * cw];
+        let mut by_v = vec![512u16; band_ch * cw];
+        for (local_by, by) in (by_start..by_end).enumerate() {
+            for bx in 0..cw {
+                let mut u_sum = 0.0;
+                let mut v_sum = 0.0;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let px = bx * 2 + dx;
+                        let py = by * 2 + dy;
+                        let sx = px.min(src_w - 1);
+                        let sy = py.min(src_h - 1);
+                        let idx = (sy * src_w + sx) * 3;
+                        let sample = [
+                            f64::from(rgb[idx].clamp(0.0, 1.0)),
+                            f64::from(rgb[idx + 1].clamp(0.0, 1.0)),
+                            f64::from(rgb[idx + 2].clamp(0.0, 1.0)),
+                        ];
+                        let ycbcr = cm.rgb_to_luma_chroma(sample);
+                        by_y[(local_by * 2 + dy) * even_w + px] =
+                            (ycbcr[0] * SCALE_10).round().clamp(64.0, 940.0) as u16;
+                        u_sum += ycbcr[1];
+                        v_sum += ycbcr[2];
+                    }
                 }
+                by_u[local_by * cw + bx] =
+                    ((u_sum * 0.25) * SCALE_10).round().clamp(64.0, 960.0) as u16;
+                by_v[local_by * cw + bx] =
+                    ((v_sum * 0.25) * SCALE_10).round().clamp(64.0, 960.0) as u16;
             }
-            u[by * cw + bx] = ((u_sum * 0.25) * SCALE_10).round().clamp(64.0, 960.0) as u16;
-            v[by * cw + bx] = ((v_sum * 0.25) * SCALE_10).round().clamp(64.0, 960.0) as u16;
         }
+        (by_y, by_u, by_v)
+    };
+    let topo = hdr_active_topology();
+    let workers = topo.active_workers(ch);
+    if workers > 1 && even_w * even_h >= 4096 {
+        let rows_per_band = ch.div_ceil(workers);
+        let mut bands = Vec::new();
+        let mut b0 = 0usize;
+        while b0 < ch {
+            let b1 = (b0 + rows_per_band).min(ch);
+            bands.push((b0, b1));
+            b0 = b1;
+        }
+        let (parts, _) = crate::media_pipeline::compute::parallel_map(
+            &topo,
+            "hdr_media.rgb_to_yuv10_rows",
+            &bands,
+            |&(b0, b1)| convert_band(b0, b1),
+        );
+        let mut y = Vec::with_capacity(even_w * even_h);
+        let mut u = Vec::with_capacity(cw * ch);
+        let mut v = Vec::with_capacity(cw * ch);
+        for (py, pu, pv) in parts {
+            y.extend_from_slice(&py);
+            u.extend_from_slice(&pu);
+            v.extend_from_slice(&pv);
+        }
+        Ok((y, u, v))
+    } else {
+        Ok(convert_band(0, ch))
     }
-    Ok((y, u, v))
 }
 
 // ---------------------------------------------------------------------------
@@ -3744,7 +3796,7 @@ pub fn write_sdr_tone_mapped_output(
             // Truthful SDR sRGB / BT.709 VUI: primaries=1 (BT.709/sRGB), transfer=13 (IEC 61966-2-1 sRGB), matrix=1 (BT.709), studio range.
             enc.set_vui_colour_and_crop(out_w, out_h, 1, 13, 1, false);
             let avcc = enc.avcc_record();
-            let topo = crate::media_pipeline::active_topology(false);
+            let topo = hdr_active_topology();
 
             let mut packets: Vec<(Vec<u8>, bool, i64)> = Vec::with_capacity(sdr_frames.len());
             let batch_size = topo.active_workers(sdr_frames.len()).max(1);
@@ -3825,22 +3877,20 @@ pub fn write_sdr_tone_mapped_output(
     }
 }
 
-fn build_iso_bmff_mdcv_clli(hdr_peak: f64, max_cll: f64, max_fall: f64) -> (Vec<u8>, Vec<u8>) {
+fn build_iso_bmff_mdcv_clli(
+    mastering: MasteringDisplay,
+    max_cll: f64,
+    max_fall: f64,
+) -> (Vec<u8>, Vec<u8>) {
     // ISO/IEC 14496-12 §12.1.5.2 MasteringDisplayColourVolumeBox (GBR primary order in 0.00002 units + luminances in 0.0001 cd/m^2).
-    let p = ColourSpace::WideGamut.primaries();
-    let ch = |v: f64| -> [u8; 2] { ((v * 50_000.0).round().clamp(0.0, 65_535.0) as u16).to_be_bytes() };
-    let mut mdcv = Vec::with_capacity(24);
-    for pt in [p.green, p.blue, p.red, p.white] {
-        mdcv.extend_from_slice(&ch(pt.x));
-        mdcv.extend_from_slice(&ch(pt.y));
-    }
-    mdcv.extend_from_slice(&((hdr_peak * 10_000.0).round().clamp(1.0, u32::MAX as f64) as u32).to_be_bytes());
-    mdcv.extend_from_slice(&50u32.to_be_bytes()); // 0.005 cd/m^2
-
+    let mdcv = mastering.to_itu_h265_payload().to_vec();
     // ISO/IEC 14496-12 §12.1.5.3 ContentLightLevelBox (4 bytes: u16 max_cll, u16 max_fall in cd/m^2).
-    let mut clli = Vec::with_capacity(4);
-    clli.extend_from_slice(&(max_cll.round().clamp(1.0, 65_535.0) as u16).to_be_bytes());
-    clli.extend_from_slice(&(max_fall.round().clamp(1.0, 65_535.0) as u16).to_be_bytes());
+    let clli = ContentLightLevel {
+        max_content: max_cll.max(1.0),
+        max_frame_average: max_fall.max(1.0),
+    }
+    .to_itu_h265_payload()
+    .to_vec();
     (mdcv, clli)
 }
 
@@ -3855,6 +3905,7 @@ pub fn write_hdr_gainmap_output(
     hdr_peak: f64,
     max_cll: f64,
     max_fall: f64,
+    extra_prefix_sei_nals: &[Vec<u8>],
 ) -> R<(usize, usize, u8)> {
     if format.is_single_image() && hdr_frames.len() > 1 {
         return Err(format!(
@@ -3863,6 +3914,16 @@ pub fn write_hdr_gainmap_output(
             format.label()
         ));
     }
+
+    // Preserve incoming mastering primaries & black floor when present while
+    // updating peak luminance to the authored HDR target display peak.
+    let mastering = match src.incoming_hdr_meta.mastering {
+        Some(mut incoming) => {
+            incoming.max_luminance = hdr_peak;
+            incoming
+        }
+        None => MasteringDisplay::for_space(ColourSpace::WideGamut, hdr_peak, 0.005),
+    };
 
     match format {
         HdrOutputFormat::RawGainMap => {
@@ -3875,7 +3936,7 @@ pub fn write_hdr_gainmap_output(
                 src.height,
                 &hdr_frames[0],
                 transfer_code,
-                hdr_peak,
+                mastering,
                 max_cll,
                 max_fall,
             )?;
@@ -3891,13 +3952,13 @@ pub fn write_hdr_gainmap_output(
             let out_w = (src.width + 1) & !1;
             let out_h = (src.height + 1) & !1;
             let hdr_meta = HdrMetadata {
-                mastering: MasteringDisplay::for_space(ColourSpace::WideGamut, hdr_peak, 0.005),
+                mastering,
                 light: ContentLightLevel {
                     max_content: max_cll.max(1.0),
                     max_frame_average: max_fall.max(1.0),
                 },
             };
-            let enc = HevcMain10Encoder::new(
+            let mut enc = HevcMain10Encoder::new(
                 out_w,
                 out_h,
                 (src.fps_num.max(1), src.fps_den.max(1)),
@@ -3906,7 +3967,16 @@ pub fn write_hdr_gainmap_output(
                 9,
                 hdr_meta,
             );
-            let topo = crate::media_pipeline::active_topology(false);
+            let preserved_st2094 = src.incoming_hdr_meta.st2094_40_prefix_sei_nals();
+            if !preserved_st2094.is_empty() {
+                enc.set_extra_prefix_sei_nals(preserved_st2094);
+            } else if !extra_prefix_sei_nals.is_empty() {
+                enc.set_extra_prefix_sei_nals(extra_prefix_sei_nals.to_vec());
+            }
+            if !src.incoming_hdr_meta.dovi_rpu_nals.is_empty() {
+                enc.set_dovi_rpu_nals(src.incoming_hdr_meta.dovi_rpu_nals.clone());
+            }
+            let topo = hdr_active_topology();
             let fps_num = u128::from(src.fps_num.max(1));
             let fps_den = u128::from(src.fps_den.max(1));
             let indexed_frames: Vec<(usize, &[f32])> = hdr_frames
@@ -3921,7 +3991,7 @@ pub fn write_hdr_gainmap_output(
                 |&(idx, rgb)| -> R<(Vec<u8>, bool, i64)> {
                     let (y, u, v) =
                         rgb_to_bt2020_yuv420p10_even(rgb, src.width, src.height, out_w, out_h)?;
-                    let sample = enc.encode_idr_hvcc(&y, &u, &v, idx == 0);
+                    let sample = enc.encode_idr_hvcc(&y, &u, &v, idx, idx == 0);
                     let pts_ms = ((u128::from(idx as u64) * 1000 * fps_den) / fps_num) as i64;
                     Ok((sample, true, pts_ms))
                 },
@@ -3950,7 +4020,7 @@ pub fn write_hdr_gainmap_output(
                 let fps_int = ((u64::from(src.fps_num) + u64::from(src.fps_den) / 2)
                     / u64::from(src.fps_den.max(1)))
                 .clamp(1, 240) as u32;
-                let (mdcv, clli) = build_iso_bmff_mdcv_clli(hdr_peak, max_cll, max_fall);
+                let (mdcv, clli) = build_iso_bmff_mdcv_clli(mastering, max_cll, max_fall);
                 let mut writer = Mp4Writer::create(
                     staged.temp_path(),
                     out_w as u32,
@@ -3964,6 +4034,9 @@ pub fn write_hdr_gainmap_output(
                 writer.set_hevc_config(enc.hvcc);
                 writer.set_nclx_colour(9, u16::from(transfer_code), 9, false);
                 writer.set_hdr_boxes(mdcv, clli);
+                if let Some((box_type, ref payload)) = src.incoming_hdr_meta.dovi_config {
+                    writer.set_dovi_config(box_type, payload.clone());
+                }
                 let mut audio_ids = Vec::with_capacity(src.audio_tracks.len());
                 for at in &src.audio_tracks {
                     audio_ids.push(writer.add_audio(at.spec.clone()));
@@ -4027,6 +4100,7 @@ mod tests {
             transfer,
             matrix: if transfer == 16 { 9 } else { 1 },
             full_range: false,
+            incoming_hdr_meta: IncomingHdrMetadata::default(),
             frames: frame_bufs,
             audio_tracks: Vec::new(),
             _budget_lease: HdrBudgetLease::acquire(65_536).expect("budget lease"),
@@ -4064,7 +4138,7 @@ mod tests {
         assert_eq!(sdr_back.transfer, 13);
         assert_eq!(sdr_back.matrix, 1);
 
-        // 2. HDR10 10-bit HEVC gainmap 2-frame MKV write -> verify_clean_metadata -> decode_hdr_source
+        // 2. HDR10 10-bit compressed HEVC gainmap 2-frame MKV write -> verify_clean_metadata -> decode_hdr_source
         let hdr_src = synthetic_source(32, 32, 2, 16, 10);
         let hdr_mkv = dir.join("gainmap_hdr10.mkv");
         let (fmt, staged) = validate_and_stage_output(
@@ -4085,6 +4159,7 @@ mod tests {
             1000.0,
             850.0,
             320.0,
+            &[],
         )
         .unwrap();
         assert_eq!((hw, hh, bd), (32, 32, 10));
@@ -4098,12 +4173,23 @@ mod tests {
         assert_eq!(hdr_back.primaries, 9);
         assert_eq!(hdr_back.transfer, 16);
         assert_eq!(hdr_back.matrix, 9);
+        let md = hdr_back
+            .incoming_hdr_meta
+            .mastering
+            .expect("MKV mastering display must round-trip");
+        assert!((md.max_luminance - 1000.0).abs() < 1e-3);
+        let cll = hdr_back
+            .incoming_hdr_meta
+            .content_light
+            .expect("MKV MaxCLL/MaxFALL must round-trip");
+        assert_eq!(cll.max_content, 850.0);
+        assert_eq!(cll.max_frame_average, 320.0);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn hdr_media_hevc_encoder_emits_strict_itu_h265_prefix_sei_nal() {
+    fn hdr_media_hevc_encoder_emits_compressed_bitstream_and_strict_itu_h265_prefix_sei_nal() {
         let meta = HdrMetadata {
             mastering: MasteringDisplay::for_space(ColourSpace::WideGamut, 1000.0, 0.005),
             light: ContentLightLevel {
@@ -4111,11 +4197,17 @@ mod tests {
                 max_frame_average: 234.0,
             },
         };
-        let enc = HevcMain10Encoder::new(32, 32, (24, 1), 9, 16, 9, meta);
-        let y = vec![512u16; 32 * 32];
-        let u = vec![512u16; 16 * 16];
-        let v = vec![512u16; 16 * 16];
-        let sample = enc.encode_idr_hvcc(&y, &u, &v, true);
+        let enc = HevcMain10Encoder::new(64, 64, (24, 1), 9, 16, 9, meta);
+        let y = vec![512u16; 64 * 64];
+        let u = vec![512u16; 32 * 32];
+        let v = vec![512u16; 32 * 32];
+        let sample = enc.encode_idr_hvcc(&y, &u, &v, 0, true);
+        let raw_pcm_bytes = (64 / 16) * (64 / 16) * 480;
+        assert!(
+            sample.len() < raw_pcm_bytes / 4,
+            "compressed HEVC Main 10 sample ({} B) must be far smaller than uncompressed PCM ({raw_pcm_bytes} B)",
+            sample.len()
+        );
 
         let nal_len = u32::from_be_bytes([sample[0], sample[1], sample[2], sample[3]]) as usize;
         let sei_nal = &sample[4..4 + nal_len];
@@ -4132,8 +4224,106 @@ mod tests {
         assert_eq!(parsed.light.max_content, 777.0);
         assert_eq!(parsed.light.max_frame_average, 234.0);
 
-        let (mdcv_box, clli_box) = build_iso_bmff_mdcv_clli(1000.0, 777.0, 234.0);
+        let (mdcv_box, clli_box) = build_iso_bmff_mdcv_clli(meta.mastering, 777.0, 234.0);
         assert_eq!(meta.mastering.to_itu_h265_payload().as_slice(), mdcv_box.as_slice());
         assert_eq!(meta.light.to_itu_h265_payload().as_slice(), clli_box.as_slice());
+    }
+
+    #[test]
+    fn hdr_media_untagged_16bit_png_defaults_to_sdr_srgb_and_preserves_mdcv_clli() {
+        // Build an untagged 16-bit RGB PNG (IHDR + IDAT + IEND only).
+        let width = 4usize;
+        let height = 4usize;
+        let raster = vec![0x80u8; width * height * 6];
+        let filtered = sub_filter_scanlines(&raster, width * 6, 6, height);
+        let idat = deflate_zlib_fixed_lz77(&filtered);
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&(width as u32).to_be_bytes());
+        ihdr[4..8].copy_from_slice(&(height as u32).to_be_bytes());
+        ihdr[8] = 16;
+        ihdr[9] = 2;
+        push_png_chunk(&mut png, b"IHDR", &ihdr);
+        push_png_chunk(&mut png, b"IDAT", &idat);
+        push_png_chunk(&mut png, b"IEND", &[]);
+        let decoded = decode_png_source(&png).expect("untagged 16-bit PNG must decode");
+        assert_eq!(decoded.primaries, 1, "untagged 16-bit PNG must default to sRGB/BT.709 primaries");
+        assert_eq!(decoded.transfer, 13, "untagged 16-bit PNG must default to sRGB transfer");
+        assert!(!decoded.incoming_hdr_meta.is_present());
+
+        // Tagged HDR16 PNG preserves mDCV & cLLI.
+        let rgb = vec![0.5f32; width * height * 3];
+        let custom_md = MasteringDisplay::for_space(ColourSpace::WideGamut, 4000.0, 0.001);
+        let hdr_png = encode_hdr16_png_bytes(width, height, &rgb, 16, custom_md, 1500.0, 420.0)
+            .expect("encode HDR16 PNG");
+        let hdr_dec = decode_png_source(&hdr_png).expect("decode HDR16 PNG");
+        assert_eq!(hdr_dec.primaries, 9);
+        assert_eq!(hdr_dec.transfer, 16);
+        let md = hdr_dec.incoming_hdr_meta.mastering.expect("PNG mDCV parsed");
+        assert!((md.max_luminance - 4000.0).abs() < 1e-3);
+        let cl = hdr_dec.incoming_hdr_meta.content_light.expect("PNG cLLI parsed");
+        assert!((cl.max_content - 1500.0).abs() < 1e-3);
+        assert!((cl.max_frame_average - 420.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hdr_media_mkv_unknown_size_cluster_stops_at_cues_and_tags() {
+        let dir = test_scratch_dir("mkv-unknown-cluster");
+        let dummy_src = dir.join("src.ppm");
+        fs::write(&dummy_src, b"P6\n2 2\n255\n000000000000").unwrap();
+        let hdr_src = synthetic_source(16, 16, 1, 16, 10);
+        let mkv_path = dir.join("base.mkv");
+        let (fmt, staged) = validate_and_stage_output(
+            dummy_src.to_str().unwrap(),
+            &dummy_src,
+            mkv_path.to_str().unwrap(),
+            HdrOutputRole::GainMap,
+        )
+        .unwrap();
+        write_hdr_gainmap_output(
+            fmt,
+            staged,
+            &hdr_src,
+            &hdr_src.frames,
+            &[0u8; 4],
+            16,
+            1000.0,
+            600.0,
+            200.0,
+            &[],
+        )
+        .unwrap();
+        let mut bytes = fs::read(&mkv_path).unwrap();
+        // Rewrite Segment size and Cluster size to EBML unknown-size sentinel (0xFF)
+        // and append trailing Cues (0x1C53BB6B) + Tags (0x1254C367) elements.
+        let seg_pos = bytes.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).unwrap();
+        let (_, seg_sz_len) = read_ebml_size(&bytes, seg_pos + 4).unwrap();
+        for b in &mut bytes[seg_pos + 4..seg_pos + 4 + seg_sz_len] {
+            *b = 0xFF;
+        }
+        bytes[seg_pos + 4] = 0xFF >> (seg_sz_len - 1);
+        let cl_pos = bytes.windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]).unwrap();
+        let (_, cl_sz_len) = read_ebml_size(&bytes, cl_pos + 4).unwrap();
+        for b in &mut bytes[cl_pos + 4..cl_pos + 4 + cl_sz_len] {
+            *b = 0xFF;
+        }
+        bytes[cl_pos + 4] = 0xFF >> (cl_sz_len - 1);
+        bytes.extend_from_slice(&ebml_elem(0x1C53_BB6B, &[0xBB, 0x82, 0xB3, 0x81, 0x00]));
+        bytes.extend_from_slice(&ebml_elem(0x1254_C367, &[0x73, 0x73, 0x80]));
+        let decoded = decode_mkv_source(&bytes).expect("unknown-size cluster followed by Cues/Tags must decode");
+        assert_eq!(decoded.frames.len(), 1);
+        assert_eq!(decoded.bit_depth, 10);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hdr_media_concurrent_budget_leases_do_not_collide() {
+        let a = HdrBudgetLease::acquire(16_384).expect("lease a");
+        let b = HdrBudgetLease::acquire(16_384).expect("lease b");
+        assert_ne!(a.key, b.key);
+        drop(a);
+        assert!(b.active);
+        drop(b);
     }
 }

@@ -5281,7 +5281,11 @@ impl Desktop {
                     "source_peak_nits": {"type": "number", "exclusiveMinimum": 0},
                     "target_peak_nits": {"type": "number", "exclusiveMinimum": 0},
                     "gamut": {"type": "string", "enum": ["standard", "wide"]},
-                    "transfer": {"type": "string", "enum": ["auto", "pq", "hlg", "sdr"]}
+                    "transfer": {"type": "string", "enum": ["auto", "pq", "hlg", "sdr"]},
+                    "operator": {"type": "string", "enum": ["bt2390", "reinhard", "hable"]},
+                    "intensity": {"type": "number", "minimum": 0, "maximum": 1},
+                    "white_point": {"type": "number", "exclusiveMinimum": 0},
+                    "gamut_fit": {"type": "boolean"}
                 });
             } else if name == "hdr_gainmap" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -5291,7 +5295,10 @@ impl Desktop {
                     "output": {"type": "string", "minLength": 1},
                     "source_peak_nits": {"type": "number", "exclusiveMinimum": 0},
                     "target_peak_nits": {"type": "number", "exclusiveMinimum": 0},
-                    "intensity": {"type": "number", "minimum": 0, "maximum": 1}
+                    "intensity": {"type": "number", "minimum": 0, "maximum": 1},
+                    "transfer": {"type": "string", "enum": ["pq", "hlg"]},
+                    "curve": {"type": "string", "enum": ["highlight", "scene"]},
+                    "gamut": {"type": "string", "enum": ["wide", "standard"]}
                 });
             } else if name == "hdr_dynamic_meta" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);

@@ -217,6 +217,7 @@ pub struct Mp4Writer {
     color_nclx: Option<(u16, u16, u16, bool)>,
     avcc_record: Vec<u8>,
     hdr_boxes: Option<(Vec<u8>, Vec<u8>)>,
+    dovi_box: Option<([u8; 4], Vec<u8>)>,
     video: VideoState,
     audio: Vec<AudioState>,
     subtitles: Vec<SubtitleState>,
@@ -342,6 +343,7 @@ impl Mp4Writer {
             color_nclx: None,
             avcc_record: Vec::new(),
             hdr_boxes: None,
+            dovi_box: None,
             video: VideoState {
                 delay_ms: 0,
                 sizes: Vec::new(),
@@ -413,6 +415,11 @@ impl Mp4Writer {
     /// Attach ISO/IEC 14496-12 `mdcv` and `clli` boxes to the video sample entry.
     pub fn set_hdr_boxes(&mut self, mdcv_payload: Vec<u8>, clli_payload: Vec<u8>) {
         self.hdr_boxes = Some((mdcv_payload, clli_payload));
+    }
+
+    /// Attach a Dolby Vision configuration box (`dvcC` or `dvvC`) to the video sample entry.
+    pub fn set_dovi_config(&mut self, fourcc: [u8; 4], payload: Vec<u8>) {
+        self.dovi_box = Some((fourcc, payload));
     }
 
     /// Emit QuickTime `qt  ` `ftyp` branding when writing a `.mov` container.
@@ -1112,6 +1119,9 @@ impl Mp4Writer {
         if let Some((mdcv_payload, clli_payload)) = &self.hdr_boxes {
             entry_body.extend_from_slice(&box_wrap(b"mdcv", mdcv_payload));
             entry_body.extend_from_slice(&box_wrap(b"clli", clli_payload));
+        }
+        if let Some((fourcc, dovi_payload)) = &self.dovi_box {
+            entry_body.extend_from_slice(&box_wrap(fourcc, dovi_payload));
         }
         let sample_entry = box_wrap(&self.video_fourcc, &entry_body);
 
@@ -1901,6 +1911,9 @@ pub struct Mp4Track {
     pub channels: u16,
     pub avcc_record: Vec<u8>,
     pub nclx_colour: Option<(u16, u16, u16, bool)>,
+    pub mdcv: Option<Vec<u8>>,
+    pub clli: Option<Vec<u8>>,
+    pub dovi_config: Option<([u8; 4], Vec<u8>)>,
     pub field_order: Option<(u8, u8)>,
     pub audio_specific_config: [u8; 2],
     pub audio_specific_config_raw: Vec<u8>,
@@ -2775,6 +2788,9 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         height,
         avcc_record,
         nclx_colour,
+        mdcv,
+        clli,
+        dovi_config,
         field_order,
         audio_specific_config,
         audio_specific_config_raw,
@@ -2951,6 +2967,9 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         channels,
         avcc_record,
         nclx_colour,
+        mdcv,
+        clli,
+        dovi_config,
         field_order,
         audio_specific_config,
         audio_specific_config_raw,
@@ -3009,6 +3028,9 @@ type StsdInfo = (
     u32,
     Vec<u8>,
     Option<(u16, u16, u16, bool)>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<([u8; 4], Vec<u8>)>,
     Option<(u8, u8)>,
     [u8; 2],
     Vec<u8>,
@@ -3030,6 +3052,9 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut height = 0u32;
     let mut avcc_record = Vec::new();
     let mut nclx_colour = None;
+    let mut mdcv = None;
+    let mut clli = None;
+    let mut dovi_config = None;
     let mut field_order = None;
     let mut audio_specific_config = [0u8; 2];
     let mut audio_specific_config_raw = Vec::new();
@@ -3060,6 +3085,25 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
                 let m = u16::from_be_bytes([colr[8], colr[9]]);
                 let fr = colr.get(10).is_some_and(|&b| (b & 0x80) != 0);
                 nclx_colour = Some((p, t, m, fr));
+            }
+        }
+        if let Some(m) = find_child_box(body, 78, b"mdcv") {
+            if m.len() >= 24 {
+                mdcv = Some(m[..24].to_vec());
+            }
+        }
+        if let Some(c) = find_child_box(body, 78, b"clli") {
+            if c.len() >= 4 {
+                clli = Some(c[..4].to_vec());
+            }
+        }
+        if let Some(dv) = find_child_box(body, 78, b"dvcC") {
+            if !dv.is_empty() {
+                dovi_config = Some((*b"dvcC", dv.to_vec()));
+            }
+        } else if let Some(dv) = find_child_box(body, 78, b"dvvC") {
+            if !dv.is_empty() {
+                dovi_config = Some((*b"dvvC", dv.to_vec()));
             }
         }
     } else if matches!(
@@ -3174,6 +3218,9 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         height,
         avcc_record,
         nclx_colour,
+        mdcv,
+        clli,
+        dovi_config,
         field_order,
         audio_specific_config,
         audio_specific_config_raw,
