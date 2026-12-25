@@ -1471,8 +1471,16 @@ struct AudioMixDspState {
     /// The compressor's current gain reduction in decibels (0 transparent).
     comp_gain_db: f64,
     /// The limiter's delay line: the stereo frames queued for output, holding
-    /// exactly the configured lookahead of the signal.
-    limiter_delay: std::collections::VecDeque<f64>,
+    /// exactly the configured lookahead of the signal. Each frame carries the
+    /// sequence number it entered the line with.
+    limiter_delay: std::collections::VecDeque<(f64, u64)>,
+    /// The limiter's sliding window maximum over the delay line: a decreasing
+    /// list of (peak, sequence) candidates whose front is the loudest queued
+    /// frame, so reading the window's peak costs amortized constant time per
+    /// frame instead of a scan of the whole window.
+    limiter_peaks: std::collections::VecDeque<(f64, u64)>,
+    /// The sequence number the next frame entering the delay line takes.
+    limiter_seq: u64,
     /// The limiter's current gain reduction in decibels (0 transparent).
     limiter_gain_db: f64,
     hp_prev_in: [f64; 2],
@@ -1932,8 +1940,10 @@ fn one_pole_coefficient(time_ms: f64) -> f64 {
 
 /// The linear output ceiling for a ceiling given in decibels below full scale.
 /// Full scale is 32768, so -1.0 dB is the -1 dBFS brickwall the product ships.
+/// The value is used exactly as the registry holds it: the sound level rule
+/// accepts -70..0 dB and the engine never moves a value inside that band.
 fn limiter_ceiling(ceiling_db: f64) -> f64 {
-    32768.0 * 10.0f64.powf(ceiling_db.clamp(-60.0, 0.0) / 20.0)
+    32768.0 * 10.0f64.powf(ceiling_db / 20.0)
 }
 
 /// Apply the product's lookahead peak limiter to one mixed block. The
@@ -1978,26 +1988,60 @@ fn limit_samples_with_lookahead(
     // Keep the delay line at exactly `lookahead_frames` stereo frames, pre-filled
     // with silence, so every output frame has its full lookahead window queued.
     // The line tracks the configured lookahead in both directions: lowering
-    // `audio.lookahead_ms` mid-recording shortens the delay it introduces.
-    while dsp_state.limiter_delay.len() > lookahead_frames * 2 {
-        dsp_state.limiter_delay.pop_front();
+    // `audio.lookahead_ms` mid-recording shortens the delay it introduces. The
+    // peak window follows the line: the candidates for the frames it drops go
+    // with them, and the pre-filled silence it takes joins the window.
+    let window = lookahead_frames * 2;
+    while dsp_state.limiter_delay.len() > window {
+        let (_, seq) = dsp_state.limiter_delay.pop_front().unwrap_or((0.0, 0));
+        drop_peak_candidates_from(dsp_state, seq);
     }
-    while dsp_state.limiter_delay.len() < lookahead_frames * 2 {
-        dsp_state.limiter_delay.push_back(0.0);
+    while dsp_state.limiter_delay.len() < window {
+        let seq = dsp_state.limiter_seq;
+        dsp_state.limiter_seq += 1;
+        dsp_state.limiter_delay.push_back((0.0, seq));
+        push_peak_candidate(dsp_state, 0.0, seq);
     }
     for pair in samples.chunks_exact_mut(2) {
-        dsp_state.limiter_delay.push_back(pair[0]);
-        dsp_state.limiter_delay.push_back(pair[1]);
-        let y0 = dsp_state.limiter_delay.pop_front().unwrap_or(0.0);
-        let y1 = dsp_state.limiter_delay.pop_front().unwrap_or(0.0);
-        // The lookahead window is the frames queued behind the one being output.
-        let mut peak = y0.abs().max(y1.abs());
-        for &queued in dsp_state.limiter_delay.iter().take(lookahead_frames * 2) {
-            peak = peak.max(queued.abs());
-        }
+        let seq0 = dsp_state.limiter_seq;
+        dsp_state.limiter_seq += 1;
+        dsp_state.limiter_delay.push_back((pair[0], seq0));
+        push_peak_candidate(dsp_state, pair[0].abs(), seq0);
+        let seq1 = dsp_state.limiter_seq;
+        dsp_state.limiter_seq += 1;
+        dsp_state.limiter_delay.push_back((pair[1], seq1));
+        push_peak_candidate(dsp_state, pair[1].abs(), seq1);
+        let (y0, _) = dsp_state.limiter_delay.pop_front().unwrap_or((0.0, seq0));
+        let (y1, seq_left) = dsp_state.limiter_delay.pop_front().unwrap_or((0.0, seq1));
+        // The frames just output leave the window; the front of the peak list
+        // is then the loudest frame still queued behind them.
+        drop_peak_candidates_from(dsp_state, seq_left);
+        let queued_peak = dsp_state.limiter_peaks.front().map_or(0.0, |&(peak, _)| peak);
+        let peak = y0.abs().max(y1.abs()).max(queued_peak);
         let gain = move_gain(dsp_state, peak);
         pair[0] = y0 * gain;
         pair[1] = y1 * gain;
+    }
+}
+
+/// Record one frame's peak in the limiter's sliding window maximum. A
+/// candidate the new peak dominates can never be the window's loudest frame
+/// while the new frame is queued, so it leaves the list; the front of the
+/// list is always the loudest frame the delay line currently holds.
+fn push_peak_candidate(state: &mut AudioMixDspState, peak: f64, seq: u64) {
+    while matches!(state.limiter_peaks.back(), Some(&(dominated, _)) if dominated <= peak) {
+        state.limiter_peaks.pop_back();
+    }
+    state.limiter_peaks.push_back((peak, seq));
+}
+
+/// Remove the peak candidates for the frames that have left the delay line.
+/// Sequence numbers are handed out in the order frames enter the line, so
+/// every candidate at or behind the last frame that left is no longer in the
+/// window.
+fn drop_peak_candidates_from(state: &mut AudioMixDspState, last_left: u64) {
+    while matches!(state.limiter_peaks.front(), Some(&(_, seq)) if seq <= last_left) {
+        state.limiter_peaks.pop_front();
     }
 }
 
@@ -4394,6 +4438,110 @@ mod tests {
         let long = mixed_peak_with_dsp(-1.0, 100.0);
         assert!(short > 5000, "a short lookahead must pass the tone, got {short}");
         assert_eq!(long, 0, "a lookahead longer than the block must delay it out");
+    }
+
+    /// The limiter as it first shipped: one output frame at a time, with the
+    /// whole lookahead window rescanned for every frame. The sliding window
+    /// maximum in production must agree with it sample for sample.
+    #[derive(Default)]
+    struct WholeWindowScanLimiter {
+        delay: std::collections::VecDeque<f64>,
+        gain_db: f64,
+    }
+
+    impl WholeWindowScanLimiter {
+        fn run(&mut self, samples: &mut [f64], dsp: &AudioMixDspConfig) {
+            let ceiling_lin = limiter_ceiling(dsp.ceiling_db);
+            let lookahead_frames = (dsp.lookahead_ms.max(0.0) * 48.0).round() as usize;
+            let attack = one_pole_coefficient(dsp.attack_ms);
+            let release = one_pole_coefficient(dsp.release_ms);
+            let move_gain = |gain_db: &mut f64, peak: f64| -> f64 {
+                let target_db = if peak > ceiling_lin {
+                    20.0 * (ceiling_lin / peak).log10()
+                } else {
+                    0.0
+                };
+                let coefficient = if target_db < *gain_db { attack } else { release };
+                *gain_db += (target_db - *gain_db) * coefficient;
+                10.0f64.powf(*gain_db / 20.0)
+            };
+            if lookahead_frames == 0 {
+                for pair in samples.chunks_exact_mut(2) {
+                    let peak = pair[0].abs().max(pair[1].abs());
+                    let gain = move_gain(&mut self.gain_db, peak);
+                    pair[0] *= gain;
+                    pair[1] *= gain;
+                }
+                return;
+            }
+            while self.delay.len() > lookahead_frames * 2 {
+                self.delay.pop_front();
+            }
+            while self.delay.len() < lookahead_frames * 2 {
+                self.delay.push_back(0.0);
+            }
+            for pair in samples.chunks_exact_mut(2) {
+                self.delay.push_back(pair[0]);
+                self.delay.push_back(pair[1]);
+                let y0 = self.delay.pop_front().unwrap_or(0.0);
+                let y1 = self.delay.pop_front().unwrap_or(0.0);
+                let mut peak = y0.abs().max(y1.abs());
+                for &queued in self.delay.iter().take(lookahead_frames * 2) {
+                    peak = peak.max(queued.abs());
+                }
+                let gain = move_gain(&mut self.gain_db, peak);
+                pair[0] = y0 * gain;
+                pair[1] = y1 * gain;
+            }
+        }
+    }
+
+    #[test]
+    fn the_lookahead_limiter_matches_a_whole_window_scan() {
+        // The sliding window maximum must produce exactly the peaks the whole
+        // window scan produced, at every lookahead the rule accepts, and
+        // across a mid-run change that shrinks and grows the delay line. The
+        // candidate list must stay far below the window size: the per-frame
+        // peak read is amortized constant time, not a scan.
+        let signal: Vec<f64> = (0..3072usize)
+            .map(|i| {
+                let t = i as f64;
+                (t * 0.017).sin() * 18_000.0 + (t * 0.31).sin() * 9_000.0
+            })
+            .collect();
+        let mut fast_state = AudioMixDspState::default();
+        let mut scan_state = WholeWindowScanLimiter::default();
+        for &lookahead_ms in &[1.0_f64, 5.0, 40.0, 100.0, 250.0, 2.0] {
+            let mut dsp = AudioMixDspConfig::from_registry(None);
+            dsp.lookahead_ms = lookahead_ms;
+            let mut fast_samples = signal.clone();
+            let mut scan_samples = signal.clone();
+            limit_samples_with_lookahead(&mut fast_samples, &mut fast_state, &dsp);
+            scan_state.run(&mut scan_samples, &dsp);
+            assert_eq!(
+                fast_samples, scan_samples,
+                "the sliding window peak must match the whole window scan at {lookahead_ms} ms lookahead"
+            );
+            assert!(
+                fast_state.limiter_peaks.len() < 512,
+                "the peak candidate list must stay small, held {} entries at {lookahead_ms} ms lookahead",
+                fast_state.limiter_peaks.len()
+            );
+        }
+    }
+
+    #[test]
+    fn the_ceiling_setting_below_minus_sixty_is_honoured_at_its_own_level() {
+        // The sound level rule accepts down to -70 dB, so the engine must
+        // limit at exactly the configured ceiling: -65 dB is 18 at full scale
+        // 32768, while a silent floor at -60 dB would have let 33 through.
+        let peak = mixed_peak_with_dsp(-65.0, 5.0);
+        let ceiling_at_minus_65_db = 32768.0 * 10f64.powf(-65.0 / 20.0);
+        assert!(
+            peak <= ceiling_at_minus_65_db.ceil() as i16,
+            "the -65 dB ceiling must limit the output at its own level, got {peak}"
+        );
+        assert!(peak > 5, "the limited tone must still be audible, got {peak}");
     }
 
     #[test]

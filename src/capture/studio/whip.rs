@@ -3295,19 +3295,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(configured_whip_audio_bitrate_kbps(), 96);
-        // The budget stays inside the range the Opus encoder accepts.
+        // The budget stays inside the range the Opus encoder accepts: the
+        // registered value is clamped down at the encoder's ceiling and up
+        // at its floor.
         std::fs::write(
             dir.path.join("studio.json"),
-            r#"{"overrides":{"audio.bitrate_kbps":9999}}"#,
+            r#"{"overrides":{"audio.bitrate_kbps":500}}"#,
         )
         .unwrap();
         assert_eq!(configured_whip_audio_bitrate_kbps(), 256);
         std::fs::write(
             dir.path.join("studio.json"),
-            r#"{"overrides":{"audio.bitrate_kbps":1}}"#,
+            r#"{"overrides":{"audio.bitrate_kbps":20}}"#,
         )
         .unwrap();
         assert_eq!(configured_whip_audio_bitrate_kbps(), 32);
+        // A value outside the registered bitrate rule refuses the saved
+        // document, and the sink falls back to its own default.
+        std::fs::write(
+            dir.path.join("studio.json"),
+            r#"{"overrides":{"audio.bitrate_kbps":9999}}"#,
+        )
+        .unwrap();
+        assert_eq!(configured_whip_audio_bitrate_kbps(), 128);
     }
 
     #[test]
