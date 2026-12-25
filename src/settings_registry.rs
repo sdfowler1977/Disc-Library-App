@@ -539,6 +539,8 @@ pub enum Rule {
     Fraction,
     /// A sound level between the EBU R128 absolute silence gate (-70 dB) and full scale (0 dB).
     SoundLevel,
+    /// A silence-detection threshold in decibels relative to full scale (-120..=0 dBFS).
+    SilenceThresholdDb,
     /// A compressed audio stream bitrate across supported lossy codecs (16..=2304 kbps).
     AudioBitrate,
     /// A peak-limiter attack window in milliseconds ((0.0, 1000.0]).
@@ -670,6 +672,18 @@ impl Rule {
                 }
                 SettingValue::Float(v) if *v < -70.0 => {
                     Err("the level must not be below -70.0 dB".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::SilenceThresholdDb => match value {
+                SettingValue::Float(v) if !v.is_finite() => {
+                    Err("the level must be a finite number".to_owned())
+                }
+                SettingValue::Float(v) if *v > 0.0 => {
+                    Err("the level must not be above full scale".to_owned())
+                }
+                SettingValue::Float(v) if *v < -120.0 => {
+                    Err("the level must not be below -120.0 dB".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -2575,6 +2589,14 @@ impl SettingsRegistry {
             key: descriptor.key.to_owned(),
             reason,
         })?;
+        if let Some(field) = descriptor.key.strip_prefix("audio_track_splitter.") {
+            crate::audio_track_splitter::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -2881,6 +2903,16 @@ impl SettingsRegistry {
                     reason: format!("the built-in default breaks the rule: {reason}"),
                 });
             }
+            if let Some(field) = d.key.strip_prefix("audio_track_splitter.") {
+                if let Err(reason) =
+                    crate::audio_track_splitter::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -2923,6 +2955,17 @@ impl SettingsRegistry {
                                 key: key.clone(),
                                 reason: format!("the {label} layer breaks the rule: {reason}"),
                             });
+                        }
+                        if let Some(field) = d.key.strip_prefix("audio_track_splitter.") {
+                            if let Err(reason) = crate::audio_track_splitter::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
                         }
                     }
                 }
@@ -3641,6 +3684,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "audio_track_splitter",
+        "Audio track splitter (analyze, split, tag, status; input, output_dir, output, output_format, silence_threshold_db, min_silence_seconds, detect_fades, padding_ms, name_template, write_tags, track_sheet, manual_splits, tags)",
+        r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
+    ),
+    (
         "crash_safe_recover",
         "Crash-safe MP4 recovery (finish the interrupted hybrid recordings at a path, then report what each holds)",
         r#"{}"#,
@@ -3957,6 +4005,78 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // The audio track splitter: the listening room the cut detector works
+    // in, and the container, name and tag policy the split files carry.
+    entries.push(descriptor(
+        "audio_track_splitter.silence_threshold_db",
+        "Split silence threshold",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-54.0),
+        Rule::SilenceThresholdDb,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_track_splitter.min_silence_seconds",
+        "Split minimum silence duration",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(0.3),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_track_splitter.detect_fades",
+        "Split on fade floors",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_track_splitter.padding_ms",
+        "Split cut padding in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_track_splitter.output_format",
+        "Split output container",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(crate::audio_track_splitter::OUTPUT_FORMAT_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_track_splitter.name_template",
+        "Split file name template",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("{index:02} - {title}".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_track_splitter.write_tags",
+        "Split files carry playback tags",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
     // The restoration and upscale presets: the catalog entry the operations
     // pick when a request names none, the picture height they drive when a
     // request names none, and whether a registered peer may add refinement
