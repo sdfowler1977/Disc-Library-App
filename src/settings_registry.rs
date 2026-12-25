@@ -3971,6 +3971,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["auto", "mp4", "mkv"],
         ),
         (
+            "disc.duplicate_policy",
+            "Existing movie duplicate handling (Ask, Auto side-by-side on upgrade/mismatch, Auto-replace inferior, Always side-by-side)",
+            "ask",
+            &["ask", "auto_side_by_side", "auto_replace", "always_side_by_side"],
+        ),
+        (
             "vhs.tbc_line_lock",
             "Time base corrector line lock",
             "standard",

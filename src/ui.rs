@@ -722,10 +722,18 @@ impl App {
                         .seen
                         .insert((d.root.display().to_string() + &d.key).to_owned())
                 {
-                    if !crate::queue::sound_pending(&d) && self.jobs.iter().any(|j|j.phase=="Saved"
-                        && j.drive.as_ref().is_some_and(|disc|disc.key==d.key)
-                        && j.completed_here(&Shelves::load(std::path::Path::new(&self.cfg.dest)))) {
-                        self.status = "This disc is already saved in your movie folder.".into();
+                    let dup_policy = crate::queue::configured_duplicate_policy();
+                    if dup_policy == "ask"
+                        && !crate::queue::sound_pending(&d)
+                        && self.jobs.iter().any(|j| {
+                            j.phase == "Saved"
+                                && j.drive.as_ref().is_some_and(|disc| disc.key == d.key)
+                                && j.completed_here(&Shelves::load(std::path::Path::new(
+                                    &self.cfg.dest,
+                                )))
+                        })
+                    {
+                        self.status = "This disc is already saved in your movie folder. Click Read disc to replace or save side-by-side.".into();
                         crate::reliability::drive(&d,"already_saved");
                         change=true;
                         continue;
@@ -2034,6 +2042,61 @@ mod ui_tests {
         app.poll();
         assert_eq!(app.jobs.len(), 2);
         assert!(app.status.contains("already saved"));
+    }
+
+    #[test]
+    fn duplicate_details_dialog_exposes_resolution_actions_with_zero_overlap() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dup-dialog");
+        let movies = data.path.join("Movies");
+        fs::create_dir_all(&movies).unwrap();
+        let existing = movies.join("Book Of Life.mp4");
+        fs::write(&existing, b"placeholder").unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = movies.display().to_string();
+        app.edit = app.cfg.clone();
+        let mut job = Job::new(movies.join("source.mpg"), None);
+        job.name = "Book Of Life".into();
+        job.phase = "Duplicate".into();
+        job.note = "Existing copy (audio/video off by +598 ms) — click to Replace original, Save side-by-side, or Resync audio.".into();
+        app.selected = job.id.clone();
+        app.title = job.name.clone();
+        app.jobs.push(job);
+        app.page = Page::Details;
+
+        let mut c = Canvas::new(1200, 750);
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        for required in [
+            "duplicate_replace",
+            "duplicate_side_by_side",
+            "duplicate_resync",
+            "archive",
+            "remove_job",
+        ] {
+            assert!(
+                keys.contains(&required),
+                "Duplicate details dialog must expose '{required}', got {keys:?}"
+            );
+        }
+        for i in 0..app.hits.len() {
+            for j in (i + 1)..app.hits.len() {
+                let a = &app.hits[i];
+                let b = &app.hits[j];
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "Overlapping Duplicate dialog hitboxes: '{}' and '{}'",
+                    a.action, b.action
+                );
+            }
+        }
+        // Clicking Resync existing opens Audio Resync pre-loaded with the existing file!
+        app.action("duplicate_resync").unwrap();
+        assert!(app.page == Page::Library && app.lib.resync_view);
+        assert_eq!(app.lib.resync_src, existing.display().to_string());
     }
 
     #[test]
