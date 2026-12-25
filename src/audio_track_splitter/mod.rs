@@ -129,6 +129,14 @@ struct Boundary {
     gap: Option<(u64, u64)>,
 }
 
+/// Named manual split object with strict closed-schema field checking.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedManualPoint {
+    /// The position of the cut, in seconds from the start.
+    seconds: f64,
+}
+
 /// One manual split point: a number of seconds, or an object naming them.
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -136,10 +144,7 @@ enum ManualPoint {
     /// The point as a bare number of seconds.
     Seconds(f64),
     /// The point as an object whose `seconds` field names it.
-    Named {
-        /// The position of the cut, in seconds from the start.
-        seconds: f64,
-    },
+    Named(NamedManualPoint),
 }
 
 /// The operation input, with every field this operation understands.
@@ -300,7 +305,7 @@ fn policy_from(request: &SplitRequest) -> R<SplitPolicy> {
         for point in points {
             let seconds = match point {
                 ManualPoint::Seconds(value) => *value,
-                ManualPoint::Named { seconds } => *seconds,
+                ManualPoint::Named(NamedManualPoint { seconds }) => *seconds,
             };
             if !seconds.is_finite() || seconds < 0.0 || seconds > 86_400.0 {
                 return Err(format!(
@@ -3215,6 +3220,50 @@ mod tests {
             "splitter leases must unload on demand: {:?}",
             status_after.modules
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_point_named_rejects_unknown_fields_and_accepts_valid_named_points() {
+        let dir = unit_scratch("manual-point-strict");
+        let wav_path = dir.join("tone.wav");
+        let rate = 44_100u32;
+        let samples: Vec<f32> = (0..(rate * 2))
+            .map(|i| (std::f64::consts::TAU * 440.0 * (i as f64 / rate as f64)).sin() as f32 * 0.5)
+            .collect();
+        let mut pcm = PcmTrack::new(rate, 1, samples);
+        pcm.bit_depth = 16;
+        std::fs::write(&wav_path, stream::write_wav(&pcm).unwrap()).unwrap();
+
+        // Valid bare number and valid named object both work.
+        let ok = operation(&json!({
+            "action": "analyze",
+            "input": wav_path.to_string_lossy(),
+            "manual_splits": [0.5, {"seconds": 1.25}]
+        }))
+        .expect("valid bare and named manual_splits must succeed");
+        assert_eq!(ok["track_count"], json!(3));
+
+        // Unknown fields on a named manual_splits object must be rejected.
+        let err = operation(&json!({
+            "action": "analyze",
+            "input": wav_path.to_string_lossy(),
+            "manual_splits": [{"seconds": 1.0, "bogus": 999}]
+        }))
+        .expect_err("unknown field in ManualPoint::Named must be rejected");
+        assert!(
+            !err.trim().is_empty(),
+            "rejection error must be non-empty"
+        );
+
+        // Missing required `seconds` field must also be rejected.
+        operation(&json!({
+            "action": "analyze",
+            "input": wav_path.to_string_lossy(),
+            "manual_splits": [{}]
+        }))
+        .expect_err("empty object in manual_splits must be rejected");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

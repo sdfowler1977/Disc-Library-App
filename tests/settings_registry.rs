@@ -6,6 +6,9 @@ pub use disc_library::audio_track_splitter;
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
 
+#[path = "../src/disc_filesystem.rs"]
+mod disc_filesystem;
+
 use serde_json::{json, Value};
 use settings_registry::{
     built_in_descriptors, cli_dispatch, discover_compute_devices, is_valid_compute_device_id,
@@ -1249,6 +1252,24 @@ fn audio_track_splitter_dotted_settings_enforce_validate_defaults_and_format_cho
         );
     }
 
+    // Full -120..=0 dBFS range works for silence_threshold_db while EBU R128 SoundLevel stays -70..=0 dB.
+    registry
+        .set_user(
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(-120.0),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_float("audio_track_splitter.silence_threshold_db").unwrap(),
+        -120.0
+    );
+    assert!(
+        registry
+            .set_user("audio.target_lufs", SettingValue::Float(-70.1))
+            .is_err(),
+        "audio.target_lufs must keep EBU R128 -70 dB floor"
+    );
+
     // Valid dotted values persist, audit cleanly, and round-trip through JSON.
     registry
         .set_user(
@@ -1391,4 +1412,77 @@ fn audio_track_splitter_dotted_settings_enforce_validate_defaults_and_format_cho
         registry.get_text("audio_track_splitter.name_template").unwrap(),
         "{index:03} - {title}"
     );
+}
+
+#[test]
+fn persisted_stale_custom_default_preset_loads_cleanly_while_writes_stay_strict() {
+    // Loading studio.json when a previously saved custom default preset no
+    // longer exists in restore-presets.json must not brick registry load,
+    // audit, or unrelated settings writes.
+    let stale_doc = json!({
+        "mode": "professional",
+        "overrides": {
+            "restore_presets.default_preset": "removed-custom-preset",
+            "memory_budget.mode": "yolo",
+        }
+    })
+    .to_string();
+    let mut loaded = SettingsRegistry::from_json(&stale_doc)
+        .expect("persisted syntactically valid custom preset slug must load");
+    assert_eq!(
+        loaded.get_text("restore_presets.default_preset").unwrap(),
+        "removed-custom-preset"
+    );
+    assert_eq!(loaded.get_text("memory_budget.mode").unwrap(), "yolo");
+    assert!(
+        loaded.audit().is_empty(),
+        "persisted custom preset slug must not trigger audit failure: {:?}",
+        loaded.audit()
+    );
+
+    // Unrelated writes and repairing default_preset back to a built-in both succeed.
+    loaded
+        .set_user("memory_budget.mode", SettingValue::Text("performance".into()))
+        .expect("unrelated setting write must succeed");
+    assert_eq!(
+        loaded.get_text("memory_budget.mode").unwrap(),
+        "performance"
+    );
+    loaded
+        .set_user(
+            "restore_presets.default_preset",
+            SettingValue::Text("dvd-480-to-1080".into()),
+        )
+        .expect("repairing default_preset to a built-in must succeed");
+    assert_eq!(
+        loaded.get_text("restore_presets.default_preset").unwrap(),
+        "dvd-480-to-1080"
+    );
+
+    // Writing a nonexistent preset id remains strictly refused.
+    let write_err = loaded
+        .set_user(
+            "restore_presets.default_preset",
+            SettingValue::Text("removed-custom-preset".into()),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        write_err.contains("use one of:"),
+        "write of nonexistent preset must be refused with choices: {write_err:?}"
+    );
+
+    // Malformed / non-slug values remain refused even on load.
+    for bad_persisted in [
+        json!({"overrides": {"restore_presets.default_preset": ""}}),
+        json!({"overrides": {"restore_presets.default_preset": "../evil"}}),
+        json!({"overrides": {"restore_presets.default_preset": "UPPER_BAD"}}),
+        json!({"overrides": {"restore_presets.default_preset": "a".repeat(65)}}),
+        json!({"overrides": {"restore_presets.default_preset": 42}}),
+    ] {
+        assert!(
+            SettingsRegistry::from_json(&bad_persisted.to_string()).is_err(),
+            "malformed restore_presets.default_preset must fail load: {bad_persisted}"
+        );
+    }
 }

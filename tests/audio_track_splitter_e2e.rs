@@ -1809,6 +1809,14 @@ fn operations_widget_preserves_master_controls_and_valid_digest() {
         "legacy_intake",
         "restore_presets",
         "recording_pause",
+        "captions",
+        "streaming_outputs",
+        "disc_mastering",
+        "live_chapter_markers",
+        "whep_studio",
+        "audio_loudness",
+        "audio_mastering",
+        "audio_route",
         "audio_track_splitter",
     ] {
         assert!(
@@ -2088,6 +2096,72 @@ fn remediation_p0_p1_p2_cli_and_live_mcp_e2e() {
     );
     assert_eq!(healthy_after["isError"], json!(false));
     assert_eq!(healthy_after["structuredContent"]["track_count"], json!(3));
+
+    // 1b. Closed schema enforcement for manual_splits named objects across CLI, direct MCP, and wrapped MCP.
+    let valid_named_cli = split_request(
+        &data,
+        &[&format!(
+            r#"{{"action":"analyze","input":"{}","manual_splits":[{{"seconds":1.0}}]}}"#,
+            live_set.display()
+        )],
+        &[],
+    );
+    assert!(valid_named_cli["track_count"].as_u64().unwrap_or(0) >= 2);
+    let bad_named_cli = cli_fails(
+        &data,
+        &[
+            "--audio-track-splitter",
+            &format!(
+                r#"{{"action":"analyze","input":"{}","manual_splits":[{{"seconds":1.0,"bogus":999}}]}}"#,
+                live_set.display()
+            ),
+        ],
+        &[],
+    );
+    assert!(
+        !bad_named_cli.trim().is_empty(),
+        "CLI must reject unknown field inside manual_splits named object"
+    );
+
+    let mcp_valid_named = server.call(
+        "audio_track_splitter",
+        json!({
+            "action": "analyze",
+            "input": live_set.display().to_string(),
+            "manual_splits": [{"seconds": 1.0}]
+        }),
+    );
+    assert_eq!(mcp_valid_named["isError"], json!(false), "{mcp_valid_named}");
+
+    let mcp_bad_named_direct = server.call(
+        "audio_track_splitter",
+        json!({
+            "action": "analyze",
+            "input": live_set.display().to_string(),
+            "manual_splits": [{"seconds": 1.0, "bogus": 999}]
+        }),
+    );
+    assert_eq!(
+        mcp_bad_named_direct["isError"],
+        json!(true),
+        "direct MCP must reject unknown field in manual_splits named object: {mcp_bad_named_direct}"
+    );
+
+    let mcp_bad_named_wrapped = server.call(
+        "audio_track_splitter",
+        json!({
+            "input": {
+                "action": "analyze",
+                "input": live_set.display().to_string(),
+                "manual_splits": [{"seconds": 1.0, "bogus": 999}]
+            }
+        }),
+    );
+    assert_eq!(
+        mcp_bad_named_wrapped["isError"],
+        json!(true),
+        "wrapped MCP must reject unknown field in manual_splits named object: {mcp_bad_named_wrapped}"
+    );
 
     // 2. P1-3 & P2-1 & P2-2: Lossless M4A/Opus/AIFF tagging, MP2 tagging, and ID3v2.4-footer MP3.
     let m4a_dir = root.join("e2e-m4a");
