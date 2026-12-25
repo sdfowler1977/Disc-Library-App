@@ -67,6 +67,8 @@ mod profile;
 mod containers;
 #[path = "../src/media_pipeline/ps.rs"]
 mod ps;
+#[path = "../src/media_pipeline/analysis.rs"]
+mod analysis;
 
 #[path = "../src/output_audit.rs"]
 mod output_audit;
@@ -85,6 +87,7 @@ mod media_pipeline {
     pub(crate) use crate::mp4;
     pub(crate) use crate::mpeg2;
     pub(crate) use crate::ac3;
+    pub(crate) use crate::analysis;
     pub(crate) use crate::containers;
     pub(crate) use crate::ps;
 
