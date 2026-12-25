@@ -202,9 +202,46 @@ impl Drop for LiveServer {
     }
 }
 
+/// Wait until the live marker session is registered (`recording == true`)
+/// without requiring the first video frame to have finished encoding.
+fn wait_for_marker_session_ready(server: &LiveServer, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let status = server.ok("live_chapter_markers", json!({"action": "status"}));
+        if status["recording"] == json!(true) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "live marker session did not become active within {timeout:?}: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Wait until the active capture session has encoded at least `min_frames`
+/// video frames so pause, split, and stop assertions are deterministic under
+/// parallel CPU contention.
+fn wait_for_capture_frames(server: &LiveServer, min_frames: u64, timeout: Duration) -> u64 {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let status = server.ok("studio_status", json!({}));
+        let frames = status["capture"]["frames"].as_u64().unwrap_or(0);
+        if frames >= min_frames {
+            return frames;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "capture did not reach {min_frames} frame(s) within {timeout:?} (frames={frames}, status={status})"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// Start a recording, drop one marker every `beat`, and stop it.
 fn record_with_markers(server: &LiveServer, labels: &[&str], beat: Duration) -> PathBuf {
     server.ok("capture_start", json!({"name": "chapter-run"}));
+    wait_for_capture_frames(server, 1, Duration::from_secs(15));
     for label in labels {
         std::thread::sleep(beat);
         server.ok(
@@ -1359,7 +1396,8 @@ fn mcp_direct_schema_supports_embed_recover_pause_resume_and_refuses_mixed_input
 
     // Direct pause and resume on a live recording.
     server.ok("capture_start", json!({"name": "mcp-pause-run"}));
-    std::thread::sleep(Duration::from_millis(500));
+    wait_for_capture_frames(&server, 1, Duration::from_secs(15));
+    std::thread::sleep(Duration::from_millis(250));
     server.ok(
         "live_chapter_markers",
         json!({"action": "add_marker", "label": "Before Pause"}),
@@ -1443,7 +1481,8 @@ fn duplicate_timestamp_while_paused_does_not_fail_stop_or_stick_session() {
     let scratch = Scratch::new("p1-4-dup-paused");
     let server = LiveServer::start(scratch.path());
     server.ok("capture_start", json!({"name": "dup-paused-run"}));
-    std::thread::sleep(Duration::from_millis(500));
+    wait_for_capture_frames(&server, 1, Duration::from_secs(15));
+    std::thread::sleep(Duration::from_millis(250));
     server.ok("live_chapter_markers", json!({"action": "pause"}));
     let first = server.ok(
         "live_chapter_markers",
@@ -1535,7 +1574,8 @@ fn recording_pause_and_live_chapter_markers_stay_in_sync_end_to_end() {
     let server = LiveServer::start(scratch.path());
 
     server.ok("capture_start", json!({"name": "pause-sync-e2e"}));
-    std::thread::sleep(Duration::from_millis(450));
+    wait_for_capture_frames(&server, 1, Duration::from_secs(15));
+    std::thread::sleep(Duration::from_millis(250));
 
     // 1. Pause via `recording_pause` and verify `live_chapter_markers` pauses immediately.
     let rec_paused = server.ok("recording_pause", json!({"action": "pause"}));
@@ -1671,7 +1711,8 @@ fn macro_add_chapter_marker_attributes_hotkey_source() {
         json!({"path": profile.to_str().unwrap()}),
     );
     server.ok("capture_start", json!({"name": "macro-hk-run"}));
-    std::thread::sleep(Duration::from_millis(450));
+    wait_for_capture_frames(&server, 1, Duration::from_secs(15));
+    std::thread::sleep(Duration::from_millis(250));
 
     let ran = server.ok("macro_run", json!({"name": "drop-mark"}));
     assert_eq!(ran["actions_run"], json!(1), "{ran}");
@@ -1698,4 +1739,343 @@ fn macro_add_chapter_marker_attributes_hotkey_source() {
         journal_text.contains("\"source\":\"hotkey\""),
         "macro marker missing source=hotkey in journal: {journal_text}"
     );
+}
+
+/// P0-1 regression: `SIGKILL`ing a live recording in the default crash-safe
+/// `hybrid_mp4` container (both clean-fragment-boundary and torn trailing
+/// `mdat`) followed by `recover(finalize=true)` salvages surviving fragments,
+/// embeds every surviving chapter marker, decodes cleanly under `ffmpeg`, and
+/// exposes every chapter via `ffprobe`.
+#[test]
+fn crashed_hybrid_mp4_and_torn_tail_recover_finalize_preserves_all_chapters() {
+    let scratch = Scratch::new("p0-1-hybrid-crash-salvage");
+    scratch.cli(&["--settings-set", "output.container=hybrid_mp4"]);
+    let mut server = LiveServer::start(scratch.path());
+    server.ok("capture_start", json!({"name": "crash-hybrid"}));
+    wait_for_capture_frames(&server, 1, Duration::from_secs(20));
+    let m1 = server.ok(
+        "live_chapter_markers",
+        json!({"action": "add_marker", "label": "SurvivedOne"}),
+    );
+    let m1_ms = m1["marker"]["at_ms"].as_u64().unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    let m2 = server.ok(
+        "live_chapter_markers",
+        json!({"action": "add_marker", "label": "SurvivedTwo"}),
+    );
+    let m2_ms = m2["marker"]["at_ms"].as_u64().unwrap();
+    assert!(m2_ms > m1_ms);
+
+    // Wait until a durable `moof` fragment covering `m2_ms` has flushed to disk.
+    let captures = scratch.path().join("captures");
+    let crashed_mp4 = captures.join("crash-hybrid.mp4");
+    let crashed_journal = captures.join("crash-hybrid.markers.json");
+    let frames_at_m2 = wait_for_capture_frames(&server, 1, Duration::from_secs(20));
+    let target_frames = frames_at_m2 + 7;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let frames = server.ok("studio_status", json!({}))["capture"]["frames"]
+            .as_u64()
+            .unwrap_or(0);
+        let dur_ok = disc_library::live_chapter_markers::media_duration_ms(&crashed_mp4)
+            .is_ok_and(|ms| ms >= m2_ms);
+        if frames >= target_frames && dur_ok {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "hybrid_mp4 did not flush a fragment past {m2_ms}ms within 30s (frames={frames}/{target_frames}, dur={:?})",
+            disc_library::live_chapter_markers::media_duration_ms(&crashed_mp4)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    server.kill();
+
+    assert!(crashed_mp4.is_file(), "crashed hybrid_mp4 missing");
+    assert!(crashed_journal.is_file(), "crashed journal missing");
+
+    // Prepare a second copy simulating mid-write power loss with a torn
+    // trailing `mdat` (declared 4096 bytes, truncated after 20 bytes).
+    let torn_dir = scratch.path().join("torn-hybrid");
+    fs::create_dir_all(&torn_dir).unwrap();
+    let torn_mp4 = torn_dir.join("torn-hybrid.mp4");
+    let mut torn_bytes = fs::read(&crashed_mp4).unwrap();
+    torn_bytes.extend_from_slice(&4096u32.to_be_bytes());
+    torn_bytes.extend_from_slice(b"mdat");
+    torn_bytes.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44]);
+    fs::write(&torn_mp4, &torn_bytes).unwrap();
+    fs::copy(&crashed_journal, torn_dir.join("torn-hybrid.markers.json")).unwrap();
+
+    for (label, dir, media) in [
+        ("sigkill-hybrid", &captures, &crashed_mp4),
+        ("torn-tail-hybrid", &torn_dir, &torn_mp4),
+    ] {
+        let salvaged = scratch.cli(&[
+            "--live-chapter-markers",
+            "recover",
+            &json!({
+                "action": "recover",
+                "directory": dir.to_str().unwrap(),
+                "finalize": true
+            })
+            .to_string(),
+        ]);
+        assert_eq!(salvaged["unfinished"], json!(1), "{label}: {salvaged}");
+        assert_eq!(salvaged["finalized"][0]["recovered"], json!(true), "{label}: {salvaged}");
+        assert!(
+            salvaged["finalized"][0]["duration_ms"].as_u64().unwrap_or(0) > 0,
+            "{label}: duration_ms must be > 0: {salvaged}"
+        );
+        assert_eq!(
+            salvaged["finalized"][0]["chapters"],
+            json!(2),
+            "{label}: both surviving markers must be embedded: {salvaged}"
+        );
+        assert_ffmpeg_decodes_cleanly(media);
+        let probed = ffprobe_chapters(media);
+        let titles: Vec<&str> = probed["chapters"]
+            .as_array()
+            .expect("ffprobe chapters array")
+            .iter()
+            .filter_map(|c| c["tags"]["title"].as_str())
+            .collect();
+        assert_eq!(
+            titles,
+            vec!["SurvivedOne", "SurvivedTwo"],
+            "{label}: ffprobe chapters mismatch: {probed}"
+        );
+    }
+}
+
+/// P0-1 regression: `SIGKILL`ing a live `mkv` recording (with flushed clusters)
+/// and a torn trailing `Cluster` copy recovers real duration, embeds every
+/// surviving marker, and decodes cleanly under `ffmpeg`/`ffprobe`; while a
+/// 0-frame crashed `hybrid_mp4` or `mkv` leaves its unfinished journal intact
+/// rather than sealing `chapters: 0`.
+#[test]
+fn crashed_mkv_and_zero_frame_media_recover_finalize_behavior() {
+    let scratch = Scratch::new("p0-1-mkv-crash-salvage");
+    scratch.cli(&["--settings-set", "output.container=mkv"]);
+    let mut server = LiveServer::start(scratch.path());
+    server.ok("capture_start", json!({"name": "crash-mkv"}));
+    wait_for_capture_frames(&server, 1, Duration::from_secs(20));
+    let m1 = server.ok(
+        "live_chapter_markers",
+        json!({"action": "add_marker", "label": "MkvMarkOne"}),
+    );
+    let m1_ms = m1["marker"]["at_ms"].as_u64().unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    let m2 = server.ok(
+        "live_chapter_markers",
+        json!({"action": "add_marker", "label": "MkvMarkTwo"}),
+    );
+    let m2_ms = m2["marker"]["at_ms"].as_u64().unwrap();
+    assert!(m2_ms > m1_ms);
+
+    // Wait until durable Matroska Clusters covering `m2_ms` are flushed on disk.
+    let captures = scratch.path().join("captures");
+    let crashed_mkv = captures.join("crash-mkv.mkv");
+    let crashed_journal = captures.join("crash-mkv.markers.json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let dur_ok = disc_library::live_chapter_markers::media_duration_ms(&crashed_mkv)
+            .is_ok_and(|ms| ms >= m2_ms);
+        if dur_ok {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mkv did not flush clusters past {m2_ms}ms within 30s (dur={:?})",
+            disc_library::live_chapter_markers::media_duration_ms(&crashed_mkv)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    server.kill();
+
+    assert!(crashed_mkv.is_file(), "crashed mkv missing");
+
+    // Make a torn-trailing-cluster copy as well.
+    let torn_dir = scratch.path().join("torn-mkv");
+    fs::create_dir_all(&torn_dir).unwrap();
+    let torn_mkv = torn_dir.join("torn-mkv.mkv");
+    let mut torn_bytes = fs::read(&crashed_mkv).unwrap();
+    // Append truncated Cluster header claiming 2048 bytes with only 4 trailing bytes.
+    torn_bytes.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0x48, 0x00, 0xE7, 0x81, 0x01, 0xAA]);
+    fs::write(&torn_mkv, &torn_bytes).unwrap();
+    fs::copy(&crashed_journal, torn_dir.join("torn-mkv.markers.json")).unwrap();
+
+    for (label, dir, media) in [
+        ("sigkill-mkv", &captures, &crashed_mkv),
+        ("torn-tail-mkv", &torn_dir, &torn_mkv),
+    ] {
+        let salvaged = scratch.cli(&[
+            "--live-chapter-markers",
+            "recover",
+            &json!({
+                "action": "recover",
+                "directory": dir.to_str().unwrap(),
+                "finalize": true
+            })
+            .to_string(),
+        ]);
+        assert_eq!(salvaged["unfinished"], json!(1), "{label}: {salvaged}");
+        assert_eq!(salvaged["finalized"][0]["recovered"], json!(true), "{label}: {salvaged}");
+        assert!(
+            salvaged["finalized"][0]["duration_ms"].as_u64().unwrap_or(0) > 0,
+            "{label}: duration_ms must be > 0: {salvaged}"
+        );
+        assert_eq!(
+            salvaged["finalized"][0]["chapters"],
+            json!(2),
+            "{label}: both surviving MKV markers must be embedded: {salvaged}"
+        );
+        assert_ffmpeg_decodes_cleanly(media);
+        let probed = ffprobe_chapters(media);
+        let titles: Vec<&str> = probed["chapters"]
+            .as_array()
+            .expect("ffprobe chapters array")
+            .iter()
+            .filter_map(|c| c["tags"]["title"].as_str())
+            .collect();
+        assert_eq!(
+            titles,
+            vec!["MkvMarkOne", "MkvMarkTwo"],
+            "{label}: {probed}"
+        );
+    }
+
+    // Zero-frame unfinalized MKV with markers must NOT seal journal as final=0.
+    let zero_dir = scratch.path().join("zero-frame-mkv");
+    fs::create_dir_all(&zero_dir).unwrap();
+    let mut zero_mkv = Vec::new();
+    let mut ebml_body = Vec::new();
+    push_test_ebml_elem(&mut ebml_body, 0x4282, b"matroska");
+    push_test_ebml_elem(&mut zero_mkv, 0x1A45_DFA3, &ebml_body);
+    push_test_ebml_id(&mut zero_mkv, EBML_SEGMENT);
+    zero_mkv.extend_from_slice(&0x01FF_FFFF_FFFF_FFFFu64.to_be_bytes());
+    let mut info_body = Vec::new();
+    push_test_ebml_uint(&mut info_body, 0x2A_D7_B1, 1_000_000);
+    info_body.extend_from_slice(&[0x44, 0x89, 0x88]);
+    info_body.extend_from_slice(&0.0f64.to_be_bytes());
+    push_test_ebml_elem(&mut zero_mkv, 0x1549_A966, &info_body);
+    fs::write(zero_dir.join("empty.mkv"), &zero_mkv).unwrap();
+    fs::write(
+        zero_dir.join("empty.markers.json"),
+        "{\"v\":1,\"kind\":\"marker\",\"id\":1,\"at_ms\":200,\"label\":\"KeepOpen\",\"source\":\"rpc\",\"metadata\":null}\n",
+    )
+    .unwrap();
+    let zero_salvage = scratch.cli(&[
+        "--live-chapter-markers",
+        "recover",
+        &json!({
+            "action": "recover",
+            "directory": zero_dir.to_str().unwrap(),
+            "finalize": true
+        })
+        .to_string(),
+    ]);
+    assert_eq!(zero_salvage["finalized"][0]["recovered"], json!(false), "{zero_salvage}");
+    assert_eq!(zero_salvage["finalized"][0]["chapters"], json!(0), "{zero_salvage}");
+    let still_open = scratch.cli(&[
+        "--live-chapter-markers",
+        "recover",
+        &json!({
+            "action": "recover",
+            "directory": zero_dir.to_str().unwrap(),
+            "finalize": false
+        })
+        .to_string(),
+    ]);
+    assert_eq!(
+        still_open["recordings"].as_array().map(Vec::len),
+        Some(1),
+        "zero-frame recovery must leave unfinished journal intact: {still_open}"
+    );
+}
+
+/// P1-1 + P2-2a regression: offline `embed_chapters` rejects `at_ms = u64::MAX`
+/// on both MP4 and MKV without panicking or writing an orphan output file.
+#[test]
+fn offline_embed_rejects_overflowing_timestamps_cleanly_on_mp4_and_mkv() {
+    let scratch = Scratch::new("p1-1-overflow");
+    let server = LiveServer::start(scratch.path());
+    let mp4 = record_with_markers(&server, &[], Duration::from_millis(300));
+    drop(server);
+
+    let mkv = scratch.path().join("clean.mkv");
+    fs::write(&mkv, build_4byte_segment_f32_duration_mkv(1_000_000, 2000.0f32)).unwrap();
+
+    for (label, source, ext) in [("mp4", &mp4, "mp4"), ("mkv", &mkv, "mkv")] {
+        let out = scratch.path().join(format!("overflow-{label}.{ext}"));
+        let (ok, stdout, stderr) = scratch.cli_status(&[
+            "--live-chapter-markers",
+            "embed_chapters",
+            &json!({
+                "action": "embed_chapters",
+                "source": source.to_str().unwrap(),
+                "output": out.to_str().unwrap(),
+                "markers": [
+                    {"id": 1, "at_ms": u64::MAX, "label": "TooFar"}
+                ]
+            })
+            .to_string(),
+        ]);
+        assert!(
+            !ok,
+            "{label}: u64::MAX timestamp must be refused: {stdout}{stderr}"
+        );
+        assert!(
+            format!("{stdout}{stderr}").to_ascii_lowercase().contains("overflow"),
+            "{label}: refusal must name overflow: {stdout}{stderr}"
+        );
+        assert!(
+            !out.exists(),
+            "{label}: refused embed left orphan file at {}",
+            out.display()
+        );
+    }
+}
+
+/// P2-1 regression: issuing `split_now` immediately after `capture_start` (when
+/// segment 1 may still be at 0 frames) preserves the split request until at
+/// least one frame is encoded instead of rotating a 0-frame segment and failing
+/// the recording.
+#[test]
+fn early_manual_split_before_first_frame_produces_valid_segments_and_chapters() {
+    let scratch = Scratch::new("p2-1-early-split");
+    scratch.cli(&["--settings-set", "output.split_mode=manual"]);
+    let server = LiveServer::start(scratch.path());
+
+    server.ok("capture_start", json!({"name": "early-split-run"}));
+    wait_for_marker_session_ready(&server, Duration::from_secs(15));
+    server.ok(
+        "live_chapter_markers",
+        json!({"action": "add_marker", "label": "EarlySegOne"}),
+    );
+    std::thread::sleep(Duration::from_millis(5));
+    // Issue split_now immediately without waiting for frame 0!
+    server.ok("live_chapter_markers", json!({"action": "split_now"}));
+    wait_for_capture_frames(&server, 4, Duration::from_secs(20));
+    std::thread::sleep(Duration::from_millis(250));
+    server.ok(
+        "live_chapter_markers",
+        json!({"action": "add_marker", "label": "EarlySegTwo"}),
+    );
+    std::thread::sleep(Duration::from_millis(350));
+
+    let receipt = server.ok("capture_stop", json!({}));
+    let seg1 = PathBuf::from(receipt["output"].as_str().unwrap());
+    let seg2 = seg1.with_file_name(format!(
+        "{}_part2.{}",
+        seg1.file_stem().unwrap().to_str().unwrap(),
+        seg1.extension().unwrap().to_str().unwrap()
+    ));
+    assert!(seg1.is_file(), "segment 1 missing at {}", seg1.display());
+    assert!(seg2.is_file(), "segment 2 missing at {}", seg2.display());
+    assert_ffmpeg_decodes_cleanly(&seg1);
+    assert_ffmpeg_decodes_cleanly(&seg2);
+    let ch1: Vec<String> = chapters_of(&seg1).into_iter().map(|(_, l)| l).collect();
+    let ch2: Vec<String> = chapters_of(&seg2).into_iter().map(|(_, l)| l).collect();
+    assert_eq!(ch1, vec!["EarlySegOne".to_owned()]);
+    assert_eq!(ch2, vec!["EarlySegTwo".to_owned()]);
 }

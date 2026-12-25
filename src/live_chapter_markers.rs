@@ -14,7 +14,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -31,11 +31,12 @@ pub const OPERATION: &str = "live_chapter_markers";
 
 /// The settings the live marker path reads while a recording runs, in the
 /// order `status` reports them.
-pub const SETTING_KEYS: [&str; 4] = [
+pub const SETTING_KEYS: [&str; 5] = [
     "recording.chapter_markers_enabled",
     "recording.chapter_default_label",
     "recording.embed_chapters_on_stop",
     "output.split_mode",
+    "recording.pause_enabled",
 ];
 
 /// The live recording operation each recording hotkey setting binds, and the
@@ -121,6 +122,7 @@ impl LiveSettings {
                 "recording.chapter_default_label" => json!(self.default_label),
                 "recording.embed_chapters_on_stop" => json!(self.embed_on_stop),
                 "output.split_mode" => json!(self.split_mode),
+                "recording.pause_enabled" => json!(self.pause_enabled),
                 other => json!(other),
             };
             report.insert((*key).to_owned(), value);
@@ -657,6 +659,8 @@ pub struct LiveMarkerSession {
     /// A manual split the control surface asked for, which the worker takes on
     /// its next picture.
     split: Arc<AtomicBool>,
+    /// Whether the active recording backend supports live segment rotation.
+    split_supported: bool,
     paused: bool,
     pauses: Vec<PausedSpan>,
     /// Optional weak reference to the active recording's [`PauseController`].
@@ -684,6 +688,7 @@ impl LiveMarkerSession {
             recording: true,
             started_at: Some(Instant::now()),
             split: Arc::new(AtomicBool::new(false)),
+            split_supported: true,
             paused: false,
             pauses: Vec::new(),
             pause_controller: None,
@@ -704,6 +709,7 @@ impl LiveMarkerSession {
             recording: false,
             started_at: None,
             split: Arc::new(AtomicBool::new(false)),
+            split_supported: true,
             paused: false,
             pauses: Vec::new(),
             pause_controller: None,
@@ -747,6 +753,16 @@ impl LiveMarkerSession {
     /// timeline.
     pub fn begin_segment(&mut self, path: PathBuf, base_ms: u64) {
         self.segments.push(Segment { path, base_ms });
+    }
+
+    /// Whether the active recording backend can rotate segments on demand.
+    pub fn split_supported(&self) -> bool {
+        self.split_supported
+    }
+
+    /// Record whether the active recording backend polls [`Self::take_split`].
+    pub fn set_split_supported(&mut self, supported: bool) {
+        self.split_supported = supported;
     }
 
     /// Ask the recording worker to close the file it is writing and open the
@@ -1426,10 +1442,367 @@ fn read_exact_range(file: &mut File, start: u64, len: usize) -> R<Vec<u8>> {
     Ok(buf)
 }
 
-/// Read the duration of an ISO base media file from its `mvhd` box via seeking.
+/// Read one ISO box header `(header_len, box_size, tag)` from `file` at `at`,
+/// returning `Ok(None)` cleanly if the file ends inside a torn trailing box
+/// header or carries an invalid trailing size.
+fn iso_box_file_tolerant(
+    file: &mut File,
+    at: u64,
+    limit: u64,
+) -> R<Option<(u64, u64, [u8; 4])>> {
+    if at + 8 > limit {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+    let mut head = [0u8; 8];
+    file.read_exact(&mut head).map_err(|e| e.to_string())?;
+    let declared = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+    let tag = [head[4], head[5], head[6], head[7]];
+    match declared {
+        0 => Ok(Some((8, limit - at, tag))),
+        1 => {
+            if at + 16 > limit {
+                return Ok(None);
+            }
+            let mut wide = [0u8; 8];
+            file.read_exact(&mut wide).map_err(|e| e.to_string())?;
+            let size = u64::from_be_bytes(wide);
+            if size < 16 {
+                return Ok(None);
+            }
+            Ok(Some((16, size, tag)))
+        }
+        size => {
+            let size = u64::from(size);
+            if size < 8 {
+                return Ok(None);
+            }
+            Ok(Some((8, size, tag)))
+        }
+    }
+}
+
+struct IsoTrafRun {
+    data_offset: Option<i32>,
+    samples: Vec<(u32, u32)>,
+}
+
+struct IsoTrafInfo {
+    track_id: u32,
+    base_data_offset: Option<u64>,
+    default_base_is_moof: bool,
+    tfdt_base: Option<u64>,
+    runs: Vec<IsoTrafRun>,
+}
+
+fn parse_iso_moof_trafs(
+    moof_body: &[u8],
+    trex_defaults: &BTreeMap<u32, (u32, u32)>,
+) -> Vec<IsoTrafInfo> {
+    let mut out = Vec::new();
+    for (tag, _, traf_start, traf_end) in child_boxes(moof_body, 0, moof_body.len()) {
+        if &tag != b"traf" {
+            continue;
+        }
+        let mut track_id = 0u32;
+        let mut base_data_offset: Option<u64> = None;
+        let mut default_base_is_moof = false;
+        let mut default_duration: Option<u32> = None;
+        let mut default_size: Option<u32> = None;
+        let mut tfdt_base: Option<u64> = None;
+        let mut raw_truns: Vec<(usize, usize)> = Vec::new();
+
+        for (ctag, _, cstart, cend) in child_boxes(moof_body, traf_start, traf_end) {
+            let body = &moof_body[cstart..cend];
+            match &ctag {
+                b"tfhd" if body.len() >= 8 => {
+                    let flags = u32::from_be_bytes([0, body[1], body[2], body[3]]);
+                    default_base_is_moof = (flags & 0x02_0000) != 0;
+                    if let Ok(tid) = read_u32(body, 4) {
+                        track_id = tid;
+                    }
+                    let mut at = 8usize;
+                    if (flags & 0x01) != 0 {
+                        if let Ok(v) = read_u64(body, at) {
+                            base_data_offset = Some(v);
+                        }
+                        at += 8;
+                    }
+                    if (flags & 0x02) != 0 {
+                        at += 4;
+                    }
+                    if (flags & 0x08) != 0 {
+                        if let Ok(v) = read_u32(body, at) {
+                            default_duration = Some(v);
+                        }
+                        at += 4;
+                    }
+                    if (flags & 0x10) != 0 {
+                        if let Ok(v) = read_u32(body, at) {
+                            default_size = Some(v);
+                        }
+                    }
+                }
+                b"tfdt" if body.len() >= 8 => {
+                    let version = body[0];
+                    if version == 1 {
+                        if let Ok(v) = read_u64(body, 4) {
+                            tfdt_base = Some(v);
+                        }
+                    } else if let Ok(v) = read_u32(body, 4) {
+                        tfdt_base = Some(u64::from(v));
+                    }
+                }
+                b"trun" => {
+                    raw_truns.push((cstart, cend));
+                }
+                _ => {}
+            }
+        }
+
+        let (trex_dur, trex_size) = trex_defaults.get(&track_id).copied().unwrap_or((0, 0));
+        let eff_dur = default_duration.unwrap_or(trex_dur);
+        let eff_size = default_size.unwrap_or(trex_size);
+        let mut runs = Vec::with_capacity(raw_truns.len());
+
+        for (rstart, rend) in raw_truns {
+            let body = &moof_body[rstart..rend];
+            if body.len() < 8 {
+                continue;
+            }
+            let flags = u32::from_be_bytes([0, body[1], body[2], body[3]]);
+            let Ok(sample_count) = read_u32(body, 4) else {
+                continue;
+            };
+            let mut at = 8usize;
+            let data_offset = if (flags & 0x01) != 0 {
+                let Ok(raw) = read_u32(body, at) else {
+                    continue;
+                };
+                at += 4;
+                Some(raw as i32)
+            } else {
+                None
+            };
+            if (flags & 0x04) != 0 {
+                at += 4;
+            }
+            let mut samples = Vec::with_capacity((sample_count as usize).min(4096));
+            for _ in 0..sample_count {
+                let dur = if (flags & 0x100) != 0 {
+                    let Ok(v) = read_u32(body, at) else {
+                        break;
+                    };
+                    at += 4;
+                    v
+                } else {
+                    eff_dur
+                };
+                let sz = if (flags & 0x200) != 0 {
+                    let Ok(v) = read_u32(body, at) else {
+                        break;
+                    };
+                    at += 4;
+                    v
+                } else {
+                    eff_size
+                };
+                if (flags & 0x400) != 0 {
+                    if at + 4 > body.len() {
+                        break;
+                    }
+                    at += 4;
+                }
+                if (flags & 0x800) != 0 {
+                    if at + 4 > body.len() {
+                        break;
+                    }
+                    at += 4;
+                }
+                samples.push((dur, sz));
+            }
+            runs.push(IsoTrafRun {
+                data_offset,
+                samples,
+            });
+        }
+        out.push(IsoTrafInfo {
+            track_id,
+            base_data_offset,
+            default_base_is_moof,
+            tfdt_base,
+            runs,
+        });
+    }
+    out
+}
+
+/// Compute surviving media duration in milliseconds across `moof`/`mdat`
+/// fragments of an unfinalized `hybrid_mp4` or `fmp4` file, tolerating a torn
+/// trailing fragment at EOF without loading media payloads into memory.
+fn iso_fragmented_duration_ms(
+    file: &mut File,
+    file_len: u64,
+    moov_start: u64,
+    moov_end: u64,
+) -> R<u64> {
+    let moov_len = usize::try_from(moov_end - moov_start)
+        .map_err(|_| "The moov box is too large to read".to_owned())?;
+    let moov_body = read_exact_range(file, moov_start, moov_len)?;
+
+    let mut track_timescales: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut trex_defaults: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+
+    for (tag, _, child_start, child_end) in child_boxes(&moov_body, 0, moov_body.len()) {
+        if &tag == b"trak" {
+            let mut track_id: Option<u32> = None;
+            let mut timescale: Option<u32> = None;
+            if let Some((_, tkhd_s, tkhd_e)) = find_box(&moov_body, child_start, child_end, b"tkhd")
+            {
+                let tkhd = &moov_body[tkhd_s..tkhd_e];
+                if !tkhd.is_empty() {
+                    let offset = if tkhd[0] == 1 { 20 } else { 12 };
+                    if let Ok(tid) = read_u32(tkhd, offset) {
+                        track_id = Some(tid);
+                    }
+                }
+            }
+            if let Some((_, mdia_s, mdia_e)) = find_box(&moov_body, child_start, child_end, b"mdia")
+            {
+                if let Some((_, mdhd_s, mdhd_e)) = find_box(&moov_body, mdia_s, mdia_e, b"mdhd") {
+                    let mdhd = &moov_body[mdhd_s..mdhd_e];
+                    if !mdhd.is_empty() {
+                        let offset = if mdhd[0] == 1 { 20 } else { 12 };
+                        if let Ok(ts) = read_u32(mdhd, offset) {
+                            if ts > 0 {
+                                timescale = Some(ts);
+                            }
+                        }
+                    }
+                }
+            }
+            if let (Some(tid), Some(ts)) = (track_id, timescale) {
+                track_timescales.insert(tid, ts);
+            }
+        } else if &tag == b"mvex" {
+            for (mtag, _, ts, te) in child_boxes(&moov_body, child_start, child_end) {
+                if &mtag == b"trex" && te - ts >= 20 {
+                    let body = &moov_body[ts..te];
+                    if let (Ok(tid), Ok(dur), Ok(sz)) =
+                        (read_u32(body, 4), read_u32(body, 12), read_u32(body, 16))
+                    {
+                        trex_defaults.insert(tid, (dur, sz));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut track_end_ticks: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut pending_moof: Option<(u64, Vec<IsoTrafInfo>)> = None;
+    let mut pos = 0u64;
+    while pos + 8 <= file_len {
+        let Some((header, size, tag)) = iso_box_file_tolerant(file, pos, file_len)? else {
+            break;
+        };
+        let Some(box_end) = pos.checked_add(size) else {
+            break;
+        };
+        let cut = box_end > file_len;
+        match &tag {
+            b"moof" => {
+                if cut {
+                    break;
+                }
+                let body_len = usize::try_from(size - header)
+                    .map_err(|_| "A moof box is too large to read".to_owned())?;
+                let moof_body = read_exact_range(file, pos + header, body_len)?;
+                pending_moof = Some((pos, parse_iso_moof_trafs(&moof_body, &trex_defaults)));
+            }
+            b"mdat" => {
+                if let Some((moof_start, trafs)) = pending_moof.take() {
+                    let mdat_payload_start = pos + header;
+                    let available_end = box_end.min(file_len);
+                    for traf in trafs {
+                        let mut sample_cursor = traf
+                            .base_data_offset
+                            .unwrap_or(if traf.default_base_is_moof {
+                                moof_start
+                            } else {
+                                mdat_payload_start
+                            });
+                        let mut surviving_ticks = 0u64;
+                        let mut surviving_samples = 0usize;
+                        for run in traf.runs {
+                            if let Some(offset) = run.data_offset {
+                                let base = traf.base_data_offset.unwrap_or(moof_start);
+                                sample_cursor = (i128::from(base) + i128::from(offset)).max(0) as u64;
+                            }
+                            for (dur, sz) in run.samples {
+                                let Some(sample_end) = sample_cursor.checked_add(u64::from(sz)) else {
+                                    break;
+                                };
+                                if sample_end > available_end {
+                                    break;
+                                }
+                                sample_cursor = sample_end;
+                                surviving_ticks = surviving_ticks.saturating_add(u64::from(dur));
+                                surviving_samples += 1;
+                            }
+                        }
+                        if surviving_samples > 0 {
+                            let entry = track_end_ticks.entry(traf.track_id).or_insert(0);
+                            let start_ticks = traf.tfdt_base.map_or(*entry, |b| b.max(*entry));
+                            *entry = start_ticks.saturating_add(surviving_ticks);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if cut {
+            break;
+        }
+        pos = box_end;
+    }
+
+    let mut max_ms = 0u64;
+    for (track_id, ticks) in track_end_ticks {
+        if let Some(&timescale) = track_timescales.get(&track_id) {
+            let scale = u128::from(timescale);
+            if scale > 0 {
+                let ms = (u128::from(ticks) * 1_000 + scale / 2) / scale;
+                max_ms = max_ms.max(u64::try_from(ms).unwrap_or(u64::MAX));
+            }
+        }
+    }
+    Ok(max_ms)
+}
+
+/// Read the duration of an ISO base media file from its `mvhd` box via seeking,
+/// falling back to surviving `moof`/`mdat` fragment durations when `mvhd`
+/// carries a zero placeholder (unfinalized `hybrid_mp4` or `fmp4`).
 fn iso_duration_ms_file(file: &mut File, file_len: u64) -> R<u64> {
-    let (_, moov_start, moov_end) = find_box_file(file, 0, file_len, b"moov")?
-        .ok_or_else(|| "The recording carries no moov box".to_owned())?;
+    let mut moov_loc: Option<(u64, u64)> = None;
+    let mut pos = 0u64;
+    while pos + 8 <= file_len {
+        let Some((header, size, tag)) = iso_box_file_tolerant(file, pos, file_len)? else {
+            break;
+        };
+        let Some(box_end) = pos.checked_add(size) else {
+            break;
+        };
+        if box_end > file_len {
+            break;
+        }
+        if &tag == b"moov" {
+            moov_loc = Some((pos + header, box_end));
+            break;
+        }
+        pos = box_end;
+    }
+    let (moov_start, moov_end) =
+        moov_loc.ok_or_else(|| "The recording carries no moov box".to_owned())?;
     let (_, mvhd_start, mvhd_end) = find_box_file(file, moov_start, moov_end, b"mvhd")?
         .ok_or_else(|| "The recording carries no mvhd box".to_owned())?;
     let mvhd_len = usize::try_from(mvhd_end - mvhd_start)
@@ -1450,7 +1823,14 @@ fn iso_duration_ms_file(file: &mut File, file_len: u64) -> R<u64> {
     if timescale == 0 {
         return Err("The mvhd box carries a zero timescale".to_owned());
     }
-    Ok(duration.saturating_mul(1_000) / timescale)
+    let mvhd_ms = u64::try_from(
+        (u128::from(duration) * 1_000) / u128::from(timescale),
+    )
+    .unwrap_or(u64::MAX);
+    if mvhd_ms > 0 {
+        return Ok(mvhd_ms);
+    }
+    iso_fragmented_duration_ms(file, file_len, moov_start, moov_end)
 }
 
 /// Read one EBML element header `(id, id_len, size, size_len)` from `file` at `at`.
@@ -1473,12 +1853,21 @@ fn ebml_read_header_file(
     Ok((id, id_len, size, size_len))
 }
 
-/// Parse Matroska duration in milliseconds from an `Info` payload, honoring
-/// both 4-byte (`f32`) and 8-byte (`f64`) durations as well as `TimestampScale`.
-fn matroska_duration_ms_from_info(info_body: &[u8]) -> R<u64> {
+struct MatroskaInfoMeta {
+    timestamp_scale_ns: u64,
+    duration_ticks: Option<f64>,
+    duration_ms: Option<u64>,
+    duration_val_rel: Option<(usize, usize)>,
+}
+
+/// Parse Matroska `Info` payload metadata, honoring 4-byte (`f32`) and 8-byte
+/// (`f64`) durations as well as `TimestampScale`, and returning the exact byte
+/// span of the `Duration` value inside `info_body` when present.
+fn parse_matroska_info(info_body: &[u8]) -> R<MatroskaInfoMeta> {
     let mut inner = 0;
     let mut timestamp_scale_ns: u64 = 1_000_000;
     let mut duration_ticks: Option<f64> = None;
+    let mut duration_val_rel: Option<(usize, usize)> = None;
     while inner < info_body.len() {
         let (inner_id, inner_id_len) = ebml_read_id(info_body, inner)?;
         let (inner_size, inner_size_len) = ebml_read_size(info_body, inner + inner_id_len)?;
@@ -1523,6 +1912,7 @@ fn matroska_duration_ms_from_info(info_body: &[u8]) -> R<u64> {
                     return Err("The Matroska duration is not finite".to_owned());
                 }
                 duration_ticks = Some(value);
+                duration_val_rel = Some((inner_body, raw.len()));
             }
             _ => {}
         }
@@ -1531,57 +1921,373 @@ fn matroska_duration_ms_from_info(info_body: &[u8]) -> R<u64> {
         }
         inner = inner_end;
     }
-    let ticks =
-        duration_ticks.ok_or_else(|| "The Matroska Info element carries no duration".to_owned())?;
-    let ms = (ticks.max(0.0) * (timestamp_scale_ns as f64)) / 1_000_000.0;
-    if !ms.is_finite() {
-        return Err("The scaled Matroska duration is not finite".to_owned());
-    }
-    Ok(ms.round() as u64)
+    let duration_ms = match duration_ticks {
+        Some(ticks) => {
+            let ms = (ticks.max(0.0) * (timestamp_scale_ns as f64)) / 1_000_000.0;
+            if !ms.is_finite() {
+                return Err("The scaled Matroska duration is not finite".to_owned());
+            }
+            Some(ms.round() as u64)
+        }
+        None => None,
+    };
+    Ok(MatroskaInfoMeta {
+        timestamp_scale_ns,
+        duration_ticks,
+        duration_ms,
+        duration_val_rel,
+    })
 }
 
-/// Read the duration of a Matroska recording from its `Info` element via seeking.
-fn matroska_duration_ms_file(file: &mut File, file_len: u64) -> R<u64> {
+/// Parse per-track `DefaultDuration` (`0x23E383`, in nanoseconds) keyed by
+/// `TrackNumber` (`0xD7`) from a Matroska `Tracks` payload.
+fn parse_matroska_track_default_durations(tracks_body: &[u8]) -> BTreeMap<u64, u64> {
+    let mut out = BTreeMap::new();
+    let mut cursor = 0usize;
+    while cursor < tracks_body.len() {
+        let Ok((id, id_len)) = ebml_read_id(tracks_body, cursor) else {
+            break;
+        };
+        let Ok((size, size_len)) = ebml_read_size(tracks_body, cursor + id_len) else {
+            break;
+        };
+        let body = cursor + id_len + size_len;
+        let Some(elem_end) = (match size {
+            Some(sz) => usize::try_from(sz).ok().and_then(|s| body.checked_add(s)),
+            None => Some(tracks_body.len()),
+        }) else {
+            break;
+        };
+        if elem_end > tracks_body.len() {
+            break;
+        }
+        if id == 0xAE {
+            let mut track_num: Option<u64> = None;
+            let mut default_dur_ns: Option<u64> = None;
+            let mut inner = body;
+            while inner < elem_end {
+                let Ok((cid, cid_len)) = ebml_read_id(tracks_body, inner) else {
+                    break;
+                };
+                let Ok((csz, csz_len)) = ebml_read_size(tracks_body, inner + cid_len) else {
+                    break;
+                };
+                let cbody = inner + cid_len + csz_len;
+                let Some(cend) = (match csz {
+                    Some(sz) => usize::try_from(sz).ok().and_then(|s| cbody.checked_add(s)),
+                    None => Some(elem_end),
+                }) else {
+                    break;
+                };
+                if cend > elem_end {
+                    break;
+                }
+                if cid == 0xD7 {
+                    if let Ok(n) = ebml_uint(tracks_body, cbody, cend) {
+                        track_num = Some(n);
+                    }
+                } else if cid == 0x23_E383 {
+                    if let Ok(ns) = ebml_uint(tracks_body, cbody, cend) {
+                        default_dur_ns = Some(ns);
+                    }
+                }
+                if csz.is_none() {
+                    break;
+                }
+                inner = cend;
+            }
+            if let (Some(num), Some(dur)) = (track_num, default_dur_ns) {
+                out.insert(num, dur);
+            }
+        }
+        if size.is_none() {
+            break;
+        }
+        cursor = elem_end;
+    }
+    out
+}
+
+/// Read `(track_num, relative_timestamp_i16)` from the opening bytes of a
+/// Matroska `SimpleBlock` (`0xA3`) or `Block` (`0xA1`) element without reading
+/// the frame payload.
+fn read_matroska_block_header(file: &mut File, body: u64, body_end: u64) -> R<Option<(u64, i16)>> {
+    let available = body_end.saturating_sub(body);
+    if available < 4 {
+        return Ok(None);
+    }
+    let to_read = available.min(12) as usize;
+    let head = read_exact_range(file, body, to_read)?;
+    let Ok((track_num, vint_len)) = ebml_read_vint(&head, 0) else {
+        return Ok(None);
+    };
+    if vint_len + 2 > head.len() {
+        return Ok(None);
+    }
+    let rel_ts = i16::from_be_bytes([head[vint_len], head[vint_len + 1]]);
+    Ok(Some((track_num, rel_ts)))
+}
+
+struct MatroskaInspection {
+    segment_size_pos: u64,
+    segment_size_len: usize,
+    segment_size_unknown: bool,
+    segment_start: u64,
+    last_complete_end: u64,
+    has_torn_tail: bool,
+    info_range: Option<(u64, u64, u64)>,
+    info_meta: Option<MatroskaInfoMeta>,
+    seek_head_ranges: Vec<(u64, u64, u64)>,
+    cues_ranges: Vec<(u64, u64, u64)>,
+    cluster_count: usize,
+    block_count: usize,
+    scanned_duration_ms: u64,
+}
+
+/// Stream-inspect a Matroska recording: reads `Info`, `Tracks`, `SeekHead` and
+/// `Cues` ranges, tolerates a torn trailing element at EOF, and when
+/// `Info.Duration` is missing or zero scans surviving `Cluster` timestamps and
+/// `SimpleBlock`/`BlockGroup` headers via seeking (O(1) memory).
+fn inspect_matroska_file(file: &mut File, file_len: u64) -> R<MatroskaInspection> {
     let (_, hdr_id_len, hdr_size, hdr_size_len) = ebml_read_header_file(file, 0, file_len)?;
     let segment_pos = (hdr_id_len + hdr_size_len) as u64 + hdr_size.unwrap_or(0);
     let (_, seg_id_len, seg_size, seg_size_len) =
         ebml_read_header_file(file, segment_pos, file_len)?;
-    let segment_start = segment_pos + (seg_id_len + seg_size_len) as u64;
-    let segment_end = match seg_size {
+    let segment_size_pos = segment_pos + seg_id_len as u64;
+    let segment_start = segment_size_pos + seg_size_len as u64;
+    let segment_size_unknown = seg_size.is_none();
+    let limit = match seg_size {
         Some(size) => segment_start
             .checked_add(size)
             .ok_or_else(|| "The Matroska Segment size overflows file offset".to_owned())?
             .min(file_len),
         None => file_len,
     };
+
+    let mut info_range: Option<(u64, u64, u64)> = None;
+    let mut info_meta: Option<MatroskaInfoMeta> = None;
+    let mut track_default_ns: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut seek_head_ranges: Vec<(u64, u64, u64)> = Vec::new();
+    let mut cues_ranges: Vec<(u64, u64, u64)> = Vec::new();
+    let mut cluster_count = 0usize;
+    let mut block_count = 0usize;
+    let mut max_end_ns = 0u128;
+    let mut last_complete_end = segment_start;
+    let mut has_torn_tail = false;
+
     let mut cursor = segment_start;
-    while cursor < segment_end {
-        let (id, id_len, size, size_len) = ebml_read_header_file(file, cursor, segment_end)?;
+    while cursor < limit {
+        let Ok((id, id_len, size, size_len)) = ebml_read_header_file(file, cursor, limit) else {
+            has_torn_tail = true;
+            break;
+        };
         let body = cursor + (id_len + size_len) as u64;
-        let body_end = match size {
+        let elem_end = match size {
             Some(sz) => {
-                let end = body
-                    .checked_add(sz)
-                    .ok_or_else(|| "A Matroska element size overflows file offset".to_owned())?;
-                if end > segment_end {
-                    return Err("A Matroska element extends past the Segment".to_owned());
+                let Some(end) = body.checked_add(sz) else {
+                    has_torn_tail = true;
+                    break;
+                };
+                if end > limit {
+                    has_torn_tail = true;
+                    break;
                 }
                 end
             }
-            None => segment_end,
+            None => limit,
         };
-        if id == 0x15_49_A966 {
-            let info_len = usize::try_from(body_end - body)
-                .map_err(|_| "The Matroska Info element is too large".to_owned())?;
-            let info_body = read_exact_range(file, body, info_len)?;
-            return matroska_duration_ms_from_info(&info_body);
+        match id {
+            0x15_49_A966 => {
+                let info_len = usize::try_from(elem_end - body)
+                    .map_err(|_| "The Matroska Info element is too large".to_owned())?;
+                let info_body = read_exact_range(file, body, info_len)?;
+                info_meta = Some(parse_matroska_info(&info_body)?);
+                info_range = Some((cursor, body, elem_end));
+            }
+            0x16_54_AE6B => {
+                if elem_end - body <= 1_048_576 {
+                    let tracks_body = read_exact_range(file, body, (elem_end - body) as usize)?;
+                    track_default_ns = parse_matroska_track_default_durations(&tracks_body);
+                }
+            }
+            EBML_SEEK_HEAD if size.is_some() => {
+                seek_head_ranges.push((cursor, body, elem_end));
+            }
+            0x1C_53_BB6B if size.is_some() => {
+                cues_ranges.push((cursor, body, elem_end));
+            }
+            0x1F_43_B675 => {
+                cluster_count += 1;
+                let need_cluster_scan = info_meta
+                    .as_ref()
+                    .and_then(|m| m.duration_ms)
+                    .unwrap_or(0)
+                    == 0;
+                if need_cluster_scan {
+                    let scale_ns = info_meta
+                        .as_ref()
+                        .map(|m| m.timestamp_scale_ns)
+                        .unwrap_or(1_000_000);
+                    let mut cluster_ts: u64 = 0;
+                    let mut cpos = body;
+                    while cpos < elem_end {
+                        let Ok((cid, cid_len, csize, csize_len)) =
+                            ebml_read_header_file(file, cpos, elem_end)
+                        else {
+                            break;
+                        };
+                        let cbody = cpos + (cid_len + csize_len) as u64;
+                        let cend = match csize {
+                            Some(sz) => match cbody.checked_add(sz) {
+                                Some(end) if end <= elem_end => end,
+                                _ => break,
+                            },
+                            None => elem_end,
+                        };
+                        match cid {
+                            0xE7 => {
+                                if cend - cbody <= 8 {
+                                    let raw =
+                                        read_exact_range(file, cbody, (cend - cbody) as usize)?;
+                                    if let Ok(ts) = ebml_uint(&raw, 0, raw.len()) {
+                                        cluster_ts = ts;
+                                    }
+                                }
+                            }
+                            0xA3 => {
+                                if let Some((track_num, rel_ts)) =
+                                    read_matroska_block_header(file, cbody, cend)?
+                                {
+                                    let abs_ticks =
+                                        (i128::from(cluster_ts) + i128::from(rel_ts)).max(0) as u128;
+                                    let start_ns = abs_ticks * u128::from(scale_ns);
+                                    let dur_ns = u128::from(
+                                        track_default_ns.get(&track_num).copied().unwrap_or(0),
+                                    );
+                                    max_end_ns = max_end_ns.max(start_ns + dur_ns);
+                                    block_count += 1;
+                                }
+                            }
+                            0xA0 => {
+                                // BlockGroup: locate Block (0xA1) and optional BlockDuration (0x9B).
+                                let mut bg_pos = cbody;
+                                let mut block_hdr: Option<(u64, i16)> = None;
+                                let mut block_dur_ticks: Option<u64> = None;
+                                while bg_pos < cend {
+                                    let Ok((bid, bid_len, bsize, bsize_len)) =
+                                        ebml_read_header_file(file, bg_pos, cend)
+                                    else {
+                                        break;
+                                    };
+                                    let bbody = bg_pos + (bid_len + bsize_len) as u64;
+                                    let bend = match bsize {
+                                        Some(sz) => match bbody.checked_add(sz) {
+                                            Some(end) if end <= cend => end,
+                                            _ => break,
+                                        },
+                                        None => cend,
+                                    };
+                                    if bid == 0xA1 {
+                                        block_hdr =
+                                            read_matroska_block_header(file, bbody, bend)?;
+                                    } else if bid == 0x9B && bend - bbody <= 8 {
+                                        let raw = read_exact_range(
+                                            file,
+                                            bbody,
+                                            (bend - bbody) as usize,
+                                        )?;
+                                        if let Ok(d) = ebml_uint(&raw, 0, raw.len()) {
+                                            block_dur_ticks = Some(d);
+                                        }
+                                    }
+                                    if bsize.is_none() {
+                                        break;
+                                    }
+                                    bg_pos = bend;
+                                }
+                                if let Some((track_num, rel_ts)) = block_hdr {
+                                    let abs_ticks =
+                                        (i128::from(cluster_ts) + i128::from(rel_ts)).max(0) as u128;
+                                    let start_ns = abs_ticks * u128::from(scale_ns);
+                                    let dur_ns = match block_dur_ticks {
+                                        Some(d) => u128::from(d) * u128::from(scale_ns),
+                                        None => u128::from(
+                                            track_default_ns.get(&track_num).copied().unwrap_or(0),
+                                        ),
+                                    };
+                                    max_end_ns = max_end_ns.max(start_ns + dur_ns);
+                                    block_count += 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if csize.is_none() {
+                            break;
+                        }
+                        cpos = cend;
+                    }
+                }
+            }
+            _ => {}
         }
+        last_complete_end = elem_end;
         if size.is_none() {
             break;
         }
-        cursor = body_end;
+        cursor = elem_end;
     }
-    Err("The Matroska recording carries no Info element".to_owned())
+
+    if let Some(size) = seg_size {
+        if let Some(declared_end) = segment_start.checked_add(size) {
+            if declared_end > file_len {
+                has_torn_tail = true;
+            }
+        }
+    }
+
+    let scanned_duration_ms = if block_count > 0 {
+        u64::try_from(((max_end_ns + 500_000) / 1_000_000).max(1)).unwrap_or(u64::MAX)
+    } else {
+        0
+    };
+
+    Ok(MatroskaInspection {
+        segment_size_pos,
+        segment_size_len: seg_size_len,
+        segment_size_unknown,
+        segment_start,
+        last_complete_end,
+        has_torn_tail,
+        info_range,
+        info_meta,
+        seek_head_ranges,
+        cues_ranges,
+        cluster_count,
+        block_count,
+        scanned_duration_ms,
+    })
+}
+
+/// Read the duration of a Matroska recording from its `Info` element via
+/// seeking, falling back to surviving `Cluster` / `SimpleBlock` timestamps when
+/// `Info.Duration` is zero or absent (unfinalized/crashed Matroska).
+fn matroska_duration_ms_file(file: &mut File, file_len: u64) -> R<u64> {
+    let insp = inspect_matroska_file(file, file_len)?;
+    let Some(meta) = insp.info_meta else {
+        return Err("The Matroska recording carries no Info element".to_owned());
+    };
+    if let Some(ms) = meta.duration_ms {
+        if ms > 0 {
+            return Ok(ms);
+        }
+    }
+    if insp.block_count > 0 {
+        return Ok(insp.scanned_duration_ms);
+    }
+    if meta.duration_ticks.is_some() {
+        return Ok(0);
+    }
+    Err("The Matroska Info element carries no duration".to_owned())
 }
 
 /// Read one big-endian u32.
@@ -2047,6 +2753,9 @@ fn embed_iso_stream(
 /// inside a default-flagged `EditionEntry`, the only level a player descends
 /// into.
 const EBML_CHAPTERS: u32 = 0x10_43_A770;
+const EBML_SEEK_HEAD: u32 = 0x11_4D_9B74;
+const EBML_SEEK: u32 = 0x4D_BB;
+const EBML_SEEK_POSITION: u32 = 0x53_AC;
 const EBML_EDITION_ENTRY: u32 = 0x45_B9;
 const EBML_EDITION_FLAG_DEFAULT: u32 = 0x45_DB;
 const EBML_CHAPTER_ATOM: u32 = 0xB6;
@@ -2129,8 +2838,14 @@ fn write_matroska_chapters(chapters: &[Chapter]) -> R<Vec<u8>> {
     let mut atoms = Vec::new();
     for (index, chapter) in chapters.iter().enumerate() {
         interchange_atoms::validate_chapter_label(&chapter.label)?;
+        let start_ns = chapter.start_ms.checked_mul(1_000_000).ok_or_else(|| {
+            format!(
+                "Chapter start time {} ms overflows Matroska nanosecond timestamp range",
+                chapter.start_ms
+            )
+        })?;
         let mut atom = Vec::new();
-        ebml_push_uint(&mut atom, EBML_CHAPTER_TIME_START, chapter.start_ms * 1_000_000);
+        ebml_push_uint(&mut atom, EBML_CHAPTER_TIME_START, start_ns);
         ebml_push_uint(&mut atom, EBML_CHAPTER_UID, (index + 1) as u64);
         let mut display = Vec::new();
         ebml_push_string(&mut display, EBML_CHAPTER_STRING, chapter.label.as_bytes());
@@ -2217,11 +2932,85 @@ fn ebml_read_element(bytes: &[u8], at: usize) -> R<(usize, Option<u64>)> {
     Ok((id_len + size_len, size))
 }
 
-/// Give a finished Matroska recording a chapter index.
-///
+/// Rewrite a Matroska `SeekHead` (`0x114D9B74`) element payload so every
+/// `Seek` (`0x4DBB`) -> `SeekPosition` (`0x53AC`) shifts according to
+/// `shift_for(old_rel)`.
+fn rewrite_matroska_seek_head(
+    seek_head_body: &[u8],
+    shift_for: &impl Fn(u64) -> R<i64>,
+) -> R<Vec<u8>> {
+    let mut out_body = Vec::with_capacity(seek_head_body.len() + 16);
+    let mut cursor = 0usize;
+    while cursor < seek_head_body.len() {
+        let (id, id_len) = ebml_read_id(seek_head_body, cursor)?;
+        let (size, size_len) = ebml_read_size(seek_head_body, cursor + id_len)?;
+        let body = cursor + id_len + size_len;
+        let elem_end = match size {
+            Some(sz) => {
+                let sz = usize::try_from(sz)
+                    .map_err(|_| "A Matroska SeekHead child overflows memory".to_owned())?;
+                body.checked_add(sz)
+                    .ok_or_else(|| "A Matroska SeekHead child overflows bounds".to_owned())?
+            }
+            None => seek_head_body.len(),
+        };
+        if elem_end > seek_head_body.len() {
+            return Err("A Matroska SeekHead element is truncated".to_owned());
+        }
+        if id == EBML_SEEK {
+            let mut seek_out = Vec::with_capacity(elem_end - body + 8);
+            let mut scur = body;
+            while scur < elem_end {
+                let (sid, sid_len) = ebml_read_id(seek_head_body, scur)?;
+                let (ssz, ssz_len) = ebml_read_size(seek_head_body, scur + sid_len)?;
+                let sbody = scur + sid_len + ssz_len;
+                let send = match ssz {
+                    Some(sz) => sbody
+                        .checked_add(
+                            usize::try_from(sz).map_err(|_| "Seek entry overflow".to_owned())?,
+                        )
+                        .ok_or_else(|| "Seek entry overflow".to_owned())?,
+                    None => elem_end,
+                };
+                if send > elem_end {
+                    return Err("A Matroska Seek entry is truncated".to_owned());
+                }
+                if sid == EBML_SEEK_POSITION {
+                    let old_pos = ebml_uint(seek_head_body, sbody, send)?;
+                    let delta = shift_for(old_pos)?;
+                    let moved = i128::from(old_pos) + i128::from(delta);
+                    if moved < 0 || moved > i128::from(u64::MAX) {
+                        return Err(
+                            "A shifted Matroska SeekPosition moved out of range".to_owned(),
+                        );
+                    }
+                    ebml_push_uint(&mut seek_out, EBML_SEEK_POSITION, moved as u64);
+                } else {
+                    seek_out.extend_from_slice(&seek_head_body[scur..send]);
+                }
+                if ssz.is_none() {
+                    break;
+                }
+                scur = send;
+            }
+            out_body.extend_from_slice(&ebml_element(EBML_SEEK, &seek_out));
+        } else {
+            out_body.extend_from_slice(&seek_head_body[cursor..elem_end]);
+        }
+        if size.is_none() {
+            break;
+        }
+        cursor = elem_end;
+    }
+    Ok(ebml_element(EBML_SEEK_HEAD, &out_body))
+}
+
 /// Rewrite a Matroska `Cues` element payload so every `CueClusterPosition`
-/// (`0xF1`) at or past `shift_after_rel` shifts by `delta`.
-fn rewrite_matroska_cues(cues_body: &[u8], shift_after_rel: u64, delta: i64) -> R<Vec<u8>> {
+/// (`0xF1`) shifts according to `shift_for(old_rel)`.
+fn rewrite_matroska_cues(
+    cues_body: &[u8],
+    shift_for: &impl Fn(u64) -> R<i64>,
+) -> R<Vec<u8>> {
     let mut out_body = Vec::with_capacity(cues_body.len() + 32);
     let mut cursor = 0;
     while cursor < cues_body.len() {
@@ -2276,19 +3065,15 @@ fn rewrite_matroska_cues(cues_body: &[u8], shift_after_rel: u64, delta: i64) -> 
                         }
                         if tid == 0xF1 {
                             let old_pos = ebml_uint(cues_body, tbody, tend)?;
-                            let new_pos = if old_pos >= shift_after_rel {
-                                let moved = i128::from(old_pos) + i128::from(delta);
-                                if moved < 0 || moved > i128::from(u64::MAX) {
-                                    return Err(
-                                        "A shifted Matroska CueClusterPosition moved out of range"
-                                            .to_owned(),
-                                    );
-                                }
-                                moved as u64
-                            } else {
-                                old_pos
-                            };
-                            ebml_push_uint(&mut tp_out, 0xF1, new_pos);
+                            let delta = shift_for(old_pos)?;
+                            let moved = i128::from(old_pos) + i128::from(delta);
+                            if moved < 0 || moved > i128::from(u64::MAX) {
+                                return Err(
+                                    "A shifted Matroska CueClusterPosition moved out of range"
+                                        .to_owned(),
+                                );
+                            }
+                            ebml_push_uint(&mut tp_out, 0xF1, moved as u64);
                         } else {
                             tp_out.extend_from_slice(&cues_body[tcur..tend]);
                         }
@@ -2318,9 +3103,129 @@ fn rewrite_matroska_cues(cues_body: &[u8], shift_after_rel: u64, delta: i64) -> 
     Ok(ebml_element(0x1C_53_BB6B, &out_body))
 }
 
-/// Stream-embed chapters into a Matroska file, loading only metadata (`Cues`)
-/// into memory while seeking past `Cluster` payloads and copying untouched
-/// media in 64 KiB chunks.
+/// Converge all `SeekHead` (`0x114D9B74`) and `Cues` (`0x1C53BB6B`) offsets
+/// around `primary_edit` (such as inserting/replacing `Chapters` or growing
+/// `Info`), returning the final list of `(start, end, bytes)` edits and the
+/// combined byte delta across all edits.
+fn converge_matroska_index_edits(
+    src: &mut File,
+    segment_start: u64,
+    primary_edit: Option<(u64, u64, Vec<u8>)>,
+    seek_head_ranges: &[(u64, u64, u64)],
+    cues_ranges: &[(u64, u64, u64)],
+) -> R<(Vec<(u64, u64, Vec<u8>)>, i64)> {
+    let mut seek_bodies = Vec::with_capacity(seek_head_ranges.len());
+    for &(sh_start, sh_body_start, sh_end) in seek_head_ranges {
+        let len = usize::try_from(sh_end - sh_body_start)
+            .map_err(|_| "The Matroska SeekHead element is too large".to_owned())?;
+        seek_bodies.push((sh_start, sh_end, read_exact_range(src, sh_body_start, len)?));
+    }
+    let mut cues_bodies = Vec::with_capacity(cues_ranges.len());
+    for &(c_start, c_body_start, c_end) in cues_ranges {
+        let len = usize::try_from(c_end - c_body_start)
+            .map_err(|_| "The Matroska Cues element is too large".to_owned())?;
+        cues_bodies.push((c_start, c_end, read_exact_range(src, c_body_start, len)?));
+    }
+
+    let primary_span = primary_edit.as_ref().map(|(s, e, bytes)| {
+        (
+            *e - segment_start,
+            (bytes.len() as i64) - ((*e - *s) as i64),
+        )
+    });
+    let mut seek_deltas = vec![0i64; seek_bodies.len()];
+    let mut cues_deltas = vec![0i64; cues_bodies.len()];
+    let mut seek_edits: Vec<(u64, u64, Vec<u8>)> = Vec::with_capacity(seek_bodies.len());
+    let mut cues_edits: Vec<(u64, u64, Vec<u8>)> = Vec::with_capacity(cues_bodies.len());
+    let mut converged = false;
+
+    for _pass in 0..8 {
+        // Universal offset shift rule: for any edit replacing
+        // `[edit_start_rel, edit_end_rel)` (where insertions have
+        // `edit_start_rel == edit_end_rel`), a target originally at `old_rel`
+        // shifts by `delta` iff `old_rel >= edit_end_rel`.
+        let shift_for = |old_rel: u64| -> R<i64> {
+            let mut total: i128 = 0;
+            if let Some((end_rel, delta)) = primary_span {
+                if old_rel >= end_rel {
+                    total += i128::from(delta);
+                }
+            }
+            for ((_, end, _), &delta) in seek_bodies.iter().zip(seek_deltas.iter()) {
+                if old_rel >= *end - segment_start {
+                    total += i128::from(delta);
+                }
+            }
+            for ((_, end, _), &delta) in cues_bodies.iter().zip(cues_deltas.iter()) {
+                if old_rel >= *end - segment_start {
+                    total += i128::from(delta);
+                }
+            }
+            i64::try_from(total).map_err(|_| "Matroska offset shift overflows 64 bits".to_owned())
+        };
+
+        seek_edits.clear();
+        let mut next_seek_deltas = Vec::with_capacity(seek_bodies.len());
+        for (start, end, body) in &seek_bodies {
+            let updated = rewrite_matroska_seek_head(body, &shift_for)?;
+            let delta = (updated.len() as i64) - ((*end - *start) as i64);
+            next_seek_deltas.push(delta);
+            seek_edits.push((*start, *end, updated));
+        }
+
+        cues_edits.clear();
+        let mut next_cues_deltas = Vec::with_capacity(cues_bodies.len());
+        for (start, end, body) in &cues_bodies {
+            let updated = rewrite_matroska_cues(body, &shift_for)?;
+            let delta = (updated.len() as i64) - ((*end - *start) as i64);
+            next_cues_deltas.push(delta);
+            cues_edits.push((*start, *end, updated));
+        }
+
+        if next_seek_deltas == seek_deltas && next_cues_deltas == cues_deltas {
+            converged = true;
+            break;
+        }
+        seek_deltas = next_seek_deltas;
+        cues_deltas = next_cues_deltas;
+    }
+
+    if !converged {
+        return Err("Matroska SeekHead/Cues offset convergence did not stabilize".to_owned());
+    }
+
+    let primary_delta = primary_span.map_or(0, |(_, d)| d);
+    let total_delta = primary_delta
+        + seek_deltas.iter().copied().sum::<i64>()
+        + cues_deltas.iter().copied().sum::<i64>();
+    let mut edits = Vec::with_capacity(1 + seek_edits.len() + cues_edits.len());
+    if let Some(edit) = primary_edit {
+        edits.push(edit);
+    }
+    edits.extend(seek_edits);
+    edits.extend(cues_edits);
+    Ok((edits, total_delta))
+}
+
+/// Encode `value` into a fixed-width EBML VINT size field (`1..=8` bytes).
+fn encode_ebml_size_fixed(value: u64, width: usize) -> R<Vec<u8>> {
+    if !(1..=8).contains(&width) {
+        return Err(format!("Unsupported EBML size width {width}"));
+    }
+    let capacity = (1u64 << (7 * width)) - 2;
+    if value > capacity {
+        return Err(format!(
+            "The Matroska segment size {value} exceeds {capacity} for a {width}-byte VINT"
+        ));
+    }
+    let mut raw = value.to_be_bytes();
+    raw[8 - width] |= 0x80u8 >> (width - 1);
+    Ok(raw[8 - width..8].to_vec())
+}
+
+/// Stream-embed chapters into a Matroska file, loading only metadata
+/// (`SeekHead` / `Cues`) into memory while seeking past `Cluster` payloads and
+/// copying untouched media in 64 KiB chunks.
 fn embed_matroska_stream(
     src: &mut File,
     file_len: u64,
@@ -2344,6 +3249,7 @@ fn embed_matroska_stream(
 
     let mut first_cluster: Option<u64> = None;
     let mut existing_chapters: Option<(u64, u64)> = None;
+    let mut seek_head_ranges: Vec<(u64, u64, u64)> = Vec::new();
     let mut cues_ranges: Vec<(u64, u64, u64)> = Vec::new();
     let mut cursor = segment_start;
     while cursor < limit {
@@ -2367,6 +3273,8 @@ fn embed_matroska_stream(
             }
         } else if id == 0x1F_43_B675 && first_cluster.is_none() {
             first_cluster = Some(cursor);
+        } else if id == EBML_SEEK_HEAD && size.is_some() {
+            seek_head_ranges.push((cursor, body, elem_end));
         } else if id == 0x1C_53_BB6B && size.is_some() {
             cues_ranges.push((cursor, body, elem_end));
         }
@@ -2386,41 +3294,15 @@ fn embed_matroska_stream(
             (at, at)
         }
     };
-    let chapters_delta: i64 = (chapters_elem.len() as i64) - ((splice_end - splice_start) as i64);
-    let shift_after_rel = splice_start - segment_start;
 
-    // Rewrite every Cues element so CueClusterPosition stays exact. If a Cues
-    // element precedes the first Cluster, converge cluster shift in 2 passes.
-    let mut cues_edits: Vec<(u64, u64, Vec<u8>)> = Vec::with_capacity(cues_ranges.len());
-    let mut pre_cluster_cues_delta: i64 = 0;
-    for pass in 0..2 {
-        cues_edits.clear();
-        let mut next_pre_delta: i64 = 0;
-        let cluster_delta = chapters_delta + pre_cluster_cues_delta;
-        for &(cues_start, cues_body_start, cues_end) in &cues_ranges {
-            let body_len = usize::try_from(cues_end - cues_body_start)
-                .map_err(|_| "The Matroska Cues element is too large".to_owned())?;
-            let cues_body = read_exact_range(src, cues_body_start, body_len)?;
-            let updated = rewrite_matroska_cues(&cues_body, shift_after_rel, cluster_delta)?;
-            let delta = (updated.len() as i64) - ((cues_end - cues_start) as i64);
-            if cues_start < splice_start {
-                next_pre_delta += delta;
-            }
-            cues_edits.push((cues_start, cues_end, updated));
-        }
-        if next_pre_delta == pre_cluster_cues_delta || pass == 1 {
-            break;
-        }
-        pre_cluster_cues_delta = next_pre_delta;
-    }
+    let (mut edits, total_delta) = converge_matroska_index_edits(
+        src,
+        segment_start,
+        Some((splice_start, splice_end, chapters_elem)),
+        &seek_head_ranges,
+        &cues_ranges,
+    )?;
 
-    let cues_total_delta: i64 = cues_edits
-        .iter()
-        .map(|(s, e, bytes)| (bytes.len() as i64) - ((*e - *s) as i64))
-        .sum();
-    let total_delta = chapters_delta + cues_total_delta;
-
-    let mut edits: Vec<(u64, u64, Vec<u8>)> = Vec::with_capacity(2 + cues_edits.len());
     if seg_size.is_some() {
         let mut seg_sz_bytes = read_exact_range(src, seg_size_pos, seg_size_len)?;
         grow_ebml_size(&mut seg_sz_bytes, 0, total_delta as isize)?;
@@ -2430,8 +3312,6 @@ fn embed_matroska_stream(
             seg_sz_bytes,
         ));
     }
-    edits.push((splice_start, splice_end, chapters_elem));
-    edits.extend(cues_edits);
     edits.sort_by_key(|(start, _, _)| *start);
 
     let mut scanner = ProvenanceScanner::new();
@@ -3062,8 +3942,257 @@ fn find_media(directory: &Path, stem: &str) -> Option<PathBuf> {
     found
 }
 
+/// Optional binary-registered crash-safe ISO MP4 recovery hook (backed by
+/// `crash_safe_mp4::inspect` + `crash_safe_mp4::recover` in the product binary).
+/// Returns `Ok(Some(duration_ms))` when surviving fragments were collapsed into
+/// a playable faststart MP4, or `Ok(None)` when zero decodable samples survived.
+pub type FragmentedIsoSalvager = fn(&Path) -> R<Option<u64>>;
+
+static FRAGMENTED_ISO_SALVAGER: OnceLock<FragmentedIsoSalvager> = OnceLock::new();
+
+/// Register the binary's crash-safe fragmented ISO MP4 recovery function so
+/// `recover(finalize=true)` collapses crashed `hybrid_mp4` / `fmp4` fragments
+/// (including leading whole samples of a torn `mdat`) into a faststart MP4.
+pub fn register_fragmented_iso_salvager(salvager: FragmentedIsoSalvager) {
+    let _ = FRAGMENTED_ISO_SALVAGER.set(salvager);
+}
+
+/// Inspect and, when fragmented or torn, salvage an ISO MP4 / QuickTime
+/// recording in place before chapter embedding. Returns `(duration_ms, playable)`.
+fn salvage_iso_media(media: &Path) -> R<(u64, bool)> {
+    let mut file = File::open(media).map_err(|e| format!("{}: {e}", media.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", media.display()))?
+        .len();
+    let mut moov_loc: Option<(u64, u64)> = None;
+    let mut has_moof = false;
+    let mut has_torn_tail = false;
+    let mut last_complete_end = 0u64;
+    let mut pending_moof_start: Option<u64> = None;
+    let mut pos = 0u64;
+    while pos + 8 <= file_len {
+        let Some((header, size, tag)) = iso_box_file_tolerant(&mut file, pos, file_len)? else {
+            has_torn_tail = true;
+            break;
+        };
+        let Some(box_end) = pos.checked_add(size) else {
+            has_torn_tail = true;
+            break;
+        };
+        if box_end > file_len {
+            has_torn_tail = true;
+            break;
+        }
+        if &tag == b"moov" && moov_loc.is_none() {
+            moov_loc = Some((pos + header, box_end));
+            last_complete_end = box_end;
+        } else if &tag == b"moof" {
+            has_moof = true;
+            pending_moof_start = Some(pos);
+        } else if &tag == b"mdat" {
+            pending_moof_start = None;
+            last_complete_end = box_end;
+        } else if pending_moof_start.is_none() {
+            last_complete_end = box_end;
+        }
+        pos = box_end;
+    }
+    if pos < file_len || pending_moof_start.is_some() {
+        has_torn_tail = true;
+    }
+    let Some((moov_start, moov_end)) = moov_loc else {
+        return Ok((0, false));
+    };
+    let has_mvex = find_box_file(&mut file, moov_start, moov_end, b"mvex")?.is_some();
+
+    if has_mvex || has_moof || has_torn_tail {
+        drop(file);
+        if let Some(salvager) = FRAGMENTED_ISO_SALVAGER.get() {
+            let Some(recovered_ms) = salvager(media)? else {
+                return Ok((0, false));
+            };
+            sync_directory(media.parent());
+            let measured_ms = media_duration_ms(media)?;
+            let duration_ms = measured_ms.max(recovered_ms);
+            return Ok((duration_ms, duration_ms > 0));
+        }
+
+        // Library-only fallback when no binary crash_safe_mp4 salvager is
+        // registered: verify surviving fragment duration and trim any torn tail
+        // back to the last complete fragment boundary before embedding.
+        let mut src = File::open(media).map_err(|e| format!("{}: {e}", media.display()))?;
+        let duration_ms = iso_fragmented_duration_ms(&mut src, last_complete_end, moov_start, moov_end)?;
+        if duration_ms == 0 {
+            return Ok((0, false));
+        }
+        if has_torn_tail && last_complete_end < file_len {
+            let temporary = journal_temporary(media);
+            {
+                let mut dst = File::create(&temporary)
+                    .map_err(|e| format!("{}: {e}", temporary.display()))?;
+                let res = (|| -> R<()> {
+                    let mut scanner = ProvenanceScanner::new();
+                    copy_range_checked(&mut src, &mut dst, 0, last_complete_end, &mut scanner)?;
+                    dst.sync_all()
+                        .map_err(|e| format!("{}: {e}", temporary.display()))
+                })();
+                if let Err(err) = res {
+                    drop(dst);
+                    let _ = fs::remove_file(&temporary);
+                    return Err(err);
+                }
+            }
+            drop(src);
+            if let Err(err) = fs::rename(&temporary, media) {
+                let _ = fs::remove_file(&temporary);
+                return Err(format!("{}: {err}", media.display()));
+            }
+            sync_directory(media.parent());
+        }
+        return Ok((duration_ms, true));
+    }
+
+    drop(file);
+    let duration_ms = media_duration_ms(media)?;
+    Ok((duration_ms, duration_ms > 0))
+}
+
+/// Inspect and, when unfinalized or torn, salvage a Matroska recording in place
+/// before chapter embedding (patching `Info.Duration`, dropping any torn
+/// trailing bytes, and writing a definite `Segment` size). Returns
+/// `(duration_ms, playable)`.
+fn salvage_matroska_media(media: &Path) -> R<(u64, bool)> {
+    let mut src = File::open(media).map_err(|e| format!("{}: {e}", media.display()))?;
+    let file_len = src
+        .metadata()
+        .map_err(|e| format!("{}: {e}", media.display()))?
+        .len();
+    let insp = inspect_matroska_file(&mut src, file_len)?;
+    let (Some((info_start, info_body_start, info_end)), Some(meta)) =
+        (insp.info_range, insp.info_meta)
+    else {
+        return Ok((0, false));
+    };
+
+    let info_ms = meta.duration_ms.unwrap_or(0);
+    if info_ms > 0 && !insp.segment_size_unknown && !insp.has_torn_tail {
+        return Ok((info_ms, true));
+    }
+
+    if insp.cluster_count == 0 || insp.block_count == 0 {
+        return Ok((0, false));
+    }
+
+    let duration_ms = if info_ms > 0 {
+        info_ms
+    } else {
+        insp.scanned_duration_ms.max(1)
+    };
+    let duration_ticks = (duration_ms as f64) * 1_000_000.0 / (meta.timestamp_scale_ns as f64);
+
+    let (mut edits, info_delta) = match meta.duration_val_rel {
+        Some((rel_off, 8)) => (
+            vec![(
+                info_body_start + rel_off as u64,
+                info_body_start + rel_off as u64 + 8,
+                duration_ticks.to_be_bytes().to_vec(),
+            )],
+            0i64,
+        ),
+        Some((rel_off, 4)) => (
+            vec![(
+                info_body_start + rel_off as u64,
+                info_body_start + rel_off as u64 + 4,
+                (duration_ticks as f32).to_be_bytes().to_vec(),
+            )],
+            0i64,
+        ),
+        _ => {
+            let info_len = usize::try_from(info_end - info_body_start)
+                .map_err(|_| "The Matroska Info element is too large".to_owned())?;
+            let mut new_info_body = read_exact_range(&mut src, info_body_start, info_len)?;
+            new_info_body.extend_from_slice(&[0x44, 0x89, 0x88]);
+            new_info_body.extend_from_slice(&duration_ticks.to_be_bytes());
+            let new_info = ebml_element(0x15_49_A966, &new_info_body);
+            converge_matroska_index_edits(
+                &mut src,
+                insp.segment_start,
+                Some((info_start, info_end, new_info)),
+                &insp.seek_head_ranges,
+                &insp.cues_ranges,
+            )?
+        }
+    };
+
+    let copy_end = insp.last_complete_end;
+    let new_seg_len_i128 =
+        i128::from(copy_end.saturating_sub(insp.segment_start)) + i128::from(info_delta);
+    if new_seg_len_i128 < 0 {
+        return Err("Salvaged Matroska segment size moved below zero".to_owned());
+    }
+    let new_seg_len = new_seg_len_i128 as u64;
+    if let Ok(seg_sz_bytes) = encode_ebml_size_fixed(new_seg_len, insp.segment_size_len) {
+        edits.push((
+            insp.segment_size_pos,
+            insp.segment_size_pos + insp.segment_size_len as u64,
+            seg_sz_bytes,
+        ));
+    }
+    edits.sort_by_key(|(start, _, _)| *start);
+
+    let temporary = journal_temporary(media);
+    {
+        let mut dst = File::create(&temporary)
+            .map_err(|e| format!("{}: {e}", temporary.display()))?;
+        let res = (|| -> R<()> {
+            let mut scanner = ProvenanceScanner::new();
+            let mut written_up_to = 0u64;
+            for (edit_start, edit_end, replacement) in edits {
+                if edit_start < written_up_to {
+                    return Err("Overlapping Matroska salvage edits".to_owned());
+                }
+                copy_range_checked(
+                    &mut src,
+                    &mut dst,
+                    written_up_to,
+                    edit_start - written_up_to,
+                    &mut scanner,
+                )?;
+                write_chunk_checked(&mut dst, &replacement, &mut scanner)?;
+                written_up_to = edit_end;
+            }
+            copy_range_checked(
+                &mut src,
+                &mut dst,
+                written_up_to,
+                copy_end - written_up_to,
+                &mut scanner,
+            )?;
+            dst.sync_all()
+                .map_err(|e| format!("{}: {e}", temporary.display()))
+        })();
+        if let Err(err) = res {
+            drop(dst);
+            let _ = fs::remove_file(&temporary);
+            return Err(err);
+        }
+    }
+    drop(src);
+    if let Err(err) = fs::rename(&temporary, media) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("{}: {err}", media.display()));
+    }
+    sync_directory(media.parent());
+    Ok((duration_ms, true))
+}
+
 /// Finalize the recordings under `directory` whose journal was never closed:
-/// every marker the media still holds is written into the file as a chapter.
+/// crash-safe fragmented MP4 / unfinalized Matroska media is salvaged first,
+/// then every marker the surviving media holds is written into the file as a
+/// chapter. Zero-frame unrecoverable media is reported truthfully and its
+/// unfinished journal is preserved rather than sealed as finalized with zero
+/// chapters.
 pub fn salvage_recordings(directory: &Path) -> R<Value> {
     let recordings = unfinished_recordings(directory)?;
     let mut finalized = Vec::new();
@@ -3076,6 +4205,7 @@ pub fn salvage_recordings(directory: &Path) -> R<Value> {
             finalized.push(json!({
                 "recording": media.display().to_string(),
                 "chapters": 0,
+                "recovered": false,
                 "note": "the media is gone, so its markers go with it",
             }));
             continue;
@@ -3085,7 +4215,27 @@ pub fn salvage_recordings(directory: &Path) -> R<Value> {
         // rather than from a stored string another recording could have taken.
         let journal = MarkerJournal::open(media)?;
         let held = journal.read()?;
-        let duration_ms = media_duration_ms(media)?;
+        let (duration_ms, playable) = match container_of(media)? {
+            Container::IsoMp4 | Container::QuickTime => salvage_iso_media(media)?,
+            Container::Matroska => salvage_matroska_media(media)?,
+            other => {
+                return Err(format!(
+                    "The {} container of {} carries no duration a marker can be measured against",
+                    other.as_str(),
+                    media.display()
+                ));
+            }
+        };
+        if !playable {
+            finalized.push(json!({
+                "recording": media.display().to_string(),
+                "chapters": 0,
+                "duration_ms": 0,
+                "recovered": false,
+                "note": "the media holds no decodable frames or clusters to salvage; journal left open",
+            }));
+            continue;
+        }
         // A marker survives exactly when the media it points at does.
         let mut sorted: Vec<(u64, u64, String)> = held
             .markers
@@ -3113,6 +4263,7 @@ pub fn salvage_recordings(directory: &Path) -> R<Value> {
             "recording": media.display().to_string(),
             "chapters": written,
             "duration_ms": duration_ms,
+            "recovered": true,
         }));
     }
     Ok(json!({
@@ -3342,6 +4493,12 @@ pub fn live_action(session: &SharedMarkers, action: &str, object: &Map<String, V
                     "The recording splits on {mode}; a manual split needs output.split_mode set to manual"
                 ));
             }
+            if !held.split_supported() {
+                return Err(
+                    "The active recording backend does not support live segment splitting; restart with output.split_mode set to manual"
+                        .to_owned(),
+                );
+            }
             let output = held
                 .output()
                 .ok_or_else(|| "The recording carries no output file".to_owned())?
@@ -3476,6 +4633,7 @@ mod tests {
             recording: true,
             started_at: Some(Instant::now()),
             split: Arc::new(AtomicBool::new(false)),
+            split_supported: true,
             paused: false,
             pauses: Vec::new(),
             pause_controller: None,
@@ -3513,6 +4671,7 @@ mod tests {
             recording: true,
             started_at: Some(Instant::now()),
             split: Arc::new(AtomicBool::new(false)),
+            split_supported: true,
             paused: false,
             pauses: Vec::new(),
             pause_controller: None,
@@ -3730,6 +4889,532 @@ mod tests {
         assert!(
             late_session.lock().unwrap().is_paused(),
             "late attach to already-paused PauseController must sync paused state immediately"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matroska_and_chpl_reject_overflowing_chapter_timestamps() {
+        let too_large_mkv = vec![Chapter {
+            start_ms: (u64::MAX / 1_000_000) + 1,
+            label: "OverflowMkv".into(),
+        }];
+        let err_mkv = write_matroska_chapters(&too_large_mkv)
+            .expect_err("write_matroska_chapters must reject start_ms overflow without panicking");
+        assert!(err_mkv.contains("overflow"), "{err_mkv}");
+
+        let max_mkv = vec![Chapter {
+            start_ms: u64::MAX,
+            label: "MaxMkv".into(),
+        }];
+        assert!(write_matroska_chapters(&max_mkv).is_err());
+
+        let too_large_chpl = vec![Chapter {
+            start_ms: (u64::MAX / 10_000) + 1,
+            label: "OverflowChpl".into(),
+        }];
+        let err_chpl = interchange_atoms::write_chpl(&too_large_chpl)
+            .expect_err("write_chpl must reject start_ms overflow instead of silently clamping");
+        assert!(err_chpl.contains("overflow"), "{err_chpl}");
+
+        let track = interchange_atoms::ChapterTrack {
+            duration_ms: u64::MAX,
+            chapters: vec![Chapter {
+                start_ms: 0,
+                label: "Start".into(),
+            }],
+        };
+        assert!(
+            interchange_atoms::write_chapter_track(&track).is_err(),
+            "write_chapter_track must reject duration overflow"
+        );
+    }
+
+    #[test]
+    fn split_now_refuses_when_backend_does_not_support_splitting() {
+        let dir = std::env::temp_dir().join(format!(
+            "lcm-split-unsupported-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("mf-nosplit.mp4");
+        let settings = LiveSettings {
+            split_mode: "manual".to_owned(),
+            ..LiveSettings::default()
+        };
+        let session = LiveMarkerSession::start(media, settings).unwrap();
+        session.lock().unwrap().set_split_supported(false);
+
+        let err = operation(&json!({"action": "split_now"}), Some(session.clone()))
+            .expect_err("split_now must refuse when backend does not support segment rotation");
+        assert!(
+            err.contains("does not support live segment splitting"),
+            "unexpected split_now refusal: {err}"
+        );
+        assert!(
+            !session.lock().unwrap().take_split(),
+            "refused split_now must not arm the split flag"
+        );
+        let status = operation(&json!({"action": "status"}), Some(session)).unwrap();
+        assert_eq!(status["settings"]["recording.pause_enabled"], json!(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matroska_seek_head_and_cues_converge_across_chapter_insert_and_replace() {
+        let dir = std::env::temp_dir().join(format!(
+            "lcm-seekhead-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Build a valid Matroska file with a front SeekHead (pointing to Info,
+        // Cluster, Cues, and a trailing secondary SeekHead), placed such that
+        // inserting Chapters pushes a SeekPosition across the 1-byte -> 2-byte
+        // EBML uint boundary (<= 255 -> > 255) so SeekHead itself grows by +1!
+        let mut ebml_body = Vec::new();
+        ebml_push_string(&mut ebml_body, 0x4282, b"matroska");
+        let ebml_hdr = ebml_element(0x1A_45_DF_A3, &ebml_body);
+
+        let mut info_body = Vec::new();
+        ebml_push_uint(&mut info_body, 0x2A_D7_B1, 1_000_000);
+        info_body.extend_from_slice(&[0x44, 0x89, 0x88]);
+        info_body.extend_from_slice(&5000.0f64.to_be_bytes());
+        let info_elem = ebml_element(0x15_49_A966, &info_body);
+
+        // Pad Cluster so Cues starts near offset ~220 (1-byte SeekPosition) and
+        // crosses 256 after inserting Chapters!
+        let mut cluster_body = Vec::new();
+        ebml_push_uint(&mut cluster_body, 0xE7, 0);
+        let mut sblock = vec![0x81, 0x00, 0x00, 0x80];
+        sblock.extend_from_slice(&[0x55; 120]);
+        cluster_body.extend_from_slice(&ebml_element(0xA3, &sblock));
+        let cluster_elem = ebml_element(0x1F_43_B675, &cluster_body);
+
+        let build_seek = |target_id: u32, pos: u64| -> Vec<u8> {
+            let mut id_bytes = Vec::new();
+            ebml_write_id(&mut id_bytes, target_id);
+            let mut body = Vec::new();
+            ebml_push_string(&mut body, 0x53_AB, &id_bytes);
+            ebml_push_uint(&mut body, EBML_SEEK_POSITION, pos);
+            ebml_element(EBML_SEEK, &body)
+        };
+
+        // Iterate layout once to make initial SeekHead/Cues positions exact.
+        let mut sh1_len = 0usize;
+        let mut seg_body = Vec::new();
+        for _ in 0..4 {
+            let info_rel = sh1_len as u64;
+            let cluster_rel = info_rel + info_elem.len() as u64;
+            let mut tp = Vec::new();
+            ebml_push_uint(&mut tp, 0xF7, 1);
+            ebml_push_uint(&mut tp, 0xF1, cluster_rel);
+            let mut cp = Vec::new();
+            ebml_push_uint(&mut cp, 0xB3, 0);
+            cp.extend_from_slice(&ebml_element(0xB7, &tp));
+            let cues_elem = ebml_element(0x1C_53_BB6B, &ebml_element(0xBB, &cp));
+            let cues_rel = cluster_rel + cluster_elem.len() as u64;
+            let sh2_rel = cues_rel + cues_elem.len() as u64;
+
+            let mut sh1_body = Vec::new();
+            sh1_body.extend_from_slice(&build_seek(0x15_49_A966, info_rel));
+            sh1_body.extend_from_slice(&build_seek(0x1F_43_B675, cluster_rel));
+            sh1_body.extend_from_slice(&build_seek(0x1C_53_BB6B, cues_rel));
+            sh1_body.extend_from_slice(&build_seek(EBML_SEEK_HEAD, sh2_rel));
+            let sh1 = ebml_element(EBML_SEEK_HEAD, &sh1_body);
+
+            let mut sh2_body = Vec::new();
+            sh2_body.extend_from_slice(&build_seek(0x1C_53_BB6B, cues_rel));
+            let sh2 = ebml_element(EBML_SEEK_HEAD, &sh2_body);
+
+            if sh1.len() == sh1_len {
+                seg_body.clear();
+                seg_body.extend_from_slice(&sh1);
+                seg_body.extend_from_slice(&info_elem);
+                seg_body.extend_from_slice(&cluster_elem);
+                seg_body.extend_from_slice(&cues_elem);
+                seg_body.extend_from_slice(&sh2);
+                break;
+            }
+            sh1_len = sh1.len();
+        }
+        assert!(!seg_body.is_empty());
+
+        let mut raw_mkv = ebml_hdr;
+        ebml_write_id(&mut raw_mkv, 0x18_53_8067);
+        raw_mkv.extend_from_slice(&encode_ebml_size_fixed(seg_body.len() as u64, 4).unwrap());
+        raw_mkv.extend_from_slice(&seg_body);
+
+        let src_path = dir.join("with-seekhead.mkv");
+        let out1 = dir.join("out1.mkv");
+        let out2 = dir.join("out2.mkv");
+        fs::write(&src_path, &raw_mkv).unwrap();
+
+        let assert_seek_heads_and_cues_exact = |path: &Path| {
+            let bytes = fs::read(path).unwrap();
+            let (hdr_len, hdr_sz) = ebml_read_element(&bytes, 0).unwrap();
+            let seg_pos = hdr_len + hdr_sz.unwrap() as usize;
+            let (seg_hdr_len, seg_sz) = ebml_read_element(&bytes, seg_pos).unwrap();
+            let seg_start = seg_pos + seg_hdr_len;
+            let seg_end = seg_start + seg_sz.unwrap() as usize;
+            assert_eq!(seg_end, bytes.len(), "Segment size must match exact EOF");
+
+            let mut actual_offsets: Vec<(u32, u64)> = Vec::new();
+            let mut seek_targets: Vec<(u32, u64)> = Vec::new();
+            let mut cue_positions: Vec<u64> = Vec::new();
+            let mut cur = seg_start;
+            while cur < seg_end {
+                let (id, il) = ebml_read_id(&bytes, cur).unwrap();
+                let (sz, sl) = ebml_read_size(&bytes, cur + il).unwrap();
+                let body = cur + il + sl;
+                let end = body + sz.unwrap() as usize;
+                actual_offsets.push((id, (cur - seg_start) as u64));
+                if id == EBML_SEEK_HEAD {
+                    let mut p = body;
+                    while p < end {
+                        let (sid, sil) = ebml_read_id(&bytes, p).unwrap();
+                        let (ssz, ssl) = ebml_read_size(&bytes, p + sil).unwrap();
+                        let sbody = p + sil + ssl;
+                        let send = sbody + ssz.unwrap() as usize;
+                        if sid == EBML_SEEK {
+                            let mut target_id = 0u32;
+                            let mut target_pos = 0u64;
+                            let mut q = sbody;
+                            while q < send {
+                                let (qid, qil) = ebml_read_id(&bytes, q).unwrap();
+                                let (qsz, qsl) = ebml_read_size(&bytes, q + qil).unwrap();
+                                let qbody = q + qil + qsl;
+                                let qend = qbody + qsz.unwrap() as usize;
+                                if qid == 0x53_AB {
+                                    let (tid, _) = ebml_read_id(&bytes, qbody).unwrap();
+                                    target_id = tid;
+                                } else if qid == EBML_SEEK_POSITION {
+                                    target_pos = ebml_uint(&bytes, qbody, qend).unwrap();
+                                }
+                                q = qend;
+                            }
+                            seek_targets.push((target_id, target_pos));
+                        }
+                        p = send;
+                    }
+                } else if id == 0x1C_53_BB6B {
+                    let mut p = body;
+                    while p < end {
+                        let (cid, cil) = ebml_read_id(&bytes, p).unwrap();
+                        let (csz, csl) = ebml_read_size(&bytes, p + cil).unwrap();
+                        let cbody = p + cil + csl;
+                        let cend = cbody + csz.unwrap() as usize;
+                        if cid == 0xBB {
+                            let mut q = cbody;
+                            while q < cend {
+                                let (qid, qil) = ebml_read_id(&bytes, q).unwrap();
+                                let (qsz, qsl) = ebml_read_size(&bytes, q + qil).unwrap();
+                                let qbody = q + qil + qsl;
+                                let qend = qbody + qsz.unwrap() as usize;
+                                if qid == 0xB7 {
+                                    let mut r = qbody;
+                                    while r < qend {
+                                        let (rid, ril) = ebml_read_id(&bytes, r).unwrap();
+                                        let (rsz, rsl) = ebml_read_size(&bytes, r + ril).unwrap();
+                                        let rbody = r + ril + rsl;
+                                        let rend = rbody + rsz.unwrap() as usize;
+                                        if rid == 0xF1 {
+                                            cue_positions
+                                                .push(ebml_uint(&bytes, rbody, rend).unwrap());
+                                        }
+                                        r = rend;
+                                    }
+                                }
+                                q = qend;
+                            }
+                        }
+                        p = cend;
+                    }
+                }
+                cur = end;
+            }
+            assert!(!seek_targets.is_empty());
+            for (tid, tpos) in &seek_targets {
+                assert!(
+                    actual_offsets.contains(&(*tid, *tpos)),
+                    "SeekHead target (0x{tid:X}, {tpos}) does not match actual elements {actual_offsets:?}"
+                );
+            }
+            let cluster_off = actual_offsets
+                .iter()
+                .find(|(id, _)| *id == 0x1F_43_B675)
+                .unwrap()
+                .1;
+            assert_eq!(cue_positions, vec![cluster_off]);
+        };
+
+        // Insert chapters (pushes Cues & secondary SeekHead past 255 -> SeekHead grows).
+        embed_chapters(
+            &src_path,
+            &out1,
+            &[
+                Chapter { start_ms: 0, label: "Opening Chapter Title".into() },
+                Chapter { start_ms: 2500, label: "Midpoint Chapter Title".into() },
+            ],
+        )
+        .unwrap();
+        assert_seek_heads_and_cues_exact(&out1);
+
+        // Replace existing chapters with a much larger list and verify exact convergence again.
+        embed_chapters(
+            &out1,
+            &out2,
+            &[
+                Chapter { start_ms: 0, label: "Replacement Chapter One With Extra Text".into() },
+                Chapter { start_ms: 1500, label: "Replacement Chapter Two With Extra Text".into() },
+                Chapter { start_ms: 3500, label: "Replacement Chapter Three With Extra Text".into() },
+            ],
+        )
+        .unwrap();
+        assert_seek_heads_and_cues_exact(&out2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salvage_handles_unfinalized_mkv_torn_tail_and_zero_frame_media_without_losing_journal() {
+        let dir = std::env::temp_dir().join(format!(
+            "lcm-salvage-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Crashed MKV: unknown Segment size, Info.Duration = 0.0, Tracks with
+        //    DefaultDuration = 33_333_333 ns, 2 complete Clusters (0ms and 1000ms
+        //    with SimpleBlock at rel=+500ms -> 1533ms), plus a torn trailing Cluster.
+        let mkv_dir = dir.join("crashed-mkv");
+        fs::create_dir_all(&mkv_dir).unwrap();
+        let mut ebml_body = Vec::new();
+        ebml_push_string(&mut ebml_body, 0x4282, b"matroska");
+        let mut mkv = ebml_element(0x1A_45_DF_A3, &ebml_body);
+        ebml_write_id(&mut mkv, 0x18_53_8067);
+        mkv.extend_from_slice(&0x01FF_FFFF_FFFF_FFFFu64.to_be_bytes()); // unknown size
+
+        let mut info_body = Vec::new();
+        ebml_push_uint(&mut info_body, 0x2A_D7_B1, 1_000_000);
+        info_body.extend_from_slice(&[0x44, 0x89, 0x88]);
+        info_body.extend_from_slice(&0.0f64.to_be_bytes()); // unfinalized 0.0 placeholder
+        mkv.extend_from_slice(&ebml_element(0x15_49_A966, &info_body));
+
+        let mut track_entry = Vec::new();
+        ebml_push_uint(&mut track_entry, 0xD7, 1);
+        ebml_push_uint(&mut track_entry, 0x23_E383, 33_333_333);
+        mkv.extend_from_slice(&ebml_element(0x16_54_AE6B, &ebml_element(0xAE, &track_entry)));
+
+        let mut c1 = Vec::new();
+        ebml_push_uint(&mut c1, 0xE7, 0);
+        c1.extend_from_slice(&ebml_element(0xA3, &[0x81, 0x00, 0x00, 0x80, 0xAA, 0xBB]));
+        mkv.extend_from_slice(&ebml_element(0x1F_43_B675, &c1));
+
+        let mut c2 = Vec::new();
+        ebml_push_uint(&mut c2, 0xE7, 1000);
+        let rel_500 = 500i16.to_be_bytes();
+        c2.extend_from_slice(&ebml_element(
+            0xA3,
+            &[0x81, rel_500[0], rel_500[1], 0x80, 0xCC, 0xDD],
+        ));
+        mkv.extend_from_slice(&ebml_element(0x1F_43_B675, &c2));
+
+        // Append torn trailing Cluster claiming 500 bytes when only 5 exist.
+        ebml_write_id(&mut mkv, 0x1F_43_B675);
+        ebml_write_size(&mut mkv, 500);
+        mkv.extend_from_slice(&[0xE7, 0x81, 0x01, 0x00, 0x00]);
+
+        let crashed_mkv = mkv_dir.join("clip.mkv");
+        fs::write(&crashed_mkv, &mkv).unwrap();
+        assert_eq!(media_duration_ms(&crashed_mkv).unwrap(), 1533);
+
+        let journal_path = mkv_dir.join("clip.markers.json");
+        fs::write(
+            &journal_path,
+            concat!(
+                "{\"v\":1,\"kind\":\"marker\",\"id\":1,\"at_ms\":100,\"label\":\"KeepOne\",\"source\":\"rpc\",\"metadata\":null}\n",
+                "{\"v\":1,\"kind\":\"marker\",\"id\":2,\"at_ms\":1400,\"label\":\"KeepTwo\",\"source\":\"rpc\",\"metadata\":null}\n",
+                "{\"v\":1,\"kind\":\"marker\",\"id\":3,\"at_ms\":4000,\"label\":\"PastCrash\",\"source\":\"rpc\",\"metadata\":null}\n",
+            ),
+        )
+        .unwrap();
+
+        let res = salvage_recordings(&mkv_dir).unwrap();
+        assert_eq!(res["finalized"][0]["recovered"], json!(true));
+        assert_eq!(res["finalized"][0]["chapters"], json!(2));
+        assert_eq!(res["finalized"][0]["duration_ms"], json!(1533));
+        assert_eq!(
+            read_chapters(&crashed_mkv).unwrap(),
+            vec![
+                Chapter { start_ms: 100, label: "KeepOne".into() },
+                Chapter { start_ms: 1400, label: "KeepTwo".into() },
+            ]
+        );
+        assert!(MarkerJournal::open_path(&journal_path).unwrap().read().unwrap().finalized);
+
+        // 2. Zero-frame crashed MKV (header + Info=0.0, zero Clusters):
+        //    salvage_recordings must NOT seal the journal with chapters: 0!
+        let zero_dir = dir.join("zero-mkv");
+        fs::create_dir_all(&zero_dir).unwrap();
+        let mut zero_mkv = ebml_element(0x1A_45_DF_A3, &ebml_body);
+        ebml_write_id(&mut zero_mkv, 0x18_53_8067);
+        zero_mkv.extend_from_slice(&0x01FF_FFFF_FFFF_FFFFu64.to_be_bytes());
+        zero_mkv.extend_from_slice(&ebml_element(0x15_49_A966, &info_body));
+        let zero_path = zero_dir.join("empty.mkv");
+        fs::write(&zero_path, &zero_mkv).unwrap();
+        let zero_journal = zero_dir.join("empty.markers.json");
+        fs::write(
+            &zero_journal,
+            "{\"v\":1,\"kind\":\"marker\",\"id\":1,\"at_ms\":500,\"label\":\"MustSurviveJournal\",\"source\":\"rpc\",\"metadata\":null}\n",
+        )
+        .unwrap();
+
+        let zero_res = salvage_recordings(&zero_dir).unwrap();
+        assert_eq!(zero_res["finalized"][0]["recovered"], json!(false));
+        assert_eq!(zero_res["finalized"][0]["chapters"], json!(0));
+        let held = MarkerJournal::open_path(&zero_journal).unwrap().read().unwrap();
+        assert!(
+            !held.finalized,
+            "zero-frame unrecoverable media must leave journal unfinished rather than sealing chapters=0"
+        );
+        assert_eq!(held.markers.len(), 1);
+        assert_eq!(unfinished_recordings(&zero_dir).unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iso_fragmented_duration_and_zero_frame_salvage_preserve_markers() {
+        let dir = std::env::temp_dir().join(format!(
+            "lcm-iso-frag-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Build minimal ftyp + moov (mvhd.duration=0, trak id=1 mdhd timescale=30, mvex/trex)
+        let ftyp = iso_box_of(b"ftyp", b"isom\x00\x00\x02\x00isomiso6mp41").unwrap();
+        let mut mvhd_body = vec![0u8; 100];
+        mvhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes()); // timescale = 1000
+        // duration at 16..20 stays 0!
+        let mvhd = iso_box_of(b"mvhd", &mvhd_body).unwrap();
+
+        let mut tkhd_body = vec![0u8; 84];
+        tkhd_body[12..16].copy_from_slice(&1u32.to_be_bytes()); // track_id = 1
+        let tkhd = iso_box_of(b"tkhd", &tkhd_body).unwrap();
+
+        let mut mdhd_body = vec![0u8; 24];
+        mdhd_body[12..16].copy_from_slice(&30u32.to_be_bytes()); // timescale = 30
+        let mdhd = iso_box_of(b"mdhd", &mdhd_body).unwrap();
+        let mdia = iso_box_of(b"mdia", &mdhd).unwrap();
+        let mut trak_body = tkhd;
+        trak_body.extend_from_slice(&mdia);
+        let trak = iso_box_of(b"trak", &trak_body).unwrap();
+
+        let mut trex_body = vec![0u8; 24];
+        trex_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+        trex_body[12..16].copy_from_slice(&1u32.to_be_bytes()); // default dur = 1 tick
+        trex_body[16..20].copy_from_slice(&4u32.to_be_bytes()); // default size = 4 bytes
+        let trex = iso_box_of(b"trex", &trex_body).unwrap();
+        let mvex = iso_box_of(b"mvex", &trex).unwrap();
+
+        let mut moov_body = mvhd;
+        moov_body.extend_from_slice(&trak);
+        moov_body.extend_from_slice(&mvex);
+        let moov = iso_box_of(b"moov", &moov_body).unwrap();
+
+        // Build one complete moof+mdat with 60 samples (60 / 30 = 2000 ms).
+        let build_frag = |seq: u32, tfdt_ticks: u64, sample_count: u32, payload_bytes: usize| -> Vec<u8> {
+            let mut mfhd = vec![0u8; 8];
+            mfhd[4..8].copy_from_slice(&seq.to_be_bytes());
+            let mfhd_box = iso_box_of(b"mfhd", &mfhd).unwrap();
+
+            let mut tfhd = vec![0u8; 8];
+            tfhd[1] = 0x02; // default-base-is-moof (0x020000)
+            tfhd[4..8].copy_from_slice(&1u32.to_be_bytes());
+            let tfhd_box = iso_box_of(b"tfhd", &tfhd).unwrap();
+
+            let mut tfdt = vec![0u8; 12];
+            tfdt[0] = 1; // version 1
+            tfdt[4..12].copy_from_slice(&tfdt_ticks.to_be_bytes());
+            let tfdt_box = iso_box_of(b"tfdt", &tfdt).unwrap();
+
+            // Probe trun size (flags = 0x000301: data_offset + duration + size).
+            let trun_len = 8 + 8 + 4 + (sample_count as usize) * 8;
+            let moof_len = 8 + mfhd_box.len() + 8 + tfhd_box.len() + tfdt_box.len() + trun_len;
+            let data_offset = (moof_len + 8) as i32;
+
+            let mut trun = Vec::with_capacity(8 + 4 + (sample_count as usize) * 8);
+            trun.extend_from_slice(&0x0000_0301u32.to_be_bytes());
+            trun.extend_from_slice(&sample_count.to_be_bytes());
+            trun.extend_from_slice(&data_offset.to_be_bytes());
+            for _ in 0..sample_count {
+                trun.extend_from_slice(&1u32.to_be_bytes()); // duration = 1
+                trun.extend_from_slice(&4u32.to_be_bytes()); // size = 4
+            }
+            let trun_box = iso_box_of(b"trun", &trun).unwrap();
+            let mut traf_body = tfhd_box;
+            traf_body.extend_from_slice(&tfdt_box);
+            traf_body.extend_from_slice(&trun_box);
+            let traf_box = iso_box_of(b"traf", &traf_body).unwrap();
+            let mut moof_body = mfhd_box;
+            moof_body.extend_from_slice(&traf_box);
+            let moof_box = iso_box_of(b"moof", &moof_body).unwrap();
+            assert_eq!(moof_box.len(), moof_len);
+
+            let mut out = moof_box;
+            let declared_mdat = (8 + sample_count * 4) as u32;
+            out.extend_from_slice(&declared_mdat.to_be_bytes());
+            out.extend_from_slice(b"mdat");
+            out.extend(std::iter::repeat(0x42u8).take(payload_bytes));
+            out
+        };
+
+        // 1. Complete 60-sample fragment (2000ms) + torn 2nd fragment where 15 of 30 samples fit (500ms) -> 2500ms.
+        let mut torn_fmp4 = ftyp.clone();
+        torn_fmp4.extend_from_slice(&moov);
+        torn_fmp4.extend_from_slice(&build_frag(1, 0, 60, 60 * 4));
+        torn_fmp4.extend_from_slice(&build_frag(2, 60, 30, 15 * 4 + 2)); // 15 whole + 2 torn bytes
+        let torn_path = dir.join("torn_fmp4.mp4");
+        fs::write(&torn_path, &torn_fmp4).unwrap();
+        assert_eq!(media_duration_ms(&torn_path).unwrap(), 2500);
+
+        // 2. Zero-frame unfinalized hybrid_mp4 (ftyp + moov only, 0 fragments):
+        //    salvage_recordings must NOT seal the journal with chapters: 0!
+        let zero_dir = dir.join("zero-iso");
+        fs::create_dir_all(&zero_dir).unwrap();
+        let mut zero_iso = ftyp;
+        zero_iso.extend_from_slice(&moov);
+        fs::write(zero_dir.join("empty.mp4"), &zero_iso).unwrap();
+        let zero_journal = zero_dir.join("empty.markers.json");
+        fs::write(
+            &zero_journal,
+            "{\"v\":1,\"kind\":\"marker\",\"id\":1,\"at_ms\":500,\"label\":\"KeepIsoJournal\",\"source\":\"rpc\",\"metadata\":null}\n",
+        )
+        .unwrap();
+        let zero_res = salvage_recordings(&zero_dir).unwrap();
+        assert_eq!(zero_res["finalized"][0]["recovered"], json!(false));
+        assert_eq!(zero_res["finalized"][0]["chapters"], json!(0));
+        assert!(
+            !MarkerJournal::open_path(&zero_journal).unwrap().read().unwrap().finalized,
+            "zero-frame ISO MP4 must leave unfinished journal intact"
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -1074,8 +1074,14 @@ pub fn write_chpl(chapters: &[Chapter]) -> R<Vec<u8>> {
     body.push(chapters.len() as u8);
     for chapter in chapters {
         validate_chapter_label(&chapter.label)?;
+        let start_100ns = chapter.start_ms.checked_mul(10_000).ok_or_else(|| {
+            format!(
+                "Chapter start time {} ms overflows ISO chpl hundred-nanosecond timestamp range",
+                chapter.start_ms
+            )
+        })?;
         let label = chapter.label.as_bytes();
-        body.extend_from_slice(&chapter.start_ms.saturating_mul(10_000).to_be_bytes());
+        body.extend_from_slice(&start_100ns.to_be_bytes());
         body.push(label.len() as u8);
         body.extend_from_slice(label);
     }
@@ -1140,9 +1146,15 @@ pub fn parse_chpl(bytes: &[u8]) -> R<Vec<Chapter>> {
 /// full length, in hundred-nanosecond units.
 pub fn write_chapter_track(track: &ChapterTrack) -> R<Vec<u8>> {
     validate_chapters(&track.chapters)?;
+    let track_duration_100ns = track.duration_ms.checked_mul(10_000).ok_or_else(|| {
+        format!(
+            "Chapter track duration {} ms overflows hundred-nanosecond timestamp range",
+            track.duration_ms
+        )
+    })?;
     let mut body = Vec::new();
     body.extend_from_slice(&(track.chapters.len() as u32).to_be_bytes());
-    body.extend_from_slice(&track.duration_ms.saturating_mul(10_000).to_be_bytes());
+    body.extend_from_slice(&track_duration_100ns.to_be_bytes());
     for (index, chapter) in track.chapters.iter().enumerate() {
         refuse_provenance_text(&chapter.label, "chapter label")?;
         let end_ms = if index + 1 < track.chapters.len() {
@@ -1156,13 +1168,23 @@ pub fn write_chapter_track(track: &ChapterTrack) -> R<Vec<u8>> {
                 track.duration_ms
             ));
         }
+        let start_100ns = chapter.start_ms.checked_mul(10_000).ok_or_else(|| {
+            format!(
+                "Chapter start time {} ms overflows hundred-nanosecond timestamp range",
+                chapter.start_ms
+            )
+        })?;
+        let dur_100ns = (end_ms - chapter.start_ms)
+            .checked_mul(10_000)
+            .ok_or_else(|| {
+                format!(
+                    "Chapter duration {} ms overflows hundred-nanosecond timestamp range",
+                    end_ms - chapter.start_ms
+                )
+            })?;
         let label = chapter.label.as_bytes();
-        body.extend_from_slice(&chapter.start_ms.saturating_mul(10_000).to_be_bytes());
-        body.extend_from_slice(
-            &(end_ms - chapter.start_ms)
-                .saturating_mul(10_000)
-                .to_be_bytes(),
-        );
+        body.extend_from_slice(&start_100ns.to_be_bytes());
+        body.extend_from_slice(&dur_100ns.to_be_bytes());
         body.extend_from_slice(&(label.len() as u32).to_be_bytes());
         body.extend_from_slice(label);
     }

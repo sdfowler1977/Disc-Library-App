@@ -3115,7 +3115,13 @@ fn open_recording(
         SystemTime::now(),
         parsed_container.key(),
     );
-    if parsed_container != crate::container_recording::RecordingContainer::Mp4 {
+    let registry = crate::engine_cli::runtime_settings().ok();
+    let live_settings = live_chapter_markers::LiveSettings::from_registry(
+        registry.as_ref().unwrap_or(&crate::settings_registry::SettingsRegistry::default()),
+    );
+    let needs_split = !live_settings.split_mode.trim().is_empty()
+        && !live_settings.split_mode.eq_ignore_ascii_case("none");
+    if parsed_container != crate::container_recording::RecordingContainer::Mp4 || needs_split {
         let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
             parsed_container,
             config.width as usize,
@@ -3124,8 +3130,8 @@ fn open_recording(
             settings.studio.video_bitrate_kbps.max(64),
             Some((48_000, 2)),
         );
-        if let Ok(reg) = crate::engine_cli::runtime_settings() {
-            opts.apply_registry(&reg)?;
+        if let Some(reg) = registry.as_ref() {
+            opts.apply_registry(reg)?;
         }
         opts.container = parsed_container;
         opts.rate_control = settings.studio.rate_control.clone();
@@ -3134,9 +3140,7 @@ fn open_recording(
         let mut sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
         let markers = live_chapter_markers::LiveMarkerSession::start(
             output.clone(),
-            live_chapter_markers::LiveSettings::from_registry(
-                &crate::engine_cli::runtime_settings().unwrap_or_default(),
-            ),
+            live_settings,
         )?;
         live_chapter_markers::attach_pause_controller(&markers, pause);
         sink.attach_markers(markers)?;
@@ -3198,17 +3202,17 @@ fn open_recording(
     );
     let markers = live_chapter_markers::LiveMarkerSession::start(
         output.clone(),
-        live_chapter_markers::LiveSettings::from_registry(
-            &crate::engine_cli::runtime_settings().unwrap_or_default(),
-        ),
+        live_settings,
     )?;
     live_chapter_markers::attach_pause_controller(&markers, pause);
-    // The Media Foundation writer holds no marker session of its own, so the
-    // recording registers the session itself and guards it with an RAII guard.
+    // The Media Foundation writer holds no marker session of its own and does
+    // not support segment rotation, so the recording registers the session
+    // itself, marks splitting unsupported, and guards it with an RAII guard.
     {
         let mut held = markers
             .lock()
             .map_err(|_| "The marker session is busy".to_owned())?;
+        held.set_split_supported(false);
         held.begin_segment(output.clone(), 0);
     }
     live_chapter_markers::register(markers.clone());

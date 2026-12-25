@@ -1901,7 +1901,15 @@ fn open_basic_recorder(
     let out = plan_output_path(out_dir, episode_title, SystemTime::now(), parsed_container.key());
     let width = video.width as usize;
     let height = video.height as usize;
-    let (writer, markers) = if parsed_container == crate::container_recording::RecordingContainer::Mp4 {
+    let registry = crate::engine_cli::runtime_settings().ok();
+    let live_settings = live_chapter_markers::LiveSettings::from_registry(
+        registry.as_ref().unwrap_or(&crate::settings_registry::SettingsRegistry::default()),
+    );
+    let needs_split = !live_settings.split_mode.trim().is_empty()
+        && !live_settings.split_mode.eq_ignore_ascii_case("none");
+    let (writer, markers) = if parsed_container == crate::container_recording::RecordingContainer::Mp4
+        && !needs_split
+    {
         let mut mf = win::Mp4SinkWriter::create()?;
         match encoder {
             EncoderPreference::Hardware => mf.enable_hardware_transforms()?,
@@ -1917,15 +1925,14 @@ fn open_basic_recorder(
         // failed open cannot leave global CURRENT populated.
         let markers = live_chapter_markers::LiveMarkerSession::start(
             out.clone(),
-            live_chapter_markers::LiveSettings::from_registry(
-                &crate::engine_cli::runtime_settings().unwrap_or_default(),
-            ),
+            live_settings,
         )?;
         live_chapter_markers::attach_pause_controller(&markers, pause);
         {
             let mut held = markers
                 .lock()
                 .map_err(|_| "The marker session is busy".to_owned())?;
+            held.set_split_supported(false);
             held.begin_segment(out.clone(), 0);
         }
         live_chapter_markers::register(markers.clone());
@@ -1943,16 +1950,14 @@ fn open_basic_recorder(
             (video.bitrate_bps / 1_000).max(64) as u32,
             a_fmt,
         );
-        if let Ok(reg) = crate::engine_cli::runtime_settings() {
-            let _ = opts.apply_registry(&reg);
+        if let Some(reg) = registry.as_ref() {
+            let _ = opts.apply_registry(reg);
         }
         opts.container = parsed_container;
         let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
         let markers = live_chapter_markers::LiveMarkerSession::start(
             out.clone(),
-            live_chapter_markers::LiveSettings::from_registry(
-                &crate::engine_cli::runtime_settings().unwrap_or_default(),
-            ),
+            live_settings,
         )?;
         live_chapter_markers::attach_pause_controller(&markers, pause);
         sink.attach_markers(markers)?;

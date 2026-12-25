@@ -5437,6 +5437,21 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
         "live_chapter_markers" => {
+            crate::live_chapter_markers::register_fragmented_iso_salvager(|path| {
+                let summary = crate::crash_safe_mp4::inspect(path)?;
+                let total_samples: usize = summary.tracks.iter().map(|t| t.samples).sum();
+                if summary.fragments == 0 || total_samples == 0 {
+                    return Ok(None);
+                }
+                let recovered = crate::crash_safe_mp4::recover(path)?;
+                let duration_ms = recovered
+                    .tracks
+                    .iter()
+                    .map(|t| t.duration_ms)
+                    .max()
+                    .unwrap_or(0);
+                Ok(Some(duration_ms))
+            });
             let live = crate::live_chapter_markers::current();
             if let (Some(session), Ok(reg)) = (&live, runtime_settings()) {
                 if let Ok(mut held) = session.lock() {
