@@ -3124,10 +3124,12 @@ impl App {
         if let Some(handle) = self.capture.take() {
             let finished = match handle {
                 crate::capture::ActiveCapture::Window(handle) => {
-                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
+                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend, Vec::new()))
                 }
                 crate::capture::ActiveCapture::Engine(handle) => {
-                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
+                    handle
+                        .stop()
+                        .map(|s| (s.output, s.frames, s.duration_ms, s.backend, s.warnings))
                 }
             };
             if let Ok((packets, bytes)) = self.mcp.replay_stats() {
@@ -3142,7 +3144,7 @@ impl App {
                 &mut self.stream_deck,
             );
             match finished {
-                Ok((output, frames, duration_ms, backend)) => {
+                Ok((output, frames, duration_ms, backend, warnings)) => {
                     let title = {
                         let t = self.cap_title.trim();
                         if t.is_empty() {
@@ -3151,24 +3153,31 @@ impl App {
                             t.to_string()
                         }
                     };
+                    let warning_note = if warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", warnings.join("; "))
+                    };
                     let mut j = Job::new(output.clone(), None);
                     j.name = title;
                     j.phase = "Saved".into();
                     j.pct = 1.0;
                     j.saved = output.clone();
                     j.note = format!(
-                        "Stream capture ({} frames, {:.1}s, {})",
+                        "Stream capture ({} frames, {:.1}s, {}){}",
                         frames,
                         duration_ms as f64 / 1000.0,
-                        backend
+                        backend,
+                        warning_note
                     );
                     let _ = j.persist();
                     self.jobs.insert(0, j);
                     self.status = format!(
-                        "Saved capture {} ({} frames, {:.1}s)",
+                        "Saved capture {} ({} frames, {:.1}s){}",
                         output.display(),
                         frames,
-                        duration_ms as f64 / 1000.0
+                        duration_ms as f64 / 1000.0,
+                        warning_note
                     );
                 }
                 Err(e) => {

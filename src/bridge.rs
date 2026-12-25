@@ -494,7 +494,7 @@ impl StudioState {
         let auto_rules = limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
         sync_auto_switcher(&control, hotkeys.as_ref(), auto_rules);
         Ok(Self {
-            scenes: SceneSet::load().unwrap_or_else(|_| SceneSet::default_set()),
+            scenes: SceneSet::load_or_default()?,
             settings,
             capture: None,
             stream: None,
@@ -2185,17 +2185,20 @@ impl Studio {
                         &session_events,
                         active_audio_sources.max(1),
                     );
-                    let event = self.log(
-                        &mut st,
-                        "capture_stopped",
-                        &format!(
-                            "name={} frames={} duration_ms={} output={}",
-                            running.name,
-                            summary.frames,
-                            summary.duration_ms,
-                            summary.output.display()
-                        ),
+                    let mut detail = format!(
+                        "name={} frames={} duration_ms={} output={}",
+                        running.name,
+                        summary.frames,
+                        summary.duration_ms,
+                        summary.output.display()
                     );
+                    if let Some(sidecar) = &summary.chapters_sidecar {
+                        detail.push_str(&format!(" chapters={}", sidecar.display()));
+                    }
+                    for warning in &summary.warnings {
+                        detail.push_str(&format!("; {warning}"));
+                    }
+                    let event = self.log(&mut st, "capture_stopped", &detail);
                     let mut receipt = json!({
                         "stopped": true,
                         "name": running.name,
@@ -2204,6 +2207,12 @@ impl Studio {
                         "duration_ms": summary.duration_ms,
                         "backend": summary.backend,
                     });
+                    if let Some(sidecar) = &summary.chapters_sidecar {
+                        receipt["chapters_sidecar"] = json!(sidecar.display().to_string());
+                    }
+                    if !summary.warnings.is_empty() {
+                        receipt["warnings"] = json!(summary.warnings);
+                    }
                     if !post.interchange_files.is_empty() {
                         receipt["interchange_files"] = json!(post.interchange_files);
                     }

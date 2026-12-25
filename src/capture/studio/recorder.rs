@@ -465,6 +465,11 @@ pub struct StudioSummary {
     pub stream: Option<String>,
     /// Why the stream stopped carrying packets, when it did.
     pub stream_failure: Option<String>,
+    /// The chapter sidecar written beside the recording, when one was written.
+    pub chapters_sidecar: Option<PathBuf>,
+    /// Things that went wrong beside the recording itself, reported truthfully
+    /// instead of being swallowed.
+    pub warnings: Vec<String>,
 }
 
 /// A running studio capture.
@@ -593,8 +598,7 @@ fn run(
     control: Option<Arc<Mutex<LiveCaptureControl>>>,
     pause: Arc<Mutex<PauseController>>,
 ) -> R<StudioSummary> {
-    let mut scenes =
-        super::scene::SceneSet::load().unwrap_or_else(|_| super::scene::SceneSet::default_set());
+    let mut scenes = super::scene::SceneSet::load_or_default()?;
     let pre_resolved_display = if scenes
         .active_scene()
         .is_some_and(scene_tracks_display_bounds)
@@ -1146,6 +1150,8 @@ fn run(
     }
     ad_skip_gate.store(false, Ordering::Relaxed);
     session.finish()?;
+    let mut chapters_sidecar = None;
+    let mut warnings = Vec::new();
     if auto_chapter_markers && !chapter_markers.is_empty() {
         let sidecar = output.with_extension("chapters.json");
         let entries: Vec<serde_json::Value> = chapter_markers
@@ -1163,8 +1169,15 @@ fn run(
             "ads_skipped_frames": ads_skipped_frames,
             "chapters": entries,
         });
-        if let Ok(text) = serde_json::to_string_pretty(&payload) {
-            let _ = std::fs::write(sidecar, text);
+        match serde_json::to_string_pretty(&payload)
+            .map_err(|e| e.to_string())
+            .and_then(|text| std::fs::write(&sidecar, text).map_err(|e| e.to_string()))
+        {
+            Ok(()) => chapters_sidecar = Some(sidecar),
+            Err(reason) => warnings.push(format!(
+                "the chapter sidecar beside {} was not written: {reason}",
+                output.display()
+            )),
         }
     }
 
@@ -1200,6 +1213,8 @@ fn run(
             Some(endpoints.join("; "))
         },
         stream_failure,
+        chapters_sidecar,
+        warnings,
     })
 }
 
@@ -1250,6 +1265,18 @@ struct AudioMixDspConfig {
     compressor_thresh_lin: f64,
     compressor_ratio: f64,
     limiter_enabled: bool,
+    /// `audio.attack_ms` - the attack time of every effect with an attack
+    /// parameter (gate, compressor, limiter).
+    attack_ms: f64,
+    /// `audio.release_ms` - the release time of every effect with a release
+    /// parameter (gate, compressor, limiter).
+    release_ms: f64,
+    /// `audio.lookahead_ms` - the advance knowledge the limiter gets of the
+    /// signal.
+    lookahead_ms: f64,
+    /// `audio.ceiling_db` - the loudest peak the output may reach, in decibels
+    /// below full scale.
+    ceiling_db: f64,
     eq_enabled: bool,
     restoration_preset: String,
     meter_type: String,
@@ -1274,6 +1301,10 @@ impl AudioMixDspConfig {
                 compressor_thresh_lin: 10.0_f64.powf(-18.0 / 20.0),
                 compressor_ratio: 4.0,
                 limiter_enabled: true,
+                attack_ms: 1.0,
+                release_ms: 60.0,
+                lookahead_ms: 5.0,
+                ceiling_db: -1.0,
                 eq_enabled: false,
                 restoration_preset: "off".into(),
                 meter_type: "true_peak".into(),
@@ -1343,6 +1374,10 @@ impl AudioMixDspConfig {
             compressor_thresh_lin: 10.0_f64.powf(thresh_db / 20.0),
             compressor_ratio: ratio,
             limiter_enabled: r.get_bool("audio.limiter_enabled").unwrap_or(true),
+            attack_ms: r.get_float("audio.attack_ms").unwrap_or(1.0),
+            release_ms: r.get_float("audio.release_ms").unwrap_or(60.0),
+            lookahead_ms: r.get_float("audio.lookahead_ms").unwrap_or(5.0),
+            ceiling_db: r.get_float("audio.ceiling_db").unwrap_or(-1.0),
             eq_enabled: r.get_bool("audio.eq_enabled").unwrap_or(false),
             restoration_preset: r
                 .get_text("audio.restoration_preset")
@@ -1356,6 +1391,16 @@ impl AudioMixDspConfig {
 #[derive(Default)]
 struct AudioMixDspState {
     gate_open: bool,
+    /// The gate's current linear gain (0 closed, 1 open), moved toward its
+    /// target over the configured attack and release times.
+    gate_gain: f64,
+    /// The compressor's current gain reduction in decibels (0 transparent).
+    comp_gain_db: f64,
+    /// The limiter's delay line: the stereo frames queued for output, holding
+    /// exactly the configured lookahead of the signal.
+    limiter_delay: std::collections::VecDeque<f64>,
+    /// The limiter's current gain reduction in decibels (0 transparent).
+    limiter_gain_db: f64,
     hp_prev_in: [f64; 2],
     hp_prev_out: [f64; 2],
 }
@@ -1701,10 +1746,23 @@ fn mix_scene_audio(
         } else if peak_norm >= dsp.noise_gate_open_lin {
             dsp_state.gate_open = true;
         }
-        if !dsp_state.gate_open {
-            for s in &mut samples {
-                *s = 0.0;
-            }
+        // The gate gain moves toward its target one sample at a time over the
+        // configured attack (`audio.attack_ms`) when opening and release
+        // (`audio.release_ms`) when closing, so those settings shape the gate
+        // instead of a hard cut.
+        let target = if dsp_state.gate_open { 1.0 } else { 0.0 };
+        let coefficient = if target > dsp_state.gate_gain {
+            one_pole_coefficient(dsp.attack_ms)
+        } else {
+            one_pole_coefficient(dsp.release_ms)
+        };
+        let step = (target - dsp_state.gate_gain) * coefficient;
+        for s in &mut samples {
+            dsp_state.gate_gain += step;
+            *s *= dsp_state.gate_gain;
+        }
+        if (target - dsp_state.gate_gain).abs() < 1e-4 {
+            dsp_state.gate_gain = target;
         }
     }
     if dsp.eq_enabled {
@@ -1724,16 +1782,37 @@ fn mix_scene_audio(
     if dsp.compressor_enabled {
         let thresh = dsp.compressor_thresh_lin * 32768.0;
         let inv_ratio = 1.0 / dsp.compressor_ratio.max(1.0);
+        // The applied gain moves toward the compressed curve over the
+        // configured attack (`audio.attack_ms`) and back over the release
+        // (`audio.release_ms`), so those settings shape the compressor.
+        let attack = one_pole_coefficient(dsp.attack_ms);
+        let release = one_pole_coefficient(dsp.release_ms);
         for s in &mut samples {
             let av = s.abs();
-            if av > thresh && thresh > 0.0 {
-                let compressed = thresh + (av - thresh) * inv_ratio;
-                *s = compressed.copysign(*s);
-            }
+            let target_db = if av > thresh && thresh > 0.0 {
+                20.0 * ((thresh + (av - thresh) * inv_ratio) / av).log10()
+            } else {
+                0.0
+            };
+            let coefficient = if target_db < dsp_state.comp_gain_db {
+                attack
+            } else {
+                release
+            };
+            dsp_state.comp_gain_db += (target_db - dsp_state.comp_gain_db) * coefficient;
+            *s *= 10.0f64.powf(dsp_state.comp_gain_db / 20.0);
         }
     }
+    // The limiter is a lookahead peak limiter: `audio.lookahead_ms` gives the
+    // gain envelope advance knowledge of the signal, `audio.attack_ms` and
+    // `audio.release_ms` shape how the gain moves, and `audio.ceiling_db` sets
+    // the maximum peak. The brickwall clamp below stays as the output safety
+    // net at the same ceiling.
+    if dsp.limiter_enabled && !samples.is_empty() {
+        limit_samples_with_lookahead(&mut samples, dsp_state, dsp);
+    }
     let ceiling = if dsp.limiter_enabled {
-        29_204.0 // -1.0 dBFS true-peak brickwall ceiling
+        limiter_ceiling(dsp.ceiling_db)
     } else {
         f64::from(i16::MAX)
     };
@@ -1761,6 +1840,84 @@ fn mix_scene_audio(
         isolated_desktop,
         measured,
     })
+}
+
+/// The one-pole smoothing coefficient for one sample at 48 kHz for a time
+/// constant given in milliseconds. The live audio chain runs at 48 kHz, so 48
+/// samples make up one millisecond.
+fn one_pole_coefficient(time_ms: f64) -> f64 {
+    1.0 - (-1.0 / (time_ms.max(0.01) * 48.0)).exp()
+}
+
+/// The linear output ceiling for a ceiling given in decibels below full scale.
+/// Full scale is 32768, so -1.0 dB is the -1 dBFS brickwall the product ships.
+fn limiter_ceiling(ceiling_db: f64) -> f64 {
+    32768.0 * 10.0f64.powf(ceiling_db.clamp(-60.0, 0.0) / 20.0)
+}
+
+/// Apply the product's lookahead peak limiter to one mixed block. The
+/// configured lookahead (`audio.lookahead_ms`) delays the signal so the gain
+/// envelope sees the peaks coming; `audio.attack_ms` and `audio.release_ms`
+/// shape how fast the gain moves; `audio.ceiling_db` is the maximum peak above
+/// full scale. The delay line and the gain envelope live in the state, so the
+/// limiter runs continuously across blocks.
+fn limit_samples_with_lookahead(
+    samples: &mut [f64],
+    dsp_state: &mut AudioMixDspState,
+    dsp: &AudioMixDspConfig,
+) {
+    let ceiling_lin = limiter_ceiling(dsp.ceiling_db);
+    let lookahead_frames = (dsp.lookahead_ms.max(0.0) * 48.0).round() as usize;
+    let attack = one_pole_coefficient(dsp.attack_ms);
+    let release = one_pole_coefficient(dsp.release_ms);
+    let move_gain = |state: &mut AudioMixDspState, peak: f64| -> f64 {
+        let target_db = if peak > ceiling_lin {
+            20.0 * (ceiling_lin / peak).log10()
+        } else {
+            0.0
+        };
+        let coefficient = if target_db < state.limiter_gain_db {
+            attack
+        } else {
+            release
+        };
+        state.limiter_gain_db += (target_db - state.limiter_gain_db) * coefficient;
+        10.0f64.powf(state.limiter_gain_db / 20.0)
+    };
+    if lookahead_frames == 0 {
+        // No lookahead: an instantaneous peak limiter with the same envelope.
+        for pair in samples.chunks_exact_mut(2) {
+            let peak = pair[0].abs().max(pair[1].abs());
+            let gain = move_gain(dsp_state, peak);
+            pair[0] *= gain;
+            pair[1] *= gain;
+        }
+        return;
+    }
+    // Keep the delay line at exactly `lookahead_frames` stereo frames, pre-filled
+    // with silence, so every output frame has its full lookahead window queued.
+    // The line tracks the configured lookahead in both directions: lowering
+    // `audio.lookahead_ms` mid-recording shortens the delay it introduces.
+    while dsp_state.limiter_delay.len() > lookahead_frames * 2 {
+        dsp_state.limiter_delay.pop_front();
+    }
+    while dsp_state.limiter_delay.len() < lookahead_frames * 2 {
+        dsp_state.limiter_delay.push_back(0.0);
+    }
+    for pair in samples.chunks_exact_mut(2) {
+        dsp_state.limiter_delay.push_back(pair[0]);
+        dsp_state.limiter_delay.push_back(pair[1]);
+        let y0 = dsp_state.limiter_delay.pop_front().unwrap_or(0.0);
+        let y1 = dsp_state.limiter_delay.pop_front().unwrap_or(0.0);
+        // The lookahead window is the frames queued behind the one being output.
+        let mut peak = y0.abs().max(y1.abs());
+        for &queued in dsp_state.limiter_delay.iter().take(lookahead_frames * 2) {
+            peak = peak.max(queued.abs());
+        }
+        let gain = move_gain(dsp_state, peak);
+        pair[0] = y0 * gain;
+        pair[1] = y1 * gain;
+    }
 }
 
 pub fn parse_color_source_bgra(id: &str) -> [u8; 4] {
@@ -3736,6 +3893,94 @@ mod tests {
             samples: vec![0; 256],
         };
         assert_eq!(measure_k_weighted_lufs(&silent), -70.0);
+    }
+
+    /// Mix one loud 1 kHz tone through the live chain with the given
+    /// `audio.ceiling_db` and `audio.lookahead_ms` and return the loudest
+    /// output sample. The gate and compressor stay off (the `None` registry
+    /// defaults), so the limiter is the only effect acting on the tone.
+    fn mixed_peak_with_dsp(ceiling_db: f64, lookahead_ms: f64) -> i16 {
+        let mut session = session();
+        let mut mic_samples = Vec::with_capacity(2048);
+        for i in 0..1024usize {
+            let t = i as f64 / 48_000.0;
+            let s = (2.0 * std::f64::consts::PI * 1_000.0 * t).sin() * 20_000.0;
+            mic_samples.push(s.round() as i16);
+            mic_samples.push(s.round() as i16);
+        }
+        let mic = AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: mic_samples,
+        };
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        dsp.ceiling_db = ceiling_db;
+        dsp.lookahead_ms = lookahead_ms;
+        let mut state = AudioMixDspState::default();
+        let result = mix_scene_audio(
+            &mut session,
+            0,
+            None,
+            Some(mic),
+            &Default::default(),
+            &Default::default(),
+            &dsp,
+            &mut state,
+        )
+        .unwrap();
+        result
+            .program
+            .expect("the mixed program must be produced")
+            .samples
+            .iter()
+            .map(|s| s.abs())
+            .max()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_audio_dsp_settings_are_read_from_the_registry() {
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+        let mut registry = SettingsRegistry::new();
+        registry
+            .set_user("audio.attack_ms", SettingValue::Float(7.5))
+            .unwrap();
+        registry
+            .set_user("audio.release_ms", SettingValue::Float(250.0))
+            .unwrap();
+        registry
+            .set_user("audio.lookahead_ms", SettingValue::Float(12.0))
+            .unwrap();
+        registry
+            .set_user("audio.ceiling_db", SettingValue::Float(-6.0))
+            .unwrap();
+        let dsp = AudioMixDspConfig::from_registry(Some(&registry));
+        assert_eq!(dsp.attack_ms, 7.5);
+        assert_eq!(dsp.release_ms, 250.0);
+        assert_eq!(dsp.lookahead_ms, 12.0);
+        assert_eq!(dsp.ceiling_db, -6.0);
+    }
+
+    #[test]
+    fn the_audio_ceiling_setting_shapes_the_mixed_output() {
+        // `audio.ceiling_db` -20 clamps the output at 3277, while -1 (29204)
+        // lets the 20000-peak tone through, so the setting is not dead.
+        let low = mixed_peak_with_dsp(-20.0, 5.0);
+        let high = mixed_peak_with_dsp(-1.0, 5.0);
+        assert!(low <= 3400, "the -20 dB ceiling must clamp the output, got {low}");
+        assert!(high > 5000, "the -1 dB ceiling must pass the tone, got {high}");
+        assert!(high > low, "a higher ceiling must allow a higher peak");
+    }
+
+    #[test]
+    fn the_audio_lookahead_setting_delays_the_limiter_output() {
+        // A 5 ms lookahead (240 frames) still passes the tone through the
+        // block; a 100 ms lookahead (4800 frames) holds the whole block inside
+        // the delay line, so the first block comes out silent.
+        let short = mixed_peak_with_dsp(-1.0, 5.0);
+        let long = mixed_peak_with_dsp(-1.0, 100.0);
+        assert!(short > 5000, "a short lookahead must pass the tone, got {short}");
+        assert_eq!(long, 0, "a lookahead longer than the block must delay it out");
     }
 
     #[test]

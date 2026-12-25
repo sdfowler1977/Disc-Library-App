@@ -3141,7 +3141,7 @@ pub struct WhipStreamSink {
 fn configured_whip_audio_bitrate_kbps() -> u32 {
     crate::engine_cli::runtime_settings()
         .ok()
-        .and_then(|reg| reg.get_int("audio.track1_bitrate_kbps").ok())
+        .and_then(|reg| reg.get_int("audio.bitrate_kbps").ok())
         .map(|v| (v as u32).clamp(32, 256))
         .unwrap_or(128)
 }
@@ -4868,5 +4868,34 @@ mod tests {
             seqs.iter().filter(|&&s| s == 1).count() >= 2,
             "server must receive both original and NACK-retransmitted AV1 SRTP seq 1, got {seqs:?}"
         );
+    }
+
+    #[test]
+    fn the_whip_audio_bitrate_reads_the_one_registered_audio_bitrate_key() {
+        let _env = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("whip-audio-bitrate");
+        // With no saved override the registered budget holds: one name, one budget.
+        std::fs::write(dir.path.join("studio.json"), r#"{"overrides":{}}"#).unwrap();
+        assert_eq!(configured_whip_audio_bitrate_kbps(), 192);
+        // The registered `audio.bitrate_kbps` key is the stream's audio track budget.
+        std::fs::write(
+            dir.path.join("studio.json"),
+            r#"{"overrides":{"audio.bitrate_kbps":96}}"#,
+        )
+        .unwrap();
+        assert_eq!(configured_whip_audio_bitrate_kbps(), 96);
+        // The budget stays inside the range the Opus encoder accepts.
+        std::fs::write(
+            dir.path.join("studio.json"),
+            r#"{"overrides":{"audio.bitrate_kbps":9999}}"#,
+        )
+        .unwrap();
+        assert_eq!(configured_whip_audio_bitrate_kbps(), 256);
+        std::fs::write(
+            dir.path.join("studio.json"),
+            r#"{"overrides":{"audio.bitrate_kbps":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(configured_whip_audio_bitrate_kbps(), 32);
     }
 }

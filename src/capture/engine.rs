@@ -54,6 +54,11 @@ pub struct CaptureSummary {
     pub duration_ms: u64,
     /// What produced the picture and the sound.
     pub backend: String,
+    /// The chapter sidecar written beside the recording, when one was written.
+    pub chapters_sidecar: Option<PathBuf>,
+    /// Things that went wrong beside the recording itself, reported truthfully
+    /// instead of being swallowed.
+    pub warnings: Vec<String>,
 }
 
 /// A running capture, whichever mode it runs.
@@ -116,6 +121,8 @@ impl CaptureHandle {
                     frames: summary.frames,
                     duration_ms: summary.duration_ms,
                     backend: summary.backend,
+                    chapters_sidecar: None,
+                    warnings: Vec::new(),
                 })
             }
             Inner::Studio(handle) => {
@@ -126,6 +133,8 @@ impl CaptureHandle {
                     frames: summary.frames,
                     duration_ms: summary.duration_ms,
                     backend: summary.backend,
+                    chapters_sidecar: summary.chapters_sidecar,
+                    warnings: summary.warnings,
                 })
             }
         }

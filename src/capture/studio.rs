@@ -259,11 +259,12 @@ impl StudioSession {
         Ok(session)
     }
 
-    /// The production entry: load the persisted scene collection - falling
-    /// back to a fresh set when the file is missing or broken - and build the
-    /// session from the persisted settings and active `studio.json` processing.
+    /// The production entry: load the persisted scene collection - a fresh set
+    /// when the file is missing, the file's real error when it is broken - and
+    /// build the session from the persisted settings and active `studio.json`
+    /// processing.
     pub fn load(settings: &EngineSettings) -> R<Self> {
-        let scenes = SceneSet::load().unwrap_or_else(|_| SceneSet::default_set());
+        let scenes = SceneSet::load_or_default()?;
         Self::load_with_scenes(settings, scenes)
     }
 
