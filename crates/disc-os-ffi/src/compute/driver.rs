@@ -35,6 +35,7 @@ struct Api {
     name: unsafe extern "C" fn(*mut c_char, i32, Device) -> i32,
     pci_id: unsafe extern "C" fn(*mut c_char, i32, Device) -> i32,
     total: unsafe extern "C" fn(*mut usize, Device) -> i32,
+    attribute: unsafe extern "C" fn(*mut i32, i32, Device) -> i32,
     mem_info: Option<unsafe extern "C" fn(*mut usize, *mut usize) -> i32>,
     context_create: unsafe extern "C" fn(*mut Handle, u32, Device) -> i32,
     context_set_current: Option<unsafe extern "C" fn(Handle) -> i32>,
@@ -95,6 +96,10 @@ impl Api {
             total: symbol!(
                 "cuDeviceTotalMem_v2",
                 unsafe extern "C" fn(*mut usize, Device) -> i32
+            ),
+            attribute: symbol!(
+                "cuDeviceGetAttribute",
+                unsafe extern "C" fn(*mut i32, i32, Device) -> i32
             ),
             mem_info: {
                 let addr = unsafe { dlsym(library.0, b"cuMemGetInfo_v2\0".as_ptr()) };
@@ -445,6 +450,9 @@ fn device_info(api: &Api, device: Device) -> Result<DeviceInfo, String> {
     let mut name = [0 as c_char; 256];
     let mut pci_id = [0 as c_char; 32];
     let mut total = 0usize;
+    // CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X = 2, MAX_BLOCK_DIM_Y = 3,
+    // MAX_BLOCK_DIM_Z = 4.
+    let mut block_dims = [0i32; 3];
     // SAFETY: Driver writes within the fixed buffer and scalar output.
     unsafe {
         Api::check(
@@ -456,6 +464,13 @@ fn device_info(api: &Api, device: Device) -> Result<DeviceInfo, String> {
             (api.pci_id)(pci_id.as_mut_ptr(), pci_id.len() as i32, device),
             "PCI identity",
         )?;
+        for (extent, attribute) in block_dims.iter_mut().zip([2i32, 3, 4]) {
+            // A failed or negative figure leaves the axis unmeasured,
+            // recorded as zero rather than guessed.
+            if (api.attribute)(extent, attribute, device) != 0 || *extent < 0 {
+                *extent = 0;
+            }
+        }
     }
     name[name.len() - 1] = 0;
     pci_id[pci_id.len() - 1] = 0;
@@ -473,6 +488,11 @@ fn device_info(api: &Api, device: Device) -> Result<DeviceInfo, String> {
         backend: "gpu".into(),
         dedicated_bytes: Some(total as u64),
         shared_bytes: None,
+        workgroup: (
+            block_dims[0] as u32,
+            block_dims[1] as u32,
+            block_dims[2] as u32,
+        ),
     })
 }
 

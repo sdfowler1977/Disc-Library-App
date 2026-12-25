@@ -76,6 +76,9 @@ pub struct DeviceInfo {
     pub backend: String,
     pub dedicated_bytes: Option<u64>,
     pub shared_bytes: Option<u64>,
+    /// The measured maximum local workgroup extents. A zero extent records
+    /// that axis as unmeasured.
+    pub workgroup: (u32, u32, u32),
 }
 
 /// Hardware acceleration capability summary for unified Disc/File and Live
@@ -642,6 +645,16 @@ fn probe_uncached() -> Report {
     }
 }
 
+/// The GPU measurements the driver takes, for the accelerator report to
+/// merge into the device entries it reads from the operating system. The
+/// entries carry the PCI bus ID the driver reports for each device, so the
+/// report can correlate them with its own sysfs entries. Empty when the
+/// driver sees no device.
+#[cfg(target_os = "linux")]
+pub(crate) fn gpu_measurements() -> Vec<DeviceInfo> {
+    driver::probe().0
+}
+
 /// Execute one planar single-channel tile. A returned result represents real
 /// device output; callers may perform deterministic CPU fallback on error.
 pub fn dispatch(
@@ -1054,6 +1067,7 @@ mod tests {
                 backend: "npu".into(),
                 dedicated_bytes: None,
                 shared_bytes: Some(16 << 30),
+                workgroup: (0, 0, 0),
             }],
             npu: npu.map(str::to_owned).map_err(str::to_owned),
             gpu: Err("GPU unavailable".into()),
@@ -1126,6 +1140,7 @@ mod tests {
                     backend: "gpu".into(),
                     dedicated_bytes: Some(24u64 << 30),
                     shared_bytes: None,
+                    workgroup: (0, 0, 0),
                 },
                 DeviceInfo {
                     id: "0000:02:00.0".into(),
@@ -1133,6 +1148,7 @@ mod tests {
                     backend: "gpu".into(),
                     dedicated_bytes: Some(24u64 << 30),
                     shared_bytes: None,
+                    workgroup: (0, 0, 0),
                 },
             ],
             npu: Err("none".into()),
@@ -1153,6 +1169,7 @@ mod tests {
                 backend: "gpu".into(),
                 dedicated_bytes: None,
                 shared_bytes: Some(128u64 << 30),
+                workgroup: (0, 0, 0),
             }],
             npu: Err("none".into()),
             gpu: Ok("ok".into()),

@@ -26,7 +26,7 @@ use std::collections::VecDeque;
 use crate::memory_budget::BudgetPolicy;
 use crate::net::R;
 use crate::npu_scheduler::{Engine, MemoryPool, TileShape};
-use disc_os_ffi::accel::{Device as OsDevice, Kind as OsKind};
+use disc_os_ffi::accel::{Accelerator as OsAccelerator, Kind as OsKind};
 
 // ---------------------------------------------------------------------------
 // Frame geometry, formats, specs, planes and frames
@@ -1114,10 +1114,28 @@ impl DispatchBudget {
     /// system pool is the system ceiling; the accelerator pool is the
     /// accelerator ceiling; a coherent pool is counted once.
     pub fn new(policy: &BudgetPolicy, pool: MemoryPool) -> Self {
+        Self::with_device_bytes(policy, pool, 0)
+    }
+
+    /// A budget controller under the policy's ceiling for the pool,
+    /// additionally capped by the device's own measured memory when the
+    /// device reports any. A measured device memory never raises the pool
+    /// ceiling above the device it describes, and an unmeasured pool ceiling
+    /// stands in on the device's own figure, so an unmeasured pool aggregate
+    /// can never starve a device that carries real memory. A device reporting
+    /// no memory leaves the pool ceiling untouched.
+    pub fn with_device_bytes(policy: &BudgetPolicy, pool: MemoryPool, device_bytes: u64) -> Self {
         let ceiling = match pool {
             MemoryPool::System => policy.system_ceiling(),
             MemoryPool::Accelerator => policy.accelerator_ceiling(),
             MemoryPool::Unified => policy.combined_ceiling(),
+        };
+        let ceiling = match device_bytes {
+            0 => ceiling,
+            measured => match ceiling {
+                0 => measured,
+                pool_ceiling => pool_ceiling.min(measured),
+            },
         };
         Self {
             ceiling,
@@ -1362,21 +1380,104 @@ impl EngineCapability {
 /// invented: an engine is present only when the OS exposes a device that
 /// can carry it. An NPU makes the Hexagon path present; a GPU makes the
 /// Vulkan path present, and on Windows also the DirectML path. The measured
-/// vector length and workgroup limits stay zero here; the platform layer
-/// fills them when it measures the device.
-pub fn capability_scan(devices: &[OsDevice]) -> Vec<EngineCapability> {
+/// figures the report carries fill the capability: the vector length of the
+/// neural device, and the workgroup limits and device memory of the
+/// graphics device. A figure the platform has not measured stays zero.
+pub fn capability_scan(accelerators: &[OsAccelerator]) -> Vec<EngineCapability> {
     let mut capabilities = vec![EngineCapability::cpu()];
-    let has_npu = devices.iter().any(|device| device.kind == OsKind::Npu);
-    let has_gpu = devices.iter().any(|device| device.kind == OsKind::Gpu);
-    if has_npu {
-        capabilities.push(EngineCapability::hexagon(0));
+    // The first device of a kind the platform has measured governs the
+    // engine: a measured device is one the engine can carry, and its
+    // figures fill the capability the binding negotiates against. When no
+    // device of the kind is measured, the first one stands with its
+    // unmeasured figures.
+    let npu = accelerators
+        .iter()
+        .find(|accelerator| accelerator.device.kind == OsKind::Npu && accelerator.vector_bytes > 0)
+        .or_else(|| {
+            accelerators
+                .iter()
+                .find(|accelerator| accelerator.device.kind == OsKind::Npu)
+        });
+    let gpu = accelerators
+        .iter()
+        .find(|accelerator| {
+            accelerator.device.kind == OsKind::Gpu
+                && (accelerator.workgroup != (0, 0, 0) || accelerator.device_bytes > 0)
+        })
+        .or_else(|| {
+            accelerators
+                .iter()
+                .find(|accelerator| accelerator.device.kind == OsKind::Gpu)
+        });
+    if let Some(npu) = npu {
+        capabilities.push(EngineCapability::hexagon(npu.vector_bytes));
     }
-    if has_gpu {
-        capabilities.push(EngineCapability::vulkan((0, 0, 0), 0));
+    if let Some(gpu) = gpu {
+        capabilities.push(EngineCapability::vulkan(gpu.workgroup, gpu.device_bytes));
         #[cfg(windows)]
-        capabilities.push(EngineCapability::direct_ml((0, 0, 0), 0));
+        capabilities.push(EngineCapability::direct_ml(gpu.workgroup, gpu.device_bytes));
     }
     capabilities
+}
+
+/// Lower one job onto the first eligible accelerator engine the capability
+/// scan reports, and execute it on that engine's device. The binding is the
+/// negotiation the device runs under; the deterministic CPU reference stays
+/// the authority, and this reports what the device did or refused. A job
+/// with no eligible accelerator engine, or one the platform has not
+/// measured, stays on the CPU reference.
+fn execute_bound(
+    capabilities: &[EngineCapability],
+    graph: &ComputeGraph,
+    tile: TileShape,
+    samples: &[u8],
+    width: u32,
+    height: u32,
+    scale: usize,
+    mut run_device: impl FnMut(Engine, &[f32], usize, usize, usize) -> Result<Vec<f32>, String>,
+) -> serde_json::Value {
+    let Some((engine, capability)) = [Engine::HexagonNpu, Engine::DirectMl, Engine::Vulkan]
+        .into_iter()
+        .find_map(|engine| {
+            capabilities
+                .iter()
+                .find(|capability| capability.engine == engine && capability.eligible())
+                .map(|capability| (engine, capability))
+        })
+    else {
+        return serde_json::json!({
+            "engine": Engine::Cpu.label(),
+            "bound": false,
+            "executed": false,
+            "error": "no eligible accelerator engine is exposed",
+        });
+    };
+    let binding = match bind(engine, 0, graph, capability, tile) {
+        Ok(binding) => binding,
+        Err(error) => {
+            return serde_json::json!({
+                "engine": engine.label(),
+                "bound": false,
+                "executed": false,
+                "error": error.to_string(),
+            });
+        }
+    };
+    let input: Vec<f32> = samples.iter().map(|&sample| f32::from(sample)).collect();
+    match run_device(engine, &input, width as usize, height as usize, scale) {
+        Ok(values) => serde_json::json!({
+            "engine": engine.label(),
+            "bound": binding.describe(),
+            "executed": true,
+            "device_samples": values.len(),
+        }),
+        Err(error) => serde_json::json!({
+            "engine": engine.label(),
+            "bound": binding.describe(),
+            "executed": false,
+            "error": error,
+        }),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2162,8 +2263,8 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
             .unwrap_or(default_tile_h)
             .min(target_height),
     )?;
-    let devices = disc_os_ffi::accel::probe();
-    let capabilities = capability_scan(&devices);
+    let report = disc_os_ffi::accel::accelerators();
+    let capabilities = capability_scan(&report);
     let dispatch_policy = crate::memory_budget::shared_policy();
     let mut out = serde_json::json!({
         "operation": "accel_kernels",
@@ -2174,12 +2275,12 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
             "system_total_bytes": dispatch_policy.capacity.system_total,
             "system_ceiling_bytes": dispatch_policy.system_ceiling(),
         },
-        "devices": devices
+        "devices": report
             .iter()
-            .map(|device| serde_json::json!({
-                "kind": device.kind.label(),
-                "name": device.name,
-                "path": device.path,
+            .map(|accelerator| serde_json::json!({
+                "kind": accelerator.device.kind.label(),
+                "name": accelerator.device.name,
+                "path": accelerator.device.path,
             }))
             .collect::<Vec<_>>(),
         "engines": capabilities
@@ -2340,6 +2441,21 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
         },
         "deterministic": output == single_worker,
     });
+    // The bound engine executes the job when the operating system's report
+    // measures a capability for it. The CPU reference above stays the
+    // authority; this reports what the device did or refused.
+    out["execution"] = execute_bound(
+        &capabilities,
+        &graph,
+        tile,
+        source.planes()[0].samples(),
+        width,
+        height,
+        (target_width / width) as usize,
+        |engine, pixels, w, h, scale| {
+            disc_os_ffi::compute::dispatch(engine == Engine::HexagonNpu, pixels, w, h, scale)
+        },
+    );
     Ok(out)
 }
 
@@ -2347,6 +2463,34 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
 mod tests {
     use super::*;
     use crate::memory_budget::{BudgetPolicy, MemoryCapacity, ResourceMode};
+    use disc_os_ffi::accel::{ComputePreference as OsPreference, Device as OsDevice};
+
+    /// One accelerator as the operating system reports it, with the
+    /// measured figures the test pins.
+    fn os_accelerator(
+        kind: OsKind,
+        vector_bytes: u32,
+        workgroup: (u32, u32, u32),
+        device_bytes: u64,
+    ) -> OsAccelerator {
+        OsAccelerator {
+            device: OsDevice {
+                kind,
+                name: "test-device".to_string(),
+                path: "node".to_string(),
+            },
+            vendor_id: 0,
+            device_id: 0,
+            device_bytes,
+            shared_bytes: 0,
+            vector_bytes,
+            workgroup,
+            unified: false,
+            compute: kind == OsKind::Gpu,
+            preference: OsPreference::Unspecified,
+            ml: None,
+        }
+    }
 
     fn standard_policy() -> BudgetPolicy {
         BudgetPolicy::new(
@@ -3279,6 +3423,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_measured_device_memory_caps_or_stands_in_for_the_pool_ceiling() {
+        let policy = standard_policy();
+        // A device reporting no memory leaves the pool ceiling untouched, so
+        // the measured constructor agrees with the plain one.
+        assert_eq!(
+            DispatchBudget::with_device_bytes(&policy, MemoryPool::Accelerator, 0).ceiling(),
+            DispatchBudget::new(&policy, MemoryPool::Accelerator).ceiling(),
+        );
+        // A measured device memory below the pool ceiling caps the budget.
+        assert_eq!(
+            DispatchBudget::with_device_bytes(&policy, MemoryPool::Accelerator, 2 << 30).ceiling(),
+            2 << 30
+        );
+        // A measured device memory above the pool ceiling never raises it.
+        assert_eq!(
+            DispatchBudget::with_device_bytes(&policy, MemoryPool::Accelerator, 8 << 30).ceiling(),
+            4 << 30
+        );
+        // An unmeasured accelerator pool in Standard mode carries no budget;
+        // a device reporting its own memory stands in for the pool, so the
+        // device is schedulable instead of being skipped over budget.
+        let unmeasured_pool = BudgetPolicy::new(
+            ResourceMode::Standard,
+            MemoryCapacity::new(32 << 30, 24 << 30, 0, 0, false),
+        );
+        assert_eq!(unmeasured_pool.accelerator_ceiling(), 0);
+        assert_eq!(
+            DispatchBudget::with_device_bytes(&unmeasured_pool, MemoryPool::Accelerator, 6 << 30)
+                .ceiling(),
+            6 << 30
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Compute graph and engine bindings
     // -----------------------------------------------------------------------
@@ -3456,22 +3634,15 @@ mod tests {
         assert_eq!(empty[0].engine, Engine::Cpu);
         assert!(empty[0].eligible());
 
-        let npu = OsDevice {
-            kind: OsKind::Npu,
-            name: "test-npu".to_string(),
-            path: "/sys/class/accel/test-npu".to_string(),
-        };
-        let gpu = OsDevice {
-            kind: OsKind::Gpu,
-            name: "test-gpu".to_string(),
-            path: "/dev/dri/renderD128".to_string(),
-        };
+        let npu = os_accelerator(OsKind::Npu, 1024, (0, 0, 0), 0);
+        let gpu = os_accelerator(OsKind::Gpu, 0, (256, 256, 1), 8u64 << 30);
 
         let with_npu = capability_scan(&[npu.clone()]);
         assert_eq!(with_npu.len(), 2);
         assert_eq!(with_npu[1].engine, Engine::HexagonNpu);
         assert!(with_npu[1].eligible());
-        assert_eq!(with_npu[1].vector_bytes, 0);
+        // The scan carries the measured vector length the report reports.
+        assert_eq!(with_npu[1].vector_bytes, 1024);
 
         let with_gpu = capability_scan(&[gpu.clone()]);
         // Windows also carries the DirectML engine for a GPU, so the scan
@@ -3479,16 +3650,137 @@ mod tests {
         assert_eq!(with_gpu.len(), 2 + usize::from(cfg!(windows)));
         assert_eq!(with_gpu[1].engine, Engine::Vulkan);
         assert!(with_gpu[1].eligible());
+        // The scan carries the measured workgroup limits and device memory.
+        assert_eq!(with_gpu[1].workgroup, (256, 256, 1));
+        assert_eq!(with_gpu[1].device_bytes, 8u64 << 30);
 
         let with_both = capability_scan(&[gpu.clone(), npu.clone()]);
         assert_eq!(with_both.len(), 3 + usize::from(cfg!(windows)));
         assert_eq!(with_both[1].engine, Engine::HexagonNpu);
         assert_eq!(with_both[2].engine, Engine::Vulkan);
 
+        // A device the platform has not measured keeps its figures zero.
+        let unmeasured = capability_scan(&[os_accelerator(OsKind::Gpu, 0, (0, 0, 0), 0)]);
+        assert_eq!(unmeasured[1].workgroup, (0, 0, 0));
+        assert_eq!(unmeasured[1].device_bytes, 0);
+
+        // A measured device governs the engine over an unmeasured one
+        // reported ahead of it: the capability carries the measured
+        // figures, because a measured device is one the engine can carry.
+        let mixed = capability_scan(&[
+            os_accelerator(OsKind::Gpu, 0, (0, 0, 0), 0),
+            os_accelerator(OsKind::Gpu, 0, (512, 512, 1), 4u64 << 30),
+        ]);
+        assert_eq!(mixed[1].workgroup, (512, 512, 1));
+        assert_eq!(mixed[1].device_bytes, 4u64 << 30);
+
         // DirectML is a Windows platform path; the scan reports it only
         // where the platform carries it.
         let direct_ml = with_gpu.iter().any(|cap| cap.engine == Engine::DirectMl);
         assert_eq!(direct_ml, cfg!(windows));
+    }
+
+    #[test]
+    fn a_measured_capability_lowers_the_job_onto_the_device() {
+        // Windows carries DirectML for the GPU, so the first eligible
+        // accelerator engine is the platform's graphics-compute engine.
+        let graphics = if cfg!(windows) {
+            Engine::DirectMl
+        } else {
+            Engine::Vulkan
+        };
+        let capabilities =
+            capability_scan(&[os_accelerator(OsKind::Gpu, 0, (256, 256, 1), 8u64 << 30)]);
+        let graph =
+            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 64, 64).unwrap()])
+                .unwrap();
+        let tile = TileShape::new(64, 64).unwrap();
+
+        let mut calls: Vec<(Engine, usize)> = Vec::new();
+        let execution = execute_bound(
+            &capabilities,
+            &graph,
+            tile,
+            &[7u8; 16],
+            4,
+            4,
+            2,
+            |engine, pixels, _width, _height, _scale| {
+                calls.push((engine, pixels.len()));
+                Ok(vec![0.5f32; 64])
+            },
+        );
+        assert_eq!(execution["engine"], graphics.label());
+        assert_eq!(execution["executed"], true);
+        assert_eq!(execution["device_samples"], 64);
+        // The device executed the bound job over the job's source samples.
+        assert_eq!(calls, vec![(graphics, 16)]);
+        // The binding the device runs under is reported.
+        assert!(execution["bound"]
+            .as_str()
+            .unwrap()
+            .starts_with(graphics.label()));
+    }
+
+    #[test]
+    fn an_unmeasured_capability_leaves_the_job_on_the_cpu_reference() {
+        let graphics = if cfg!(windows) {
+            Engine::DirectMl
+        } else {
+            Engine::Vulkan
+        };
+        let capabilities = capability_scan(&[os_accelerator(OsKind::Gpu, 0, (0, 0, 0), 0)]);
+        let graph =
+            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 64, 64).unwrap()])
+                .unwrap();
+        let tile = TileShape::new(64, 64).unwrap();
+
+        let mut calls = 0;
+        let execution = execute_bound(
+            &capabilities,
+            &graph,
+            tile,
+            &[7u8; 16],
+            4,
+            4,
+            2,
+            |_engine, _pixels, _width, _height, _scale| {
+                calls += 1;
+                Ok(Vec::new())
+            },
+        );
+        // The refused binding names its error and the device never runs.
+        assert_eq!(calls, 0);
+        assert_eq!(execution["engine"], graphics.label());
+        assert_eq!(execution["bound"], false);
+        assert_eq!(execution["executed"], false);
+        assert_eq!(
+            execution["error"],
+            format!("the {} workgroup limits were never measured", graphics.label())
+        );
+    }
+
+    #[test]
+    fn a_machine_without_an_accelerator_stays_on_the_cpu_reference() {
+        let capabilities = capability_scan(&[]);
+        let graph =
+            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 64, 64).unwrap()])
+                .unwrap();
+        let tile = TileShape::new(64, 64).unwrap();
+
+        let execution = execute_bound(
+            &capabilities,
+            &graph,
+            tile,
+            &[7u8; 16],
+            4,
+            4,
+            2,
+            |_engine, _pixels, _width, _height, _scale| Ok(Vec::new()),
+        );
+        assert_eq!(execution["engine"], "CPU");
+        assert_eq!(execution["bound"], false);
+        assert_eq!(execution["executed"], false);
     }
 
     // -----------------------------------------------------------------------

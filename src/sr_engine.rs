@@ -2733,8 +2733,7 @@ impl RecurrentDispatch {
         let halo = dispatch_halo(config);
         let report = npu_scheduler::os_accelerators();
         let scheduler = Scheduler::from_os_report(&report, policy, tile, halo);
-        let devices: Vec<_> = report.into_iter().map(|device| device.device).collect();
-        let capabilities = accel_kernels::capability_scan(&devices);
+        let capabilities = accel_kernels::capability_scan(&report);
         Self {
             scheduler,
             capabilities,

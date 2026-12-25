@@ -1518,6 +1518,7 @@ mod tests {
             backend: "npu".into(),
             dedicated_bytes: None,
             shared_bytes: Some(16 * 1024 * 1024 * 1024),
+            workgroup: (0, 0, 0),
         };
         let gpu_dev = disc_os_ffi::compute::DeviceInfo {
             id: "0000000000012c87".into(),
@@ -1525,6 +1526,7 @@ mod tests {
             backend: "gpu".into(),
             dedicated_bytes: Some(512 * 1024 * 1024),
             shared_bytes: Some(16 * 1024 * 1024 * 1024),
+            workgroup: (0, 0, 0),
         };
 
         // Verified NPU: listed available, auto selects npu without contention status.

@@ -366,6 +366,10 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
                     backend: if npu { "npu" } else { "gpu" }.into(),
                     dedicated_bytes,
                     shared_bytes: memory(&adapter, 9),
+                    // The DXCore adapter enumeration measures memory but
+                    // not the workgroup limits; zero records them as
+                    // unmeasured.
+                    workgroup: (0, 0, 0),
                 });
             }
             let id_matches = requested_id.is_none_or(|req| req == id);

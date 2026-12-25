@@ -3880,6 +3880,8 @@ fn os_accelerator(kind: Kind, preference: ComputePreference, compute: bool, devi
         device_id: 0,
         device_bytes,
         shared_bytes: 0,
+        vector_bytes: 0,
+        workgroup: (0, 0, 0),
         unified: false,
         compute,
         preference,
@@ -4918,13 +4920,15 @@ fn npu_scheduler_routes_deterministically_and_relocates() {
     assert_eq!(relocation.cause, RelocationCause::ExecutionFailed);
 
     // A budget that cannot hold one sample leaves no eligible engine, and
-    // every engine says why it was passed over.
+    // every engine says why it was passed over. The unmeasured pool
+    // aggregate stands aside for the device's own measured memory, so the
+    // device is made too small to hold a sample as well.
     let tiny = BudgetPolicy::new(
         ResourceMode::Standard,
         MemoryCapacity::new(64, 32, 0, 0, false),
     );
     let tight = ComputeRouter::new(
-        vec![DeviceProfile::accelerator(NpuEngine::HexagonNpu, FORMAT_INT8, 8u64 << 30, false)],
+        vec![DeviceProfile::accelerator(NpuEngine::HexagonNpu, FORMAT_INT8, 64, false)],
         tiny,
     );
     match tight.route(&quantized) {

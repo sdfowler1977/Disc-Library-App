@@ -247,13 +247,38 @@ impl MemoryCapacity {
     }
 }
 
-/// Measure system memory from the platform. Accelerator fields stay zero
-/// until the compute topology layer reports device memory; until then the
-/// system budget governs residency alone. A platform that cannot report
-/// yields an unmeasured capacity, and an automatic ceiling carries no
-/// invented limit.
+/// Measure system memory and accelerator memory from the platform. The
+/// accelerator figures are the device-local memory the operating system's
+/// accelerator report measures. A platform that cannot report yields an
+/// unmeasured capacity, and an automatic ceiling carries no invented limit.
 pub fn measure() -> MemoryCapacity {
-    measure_platform()
+    let mut capacity = measure_platform();
+    measure_accelerators(&mut capacity);
+    capacity
+}
+
+/// Fill the accelerator figures from the operating system's accelerator
+/// report — the same report the scheduler routes on, so the budget and the
+/// routing never disagree about what the machine carries. The device-local
+/// memory of the accelerators that report any is summed into the accelerator
+/// capacity. A coherent (unified) device draws its memory from the system
+/// pool, which is counted once, so its bytes are not added a second time;
+/// the capacity is coherent only when every reported device is. A report
+/// that names no accelerator, or names one that measures no memory, leaves
+/// the accelerator capacity unmeasured rather than inventing a figure.
+fn measure_accelerators(capacity: &mut MemoryCapacity) {
+    let report = disc_os_ffi::accel::accelerators();
+    let mut total: u64 = 0;
+    let mut coherent = !report.is_empty();
+    for accelerator in &report {
+        coherent &= accelerator.unified;
+        if !accelerator.unified {
+            total = total.saturating_add(accelerator.device_bytes);
+        }
+    }
+    capacity.accelerator_total = total;
+    capacity.accelerator_available = total;
+    capacity.unified = coherent;
 }
 
 #[cfg(target_os = "linux")]
@@ -1609,9 +1634,20 @@ mod tests {
         let measured = measure();
         assert!(measured.system_total > 0, "platform memory unmeasured");
         assert!(measured.system_available <= measured.system_total);
-        // Accelerator discovery belongs to the compute topology layer.
-        assert_eq!(measured.accelerator_total, 0);
-        assert!(!measured.unified);
+        // The accelerator figures are the device-local memory the operating
+        // system's accelerator report measures: the sum over the accelerators
+        // that report any and are not coherent with the system pool.
+        let report = disc_os_ffi::accel::accelerators();
+        let expected_total: u64 = report
+            .iter()
+            .filter(|accelerator| !accelerator.unified)
+            .map(|accelerator| accelerator.device_bytes)
+            .sum();
+        let expected_coherent =
+            !report.is_empty() && report.iter().all(|accelerator| accelerator.unified);
+        assert_eq!(measured.accelerator_total, expected_total);
+        assert_eq!(measured.accelerator_available, expected_total);
+        assert_eq!(measured.unified, expected_coherent);
     }
 
     #[test]

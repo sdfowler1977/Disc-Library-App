@@ -1257,7 +1257,10 @@ impl ComputeRouter {
     /// The budget an engine's batch is sized against: the ceiling of the
     /// pool the engine draws from, additionally capped by the device's
     /// measured memory when it reports any. A coherent pool is counted
-    /// once, as the single combined ceiling.
+    /// once, as the single combined ceiling. When the pool ceiling is
+    /// unmeasured but the device itself reports memory, the device's own
+    /// figure stands in, so an unmeasured pool aggregate can never starve a
+    /// device that carries real memory.
     fn engine_budget(&self, profile: &DeviceProfile) -> u64 {
         let ceiling = match profile.pool {
             MemoryPool::System => self.policy.system_ceiling(),
@@ -1266,7 +1269,10 @@ impl ComputeRouter {
         };
         match profile.device_bytes {
             0 => ceiling,
-            measured => ceiling.min(measured),
+            measured => match ceiling {
+                0 => measured,
+                pool_ceiling => pool_ceiling.min(measured),
+            },
         }
     }
 
@@ -2124,6 +2130,8 @@ mod tests {
             device_id: 0,
             device_bytes,
             shared_bytes: 0,
+            vector_bytes: 0,
+            workgroup: (0, 0, 0),
             unified: false,
             compute,
             preference,
@@ -2209,6 +2217,51 @@ mod tests {
         let profiles = device_profiles(&[npu]);
         assert_eq!(profiles[0].pool, MemoryPool::Unified);
         assert_eq!(profiles[0].device_bytes, 0);
+    }
+
+    #[test]
+    fn a_standard_policy_routes_a_reported_accelerator_instead_of_skipping_it_over_budget() {
+        // The operating system reports an 8 GB discrete accelerator, but the
+        // Standard-mode policy's accelerator aggregate is unmeasured, so the
+        // pool ceiling carries no figure. The device's own measured memory
+        // stands in for the unmeasured ceiling, and the fitting job routes to
+        // the accelerator instead of being skipped OverBudget.
+        let gpu = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 8u64 << 30);
+        let policy = BudgetPolicy::new(
+            ResourceMode::Standard,
+            MemoryCapacity::new(32u64 << 30, 16u64 << 30, 0, 0, false),
+        );
+        let router = ComputeRouter::from_os_report(&[gpu], policy);
+        let decision = router
+            .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
+            .unwrap();
+        assert_eq!(decision.engine, graphics_engine());
+        assert_eq!(decision.budget_bytes, 8u64 << 30);
+        assert!(!decision.skipped.iter().any(|skip| {
+            skip.engine == graphics_engine() && skip.reason == SkipReason::OverBudget
+        }));
+    }
+
+    #[test]
+    fn yolo_lifts_the_accelerator_share_to_the_full_device_memory() {
+        // The same reported 8 GB accelerator under Standard and YOLO.
+        // Standard keeps the accelerator within half its measured memory;
+        // YOLO lifts the software share so the batch is sized against the
+        // full measured device memory.
+        let report = [os_accelerator(
+            OsKind::Gpu,
+            OsPreference::HighPerformance,
+            true,
+            8u64 << 30,
+        )];
+        let capacity = MemoryCapacity::new(32u64 << 30, 16u64 << 30, 8u64 << 30, 4u64 << 30, false);
+        let standard =
+            ComputeRouter::from_os_report(&report, BudgetPolicy::new(ResourceMode::Standard, capacity));
+        let yolo =
+            ComputeRouter::from_os_report(&report, BudgetPolicy::new(ResourceMode::Yolo, capacity));
+        let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
+        assert_eq!(standard.route(&req).unwrap().budget_bytes, 4u64 << 30);
+        assert_eq!(yolo.route(&req).unwrap().budget_bytes, 8u64 << 30);
     }
 
     #[test]

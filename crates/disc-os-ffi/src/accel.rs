@@ -112,6 +112,12 @@ pub struct Accelerator {
     /// Shared system memory in bytes; zero when the operating system reports
     /// none.
     pub shared_bytes: u64,
+    /// The measured vector length of a neural device in bytes; zero when
+    /// the platform has not measured one.
+    pub vector_bytes: u32,
+    /// The measured maximum workgroup extents of a graphics device in X, Y
+    /// and Z; zero extents when the platform has not measured them.
+    pub workgroup: (u32, u32, u32),
     /// Whether the operating system reports the device as sharing its
     /// memory pool with the CPU.
     pub unified: bool,
@@ -146,24 +152,71 @@ pub fn accelerators() -> Vec<Accelerator> {
 
 /// The accelerators the device nodes report.
 ///
-/// The device nodes carry no memory, preference or dispatch facts, so those
-/// stay unmeasured: zero bytes, no preference, no dispatch.
+/// The device nodes carry no preference or dispatch facts, so those stay
+/// unmeasured: no preference, no dispatch. The GPU driver measures the
+/// device memory and the workgroup limits; those measurements merge into
+/// the matching device entries by the PCI bus ID the kernel and the driver
+/// both report for the device. A device the driver does not see keeps its
+/// figures unmeasured.
 #[cfg(not(windows))]
 fn node_accelerators() -> Vec<Accelerator> {
+    #[cfg(target_os = "linux")]
+    let measurements = crate::compute::gpu_measurements();
+    #[cfg(not(target_os = "linux"))]
+    let measurements: Vec<crate::compute::DeviceInfo> = Vec::new();
     probe()
         .into_iter()
-        .map(|device| Accelerator {
-            compute: device.kind == Kind::Gpu,
-            device,
-            device_bytes: 0,
-            device_id: 0,
-            preference: ComputePreference::Unspecified,
-            shared_bytes: 0,
-            unified: false,
-            vendor_id: 0,
-            ml: None,
+        .map(|device| {
+            let measurement = if device.kind == Kind::Gpu {
+                pci_bus_id(&device.path).and_then(|bus| {
+                    measurements
+                        .iter()
+                        .find(|info| info.id.eq_ignore_ascii_case(&bus))
+                })
+            } else {
+                None
+            };
+            Accelerator {
+                compute: device.kind == Kind::Gpu,
+                device,
+                device_bytes: measurement
+                    .and_then(|info| info.dedicated_bytes)
+                    .unwrap_or(0),
+                device_id: 0,
+                preference: ComputePreference::Unspecified,
+                shared_bytes: measurement
+                    .and_then(|info| info.shared_bytes)
+                    .unwrap_or(0),
+                unified: false,
+                vendor_id: 0,
+                // The device nodes measure no vector length; the driver
+                // measures no vector length either, so it stays unmeasured.
+                vector_bytes: 0,
+                workgroup: measurement.map(|info| info.workgroup).unwrap_or((0, 0, 0)),
+                ml: None,
+            }
         })
         .collect()
+}
+
+/// The PCI bus ID of the device behind one node path, taken from the device
+/// symlink the kernel publishes for the sysfs entry. The driver reports the
+/// same bus ID for the device in its own casing, so the comparison between
+/// the two ignores case.
+#[cfg(not(windows))]
+fn pci_bus_id(path: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let node = path.strip_prefix("/dev/dri/")?;
+        let target = std::fs::read_link(format!("/sys/class/drm/{node}/device")).ok()?;
+        let name = target.file_name()?.to_string_lossy().to_string();
+        (!name.is_empty()).then_some(name)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// The kernel driver a sysfs uevent names, when the OS records one.
@@ -1091,6 +1144,11 @@ mod dxcore {
                 device_id: facts.device_id,
                 device_bytes: facts.dedicated_bytes,
                 shared_bytes: facts.shared_bytes,
+                // The DXCore adapter enumeration measures the adapter memory
+                // but not a vector length or the workgroup limits; zero
+                // records them as unmeasured.
+                vector_bytes: 0,
+                workgroup: (0, 0, 0),
                 unified: facts.is_integrated && facts.shared_bytes > 0,
                 compute: facts.compute,
                 preference,
