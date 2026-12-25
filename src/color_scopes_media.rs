@@ -816,6 +816,11 @@ fn unfilter_png_pass(
     Ok(out)
 }
 
+#[inline]
+fn premultiply_u16(sample: u16, alpha: u16) -> u16 {
+    ((u64::from(sample) * u64::from(alpha) + 32_767) / 65_535) as u16
+}
+
 pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(format!("The PNG at {} lacks a valid PNG signature", path.display()));
@@ -823,6 +828,7 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
     let mut at = 8usize;
     let mut header: Option<(usize, usize, u8, u8, u8)> = None;
     let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut trns: Option<Vec<u8>> = None;
     let mut idat = Vec::new();
     let mut seen_iend = false;
 
@@ -916,6 +922,9 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
                     .chunks_exact(3)
                     .map(|c| [c[0], c[1], c[2]])
                     .collect();
+            }
+            b"tRNS" => {
+                trns = Some(chunk_data.to_vec());
             }
             b"IDAT" => idat.extend_from_slice(chunk_data),
             b"IEND" => {
@@ -1024,52 +1033,91 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
                 let rgb16 = match (color_type, bit_depth) {
                     (2, 8) => {
                         let o = px * 3;
-                        [
-                            u16::from(row[o]) * EIGHT_BIT_SCALE,
-                            u16::from(row[o + 1]) * EIGHT_BIT_SCALE,
-                            u16::from(row[o + 2]) * EIGHT_BIT_SCALE,
-                        ]
+                        let key_match = trns.as_deref().is_some_and(|t| {
+                            t.len() >= 6
+                                && u16::from_be_bytes([t[0], t[1]]) == u16::from(row[o])
+                                && u16::from_be_bytes([t[2], t[3]]) == u16::from(row[o + 1])
+                                && u16::from_be_bytes([t[4], t[5]]) == u16::from(row[o + 2])
+                        });
+                        if key_match {
+                            [0, 0, 0]
+                        } else {
+                            [
+                                u16::from(row[o]) * EIGHT_BIT_SCALE,
+                                u16::from(row[o + 1]) * EIGHT_BIT_SCALE,
+                                u16::from(row[o + 2]) * EIGHT_BIT_SCALE,
+                            ]
+                        }
                     }
                     (6, 8) => {
                         let o = px * 4;
+                        let a = u16::from(row[o + 3]) * EIGHT_BIT_SCALE;
                         [
-                            u16::from(row[o]) * EIGHT_BIT_SCALE,
-                            u16::from(row[o + 1]) * EIGHT_BIT_SCALE,
-                            u16::from(row[o + 2]) * EIGHT_BIT_SCALE,
+                            premultiply_u16(u16::from(row[o]) * EIGHT_BIT_SCALE, a),
+                            premultiply_u16(u16::from(row[o + 1]) * EIGHT_BIT_SCALE, a),
+                            premultiply_u16(u16::from(row[o + 2]) * EIGHT_BIT_SCALE, a),
                         ]
                     }
                     (2, 16) => {
                         let o = px * 6;
-                        [
-                            u16::from_be_bytes([row[o], row[o + 1]]),
-                            u16::from_be_bytes([row[o + 2], row[o + 3]]),
-                            u16::from_be_bytes([row[o + 4], row[o + 5]]),
-                        ]
+                        let r = u16::from_be_bytes([row[o], row[o + 1]]);
+                        let g = u16::from_be_bytes([row[o + 2], row[o + 3]]);
+                        let b = u16::from_be_bytes([row[o + 4], row[o + 5]]);
+                        let key_match = trns.as_deref().is_some_and(|t| {
+                            t.len() >= 6
+                                && u16::from_be_bytes([t[0], t[1]]) == r
+                                && u16::from_be_bytes([t[2], t[3]]) == g
+                                && u16::from_be_bytes([t[4], t[5]]) == b
+                        });
+                        if key_match {
+                            [0, 0, 0]
+                        } else {
+                            [r, g, b]
+                        }
                     }
                     (6, 16) => {
                         let o = px * 8;
+                        let a = u16::from_be_bytes([row[o + 6], row[o + 7]]);
                         [
-                            u16::from_be_bytes([row[o], row[o + 1]]),
-                            u16::from_be_bytes([row[o + 2], row[o + 3]]),
-                            u16::from_be_bytes([row[o + 4], row[o + 5]]),
+                            premultiply_u16(u16::from_be_bytes([row[o], row[o + 1]]), a),
+                            premultiply_u16(u16::from_be_bytes([row[o + 2], row[o + 3]]), a),
+                            premultiply_u16(u16::from_be_bytes([row[o + 4], row[o + 5]]), a),
                         ]
                     }
                     (0, 8) => {
-                        let g = u16::from(row[px]) * EIGHT_BIT_SCALE;
-                        [g, g, g]
+                        let raw = row[px];
+                        let key_match = trns.as_deref().is_some_and(|t| {
+                            t.len() >= 2 && u16::from_be_bytes([t[0], t[1]]) == u16::from(raw)
+                        });
+                        if key_match {
+                            [0, 0, 0]
+                        } else {
+                            let g = u16::from(raw) * EIGHT_BIT_SCALE;
+                            [g, g, g]
+                        }
                     }
                     (4, 8) => {
-                        let g = u16::from(row[px * 2]) * EIGHT_BIT_SCALE;
+                        let o = px * 2;
+                        let a = u16::from(row[o + 1]) * EIGHT_BIT_SCALE;
+                        let g = premultiply_u16(u16::from(row[o]) * EIGHT_BIT_SCALE, a);
                         [g, g, g]
                     }
                     (0, 16) => {
                         let o = px * 2;
-                        let g = u16::from_be_bytes([row[o], row[o + 1]]);
-                        [g, g, g]
+                        let raw = u16::from_be_bytes([row[o], row[o + 1]]);
+                        let key_match = trns.as_deref().is_some_and(|t| {
+                            t.len() >= 2 && u16::from_be_bytes([t[0], t[1]]) == raw
+                        });
+                        if key_match {
+                            [0, 0, 0]
+                        } else {
+                            [raw, raw, raw]
+                        }
                     }
                     (4, 16) => {
                         let o = px * 4;
-                        let g = u16::from_be_bytes([row[o], row[o + 1]]);
+                        let a = u16::from_be_bytes([row[o + 2], row[o + 3]]);
+                        let g = premultiply_u16(u16::from_be_bytes([row[o], row[o + 1]]), a);
                         [g, g, g]
                     }
                     (0, depth) => {
@@ -1077,8 +1125,15 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
                         let shift = 8 - depth * ((px % per_byte) as u8 + 1);
                         let mask = (1u8 << depth) - 1;
                         let val = (row[px / per_byte] >> shift) & mask;
-                        let g = (u32::from(val) * 65_535 / u32::from(mask)) as u16;
-                        [g, g, g]
+                        let key_match = trns.as_deref().is_some_and(|t| {
+                            t.len() >= 2 && u16::from_be_bytes([t[0], t[1]]) == u16::from(val)
+                        });
+                        if key_match {
+                            [0, 0, 0]
+                        } else {
+                            let g = (u32::from(val) * 65_535 / u32::from(mask)) as u16;
+                            [g, g, g]
+                        }
                     }
                     (3, depth) => {
                         let idx = if depth == 8 {
@@ -1092,10 +1147,15 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
                         let entry = *palette.get(idx).ok_or_else(|| {
                             format!("PNG palette index {idx} out of bounds in {}", path.display())
                         })?;
+                        let a = u16::from(
+                            trns.as_deref()
+                                .and_then(|t| t.get(idx).copied())
+                                .unwrap_or(255),
+                        ) * EIGHT_BIT_SCALE;
                         [
-                            u16::from(entry[0]) * EIGHT_BIT_SCALE,
-                            u16::from(entry[1]) * EIGHT_BIT_SCALE,
-                            u16::from(entry[2]) * EIGHT_BIT_SCALE,
+                            premultiply_u16(u16::from(entry[0]) * EIGHT_BIT_SCALE, a),
+                            premultiply_u16(u16::from(entry[1]) * EIGHT_BIT_SCALE, a),
+                            premultiply_u16(u16::from(entry[2]) * EIGHT_BIT_SCALE, a),
                         ]
                     }
                     _ => unreachable!(),

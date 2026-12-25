@@ -1526,3 +1526,525 @@ fn report_path_rejects_mp4_mov_spoofing_traversal_and_existing_symlinks_across_c
     assert_eq!(rpc_rep_parsed, rpc_receipt);
     let _ = verify_png_structure_and_read_rgb(&dir, &rpc_scope, 1024, 640);
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for Blocker #3 (BT.709 H.264 MP4/MOV colorimetry) and
+// Blocker #4 (transparent RGBA / Grayscale+Alpha / tRNS PNG premultiplication)
+// ---------------------------------------------------------------------------
+
+struct BitOut {
+    bytes: Vec<u8>,
+    cur: u8,
+    bits: u8,
+}
+
+impl BitOut {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            cur: 0,
+            bits: 0,
+        }
+    }
+
+    fn write_bit(&mut self, b: bool) {
+        self.cur = (self.cur << 1) | u8::from(b);
+        self.bits += 1;
+        if self.bits == 8 {
+            self.bytes.push(self.cur);
+            self.cur = 0;
+            self.bits = 0;
+        }
+    }
+
+    fn write_bits(&mut self, val: u32, count: u8) {
+        for i in (0..count).rev() {
+            self.write_bit(((val >> i) & 1) != 0);
+        }
+    }
+
+    fn write_ue(&mut self, val: u32) {
+        let code_num = val + 1;
+        let bit_len = 32 - code_num.leading_zeros();
+        for _ in 0..(bit_len - 1) {
+            self.write_bit(false);
+        }
+        self.write_bits(code_num, bit_len as u8);
+    }
+
+    fn write_se(&mut self, val: i32) {
+        let code_num = if val <= 0 {
+            ((-val) as u32) * 2
+        } else {
+            (val as u32) * 2 - 1
+        };
+        self.write_ue(code_num);
+    }
+
+    fn align_zero(&mut self) {
+        while self.bits != 0 {
+            self.write_bit(false);
+        }
+    }
+
+    fn write_raw_bytes(&mut self, data: &[u8]) {
+        assert_eq!(self.bits, 0);
+        self.bytes.extend_from_slice(data);
+    }
+
+    fn rbsp_trailing_bits(&mut self) {
+        self.write_bit(true);
+        self.align_zero();
+    }
+
+    fn into_nal(mut self, header: u8) -> Vec<u8> {
+        self.rbsp_trailing_bits();
+        let mut out = Vec::with_capacity(self.bytes.len() + 16);
+        out.push(header);
+        let mut zeros = 0u8;
+        for b in self.bytes {
+            if zeros == 2 && b <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(b);
+            if b == 0 {
+                zeros = zeros.saturating_add(1);
+            } else {
+                zeros = 0;
+            }
+        }
+        out
+    }
+}
+
+/// Builds a pure-Rust, bit-exact CAVLC I_PCM H.264 Baseline MP4 of a solid
+/// `(y, cb, cr)` frame with configurable SPS VUI and MP4 `colr` `nclx` box.
+fn build_ipcm_h264_mp4(
+    width: usize,
+    height: usize,
+    y_val: u8,
+    cb_val: u8,
+    cr_val: u8,
+    vui: Option<(u8, bool)>,
+    colr: Option<(u16, u16, u16, bool)>,
+) -> Vec<u8> {
+    assert_eq!(width % 16, 0);
+    assert_eq!(height % 16, 0);
+    let mb_w = (width / 16) as u32;
+    let mb_h = (height / 16) as u32;
+
+    // SPS NAL (Baseline profile 66, CAVLC)
+    let mut sps_bits = BitOut::new();
+    sps_bits.write_bits(66, 8); // profile_idc
+    sps_bits.write_bits(0xC0, 8); // constraint_set flags
+    sps_bits.write_bits(31, 8); // level_idc = 3.1
+    sps_bits.write_ue(0); // seq_parameter_set_id
+    sps_bits.write_ue(0); // log2_max_frame_num_minus4
+    sps_bits.write_ue(0); // pic_order_cnt_type
+    sps_bits.write_ue(0); // log2_max_pic_order_cnt_lsb_minus4
+    sps_bits.write_ue(1); // max_num_ref_frames
+    sps_bits.write_bit(false); // gaps_in_frame_num_value_allowed_flag
+    sps_bits.write_ue(mb_w - 1);
+    sps_bits.write_ue(mb_h - 1);
+    sps_bits.write_bit(true); // frame_mbs_only_flag
+    sps_bits.write_bit(false); // direct_8x8_inference_flag
+    sps_bits.write_bit(false); // frame_cropping_flag
+    if let Some((matrix_code, full_range)) = vui {
+        sps_bits.write_bit(true); // vui_parameters_present_flag
+        sps_bits.write_bit(false); // aspect_ratio_info_present_flag
+        sps_bits.write_bit(false); // overscan_info_present_flag
+        sps_bits.write_bit(true); // video_signal_type_present_flag
+        sps_bits.write_bits(5, 3); // video_format = Unspecified
+        sps_bits.write_bit(full_range); // video_full_range_flag
+        sps_bits.write_bit(true); // colour_description_present_flag
+        sps_bits.write_bits(u32::from(matrix_code), 8); // colour_primaries
+        sps_bits.write_bits(u32::from(matrix_code), 8); // transfer_characteristics
+        sps_bits.write_bits(u32::from(matrix_code), 8); // matrix_coefficients
+        sps_bits.write_bit(false); // chroma_loc_info_present_flag
+        sps_bits.write_bit(false); // timing_info_present_flag
+        sps_bits.write_bit(false); // nal_hrd_parameters_present_flag
+        sps_bits.write_bit(false); // vcl_hrd_parameters_present_flag
+        sps_bits.write_bit(false); // pic_struct_present_flag
+        sps_bits.write_bit(false); // bitstream_restriction_flag
+    } else {
+        sps_bits.write_bit(false); // vui_parameters_present_flag = 0
+    }
+    let sps = sps_bits.into_nal(0x67);
+
+    // PPS NAL (CAVLC)
+    let mut pps_bits = BitOut::new();
+    pps_bits.write_ue(0); // pic_parameter_set_id
+    pps_bits.write_ue(0); // seq_parameter_set_id
+    pps_bits.write_bit(false); // entropy_coding_mode_flag = CAVLC
+    pps_bits.write_bit(false); // bottom_field_pic_order_in_frame_present_flag
+    pps_bits.write_ue(0); // num_slice_groups_minus1
+    pps_bits.write_ue(0); // num_ref_idx_l0_default_active_minus1
+    pps_bits.write_ue(0); // num_ref_idx_l1_default_active_minus1
+    pps_bits.write_bit(false); // weighted_pred_flag
+    pps_bits.write_bits(0, 2); // weighted_bipred_idc
+    pps_bits.write_se(0); // pic_init_qp_minus26
+    pps_bits.write_se(0); // pic_init_qs_minus26
+    pps_bits.write_se(0); // chroma_qp_index_offset
+    pps_bits.write_bit(false); // deblocking_filter_control_present_flag
+    pps_bits.write_bit(false); // constrained_intra_pred_flag
+    pps_bits.write_bit(false); // redundant_pic_cnt_present_flag
+    let pps = pps_bits.into_nal(0x68);
+
+    // IDR slice NAL using exact CAVLC I_PCM macroblocks (mb_type = 25).
+    let mut idr_bits = BitOut::new();
+    idr_bits.write_ue(0); // first_mb_in_slice
+    idr_bits.write_ue(7); // slice_type = I (all slices I)
+    idr_bits.write_ue(0); // pic_parameter_set_id
+    idr_bits.write_bits(0, 4); // frame_num (4 bits since log2_max_frame_num_minus4 = 0)
+    idr_bits.write_ue(0); // idr_pic_id
+    idr_bits.write_bits(0, 4); // pic_order_cnt_lsb (4 bits)
+    idr_bits.write_bit(false); // no_output_of_prior_pics_flag
+    idr_bits.write_bit(false); // long_term_reference_flag
+    idr_bits.write_se(0); // slice_qp_delta
+    let luma_mb = [y_val; 256];
+    let cb_mb = [cb_val; 64];
+    let cr_mb = [cr_val; 64];
+    for _ in 0..(mb_w * mb_h) {
+        idr_bits.write_ue(25); // I_PCM
+        idr_bits.align_zero();
+        idr_bits.write_raw_bytes(&luma_mb);
+        idr_bits.write_raw_bytes(&cb_mb);
+        idr_bits.write_raw_bytes(&cr_mb);
+    }
+    let idr = idr_bits.into_nal(0x65);
+
+    // Build avcC box body.
+    let mut avcc = Vec::new();
+    avcc.extend_from_slice(&[1, sps[1], sps[2], sps[3], 0xFF, 0xE1]);
+    avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&sps);
+    avcc.push(1);
+    avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&pps);
+
+    // AVCC sample = 4-byte BE length + IDR NAL.
+    let mut sample = Vec::with_capacity(4 + idr.len());
+    sample.extend_from_slice(&(idr.len() as u32).to_be_bytes());
+    sample.extend_from_slice(&idr);
+
+    fn mp4_box(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(body);
+        out
+    }
+
+    let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isomavc1");
+    let mdat_offset = (ftyp.len() + 8) as u32;
+    let mdat = mp4_box(b"mdat", &sample);
+
+    let mut mvhd_body = vec![0u8; 100];
+    mvhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes()); // timescale
+    mvhd_body[16..20].copy_from_slice(&40u32.to_be_bytes()); // duration
+    mvhd_body[20..24].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // rate
+    mvhd_body[24..26].copy_from_slice(&0x0100u16.to_be_bytes()); // volume
+    mvhd_body[36..40].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd_body[52..56].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd_body[68..72].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    mvhd_body[96..100].copy_from_slice(&2u32.to_be_bytes()); // next_track_id
+
+    let mut tkhd_body = vec![0u8; 84];
+    tkhd_body[3] = 3; // enabled + in_movie
+    tkhd_body[12..16].copy_from_slice(&1u32.to_be_bytes()); // track_id
+    tkhd_body[20..24].copy_from_slice(&40u32.to_be_bytes()); // duration
+    tkhd_body[40..44].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd_body[56..60].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd_body[72..76].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    tkhd_body[76..80].copy_from_slice(&((width as u32) << 16).to_be_bytes());
+    tkhd_body[80..84].copy_from_slice(&((height as u32) << 16).to_be_bytes());
+
+    let mut mdhd_body = vec![0u8; 24];
+    mdhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mdhd_body[16..20].copy_from_slice(&40u32.to_be_bytes());
+
+    let mut hdlr_body = vec![0u8; 25];
+    hdlr_body[8..12].copy_from_slice(b"vide");
+
+    let mut avc1_body = vec![0u8; 78];
+    avc1_body[6..8].copy_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    avc1_body[24..26].copy_from_slice(&(width as u16).to_be_bytes());
+    avc1_body[26..28].copy_from_slice(&(height as u16).to_be_bytes());
+    avc1_body[28..32].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    avc1_body[32..36].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    avc1_body[40..42].copy_from_slice(&1u16.to_be_bytes());
+    avc1_body[74..76].copy_from_slice(&24u16.to_be_bytes());
+    avc1_body[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
+    avc1_body.extend(mp4_box(b"avcC", &avcc));
+    if let Some((primaries, transfer, matrix, full_range)) = colr {
+        let mut colr_body = Vec::with_capacity(11);
+        colr_body.extend_from_slice(b"nclx");
+        colr_body.extend_from_slice(&primaries.to_be_bytes());
+        colr_body.extend_from_slice(&transfer.to_be_bytes());
+        colr_body.extend_from_slice(&matrix.to_be_bytes());
+        colr_body.push(if full_range { 0x80 } else { 0x00 });
+        avc1_body.extend(mp4_box(b"colr", &colr_body));
+    }
+
+    let mut stsd_body = vec![0u8; 8];
+    stsd_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend(mp4_box(b"avc1", &avc1_body));
+
+    let mut stts_body = vec![0u8; 16];
+    stts_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stts_body[8..12].copy_from_slice(&1u32.to_be_bytes());
+    stts_body[12..16].copy_from_slice(&40u32.to_be_bytes());
+
+    let mut stsc_body = vec![0u8; 20];
+    stsc_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsc_body[8..12].copy_from_slice(&1u32.to_be_bytes());
+    stsc_body[12..16].copy_from_slice(&1u32.to_be_bytes());
+    stsc_body[16..20].copy_from_slice(&1u32.to_be_bytes());
+
+    let mut stsz_body = vec![0u8; 16];
+    stsz_body[8..12].copy_from_slice(&1u32.to_be_bytes());
+    stsz_body[12..16].copy_from_slice(&(sample.len() as u32).to_be_bytes());
+
+    let mut stco_body = vec![0u8; 12];
+    stco_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stco_body[8..12].copy_from_slice(&mdat_offset.to_be_bytes());
+
+    let mut stss_body = vec![0u8; 12];
+    stss_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stss_body[8..12].copy_from_slice(&1u32.to_be_bytes());
+
+    let mut stbl_body = Vec::new();
+    stbl_body.extend(mp4_box(b"stsd", &stsd_body));
+    stbl_body.extend(mp4_box(b"stts", &stts_body));
+    stbl_body.extend(mp4_box(b"stsc", &stsc_body));
+    stbl_body.extend(mp4_box(b"stsz", &stsz_body));
+    stbl_body.extend(mp4_box(b"stco", &stco_body));
+    stbl_body.extend(mp4_box(b"stss", &stss_body));
+
+    let mut minf_body = Vec::new();
+    minf_body.extend(mp4_box(b"vmhd", &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
+    minf_body.extend(mp4_box(b"stbl", &stbl_body));
+
+    let mut mdia_body = Vec::new();
+    mdia_body.extend(mp4_box(b"mdhd", &mdhd_body));
+    mdia_body.extend(mp4_box(b"hdlr", &hdlr_body));
+    mdia_body.extend(mp4_box(b"minf", &minf_body));
+
+    let mut trak_body = Vec::new();
+    trak_body.extend(mp4_box(b"tkhd", &tkhd_body));
+    trak_body.extend(mp4_box(b"mdia", &mdia_body));
+
+    let mut moov_body = Vec::new();
+    moov_body.extend(mp4_box(b"mvhd", &mvhd_body));
+    moov_body.extend(mp4_box(b"trak", &trak_body));
+
+    let mut out = Vec::new();
+    out.extend(ftyp);
+    out.extend(mdat);
+    out.extend(mp4_box(b"moov", &moov_body));
+    out
+}
+
+#[test]
+fn hd_bt709_colr_and_sd_bt601_h264_mp4_decode_without_colorimetry_shift() {
+    let dir = ScratchDir::new("bt709-colorimetry");
+    // Target colour: #20C040 (R=32, G=192, B=64).
+    // Limited-range BT.709 YCbCr: Y=144, Cb=88, Cr=63.
+    // Limited-range BT.601 YCbCr: Y=127, Cb=96, Cr=67.
+    // Full-range BT.709 YCbCr:    Y=149, Cb=82, Cr=54.
+    let assert_means_close = |receipt: &Value, label: &str| {
+        let parade = &receipt["scopes"]["parade"];
+        let r8 = parade["red"]["statistics"]["mean"].as_f64().unwrap() / 257.0;
+        let g8 = parade["green"]["statistics"]["mean"].as_f64().unwrap() / 257.0;
+        let b8 = parade["blue"]["statistics"]["mean"].as_f64().unwrap() / 257.0;
+        assert!(
+            (r8 - 32.0).abs() <= 2.0 && (g8 - 192.0).abs() <= 2.0 && (b8 - 64.0).abs() <= 2.0,
+            "{label}: expected ~(32, 192, 64) within +/-2, got ({r8:.2}, {g8:.2}, {b8:.2})"
+        );
+    };
+
+    // 1. 1280x720 HD BT.709 limited-range H.264 MP4 with explicit SPS VUI matrix=1.
+    let hd_vui = dir.join("hd_720p_bt709_vui.mp4");
+    fs::write(&hd_vui, build_ipcm_h264_mp4(1280, 720, 144, 88, 63, Some((1, false)), None))
+        .unwrap();
+    let r1 = cli_ok(
+        &dir,
+        &json!({"action": "measure", "source": hd_vui.to_str().unwrap(), "scopes": "parade"}),
+    );
+    assert_eq!(r1["width"], json!(1280));
+    assert_eq!(r1["height"], json!(720));
+    assert_means_close(&r1, "720p BT.709 SPS VUI");
+
+    // 2. 1280x720 HD H.264 MP4 with NO VUI and NO colr -> HD dimension fallback selects BT.709.
+    let hd_unspec = dir.join("hd_720p_unspec.mp4");
+    fs::write(&hd_unspec, build_ipcm_h264_mp4(1280, 720, 144, 88, 63, None, None)).unwrap();
+    let r2 = cli_ok(
+        &dir,
+        &json!({"action": "measure", "source": hd_unspec.to_str().unwrap(), "scopes": "parade"}),
+    );
+    assert_means_close(&r2, "720p unspecified-VUI HD fallback");
+
+    // 3. 320x240 SD H.264 MP4 with NO VUI, ONLY MP4 colr nclx BT.709 -> honours colr box.
+    let sd_colr = dir.join("sd_colr_bt709.mp4");
+    fs::write(
+        &sd_colr,
+        build_ipcm_h264_mp4(320, 240, 144, 88, 63, None, Some((1, 1, 1, false))),
+    )
+    .unwrap();
+    let r3 = cli_ok(
+        &dir,
+        &json!({"action": "measure", "source": sd_colr.to_str().unwrap(), "scopes": "parade"}),
+    );
+    assert_means_close(&r3, "SD MP4 colr nclx BT.709");
+
+    // 4. 320x240 SD H.264 MP4 with explicit BT.601 VUI -> stays accurate on SD BT.601.
+    let sd_601 = dir.join("sd_bt601.mp4");
+    fs::write(&sd_601, build_ipcm_h264_mp4(320, 240, 127, 96, 67, Some((6, false)), None))
+        .unwrap();
+    let r4 = cli_ok(
+        &dir,
+        &json!({"action": "measure", "source": sd_601.to_str().unwrap(), "scopes": "parade"}),
+    );
+    assert_means_close(&r4, "SD BT.601 SPS VUI");
+
+    // 5. Full-range BT.709 H.264 MP4 (video_full_range_flag = 1).
+    let full_709 = dir.join("hd_full_range_bt709.mp4");
+    fs::write(&full_709, build_ipcm_h264_mp4(64, 64, 149, 82, 54, Some((1, true)), None)).unwrap();
+    let r5 = cli_ok(
+        &dir,
+        &json!({"action": "measure", "source": full_709.to_str().unwrap(), "scopes": "parade"}),
+    );
+    assert_means_close(&r5, "Full-range BT.709 SPS VUI");
+}
+
+#[test]
+fn transparent_rgba_grayscale_alpha_and_trns_png_pixels_premultiply_over_black() {
+    let dir = ScratchDir::new("png-alpha-premul");
+
+    // 1. RGBA8 PNG (color_type = 6, bit_depth = 8):
+    //    pixel 0 = transparent bright red (255, 0, 0, 0) -> (0, 0, 0)
+    //    pixel 1 = 50% green (0, 255, 0, 128) -> (0, 32896, 0)
+    //    pixel 2 = opaque blue (0, 0, 255, 255) -> (0, 0, 65535)
+    let rgba8_path = dir.join("transparent_rgba8.png");
+    let mut raw = Vec::new();
+    raw.push(0); // filter None
+    raw.extend_from_slice(&[255, 0, 0, 0, 0, 255, 0, 128, 0, 0, 255, 255]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&3u32.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&1u32.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 6; // RGBA
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib_stored(&raw));
+    write_png_chunk(&mut png, b"IEND", &[]);
+    fs::write(&rgba8_path, png).unwrap();
+
+    let r_rgba8 = cli_ok(
+        &dir,
+        &json!({"action": "measure", "source": rgba8_path.to_str().unwrap(), "scopes": "parade"}),
+    );
+    assert_eq!(
+        r_rgba8["scopes"]["parade"]["red"]["statistics"]["high"],
+        json!(0),
+        "transparent red pixel must premultiply to 0: {r_rgba8}"
+    );
+    assert_eq!(
+        r_rgba8["scopes"]["parade"]["red"]["statistics"]["above"],
+        json!(0),
+        "transparent red pixel must not trigger above-legal excursion"
+    );
+    let g_high = r_rgba8["scopes"]["parade"]["green"]["statistics"]["high"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        g_high.abs_diff(32_896) <= 2,
+        "50% alpha green expected ~32896, got {g_high}"
+    );
+    assert_eq!(
+        r_rgba8["scopes"]["parade"]["blue"]["statistics"]["high"],
+        json!(65_535)
+    );
+
+    // 2. RGBA16 PNG (color_type = 6, bit_depth = 16):
+    //    pixel 0 = transparent red (65535, 0, 0, 0) -> (0, 0, 0)
+    //    pixel 1 = translucent white (65535, 65535, 65535, 32768) -> (32768, 32768, 32768)
+    let rgba16_path = dir.join("transparent_rgba16.png");
+    let mut raw16 = vec![0u8];
+    for ch in [65535u16, 0, 0, 0, 65535, 65535, 65535, 32768] {
+        raw16.extend_from_slice(&ch.to_be_bytes());
+    }
+    let mut png16 = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr16 = [0u8; 13];
+    ihdr16[0..4].copy_from_slice(&2u32.to_be_bytes());
+    ihdr16[4..8].copy_from_slice(&1u32.to_be_bytes());
+    ihdr16[8] = 16;
+    ihdr16[9] = 6;
+    write_png_chunk(&mut png16, b"IHDR", &ihdr16);
+    write_png_chunk(&mut png16, b"IDAT", &zlib_stored(&raw16));
+    write_png_chunk(&mut png16, b"IEND", &[]);
+    fs::write(&rgba16_path, png16).unwrap();
+
+    let r_rgba16 = cli_ok(
+        &dir,
+        &json!({"action": "measure", "source": rgba16_path.to_str().unwrap(), "scopes": "parade"}),
+    );
+    assert_eq!(r_rgba16["scopes"]["parade"]["red"]["statistics"]["low"], json!(0));
+    assert_eq!(r_rgba16["scopes"]["parade"]["red"]["statistics"]["high"], json!(32_768));
+
+    // 3. Grayscale+Alpha 8-bit and 16-bit (color_type = 4): fully transparent white -> 0.
+    for bit_depth in [8u8, 16u8] {
+        let ga_path = dir.join(format!("transparent_ga{bit_depth}.png"));
+        let mut raw_ga = vec![0u8];
+        if bit_depth == 8 {
+            raw_ga.extend_from_slice(&[255, 0, 200, 0]);
+        } else {
+            for v in [65535u16, 0, 50000, 0] {
+                raw_ga.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        let mut png_ga = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr_ga = [0u8; 13];
+        ihdr_ga[0..4].copy_from_slice(&2u32.to_be_bytes());
+        ihdr_ga[4..8].copy_from_slice(&1u32.to_be_bytes());
+        ihdr_ga[8] = bit_depth;
+        ihdr_ga[9] = 4; // Grayscale + Alpha
+        write_png_chunk(&mut png_ga, b"IHDR", &ihdr_ga);
+        write_png_chunk(&mut png_ga, b"IDAT", &zlib_stored(&raw_ga));
+        write_png_chunk(&mut png_ga, b"IEND", &[]);
+        fs::write(&ga_path, png_ga).unwrap();
+
+        let r_ga = cli_ok(
+            &dir,
+            &json!({"action": "measure", "source": ga_path.to_str().unwrap(), "scopes": "waveform"}),
+        );
+        assert_eq!(
+            r_ga["scopes"]["waveform"]["statistics"]["high"],
+            json!(0),
+            "transparent GA{bit_depth} pixels must premultiply to 0: {r_ga}"
+        );
+    }
+
+    // 4. Indexed PNG (color_type = 3) with tRNS alpha=0 on entry 0 (pure red).
+    let idx_path = dir.join("transparent_indexed.png");
+    let mut png_idx = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr_idx = [0u8; 13];
+    ihdr_idx[0..4].copy_from_slice(&2u32.to_be_bytes());
+    ihdr_idx[4..8].copy_from_slice(&1u32.to_be_bytes());
+    ihdr_idx[8] = 8;
+    ihdr_idx[9] = 3; // Indexed
+    write_png_chunk(&mut png_idx, b"IHDR", &ihdr_idx);
+    write_png_chunk(&mut png_idx, b"PLTE", &[255, 0, 0, 0, 255, 0]);
+    write_png_chunk(&mut png_idx, b"tRNS", &[0, 255]);
+    write_png_chunk(&mut png_idx, b"IDAT", &zlib_stored(&[0, 0, 1]));
+    write_png_chunk(&mut png_idx, b"IEND", &[]);
+    fs::write(&idx_path, png_idx).unwrap();
+
+    let r_idx = cli_ok(
+        &dir,
+        &json!({"action": "measure", "source": idx_path.to_str().unwrap(), "scopes": "parade"}),
+    );
+    assert_eq!(r_idx["scopes"]["parade"]["red"]["statistics"]["high"], json!(0));
+    assert_eq!(r_idx["scopes"]["parade"]["green"]["statistics"]["high"], json!(65_535));
+}

@@ -123,21 +123,18 @@ impl App {
             };
             self.studio_settings = updated;
         } else {
+            if key == "pipeline.steps" {
+                crate::planner::pipeline_steps(Some(raw))?;
+            }
+            if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
+                crate::engine_cli::validate_operation_defaults(key, raw)?;
+            }
             if changing_encode_device
                 && !matches!(raw, "cpu" | "auto")
                 && crate::settings_registry::is_valid_compute_device_id(raw)
             {
                 self.studio_settings
                     .set_compute_devices(crate::engine_cli::compute_device_inventory_for(raw));
-            }
-            if key == "pipeline.steps" {
-                crate::planner::pipeline_steps(Some(raw))?;
-            }
-            if crate::settings_registry::OPERATIONS
-                .iter()
-                .any(|op| op.0 == key)
-            {
-                crate::engine_cli::validate_operation_defaults(key, raw)?;
             }
             let set_res = self
                 .studio_settings
@@ -1026,7 +1023,11 @@ impl App {
                     | crate::settings_registry::Rule::Fraction
                     | crate::settings_registry::Rule::SoundLevel
                     | crate::settings_registry::Rule::DisplayDpi
-                    | crate::settings_registry::Rule::PixelExtent { .. } => {
+                    | crate::settings_registry::Rule::PixelExtent { .. }
+                    | crate::settings_registry::Rule::AudioBitrate
+                    | crate::settings_registry::Rule::LimiterAttackMs
+                    | crate::settings_registry::Rule::LimiterReleaseMs
+                    | crate::settings_registry::Rule::LimiterLookaheadMs => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -1306,8 +1307,7 @@ impl App {
             }
             "cfg:reload" => {
                 self.settings_editing = None;
-                return Some(crate::engine_cli::runtime_settings().map(|reg| {
-                    self.studio_settings = reg;
+                return Some(self.reload_studio_settings_from_disk().map(|()| {
                     self.load_cap_selection();
                     let _ = crate::engine_cli::sync_memory_budget_settings();
                     self.sync_window_scale();
@@ -1412,6 +1412,7 @@ impl App {
                         crate::settings_registry::Rule::Positive
                         | crate::settings_registry::Rule::PositiveU32
                         | crate::settings_registry::Rule::Port => 1,
+                        crate::settings_registry::Rule::AudioBitrate => 16,
                         crate::settings_registry::Rule::NonNegative => 0,
                         _ => i64::MIN / 2,
                     };
@@ -1419,6 +1420,8 @@ impl App {
                         let next = n.saturating_add(step);
                         if rule == crate::settings_registry::Rule::PositiveU32 {
                             next.min(i64::from(u32::MAX))
+                        } else if rule == crate::settings_registry::Rule::AudioBitrate {
+                            next.min(2304)
                         } else {
                             next
                         }
@@ -1439,11 +1442,17 @@ impl App {
                     };
                     let mut next = if inc { f + step } else { f - step };
                     if rule == crate::settings_registry::Rule::SoundLevel {
-                        next = next.min(0.0);
+                        next = next.clamp(-70.0, 0.0);
                     } else if rule == crate::settings_registry::Rule::Fraction {
                         next = next.clamp(0.0, 1.0);
                     } else if rule == crate::settings_registry::Rule::DisplayDpi {
                         next = next.clamp(48.0, 384.0);
+                    } else if rule == crate::settings_registry::Rule::LimiterAttackMs {
+                        next = next.clamp(0.5, 1000.0);
+                    } else if rule == crate::settings_registry::Rule::LimiterReleaseMs {
+                        next = next.clamp(0.5, 5000.0);
+                    } else if rule == crate::settings_registry::Rule::LimiterLookaheadMs {
+                        next = next.clamp(0.0, 250.0);
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
                         next = 0.5;
                     }

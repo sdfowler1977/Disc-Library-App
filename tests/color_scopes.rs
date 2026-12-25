@@ -985,6 +985,124 @@ LUT_3D_SIZE 2\n\
     assert_eq!(curve.map([0.5, 0.5, 0.5]), [0.25, 0.25, 0.25]);
 }
 
+/// Regression test for Blocker #2: `CurveTable::map` must index each RGB
+/// channel independently instead of applying Red's index to Green and Blue.
+#[test]
+fn one_dimensional_shaper_lut_maps_each_rgb_channel_independently() {
+    let identity_text = "LUT_1D_SIZE 2\n\
+0.0 0.0 0.0\n\
+1.0 1.0 1.0\n\
+LUT_3D_SIZE 2\n\
+0.0 0.0 0.0\n\
+1.0 0.0 0.0\n\
+0.0 1.0 0.0\n\
+1.0 1.0 0.0\n\
+0.0 0.0 1.0\n\
+1.0 0.0 1.0\n\
+0.0 1.0 1.0\n\
+1.0 1.0 1.0\n";
+    let identity = CubeLut::parse(identity_text).expect("parse identity 1D+3D cube");
+    for (sample, expected) in [
+        ([PEAK, 0, 0], [1.0, 0.0, 0.0]),
+        ([0, PEAK, 0], [0.0, 1.0, 0.0]),
+        ([0, 0, PEAK], [0.0, 0.0, 1.0]),
+        ([PEAK, PEAK, 0], [1.0, 1.0, 0.0]),
+        ([0, PEAK, PEAK], [0.0, 1.0, 1.0]),
+        ([PEAK, 0, PEAK], [1.0, 0.0, 1.0]),
+        ([PEAK, PEAK, PEAK], [1.0, 1.0, 1.0]),
+        ([0, 0, 0], [0.0, 0.0, 0.0]),
+        (
+            [32 * 257, 192 * 257, 64 * 257],
+            [32.0 / 255.0, 192.0 / 255.0, 64.0 / 255.0],
+        ),
+    ] {
+        let out = identity.map(sample);
+        for c in 0..3 {
+            assert!(
+                (out[c] - expected[c]).abs() < 1e-6,
+                "identity 1D+3D LUT corrupted channel {c} of {sample:?}: got {out:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    // Asymmetric per-channel 3-node 1D shaper followed by identity 3D grid:
+    //   R: 0.0 -> 0.0, 0.5 -> 0.2, 1.0 -> 1.0
+    //   G: 0.0 -> 0.0, 0.5 -> 0.8, 1.0 -> 1.0
+    //   B: 0.0 -> 0.1, 0.5 -> 0.4, 1.0 -> 0.9
+    let asym_text = "LUT_1D_SIZE 3\n\
+0.0 0.0 0.1\n\
+0.2 0.8 0.4\n\
+1.0 1.0 0.9\n\
+LUT_3D_SIZE 2\n\
+0.0 0.0 0.0\n\
+1.0 0.0 0.0\n\
+0.0 1.0 0.0\n\
+1.0 1.0 0.0\n\
+0.0 0.0 1.0\n\
+1.0 0.0 1.0\n\
+0.0 1.0 1.0\n\
+1.0 1.0 1.0\n";
+    let asym = CubeLut::parse(asym_text).expect("parse asymmetric 1D+3D cube");
+    let curve = asym.one_dimensional.as_ref().unwrap();
+    // Sample with distinct per-channel positions: R=0.25, G=0.5, B=0.75.
+    // Expected: R = lerp(0.0, 0.2, 0.5) = 0.1, G = 0.8, B = lerp(0.4, 0.9, 0.5) = 0.65.
+    let c_out = curve.map([0.25, 0.5, 0.75]);
+    assert!((c_out[0] - 0.1).abs() < 1e-12, "got {c_out:?}");
+    assert!((c_out[1] - 0.8).abs() < 1e-12, "got {c_out:?}");
+    assert!((c_out[2] - 0.65).abs() < 1e-12, "got {c_out:?}");
+
+    // Pure green (0, PEAK, 0): R=0 -> 0.0, G=1 -> 1.0, B=0 -> 0.1.
+    let green_out = asym.map([0, PEAK, 0]);
+    assert!((green_out[0] - 0.0).abs() < 1e-6, "got {green_out:?}");
+    assert!((green_out[1] - 1.0).abs() < 1e-6, "got {green_out:?}");
+    assert!((green_out[2] - 0.1).abs() < 1e-6, "got {green_out:?}");
+
+    // Out-of-range 1D shaper output (> 1.0) clamps to the 3D grid boundary instead of wrapping to black.
+    let overshoot_text = "LUT_1D_SIZE 2\n\
+0.0 0.0 0.0\n\
+1.25 1.25 1.25\n\
+LUT_3D_SIZE 2\n\
+0.0 0.0 0.0\n\
+1.0 0.0 0.0\n\
+0.0 1.0 0.0\n\
+1.0 1.0 0.0\n\
+0.0 0.0 1.0\n\
+1.0 0.0 1.0\n\
+0.0 1.0 1.0\n\
+1.0 1.0 1.0\n";
+    let overshoot = CubeLut::parse(overshoot_text).expect("parse overshoot 1D+3D cube");
+    let clamped = overshoot.map([PEAK, 0, PEAK]);
+    assert!((clamped[0] - 1.0).abs() < 1e-6, "overshoot R clamped: {clamped:?}");
+    assert!((clamped[1] - 0.0).abs() < 1e-6, "overshoot G clamped: {clamped:?}");
+    assert!((clamped[2] - 1.0).abs() < 1e-6, "overshoot B clamped: {clamped:?}");
+}
+
+/// R1 compliance check: color_scopes modules contain zero subprocess spawning and zero unsafe code.
+#[test]
+fn color_scopes_modules_hold_no_subprocesses_or_unsafe() {
+    for (name, source) in [
+        ("src/color_scopes.rs", include_str!("../src/color_scopes.rs")),
+        (
+            "src/color_scopes_media.rs",
+            include_str!("../src/color_scopes_media.rs"),
+        ),
+    ] {
+        for forbidden in [
+            "Command",
+            "std::process",
+            "process::Command",
+            "CommandExt",
+            "unsafe {",
+            "unsafe fn",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "{name} must not contain {forbidden:?}"
+            );
+        }
+    }
+}
+
 /// A table is read from the file it is held in.
 #[test]
 fn a_table_is_read_from_its_file() {

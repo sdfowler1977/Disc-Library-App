@@ -125,6 +125,83 @@ pub fn yuv420p_bt709_to_rgb24(
     Ok(out)
 }
 
+/// Turn a YUV420p picture into packed RGB24 using the ITU-T H.273 matrix
+/// coefficients (`1` = BT.709, `9`/`10` = BT.2020, `5`/`6` = BT.601) and
+/// range flag (`false` = limited TV range, `true` = full PC range).
+pub fn yuv420p_matrix_to_rgb24(
+    y: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+    matrix_coefficients: u16,
+    full_range: bool,
+) -> R<Vec<u8>> {
+    if !full_range {
+        match matrix_coefficients {
+            1 => return yuv420p_bt709_to_rgb24(y, cb, cr, width, height),
+            9 | 10 => {}
+            _ => return yuv420p_to_rgb24(y, cb, cr, width, height),
+        }
+    }
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err("A planar picture requires positive even dimensions".into());
+    }
+    if y.len() < width * height || cb.len() < width * height / 4 || cr.len() < width * height / 4 {
+        return Err("The picture does not hold the planes it needs".into());
+    }
+    let (y_offset, y_scale, r_cr, g_cb, g_cr, b_cb): (i32, i32, i32, i32, i32, i32) =
+        match (matrix_coefficients, full_range) {
+            // Limited-range ITU-R BT.2020 NCL: Kr=0.2627, Kb=0.0593, Kg=0.6780.
+            (9 | 10, false) => (16, 298, 430, 48, 167, 548),
+            // Full-range ITU-R BT.709: Kr=0.2126, Kb=0.0722, Kg=0.7152.
+            (1, true) => (0, 256, 403, 48, 120, 475),
+            // Full-range ITU-R BT.2020 NCL: Kr=0.2627, Kb=0.0593, Kg=0.6780.
+            (9 | 10, true) => (0, 256, 378, 42, 146, 482),
+            // Full-range ITU-R BT.601: Kr=0.299, Kb=0.114, Kg=0.587.
+            (_, true) => (0, 256, 359, 88, 183, 454),
+            // Handled above, kept explicit for exhaustiveness.
+            (_, false) => return yuv420p_to_rgb24(y, cb, cr, width, height),
+        };
+    let mut out = vec![0u8; width * height * 3];
+    let chroma_width = width / 2;
+    let out_ptr = super::compute::SyncPtr(out.as_mut_ptr());
+    let run_rows = |y0: usize, y1: usize| {
+        for row in y0..y1 {
+            let chroma_row = (row / 2) * chroma_width;
+            let y_row = row * width;
+            for column in 0..width {
+                let chroma = chroma_row + column / 2;
+                let luma = (i32::from(y[y_row + column]) - y_offset) * y_scale + 128;
+                let blue = i32::from(cb[chroma]) - 128;
+                let red = i32::from(cr[chroma]) - 128;
+                let r = ((luma + red * r_cr) >> 8).clamp(0, 255);
+                let g = ((luma - blue * g_cb - red * g_cr) >> 8).clamp(0, 255);
+                let b = ((luma + blue * b_cb) >> 8).clamp(0, 255);
+                let at = (y_row + column) * 3;
+                // SAFETY: row ranges [y0..y1) are disjoint across tasks.
+                unsafe {
+                    *out_ptr.offset(at) = r as u8;
+                    *out_ptr.offset(at + 1) = g as u8;
+                    *out_ptr.offset(at + 2) = b as u8;
+                }
+            }
+        }
+    };
+    if height >= 32 {
+        let band = 16usize;
+        let bands = height.div_ceil(band);
+        super::compute::parallel_for(bands, |b| {
+            let y0 = b * band;
+            let y1 = (y0 + band).min(height);
+            run_rows(y0, y1);
+        });
+    } else {
+        run_rows(0, height);
+    }
+    Ok(out)
+}
+
 /// Convert a limited-range BT.601 YUV420p picture in-place to limited-range
 /// BT.709 YUV420p for non-neural SD -> HD/4K upscaling so colourimetry matches
 /// the HD/4K SPS VUI BT.709 signalling.
@@ -439,5 +516,40 @@ mod tests {
             assert!(cb[0].abs_diff(ref_cb[0]) <= 2, "Cb mismatch for {rgb:?}: {} vs {}", cb[0], ref_cb[0]);
             assert!(cr[0].abs_diff(ref_cr[0]) <= 2, "Cr mismatch for {rgb:?}: {} vs {}", cr[0], ref_cr[0]);
         }
+    }
+
+    #[test]
+    fn yuv420p_matrix_to_rgb24_handles_bt709_bt601_bt2020_and_full_range() {
+        // #20C040 (32, 192, 64) limited-range BT.709 round-trip must not suffer BT.601 shift.
+        let sample = [32u8, 192, 64].repeat(4);
+        let (y709, cb709, cr709) = rgb24_to_yuv420p_bt709(&sample, 2, 2).unwrap();
+        let dec709 = yuv420p_matrix_to_rgb24(&y709, &cb709, &cr709, 2, 2, 1, false).unwrap();
+        for (a, b) in dec709.iter().zip(&sample) {
+            assert!(a.abs_diff(*b) <= 2, "BT.709 limited mismatch: {dec709:?} vs {sample:?}");
+        }
+
+        // Limited-range BT.601 round-trip.
+        let (y601, cb601, cr601) = rgb24_to_yuv420p(&sample, 2, 2).unwrap();
+        let dec601 = yuv420p_matrix_to_rgb24(&y601, &cb601, &cr601, 2, 2, 6, false).unwrap();
+        for (a, b) in dec601.iter().zip(&sample) {
+            assert!(a.abs_diff(*b) <= 2, "BT.601 limited mismatch: {dec601:?} vs {sample:?}");
+        }
+
+        // Full-range BT.709: black (0,128,128) -> (0,0,0), white (255,128,128) -> (255,255,255),
+        // and #20C040 full-range Y=149, Cb=82, Cr=54.
+        let black_full = yuv420p_matrix_to_rgb24(&[0; 4], &[128], &[128], 2, 2, 1, true).unwrap();
+        assert_eq!(black_full, [0u8, 0, 0].repeat(4));
+        let white_full = yuv420p_matrix_to_rgb24(&[255; 4], &[128], &[128], 2, 2, 1, true).unwrap();
+        assert_eq!(white_full, [255u8, 255, 255].repeat(4));
+        let mid_full = yuv420p_matrix_to_rgb24(&[149; 4], &[82], &[54], 2, 2, 1, true).unwrap();
+        for (a, b) in mid_full.iter().zip(&sample) {
+            assert!(a.abs_diff(*b) <= 2, "BT.709 full mismatch: {mid_full:?} vs {sample:?}");
+        }
+
+        // Limited-range BT.2020 preserves neutral black/white endpoints accurately.
+        let black_2020 = yuv420p_matrix_to_rgb24(&[16; 4], &[128], &[128], 2, 2, 9, false).unwrap();
+        assert_eq!(black_2020, [0u8, 0, 0].repeat(4));
+        let white_2020 = yuv420p_matrix_to_rgb24(&[235; 4], &[128], &[128], 2, 2, 9, false).unwrap();
+        assert_eq!(white_2020, [255u8, 255, 255].repeat(4));
     }
 }

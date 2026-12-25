@@ -1718,3 +1718,97 @@ fn format_spoofing_output_extensions_are_refused_across_cli_and_rpc() {
     assert_eq!(edge, 2);
     assert_eq!(samples.len(), 8);
 }
+
+#[test]
+fn one_dimensional_shaper_cube_lut_preserves_primaries_and_per_channel_curves_end_to_end() {
+    let dir = scratch("color-scopes-1d3d-lut");
+    let primaries: [(u8, u8, u8); 4] = [
+        (255, 0, 0),
+        (0, 255, 0),
+        (0, 0, 255),
+        (255, 255, 255),
+    ];
+    let src = dir.join("primaries.ppm");
+    let mut ppm = b"P6\n4 1\n255\n".to_vec();
+    for (r, g, b) in primaries {
+        ppm.extend_from_slice(&[r, g, b]);
+    }
+    fs::write(&src, ppm).unwrap();
+
+    // 1. Identity 1D + 3D .cube LUT must preserve every pure primary channel.
+    let id_lut = dir.join("identity-1d3d.cube");
+    fs::write(
+        &id_lut,
+        "LUT_1D_SIZE 2\n\
+0.0 0.0 0.0\n\
+1.0 1.0 1.0\n\
+LUT_3D_SIZE 2\n\
+0.0 0.0 0.0\n\
+1.0 0.0 0.0\n\
+0.0 1.0 0.0\n\
+1.0 1.0 0.0\n\
+0.0 0.0 1.0\n\
+1.0 0.0 1.0\n\
+0.0 1.0 1.0\n\
+1.0 1.0 1.0\n",
+    )
+    .unwrap();
+    let id_out = dir.join("identity-out.ppm");
+    let id_req = json!({
+        "action": "grade",
+        "source": src.to_str().unwrap(),
+        "output": id_out.to_str().unwrap(),
+        "lut": id_lut.to_str().unwrap(),
+    })
+    .to_string();
+    let receipt = cli(&dir, &["--color-scopes", &id_req]);
+    assert_eq!(receipt["action"], json!("grade"));
+    let (w, h, got) = read_picture(&id_out);
+    assert_eq!((w, h), (4, 1));
+    assert_eq!(
+        got.as_slice(),
+        &primaries,
+        "identity 1D+3D LUT corrupted primaries: got {got:?}"
+    );
+
+    // 2. Asymmetric per-channel 1D shaper: R -> 0.5*R, G -> G, B -> 0.25*B.
+    let asym_lut = dir.join("asym-1d3d.cube");
+    fs::write(
+        &asym_lut,
+        "LUT_1D_SIZE 2\n\
+0.0 0.0 0.0\n\
+0.5 1.0 0.25\n\
+LUT_3D_SIZE 2\n\
+0.0 0.0 0.0\n\
+1.0 0.0 0.0\n\
+0.0 1.0 0.0\n\
+1.0 1.0 0.0\n\
+0.0 0.0 1.0\n\
+1.0 0.0 1.0\n\
+0.0 1.0 1.0\n\
+1.0 1.0 1.0\n",
+    )
+    .unwrap();
+    let asym_out = dir.join("asym-out.ppm");
+    let asym_req = json!({
+        "action": "grade",
+        "source": src.to_str().unwrap(),
+        "output": asym_out.to_str().unwrap(),
+        "lut": asym_lut.to_str().unwrap(),
+    })
+    .to_string();
+    let _ = cli(&dir, &["--color-scopes", &asym_req]);
+    let (_, _, asym_got) = read_picture(&asym_out);
+    let expected: [(u8, u8, u8); 4] = [
+        (128, 0, 0),
+        (0, 255, 0),
+        (0, 0, 64),
+        (128, 255, 64),
+    ];
+    for (idx, (g, e)) in asym_got.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            g.0.abs_diff(e.0) <= 1 && g.1.abs_diff(e.1) <= 1 && g.2.abs_diff(e.2) <= 1,
+            "asymmetric 1D+3D LUT pixel {idx}: got {g:?}, expected {e:?}"
+        );
+    }
+}
