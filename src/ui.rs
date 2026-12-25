@@ -35,6 +35,11 @@ struct Hit {
     action: String,
 }
 type Video = Receiver<Result<(Vec<u32>, (u32, u32), i64), String>>;
+/// How often the shared `studio.json` document is checked for a write made
+/// outside this process. The check reads one small file, so a one second
+/// cadence keeps the UI thread free while a CLI or `--serve` switch reaches
+/// the Professional Mode dock within a second.
+const STUDIO_SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 struct App {
     lib:Librarian,
     win: H,
@@ -185,6 +190,11 @@ struct App {
     /// Shared `studio.json` settings registry across Settings,
     /// Professional Mode workspace docks, CLI and RPC.
     studio_settings: crate::settings_registry::SettingsRegistry,
+    /// Fingerprint of the `studio.json` document the snapshot above was
+    /// built from, so a write made outside this process is detected.
+    studio_settings_stamp: Option<crate::engine_cli::StudioSettingsStamp>,
+    /// Last time the `studio.json` document was checked for an outside write.
+    studio_settings_checked: Option<Instant>,
     settings_tab: usize,
     settings_page: usize,
     settings_search: String,
@@ -201,6 +211,9 @@ struct App {
     pro_gui_transition: Option<(usize, usize, String, u64, std::time::Instant)>,
     pro_confirm_stream: bool,
     pro_confirm_stop_record: bool,
+    pro_collections_cache: Vec<String>,
+    pro_collections_dir: Option<PathBuf>,
+    pro_collections_synced: Option<Instant>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -360,6 +373,8 @@ impl App {
             hk_suppress_source: true,
             hk_note: String::new(),
             studio_settings,
+            studio_settings_stamp: Some(crate::engine_cli::StudioSettingsStamp::current()),
+            studio_settings_checked: None,
             settings_tab: 0,
             settings_page: 0,
             settings_search: String::new(),
@@ -374,6 +389,9 @@ impl App {
             pro_gui_transition: None,
             pro_confirm_stream: false,
             pro_confirm_stop_record: false,
+            pro_collections_cache: Vec::new(),
+            pro_collections_dir: None,
+            pro_collections_synced: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -653,8 +671,65 @@ impl App {
     fn drive(&self) -> Option<&Drive> {
         self.drives.get(self.di)
     }
+    /// Install a freshly loaded `studio.json` snapshot while preserving live
+    /// compute-device selections, updating the on-disk stamp so the next poll
+    /// does not repeat the read, and invalidating cached Pro dock collection
+    /// listings.
+    fn apply_loaded_studio_settings(
+        &mut self,
+        refreshed: crate::settings_registry::SettingsRegistry,
+        stamp: crate::engine_cli::StudioSettingsStamp,
+    ) {
+        // The compute devices are a live selection the shared document does
+        // not carry, so they survive the reload.
+        let devices = self.studio_settings.compute_devices();
+        self.studio_settings = refreshed;
+        if !devices.is_empty() {
+            self.studio_settings.set_compute_devices(devices);
+        }
+        self.studio_settings_stamp = Some(stamp);
+        // The dock's collection list is scanned from the folder the snapshot
+        // names, so a changed document invalidates the cached list.
+        self.pro_collections_synced = None;
+    }
+
+    /// Force an immediate reload of `studio.json` from disk through the shared
+    /// stamp-tracking path (used after in-process actions that write the file).
+    fn reload_studio_settings_from_disk(&mut self) -> Result<(), String> {
+        let stamp = crate::engine_cli::StudioSettingsStamp::current();
+        let refreshed = crate::engine_cli::runtime_settings()?;
+        self.apply_loaded_studio_settings(refreshed, stamp);
+        Ok(())
+    }
+
+    /// Reload the shared `studio.json` snapshot when the document changed
+    /// outside this process, so the Professional Mode dock, the Settings tab
+    /// and the scene-collection switch never act on a stale value.
+    ///
+    /// The change signal is the document's content, so a same-second
+    /// overwrite is caught too. A document that cannot be read or parsed
+    /// keeps the last good snapshot and is retried on the next check.
+    fn refresh_studio_settings_from_disk(&mut self) -> bool {
+        let stamp = crate::engine_cli::StudioSettingsStamp::current();
+        if self.studio_settings_stamp.as_ref() == Some(&stamp) {
+            return false;
+        }
+        let refreshed = match crate::engine_cli::runtime_settings() {
+            Ok(settings) => settings,
+            Err(_) => return false,
+        };
+        self.apply_loaded_studio_settings(refreshed, stamp);
+        true
+    }
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        if self
+            .studio_settings_checked
+            .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
+        {
+            self.studio_settings_checked = Some(Instant::now());
+            change |= self.refresh_studio_settings_from_disk();
+        }
         // Sync real encoded packet and byte counts from the live replay ring
         // into the Capture Studio and Macro Pad widgets (never estimated bytes).
         if self.capture.is_some() {
@@ -673,8 +748,7 @@ impl App {
         if let Some(c) = self.mcp.changed() {
             self.cfg = c.clone();
             self.edit = c;
-            if let Ok(reg) = crate::engine_cli::runtime_settings() {
-                self.studio_settings = reg;
+            if self.reload_studio_settings_from_disk().is_ok() {
                 self.sync_window_scale();
             }
             self.status = "Encoding preferences updated by paired harness.".into();
@@ -722,10 +796,18 @@ impl App {
                         .seen
                         .insert((d.root.display().to_string() + &d.key).to_owned())
                 {
-                    if !crate::queue::sound_pending(&d) && self.jobs.iter().any(|j|j.phase=="Saved"
-                        && j.drive.as_ref().is_some_and(|disc|disc.key==d.key)
-                        && j.completed_here(&Shelves::load(std::path::Path::new(&self.cfg.dest)))) {
-                        self.status = "This disc is already saved in your movie folder.".into();
+                    let dup_policy = crate::queue::configured_duplicate_policy();
+                    if dup_policy == "ask"
+                        && !crate::queue::sound_pending(&d)
+                        && self.jobs.iter().any(|j| {
+                            j.phase == "Saved"
+                                && j.drive.as_ref().is_some_and(|disc| disc.key == d.key)
+                                && j.completed_here(&Shelves::load(std::path::Path::new(
+                                    &self.cfg.dest,
+                                )))
+                        })
+                    {
+                        self.status = "This disc is already saved in your movie folder. Click Read disc to replace or save side-by-side.".into();
                         crate::reliability::drive(&d,"already_saved");
                         change=true;
                         continue;
@@ -911,6 +993,8 @@ impl App {
             || key.starts_with("lib:convert-")
             || key == "lib:stream"
             || key.starts_with("lib:stream-")
+            || key == "lib:resync"
+            || key.starts_with("lib:resync-")
             || (self.lib.convert_view
                 && matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out"))
             || (self.lib.stream_view
@@ -918,6 +1002,8 @@ impl App {
                     key,
                     "lib:edit:stream-url" | "lib:edit:stream-title" | "lib:edit:stream-out"
                 ))
+            || (self.lib.resync_view
+                && matches!(key, "lib:edit:resync-src" | "lib:edit:resync-ref"))
             || (self.lib.library_view
                 && matches!(key, "lib:edit:library-dest" | "lib:prev" | "lib:next"));
         if key.starts_with("lib:")
@@ -2030,6 +2116,61 @@ mod ui_tests {
         app.poll();
         assert_eq!(app.jobs.len(), 2);
         assert!(app.status.contains("already saved"));
+    }
+
+    #[test]
+    fn duplicate_details_dialog_exposes_resolution_actions_with_zero_overlap() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dup-dialog");
+        let movies = data.path.join("Movies");
+        fs::create_dir_all(&movies).unwrap();
+        let existing = movies.join("Book Of Life.mp4");
+        fs::write(&existing, b"placeholder").unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = movies.display().to_string();
+        app.edit = app.cfg.clone();
+        let mut job = Job::new(movies.join("source.mpg"), None);
+        job.name = "Book Of Life".into();
+        job.phase = "Duplicate".into();
+        job.note = "Existing copy (audio/video off by +598 ms) — click to Replace original, Save side-by-side, or Resync audio.".into();
+        app.selected = job.id.clone();
+        app.title = job.name.clone();
+        app.jobs.push(job);
+        app.page = Page::Details;
+
+        let mut c = Canvas::new(1200, 750);
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        for required in [
+            "duplicate_replace",
+            "duplicate_side_by_side",
+            "duplicate_resync",
+            "archive",
+            "remove_job",
+        ] {
+            assert!(
+                keys.contains(&required),
+                "Duplicate details dialog must expose '{required}', got {keys:?}"
+            );
+        }
+        for i in 0..app.hits.len() {
+            for j in (i + 1)..app.hits.len() {
+                let a = &app.hits[i];
+                let b = &app.hits[j];
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "Overlapping Duplicate dialog hitboxes: '{}' and '{}'",
+                    a.action, b.action
+                );
+            }
+        }
+        // Clicking Resync existing opens Audio Resync pre-loaded with the existing file!
+        app.action("duplicate_resync").unwrap();
+        assert!(app.page == Page::Library && app.lib.resync_view);
+        assert_eq!(app.lib.resync_src, existing.display().to_string());
     }
 
     #[test]
@@ -4086,6 +4227,135 @@ audio_mute track=3 mute=true
         assert_eq!((c150.w, c150.h), (1800, 1125));
         assert!((c150.scale - 1.5).abs() < 1e-4);
         assert!(c150.px(hit_h) > px_h_100);
+    }
+
+    #[test]
+    fn pro_controls_dock_chapter_status_and_bounds_never_overflow() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("pro-controls-chapters");
+        let mut app = App::new(start(true));
+        app.action("capmode:professional").unwrap();
+        assert!(app.is_professional());
+        assert!(app.page == Page::Capture);
+
+        // Status text for pro:chapter_marker must read nested marker id & at_ms,
+        // and must attribute the marker source as "button" in both memory and journal.
+        let dummy_rec = data.path.join("pro-status-test.mp4");
+        let session = crate::live_chapter_markers::LiveMarkerSession::start(
+            dummy_rec,
+            crate::live_chapter_markers::LiveSettings::default(),
+        )
+        .unwrap();
+        let journal_path = session.lock().unwrap().journal().unwrap().path().to_path_buf();
+        crate::live_chapter_markers::register(session.clone());
+        std::thread::sleep(Duration::from_millis(1050));
+        app.action("pro:chapter_marker").unwrap();
+        let markers = session.lock().unwrap().list_markers().unwrap();
+        crate::live_chapter_markers::clear();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(
+            markers[0].source,
+            crate::live_chapter_markers::MarkerSource::Button,
+            "pro:chapter_marker must attribute source=button"
+        );
+        let journal_text = std::fs::read_to_string(&journal_path).unwrap();
+        assert!(
+            journal_text.contains("\"source\":\"button\""),
+            "pro:chapter_marker journal must record source=button: {journal_text}"
+        );
+        assert!(
+            app.status.contains("Chapter marker #1 dropped at ")
+                && !app.status.contains("00:00:00"),
+            "unexpected pro:chapter_marker status: {:?}",
+            app.status
+        );
+
+        // Controls dock hitboxes must stay within dock bounds and pass clean
+        // geometry across every layout and constrained workstation height,
+        // including docks_h == 176 (640p), 220 (694p), 236 (710p), and
+        // half-height docks in macros / edit_color.
+        let controls_actions = [
+            "cs_stream",
+            "capture_toggle",
+            "capture_pause_toggle",
+            "pro:replay_toggle",
+            "cs_clip",
+            "pro:vcam_toggle",
+            "cfg:open_broadcast",
+            "pro:chapter_marker",
+            "pro:split_recording",
+        ];
+        for layout in ["broadcast", "compact", "macros", "edit_color"] {
+            app.action(&format!("pro:layout:{layout}")).unwrap();
+            for &(w, h) in &[
+                (1200, 640),
+                (1200, 694),
+                (1200, 710),
+                (1200, 750),
+                (1280, 720),
+                (1600, 1100),
+                (1920, 1080),
+            ] {
+                let mut canvas = Canvas::new_scaled(w, h, 1.0);
+                app.draw(&mut canvas);
+                if h >= 720 || layout != "edit_color" {
+                    assert_clean_hit_geometry(&app, w, h, &format!("pro-ctrl-{layout}-{w}x{h}"));
+                }
+
+                let body_top = 86;
+                let body_bottom = h - 32;
+                let gap = 8;
+                let stage_h = if layout == "compact" { 206 } else { 232 };
+                let dock_y = body_top + stage_h + gap;
+                let dock_total_h = (body_bottom - dock_y).max(240);
+                let (ctrl_y, ctrl_h) = if layout == "macros" || layout == "edit_color" {
+                    let mix_h = (dock_total_h - gap) / 2;
+                    (dock_y + mix_h + gap, dock_total_h - mix_h - gap)
+                } else {
+                    let bottom_h = if layout == "compact" { 98 } else { 108 };
+                    (dock_y, (dock_total_h - bottom_h - gap).max(176))
+                };
+                let mut ctrl_hits = Vec::new();
+                for key in controls_actions {
+                    let hit = app
+                        .hits
+                        .iter()
+                        .find(|hit| hit.action == key)
+                        .unwrap_or_else(|| panic!("{layout} {w}x{h}: missing control {key}"));
+                    assert!(
+                        hit.w >= 24 && hit.h >= 24,
+                        "{layout} {w}x{h}: control {key} too small ({}x{})",
+                        hit.w,
+                        hit.h
+                    );
+                    assert!(
+                        hit.y >= ctrl_y + 25 && hit.y + hit.h <= ctrl_y + ctrl_h,
+                        "{layout} {w}x{h}: control {key} ({},{},{}x{}) overflows controls dock y={}..{}",
+                        hit.x,
+                        hit.y,
+                        hit.w,
+                        hit.h,
+                        ctrl_y,
+                        ctrl_y + ctrl_h
+                    );
+                    ctrl_hits.push(hit);
+                }
+                for (i, a) in ctrl_hits.iter().enumerate() {
+                    for b in ctrl_hits.iter().skip(i + 1) {
+                        let overlap = a.x < b.x + b.w
+                            && b.x < a.x + a.w
+                            && a.y < b.y + b.h
+                            && b.y < a.y + a.h;
+                        assert!(
+                            !overlap,
+                            "{layout} {w}x{h}: controls dock hits {:?} and {:?} overlap",
+                            a.action,
+                            b.action
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
