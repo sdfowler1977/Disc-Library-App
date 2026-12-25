@@ -541,8 +541,8 @@ pub enum Route {
 const INTEGER_BUDGET: f32 = 1.0;
 
 /// How strongly the temporal accumulator trusts the frame it carried
-/// forward where nothing in the new frame moves.
-const TEMPORAL_STRENGTH: f32 = 0.75;
+/// forward where nothing in the new frame moves (aligned with ProTuning default).
+const TEMPORAL_STRENGTH: f32 = 0.25;
 
 /// The upscale engine: one plan, one frame contract, three possible paths.
 /// The product starts no program: the configured routes are answered by the
