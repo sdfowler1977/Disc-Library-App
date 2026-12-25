@@ -3264,6 +3264,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "recording_pause",
+        "Pause, resume, toggle or inspect a live recording (action, connection)",
+        r#"{}"#,
+    ),
+    (
         "audio_restoration",
         "Per-track audio restoration for video and WAV",
         r#"{}"#,
@@ -4060,6 +4065,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("studio.auto_record_when_streaming", "Record automatically when streaming", false),
         ("studio.keep_recording_when_stream_stops", "Keep recording when stream stops", true),
         ("studio.snapping_enabled", "Snap sources to canvas guides", true),
+        ("recording.pause_enabled", "Allow pausing and resuming a recording", true),
         ("stream.auto_reconnect", "Reconnect automatically on drop", true),
         ("stream.dynamic_bitrate", "Adaptive congestion bitrate", false),
         ("stream.low_latency_network", "Low-latency network pacing", true),
@@ -4191,6 +4197,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.mic_device_2", "Microphone auxiliary input 2", "Disabled"),
         ("hotkeys.start_record", "Hotkey: Start recording", "Ctrl+Shift+R"),
         ("hotkeys.stop_record", "Hotkey: Stop recording", "Ctrl+Shift+S"),
+        ("hotkeys.pause_record", "Hotkey: Pause recording", "Ctrl+Shift+P"),
+        ("hotkeys.resume_record", "Hotkey: Resume recording", "Ctrl+Alt+P"),
+        ("hotkeys.toggle_record_pause", "Hotkey: Toggle recording pause", "Ctrl+Alt+Shift+P"),
         ("hotkeys.start_stream", "Hotkey: Start streaming", "Ctrl+Shift+L"),
         ("hotkeys.stop_stream", "Hotkey: Stop streaming", "Ctrl+Shift+K"),
         ("hotkeys.save_replay", "Hotkey: Save replay clip", "Ctrl+Shift+B"),
@@ -4337,6 +4346,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("studio.")
         || key.starts_with("pro.")
         || key.starts_with("replay.")
+        || key.starts_with("recording.")
         || key.starts_with("hotkeys.")
         || key.starts_with("playbooks.")
         || key.starts_with("automation.")
