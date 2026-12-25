@@ -243,6 +243,14 @@ impl Endpoint {
     pub fn summary(&self) -> &'static str {
         spec(*self).summary
     }
+    /// HTTP route path served for this endpoint.
+    pub fn path(&self) -> &'static str {
+        match self {
+            Endpoint::Mcp => "/mcp",
+            Endpoint::Acp => "/acp",
+            Endpoint::A2a => "/a2a",
+        }
+    }
 }
 
 /// The declaration entry for one endpoint.
@@ -517,7 +525,16 @@ impl ServeControls {
     pub fn status(&self, endpoint: Endpoint, address: &str) -> String {
         let slot = self.enabled[endpoint as usize];
         match (slot, address.is_empty()) {
-            (true, false) => format!("{}  {}", endpoint.label(), address),
+            (true, false) => {
+                let first = address.split_whitespace().next().unwrap_or(address);
+                let origin = first
+                    .strip_suffix("/mcp")
+                    .or_else(|| first.strip_suffix("/acp"))
+                    .or_else(|| first.strip_suffix("/a2a"))
+                    .unwrap_or(first)
+                    .trim_end_matches('/');
+                format!("{}  {}{}", endpoint.label(), origin, endpoint.path())
+            }
             (true, true) => format!("{}  Starting", endpoint.label()),
             (false, _) => format!("{}  Off", endpoint.label()),
         }
@@ -525,10 +542,11 @@ impl ServeControls {
 
     /// Start or stop the listener to match the controls.
     ///
-    /// The endpoint switches go into the state's configuration; the listener
-    /// runs while any endpoint is on.
+    /// The endpoint switches, port, binding, and announcement flags go into
+    /// the state's configuration; the listener runs while any endpoint is on.
     pub fn apply(&self, state: &mut bridge::State) -> String {
-        state.set_endpoints(self.enabled)
+        let plan = self.listen_plan();
+        state.apply_serve_plan(self.enabled, plan.port, plan.address.is_some(), plan.announce)
     }
 
     /// Whether a peer is paired for task exchange.
@@ -1157,6 +1175,16 @@ mod tests {
             "MCP  http://127.0.0.1:18767/mcp"
         );
         assert_eq!(controls.status(Endpoint::Acp, "http://127.0.0.1:18767/mcp"), "ACP  Off");
+        assert!(controls.toggle(Endpoint::Acp));
+        assert_eq!(
+            controls.status(Endpoint::Acp, "http://127.0.0.1:18767/mcp"),
+            "ACP  http://127.0.0.1:18767/acp"
+        );
+        assert!(controls.toggle(Endpoint::A2a));
+        assert_eq!(
+            controls.status(Endpoint::A2a, "http://127.0.0.1:18767/acp"),
+            "A2A  http://127.0.0.1:18767/a2a"
+        );
         assert!(!controls.status(Endpoint::A2a, "").contains("http"));
     }
 

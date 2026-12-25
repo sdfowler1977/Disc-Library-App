@@ -31,6 +31,12 @@ const DNS: &str = "_disc-library._tcp.local.";
 pub const VERSION: &str = "2025-11-25";
 /// The agent protocol version the ACP endpoint speaks.
 const ACP_VERSION: &str = "1";
+/// Every ACP protocol version this server negotiates.
+const ACP_VERSIONS: &[&str] = &["1"];
+/// The default A2A protocol version this server speaks.
+const A2A_VERSION: &str = "0.3";
+/// Every A2A protocol version this server negotiates.
+const A2A_VERSIONS: &[&str] = &["0.3", "0.2"];
 static IO: Mutex<()> = Mutex::new(());
 /// The product's own engine, registered by the first listener that starts.
 /// A local peer is answered in process by this engine; while no listener has
@@ -134,6 +140,21 @@ pub trait App: Send + Sync + 'static {
         let _ = (goal, context, image);
         Err("No AI provider is configured".into())
     }
+    /// Cancellable variant of [`App::ai_answer`]. Implementors that perform
+    /// blocking I/O should observe `cancel` so ACP `session/cancel` and A2A
+    /// `tasks/cancel` terminate in-flight work promptly.
+    fn ai_answer_cancellable(
+        &self,
+        goal: &str,
+        context: &str,
+        image: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> R<String> {
+        if cancel.load(Relaxed) {
+            return Err("Cancelled".into());
+        }
+        self.ai_answer(goal, context, image)
+    }
     /// The structured event log of the app's live surfaces. An app without
     /// one answers Null and the event resource stays quiet.
     fn events(&self) -> V {
@@ -217,34 +238,177 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 "sources" if name == "legacy_intake" => {
                     props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
                 }
-                "shortcut" | "scene" | "preset" => continue,
                 _ => props[key] = match kind {
                     "uint" => json!({"type":"integer","minimum":0}),
                     "int" => json!({"type":"integer"}),
                     "float" => json!({"type":"number"}),
                     "bool" => json!({"type":"boolean"}),
-                    "secret" => json!({"type":"string","writeOnly":true}),
+                    "secret" => json!({"type":"string","writeOnly":true,"minLength":0}),
                     "list" => json!({"type":"array","items":{"type":"object"}}),
                     "choice" => json!({"type":"string","enum":parts.next().unwrap_or_default().split('|').collect::<Vec<_>>()}),
                     _ => json!({"type":"string"}),
                 },
             }
         }
-        if name == "vhs_calibration" {
-            props["delay_limit"] = json!({"type":"integer","minimum":1});
-            props["setup"] = json!({"type":"number","minimum":0.0,"maximum":100.0});
-        }
-        if name == "vhs_restore" {
-            props["head_switch"] = json!({"type":["number","string"]});
-            props["hum"] = json!({"type":["number","string"]});
-            props["motion"] = json!({"type":"number","minimum":1.0,"maximum":40.0});
-            for unit_key in ["luma", "chroma", "temporal", "tracking", "hiss"] {
-                props[unit_key] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+        match name.as_str() {
+            "dvd_nav" => {
+                props["action"] = json!({"type":"string","enum":[
+                    "play","menu_picture","subpicture_png","next_chapter","previous_chapter",
+                    "next_angle","previous_angle","next_audio","previous_audio",
+                    "next_subtitle","previous_subtitle","subtitles_off","advance","open_menu"
+                ]});
+                props["packet"] = json!({"type":"string"});
+                props["palette"] = json!({"type":"string"});
+                props["menu_title"] = json!({"type":"integer","minimum":0});
+                props["menu_number"] = json!({"type":"integer","minimum":0});
+                props["millis"] = json!({"type":"integer","minimum":0});
+                props["button"] = json!({"type":"integer","minimum":0});
+                props["state"] = json!({"type":"string","enum":["selected","activated","plain"]});
+                props["subtitle"] = json!({"type":["integer","null"]});
             }
-            props["jitter_limit"] = json!({"type":"integer","minimum":1,"maximum":32});
-            props["hum_harmonics"] = json!({"type":"integer","minimum":0,"maximum":4});
-            props["click_threshold"] = json!({"type":"number","minimum":1.5,"maximum":12.0});
-            props["workers"] = json!({"type":"integer","minimum":0,"maximum":256});
+            "timeline_edl" => {
+                props["source_path"] = json!({"type":"string"});
+                props["sources"] = json!({"type":["object","array"]});
+                props["text"] = json!({"type":"string","format":"multiline"});
+            }
+            "video_filters" => {
+                props["source_path"] = json!({"type":"string"});
+                props["effects"] = json!({"type":"array","items":{"type":"object"}});
+            }
+            "capture_playbooks" => {
+                props["source_path"] = json!({"type":"string"});
+                props["limits"] = json!({"type":"object"});
+                props["text"] = json!({"type":"string","format":"multiline"});
+            }
+            "transport_srt" => {
+                props["source_path"] = json!({"type":"string"});
+                props["passphrase"] = json!({"type":"string","writeOnly":true,"minLength":0});
+            }
+            "multicam_sync" | "scene_transitions" | "time_remap" => {
+                props["source_path"] = json!({"type":"string"});
+                props["media"] = json!({"type":"boolean"});
+                props["format"] = json!({"type":"string"});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+            }
+            "studio_audio_mixer" | "mixer_widgets" => {
+                props["source_path"] = json!({"type":"string"});
+                props["media"] = json!({"type":"boolean"});
+                props["format"] = json!({"type":"string"});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+                props["minimum_gain_db"] = json!({"type":"number"});
+                props["maximum_gain_db"] = json!({"type":"number"});
+                props["tracks"] = json!({"type":"array","items":{"type":"object"}});
+            }
+            "audio_restoration" => {
+                props["source_path"] = json!({"type":"string"});
+                props["media"] = json!({"type":"boolean"});
+                props["format"] = json!({"type":"string"});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+                props["minimum_gain_db"] = json!({"type":"number"});
+                props["maximum_gain_db"] = json!({"type":"number"});
+                props["track"] = json!({"type":"integer","minimum":0});
+                props["downmix"] = json!({"type":"boolean"});
+            }
+            "hotkey_macros" => {
+                props["source_path"] = json!({"type":"string"});
+                props["profile"] = json!({"type":["string","object"]});
+                props["bindings"] = json!({"type":["object","array","string"]});
+                props["focused"] = json!({"type":"boolean"});
+                props["pressed"] = json!({"type":"boolean"});
+                props["track"] = json!({"type":"integer","minimum":0});
+                props["mute"] = json!({"type":"boolean"});
+                props["source_name"] = json!({"type":"string"});
+                props["save_path"] = json!({"type":"string"});
+                props["persist"] = json!({"type":"boolean"});
+            }
+            "proxy_smartrender" | "keyframe_motion" => {
+                props["source_path"] = json!({"type":"string"});
+            }
+            "interchange_atoms" => {
+                props["source_path"] = json!({"type":"string"});
+                props["pixel_aspect_ratio"] = json!({"type":"object"});
+                props["timecode"] = json!({"type":"object"});
+                props["drop_frame"] = json!({"type":"boolean"});
+                props["rate"] = json!({"type":["string","number"]});
+                props["timecode_rate"] = json!({"type":["string","number"]});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+            }
+            "media_organizer" => {
+                props["source_path"] = json!({"type":"string"});
+                props["extensions"] = json!({"type":["string","array"]});
+                props["probe_content"] = json!({"type":"boolean"});
+                props["artist"] = json!({"type":"string","minLength":0});
+                props["album"] = json!({"type":"string","minLength":0});
+                props["track"] = json!({"type":["integer","string"]});
+                props["year"] = json!({"type":["integer","string"]});
+                props["genre"] = json!({"type":"string","minLength":0});
+                props["apply"] = json!({"type":"boolean"});
+                props["undo"] = json!({"type":"boolean"});
+                props["directory"] = json!({"type":"string"});
+            }
+            "capture_studio_widgets" => {
+                props["state"] = json!({"type":"object"});
+                props["live"] = json!({"type":"object"});
+            }
+            "motion_graphics" => {
+                props["source_path"] = json!({"type":"string"});
+                props["title"] = json!({"type":"string","format":"multiline","minLength":0});
+                props["keyframes"] = json!({"type":"array","items":{"type":"object"}});
+                props["position"] = json!({"type":["object","array"]});
+                props["scale"] = json!({"type":["object","array","number"]});
+                props["opacity"] = json!({"type":"number"});
+                props["degrees"] = json!({"type":"number"});
+                props["end_degrees"] = json!({"type":"number"});
+                props["easing"] = json!({"type":"string","enum":["linear","ease_in","ease_out","ease_in_out"]});
+                props["start_x"] = json!({"type":"number"});
+                props["start_y"] = json!({"type":"number"});
+                props["end_x"] = json!({"type":"number"});
+                props["end_y"] = json!({"type":"number"});
+                props["start_opacity"] = json!({"type":"number"});
+                props["end_opacity"] = json!({"type":"number"});
+            }
+            "render_queue" => {
+                props["queue"] = json!({"type":"string"});
+                props["name"] = json!({"type":"string"});
+                props["ids"] = json!({"type":"array","items":{"type":"integer","minimum":0}});
+                props["settings"] = json!({"type":"object"});
+                props["persistent"] = json!({"type":"boolean"});
+                props["preset"] = json!({"type":["string","object"]});
+                props["ignore_suffixes"] = json!({"type":["string","array"]});
+            }
+            "drive_watch" => {
+                props["cancel_job"] = json!({"type":"integer","minimum":0});
+            }
+            "disc_identify" => {
+                props["volume_label"] = json!({"type":"string","minLength":0});
+            }
+            "codec_widgets" => {
+                props["stream"] = json!({"type":"string","minLength":0});
+                props["codec"] = json!({"type":"string","enum":["auto","h264","hevc","av1"]});
+                props["hardware"] = json!({"type":"boolean"});
+                props["quality"] = json!({"type":"string","enum":["normal","high","maximum"]});
+                props["width"] = json!({"type":"integer","minimum":0});
+                props["height"] = json!({"type":"integer","minimum":0});
+                props["frame_rate"] = json!({"type":"integer","minimum":0});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+            }
+            "vhs_calibration" => {
+                props["delay_limit"] = json!({"type":"integer","minimum":1});
+                props["setup"] = json!({"type":"number","minimum":0.0,"maximum":100.0});
+            }
+            "vhs_restore" => {
+                props["head_switch"] = json!({"type":["number","string"]});
+                props["hum"] = json!({"type":["number","string"]});
+                props["motion"] = json!({"type":"number","minimum":1.0,"maximum":40.0});
+                for unit_key in ["luma", "chroma", "temporal", "tracking", "hiss"] {
+                    props[unit_key] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+                }
+                props["jitter_limit"] = json!({"type":"integer","minimum":1,"maximum":32});
+                props["hum_harmonics"] = json!({"type":"integer","minimum":0,"maximum":4});
+                props["click_threshold"] = json!({"type":"number","minimum":1.5,"maximum":12.0});
+                props["workers"] = json!({"type":"integer","minimum":0,"maximum":256});
+            }
+            _ => {}
         }
     }
     t
@@ -348,12 +512,16 @@ fn chunk(p: &Path, start: u64, len: u64) -> R<(Vec<u8>, u64)> {
 fn matches_schema_type(d: &V, v: &V) -> bool {
     let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
     let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
+    let allow_multiline = d.get("format").and_then(V::as_str) == Some("multiline");
+    let string_ok = |s: &str| {
+        s.len() >= min_len
+            && max_len.is_none_or(|limit| s.len() <= limit)
+            && !s
+                .chars()
+                .any(|c| c.is_control() && !(allow_multiline && matches!(c, '\n' | '\r' | '\t')))
+    };
     match d["type"].as_str() {
-        Some("string") => v.as_str().is_some_and(|s| {
-            s.len() >= min_len
-                && max_len.is_none_or(|limit| s.len() <= limit)
-                && !s.chars().any(char::is_control)
-        }),
+        Some("string") => v.as_str().is_some_and(string_ok),
         Some("integer") => {
             let min_ok = match d.get("minimum").and_then(V::as_i64) {
                 Some(min) if min >= 0 => v.as_u64().is_some_and(|n| n >= min as u64),
@@ -418,11 +586,7 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
         }),
         None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| {
             types.iter().any(|kind| match kind.as_str() {
-                Some("string") => v.as_str().is_some_and(|s| {
-                    s.len() >= min_len
-                        && max_len.is_none_or(|limit| s.len() <= limit)
-                        && !s.chars().any(char::is_control)
-                }),
+                Some("string") => v.as_str().is_some_and(string_ok),
                 Some("number") => v.as_f64().is_some_and(f64::is_finite),
                 Some("integer") => v.is_i64() || v.is_u64(),
                 Some("boolean") => v.is_boolean(),
@@ -520,32 +684,32 @@ pub(crate) fn check_no_duplicate_keys(raw: &[u8]) -> Result<(), String> {
 }
 
 fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
+    command_checked(a, k, x).map_err(|(_, message)| message)
+}
+
+fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
     let schema_name = match k {
         "settings.get" => "settings_get",
         "settings.set" => "settings_set",
+        "settings.describe" => "settings_describe",
         other => other,
     };
     let t = catalog_for_command(a, k, x)
         .into_iter()
         .find(|t| t["name"] == schema_name)
-        .ok_or("Unknown tool")?;
+        .ok_or((-32602, "Unknown tool".to_owned()))?;
     let schema = &t["inputSchema"];
-    let args = x.as_object().ok_or("Expected an argument object")?;
-    let wrapped_strict_op = matches!(
-        k,
-        "network_delivery"
-            | "memory_budget"
-            | "library_catalog"
-            | "workload_scheduler"
-            | "accel_kernels"
-            | "audio_loudness"
-            | "audio_mastering"
-            | "audio_route"
-    ) && args.contains_key("input");
+    let args = x
+        .as_object()
+        .ok_or((-32602, "Expected an argument object".to_owned()))?;
+    let is_operation = disc_library::settings_registry::OPERATIONS
+        .iter()
+        .any(|(name, _, _)| *name == k);
+    let wrapped_strict_op = is_operation && args.contains_key("input");
     if !wrapped_strict_op {
         for r in schema["required"].as_array().unwrap() {
             if x[r.as_str().unwrap()].is_null() {
-                return Err(format!("Missing {}", r.as_str().unwrap()));
+                return Err((-32602, format!("Missing {}", r.as_str().unwrap())));
             }
         }
     }
@@ -555,7 +719,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         // single wrapped input. Their engines validate the operation fields.
         if schema["additionalProperties"] == true {
             if key == "input" && (args.len() != 1 || !(v.is_string() || v.is_object())) {
-                return Err("Use either input or direct operation arguments".into());
+                return Err((-32602, "Use either input or direct operation arguments".into()));
             }
             continue;
         }
@@ -563,47 +727,24 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             k,
             "vhs_calibration" | "vhs_restore" | "legacy_intake"
         );
-        if matches!(
-            k,
-            "network_delivery"
-                | "memory_budget"
-                | "library_catalog"
-                | "workload_scheduler"
-                | "accel_kernels"
-                | "layout_scaling"
-                | "live_chapter_markers"
-                | "vhs_calibration"
-                | "vhs_restore"
-                | "legacy_intake"
-                | "restore_presets"
-                | "recording_pause"
-                | "captions"
-                | "streaming_outputs"
-                | "scene_collections"
-                | "audio_loudness"
-                | "audio_mastering"
-                | "audio_route"
-                | "disc_mastering"
-        ) && key == "input"
-            && (args.len() != 1 || !(v.is_string() || v.is_object()))
-        {
+        if is_operation && key == "input" {
             if args.len() != 1 || !(v.is_string() || v.is_object()) {
-                return Err("Use either input or direct operation arguments".into());
+                return Err((-32602, "Use either input or direct operation arguments".into()));
             }
             continue;
         }
         if strict_vhs_op && key != "input" {
             if d.is_null() {
-                return Err(format!("Unknown {k} field {key:?}"));
+                return Err((-32602, format!("Unknown {k} field {key:?}")));
             }
             if v.is_null() {
-                return Err(format!("{key} must not be null"));
+                return Err((-32602, format!("{key} must not be null")));
             }
             if v.as_str().is_some_and(|s| s.trim().is_empty()) {
-                return Err(format!("{key} must not be empty"));
+                return Err((-32602, format!("{key} must not be empty")));
             }
         } else if d.is_null() {
-            return Err(format!("Unknown {k} field '{key}'"));
+            return Err((-32602, format!("Unknown {k} field '{key}'")));
         }
         let ok = matches_schema_type(d, v);
         let enum_ok = d["enum"].as_array().is_none_or(|choices| {
@@ -617,62 +758,69 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         if !ok || !enum_ok {
             if d["enum"].is_array() {
                 let shown: String = v.to_string().chars().take(80).collect();
-                return Err(format!("Invalid {key}: {shown}"));
+                return Err((-32602, format!("Invalid {key}: {shown}")));
             }
-            return Err(format!("Invalid {key}"));
+            return Err((-32602, format!("Invalid {key}")));
         }
     }
-    match k {
+    let exec = match k {
         "get_capabilities" => Ok(
             json!({"server":a.name(),"version":VERSION,"max_chunk_bytes":CHUNK,"max_upload_bytes":137438953472u64,"upload":"PUT /video/upload/{upload_id} with Upload-Offset","download":"GET /video/output/{job_id} with Range: bytes=start-end","integrity":"SHA-256","resources":[QUEUE,EVENTS],"protocol_versions":["2025-03-26","2025-06-18",VERSION],"tools":catalog_for_command(a, k, x).iter().map(|v|v["name"].clone()).collect::<Vec<_>>()}),
         ),
         "begin_upload" => reserve(&a.root(), x),
         "upload_video" => write_part(
             &a.root(),
-            field(x, "upload_id")?,
-            number(x, "offset")?,
-            &B64.decode(x["data"].as_str().unwrap()).s()?,
+            field(x, "upload_id").map_err(|e| (-32602, e))?,
+            number(x, "offset").map_err(|e| (-32602, e))?,
+            &B64.decode(x["data"].as_str().unwrap())
+                .s()
+                .map_err(|e| (-32602, e))?,
         ),
-        "finish_upload" => finish(&a.root(), field(x, "upload_id")?),
+        "finish_upload" => finish(&a.root(), field(x, "upload_id").map_err(|e| (-32602, e))?),
         "download_video" => {
-            let start = number(x, "offset")?;
+            let start = number(x, "offset").map_err(|e| (-32602, e))?;
             let (b, n) = chunk(
-                &a.output(uid(field(x, "job_id")?)?)?,
+                &a.output(uid(field(x, "job_id").map_err(|e| (-32602, e))?).map_err(|e| (-32602, e))?)
+                    .map_err(|e| (-32603, e))?,
                 start,
-                number(x, "length")?,
-            )?;
-            Ok(
-                json!({"data":B64.encode(&b),"offset":start,"next":start+b.len()as u64,"size":n,"eof":start+b.len()as u64==n}),
+                number(x, "length").map_err(|e| (-32602, e))?,
             )
+            .map_err(|e| (-32603, e))?;
+            return Ok(
+                json!({"data":B64.encode(&b),"offset":start,"next":start+b.len()as u64,"size":n,"eof":start+b.len()as u64==n}),
+            );
         }
         "validate_output" => {
-            let id = uid(field(x, "job_id")?)?;
-            let p = a.output(id)?;
-            let mut info = a.dispatch(k, x)?;
-            info["sha256"] = json!(digest(&p)?);
-            info["size"] = json!(p.metadata().s()?.len());
+            let id = uid(field(x, "job_id").map_err(|e| (-32602, e))?).map_err(|e| (-32602, e))?;
+            let p = a.output(id).map_err(|e| (-32603, e))?;
+            let mut info = a.dispatch(k, x).map_err(|e| (-32603, e))?;
+            info["sha256"] = json!(digest(&p).map_err(|e| (-32603, e))?);
+            info["size"] = json!(p.metadata().s().map_err(|e| (-32603, e))?.len());
             info["download"] = json!(format!("/video/output/{id}"));
-            Ok(info)
+            return Ok(info);
         }
         "list_jobs" => {
             let q = a.queue();
-            let items = q.as_array().ok_or("Bad queue")?;
+            let items = q.as_array().ok_or((-32603, "Bad queue".to_owned()))?;
             let start = x["offset"].as_u64().unwrap_or(0) as usize;
             let limit = x["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
-            Ok(
+            return Ok(
                 json!({"total":items.len(),"jobs":items.iter().skip(start).take(limit).collect::<Vec<_>>()}),
-            )
+            );
         }
-        "get_job_status" => a
-            .queue()
-            .as_array()
-            .ok_or("Bad queue")?
-            .iter()
-            .find(|v| v["job_id"] == x["job_id"])
-            .cloned()
-            .ok_or("Unknown job".into()),
+        "get_job_status" => {
+            return a
+                .queue()
+                .as_array()
+                .ok_or((-32603, "Bad queue".to_owned()))?
+                .iter()
+                .find(|v| v["job_id"] == x["job_id"])
+                .cloned()
+                .ok_or((-32602, "Unknown job".to_owned()));
+        }
         _ => a.dispatch(k, x),
-    }
+    };
+    exec.map_err(|message| (-32603, message))
 }
 fn rpc(a: &dyn App, b: &V) -> Option<V> {
     let id = &b["id"];
@@ -708,7 +856,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                 Err(message) => return Some(err(-32602, &message)),
             }
         }
-        "settings.describe" => {
+        "settings.describe" | "settings_describe" => {
             let Some(map) = p.as_object() else {
                 return Some(err(-32602, "Expected JSON object"));
             };
@@ -718,7 +866,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                     &format!("Unknown settings.describe field {unknown:?}"),
                 ));
             }
-            match a.dispatch(b["method"].as_str().unwrap(), p) {
+            match a.dispatch("settings.describe", p) {
                 Ok(value) => value,
                 Err(message) => return Some(err(-32602, &message)),
             }
@@ -749,34 +897,19 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                 Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
             }
         }
-        method if a.tools_for_command(method, p).iter().any(|tool| {
-            tool["name"] == method
-                && (tool["inputSchema"]["additionalProperties"] == true
-                    || matches!(
-                        method,
-                        "network_delivery"
-                            | "memory_budget"
-                            | "library_catalog"
-                            | "workload_scheduler"
-                            | "accel_kernels"
-                            | "layout_scaling"
-                            | "vhs_calibration"
-                            | "vhs_restore"
-                            | "legacy_intake"
-                            | "restore_presets"
-                            | "recording_pause"
-                            | "streaming_outputs"
-                            | "live_chapter_markers"
-                            | "scene_collections"
-                            | "audio_loudness"
-                            | "audio_mastering"
-                            | "audio_route"
-                            | "disc_mastering"
-                    ))
-        }) => match command(a, method, p) {
-            Ok(result) => result,
-            Err(reason) => return Some(err(-32602, &reason)),
-        },
+        method
+            if disc_library::settings_registry::OPERATIONS
+                .iter()
+                .any(|(name, _, _)| *name == method)
+                && a.tools_for_command(method, p)
+                    .iter()
+                    .any(|tool| tool["name"] == method) =>
+        {
+            match command(a, method, p) {
+                Ok(result) => result,
+                Err(reason) => return Some(err(-32602, &reason)),
+            }
+        }
         _ => return Some(err(-32601, "Unknown method or resource")),
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":value}))
@@ -799,14 +932,62 @@ pub fn in_process(call: &V) -> Option<V> {
 struct AcpSession {
     id: String,
     created: u128,
+    last_used: u128,
     cancelled: bool,
+    active_turn: Option<Arc<AtomicBool>>,
 }
 
-/// The open ACP sessions, oldest first. The table is bounded so a long-lived
-/// surface never grows it without limit.
-static SESSIONS: Mutex<Vec<AcpSession>> = Mutex::new(Vec::new());
-/// The largest number of sessions one surface keeps open.
+/// One bounded A2A task retained by this server instance.
+struct A2aTask {
+    id: String,
+    context_id: String,
+    created: u128,
+    state: String,
+    status_message: V,
+    artifacts: Vec<V>,
+    history: Vec<V>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl A2aTask {
+    fn to_json(&self, history_limit: Option<usize>) -> V {
+        let history = match history_limit {
+            Some(limit) if limit < self.history.len() => {
+                self.history[self.history.len() - limit..].to_vec()
+            }
+            _ => self.history.clone(),
+        };
+        json!({
+            "kind": "task",
+            "id": self.id,
+            "contextId": self.context_id,
+            "status": {
+                "state": self.state,
+                "message": self.status_message,
+            },
+            "artifacts": self.artifacts,
+            "history": history,
+        })
+    }
+}
+
+/// Per-server interoperability session and task state. Scoped to one
+/// [`Server`] so sessions and tasks never bleed across server instances and
+/// are released when the listener drops.
+#[derive(Default)]
+struct ServerState {
+    sessions: Mutex<Vec<AcpSession>>,
+    tasks: Mutex<Vec<A2aTask>>,
+}
+
+/// The largest number of ACP sessions one server keeps open.
 const SESSION_LIMIT: usize = 64;
+/// Idle lifetime of an ACP session (1 hour).
+const SESSION_TTL_MS: u128 = 3_600_000;
+/// The largest number of A2A tasks one server retains.
+const TASK_LIMIT: usize = 128;
+/// Retention lifetime of an A2A task (1 hour).
+const TASK_TTL_MS: u128 = 3_600_000;
 
 fn millis() -> u128 {
     std::time::SystemTime::now()
@@ -815,87 +996,312 @@ fn millis() -> u128 {
         .unwrap_or_default()
 }
 
-/// Open one ACP session and return its identifier.
-fn acp_open_session() -> String {
-    let id = random();
-    let mut sessions = SESSIONS.lock().unwrap();
-    while sessions.len() >= SESSION_LIMIT {
-        sessions.remove(0);
+impl ServerState {
+    fn prune_sessions(sessions: &mut Vec<AcpSession>, now: u128) {
+        sessions.retain(|session| now.saturating_sub(session.last_used) <= SESSION_TTL_MS);
     }
-    sessions.push(AcpSession {
-        id: id.clone(),
-        created: millis(),
-        cancelled: false,
-    });
-    id
+
+    fn prune_tasks(tasks: &mut Vec<A2aTask>, now: u128) {
+        tasks.retain(|task| {
+            task.state == "working" || now.saturating_sub(task.created) <= TASK_TTL_MS
+        });
+    }
+
+    /// Open one ACP session and return its identifier.
+    fn acp_open_session(&self) -> String {
+        let now = millis();
+        let id = random();
+        let mut sessions = self.sessions.lock().unwrap();
+        Self::prune_sessions(&mut sessions, now);
+        while sessions.len() >= SESSION_LIMIT {
+            sessions.remove(0);
+        }
+        sessions.push(AcpSession {
+            id: id.clone(),
+            created: now,
+            last_used: now,
+            cancelled: false,
+            active_turn: None,
+        });
+        id
+    }
+
+    /// Begin an in-flight ACP prompt turn on an existing session, returning its
+    /// live cancellation token. Returns `None` if the session does not exist
+    /// or has expired.
+    fn acp_begin_turn(&self, id: &str) -> Option<Arc<AtomicBool>> {
+        let now = millis();
+        let mut sessions = self.sessions.lock().unwrap();
+        Self::prune_sessions(&mut sessions, now);
+        let session = sessions.iter_mut().find(|session| session.id == id)?;
+        session.last_used = now;
+        session.cancelled = false;
+        let flag = Arc::new(AtomicBool::new(false));
+        session.active_turn = Some(flag.clone());
+        Some(flag)
+    }
+
+    /// Clear the active turn reference when a prompt finishes.
+    fn acp_finish_turn(&self, id: &str, token: &Arc<AtomicBool>) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions.iter_mut().find(|session| session.id == id) {
+            if session
+                .active_turn
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, token))
+            {
+                session.active_turn = None;
+            }
+        }
+    }
+
+    /// Cancel a session and immediately signal any in-flight prompt turn.
+    fn acp_cancel_session(&self, id: &str) -> bool {
+        let now = millis();
+        let mut sessions = self.sessions.lock().unwrap();
+        Self::prune_sessions(&mut sessions, now);
+        if let Some(session) = sessions.iter_mut().find(|session| session.id == id) {
+            session.cancelled = true;
+            session.last_used = now;
+            if let Some(flag) = &session.active_turn {
+                flag.store(true, Relaxed);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Register a new A2A task in `working` state and return its cancellation token.
+    fn a2a_insert_working(
+        &self,
+        id: String,
+        context_id: String,
+        user_message: V,
+    ) -> Arc<AtomicBool> {
+        let now = millis();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut tasks = self.tasks.lock().unwrap();
+        Self::prune_tasks(&mut tasks, now);
+        while tasks.len() >= TASK_LIMIT {
+            if let Some(pos) = tasks.iter().position(|t| t.state != "working") {
+                tasks.remove(pos);
+            } else {
+                tasks.remove(0);
+            }
+        }
+        let status_message = json!({
+            "kind": "message",
+            "role": "agent",
+            "messageId": random(),
+            "taskId": id,
+            "contextId": context_id,
+            "parts": [{"kind": "text", "text": "Working"}],
+        });
+        tasks.push(A2aTask {
+            id,
+            context_id,
+            created: now,
+            state: "working".to_owned(),
+            status_message,
+            artifacts: Vec::new(),
+            history: vec![user_message],
+            cancel: cancel.clone(),
+        });
+        cancel
+    }
+
+    /// Look up the contextId associated with an existing task, if any.
+    fn a2a_context_for_task(&self, task_id: &str) -> Option<String> {
+        let now = millis();
+        let mut tasks = self.tasks.lock().unwrap();
+        Self::prune_tasks(&mut tasks, now);
+        tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .map(|t| t.context_id.clone())
+    }
+
+    /// Complete, fail, or cancel a tracked A2A task and return its wire view.
+    fn a2a_finish_task(
+        &self,
+        id: &str,
+        state: &str,
+        text: &str,
+        artifact: Option<V>,
+    ) -> Option<V> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let task = tasks.iter_mut().find(|t| t.id == id)?;
+        task.state = state.to_owned();
+        let agent_msg = json!({
+            "kind": "message",
+            "role": "agent",
+            "messageId": random(),
+            "taskId": task.id,
+            "contextId": task.context_id,
+            "parts": [{"kind": "text", "text": text}],
+        });
+        task.status_message = agent_msg.clone();
+        task.history.push(agent_msg);
+        if let Some(art) = artifact {
+            task.artifacts.push(art);
+        }
+        Some(task.to_json(None))
+    }
+
+    fn a2a_get_task(&self, id: &str, history_limit: Option<usize>) -> Option<V> {
+        let now = millis();
+        let mut tasks = self.tasks.lock().unwrap();
+        Self::prune_tasks(&mut tasks, now);
+        tasks
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.to_json(history_limit))
+    }
+
+    fn a2a_cancel_task(&self, id: &str) -> Result<V, (i64, String)> {
+        let now = millis();
+        let mut tasks = self.tasks.lock().unwrap();
+        Self::prune_tasks(&mut tasks, now);
+        let Some(task) = tasks.iter_mut().find(|t| t.id == id) else {
+            return Err((-32001, format!("Task {id} not found")));
+        };
+        if matches!(task.state.as_str(), "completed" | "failed" | "canceled") {
+            return Err((
+                -32002,
+                format!("Task {id} is not cancelable (state: {})", task.state),
+            ));
+        }
+        task.cancel.store(true, Relaxed);
+        task.state = "canceled".to_owned();
+        task.status_message = json!({
+            "kind": "message",
+            "role": "agent",
+            "messageId": random(),
+            "taskId": task.id,
+            "contextId": task.context_id,
+            "parts": [{"kind": "text", "text": "Task canceled"}],
+        });
+        Ok(task.to_json(None))
+    }
 }
 
-/// Report whether a session is cancelled. `None` means the surface has never
-/// opened that session.
-fn acp_session_cancelled(id: &str) -> Option<bool> {
-    SESSIONS
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|session| session.id == id)
-        .map(|session| session.cancelled)
+/// Negotiate an A2A protocol version from a header or parameter string.
+fn negotiate_a2a_version(requested: &str) -> R<&'static str> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return Ok(A2A_VERSION);
+    }
+    if trimmed == "0.3" || trimmed.starts_with("0.3.") {
+        return Ok("0.3");
+    }
+    if trimmed == "0.2" || trimmed.starts_with("0.2.") {
+        return Ok("0.2");
+    }
+    Err(format!(
+        "Unsupported A2A protocol version {trimmed:?}; supported versions: {:?}",
+        A2A_VERSIONS
+    ))
 }
 
-/// Set a session's cancelled state. `false` means the session is unknown.
-fn acp_session_set_cancelled(id: &str, cancelled: bool) -> bool {
-    if let Some(session) = SESSIONS
-        .lock()
-        .unwrap()
-        .iter_mut()
-        .find(|session| session.id == id)
-    {
-        session.cancelled = cancelled;
-        return true;
-    }
-    false
+/// Build the A2A Agent Card document describing this server's capabilities.
+fn a2a_agent_card(a: &dyn App, host: &str, version: &str) -> V {
+    json!({
+        "name": a.name(),
+        "description": "Local-first disc, capture, restoration, and media mastering engine.",
+        "url": format!("http://{host}/a2a"),
+        "version": VERSION,
+        "protocolVersion": version,
+        "supportedVersions": A2A_VERSIONS,
+        "capabilities": {
+            "streaming": true,
+            "pushNotifications": false,
+            "stateTransitionHistory": true,
+        },
+        "defaultInputModes": ["text/plain", "application/json", "image/png", "image/jpeg"],
+        "defaultOutputModes": ["text/plain", "application/json"],
+        "skills": [
+            {
+                "id": "media-operations",
+                "name": "Media operations",
+                "description": "Execute schema-validated local media, capture, restoration, and mastering operations.",
+                "tags": ["media", "capture", "restoration", "mastering"],
+            },
+            {
+                "id": "ai-assistance",
+                "name": "Optional AI assistance",
+                "description": "Answer plain-text and vision requests when an optional AI provider is configured.",
+                "tags": ["text", "vision"],
+            },
+        ],
+    })
 }
 
 /// Read one JSON-RPC envelope and answer it on an agent endpoint. `None`
-/// means the request was a notification, which carries no answer. The
-/// envelope rules both agent endpoints share live here; the method tables
-/// live in [`acp_method`] and [`a2a_method`].
-fn agent_envelope(a: &dyn App, call: &V, acp: bool) -> Option<V> {
-    let id = call.get("id")?.clone();
-    let wrap = |outcome: Result<V, (i64, String)>| match outcome {
+/// means the request was a notification, which executes side effects (such as
+/// ACP `session/cancel`) and carries no response payload.
+fn agent_envelope(a: &dyn App, state: &ServerState, call: &V, acp: bool) -> Option<V> {
+    let id = call.get("id").cloned();
+    let wrap = |id: V, outcome: Result<V, (i64, String)>| match outcome {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err((code, message)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
+        Err((code, message)) => {
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+        }
     };
     if call["jsonrpc"] != "2.0" {
-        return Some(wrap(Err((-32600, "Invalid Request: the jsonrpc field must be \"2.0\"".into()))));
+        return id.map(|id| {
+            wrap(
+                id,
+                Err((
+                    -32600,
+                    "Invalid Request: the jsonrpc field must be \"2.0\"".into(),
+                )),
+            )
+        });
     }
     let Some(method) = call["method"].as_str() else {
-        return Some(wrap(Err((-32600, "Invalid Request: the method field is required".into()))));
+        return id.map(|id| {
+            wrap(
+                id,
+                Err((-32600, "Invalid Request: the method field is required".into())),
+            )
+        });
     };
     let params = match call.get("params") {
         None => json!({}),
         Some(params) if params.is_object() => params.clone(),
         Some(_) => {
-            return Some(wrap(Err((
-                -32602,
-                "Invalid params: the params field must be a JSON object".into(),
-            ))))
+            return id.map(|id| {
+                wrap(
+                    id,
+                    Err((
+                        -32602,
+                        "Invalid params: the params field must be a JSON object".into(),
+                    )),
+                )
+            })
         }
     };
     let outcome = if acp {
-        acp_method(a, method, &params)
+        acp_method(a, state, method, &params)
     } else {
-        a2a_method(a, method, &params)
+        a2a_method(a, state, method, &params)
     };
-    Some(wrap(outcome))
+    id.map(|id| wrap(id, outcome))
 }
 
 /// The ACP method table: session control for a connected agent host.
-fn acp_method(a: &dyn App, method: &str, p: &V) -> Result<V, (i64, String)> {
+fn acp_method(
+    a: &dyn App,
+    state: &ServerState,
+    method: &str,
+    p: &V,
+) -> Result<V, (i64, String)> {
     match method {
         "initialize" => {
-            acp_initialize_params(p).map_err(|e| (-32602, e))?;
+            let negotiated = acp_initialize_params(p).map_err(|e| (-32602, e))?;
             Ok(json!({
-                "protocolVersion": ACP_VERSION,
+                "protocolVersion": negotiated,
+                "supportedProtocolVersions": ACP_VERSIONS,
                 "capabilities": {
                     "sessions": {"create": true, "prompt": true, "cancel": true},
                     "prompt": {"image": true, "resource": true},
@@ -903,14 +1309,15 @@ fn acp_method(a: &dyn App, method: &str, p: &V) -> Result<V, (i64, String)> {
                 "serverInfo": {"name": a.name(), "version": VERSION},
             }))
         }
+        "notifications/initialized" | "notifications/cancelled" => Ok(json!({})),
         "session/new" => {
             acp_new_session_params(p).map_err(|e| (-32602, e))?;
-            Ok(json!({"sessionId": acp_open_session()}))
+            Ok(json!({"sessionId": state.acp_open_session()}))
         }
-        "session/prompt" => acp_prompt(a, p),
+        "session/prompt" => acp_prompt(a, state, p),
         "session/cancel" => {
             let id = acp_cancel_params(p).map_err(|e| (-32602, e))?;
-            match acp_session_set_cancelled(&id, true) {
+            match state.acp_cancel_session(&id) {
                 true => Ok(json!({"sessionId": id, "stopReason": "cancelled"})),
                 false => Err((-32602, format!("Unknown session {id}"))),
             }
@@ -919,16 +1326,31 @@ fn acp_method(a: &dyn App, method: &str, p: &V) -> Result<V, (i64, String)> {
     }
 }
 
-/// Check the `initialize` parameters of an ACP request.
-fn acp_initialize_params(p: &V) -> R<()> {
+/// Check the `initialize` parameters of an ACP request and negotiate the
+/// protocol version truthfully.
+fn acp_initialize_params(p: &V) -> R<&'static str> {
     let Some(map) = p.as_object() else {
         return Err("Expected a JSON object".into());
     };
+    let mut negotiated = ACP_VERSION;
     for (key, value) in map {
         match key.as_str() {
             "protocolVersion" => {
-                if !value.is_string() {
+                let Some(ver) = value.as_str() else {
                     return Err("protocolVersion must be a string".into());
+                };
+                if let Some(&matched) = ACP_VERSIONS.iter().find(|&&v| v == ver) {
+                    negotiated = matched;
+                } else {
+                    return Err(format!(
+                        "Unsupported ACP protocolVersion {ver:?}; supported versions: {:?}",
+                        ACP_VERSIONS
+                    ));
+                }
+            }
+            "clientCapabilities" => {
+                if !value.is_object() {
+                    return Err("clientCapabilities must be a JSON object".into());
                 }
             }
             "clientInfo" => {
@@ -937,7 +1359,7 @@ fn acp_initialize_params(p: &V) -> R<()> {
                 };
                 for (field, item) in info {
                     match field.as_str() {
-                        "name" | "version" => {
+                        "name" | "version" | "title" => {
                             if !item.is_string() {
                                 return Err(format!("clientInfo.{field} must be a string"));
                             }
@@ -946,10 +1368,15 @@ fn acp_initialize_params(p: &V) -> R<()> {
                     }
                 }
             }
+            "_meta" => {
+                if !value.is_object() {
+                    return Err("_meta must be a JSON object".into());
+                }
+            }
             other => return Err(format!("Unknown initialize field {other:?}")),
         }
     }
-    Ok(())
+    Ok(negotiated)
 }
 
 /// Check the `session/new` parameters of an ACP request. A session does not
@@ -971,6 +1398,11 @@ fn acp_new_session_params(p: &V) -> R<()> {
                     return Err("mcpServers must be an array".into());
                 }
             }
+            "_meta" => {
+                if !value.is_object() {
+                    return Err("_meta must be a JSON object".into());
+                }
+            }
             other => return Err(format!("Unknown session.new field {other:?}")),
         }
     }
@@ -982,18 +1414,24 @@ fn acp_cancel_params(p: &V) -> R<String> {
     let Some(map) = p.as_object() else {
         return Err("Expected a JSON object".into());
     };
-    for key in map.keys() {
-        if key != "sessionId" {
-            return Err(format!("Unknown session.cancel field {key:?}"));
+    for (key, value) in map {
+        match key.as_str() {
+            "sessionId" => {}
+            "_meta" => {
+                if !value.is_object() {
+                    return Err("_meta must be a JSON object".into());
+                }
+            }
+            other => return Err(format!("Unknown session.cancel field {other:?}")),
         }
     }
     Ok(field(p, "sessionId")?.to_owned())
 }
 
 /// Run one ACP prompt. The session must be one this surface opened, and a
-/// prompt reactivates a cancelled session. The prompt text is either a
-/// structured operation command or a plain-text goal.
-fn acp_prompt(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
+/// prompt reactivates a cancelled session while installing a live cancellation
+/// token that `session/cancel` trips immediately.
+fn acp_prompt(a: &dyn App, state: &ServerState, p: &V) -> Result<V, (i64, String)> {
     let map = p
         .as_object()
         .ok_or((-32602, "Expected a JSON object".to_string()))?;
@@ -1011,13 +1449,6 @@ fn acp_prompt(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
     let session = field(p, "sessionId")
         .map_err(|e| (-32602, e))?
         .to_owned();
-    if acp_session_cancelled(&session).is_none() {
-        return Err((
-            -32602,
-            format!("Unknown session {session}. Open one with session/new first"),
-        ));
-    }
-    acp_session_set_cancelled(&session, false);
     let blocks = p["prompt"]
         .as_array()
         .filter(|blocks| !blocks.is_empty())
@@ -1035,9 +1466,18 @@ fn acp_prompt(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
             .ok_or((-32602, format!("Prompt block {i} needs a type")))?;
         match kind {
             "text" => {
-                for key in obj.keys() {
-                    if !matches!(key.as_str(), "type" | "text") {
-                        return Err((-32602, format!("Unknown text block field {key:?}")));
+                for (key, value) in obj {
+                    match key.as_str() {
+                        "type" | "text" => {}
+                        "annotations" | "_meta" => {
+                            if !value.is_object() {
+                                return Err((
+                                    -32602,
+                                    format!("text block {key} must be a JSON object"),
+                                ));
+                            }
+                        }
+                        other => return Err((-32602, format!("Unknown text block field {other:?}"))),
                     }
                 }
                 let value = obj
@@ -1048,9 +1488,35 @@ fn acp_prompt(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
                 text.push(value);
             }
             "image" => {
-                for key in obj.keys() {
-                    if !matches!(key.as_str(), "type" | "data" | "mimeType") {
-                        return Err((-32602, format!("Unknown image block field {key:?}")));
+                for (key, value) in obj {
+                    match key.as_str() {
+                        "type" | "data" => {}
+                        "mimeType" => {
+                            let Some(mime) = value.as_str().filter(|s| {
+                                !s.is_empty()
+                                    && s.starts_with("image/")
+                                    && !s.chars().any(char::is_control)
+                            }) else {
+                                return Err((
+                                    -32602,
+                                    "image.mimeType must be a valid image/* MIME type string".into(),
+                                ));
+                            };
+                            let _ = mime;
+                        }
+                        "uri" => {
+                            if value.as_str().is_none_or(|s| s.is_empty() || s.chars().any(char::is_control)) {
+                                return Err((-32602, "image.uri must be a non-empty string".into()));
+                            }
+                        }
+                        "_meta" => {
+                            if !value.is_object() {
+                                return Err((-32602, "image._meta must be a JSON object".into()));
+                            }
+                        }
+                        other => {
+                            return Err((-32602, format!("Unknown image block field {other:?}")))
+                        }
                     }
                 }
                 let data = obj
@@ -1058,33 +1524,77 @@ fn acp_prompt(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
                     .and_then(V::as_str)
                     .filter(|data| !data.is_empty())
                     .ok_or((-32602, "An image block needs data".to_string()))?;
-                image = Some(data.to_owned());
+                let formatted = if data.starts_with("data:") {
+                    data.to_owned()
+                } else if let Some(mime) = obj.get("mimeType").and_then(V::as_str) {
+                    format!("data:{mime};base64,{data}")
+                } else {
+                    data.to_owned()
+                };
+                image = Some(formatted);
             }
             "resource" => {
-                for key in obj.keys() {
-                    if !matches!(key.as_str(), "type" | "resource") {
-                        return Err((-32602, format!("Unknown resource block field {key:?}")));
+                for (key, value) in obj {
+                    match key.as_str() {
+                        "type" | "resource" => {}
+                        "_meta" => {
+                            if !value.is_object() {
+                                return Err((-32602, "resource._meta must be a JSON object".into()));
+                            }
+                        }
+                        other => {
+                            return Err((-32602, format!("Unknown resource block field {other:?}")))
+                        }
                     }
                 }
                 let resource = obj
                     .get("resource")
                     .and_then(V::as_object)
                     .ok_or((-32602, "A resource block needs a resource object".to_string()))?;
+                for (rkey, rval) in resource {
+                    match rkey.as_str() {
+                        "uri" | "text" | "blob" | "mimeType" => {
+                            if !rval.is_string() {
+                                return Err((
+                                    -32602,
+                                    format!("resource.{rkey} must be a string"),
+                                ));
+                            }
+                        }
+                        "_meta" => {
+                            if !rval.is_object() {
+                                return Err((-32602, "resource._meta must be a JSON object".into()));
+                            }
+                        }
+                        other => {
+                            return Err((-32602, format!("Unknown resource field {other:?}")))
+                        }
+                    }
+                }
                 let uri = resource.get("uri").and_then(V::as_str).unwrap_or("").trim();
                 let detail = resource
                     .get("text")
                     .and_then(V::as_str)
                     .unwrap_or("")
                     .trim();
-                if uri.is_empty() && detail.is_empty() {
-                    return Err((-32602, "A resource block needs a uri or text".into()));
+                let blob = resource
+                    .get("blob")
+                    .and_then(V::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if uri.is_empty() && detail.is_empty() && blob.is_empty() {
+                    return Err((-32602, "A resource block needs a uri, text, or blob".into()));
                 }
                 let note = [uri, detail]
                     .into_iter()
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
                     .join(" ");
-                context.push(format!("resource {note}"));
+                if !note.is_empty() {
+                    context.push(format!("resource {note}"));
+                } else {
+                    context.push(format!("resource blob ({} chars)", blob.len()));
+                }
             }
             other => return Err((-32602, format!("Unknown prompt block type {other:?}"))),
         }
@@ -1093,8 +1603,21 @@ fn acp_prompt(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
     if goal.is_empty() {
         return Err((-32602, "The prompt carries no text".into()));
     }
-    let answer = interop_run(a, &goal, &context.join("\n"), image.as_deref())
-        .map_err(|e| (-32603, e))?;
+    let Some(turn_cancel) = state.acp_begin_turn(&session) else {
+        return Err((
+            -32602,
+            format!("Unknown session {session}. Open one with session/new first"),
+        ));
+    };
+    let run = interop_run(a, &goal, &context.join("\n"), image.as_deref(), &turn_cancel);
+    state.acp_finish_turn(&session, &turn_cancel);
+    if turn_cancel.load(Relaxed) {
+        return Ok(json!({
+            "content": [],
+            "stopReason": "cancelled",
+        }));
+    }
+    let answer = run?;
     Ok(json!({
         "content": [{"type": "text", "text": answer, "stopReason": "end_turn"}],
         "stopReason": "end_turn",
@@ -1102,18 +1625,30 @@ fn acp_prompt(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
 }
 
 /// The A2A method table: task exchange with another instance.
-fn a2a_method(a: &dyn App, method: &str, p: &V) -> Result<V, (i64, String)> {
+fn a2a_method(
+    a: &dyn App,
+    state: &ServerState,
+    method: &str,
+    p: &V,
+) -> Result<V, (i64, String)> {
     match method {
-        "message/send" => a2a_message_send(a, p),
+        "message/send" => a2a_message_send(a, state, p),
+        "tasks/get" => a2a_tasks_get(state, p),
+        "tasks/cancel" => a2a_tasks_cancel(state, p),
         _ => Err((-32601, format!("Unknown A2A method {method}"))),
     }
 }
 
-/// Run one A2A task exchange. The message is validated strictly; its text
-/// parts carry the task and the product's engine executes it. The peer file
-/// the serve controls manage pairs the two instances, and the bearer key
-/// authenticates this exchange.
-fn a2a_message_send(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
+/// Parsed and strictly validated A2A `message/send` or `message/stream` input.
+struct ParsedA2aSend {
+    goal: String,
+    context: String,
+    image: Option<String>,
+    context_id: String,
+    user_message: V,
+}
+
+fn parse_a2a_send_params(state: &ServerState, p: &V) -> Result<ParsedA2aSend, (i64, String)> {
     let map = p
         .as_object()
         .ok_or((-32602, "Expected a JSON object".to_string()))?;
@@ -1137,14 +1672,29 @@ fn a2a_message_send(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
     ) {
         return Err((-32602, "The message role must be user or agent".into()));
     }
-    field(&p["message"], "messageId")
-        .map_err(|e| (-32602, e))?;
+    field(&p["message"], "messageId").map_err(|e| (-32602, e))?;
     for (key, value) in message {
         match key.as_str() {
             "role" | "messageId" | "parts" => {}
+            "kind" => {
+                if value.as_str() != Some("message") {
+                    return Err((-32602, "message.kind must be \"message\"".into()));
+                }
+            }
+            "contextId" => {
+                if value
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty() || s.chars().any(char::is_control))
+                {
+                    return Err((-32602, "contextId must be a non-empty string".into()));
+                }
+            }
             "taskId" => {
-                if !value.is_string() {
-                    return Err((-32602, "taskId must be a string".into()));
+                if value
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty() || s.chars().any(char::is_control))
+                {
+                    return Err((-32602, "taskId must be a non-empty string".into()));
                 }
             }
             "referenceTaskIds" => {
@@ -1155,9 +1705,17 @@ fn a2a_message_send(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
                     return Err((-32602, "referenceTaskIds must hold strings".into()));
                 }
             }
-            "metadata" | "extensions" => {
+            "metadata" => {
+                if !value.is_object() {
+                    return Err((-32602, "The metadata field must be a JSON object".into()));
+                }
+            }
+            "extensions" => {
                 if !value.is_object() && !value.is_array() {
-                    return Err((-32602, format!("The {key} field must be a JSON object or array")));
+                    return Err((
+                        -32602,
+                        "The extensions field must be a JSON object or array".into(),
+                    ));
                 }
             }
             other => return Err((-32602, format!("Unknown message field {other:?}"))),
@@ -1170,6 +1728,7 @@ fn a2a_message_send(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
         .ok_or((-32602, "The message needs a non-empty parts array".to_string()))?;
     let mut text = Vec::new();
     let mut context = Vec::new();
+    let mut image = None;
     for (i, part) in parts.iter().enumerate() {
         let obj = part
             .as_object()
@@ -1178,10 +1737,15 @@ fn a2a_message_send(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
             .get("kind")
             .and_then(V::as_str)
             .ok_or((-32602, format!("Message part {i} needs a kind")))?;
+        if let Some(meta) = obj.get("metadata") {
+            if !meta.is_object() {
+                return Err((-32602, format!("Message part {i} metadata must be a JSON object")));
+            }
+        }
         match kind {
             "text" => {
                 for key in obj.keys() {
-                    if !matches!(key.as_str(), "kind" | "text") {
+                    if !matches!(key.as_str(), "kind" | "text" | "metadata") {
                         return Err((-32602, format!("Unknown text part field {key:?}")));
                     }
                 }
@@ -1194,7 +1758,7 @@ fn a2a_message_send(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
             }
             "file" => {
                 for key in obj.keys() {
-                    if !matches!(key.as_str(), "kind" | "file") {
+                    if !matches!(key.as_str(), "kind" | "file" | "metadata") {
                         return Err((-32602, format!("Unknown file part field {key:?}")));
                     }
                 }
@@ -1202,24 +1766,59 @@ fn a2a_message_send(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
                     .get("file")
                     .and_then(V::as_object)
                     .ok_or((-32602, "A file part needs a file object".to_string()))?;
-                for key in file.keys() {
-                    if !matches!(key.as_str(), "uri" | "bytes" | "name" | "mimeType") {
-                        return Err((-32602, format!("Unknown file field {key:?}")));
+                for (fkey, fval) in file {
+                    if !matches!(fkey.as_str(), "uri" | "bytes" | "name" | "mimeType") {
+                        return Err((-32602, format!("Unknown file field {fkey:?}")));
+                    }
+                    if !fval.is_string() {
+                        return Err((-32602, format!("file.{fkey} must be a string")));
                     }
                 }
                 let name = file.get("name").and_then(V::as_str).unwrap_or("").trim();
                 let uri = file.get("uri").and_then(V::as_str).unwrap_or("").trim();
-                if name.is_empty() && uri.is_empty() {
-                    return Err((-32602, "A file part needs a name or a uri".into()));
+                let bytes = file.get("bytes").and_then(V::as_str).unwrap_or("").trim();
+                let mime = file.get("mimeType").and_then(V::as_str).unwrap_or("").trim();
+                if name.is_empty() && uri.is_empty() && bytes.is_empty() {
+                    return Err((-32602, "A file part needs a name, uri, or inline bytes".into()));
                 }
-                context.push(format!(
-                    "file {}",
-                    if name.is_empty() { uri } else { name }
-                ));
+                if !bytes.is_empty() {
+                    let decoded = B64
+                        .decode(bytes)
+                        .map_err(|_| (-32602, "file.bytes must be valid base64".to_string()))?;
+                    if mime.starts_with("image/") {
+                        image = Some(format!("data:{mime};base64,{bytes}"));
+                    } else if mime.starts_with("text/") || mime == "application/json" {
+                        let label = if !name.is_empty() {
+                            name
+                        } else if !uri.is_empty() {
+                            uri
+                        } else {
+                            mime
+                        };
+                        let preview = String::from_utf8_lossy(&decoded[..decoded.len().min(4096)]);
+                        context.push(format!("file {label}: {preview}"));
+                    } else {
+                        let label = if !name.is_empty() {
+                            name
+                        } else if !uri.is_empty() {
+                            uri
+                        } else if !mime.is_empty() {
+                            mime
+                        } else {
+                            "inline"
+                        };
+                        context.push(format!("file {label} ({} bytes)", decoded.len()));
+                    }
+                } else {
+                    context.push(format!(
+                        "file {}",
+                        if name.is_empty() { uri } else { name }
+                    ));
+                }
             }
             "data" => {
                 for key in obj.keys() {
-                    if !matches!(key.as_str(), "kind" | "data") {
+                    if !matches!(key.as_str(), "kind" | "data" | "metadata") {
                         return Err((-32602, format!("Unknown data part field {key:?}")));
                     }
                 }
@@ -1236,27 +1835,117 @@ fn a2a_message_send(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
     if goal.is_empty() {
         return Err((-32602, "The message carries no text".into()));
     }
-    let answer = interop_run(a, &goal, &context.join("\n"), None).map_err(|e| (-32603, e))?;
-    let context_id = message
+    let explicit_context = message
+        .get("contextId")
+        .and_then(V::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let task_ref = message
         .get("taskId")
         .and_then(V::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    Ok(json!({
-        "kind": "task",
-        "taskId": random(),
-        "contextId": if context_id.is_empty() { random() } else { context_id },
-        "status": {
-            "state": "completed",
-            "message": {
-                "role": "agent",
-                "messageId": random(),
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let context_id = explicit_context
+        .map(String::from)
+        .or_else(|| task_ref.and_then(|tid| state.a2a_context_for_task(tid)))
+        .or_else(|| task_ref.map(String::from))
+        .unwrap_or_else(random);
+    Ok(ParsedA2aSend {
+        goal,
+        context: context.join("\n"),
+        image,
+        context_id,
+        user_message: p["message"].clone(),
+    })
+}
+
+/// Run one A2A task exchange. The message is validated strictly; its text
+/// parts carry the task and the product's engine executes it. Completed and
+/// in-flight tasks are retained in bounded per-server storage for `tasks/get`
+/// and `tasks/cancel`.
+fn a2a_message_send(a: &dyn App, state: &ServerState, p: &V) -> Result<V, (i64, String)> {
+    let parsed = parse_a2a_send_params(state, p)?;
+    let task_id = random();
+    let cancel = state.a2a_insert_working(
+        task_id.clone(),
+        parsed.context_id.clone(),
+        parsed.user_message,
+    );
+    match interop_run(a, &parsed.goal, &parsed.context, parsed.image.as_deref(), &cancel) {
+        Ok(answer) => {
+            if cancel.load(Relaxed) {
+                let task = state
+                    .a2a_finish_task(&task_id, "canceled", "Task canceled", None)
+                    .unwrap_or_else(|| json!({"kind":"task","id":task_id,"contextId":parsed.context_id,"status":{"state":"canceled"},"artifacts":[]}));
+                return Ok(task);
+            }
+            let artifact = json!({
+                "artifactId": random(),
                 "parts": [{"kind": "text", "text": answer}],
-            },
-        },
-        "artifacts": [{"artifactId": random(), "parts": [{"kind": "text", "text": answer}]}],
-    }))
+            });
+            let task = state
+                .a2a_finish_task(&task_id, "completed", &answer, Some(artifact))
+                .unwrap_or_else(|| json!({"kind":"task","id":task_id,"contextId":parsed.context_id,"status":{"state":"completed"},"artifacts":[]}));
+            Ok(task)
+        }
+        Err((code, message)) => {
+            if cancel.load(Relaxed) {
+                let task = state
+                    .a2a_finish_task(&task_id, "canceled", "Task canceled", None)
+                    .unwrap_or_else(|| json!({"kind":"task","id":task_id,"contextId":parsed.context_id,"status":{"state":"canceled"},"artifacts":[]}));
+                return Ok(task);
+            }
+            let _ = state.a2a_finish_task(&task_id, "failed", &message, None);
+            Err((code, message))
+        }
+    }
+}
+
+fn a2a_tasks_get(state: &ServerState, p: &V) -> Result<V, (i64, String)> {
+    let map = p
+        .as_object()
+        .ok_or((-32602, "Expected a JSON object".to_string()))?;
+    let mut history_limit = None;
+    for (key, value) in map {
+        match key.as_str() {
+            "id" => {}
+            "historyLength" => {
+                let Some(n) = value.as_u64() else {
+                    return Err((-32602, "historyLength must be a non-negative integer".into()));
+                };
+                history_limit = Some(n as usize);
+            }
+            "metadata" => {
+                if !value.is_object() {
+                    return Err((-32602, "metadata must be a JSON object".into()));
+                }
+            }
+            other => return Err((-32602, format!("Unknown tasks/get field {other:?}"))),
+        }
+    }
+    let id = field(p, "id").map_err(|e| (-32602, e))?;
+    state
+        .a2a_get_task(id, history_limit)
+        .ok_or((-32001, format!("Task {id} not found")))
+}
+
+fn a2a_tasks_cancel(state: &ServerState, p: &V) -> Result<V, (i64, String)> {
+    let map = p
+        .as_object()
+        .ok_or((-32602, "Expected a JSON object".to_string()))?;
+    for (key, value) in map {
+        match key.as_str() {
+            "id" => {}
+            "metadata" => {
+                if !value.is_object() {
+                    return Err((-32602, "metadata must be a JSON object".into()));
+                }
+            }
+            other => return Err((-32602, format!("Unknown tasks/cancel field {other:?}"))),
+        }
+    }
+    let id = field(p, "id").map_err(|e| (-32602, e))?;
+    state.a2a_cancel_task(id)
 }
 
 /// Run one interop task on the product's engine.
@@ -1265,29 +1954,64 @@ fn a2a_message_send(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
 /// own catalog validates and the deterministic engine executes, or a
 /// plain-text goal, which the configured AI provider answers. Attachments
 /// travel with the AI path only: a structured command carries JSON.
-fn interop_run(a: &dyn App, text: &str, context: &str, image: Option<&str>) -> R<String> {
+fn interop_run(
+    a: &dyn App,
+    text: &str,
+    context: &str,
+    image: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<String, (i64, String)> {
+    if cancel.load(Relaxed) {
+        return Err((-32603, "Cancelled".into()));
+    }
     let goal = text.trim();
+    if goal.starts_with('{') {
+        check_no_duplicate_keys(goal.as_bytes()).map_err(|e| (-32602, e))?;
+    }
     if let Ok(value) = serde_json::from_str::<V>(goal) {
         if let Some(map) = value.as_object() {
-            if let Some(operation) = map.get("operation").and_then(V::as_str) {
+            if let Some(op_val) = map.get("operation") {
+                let Some(operation) = op_val.as_str().filter(|s| !s.is_empty()) else {
+                    return Err((
+                        -32602,
+                        "The operation field of a command must be a non-empty string".into(),
+                    ));
+                };
+                for key in map.keys() {
+                    if !matches!(key.as_str(), "operation" | "arguments") {
+                        return Err((
+                            -32602,
+                            format!("Unknown operation command field {key:?}"),
+                        ));
+                    }
+                }
                 if image.is_some() || !context.is_empty() {
-                    return Err(
+                    return Err((
+                        -32602,
                         "A structured operation command carries JSON only; attachments are answered by the AI path"
                             .into(),
-                    );
+                    ));
                 }
                 let arguments = map.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 if !arguments.is_object() {
-                    return Err("The arguments of an operation command must be a JSON object".into());
+                    return Err((
+                        -32602,
+                        "The arguments of an operation command must be a JSON object".into(),
+                    ));
                 }
-                return command(a, operation, &arguments).map(|result| result.to_string());
+                return command_checked(a, operation, &arguments)
+                    .map(|result| result.to_string());
             }
             if goal.starts_with('{') {
-                return Err("A JSON command carries {\"operation\": name, \"arguments\": {...}}".into());
+                return Err((
+                    -32602,
+                    "A JSON command carries {\"operation\": name, \"arguments\": {...}}".into(),
+                ));
             }
         }
     }
-    a.ai_answer(goal, context, image)
+    a.ai_answer_cancellable(goal, context, image, cancel)
+        .map_err(|e| (-32603, e))
 }
 
 fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
@@ -1301,6 +2025,7 @@ fn serve(
     key: &str,
     live: &AtomicBool,
     subscriptions: &Subs,
+    state: &ServerState,
 ) -> R<()> {
     s.set_nonblocking(false).s()?;
     s.set_read_timeout(Some(Duration::from_secs(30))).s()?;
@@ -1372,6 +2097,34 @@ fn serve(
     let path = req.path.unwrap_or("");
     let method = req.method.unwrap_or("");
     let json = "Content-Type: application/json\r\n";
+    if path == "/.well-known/agent-card.json" || path == "/.well-known/agent.json" {
+        if method != "GET" {
+            return reply(&mut s, "405 Method Not Allowed", "Allow: GET\r\n", b"");
+        }
+        if !a.endpoints()[2] {
+            return reply(
+                &mut s,
+                "404 Not Found",
+                json,
+                br#"{"error":"The A2A endpoint is switched off"}"#,
+            );
+        }
+        let requested_ver = {
+            let v = get("A2A-Version");
+            if v.is_empty() { get("X-A2A-Version") } else { v }
+        };
+        let negotiated = match negotiate_a2a_version(requested_ver) {
+            Ok(v) => v,
+            Err(msg) => {
+                let body = json!({"error": msg});
+                return reply(&mut s, "400 Bad Request", json, body.to_string().as_bytes());
+            }
+        };
+        let host_hdr = get("host");
+        let card = a2a_agent_card(a, host_hdr, negotiated);
+        let extra = format!("{json}A2A-Version: {negotiated}\r\n");
+        return reply(&mut s, "200 OK", &extra, card.to_string().as_bytes());
+    }
     if path == "/mcp" {
         if !a.endpoints()[0] {
             let id = serde_json::from_slice::<V>(&b)
@@ -1404,7 +2157,7 @@ fn serve(
             let mut prev_queue = V::Null;
             let mut prev_events = V::Null;
             let mut count = 0;
-            while live.load(Relaxed) {
+            while live.load(Relaxed) && a.endpoints()[0] {
                 let (sub_queue, sub_events) = {
                     let subs = subscriptions.lock().unwrap();
                     (subs.contains(&qkey), subs.contains(&ekey))
@@ -1512,9 +2265,156 @@ fn serve(
             let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("The {name} endpoint is switched off")}});
             return reply(&mut s, "200 OK", json, body.to_string().as_bytes());
         }
-        return match agent_envelope(a, &call, acp) {
+        if let Err(dup_err) = check_no_duplicate_keys(&b) {
+            let id = call.get("id").cloned().unwrap_or(V::Null);
+            let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":dup_err}});
+            return reply(&mut s, "200 OK", json, body.to_string().as_bytes());
+        }
+        let mut resp_headers = json.to_string();
+        if !acp {
+            let requested_ver = {
+                let v = get("A2A-Version");
+                if v.is_empty() { get("X-A2A-Version") } else { v }
+            };
+            let negotiated = match negotiate_a2a_version(requested_ver) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let id = call.get("id").cloned().unwrap_or(V::Null);
+                    let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":msg}});
+                    return reply(&mut s, "400 Bad Request", json, body.to_string().as_bytes());
+                }
+            };
+            resp_headers.push_str(&format!("A2A-Version: {negotiated}\r\n"));
+            if call["jsonrpc"] == "2.0" && call["method"] == "message/stream" {
+                let id = call.get("id").cloned().unwrap_or(V::Null);
+                let empty = json!({});
+                let params = match call.get("params") {
+                    None => &empty,
+                    Some(p) if p.is_object() => p,
+                    Some(_) => {
+                        let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid params: the params field must be a JSON object"}});
+                        return reply(&mut s, "200 OK", &resp_headers, body.to_string().as_bytes());
+                    }
+                };
+                let parsed = match parse_a2a_send_params(state, params) {
+                    Ok(parsed) => parsed,
+                    Err((code, message)) => {
+                        let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
+                        return reply(&mut s, "200 OK", &resp_headers, body.to_string().as_bytes());
+                    }
+                };
+                let task_id = random();
+                let cancel = state.a2a_insert_working(
+                    task_id.clone(),
+                    parsed.context_id.clone(),
+                    parsed.user_message,
+                );
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nCache-Control: no-store\r\nA2A-Version: {negotiated}\r\n\r\n"
+                )
+                .s()?;
+                let working_evt = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "kind": "status-update",
+                        "taskId": task_id,
+                        "contextId": parsed.context_id,
+                        "status": {"state": "working"},
+                        "final": false,
+                    }
+                });
+                write!(s, "data: {working_evt}\n\n").s()?;
+                let _ = s.flush();
+                match interop_run(a, &parsed.goal, &parsed.context, parsed.image.as_deref(), &cancel) {
+                    Ok(answer) if !cancel.load(Relaxed) => {
+                        let artifact = json!({
+                            "artifactId": random(),
+                            "parts": [{"kind": "text", "text": answer}],
+                        });
+                        let _ = state.a2a_finish_task(&task_id, "completed", &answer, Some(artifact.clone()));
+                        let art_evt = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "kind": "artifact-update",
+                                "taskId": task_id,
+                                "contextId": parsed.context_id,
+                                "artifact": artifact,
+                            }
+                        });
+                        write!(s, "data: {art_evt}\n\n").s()?;
+                        let done_evt = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "kind": "status-update",
+                                "taskId": task_id,
+                                "contextId": parsed.context_id,
+                                "status": {
+                                    "state": "completed",
+                                    "message": {
+                                        "kind": "message",
+                                        "role": "agent",
+                                        "messageId": random(),
+                                        "taskId": task_id,
+                                        "contextId": parsed.context_id,
+                                        "parts": [{"kind": "text", "text": answer}],
+                                    }
+                                },
+                                "final": true,
+                            }
+                        });
+                        write!(s, "data: {done_evt}\n\n").s()?;
+                    }
+                    Ok(_) => {
+                        let _ = state.a2a_finish_task(&task_id, "canceled", "Task canceled", None);
+                        let cancel_evt = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "kind": "status-update",
+                                "taskId": task_id,
+                                "contextId": parsed.context_id,
+                                "status": {"state": "canceled"},
+                                "final": true,
+                            }
+                        });
+                        write!(s, "data: {cancel_evt}\n\n").s()?;
+                    }
+                    Err((code, message)) => {
+                        if cancel.load(Relaxed) {
+                            let _ = state.a2a_finish_task(&task_id, "canceled", "Task canceled", None);
+                            let cancel_evt = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "kind": "status-update",
+                                    "taskId": task_id,
+                                    "contextId": parsed.context_id,
+                                    "status": {"state": "canceled"},
+                                    "final": true,
+                                }
+                            });
+                            write!(s, "data: {cancel_evt}\n\n").s()?;
+                        } else {
+                            let _ = state.a2a_finish_task(&task_id, "failed", &message, None);
+                            let err_evt = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": code, "message": message},
+                            });
+                            write!(s, "data: {err_evt}\n\n").s()?;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+        return match agent_envelope(a, state, &call, acp) {
             None => reply(&mut s, "202 Accepted", "", b""),
-            Some(x) => reply(&mut s, "200 OK", json, x.to_string().as_bytes()),
+            Some(x) => reply(&mut s, "200 OK", &resp_headers, x.to_string().as_bytes()),
         };
     }
     let action = (|| -> R<()> {
@@ -1614,6 +2514,7 @@ pub fn listen(
         }
     }
     let subs = Arc::new(Subs::default());
+    let server_state = Arc::new(ServerState::default());
     let count = Arc::new(AtomicUsize::new(0));
     let mut bound_port = port;
     for host in addresses {
@@ -1623,6 +2524,7 @@ pub fn listen(
         }
         sock.set_nonblocking(true).s()?;
         let subs = subs.clone();
+        let state = server_state.clone();
         let a = a.clone();
         let running = live.clone();
         let token = key.to_owned();
@@ -1632,14 +2534,15 @@ pub fn listen(
                 match sock.accept() {
                     Ok((s, _)) if count.load(Relaxed) < 24 => {
                         let subscribed = subs.clone();
+                        let st = state.clone();
                         let c = count.clone();
                         c.fetch_add(1, Relaxed);
                         let a = a.clone();
                         let k = token.clone();
                         let l = running.clone();
                         thread::spawn(move || {
-                            if let Err(e) = serve(s, a.as_ref(), &k, &l, &subscribed) {
-                                eprintln!("MCP connection closed: {e}")
+                            if let Err(e) = serve(s, a.as_ref(), &k, &l, &subscribed, &st) {
+                                eprintln!("Serve connection closed: {e}")
                             }
                             c.fetch_sub(1, Relaxed);
                         });
@@ -1656,6 +2559,19 @@ pub fn listen(
             .to_string();
         let daemon = mdns_sd::ServiceDaemon::new().s()?;
         let title = format!("{}-{}", a.name(), addr.replace('.', "-"));
+        let on = a.endpoints();
+        let mut enabled_paths = Vec::new();
+        if on[0] {
+            enabled_paths.push("/mcp");
+        }
+        if on[1] {
+            enabled_paths.push("/acp");
+        }
+        if on[2] {
+            enabled_paths.push("/a2a");
+        }
+        let primary_path = enabled_paths.first().copied().unwrap_or("/");
+        let joined_paths = enabled_paths.join(",");
         let info = mdns_sd::ServiceInfo::new(
             DNS,
             &title,
@@ -1663,7 +2579,8 @@ pub fn listen(
             addr.as_str(),
             bound_port,
             &[
-                ("path", "/mcp"),
+                ("path", primary_path),
+                ("paths", joined_paths.as_str()),
                 ("role", a.name()),
                 ("auth", "bearer"),
                 ("tailnet", addr.as_str()),
@@ -1690,7 +2607,8 @@ pub fn discover() -> R<V> {
                 .and_then(|s| s.parse::<Ipv4Addr>().ok())
                 .filter(|x| private(*x))
             {
-                let entry = json!({"role":v.get_property_val_str("role"),"url":format!("http://{ip}:{}/mcp",v.get_port()),"trusted":false});
+                let path = v.get_property_val_str("path").unwrap_or("/mcp");
+                let entry = json!({"role":v.get_property_val_str("role"),"url":format!("http://{ip}:{}{path}",v.get_port()),"trusted":false});
                 if !list.contains(&entry) {
                     list.push(entry)
                 }
@@ -2319,25 +3237,34 @@ mod checks {
             root: root.clone(),
             on: [true; 3],
         };
+        let state = ServerState::default();
         let envelope = |method: &str, params: V| {
             agent_envelope(
                 &app,
+                &state,
                 &json!({"jsonrpc":"2.0","id":7,"method":method,"params":params}),
                 true,
             )
         };
         let hello = envelope(
             "initialize",
-            json!({"protocolVersion":"1","clientInfo":{"name":"host","version":"1"}}),
+            json!({
+                "protocolVersion": "1",
+                "clientCapabilities": {"fs": {"readTextFile": true}},
+                "clientInfo": {"name": "host", "version": "1"}
+            }),
         )
         .unwrap();
         assert_eq!(hello["id"], json!(7));
         assert_eq!(hello["result"]["protocolVersion"], ACP_VERSION);
+        assert_eq!(hello["result"]["supportedProtocolVersions"], json!(["1"]));
         assert_eq!(hello["result"]["serverInfo"]["name"], "test");
         assert_eq!(hello["result"]["capabilities"]["sessions"]["create"], true);
         assert_eq!(hello["result"]["capabilities"]["prompt"]["image"], true);
         let bad = envelope("initialize", json!({"protocolVersion": 1})).unwrap();
         assert_eq!(bad["error"]["code"], -32602);
+        let unsupported_ver = envelope("initialize", json!({"protocolVersion": "999"})).unwrap();
+        assert_eq!(unsupported_ver["error"]["code"], -32602);
         let session = envelope("session/new", json!({"cwd": "/tmp"})).unwrap();
         let id = session["result"]["sessionId"].as_str().unwrap().to_owned();
         assert!(!id.is_empty());
@@ -2352,6 +3279,33 @@ mod checks {
         let answer: V =
             serde_json::from_str(prompt["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(answer["server"], "test");
+        // Unknown top-level keys on structured operation commands must be rejected with -32602.
+        let bogus_key = envelope(
+            "session/prompt",
+            json!({"sessionId": id, "prompt":[{"type":"text","text":"{\"operation\":\"get_capabilities\",\"args\":{\"bogus\":1}}"}]}),
+        )
+        .unwrap();
+        assert_eq!(bogus_key["error"]["code"], -32602);
+        // Schema validation errors inside structured operations must return -32602 (not -32603).
+        let bad_args = envelope(
+            "session/prompt",
+            json!({"sessionId": id, "prompt":[{"type":"text","text":"{\"operation\":\"begin_upload\",\"arguments\":{\"size\":-1}}"}]}),
+        )
+        .unwrap();
+        assert_eq!(bad_args["error"]["code"], -32602);
+        // Non-string image.mimeType and unknown resource fields must be rejected with -32602.
+        let bad_mime = envelope(
+            "session/prompt",
+            json!({"sessionId": id, "prompt":[{"type":"text","text":"describe"},{"type":"image","data":"AAAA","mimeType":123}]}),
+        )
+        .unwrap();
+        assert_eq!(bad_mime["error"]["code"], -32602);
+        let bad_resource = envelope(
+            "session/prompt",
+            json!({"sessionId": id, "prompt":[{"type":"text","text":"describe"},{"type":"resource","resource":{"uri":"file:///x","extra":1}}]}),
+        )
+        .unwrap();
+        assert_eq!(bad_resource["error"]["code"], -32602);
         let goal = envelope(
             "session/prompt",
             json!({"sessionId": id, "prompt":[{"type":"text","text":"describe the disc"}]}),
@@ -2370,6 +3324,14 @@ mod checks {
             .contains("session/new"));
         let cancel = envelope("session/cancel", json!({"sessionId": id})).unwrap();
         assert_eq!(cancel["result"]["stopReason"], "cancelled");
+        // Spec-compliant JSON-RPC notification (no id) must execute cancellation and return None.
+        let cancel_notif = agent_envelope(
+            &app,
+            &state,
+            &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId": id}}),
+            true,
+        );
+        assert!(cancel_notif.is_none());
         let absent = envelope("session/cancel", json!({"sessionId":"absent"})).unwrap();
         assert_eq!(absent["error"]["code"], -32602);
         let again = envelope(
@@ -2380,13 +3342,14 @@ mod checks {
         assert!(again["result"].is_object());
         let notification = agent_envelope(
             &app,
+            &state,
             &json!({"jsonrpc":"2.0","method":"session/new","params":{}}),
             true,
         );
         assert!(notification.is_none());
-        let version = agent_envelope(&app, &json!({"jsonrpc":"1.0","id":1,"method":"initialize"}), true).unwrap();
+        let version = agent_envelope(&app, &state, &json!({"jsonrpc":"1.0","id":1,"method":"initialize"}), true).unwrap();
         assert_eq!(version["error"]["code"], -32600);
-        let params = agent_envelope(&app, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":5}), true).unwrap();
+        let params = agent_envelope(&app, &state, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":5}), true).unwrap();
         assert_eq!(params["error"]["code"], -32602);
         let unknown_method = envelope("session/bogus", json!({})).unwrap();
         assert_eq!(unknown_method["error"]["code"], -32601);
@@ -2406,32 +3369,76 @@ mod checks {
             root: root.clone(),
             on: [true; 3],
         };
+        let state = ServerState::default();
         let send = |message: V| {
             agent_envelope(
                 &app,
+                &state,
                 &json!({"jsonrpc":"2.0","id":3,"method":"message/send","params":{"message":message}}),
                 false,
             )
             .unwrap()
         };
         let structured = json!({"operation":"get_capabilities"});
-        let task = send(json!({"role":"user","messageId":"m-1","parts":[{"kind":"text","text":structured.to_string()}]}));
+        let task = send(json!({
+            "kind": "message",
+            "role": "user",
+            "messageId": "m-1",
+            "contextId": "ctx-spec",
+            "parts": [{"kind": "text", "text": structured.to_string(), "metadata": {"source": "test"}}]
+        }));
         assert_eq!(task["result"]["kind"], "task");
         assert_eq!(task["result"]["status"]["state"], "completed");
         assert_eq!(task["result"]["status"]["message"]["role"], "agent");
-        assert!(!task["result"]["taskId"].as_str().unwrap().is_empty());
-        assert!(!task["result"]["contextId"].as_str().unwrap().is_empty());
+        let task_id = task["result"]["id"].as_str().unwrap().to_owned();
+        assert!(!task_id.is_empty());
+        assert_eq!(task["result"]["contextId"], "ctx-spec");
         let text = task["result"]["artifacts"][0]["parts"][0]["text"]
             .as_str()
             .unwrap();
         let answer: V = serde_json::from_str(text).unwrap();
         assert_eq!(answer["server"], "test");
+        // tasks/get returns the stored completed task; tasks/cancel refuses already-completed task with -32002.
+        let fetched = agent_envelope(
+            &app,
+            &state,
+            &json!({"jsonrpc":"2.0","id":4,"method":"tasks/get","params":{"id": task_id, "historyLength": 1}}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(fetched["result"]["id"], task_id);
+        assert_eq!(fetched["result"]["history"].as_array().unwrap().len(), 1);
+        let cancel_done = agent_envelope(
+            &app,
+            &state,
+            &json!({"jsonrpc":"2.0","id":5,"method":"tasks/cancel","params":{"id": task_id}}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(cancel_done["error"]["code"], -32002);
+        let missing_task = agent_envelope(
+            &app,
+            &state,
+            &json!({"jsonrpc":"2.0","id":6,"method":"tasks/get","params":{"id": "does-not-exist"}}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(missing_task["error"]["code"], -32001);
         let follow = send(json!({"role":"user","messageId":"m-2","taskId":"ctx-9","parts":[{"kind":"text","text":structured.to_string()}]}));
         assert_eq!(follow["result"]["contextId"], "ctx-9");
         let attached = send(json!({"role":"user","messageId":"m-3","parts":[
             {"kind":"text","text":structured.to_string()},
             {"kind":"data","data":{"size":4}}]}));
-        assert_eq!(attached["error"]["code"], -32603);
+        assert_eq!(attached["error"]["code"], -32602);
+        // Inline file.bytes without name/uri is accepted (fails at AI path with -32603, not -32602); invalid base64 fails -32602.
+        let inline_file = send(json!({"role":"user","messageId":"m-4","parts":[
+            {"kind":"text","text":"inspect"},
+            {"kind":"file","file":{"bytes": B64.encode(b"hello"), "mimeType": "text/plain"}}]}));
+        assert_eq!(inline_file["error"]["code"], -32603);
+        let bad_b64 = send(json!({"role":"user","messageId":"m-5","parts":[
+            {"kind":"text","text":"inspect"},
+            {"kind":"file","file":{"bytes": "!!!not-base64!!!", "mimeType": "image/png"}}]}));
+        assert_eq!(bad_b64["error"]["code"], -32602);
         let role = send(json!({"role":"system","messageId":"m","parts":[{"kind":"text","text":"x"}]}));
         assert_eq!(role["error"]["code"], -32602);
         let norole = send(json!({"messageId":"m","parts":[{"kind":"text","text":"x"}]}));
@@ -2446,7 +3453,8 @@ mod checks {
         assert_eq!(extra["error"]["code"], -32602);
         let method = agent_envelope(
             &app,
-            &json!({"jsonrpc":"2.0","id":3,"method":"tasks/get","params":{}}),
+            &state,
+            &json!({"jsonrpc":"2.0","id":3,"method":"tasks/bogus","params":{}}),
             false,
         )
         .unwrap();
@@ -2488,6 +3496,38 @@ mod checks {
                 .unwrap();
             serde_json::from_slice(&body).unwrap()
         };
+        // Agent card discovery endpoints answer with valid A2A card.
+        for card_path in ["/.well-known/agent-card.json", "/.well-known/agent.json"] {
+            let card_bytes = peer.http("GET", card_path, "", &[]).unwrap();
+            let card: V = serde_json::from_slice(&card_bytes).unwrap();
+            assert_eq!(card["name"], "test");
+            assert_eq!(card["protocolVersion"], "0.3");
+            assert_eq!(card["supportedVersions"], json!(["0.3", "0.2"]));
+        }
+        // Unsupported A2A version header is rejected.
+        assert!(peer
+            .http(
+                "POST",
+                "/a2a",
+                "Content-Type: application/json\r\nA2A-Version: 9.9\r\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"x"}})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .is_err());
+        // Duplicate JSON keys are rejected on /acp and /a2a.
+        for ep in ["/acp", "/a2a"] {
+            let dup = peer
+                .http(
+                    "POST",
+                    ep,
+                    "Content-Type: application/json\r\n",
+                    br#"{"jsonrpc":"2.0","id":1,"method":"initialize","method":"initialize","params":{}}"#,
+                )
+                .unwrap();
+            let dup: V = serde_json::from_slice(&dup).unwrap();
+            assert_eq!(dup["error"]["code"], -32602);
+        }
         let hello = call("/acp", "initialize", json!({"protocolVersion":"1"}));
         assert_eq!(hello["result"]["protocolVersion"], ACP_VERSION);
         let session = call("/acp", "session/new", json!({}));
@@ -2505,10 +3545,27 @@ mod checks {
         let task = call(
             "/a2a",
             "message/send",
-            json!({"message":{"role":"user","messageId":"m","parts":[{"kind":"text","text":"{\"operation\":\"list_jobs\"}"}]}}),
+            json!({"message":{"kind":"message","role":"user","messageId":"m","parts":[{"kind":"text","text":"{\"operation\":\"list_jobs\"}"}]}}),
         );
         assert_eq!(task["result"]["kind"], "task");
         assert_eq!(task["result"]["status"]["state"], "completed");
+        let task_id = task["result"]["id"].as_str().unwrap().to_owned();
+        let fetched = call("/a2a", "tasks/get", json!({"id": task_id}));
+        assert_eq!(fetched["result"]["id"], task_id);
+        let stream_bytes = peer
+            .http(
+                "POST",
+                "/a2a",
+                "Content-Type: application/json\r\nA2A-Version: 0.3\r\n",
+                json!({"jsonrpc":"2.0","id":9,"method":"message/stream","params":{"message":{"kind":"message","role":"user","messageId":"m-s","parts":[{"kind":"text","text":"{\"operation\":\"list_jobs\"}"}]}}})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let stream_text = String::from_utf8(stream_bytes).unwrap();
+        assert!(stream_text.contains("\"status-update\""));
+        assert!(stream_text.contains("\"artifact-update\""));
+        assert!(stream_text.contains("\"completed\""));
         let notified = peer
             .http(
                 "POST",
@@ -2533,6 +3590,8 @@ mod checks {
         )
         .unwrap();
         let peer = peer_file(&root, mcp_only.port());
+        // Agent card returns 404 when A2A is off.
+        assert!(peer.http("GET", "/.well-known/agent-card.json", "", &[]).is_err());
         let call = |path: &str, method: &str, params: V| -> V {
             let body = peer
                 .http(
@@ -2605,6 +3664,143 @@ mod checks {
         assert_eq!(hello["result"]["protocolVersion"], ACP_VERSION);
         drop(mcp_only);
         drop(agent_only);
+        drop(server);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    struct SlowCancelAgent {
+        root: PathBuf,
+        started: Arc<AtomicBool>,
+        mcp_on: Arc<AtomicBool>,
+    }
+    impl App for SlowCancelAgent {
+        fn name(&self) -> &str {
+            "slow-test"
+        }
+        fn root(&self) -> PathBuf {
+            self.root.clone()
+        }
+        fn queue(&self) -> V {
+            json!([])
+        }
+        fn tools(&self) -> Vec<V> {
+            vec![]
+        }
+        fn endpoints(&self) -> [bool; 3] {
+            [self.mcp_on.load(Relaxed), true, true]
+        }
+        fn dispatch(&self, _: &str, _: &V) -> R<V> {
+            Err("Rejected".into())
+        }
+        fn output(&self, id: &str) -> R<PathBuf> {
+            input(&self.root, id)
+        }
+        fn ai_answer_cancellable(
+            &self,
+            _goal: &str,
+            _context: &str,
+            _image: Option<&str>,
+            cancel: &AtomicBool,
+        ) -> R<String> {
+            self.started.store(true, Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if cancel.load(Relaxed) {
+                    return Err("Cancelled".into());
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok("finished".into())
+        }
+    }
+
+    #[test]
+    fn acp_cancel_notification_aborts_inflight_prompt_and_mcp_sse_stops_when_mcp_disabled() {
+        let root = std::env::temp_dir().join(random());
+        fs::create_dir(&root).unwrap();
+        let key = random();
+        let started = Arc::new(AtomicBool::new(false));
+        let mcp_on = Arc::new(AtomicBool::new(true));
+        let server = listen(
+            Arc::new(SlowCancelAgent {
+                root: root.clone(),
+                started: started.clone(),
+                mcp_on: mcp_on.clone(),
+            }),
+            &key,
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+        let port = server.port();
+        let peer_path = root.join("slow.peer");
+        fs::write(&peer_path, format!("127.0.0.1:{port}\n{key}")).unwrap();
+        let peer = Client::load(&peer_path).unwrap();
+
+        // 1. Open ACP session, launch slow prompt, send JSON-RPC notification session/cancel.
+        let sid_raw = peer
+            .http(
+                "POST",
+                "/acp",
+                "Content-Type: application/json\r\n",
+                br#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}"#,
+            )
+            .unwrap();
+        let sid = serde_json::from_slice::<V>(&sid_raw).unwrap()["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let prompt_peer = peer.clone();
+        let prompt_sid = sid.clone();
+        let handle = thread::spawn(move || {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/prompt",
+                "params": {"sessionId": prompt_sid, "prompt": [{"type": "text", "text": "slow question"}]}
+            });
+            let resp = prompt_peer
+                .http("POST", "/acp", "Content-Type: application/json\r\n", body.to_string().as_bytes())
+                .unwrap();
+            serde_json::from_slice::<V>(&resp).unwrap()
+        });
+        let wait_start = Instant::now();
+        while !started.load(Relaxed) && wait_start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.load(Relaxed), "in-flight ACP prompt should start");
+        let cancel_notif = json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {"sessionId": sid}
+        });
+        let cancel_reply = peer
+            .http("POST", "/acp", "Content-Type: application/json\r\n", cancel_notif.to_string().as_bytes())
+            .unwrap();
+        assert!(cancel_reply.is_empty(), "notification returns 202 empty body");
+        let prompt_reply = handle.join().unwrap();
+        assert_eq!(prompt_reply["result"]["stopReason"], "cancelled", "{prompt_reply}");
+
+        // 2. Open MCP SSE stream, then switch MCP off while ACP/A2A stay on; stream must terminate promptly.
+        let mut sse = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            sse,
+            "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nAccept: text/event-stream\r\n\r\n"
+        )
+        .unwrap();
+        let mut head = [0u8; 256];
+        let n = sse.read(&mut head).unwrap();
+        assert!(String::from_utf8_lossy(&head[..n]).contains("text/event-stream"));
+        mcp_on.store(false, Relaxed);
+        let mut rest = Vec::new();
+        let t0 = Instant::now();
+        sse.read_to_end(&mut rest).unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "MCP SSE stream must terminate promptly when MCP is switched off"
+        );
         drop(server);
         fs::remove_dir_all(root).unwrap();
     }

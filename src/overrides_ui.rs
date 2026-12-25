@@ -748,16 +748,19 @@ impl App {
                 Some(Ok(()))
             }
             "adv:serve_port_dec" => {
-                let p = self.edit.extra.serve_port.unwrap_or(18767).saturating_sub(1).max(1024);
+                let p = self.edit.extra.serve_port.unwrap_or(crate::serve_controls::SERVE_PORT).saturating_sub(1).max(1024);
+                let _ = self.serve_controls.set_port(p);
                 self.edit.extra.serve_port = Some(p);
                 Some(Ok(()))
             }
             "adv:serve_port_inc" => {
-                let p = self.edit.extra.serve_port.unwrap_or(18767).saturating_add(1);
+                let p = self.edit.extra.serve_port.unwrap_or(crate::serve_controls::SERVE_PORT).saturating_add(1);
+                let _ = self.serve_controls.set_port(p);
                 self.edit.extra.serve_port = Some(p);
                 Some(Ok(()))
             }
             "adv:serve_port_auto" => {
+                let _ = self.serve_controls.set_port(crate::serve_controls::SERVE_PORT);
                 self.edit.extra.serve_port = None;
                 Some(Ok(()))
             }

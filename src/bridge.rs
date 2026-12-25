@@ -4867,8 +4867,109 @@ impl State {
         }
         Ok((s, rx))
     }
+}
+
+/// Neutral server pairing key filename under the application data folder.
+pub const SERVER_KEY_FILE: &str = "server.key";
+/// Bounded legacy migration filename read only when `server.key` is absent.
+const LEGACY_SERVER_KEY_FILE: &str = "harness-v2.key";
+
+/// Load the server pairing key from `server.key`, migrating a pre-existing
+/// legacy key file once if present, or generate a fresh `server.key`.
+pub fn load_or_create_server_key(dir: &Path) -> R<String> {
+    fs::create_dir_all(dir).s()?;
+    let primary = dir.join(SERVER_KEY_FILE);
+    if !primary.exists() {
+        let legacy = dir.join(LEGACY_SERVER_KEY_FILE);
+        if legacy.is_file() {
+            let migrated = net::secret(&legacy)?;
+            let mut opts = fs::File::options();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&primary).s()?;
+            std::io::Write::write_all(&mut file, migrated.as_bytes()).s()?;
+            file.sync_all().s()?;
+            return Ok(migrated);
+        }
+    }
+    net::secret(&primary)
+}
+
+/// Rotate the server pairing key, writing only the neutral `server.key` and
+/// removing any legacy key file so old credentials cannot persist.
+pub fn rotate_server_key(dir: &Path) -> R<String> {
+    fs::create_dir_all(dir).s()?;
+    let primary = dir.join(SERVER_KEY_FILE);
+    let key = net::random();
+    crate::queue::save(&primary, &key)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&primary, fs::Permissions::from_mode(0o600));
+    }
+    let legacy = dir.join(LEGACY_SERVER_KEY_FILE);
+    if legacy.exists() {
+        let _ = fs::remove_file(&legacy);
+    }
+    Ok(key)
+}
+
+fn primary_endpoint_path(on: [bool; 3]) -> &'static str {
+    if on[0] {
+        "/mcp"
+    } else if on[1] {
+        "/acp"
+    } else {
+        "/a2a"
+    }
+}
+
+fn enabled_endpoint_urls(host: std::net::Ipv4Addr, port: u16, on: [bool; 3]) -> Vec<String> {
+    let mut urls = Vec::new();
+    if on[0] {
+        urls.push(format!("http://{host}:{port}/mcp"));
+    }
+    if on[1] {
+        urls.push(format!("http://{host}:{port}/acp"));
+    }
+    if on[2] {
+        urls.push(format!("http://{host}:{port}/a2a"));
+    }
+    urls
+}
+
+impl State {
     pub fn address(&self) -> String {
         self.bind.split(' ').next().unwrap_or("").to_owned()
+    }
+    /// Every enabled endpoint URL currently served by this listener, in
+    /// MCP, ACP and A2A order. Never claims a route whose endpoint is off.
+    pub fn addresses(&self) -> Vec<String> {
+        let primary = self.address();
+        if primary.is_empty() {
+            return Vec::new();
+        }
+        let origin = primary
+            .strip_suffix("/mcp")
+            .or_else(|| primary.strip_suffix("/acp"))
+            .or_else(|| primary.strip_suffix("/a2a"))
+            .unwrap_or(&primary);
+        let on = self.shared.endpoints();
+        let mut out = Vec::new();
+        if on[0] {
+            out.push(format!("{origin}/mcp"));
+        }
+        if on[1] {
+            out.push(format!("{origin}/acp"));
+        }
+        if on[2] {
+            out.push(format!("{origin}/a2a"));
+        }
+        out
     }
     pub fn busy(&self) -> bool {
         self.shared.jobs.lock().unwrap().iter().any(Job::active)
@@ -4879,10 +4980,34 @@ impl State {
     pub fn changed(&self) -> Option<Config> {
         self.shared.changed.lock().unwrap().take()
     }
-    pub fn configure(&mut self, cfg: &Config, tx: mpsc::Sender<Job>) -> String {
+    pub fn bind_channels(&mut self, cfg: &Config, tx: mpsc::Sender<Job>) {
         *self.shared.tx.lock().unwrap() = Some(tx);
         *self.shared.cfg.lock().unwrap() = Some(cfg.clone());
+    }
+    pub fn configure(&mut self, cfg: &Config, tx: mpsc::Sender<Job>) -> String {
+        self.bind_channels(cfg, tx);
         self.set_endpoints([cfg.mcp, cfg.extra.serve_acp, cfg.extra.serve_a2a])
+    }
+    /// Apply a complete serve plan (endpoints, port, overlay sharing, and mDNS
+    /// advertisement) and start or stop the listener accordingly.
+    pub fn apply_serve_plan(
+        &mut self,
+        on: [bool; 3],
+        port: u16,
+        share: bool,
+        advertise: bool,
+    ) -> String {
+        {
+            let mut slot = self.shared.cfg.lock().unwrap();
+            let cfg = slot.get_or_insert_with(Config::load);
+            cfg.mcp = on[0];
+            cfg.extra.serve_acp = on[1];
+            cfg.extra.serve_a2a = on[2];
+            cfg.share = share;
+            cfg.advertise = advertise;
+            cfg.extra.serve_port = (port != crate::serve_controls::SERVE_PORT).then_some(port);
+        }
+        self.set_endpoints(on)
     }
     /// Start or stop the headless server for the three interoperability
     /// endpoints, in MCP, ACP and A2A order. The listener runs while at least
@@ -4926,11 +5051,15 @@ impl State {
         let requested_port = if cfg!(test) {
             0
         } else {
-            self.bind_port.unwrap_or(18767)
+            self.bind_port
+                .or_else(|| crate::overrides::resolve_serve_port(&cfg.extra).value)
+                .unwrap_or(crate::serve_controls::SERVE_PORT)
         };
+        let endpoint_bits = format!("{}{}{}", u8::from(on[0]), u8::from(on[1]), u8::from(on[2]));
+        let primary_path = primary_endpoint_path(on);
         if requested_port != 0 {
-            let address = format!("http://{host}:{requested_port}/mcp");
-            let tag = format!("{address} {}", cfg.advertise);
+            let address = format!("http://{host}:{requested_port}{primary_path}");
+            let tag = format!("{address} {} {endpoint_bits}", cfg.advertise);
             if self.server.is_some() && self.bind == tag {
                 return address;
             }
@@ -4939,7 +5068,7 @@ impl State {
         if let Err(e) = fs::create_dir_all(home()) {
             return e.to_string();
         }
-        match net::secret(&home().join("harness-v2.key")).and_then(|key| {
+        match load_or_create_server_key(&home()).and_then(|key| {
             self.key = key;
             net::listen(
                 self.shared.clone(),
@@ -4950,13 +5079,17 @@ impl State {
             )
         }) {
             Ok(s) => {
-                let address = format!("http://{host}:{}/mcp", s.port());
-                let tag = format!("{address} {}", cfg.advertise);
+                let urls = enabled_endpoint_urls(host, s.port(), on);
+                let address = urls
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| format!("http://{host}:{}{primary_path}", s.port()));
+                let tag = format!("{address} {} {endpoint_bits}", cfg.advertise);
                 self.server = Some(s);
                 self.bind = tag;
                 address
             }
-            Err(e) => format!("MCP unavailable. {e}"),
+            Err(e) => format!("Serve unavailable. {e}"),
         }
     }
 }
@@ -5113,8 +5246,9 @@ impl Desktop {
  tool("get_configuration","Inspect applied settings without reading secrets or directory paths.",""),
  tool("set_configuration","Change encoding preferences and product mode while the queue is idle. Output, sharing, pairing and disc automation stay under user control.","height?:n engine? bitrate?:normal|high|maximum cleanup?:off|balanced|grain hardware?:b device? capture_mode?:basic|professional"),
  tool("studio_set_mode","Set the global product mode (capture.mode = basic or professional), updating studio.json, workspace container defaults, and live studio configuration.","mode:basic|professional"),
+ tool("settings_describe","Describe all registered studio.json settings with their values, origins, defaults, types, ranges and categories.",""),
  tool("settings_get","Read one registered studio.json setting with its value, origin, default, category and active product mode.","key"),
- tool("settings_set","Validate and persist one registered studio.json setting (including capture.mode, memory_budget.*, output.container, video.*, audio.*, nle.*, vhs.*, disc.*).","key value"),
+ tool("settings_set","Validate and persist one registered studio.json setting (including capture.mode, daemon.*, memory_budget.*, output.container, video.*, audio.*, nle.*, vhs.*, disc.*).","key value"),
  tool("discover_services","Browse DNS-SD peers for 3 seconds. Results are untrusted until paired.",""),
  tool("plan_dvd_restoration","Ask the local configured AI for a numeric DVD filter plan. measurements is a JSON object string with ordered p10,p50,p90 triples for YLOW,YAVG,YHIGH,UAVG,VAVG,SATAVG,YDIF. No video upload.","height:n wide:b cleanup:off|balanced|grain measurements"),
  tool("probe_worker","Negotiate capabilities with the paired worker now.",""),
@@ -5903,7 +6037,7 @@ impl Desktop {
                     "yolo": {"type": "boolean"}
                 });
             } else {
-                entry["inputSchema"]["additionalProperties"] = json!(true);
+                entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             }
             tools.push(entry);
@@ -5937,37 +6071,19 @@ impl App for Desktop {
         }
     }
     fn ai_answer(&self, goal: &str, context: &str, image: Option<&str>) -> R<String> {
+        let never = AtomicBool::new(false);
+        self.ai_answer_cancellable(goal, context, image, &never)
+    }
+    fn ai_answer_cancellable(
+        &self,
+        goal: &str,
+        context: &str,
+        image: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> R<String> {
         let home = crate::queue::home();
         let registry = crate::ai_providers::Registry::read(&crate::ai_providers::config_path(&home))?;
-        let plan = match registry.select(crate::ai_providers::Capability::Text) {
-            crate::ai_providers::Selection::Ready(plan) => plan,
-            crate::ai_providers::Selection::Unavailable { reason, note } => {
-                return Err(format!("{} ({})", note, reason.name()))
-            }
-        };
-        let mut task = crate::ai_providers::Task::new(goal);
-        if !context.is_empty() {
-            task = task.with_context(context);
-        }
-        if let Some(image) = image {
-            task.image = Some(image.to_owned());
-        }
-        let mut last = String::from("No configured AI answered");
-        for provider in std::iter::once(plan.primary).chain(plan.fallback) {
-            let transport: Box<dyn crate::ai_providers::Transport> = match provider.endpoint {
-                crate::ai_providers::Endpoint::Http { .. } => {
-                    Box::new(crate::ai_providers::HttpTransport)
-                }
-                crate::ai_providers::Endpoint::Stdio { .. } => {
-                    Box::new(crate::ai_providers::StdioTransport::new())
-                }
-            };
-            match provider.call(&task, transport.as_ref()) {
-                Ok(reply) => return Ok(reply.text),
-                Err(message) => last = message,
-            }
-        }
-        Err(last)
+        crate::ai_providers::answer_cancellable(&registry, goal, context, image, cancel)
     }
     fn tools(&self) -> Vec<V> {
         self.build_tools(true)
@@ -6075,33 +6191,9 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if matches!(
-                k,
-                "network_delivery"
-                    | "memory_budget"
-                    | "library_catalog"
-                    | "workload_scheduler"
-                    | "accel_kernels"
-                    | "layout_scaling"
-                    | "vhs_calibration"
-                    | "vhs_restore"
-                    | "legacy_intake"
-                    | "restore_presets"
-                    | "recording_pause"
-                    | "captions"
-                    | "streaming_outputs"
-                    | "live_chapter_markers"
-                    | "scene_collections"
-                    | "disc_mastering"
-                    | "whep_studio"
-                    | "audio_loudness"
-                    | "audio_mastering"
-                    | "audio_route"
-            ) {
-                if let Some(obj) = x.as_object() {
-                    if obj.contains_key("input") && obj.len() != 1 {
-                        return Err("Use either input or direct operation arguments".into());
-                    }
+            if let Some(obj) = x.as_object() {
+                if obj.contains_key("input") && obj.len() != 1 {
+                    return Err("Use either input or direct operation arguments".into());
                 }
             }
             let input = match x.get("input") {
@@ -6260,7 +6352,10 @@ impl App for Desktop {
                 crate::engine_cli::sync_memory_budget_settings()?;
                 crate::frame_bench::rpc(k, x)
             }
-            "settings.describe" | "settings.get" => crate::engine_cli::settings_rpc(k, x),
+            "settings.describe" | "settings_describe" => {
+                crate::engine_cli::settings_rpc("settings.describe", x)
+            }
+            "settings.get" => crate::engine_cli::settings_rpc(k, x),
             "settings.set" => {
                 let changing_encode_device = x.get("key").and_then(V::as_str) == Some("enc.device");
                 if changing_encode_device && self.jobs.lock().unwrap().iter().any(Job::active) {
@@ -6276,6 +6371,21 @@ impl App for Desktop {
                         let mut guard = self.cfg.lock().unwrap();
                         if let Some(cfg) = guard.as_mut() {
                             cfg.device = device.to_owned();
+                            *self.changed.lock().unwrap() = Some(cfg.clone());
+                        }
+                    }
+                }
+                if let Some(key) = x.get("key").and_then(V::as_str) {
+                    if crate::engine_cli::is_daemon_endpoint_setting(key) {
+                        let refreshed = Config::load();
+                        let mut guard = self.cfg.lock().unwrap();
+                        if let Some(cfg) = guard.as_mut() {
+                            cfg.mcp = refreshed.mcp;
+                            cfg.extra.serve_acp = refreshed.extra.serve_acp;
+                            cfg.extra.serve_a2a = refreshed.extra.serve_a2a;
+                            cfg.share = refreshed.share;
+                            cfg.advertise = refreshed.advertise;
+                            cfg.extra.serve_port = refreshed.extra.serve_port;
                             *self.changed.lock().unwrap() = Some(cfg.clone());
                         }
                     }
@@ -6361,6 +6471,8 @@ impl App for Desktop {
                 let mut reg = crate::engine_cli::runtime_settings()?;
                 if key == "enc.device" {
                     crate::engine_cli::sync_encode_device_from_settings(&mut reg);
+                } else if crate::engine_cli::is_daemon_endpoint_setting(key) {
+                    crate::engine_cli::sync_daemon_endpoints_from_settings(&mut reg);
                 }
                 let desc = reg
                     .descriptor(key)
@@ -6539,6 +6651,20 @@ impl App for Desktop {
                     let mut guard = self.cfg.lock().unwrap();
                     if let Some(cfg) = guard.as_mut() {
                         cfg.device = device.to_owned();
+                        *self.changed.lock().unwrap() = Some(cfg.clone());
+                    }
+                }
+                if crate::engine_cli::is_daemon_endpoint_setting(key) {
+                    crate::engine_cli::save_daemon_setting_to_config(key, &applied)?;
+                    let refreshed = Config::load();
+                    let mut guard = self.cfg.lock().unwrap();
+                    if let Some(cfg) = guard.as_mut() {
+                        cfg.mcp = refreshed.mcp;
+                        cfg.extra.serve_acp = refreshed.extra.serve_acp;
+                        cfg.extra.serve_a2a = refreshed.extra.serve_a2a;
+                        cfg.share = refreshed.share;
+                        cfg.advertise = refreshed.advertise;
+                        cfg.extra.serve_port = refreshed.extra.serve_port;
                         *self.changed.lock().unwrap() = Some(cfg.clone());
                     }
                 }
@@ -7117,7 +7243,9 @@ pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
     let mut queue = crate::queue::history();
-    println!("{}", s.address());
+    for url in s.addresses() {
+        println!("{url}");
+    }
     let mut sync=Instant::now();
     loop {
         if sync.elapsed()>=Duration::from_secs(2){

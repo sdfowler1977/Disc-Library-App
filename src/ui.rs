@@ -76,6 +76,7 @@ struct App {
     watch_live: Arc<AtomicBool>,
     inbox: Option<Receiver<PathBuf>>,
     mcp: bridge::State,
+    serve_controls: crate::serve_controls::ServeControls,
     network: String,
     peer_status: String,
     peer_devices: Vec<(String, String)>,
@@ -244,6 +245,7 @@ impl App {
         );
         let (capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
         let mcp = bridge::State::default();
+        let serve_controls = crate::serve_controls::ServeControls::load(&cfg);
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
         let cs_frame_rate_buf = capture_studio.frame_rate().to_string();
         let cs_bitrate_buf = capture_studio.bitrate_kbps().to_string();
@@ -291,6 +293,7 @@ impl App {
             watch_live: Arc::new(AtomicBool::new(true)),
             inbox: None,
             mcp,
+            serve_controls,
             network: String::new(),
             notice_tx,
             notice_rx,
@@ -543,7 +546,9 @@ impl App {
                 Some(bridge::watch(self.search.clone(), self.watch_live.clone()))
             }
         }
-        self.network = self.mcp.configure(&self.cfg, self.tx.clone());
+        self.serve_controls = crate::serve_controls::ServeControls::load(&self.cfg);
+        self.mcp.bind_channels(&self.cfg, self.tx.clone());
+        self.network = self.serve_controls.apply(&mut self.mcp);
     }
     fn add(&mut self, p: PathBuf, d: Option<Drive>) {
         self.add_from(p,d,"button")
@@ -1024,9 +1029,9 @@ impl App {
         }
         let setting = matches!(key, "lib:group"|"lib:tv"|"lib:review"|"lib:apply"|"lib:undo"|"lib:import"| "dest" | "auto" | "eject" | "hw" | "setup" | "apply" | "reset"
             | "quality" | "quality_reset" | "quality_done" | "watch" | "unwatch" | "ai" | "unai"
-            | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey"
+            | "mcp" | "acp" | "a2a" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey"
             | "capautorec" | "aifx" | "cap_camfx" | "cap_micfx" | "cfg:save" | "cfg:reset_overrides")
-            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "peer:", "accel:", "grain:", "upscale_mode:", "tile:", "halo:", "budget:", "cfg:toggle:", "cfg:cycle:", "cfg:set:", "cfg:inc:", "cfg:dec:", "cfg:edit:", "cfg:clear:", "pro:container:", "pro:set:"]
+            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "peer:", "serve:", "accel:", "grain:", "upscale_mode:", "tile:", "halo:", "budget:", "cfg:toggle:", "cfg:cycle:", "cfg:set:", "cfg:inc:", "cfg:dec:", "cfg:edit:", "cfg:clear:", "pro:container:", "pro:set:"]
                 .iter()
                 .any(|s| key.starts_with(s));
         setting && self.jobs.iter().any(Job::active)
@@ -4603,6 +4608,55 @@ audio_mute track=3 mute=true
                 }
             }
         }
+    }
+
+    #[test]
+    fn connections_page_wires_serve_controls_acp_a2a_port_and_token() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("ui-connections-serve-controls");
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("connections").unwrap();
+        assert!(app.page == Page::Connections);
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        for required in ["mcp", "acp", "a2a", "announce", "serve:port_down", "serve:port_up", "serve:scan"] {
+            assert!(
+                app.hits.iter().any(|h| h.action == required),
+                "Connections page must expose {required}"
+            );
+        }
+        // Enable ACP and A2A (leaving MCP off), step port up, apply, and confirm Copy token activates
+        // while live advertised address reports /acp (never /mcp) and studio.json syncs daemon.acp/a2a.
+        app.action("acp").unwrap();
+        app.action("a2a").unwrap();
+        app.action("serve:port_up").unwrap();
+        assert!(!app.edit.mcp);
+        assert!(app.edit.extra.serve_acp);
+        assert!(app.edit.extra.serve_a2a);
+        assert_eq!(app.edit.extra.serve_port, Some(crate::serve_controls::SERVE_PORT + 1));
+        app.action("apply").unwrap();
+        assert!(
+            app.network.ends_with("/acp"),
+            "with MCP off and ACP+A2A on, network must advertise /acp, got: {}",
+            app.network
+        );
+        assert!(!app.mcp.key.is_empty());
+        let saved_reg = crate::engine_cli::runtime_settings().unwrap();
+        assert!(!saved_reg.get_bool("daemon.mcp").unwrap());
+        assert!(saved_reg.get_bool("daemon.acp").unwrap());
+        assert!(saved_reg.get_bool("daemon.a2a").unwrap());
+        app.action("connections").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "token"),
+            "Copy token must be enabled when ACP/A2A run even with MCP off"
+        );
+        // Turning MCP on then off must not drop share/advertise while ACP/A2A stay on,
+        // and turning off every endpoint stops the listener cleanly.
+        app.action("acp").unwrap();
+        app.action("a2a").unwrap();
+        app.action("apply").unwrap();
+        assert!(app.mcp.address().is_empty());
     }
 }
 

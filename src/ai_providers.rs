@@ -23,10 +23,11 @@ use crate::disc::R;
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Maximum accepted answer size from a peer.
@@ -383,8 +384,13 @@ impl Provider {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
-        if let Some(token) = self.auth.bearer() {
-            out.push(("Authorization".to_owned(), format!("Bearer {token}")));
+        if let Some(value) = self.auth.bearer() {
+            let header = match &self.auth {
+                Auth::ApiKey(_) => format!("Bearer {value}"),
+                Auth::OAuth(_) => value,
+                Auth::None => unreachable!(),
+            };
+            out.push(("Authorization".to_owned(), header));
         }
         out
     }
@@ -431,13 +437,25 @@ impl Provider {
                 Ok(self.envelope_request(envelope))
             }
             ProviderKind::A2a => {
+                let mut parts = vec![json!({"kind": "text", "text": task.text()})];
+                if let Some(image) = &task.image {
+                    let (mime, bytes) = split_data_uri(image);
+                    parts.push(json!({
+                        "kind": "file",
+                        "file": {
+                            "mimeType": mime,
+                            "bytes": bytes,
+                        }
+                    }));
+                }
                 let envelope = rpc(
                     1,
                     "message/send",
                     json!({"message": {
+                        "kind": "message",
                         "role": "user",
                         "messageId": task.message_id(),
-                        "parts": [{"kind": "text", "text": task.text()}],
+                        "parts": parts,
                     }}),
                 );
                 Ok(self.envelope_request(envelope))
@@ -483,6 +501,33 @@ impl Provider {
         let body = transport.send(self, &request)?;
         parse_reply(self.kind, &body)
     }
+
+    /// Ask the peer and read its answer, aborting cleanly if `cancel` fires.
+    pub fn call_cancellable(
+        &self,
+        task: &Task,
+        transport: &dyn Transport,
+        cancel: &AtomicBool,
+    ) -> R<Reply> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        let request = self.request(task)?;
+        let body = transport.send_cancellable(self, &request, cancel)?;
+        parse_reply(self.kind, &body)
+    }
+}
+
+fn split_data_uri(image: &str) -> (&str, &str) {
+    if let Some(rest) = image.strip_prefix("data:") {
+        if let Some((meta, payload)) = rest.split_once(',') {
+            let mime = meta.split(';').next().unwrap_or("image/png").trim();
+            if !mime.is_empty() && !payload.is_empty() {
+                return (mime, payload);
+            }
+        }
+    }
+    ("image/png", image)
 }
 
 /// Compare protocol revisions. Both dotted numbers and dated revisions are
@@ -744,6 +789,17 @@ fn string_list(value: &Value, path: &[&str]) -> Vec<String> {
 /// A way to reach a peer.
 pub trait Transport {
     fn send(&self, provider: &Provider, request: &Request) -> R<Vec<u8>>;
+    fn send_cancellable(
+        &self,
+        provider: &Provider,
+        request: &Request,
+        cancel: &AtomicBool,
+    ) -> R<Vec<u8>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        self.send(provider, request)
+    }
 }
 
 /// Split an endpoint into its parts.
@@ -783,6 +839,19 @@ pub struct HttpTransport;
 
 impl Transport for HttpTransport {
     fn send(&self, provider: &Provider, request: &Request) -> R<Vec<u8>> {
+        let never = AtomicBool::new(false);
+        self.send_cancellable(provider, request, &never)
+    }
+
+    fn send_cancellable(
+        &self,
+        provider: &Provider,
+        request: &Request,
+        cancel: &AtomicBool,
+    ) -> R<Vec<u8>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
         let (scheme, host, port, base) = match &provider.endpoint {
             Endpoint::Http { url, .. } => split_url(url)?,
             Endpoint::Stdio { .. } => {
@@ -797,7 +866,7 @@ impl Transport for HttpTransport {
         if scheme == "https" {
             return encrypted_call(&host, port, &path, request);
         }
-        http_call(&host, port, &path, request)
+        http_call_cancellable(&host, port, &path, request, cancel)
     }
 }
 
@@ -827,7 +896,16 @@ fn encrypted_call(host: &str, port: u16, path: &str, request: &Request) -> R<Vec
     Ok(reply.body)
 }
 
-fn http_call(host: &str, port: u16, path: &str, request: &Request) -> R<Vec<u8>> {
+fn http_call_cancellable(
+    host: &str,
+    port: u16,
+    path: &str,
+    request: &Request,
+    cancel: &AtomicBool,
+) -> R<Vec<u8>> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     let addresses = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("Cannot reach the endpoint: {e}"))?;
@@ -838,7 +916,7 @@ fn http_call(host: &str, port: u16, path: &str, request: &Request) -> R<Vec<u8>>
     let mut socket = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
         .map_err(|e| format!("Cannot reach the endpoint: {e}"))?;
     socket
-        .set_read_timeout(Some(PEER_TIMEOUT))
+        .set_read_timeout(Some(Duration::from_millis(50)))
         .map_err(|e| e.to_string())?;
     socket
         .set_write_timeout(Some(Duration::from_secs(30)))
@@ -861,10 +939,29 @@ fn http_call(host: &str, port: u16, path: &str, request: &Request) -> R<Vec<u8>>
         .write_all(&request.body)
         .map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
-    (&mut socket)
-        .take(MAX_REPLY as u64)
-        .read_to_end(&mut raw)
-        .map_err(|e| e.to_string())?;
+    let mut chunk = [0u8; 8192];
+    let deadline = Instant::now() + PEER_TIMEOUT;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("Timed out waiting for the peer answer".into());
+        }
+        let remaining = MAX_REPLY.saturating_sub(raw.len());
+        if remaining == 0 {
+            break;
+        }
+        let want = chunk.len().min(remaining);
+        match socket.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut response = httparse::Response::new(&mut headers);
     let httparse::Status::Complete(offset) = response.parse(&raw).map_err(|e| e.to_string())?
@@ -1533,6 +1630,137 @@ fn refresh_peer(registry: &Registry) -> String {
 /// Where the registry file lives inside the application folder.
 pub fn config_path(app: &Path) -> PathBuf {
     app.join("providers.json")
+}
+
+/// Answer a plain-text or multimodal goal through the configured registry,
+/// selecting `Capability::Vision` when an image is attached, refreshing
+/// expired OAuth tokens before dispatch, binding MCP tool or ACP session
+/// shapes automatically, and honouring cancellation cleanly.
+pub fn answer_cancellable(
+    registry: &Registry,
+    goal: &str,
+    context: &str,
+    image: Option<&str>,
+    cancel: &AtomicBool,
+) -> R<String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    let need = if image.is_some() {
+        Capability::Vision
+    } else {
+        Capability::Text
+    };
+    let plan = match registry.select(need) {
+        Selection::Ready(plan) => plan,
+        Selection::Unavailable { reason, note } => {
+            return Err(format!("{} ({})", note, reason.name()))
+        }
+    };
+    let mut last = String::from("No configured AI answered");
+    for mut provider in std::iter::once(plan.primary).chain(plan.fallback) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        if provider.kind == ProviderKind::Workflow {
+            last = format!(
+                "Provider {} requires a node graph and cannot answer plain prompts",
+                provider.id
+            );
+            continue;
+        }
+        let transport: Box<dyn Transport> = match provider.endpoint {
+            Endpoint::Http { .. } => Box::new(HttpTransport),
+            Endpoint::Stdio { .. } => Box::new(StdioTransport::new()),
+        };
+        if let Auth::OAuth(ref token) = provider.auth {
+            if token.expired(now()) {
+                match refresh_token(&provider, token, transport.as_ref()) {
+                    Ok(mut fresh) => {
+                        if fresh.refresh.is_none() {
+                            fresh.refresh = token.refresh.clone();
+                        }
+                        provider.auth = Auth::OAuth(fresh);
+                    }
+                    Err(e) => {
+                        last = format!("OAuth token refresh failed for {}: {e}", provider.id);
+                        continue;
+                    }
+                }
+            }
+        }
+        let mut task = Task::new(goal);
+        if !context.is_empty() {
+            task = task.with_context(context);
+        }
+        if let Some(img) = image {
+            task.image = Some(img.to_owned());
+        }
+        match provider.kind {
+            ProviderKind::Mcp => {
+                let tool_name = provider.model.as_deref().unwrap_or("answer");
+                let mut args = json!({"goal": goal});
+                if !context.is_empty() {
+                    args["context"] = json!(context);
+                }
+                if let Some(img) = image {
+                    args["image"] = json!(img);
+                }
+                task = task.with_tool(tool_name, args);
+            }
+            ProviderKind::Acp => {
+                let init_req = provider.envelope_request(rpc(
+                    1,
+                    "initialize",
+                    json!({
+                        "protocolVersion": "1",
+                        "clientInfo": {"name": "disc-library", "version": crate::net::VERSION},
+                    }),
+                ));
+                if let Err(e) = transport.send_cancellable(&provider, &init_req, cancel) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Cancelled".into());
+                    }
+                    last = e;
+                    continue;
+                }
+                let new_req = provider.envelope_request(rpc(2, "session/new", json!({})));
+                let opened = match transport.send_cancellable(&provider, &new_req, cancel) {
+                    Ok(raw) => serde_json::from_slice::<Value>(&raw).map_err(|e| e.to_string()),
+                    Err(e) => Err(e),
+                };
+                match opened.and_then(|v| {
+                    v["result"]["sessionId"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .ok_or_else(|| "ACP peer returned no sessionId".to_owned())
+                }) {
+                    Ok(sid) => {
+                        task = task.with_session(&sid);
+                    }
+                    Err(e) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err("Cancelled".into());
+                        }
+                        last = e;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        match provider.call_cancellable(&task, transport.as_ref(), cancel) {
+            Ok(reply) => return Ok(reply.text),
+            Err(message) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
+                last = message;
+            }
+        }
+    }
+    Err(last)
 }
 
 #[cfg(test)]
