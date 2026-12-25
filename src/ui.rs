@@ -35,6 +35,11 @@ struct Hit {
     action: String,
 }
 type Video = Receiver<Result<(Vec<u32>, (u32, u32), i64), String>>;
+/// How often the shared `studio.json` document is checked for a write made
+/// outside this process. The check reads one small file, so a one second
+/// cadence keeps the UI thread free while a CLI or `--serve` switch reaches
+/// the Professional Mode dock within a second.
+const STUDIO_SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 struct App {
     lib:Librarian,
     win: H,
@@ -185,6 +190,11 @@ struct App {
     /// Shared `studio.json` settings registry across Settings,
     /// Professional Mode workspace docks, CLI and RPC.
     studio_settings: crate::settings_registry::SettingsRegistry,
+    /// Fingerprint of the `studio.json` document the snapshot above was
+    /// built from, so a write made outside this process is detected.
+    studio_settings_stamp: Option<crate::engine_cli::StudioSettingsStamp>,
+    /// Last time the `studio.json` document was checked for an outside write.
+    studio_settings_checked: Option<Instant>,
     settings_tab: usize,
     settings_page: usize,
     settings_search: String,
@@ -201,6 +211,9 @@ struct App {
     pro_gui_transition: Option<(usize, usize, String, u64, std::time::Instant)>,
     pro_confirm_stream: bool,
     pro_confirm_stop_record: bool,
+    pro_collections_cache: Vec<String>,
+    pro_collections_dir: Option<PathBuf>,
+    pro_collections_synced: Option<Instant>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -360,6 +373,8 @@ impl App {
             hk_suppress_source: true,
             hk_note: String::new(),
             studio_settings,
+            studio_settings_stamp: Some(crate::engine_cli::StudioSettingsStamp::current()),
+            studio_settings_checked: None,
             settings_tab: 0,
             settings_page: 0,
             settings_search: String::new(),
@@ -374,6 +389,9 @@ impl App {
             pro_gui_transition: None,
             pro_confirm_stream: false,
             pro_confirm_stop_record: false,
+            pro_collections_cache: Vec::new(),
+            pro_collections_dir: None,
+            pro_collections_synced: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -653,8 +671,65 @@ impl App {
     fn drive(&self) -> Option<&Drive> {
         self.drives.get(self.di)
     }
+    /// Install a freshly loaded `studio.json` snapshot while preserving live
+    /// compute-device selections, updating the on-disk stamp so the next poll
+    /// does not repeat the read, and invalidating cached Pro dock collection
+    /// listings.
+    fn apply_loaded_studio_settings(
+        &mut self,
+        refreshed: crate::settings_registry::SettingsRegistry,
+        stamp: crate::engine_cli::StudioSettingsStamp,
+    ) {
+        // The compute devices are a live selection the shared document does
+        // not carry, so they survive the reload.
+        let devices = self.studio_settings.compute_devices();
+        self.studio_settings = refreshed;
+        if !devices.is_empty() {
+            self.studio_settings.set_compute_devices(devices);
+        }
+        self.studio_settings_stamp = Some(stamp);
+        // The dock's collection list is scanned from the folder the snapshot
+        // names, so a changed document invalidates the cached list.
+        self.pro_collections_synced = None;
+    }
+
+    /// Force an immediate reload of `studio.json` from disk through the shared
+    /// stamp-tracking path (used after in-process actions that write the file).
+    fn reload_studio_settings_from_disk(&mut self) -> Result<(), String> {
+        let stamp = crate::engine_cli::StudioSettingsStamp::current();
+        let refreshed = crate::engine_cli::runtime_settings()?;
+        self.apply_loaded_studio_settings(refreshed, stamp);
+        Ok(())
+    }
+
+    /// Reload the shared `studio.json` snapshot when the document changed
+    /// outside this process, so the Professional Mode dock, the Settings tab
+    /// and the scene-collection switch never act on a stale value.
+    ///
+    /// The change signal is the document's content, so a same-second
+    /// overwrite is caught too. A document that cannot be read or parsed
+    /// keeps the last good snapshot and is retried on the next check.
+    fn refresh_studio_settings_from_disk(&mut self) -> bool {
+        let stamp = crate::engine_cli::StudioSettingsStamp::current();
+        if self.studio_settings_stamp.as_ref() == Some(&stamp) {
+            return false;
+        }
+        let refreshed = match crate::engine_cli::runtime_settings() {
+            Ok(settings) => settings,
+            Err(_) => return false,
+        };
+        self.apply_loaded_studio_settings(refreshed, stamp);
+        true
+    }
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        if self
+            .studio_settings_checked
+            .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
+        {
+            self.studio_settings_checked = Some(Instant::now());
+            change |= self.refresh_studio_settings_from_disk();
+        }
         // Sync real encoded packet and byte counts from the live replay ring
         // into the Capture Studio and Macro Pad widgets (never estimated bytes).
         if self.capture.is_some() {
@@ -673,8 +748,7 @@ impl App {
         if let Some(c) = self.mcp.changed() {
             self.cfg = c.clone();
             self.edit = c;
-            if let Ok(reg) = crate::engine_cli::runtime_settings() {
-                self.studio_settings = reg;
+            if self.reload_studio_settings_from_disk().is_ok() {
                 self.sync_window_scale();
             }
             self.status = "Encoding preferences updated by paired harness.".into();

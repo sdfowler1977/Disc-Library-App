@@ -636,6 +636,7 @@ impl App {
     /// Carries the persisted capture selection from unified `studio.json` into
     /// the picker: the picker shows what the product really runs with.
     pub(crate) fn load_cap_selection(&mut self) {
+        let stamp = crate::engine_cli::StudioSettingsStamp::current();
         let registry = match crate::capture_select::load_registry() {
             Ok(registry) => registry,
             Err(e) => {
@@ -646,7 +647,7 @@ impl App {
                 return;
             }
         };
-        self.studio_settings = registry.clone();
+        self.apply_loaded_studio_settings(registry.clone(), stamp);
         self.refresh_settings_validation();
         let (source, _) =
             crate::capture_select::capture_setting(&registry, crate::capture_select::SOURCE_KEY);
@@ -1759,11 +1760,10 @@ impl App {
             "destination" => self.open(self.cfg.dest.clone().into())?,
             "settings_page" => {
                 self.cap_editing.clear();
-                if self.settings_editing.is_none() {
-                    if let Ok(reg) = crate::engine_cli::runtime_settings() {
-                        self.studio_settings = reg;
-                        self.refresh_settings_validation();
-                    }
+                if self.settings_editing.is_none()
+                    && self.reload_studio_settings_from_disk().is_ok()
+                {
+                    self.refresh_settings_validation();
                 }
                 self.page = Page::Settings;
             }
