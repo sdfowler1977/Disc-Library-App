@@ -3305,6 +3305,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Restoration preset catalog and plan (preset, width, height, target, ask)",
         r#"{}"#,
     ),
+    (
+        "captions",
+        "Closed captions (source, output, format, frame rates, offset, overlap policy, line limits, CEA channel)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3380,6 +3385,32 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             rule,
             BOTH_MODES,
             1,
+        ));
+    }
+    // The caption conform runs on exact rational frame rates named by label;
+    // the captions operation validates the label against the standards it
+    // knows and refuses one it cannot conform to.
+    for (key, label, value) in [
+        (
+            "captions.source_frame_rate",
+            "Caption source frame rate",
+            "29.97",
+        ),
+        (
+            "captions.target_frame_rate",
+            "Caption target frame rate",
+            "25",
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(value.to_owned()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
         ));
     }
     entries.push(descriptor(
@@ -3996,6 +4027,24 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "animation",
             ],
         ),
+        (
+            "captions.format",
+            "Caption output format",
+            "srt",
+            &["srt", "vtt", "ass", "ttml", "scc", "mcc"],
+        ),
+        (
+            "captions.overlap_policy",
+            "Overlapping cue policy",
+            "report",
+            &["report", "trim", "merge", "drop"],
+        ),
+        (
+            "captions.cea_channel",
+            "CEA caption channel or service to decode",
+            "cc1",
+            &["cc1", "cc2", "cc3", "cc4", "708"],
+        ),
     ];
     for &(key, label, default_val, choices) in studio_choices {
         entries.push(descriptor(
@@ -4099,6 +4148,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("compute.parallel_encodes", "Parallel encode workers (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("compute.threads", "Software encoder threads (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("compute.memory_budget_mb", "Working memory budget (zero auto)", 0, Unit::Megabytes, Rule::NonNegative),
+        ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
+        ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
+        ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
     ];
     for &(key, label, value, unit, rule) in studio_ints {
         entries.push(descriptor(
@@ -4207,6 +4259,7 @@ pub fn setting_category(key: &str) -> &'static str {
     if key.starts_with("stream.")
         || key.starts_with("output.")
         || key.starts_with("srt.")
+        || key.starts_with("captions.")
         || key.starts_with("studio.")
         || key.starts_with("pro.")
         || key.starts_with("replay.")

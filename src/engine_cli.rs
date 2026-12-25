@@ -1310,6 +1310,80 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "captions" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "report",
+                Some(v) => v.as_str().ok_or("The captions action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "report" => &[
+                    "action",
+                    "source",
+                    "source_path",
+                    "source_frame_rate",
+                    "target_frame_rate",
+                    "max_chars_per_line",
+                    "max_lines",
+                ],
+                "convert" => &[
+                    "action",
+                    "source",
+                    "source_path",
+                    "output",
+                    "format",
+                    "overwrite",
+                ],
+                "conform" => &[
+                    "action",
+                    "source",
+                    "source_path",
+                    "output",
+                    "format",
+                    "source_frame_rate",
+                    "target_frame_rate",
+                    "overwrite",
+                ],
+                "shift" => &[
+                    "action",
+                    "source",
+                    "source_path",
+                    "output",
+                    "format",
+                    "timing_offset_ms",
+                    "overwrite",
+                ],
+                "fix_overlaps" => &[
+                    "action",
+                    "source",
+                    "source_path",
+                    "output",
+                    "format",
+                    "overlap_policy",
+                    "overwrite",
+                ],
+                "layout" => &[
+                    "action",
+                    "source",
+                    "source_path",
+                    "output",
+                    "format",
+                    "max_chars_per_line",
+                    "max_lines",
+                    "overwrite",
+                ],
+                "decode_cea" => &[
+                    "action",
+                    "source",
+                    "source_path",
+                    "output",
+                    "format",
+                    "cea_channel",
+                    "overwrite",
+                ],
+                other => return Err(format!("Unknown captions action {other}")),
+            };
+            reject_unknown_fields(&Value::Object(fields.clone()), "captions", allowed)?;
+        }
         _ => {}
     }
     Ok(())
@@ -4361,9 +4435,13 @@ pub fn help() -> String {
 --render-queue watch_stop
 --render-queue status   '{"id":1}'
 --render-queue cancel   '{"id":1}'
+--captions report       '{"source":"captions.srt"}'
+--captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
+--captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
+--captions decode_cea   '{"source":"movie.mp4","output":"captions.srt","format":"srt","cea_channel":"cc1"}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous. Render writes video as MP4 and audio-only output as WAV.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -4388,7 +4466,12 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "recording_pause"
+        "transport_srt"
+            | "render_queue"
+            | "network_delivery"
+            | "memory_budget"
+            | "recording_pause"
+            | "captions"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4857,7 +4940,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let mut explicit = object(input)?;
     if matches!(
         name,
-        "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause"
+        "network_delivery"
+            | "memory_budget"
+            | "library_catalog"
+            | "recording_pause"
+            | "captions"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -4878,6 +4965,13 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     if gui && name != "dvd_nav" {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
+        } else if name == "captions" {
+            // The captions panel outranks the saved captions.* settings: the
+            // request is kept alongside the built fields instead of being
+            // moved into them, so the saved settings below only fill what the
+            // panel left out and the panel's own values are re-applied over
+            // them at the end of the merge.
+            fields.extend(explicit.clone());
         } else {
             fields.append(&mut explicit);
         }
@@ -4926,6 +5020,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "time_remap" => Some("time_remap."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "captions" => Some("captions."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -5314,6 +5409,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "captions" => crate::captions_operation::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

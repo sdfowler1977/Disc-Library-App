@@ -2107,6 +2107,49 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "captions" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "report" => matches!(
+                        key,
+                        "source"
+                            | "source_frame_rate"
+                            | "target_frame_rate"
+                            | "max_chars_per_line"
+                            | "max_lines"
+                    ),
+                    "convert" => matches!(key, "source" | "output" | "format" | "overwrite"),
+                    "conform" => matches!(
+                        key,
+                        "source"
+                            | "output"
+                            | "format"
+                            | "source_frame_rate"
+                            | "target_frame_rate"
+                            | "overwrite"
+                    ),
+                    "shift" => {
+                        matches!(key, "source" | "output" | "format" | "timing_offset_ms" | "overwrite")
+                    }
+                    "fix_overlaps" => {
+                        matches!(key, "source" | "output" | "format" | "overlap_policy" | "overwrite")
+                    }
+                    "layout" => matches!(
+                        key,
+                        "source"
+                            | "output"
+                            | "format"
+                            | "max_chars_per_line"
+                            | "max_lines"
+                            | "overwrite"
+                    ),
+                    "decode_cea" => {
+                        matches!(key, "source" | "output" | "format" | "cea_channel" | "overwrite")
+                    }
+                    _ => matches!(key, "source"),
+                }
+            });
         }
         fields
     }
@@ -2162,7 +2205,14 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause"
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "recording_pause"
+                | "captions"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -2654,6 +2704,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
+            } else if value == "captions" {
+                "report"
             } else {
                 "render"
             };
@@ -2858,6 +2910,15 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                // The captions operation's own actions: every one of them
+                // reads a real caption file or a real media file and, except
+                // for the report, writes a real caption file back.
+                "convert" => "convert",
+                "conform" => "conform",
+                "shift" => "shift",
+                "fix_overlaps" => "fix_overlaps",
+                "layout" => "layout",
+                "decode_cea" => "decode_cea",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());

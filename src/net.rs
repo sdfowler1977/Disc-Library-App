@@ -370,6 +370,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 | "legacy_intake"
                 | "restore_presets"
                 | "recording_pause"
+                | "captions"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {

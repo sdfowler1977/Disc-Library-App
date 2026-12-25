@@ -2,9 +2,12 @@
 //!
 //! Pure-Rust subtitles and captions engine for the Premiere track workflow:
 //!
-//! * Bidirectional parsers and serializers for SRT, WebVTT and ASS/SSA
-//!   (SubStation Alpha and Advanced SubStation Alpha) over a shared cue model,
-//!   so any format converts to any other without loss of timing or text.
+//! * Bidirectional parsers and serializers for SRT, WebVTT, ASS/SSA
+//!   (SubStation Alpha and Advanced SubStation Alpha), TTML timed text and
+//!   the SCC and MCC broadcast caption interchange formats over a shared cue
+//!   model, so any format converts to any other without loss of timing or
+//!   text. Caption data lifted out of media embeds back into SCC and MCC, or
+//!   writes as any sidecar caption format.
 //! * A byte-pair decoder for CEA-608 analog closed captions covering pop-on,
 //!   paint-on, roll-up and text modes, preamble address codes, special
 //!   characters and channel multiplexing.
@@ -12,7 +15,8 @@
 //!   window definition, selection, visibility, pen placement and the C0, C1,
 //!   C2 and C3 control sets.
 //! * Timing operations: whole-track shift and frame-rate conform across the
-//!   23.976, 25 and 29.97 fps standards using exact rational arithmetic.
+//!   23.976, 25 and 29.97 fps standards using exact rational arithmetic, and
+//!   quantisation of a track onto a target frame grid.
 //! * An overlap resolver with trim, merge and drop policies.
 //! * A safe-area line-wrap layout calculator with configurable margins, font
 //!   metrics and characters-per-second budget.
@@ -30,6 +34,13 @@
 /// Result alias used across the module: `Err` carries a human-readable reason.
 pub type R<T> = Result<T, String>;
 
+#[path = "captions_engine/formats.rs"]
+mod formats;
+#[path = "captions_engine/timed_text.rs"]
+mod timed_text;
+pub use formats::{parse_mcc, parse_scc, try_write_mcc, try_write_scc, write_mcc, write_scc};
+pub use timed_text::{parse_ttml, write_ttml};
+
 /// Strip a byte-order mark and normalise every newline flavour to `\n`.
 fn normalize_newlines(input: &str) -> String {
     let text = input.strip_prefix('\u{feff}').unwrap_or(input);
@@ -37,7 +48,7 @@ fn normalize_newlines(input: &str) -> String {
 }
 
 /// Greatest common divisor of two non-zero values.
-fn gcd(mut a: u64, mut b: u64) -> u64 {
+fn gcd(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let t = a % b;
         a = b;
@@ -140,12 +151,12 @@ impl FrameRate {
             if frac_digits == 0 || frac_digits > 18 {
                 return None;
             }
-            let scale = 10u64.checked_pow(frac_digits as u32)?;
-            let whole: u64 = label[..dot].parse().ok()?;
-            let frac: u64 = label[dot + 1..].parse().ok()?;
+            let scale = 10u128.checked_pow(frac_digits as u32)?;
+            let whole: u128 = label[..dot].parse().ok()?;
+            let frac: u128 = label[dot + 1..].parse().ok()?;
             let n = whole.checked_mul(scale)?.checked_add(frac)?;
             let g = gcd(n, scale);
-            return FrameRate::new((n / g) as u32, (scale / g) as u32).ok();
+            return FrameRate::new(u32::try_from(n / g).ok()?, u32::try_from(scale / g).ok()?).ok();
         }
         let whole: u32 = label.parse().ok()?;
         FrameRate::new(whole, 1).ok()
@@ -185,6 +196,44 @@ pub fn conform_track(cues: &[Cue], from: FrameRate, to: FrameRate) -> Vec<Cue> {
         .map(|cue| Cue {
             start_ms: conform_ms(cue.start_ms, from, to),
             end_ms: conform_ms(cue.end_ms, from, to),
+            ..cue.clone()
+        })
+        .collect()
+}
+
+/// Snap one millisecond timestamp to the frame of a rate it is nearest to.
+///
+/// The frames of a rate begin at regular intervals of
+/// `1000 * denominator / numerator` milliseconds. A timestamp that does not
+/// fall on one of them is moved to the frame nearest it, so a track that is
+/// conformed to a rate lands on that rate's frames. The frame that is
+/// nearest is the one whose distance to the timestamp is the smaller, and a
+/// timestamp exactly between two frames goes to the later of the two.
+pub fn snap_ms(ms: u64, rate: FrameRate) -> u64 {
+    let frame_ms = rate.seconds_per_frame() * 1000.0;
+    if frame_ms <= 0.0 {
+        return ms;
+    }
+    let frames = (ms as f64 / frame_ms).round();
+    let snapped = (frames * frame_ms).round();
+    if snapped < 0.0 {
+        0
+    } else if snapped > u64::MAX as f64 {
+        u64::MAX
+    } else {
+        snapped as u64
+    }
+}
+
+/// Snap a whole track to the frame grid of a rate.
+///
+/// Both endpoints of every cue are snapped; cue order, text and every
+/// auxiliary field are preserved.
+pub fn snap_track(cues: &[Cue], rate: FrameRate) -> Vec<Cue> {
+    cues.iter()
+        .map(|cue| Cue {
+            start_ms: snap_ms(cue.start_ms, rate),
+            end_ms: snap_ms(cue.end_ms, rate),
             ..cue.clone()
         })
         .collect()
@@ -291,7 +340,11 @@ pub fn parse_timecode(text: &str) -> Option<u64> {
         return None;
     }
     let hours: u64 = first.parse().ok()?;
-    Some(milli + (hours * 3600 + mins * 60 + secs) * 1000)
+    hours.checked_mul(3600)?
+        .checked_add(mins.checked_mul(60)?)?
+        .checked_add(secs)?
+        .checked_mul(1000)?
+        .checked_add(milli)
 }
 
 /// Parse an ASS/SSA timestamp (`H:MM:SS.cc` or `HH:MM:SS.cc`) into
@@ -319,13 +372,16 @@ pub fn parse_ass_time(text: &str) -> Option<u64> {
         return None;
     }
     let secs: u64 = seconds_part.parse().ok()?;
-    let mut ms = (hours * 3600 + mins * 60 + secs) * 1000;
+    let mut ms = hours.checked_mul(3600)?
+        .checked_add(mins.checked_mul(60)?)?
+        .checked_add(secs)?
+        .checked_mul(1000)?;
     if !centis.is_empty() {
         let mut value: u64 = centis.parse().ok()?;
         for _ in centis.len()..2 {
             value *= 10;
         }
-        ms += value * 10;
+        ms = ms.checked_add(value.checked_mul(10)?)?;
     }
     Some(ms)
 }
@@ -800,7 +856,8 @@ fn is_event_record_kind(key: &str) -> bool {
 /// a `Format` line sets the event field names and `Dialogue`, `Comment` and
 /// the other record kinds become event records. Every other key/value line is
 /// preserved verbatim as a header entry, so an unknown section survives a
-/// round trip. A record outside any section is an error.
+/// round trip. A record outside any section or a `Dialogue` with invalid
+/// start/end timing is an error; other event records remain untouched.
 pub fn parse_ass(input: &str) -> R<AssDocument> {
     let text = normalize_newlines(input);
     let mut doc = AssDocument::default();
@@ -834,11 +891,25 @@ pub fn parse_ass(input: &str) -> R<AssDocument> {
         } else if in_events && key.eq_ignore_ascii_case("Format") {
             doc.event_format = split_csv_fields(&value);
         } else if in_events && is_event_record_kind(&key) {
-            doc.events.push(AssEvent {
+            let event = AssEvent {
                 kind: key.clone(),
                 format: doc.event_format.clone(),
                 fields: split_record_fields(&value, doc.event_format.len()),
-            });
+            };
+            if event.is_dialogue() {
+                let start = event.start_ms().ok_or_else(|| format!(
+                    "captions_engine: ass line {}: invalid Dialogue Start timestamp",
+                    line_no + 1
+                ))?;
+                let end = event.end_ms().ok_or_else(|| format!(
+                    "captions_engine: ass line {}: invalid Dialogue End timestamp",
+                    line_no + 1
+                ))?;
+                if end < start {
+                    return Err(format!("captions_engine: ass line {}: Dialogue End precedes Start", line_no + 1));
+                }
+            }
+            doc.events.push(event);
         } else if let Some(idx) = current_section {
             doc.header_sections[idx].entries.push((key, value));
         } else {
@@ -1047,6 +1118,27 @@ const CEA608_PAC_ATTRIBUTES: [(u8, u8, u8); 32] = [
     (0, 2, 28),
 ];
 
+fn cea608_basic(byte: u8) -> char {
+    match byte {
+        0x2a => 'á', 0x5c => 'é', 0x5e => 'í', 0x5f => 'ó', 0x60 => 'ú',
+        0x7b => 'ç', 0x7c => '÷', 0x7d => 'Ñ', 0x7e => 'ñ', 0x7f => '█',
+        _ => byte as char,
+    }
+}
+
+fn cea608_special(byte: u8) -> char {
+    const CHARS: [char; 16] = ['®','°','½','¿','™','¢','£','♪','à',' ','è','â','ê','î','ô','û'];
+    CHARS[(byte - 0x30) as usize]
+}
+
+fn cea608_extended(family: u8, byte: u8) -> char {
+    const SPANISH: [char; 32] = ['Á','É','Ó','Ú','Ü','ü','‘','¡','*','\'','—','©','℠','•','“','”',
+        'À','Â','Ç','È','Ê','Ë','ë','Î','Ï','ï','Ô','Ù','ù','Û','«','»'];
+    const PORTUGUESE: [char; 32] = ['Ã','ã','Í','Ì','ì','Ò','ò','Õ','õ','{','}','\\','^','_','|','~',
+        'Ä','ä','Ö','ö','ß','¥','¤','│','Å','å','Ø','ø','┌','┐','└','┘'];
+    if family == 0x12 { SPANISH[(byte - 0x20) as usize] } else { PORTUGUESE[(byte - 0x20) as usize] }
+}
+
 /// The CEA-608 caption mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cea608Mode {
@@ -1073,7 +1165,7 @@ pub struct Cea608Cue {
 
 #[derive(Clone)]
 struct Cea608Screen {
-    chars: Vec<u8>,
+    chars: Vec<char>,
     colors: Vec<u8>,
     row_used: Vec<bool>,
     empty: bool,
@@ -1082,7 +1174,7 @@ struct Cea608Screen {
 impl Cea608Screen {
     fn new() -> Self {
         Self {
-            chars: vec![b' '; CEA608_ROWS * CEA608_COLUMNS],
+            chars: vec![' '; CEA608_ROWS * CEA608_COLUMNS],
             colors: vec![0; CEA608_ROWS * CEA608_COLUMNS],
             row_used: vec![false; CEA608_ROWS],
             empty: true,
@@ -1090,7 +1182,7 @@ impl Cea608Screen {
     }
     fn clear(&mut self) {
         for i in self.chars.iter_mut() {
-            *i = b' ';
+            *i = ' ';
         }
         for i in self.colors.iter_mut() {
             *i = 0;
@@ -1161,7 +1253,7 @@ impl Cea608 {
         }
     }
 
-    fn write_char(&mut self, c: u8, at_ms: u64) {
+    fn write_char(&mut self, c: char, at_ms: u64) {
         if self.mode == Cea608Mode::Text {
             return;
         }
@@ -1197,7 +1289,7 @@ impl Cea608 {
         }
         let screen = &mut self.screens[self.writing_index()];
         let at = row as usize * CEA608_COLUMNS + col as usize;
-        screen.chars[at] = b' ';
+        screen.chars[at] = ' ';
         screen.colors[at] = 0;
     }
 
@@ -1213,7 +1305,7 @@ impl Cea608 {
         let screen = &mut self.screens[self.writing_index()];
         for col in from..CEA608_COLUMNS {
             let at = row * CEA608_COLUMNS + col;
-            screen.chars[at] = b' ';
+            screen.chars[at] = ' ';
             screen.colors[at] = 0;
         }
     }
@@ -1230,8 +1322,8 @@ impl Cea608 {
             let mut row_color = 0u8;
             for col in 0..CEA608_COLUMNS {
                 let at = row * CEA608_COLUMNS + col;
-                text.push(screen.chars[at] as char);
-                if screen.chars[at] != b' ' {
+                text.push(screen.chars[at]);
+                if screen.chars[at] != ' ' {
                     row_color = screen.colors[at];
                 }
             }
@@ -1316,14 +1408,14 @@ impl Cea608 {
         for j in 0..clear_top.min(CEA608_ROWS) {
             for col in 0..CEA608_COLUMNS {
                 let at = j * CEA608_COLUMNS + col;
-                screen.chars[at] = b' ';
+                screen.chars[at] = ' ';
                 screen.colors[at] = 0;
             }
             screen.row_used[j] = false;
         }
         for col in 0..CEA608_COLUMNS {
             let at = lastrow * CEA608_COLUMNS + col;
-            screen.chars[at] = b' ';
+            screen.chars[at] = ' ';
             screen.colors[at] = 0;
         }
         screen.row_used[lastrow] = false;
@@ -1443,7 +1535,7 @@ impl Cea608 {
                 if screen.row_used[j] {
                     for col in 0..CEA608_COLUMNS {
                         let at = j * CEA608_COLUMNS + col;
-                        screen.chars[at] = b' ';
+                        screen.chars[at] = ' ';
                         screen.colors[at] = 0;
                     }
                     screen.row_used[j] = false;
@@ -1457,7 +1549,7 @@ impl Cea608 {
     /// family to `code + 0x90` (documented reconstruction of the standard's
     /// special-character tables).
     fn handle_extended(&mut self, c1: u8, c2: u8, at_ms: u64) {
-        let c = if c1 == 0x12 { c2 + 0x70 } else { c2 + 0x90 };
+        let c = cea608_extended(c1, c2);
         if self.cursor_column > 0 {
             self.cursor_column -= 1;
         }
@@ -1489,7 +1581,7 @@ impl Cea608 {
             return;
         }
         let mut base = if c1 >= 0x18 { c1 - 8 } else { c1 };
-        if base == 0x15 {
+        if base == 0x15 && (0x20..=0x2f).contains(&c2) {
             base = 0x14;
         }
         match base {
@@ -1503,7 +1595,7 @@ impl Cea608 {
                     self.handle_text_attribute(c2);
                 }
                 if (0x30..=0x3F).contains(&c2) {
-                    self.write_char(c2 + 0x50, at_ms);
+                    self.write_char(cea608_special(c2), at_ms);
                 }
                 if (0x40..=0x7F).contains(&c2) {
                     self.handle_pac(base, c2);
@@ -1517,7 +1609,7 @@ impl Cea608 {
                     self.handle_pac(base, c2);
                 }
             }
-            0x14 => {
+            0x14 | 0x15 => {
                 if (0x20..=0x2F).contains(&c2) {
                     self.handle_command(c2, at_ms, out);
                 }
@@ -1582,9 +1674,9 @@ impl Cea608 {
             self.last_c1 = -1;
             self.last_c2 = -1;
             if c1 >= 0x20 && self.channel == self.my_channel {
-                self.write_char(c1, at_ms);
+                self.write_char(cea608_basic(c1), at_ms);
                 if c2 >= 0x20 {
-                    self.write_char(c2, at_ms);
+                    self.write_char(cea608_basic(c2), at_ms);
                 }
             }
         }
@@ -2204,8 +2296,10 @@ impl Cea708 {
             if svc == 0 && len != 0 {
                 break;
             }
-            let end = (pos + len).min(data.len());
-            if len != 0 && svc > 0 {
+            let Some(end) = pos.checked_add(len).filter(|end| *end <= data.len()) else {
+                break;
+            };
+            if len != 0 && svc == service {
                 self.process_service_block(&data[pos..end]);
             }
             pos = end;
@@ -2589,4 +2683,34 @@ pub fn layout_cues(cues: &[Cue], settings: &LayoutSettings) -> Vec<CueLayout> {
             }
         })
         .collect()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn frame_rate_snap_moves_a_timing_onto_the_frame_grid() {
+        // The frames of 25 fps begin every 40 ms.
+        assert_eq!(snap_ms(0, FrameRate::RATE_25), 0);
+        assert_eq!(snap_ms(1_000, FrameRate::RATE_25), 1_000);
+        assert_eq!(snap_ms(1_017, FrameRate::RATE_25), 1_000);
+        assert_eq!(snap_ms(1_021, FrameRate::RATE_25), 1_040);
+        // A timestamp exactly between two frames goes to the later of them.
+        assert_eq!(snap_ms(1_020, FrameRate::RATE_25), 1_040);
+        // The frames of 29.97 fps begin every 1001/30 ms.
+        let snapped = snap_ms(1_000, FrameRate::RATE_2997);
+        assert_eq!(snapped, 1_001);
+        assert_eq!(snap_ms(snapped, FrameRate::RATE_2997), snapped);
+        // A whole track snaps endpoint-wise and keeps its text and order.
+        let cues = vec![Cue::new(1_017, 2_021, "a"), Cue::new(3_000, 4_000, "b")];
+        let snapped = snap_track(&cues, FrameRate::RATE_25);
+        assert_eq!(snapped[0].start_ms, 1_000);
+        assert_eq!(snapped[0].end_ms, 2_040);
+        assert_eq!(snapped[1].start_ms, 3_000);
+        assert_eq!(snapped[1].end_ms, 4_000);
+        assert_eq!(snapped[0].text, "a");
+        assert_eq!(snapped[1].text, "b");
+    }
+
 }

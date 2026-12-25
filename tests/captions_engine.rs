@@ -2,10 +2,7 @@
 //! conversion, CEA-608 and CEA-708 decoding, frame-rate conform, timing
 //! shift, overlap resolution and safe-area layout.
 
-#[path = "../src/captions_engine.rs"]
-mod captions_engine;
-
-use captions_engine::*;
+use disc_library::captions_engine::*;
 
 // ---------------------------------------------------------------------------
 // SRT.
@@ -159,6 +156,41 @@ fn ass_timecodes_use_centiseconds() {
 }
 
 #[test]
+fn ass_dialogue_overflow_is_a_scoped_parse_error() {
+    let format = "[Events]\nFormat: Start, End, Text\n";
+    let invalid_start = format!("{format}Dialogue: 18446744073709551615:00:00.00,0:00:02.00,bad\n");
+    let error = parse_ass(&invalid_start).unwrap_err();
+    assert!(error.contains("line 3") && error.contains("Dialogue Start"), "{error}");
+
+    let invalid_end = format!("{format}Dialogue: 0:00:01.00,18446744073709551615:00:00.00,bad\n");
+    let error = parse_ass(&invalid_end).unwrap_err();
+    assert!(error.contains("line 3") && error.contains("Dialogue End"), "{error}");
+
+    let comment = format!("{format}Comment: 18446744073709551615:00:00.00,0:00:02.00,kept\n");
+    let parsed = parse_ass(&comment).unwrap();
+    assert_eq!(parsed.events.len(), 1);
+    assert_eq!(parsed.events[0].kind, "Comment");
+}
+
+#[test]
+fn timestamp_overflow_returns_none_without_panicking() {
+    assert_eq!(parse_timecode("18446744073709551615:00:00.000"), None);
+    assert_eq!(parse_timecode("5124095576030:59:59.999"), None);
+    assert_eq!(parse_ass_time("18446744073709551615:00:00.00"), None);
+    assert_eq!(parse_ass_time("5124095576030:59:59.99"), None);
+    assert_eq!(parse_timecode(&format_srt_time(u64::MAX)), Some(u64::MAX));
+}
+
+#[test]
+fn decimal_frame_rate_rejects_out_of_range_without_truncation() {
+    assert_eq!(FrameRate::from_label("4294967297.0"), None);
+    assert_eq!(FrameRate::from_label("4294967296.0"), None);
+    assert_eq!(FrameRate::from_label("42.000000000000000000"), FrameRate::new(42, 1).ok());
+    assert_eq!(FrameRate::from_label("1.25"), FrameRate::new(5, 4).ok());
+    assert_eq!(FrameRate::from_label("24000/1001"), Some(FrameRate::RATE_23976));
+}
+
+#[test]
 fn strip_ass_markup_removes_overrides_and_unescapes() {
     assert_eq!(strip_ass_markup("Hello {\\i1}world{\\i0}"), "Hello world");
     assert_eq!(strip_ass_markup("line one\\Nline two"), "line one\nline two");
@@ -238,12 +270,19 @@ fn cea608_roll_up_emits_when_the_window_is_full() {
 fn cea608_special_characters_replace_the_cell_before_the_cursor() {
     let mut decoder = Cea608::new(1);
     decoder.feed(&[(0x41, 0x42)], 1_000); // "AB"
-    // 0x13 0x31 maps to 0xC1, the accented capital A.
+    // The Portuguese set maps 0x13 0x31 to lowercase a with diaeresis.
     decoder.feed(&[(0x13, 0x31)], 1_010);
     decoder.feed(&[(0x14, 0x2F)], 1_020); // flip
     let cues = decoder.flush(1_030);
     assert_eq!(cues.len(), 1);
-    assert_eq!(cues[0].rows, vec!["A\u{c1}".to_string()]);
+    assert_eq!(cues[0].rows, vec!["Aä".to_string()]);
+
+    let mut decoder = Cea608::new(1);
+    decoder.feed(&[(0x41, 0x42)], 1_000);
+    // The Spanish set maps 0x12 0x20 to capital A with acute accent.
+    decoder.feed(&[(0x12, 0x20)], 1_010);
+    decoder.feed(&[(0x14, 0x2F)], 1_020);
+    assert_eq!(decoder.flush(1_030)[0].rows, vec!["AÁ".to_string()]);
 }
 
 #[test]

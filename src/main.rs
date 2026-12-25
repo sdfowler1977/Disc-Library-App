@@ -100,6 +100,7 @@ mod vhs_restore;
 mod grain_dither;
 mod footage;
 mod legacy_footage;
+mod captions_operation;
 mod edit;
 mod sound;
 mod picture;
@@ -119,7 +120,7 @@ mod queue;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, settings_registry, transport_srt};
 use disc_library::{dazzle_scaling_widgets, memory_budget};
 use disc_library::{streaming_outputs, dazzle_hdr_replay_widgets, dazzle_monitor_picker, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, render_queue};
+use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, render_queue, captions_engine};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]
