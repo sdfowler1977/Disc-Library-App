@@ -2210,6 +2210,12 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if matches!(kind, "audio_loudness" | "audio_mastering" | "audio_route") {
+            let lines = format_audio_operation_lines(kind, resp);
+            if !lines.is_empty() {
+                return Some((lines, "Tracks"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -2259,6 +2265,9 @@ fn operation_result_lines(
                 | "legacy_intake"
                 | "restore_presets"
                 | "scene_collections"
+                | "audio_loudness"
+                | "audio_mastering"
+                | "audio_route"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -2266,6 +2275,70 @@ fn operation_result_lines(
         }
     }
     None
+}
+
+fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let fmt = resp["format"]
+        .as_str()
+        .unwrap_or("wav")
+        .to_ascii_uppercase();
+    let tracks = resp["audio_tracks"].as_u64().unwrap_or(1);
+    let ch = resp["channels"].as_u64().unwrap_or(2);
+    let sr = resp["sample_rate"].as_u64().unwrap_or(48_000);
+    let frames = resp["frames"].as_u64().unwrap_or(0);
+    let detail = &resp["detail"];
+    let title = match kind {
+        "audio_loudness" => "Audio loudness",
+        "audio_mastering" => "Audio mastering",
+        _ => "Audio routing",
+    };
+    push_wrapped(
+        &mut lines,
+        format!("{title}: {fmt}  ·  {ch} ch @ {sr} Hz  ·  {frames} frames  ·  {tracks} track(s)"),
+    );
+    if let Some(out) = resp["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {out}"));
+    }
+    if resp["video_preserved"].as_bool() == Some(true) {
+        push_wrapped(&mut lines, "Video stream: preserved".to_owned());
+    }
+    if kind == "audio_route" {
+        if let Some(out_lufs) = detail["output_lufs"].as_f64() {
+            let lim = detail["output_limiter_reduction_db"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!("Program loudness: {out_lufs:.2} LUFS  ·  Limiter reduction: {lim:.2} dB"),
+            );
+        }
+        if let Some(buses) = detail["buses"].as_array() {
+            for bus in buses {
+                let name = bus["name"].as_str().unwrap_or("bus");
+                let bch = bus["channels"].as_u64().unwrap_or(2);
+                let lufs = bus["loudness_lufs"]
+                    .as_f64()
+                    .map(|v| format!("{v:.2} LUFS"))
+                    .unwrap_or_else(|| "silent".to_owned());
+                push_wrapped(&mut lines, format!("Bus {name} ({bch} ch): {lufs}"));
+            }
+        }
+    } else {
+        let before = detail["measured_lufs"]
+            .as_f64()
+            .map(|v| format!("{v:.2} LUFS"))
+            .unwrap_or_else(|| "—".to_owned());
+        let after = detail["output_lufs"]
+            .as_f64()
+            .map(|v| format!("{v:.2} LUFS"))
+            .unwrap_or_else(|| "—".to_owned());
+        let gain = detail["applied_gain_db"].as_f64().unwrap_or(0.0);
+        let tp = detail["true_peak_after_dbtp"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!("Loudness: {before} -> {after}  ·  Gain: {gain:+.2} dB  ·  True peak: {tp:.2} dBTP"),
+        );
+    }
+    lines
 }
 
 fn operation_names() -> Vec<&'static str> {
@@ -2946,6 +3019,27 @@ impl App {
             self.operation.fields.insert(name, (!current).to_string());
             return Ok(());
         }
+        if let Some(column) = key.strip_prefix("op:cell-choice:") {
+            if let Some(list_field) = self.operation.list.clone() {
+                if let Some((_, kind)) = list_columns(self.operation.kind, &list_field)
+                    .into_iter()
+                    .find(|(col, _)| *col == column)
+                {
+                    if let Some(opts) = kind.strip_prefix("choice:") {
+                        let choices: Vec<&str> = opts.split(',').collect();
+                        if !choices.is_empty() {
+                            let name = format!("cell.{column}");
+                            let cur = self.operation.field(&name);
+                            let idx = choices.iter().position(|&c| c == cur).unwrap_or(0);
+                            let next = choices[(idx + 1) % choices.len()];
+                            self.operation.fields.insert(name, next.to_owned());
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            return Err("Unknown list choice".into());
+        }
         if let Some(column) = key.strip_prefix("op:file:") {
             if let Some(path) = pick(self.win, false, "Choose media") {
                 self.operation.fields.insert(
@@ -3060,16 +3154,63 @@ impl App {
             self.operation.fields.clear();
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
-            if value == "audio_restoration" {
+            if matches!(
+                value,
+                "audio_restoration" | "audio_loudness" | "audio_mastering" | "audio_route"
+            ) {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
                 let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-                for key in ["de_click", "de_hum", "denoise", "de_esser", "leveler"] {
+                let bools: &[&str] = match value {
+                    "audio_restoration" => &["de_click", "de_hum", "denoise", "de_esser", "leveler"],
+                    "audio_loudness" => &["dialogue", "limit", "downmix"],
+                    "audio_mastering" => &["limit", "cleanup", "downmix"],
+                    "audio_route" => &["downmix"],
+                    _ => &[],
+                };
+                for &key in bools {
                     if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
                         self.operation.configured_bools.insert(key.into());
                     }
-                    self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(true));
+                    let fallback = key != "downmix";
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), configured[key].as_bool().unwrap_or(fallback));
+                }
+                if matches!(value, "audio_loudness" | "audio_mastering" | "audio_route") {
+                    let (fmt_val, fmt_origin) = settings
+                        .get_with_origin("audio.format")
+                        .map_err(|e| e.to_string())?;
+                    let fmt = if fmt_origin != crate::settings_registry::Origin::BuiltInDefault {
+                        fmt_val.as_text().unwrap_or("auto").to_owned()
+                    } else {
+                        configured["format"].as_str().unwrap_or("auto").to_owned()
+                    };
+                    self.operation.fields.insert("format".into(), fmt);
+                }
+                if value == "audio_mastering" {
+                    let arr = configured["arrangement"]
+                        .as_str()
+                        .unwrap_or("source")
+                        .to_owned();
+                    let lfe = configured["low_frequency"]
+                        .as_str()
+                        .unwrap_or("drop")
+                        .to_owned();
+                    self.operation.fields.insert("arrangement".into(), arr);
+                    self.operation.fields.insert("low_frequency".into(), lfe);
+                }
+                if value == "audio_route" {
+                    let (stem_val, stem_origin) = settings
+                        .get_with_origin("audio.stem_format")
+                        .map_err(|e| e.to_string())?;
+                    let stem_fmt = if stem_origin != crate::settings_registry::Origin::BuiltInDefault {
+                        stem_val.as_text().unwrap_or("auto").to_owned()
+                    } else {
+                        configured["stem_format"].as_str().unwrap_or("auto").to_owned()
+                    };
+                    self.operation.fields.insert("stem_format".into(), stem_fmt);
                 }
             }
             if value == "hw_encoder_tuning" {
@@ -3143,6 +3284,7 @@ impl App {
             self.operation.queue_updates = None;
             self.operation.refreshing = false;
             self.operation.height.clear();
+            self.operation.bitrate.clear();
             self.operation.editing = "";
             self.operation.last_response = None;
             self.operation.preview = None;
@@ -3327,7 +3469,7 @@ impl App {
             }
             let folder = matches!(
                 field,
-                "directory" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination"
+                "directory" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir"
             )
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
@@ -3660,6 +3802,25 @@ impl App {
                 let key = format!("cell.{name}");
                 let value = self.operation.field(&key).to_owned();
                 c.txt(left, top, col, &name.replace('_', " "), 14, true, SOFT);
+                if let Some(opts) = kind.strip_prefix("choice:") {
+                    let choices: Vec<&str> = opts.split(',').collect();
+                    let shown = if value.is_empty() {
+                        choices.first().copied().unwrap_or("Choose")
+                    } else {
+                        &value
+                    };
+                    self.btn(
+                        c,
+                        left,
+                        top + 22,
+                        col,
+                        36,
+                        &format!("op:cell-choice:{name}"),
+                        &format!("{shown}   ›"),
+                        0,
+                    );
+                    continue;
+                }
                 let toggle = *kind == "bool";
                 let path = *kind == "path";
                 let label = if value.is_empty() {
@@ -4331,6 +4492,9 @@ impl App {
                                     | "legacy_intake"
                                     | "restore_presets"
                                     | "live_chapter_markers"
+                                    | "audio_loudness"
+                                    | "audio_mastering"
+                                    | "audio_route"
                             )
                         {
                             CYAN
@@ -7035,7 +7199,6 @@ mod operation_tests {
         );
         assert_eq!(app.operation.result, "Error: Invalid at_seconds");
     }
-
     #[test]
     fn live_chapter_markers_operations_panel_payloads_and_formatter_match_backend() {
         let _lock = crate::overrides::test_env_lock();
@@ -7619,5 +7782,338 @@ mod operation_tests {
             lines.iter().any(|line| line.contains("Resource mode: STANDARD")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn audio_loudness_mastering_and_route_run_through_operations_panel_with_formatted_lines() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-audio-loudness-mastering-route");
+        let src_flac = data.path.join("src.flac");
+        let track = disc_library::audio_codecs::PcmTrack {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: (0..48_000usize)
+                .flat_map(|i| {
+                    let v = (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32
+                        * 0.08;
+                    [v, v]
+                })
+                .collect(),
+            language: *b"eng",
+            name: "Main".to_owned(),
+        };
+        fs::write(
+            &src_flac,
+            disc_library::audio_codecs::flac::encode_flac(&track).unwrap(),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+
+        // 1. audio_loudness -> .flac
+        let out_loud = data.path.join("out_loud.flac");
+        app.action("op:kind:audio_loudness").unwrap();
+        assert!(app.operation.effective_bool("dialogue"));
+        assert!(app.operation.effective_bool("limit"));
+        app.action("op:field:source").unwrap();
+        app.input(src_flac.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(out_loud.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let loud_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(loud_json["format"], "flac");
+        assert!(out_loud.is_file());
+        let (loud_lines, _) = operation_result_lines(
+            "audio_loudness",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_loudness formats human-readable lines");
+        assert!(loud_lines[0].starts_with("Audio loudness:"), "{loud_lines:?}");
+        assert!(loud_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{loud_lines:?}");
+
+        // 2. audio_mastering -> .m4a (reuses persisted `source` path box across operation switch)
+        let out_master = data.path.join("out_master.m4a");
+        app.action("op:kind:audio_mastering").unwrap();
+        assert!(app.operation.effective_bool("limit"));
+        assert!(app.operation.effective_bool("cleanup"));
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(out_master.to_str().unwrap());
+        app.action("op:choice:arrangement:mono").unwrap();
+        execute(&mut app, &mut canvas);
+        let master_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(master_json["format"], "m4a");
+        assert_eq!(master_json["channels"], 1);
+        assert!(out_master.is_file());
+        let (master_lines, _) = operation_result_lines(
+            "audio_mastering",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_mastering formats human-readable lines");
+        assert!(master_lines[0].starts_with("Audio mastering:"), "{master_lines:?}");
+        assert!(master_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{master_lines:?}");
+
+        // 3. audio_route -> .mkv with .ogg stem
+        let out_route = data.path.join("out_route.mkv");
+        let stems_dir = data.path.join("stems");
+        app.action("op:kind:audio_route").unwrap();
+        app.action("op:list:sources").unwrap();
+        app.action("op:cell:source").unwrap();
+        app.input(src_flac.to_str().unwrap());
+        app.action("op:cell:bus").unwrap();
+        app.input("0");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.action("op:list:buses").unwrap();
+        app.action("op:cell:name").unwrap();
+        app.input("main");
+        app.action("op:cell:channels").unwrap();
+        app.input("2");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(out_route.to_str().unwrap());
+        app.action("op:field:stems_dir").unwrap();
+        app.input(stems_dir.to_str().unwrap());
+        app.action("op:choice:stem_format:ogg").unwrap();
+        execute(&mut app, &mut canvas);
+        let route_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(route_json["format"], "mkv");
+        assert!(out_route.is_file());
+        assert!(stems_dir.join("main.ogg").is_file());
+        let (route_lines, _) = operation_result_lines(
+            "audio_route",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_route formats human-readable lines");
+        assert!(route_lines[0].starts_with("Audio routing:"), "{route_lines:?}");
+        assert!(route_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{route_lines:?}");
+
+        // 4. Scoped validation errors (SoundLevel > 0) also render human-readable
+        //    Error lines (no raw `{` JSON) and leave no output file behind.
+        let bad_loud = data.path.join("bad_loud.flac");
+        app.action("op:kind:audio_loudness").unwrap();
+        app.operation.source = src_flac.to_str().unwrap().to_owned();
+        app.operation.output = bad_loud.to_str().unwrap().to_owned();
+        app.operation
+            .fields
+            .insert("target_lufs".into(), "5".into());
+        execute(&mut app, &mut canvas);
+        assert!(!bad_loud.exists(), "invalid target_lufs must not write output");
+        assert!(app.operation.result.starts_with("Error:"), "{}", app.operation.result);
+        let (err_lines, _) = operation_result_lines(
+            "audio_loudness",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_loudness error formats human-readable lines");
+        assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
+        assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+
+        let bad_master = data.path.join("bad_master.flac");
+        app.action("op:kind:audio_mastering").unwrap();
+        app.operation.source = src_flac.to_str().unwrap().to_owned();
+        app.operation.output = bad_master.to_str().unwrap().to_owned();
+        app.operation
+            .fields
+            .insert("ceiling_db".into(), "3".into());
+        execute(&mut app, &mut canvas);
+        assert!(!bad_master.exists(), "invalid ceiling_db must not write output");
+        let (merr_lines, _) = operation_result_lines(
+            "audio_mastering",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_mastering error formats human-readable lines");
+        assert!(merr_lines[0].starts_with("Error:"), "{merr_lines:?}");
+        assert!(merr_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{merr_lines:?}");
+
+        let (rerr_lines, _) = operation_result_lines(
+            "audio_route",
+            None,
+            "Error: sources is required and must hold at least one source",
+        )
+        .expect("audio_route error formats human-readable lines");
+        assert!(rerr_lines[0].starts_with("Error:"), "{rerr_lines:?}");
+        assert!(rerr_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{rerr_lines:?}");
+
+        // 5. Operations UI rejects 3-track input on single-stream output (.wav/.mp3)
+        //    unless `track` or `downmix` is selected, and rejects out-of-range bitrate_kbps.
+        let spa = disc_library::audio_codecs::PcmTrack {
+            language: *b"spa",
+            name: "Spanish".to_owned(),
+            ..track.clone()
+        };
+        let fra = disc_library::audio_codecs::PcmTrack {
+            language: *b"fra",
+            name: "French".to_owned(),
+            ..track.clone()
+        };
+        let multi_ogg = data.path.join("multi3.ogg");
+        fs::write(
+            &multi_ogg,
+            disc_library::audio_codecs::ogg::encode_ogg_vorbis(
+                &[track.clone(), spa, fra],
+                192,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let rej_multi_wav = data.path.join("rej_multi.wav");
+        app.action("op:kind:audio_loudness").unwrap();
+        app.operation.source = multi_ogg.to_str().unwrap().to_owned();
+        app.operation.output = rej_multi_wav.to_str().unwrap().to_owned();
+        execute(&mut app, &mut canvas);
+        assert!(
+            !rej_multi_wav.exists(),
+            "3-track source -> .wav must not write output without track/downmix"
+        );
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("supports only 1 audio stream"),
+            "{}",
+            app.operation.result
+        );
+
+        // Explicit `track` = 1 in Operations UI writes 1 stream and reports "1 track(s)".
+        let picked_wav = data.path.join("picked_track1.wav");
+        app.action("op:kind:audio_loudness").unwrap();
+        app.operation.source = multi_ogg.to_str().unwrap().to_owned();
+        app.operation.output = picked_wav.to_str().unwrap().to_owned();
+        app.action("op:field:track").unwrap();
+        app.input("1");
+        execute(&mut app, &mut canvas);
+        let picked_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(picked_json["audio_tracks"], 1);
+        assert!(picked_wav.is_file());
+        let (picked_lines, _) = operation_result_lines(
+            "audio_loudness",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .unwrap();
+        assert!(picked_lines[0].contains("1 track(s)"), "{picked_lines:?}");
+
+        // Explicit `downmix` toggle in Operations UI mixes 3 tracks -> 1 stream.
+        let downmixed_flac = data.path.join("downmixed.flac");
+        app.action("op:kind:audio_mastering").unwrap();
+        app.operation.source = multi_ogg.to_str().unwrap().to_owned();
+        app.operation.output = downmixed_flac.to_str().unwrap().to_owned();
+        app.action("op:toggle:downmix").unwrap();
+        execute(&mut app, &mut canvas);
+        let dm_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(dm_json["audio_tracks"], 1);
+        assert!(downmixed_flac.is_file());
+
+        // Out-of-range bitrate_kbps (5 and 99999) in Operations UI fails cleanly with no output.
+        for bad_br in ["5", "99999"] {
+            let bad_mp3 = data.path.join(format!("bad_br_{bad_br}.mp3"));
+            app.action("op:kind:audio_loudness").unwrap();
+            app.operation.source = src_flac.to_str().unwrap().to_owned();
+            app.operation.output = bad_mp3.to_str().unwrap().to_owned();
+            app.action("op:field:bitrate_kbps").unwrap();
+            app.input(bad_br);
+            execute(&mut app, &mut canvas);
+            assert!(
+                !bad_mp3.exists(),
+                "out-of-range bitrate_kbps={bad_br} must not write output"
+            );
+            assert!(
+                app.operation.result.starts_with("Error:")
+                    && app.operation.result.contains("bitrate_kbps"),
+                "{}",
+                app.operation.result
+            );
+        }
+    }
+
+    #[test]
+    fn payload_validation_error_after_success_clears_stale_response_and_shows_error() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-payload-error-after-success");
+        let src_wav = data.path.join("tone.wav");
+        let track = disc_library::audio_codecs::PcmTrack {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: (0..48_000usize)
+                .flat_map(|i| {
+                    let v = (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32
+                        * 0.1;
+                    [v, v]
+                })
+                .collect(),
+            language: *b"eng",
+            name: "Main".to_owned(),
+        };
+        fs::write(
+            &src_wav,
+            disc_library::audio_codecs::flac::encode_flac(&track).unwrap(),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+
+        // 1. Run a valid audio_loudness operation to populate `last_response` and `preview`.
+        let out_ok = data.path.join("gui_ok.flac");
+        app.action("op:kind:audio_loudness").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(src_wav.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(out_ok.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(out_ok.is_file());
+        assert!(
+            app.operation.last_response.is_some(),
+            "successful run must populate last_response"
+        );
+        let (ok_lines, _) = operation_result_lines(
+            "audio_loudness",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("formatted success lines");
+        assert!(ok_lines[0].starts_with("Audio loudness:"), "{ok_lines:?}");
+
+        // 2. Enter non-numeric `abc` into `target_lufs` so `payload()` fails before spawning
+        //    the worker thread, then click Run (`op:execute`). Stale success lines MUST be
+        //    cleared and `Error: target_lufs must be a number` MUST be displayed.
+        let out_bad = data.path.join("gui_bad.flac");
+        app.operation.output = out_bad.to_str().unwrap().to_owned();
+        app.action("op:field:target_lufs").unwrap();
+        app.input("abc");
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+
+        assert!(
+            app.operation.last_response.is_none(),
+            "payload() validation failure must clear stale last_response"
+        );
+        assert!(
+            app.operation.preview.is_none(),
+            "payload() validation failure must clear stale preview"
+        );
+        assert!(!out_bad.exists(), "invalid payload must not write output");
+        assert_eq!(app.operation.result, "Error: target_lufs must be a number");
+        let (err_lines, _) = operation_result_lines(
+            "audio_loudness",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("formatted error lines");
+        assert_eq!(err_lines, vec!["Error: target_lufs must be a number".to_owned()]);
     }
 }

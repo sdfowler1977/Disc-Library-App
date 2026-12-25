@@ -135,6 +135,9 @@ mod media_pipeline {
 #[allow(unused_imports)]
 pub use source::{probe, SourceKind};
 pub use types::{MarkerSpan, MediaTags};
+// The legacy footage shim decodes AAC through the pipeline-level name.
+#[cfg(windows)]
+pub use aac_lc::decode_audio;
 
 use types::MemoryPolicy;
 
@@ -3513,6 +3516,9 @@ mod native;
 #[path = "../src/capture.rs"]
 mod capture;
 #[cfg(windows)]
+#[path = "../src/capture_select.rs"]
+mod capture_select;
+#[cfg(windows)]
 #[path = "../src/mp4_mux.rs"]
 mod mp4_mux;
 #[cfg(windows)]
@@ -3577,7 +3583,7 @@ mod queue {
 
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
-pub use disc_library::{streaming_outputs, transport_srt};
+pub use disc_library::{dazzle_monitor_picker, streaming_outputs, transport_srt};
 
 #[cfg(windows)]
 #[path = "../src/stream.rs"]
@@ -3665,6 +3671,17 @@ mod engine_cli {
             .read_to_string(&mut text)
             .map_err(|_| "Unable to read the stream passphrase")?;
         Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn save_studio_settings(
+        registry: &disc_library::settings_registry::SettingsRegistry,
+    ) -> Result<(), String> {
+        let path = crate::queue::home().join("studio.json");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&path, registry.to_json_string()).map_err(|e| e.to_string())
     }
 }
 
