@@ -41,6 +41,7 @@ use super::stream::{
     StreamTracks,
 };
 use super::StudioSession;
+use crate::recording_pause::{PauseController, PauseState, PauseStatus};
 use crate::replay_buffer::{ReplayBuffer, ReplayPacket, PacketKind as ReplayKind};
 
 /// Measured audio/video capture telemetry exported from each rendered studio
@@ -471,6 +472,7 @@ pub struct StudioHandle {
     stop: Arc<AtomicBool>,
     started: Instant,
     frames: Arc<AtomicU64>,
+    pause: Arc<Mutex<PauseController>>,
     worker: Option<JoinHandle<R<StudioSummary>>>,
 }
 
@@ -483,6 +485,19 @@ impl StudioHandle {
     /// The number of picture packets sent to the recorder so far.
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
+    }
+
+    /// The pause controller shared with the recording sink.
+    pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
+        self.pause.clone()
+    }
+
+    /// The current pause state and timing.
+    pub fn pause_status(&self) -> R<PauseStatus> {
+        self.pause
+            .lock()
+            .map_err(|_| "The recording pause lock failed".to_string())
+            .map(|controller| controller.status())
     }
 
     /// Stop the capture and collect what it produced.
@@ -514,18 +529,34 @@ pub fn start_studio_capture_with_replay(
     replay: Option<Arc<Mutex<ReplayBuffer>>>,
     control: Option<Arc<Mutex<LiveCaptureControl>>>,
 ) -> R<StudioHandle> {
+    start_studio_capture_with_pause(settings, out_dir, name, replay, control, None)
+}
+
+pub fn start_studio_capture_with_pause(
+    settings: &EngineSettings,
+    out_dir: PathBuf,
+    name: &str,
+    replay: Option<Arc<Mutex<ReplayBuffer>>>,
+    control: Option<Arc<Mutex<LiveCaptureControl>>>,
+    pause: Option<Arc<Mutex<PauseController>>>,
+) -> R<StudioHandle> {
     settings.validate()?;
     let stop = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
+    let pause = pause.unwrap_or_else(|| Arc::new(Mutex::new(PauseController::new())));
     let stop_c = stop.clone();
     let frames_c = frames.clone();
+    let pause_c = pause.clone();
     let settings = settings.clone();
     let name = name.to_string();
-    let worker = thread::spawn(move || run(&settings, out_dir, &name, stop_c, frames_c, replay, control));
+    let worker = thread::spawn(move || {
+        run(&settings, out_dir, &name, stop_c, frames_c, replay, control, pause_c)
+    });
     Ok(StudioHandle {
         stop,
         started: Instant::now(),
         frames,
+        pause,
         worker: Some(worker),
     })
 }
@@ -560,6 +591,7 @@ fn run(
     frames: Arc<AtomicU64>,
     replay: Option<Arc<Mutex<ReplayBuffer>>>,
     control: Option<Arc<Mutex<LiveCaptureControl>>>,
+    pause: Arc<Mutex<PauseController>>,
 ) -> R<StudioSummary> {
     let mut scenes =
         super::scene::SceneSet::load().unwrap_or_else(|_| super::scene::SceneSet::default_set());
@@ -596,7 +628,10 @@ fn run(
     let mut backend = recording.backend.clone();
     let ad_skip_gate = Arc::new(AtomicBool::new(false));
     session.add_sink(Box::new(AdGateSink {
-        inner: recording.sink,
+        inner: Box::new(PausingSink {
+            inner: recording.sink,
+            pause: pause.clone(),
+        }),
         paused: ad_skip_gate.clone(),
     }));
     let mut program = ProgramOutputs(Vec::new());
@@ -1148,10 +1183,14 @@ fn run(
     if let Some(reason) = &stream_failure {
         backend.push_str(&format!("; the stream stopped: {reason}"));
     }
+    let elapsed_ms = pause
+        .lock()
+        .map(|controller| controller.recorded_duration().as_millis() as u64)
+        .unwrap_or_else(|_| start.elapsed().as_millis() as u64);
     Ok(StudioSummary {
         output,
         frames: count,
-        duration_ms: start.elapsed().as_millis() as u64,
+        duration_ms: elapsed_ms,
         backend,
         stream: if endpoints.is_empty() {
             None
@@ -2931,6 +2970,9 @@ struct Mp4Sink {
     /// The index of the next picture, the constant frame rate timeline's
     /// input.
     frame_index: u64,
+    /// Wall time the recording spent paused, subtracted from wall-clock
+    /// stamped pictures on a variable frame rate timeline.
+    paused_offset_ms: u64,
     nv12: Vec<u8>,
     picture: Vec<u8>,
     audio_samples: u64,
@@ -2955,6 +2997,7 @@ impl Mp4Sink {
             fps,
             cfr,
             frame_index: 0,
+            paused_offset_ms: 0,
             nv12: vec![0u8; width * height * 3 / 2],
             picture: Vec::new(),
             audio_samples: 0,
@@ -2998,7 +3041,10 @@ impl PacketSink for Mp4Sink {
                         cfr_frame_duration_hns(self.frame_index, self.fps),
                     )
                 } else {
-                    (video_timing(packet.pts_ms), self.frame_dur_hns)
+                    (
+                        video_timing(packet.pts_ms.saturating_sub(self.paused_offset_ms)),
+                        self.frame_dur_hns,
+                    )
                 };
                 self.frame_index += 1;
                 self.writer.write_video(&self.picture, v_ts, v_dur)
@@ -3019,6 +3065,10 @@ impl PacketSink for Mp4Sink {
 
     fn finish(&mut self) -> R<()> {
         self.writer.finalize()
+    }
+
+    fn set_paused_offset_ms(&mut self, offset_ms: u64) {
+        self.paused_offset_ms = offset_ms;
     }
 }
 
@@ -3216,6 +3266,42 @@ fn open_recording(
     })
 }
 
+/// Gates one recording sink on the shared pause state while every other
+/// output keeps receiving the live program.
+struct PausingSink {
+    inner: Box<dyn PacketSink>,
+    pause: Arc<Mutex<PauseController>>,
+}
+
+impl PacketSink for PausingSink {
+    fn write_packet(&mut self, packet: &Packet) -> R<()> {
+        let (paused, resume_keyframe, paused_ms) = {
+            let mut controller = self
+                .pause
+                .lock()
+                .map_err(|_| "The recording pause lock failed".to_string())?;
+            let status = controller.status();
+            if status.state == PauseState::Paused {
+                (true, false, status.paused_ms())
+            } else {
+                (false, controller.take_resume_keyframe(), status.paused_ms())
+            }
+        };
+        if paused {
+            return Ok(());
+        }
+        self.inner.set_paused_offset_ms(paused_ms);
+        if resume_keyframe {
+            self.inner.request_keyframe();
+        }
+        self.inner.write_packet(packet)
+    }
+
+    fn finish(&mut self) -> R<()> {
+        self.inner.finish()
+    }
+}
+
 struct OwnedContainerSink {
     sink: Option<crate::container_recording::ContainerMediaSink>,
 }
@@ -3244,6 +3330,11 @@ impl PacketSink for OwnedContainerSink {
             .take()
             .ok_or("Recording already finished")?
             .finish()
+    }
+    fn request_keyframe(&mut self) {
+        if let Some(sink) = self.sink.as_mut() {
+            sink.request_keyframe();
+        }
     }
 }
 

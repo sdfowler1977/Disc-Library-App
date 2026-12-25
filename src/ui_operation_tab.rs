@@ -246,6 +246,14 @@ fn format_crash_safe_recover_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_recording_pause_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    for line in crate::recording_pause::format_operation_lines(response) {
+        push_wrapped(&mut lines, line);
+    }
+    lines
+}
+
 fn format_studio_status_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = response
@@ -1453,6 +1461,498 @@ fn format_hdr_dynamic_meta_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_layout_scaling_display_lines(
+    lines: &mut Vec<String>,
+    label_prefix: &str,
+    entry: &OperationValue,
+) {
+    if let Some(summary) = entry["summary"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(lines, format!("{label_prefix}: {summary}"));
+    }
+    let lw = entry["logical_width"].as_u64().unwrap_or(0);
+    let lh = entry["logical_height"].as_u64().unwrap_or(0);
+    let pw = entry["physical_width"].as_u64().unwrap_or(0);
+    let ph = entry["physical_height"].as_u64().unwrap_or(0);
+    let res = entry["resolution"].as_str().unwrap_or("—");
+    let dpi = entry["dpi"].as_f64().unwrap_or(96.0);
+    let pct = entry["display_percent"].as_f64().unwrap_or(100.0);
+    let active_scale = entry["layout_scale"].as_f64().unwrap_or(1.0);
+    let derived_scale = entry["derived_scale"].as_f64().unwrap_or(active_scale);
+    let mut flags = Vec::new();
+    if entry["pinned"].as_bool().unwrap_or(false) {
+        flags.push("pinned");
+    }
+    if entry["clamped"].as_bool().unwrap_or(false) {
+        flags.push("clamped");
+    }
+    if entry["defaulted"].as_bool().unwrap_or(false) {
+        flags.push("defaulted");
+    }
+    let flag_suffix = if flags.is_empty() {
+        String::new()
+    } else {
+        format!("  ·  Flags: {}", flags.join(", "))
+    };
+    let screen_suffix = match (
+        entry.get("screen_width").and_then(OperationValue::as_u64),
+        entry.get("screen_height").and_then(OperationValue::as_u64),
+    ) {
+        (Some(sw), Some(sh)) => format!("  ·  Monitor: {sw}x{sh}"),
+        _ => String::new(),
+    };
+    push_wrapped(
+        lines,
+        format!(
+            "Geometry: {lw}x{lh} logical -> {pw}x{ph} physical ({res}){screen_suffix}  ·  DPI: {dpi:.1} ({pct:.0}%)  ·  Scale: {active_scale:.2} (derived {derived_scale:.2}){flag_suffix}"
+        ),
+    );
+    if let Some(m) = entry.get("metrics").filter(|v| v.is_object()) {
+        push_wrapped(
+            lines,
+            format!(
+                "Metrics (px): margin {}  ·  gutter {}  ·  padding {}  ·  row {}  ·  control {}/{}  ·  min target {}  ·  focus ring {}",
+                m["margin"].as_i64().unwrap_or(0),
+                m["gutter"].as_i64().unwrap_or(0),
+                m["padding"].as_i64().unwrap_or(0),
+                m["row_height"].as_i64().unwrap_or(0),
+                m["control_height"].as_i64().unwrap_or(0),
+                m["control_height_large"].as_i64().unwrap_or(0),
+                m["min_target"].as_i64().unwrap_or(0),
+                m["focus_ring"].as_i64().unwrap_or(0),
+            ),
+        );
+    }
+    if let Some(ts) = entry.get("type_scale").filter(|v| v.is_object()) {
+        push_wrapped(
+            lines,
+            format!(
+                "Typography (px): title {}  ·  section {}  ·  body {}  ·  caption {}  ·  badge {}",
+                ts["page_title"].as_i64().unwrap_or(0),
+                ts["section"].as_i64().unwrap_or(0),
+                ts["body"].as_i64().unwrap_or(0),
+                ts["caption"].as_i64().unwrap_or(0),
+                ts["badge"].as_i64().unwrap_or(0),
+            ),
+        );
+    }
+}
+
+fn format_layout_scaling_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("profile");
+    let focus = &response["focus"];
+
+    match action {
+        "restore_default_scale" => {
+            let summary = response["summary"]
+                .as_str()
+                .or_else(|| response.pointer("/restored/summary").and_then(OperationValue::as_str))
+                .unwrap_or("1200x750 at 100%");
+            push_wrapped(&mut lines, format!("Default scale restored  ·  {summary}"));
+            if let Some(restored) = response.get("restored").filter(|v| v.is_object()) {
+                format_layout_scaling_display_lines(&mut lines, "Restored profile", restored);
+            }
+        }
+        "fit_window_to_screen" => {
+            if let Some(fitted) = response.get("fitted").filter(|v| v.is_object()) {
+                let w = fitted["width"].as_u64().unwrap_or(0);
+                let h = fitted["height"].as_u64().unwrap_or(0);
+                let sw = fitted["screen_width"].as_u64().unwrap_or(0);
+                let sh = fitted["screen_height"].as_u64().unwrap_or(0);
+                let margin = fitted["margin"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Fit window to screen  ·  Fitted: {w}x{h} in {sw}x{sh} (margin {margin} px)"),
+                );
+                let lw = fitted["logical_width"].as_u64().unwrap_or(0);
+                let lh = fitted["logical_height"].as_u64().unwrap_or(0);
+                let pw = fitted["physical_width"].as_u64().unwrap_or(0);
+                let ph = fitted["physical_height"].as_u64().unwrap_or(0);
+                let shrink = fitted["shrink"].as_f64().unwrap_or(1.0);
+                let scale = fitted["layout_scale"].as_f64().unwrap_or(1.0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Window: {lw}x{lh} logical -> {pw}x{ph} physical  ·  Scale: {scale:.2}  ·  Shrink factor: {shrink:.3}"
+                    ),
+                );
+                let state = fitted.pointer("/container/state").and_then(OperationValue::as_str).unwrap_or("fits");
+                if state == "overflow" {
+                    let ox = fitted.pointer("/container/overflow_x").and_then(OperationValue::as_f64).unwrap_or(0.0);
+                    let oy = fitted.pointer("/container/overflow_y").and_then(OperationValue::as_f64).unwrap_or(0.0);
+                    push_wrapped(
+                        &mut lines,
+                        format!("Fit state: Overflow ({ox:.0} px horizontal, {oy:.0} px vertical)"),
+                    );
+                } else {
+                    lines.push("Fit state: Fits within available screen region".to_owned());
+                }
+                if let Some(ring) = fitted.get("focus_ring").filter(|v| v.is_object()) {
+                    let inside = if fitted["focus_ring_inside_screen"].as_bool().unwrap_or(false) {
+                        "yes"
+                    } else {
+                        "no"
+                    };
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Focus ring: ({}, {}) {}x{} px  ·  Inside screen: {inside}",
+                            ring["x"].as_i64().unwrap_or(0),
+                            ring["y"].as_i64().unwrap_or(0),
+                            ring["width"].as_i64().unwrap_or(0),
+                            ring["height"].as_i64().unwrap_or(0),
+                        ),
+                    );
+                }
+            }
+        }
+        "focus_order" => {
+            let count = focus["count"].as_u64().unwrap_or(0);
+            let complete = if focus["traversal_complete"].as_bool().unwrap_or(false) {
+                "complete"
+            } else {
+                "incomplete"
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Keyboard focus order  ·  {count} control(s)  ·  Traversal: {complete}"),
+            );
+            if let Some(order) = focus["order"].as_array().filter(|o| !o.is_empty()) {
+                let labels = order
+                    .iter()
+                    .filter_map(OperationValue::as_str)
+                    .map(|id| id.rsplit('.').next().unwrap_or(id).replace('_', " "))
+                    .collect::<Vec<_>>()
+                    .join("  ->  ");
+                push_wrapped(&mut lines, format!("Controls: {labels}"));
+            }
+            let opened = focus["opened_with"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "none".to_owned());
+            let keys_len = focus["key_outcomes"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!("Opening focus: index {opened}  ·  Key outcomes checked: {keys_len}"),
+            );
+            let stays = if focus["disabled_stays_in_order"].as_bool().unwrap_or(false) { "yes" } else { "no" };
+            let skipped = if focus["disabled_skipped"].as_bool().unwrap_or(false) { "yes" } else { "no" };
+            let refused = if focus["disabled_focus_refused"].as_bool().unwrap_or(false) { "yes" } else { "no" };
+            push_wrapped(
+                &mut lines,
+                format!("Disabled control policy: stays in order ({stays})  ·  skipped ({skipped})  ·  focus refused ({refused})"),
+            );
+            return lines;
+        }
+        _ => {
+            let displays = response["displays"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let automatic = response
+                .pointer("/scale_preference/automatic")
+                .and_then(OperationValue::as_bool)
+                .unwrap_or(true);
+            let requested = response
+                .pointer("/scale_preference/requested")
+                .and_then(OperationValue::as_str)
+                .unwrap_or("auto");
+            let mode_label = if automatic {
+                format!("Automatic ({requested})")
+            } else {
+                format!("Pinned ({requested})")
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Display scale profile  ·  Scale mode: {mode_label}  ·  {} display(s)",
+                    displays.len()
+                ),
+            );
+            for (idx, entry) in displays.iter().enumerate() {
+                format_layout_scaling_display_lines(&mut lines, &format!("Display {}", idx + 1), entry);
+            }
+        }
+    }
+
+    if focus.is_object() {
+        let count = focus["count"].as_u64().unwrap_or(0);
+        let complete = if focus["traversal_complete"].as_bool().unwrap_or(false) {
+            "complete"
+        } else {
+            "incomplete"
+        };
+        let opened = focus["opened_with"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "none".to_owned());
+        push_wrapped(
+            &mut lines,
+            format!("Focus navigation: {count} control(s)  ·  Opens at index {opened}  ·  Traversal: {complete}"),
+        );
+    }
+    lines
+}
+
+fn format_vhs_calibration_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let w = response["width"].as_u64().unwrap_or(0);
+    let h = response["height"].as_u64().unwrap_or(0);
+    let count = response["pictures"].as_u64().unwrap_or(0);
+    let fmt = response["format"].as_str().unwrap_or("tape");
+    lines.push(format!("Calibrated {w}x{h} · {count} pictures · {fmt}"));
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let border = &response["border"];
+    if border["found"].as_bool().unwrap_or(false) {
+        lines.push(format!(
+            "Head switch: {} top, {} bottom lines (confidence {:.2})",
+            border["top_lines"].as_u64().unwrap_or(0),
+            border["bottom_lines"].as_u64().unwrap_or(0),
+            border["confidence"].as_f64().unwrap_or(0.0),
+        ));
+    } else {
+        lines.push("Head switch: none detected".to_owned());
+    }
+    let levels = &response["levels"];
+    lines.push(format!(
+        "Levels: black {:.1} ({:.1} IRE) · white {:.1} ({:.1} IRE) · setup {:.1} IRE",
+        levels["black_code"].as_f64().unwrap_or(0.0),
+        levels["black_ire"].as_f64().unwrap_or(0.0),
+        levels["white_code"].as_f64().unwrap_or(0.0),
+        levels["white_ire"].as_f64().unwrap_or(0.0),
+        levels["setup_ire"].as_f64().unwrap_or(0.0),
+    ));
+    let chroma = &response["chroma"];
+    lines.push(format!(
+        "Chroma: drift {:+.1}/{:+.1} · delay {:+.2} (limit {}) · phase {:+.1} deg",
+        chroma["cb_drift"].as_f64().unwrap_or(0.0),
+        chroma["cr_drift"].as_f64().unwrap_or(0.0),
+        chroma["delay_samples"].as_f64().unwrap_or(0.0),
+        chroma["delay_limit"].as_u64().unwrap_or(0),
+        chroma["phase_error_deg"].as_f64().unwrap_or(0.0),
+    ));
+    let verify = &response["verify"];
+    lines.push(format!(
+        "Verify residuals: drift {:.2} · phase {:.2} deg · black {:.2} code",
+        verify["residual_drift"].as_f64().unwrap_or(0.0),
+        verify["residual_phase_deg"].as_f64().unwrap_or(0.0),
+        verify["residual_black_code"].as_f64().unwrap_or(0.0),
+    ));
+    if let Some(audio_n) = response["audio_track_count"].as_u64().filter(|&n| n > 0) {
+        lines.push(format!("Audio tracks preserved: {audio_n}"));
+    }
+    lines
+}
+
+fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let w = response["width"].as_u64().unwrap_or(0);
+    let h = response["height"].as_u64().unwrap_or(0);
+    let count = response["frames"].as_u64().unwrap_or(0);
+    let order = response["field_order"].as_str().unwrap_or("unknown");
+    let deint = response["deinterlace"].as_str().unwrap_or("adaptive");
+    lines.push(format!(
+        "Restored {w}x{h} · {count} pictures · {order} · deinterlace {deint}"
+    ));
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let before = &response["before"];
+    let after = &response["after"];
+    lines.push(format!(
+        "Combing: {:.3} -> {:.3} · Luma noise: {:.3} -> {:.3}",
+        before["combing"].as_f64().unwrap_or(0.0),
+        after["combing"].as_f64().unwrap_or(0.0),
+        before["luma_noise"].as_f64().unwrap_or(0.0),
+        after["luma_noise"].as_f64().unwrap_or(0.0),
+    ));
+    lines.push(format!(
+        "Jitter: {:.3} -> {:.3} · Tracking: {:.3} -> {:.3}",
+        before["jitter"].as_f64().unwrap_or(0.0),
+        after["jitter"].as_f64().unwrap_or(0.0),
+        before["tracking_error"].as_f64().unwrap_or(0.0),
+        after["tracking_error"].as_f64().unwrap_or(0.0),
+    ));
+    let audio_count = response["audio_track_count"].as_u64().unwrap_or(0);
+    if audio_count == 0
+        && before["hum_level"].as_f64().unwrap_or(0.0) == 0.0
+        && after["hum_level"].as_f64().unwrap_or(0.0) == 0.0
+    {
+        lines.push("Audio: none".to_owned());
+    } else {
+        lines.push(format!(
+            "Audio: hum {:.1} -> {:.1} dB · hiss {:.1} -> {:.1} dB · clicks {} -> {}",
+            before["hum_level"].as_f64().unwrap_or(0.0),
+            after["hum_level"].as_f64().unwrap_or(0.0),
+            before["hiss_level"].as_f64().unwrap_or(0.0),
+            after["hiss_level"].as_f64().unwrap_or(0.0),
+            before["clicks"].as_u64().unwrap_or(0),
+            after["clicks"].as_u64().unwrap_or(0),
+        ));
+    }
+    if audio_count > 0 {
+        lines.push(format!("Audio tracks preserved: {audio_count}"));
+    }
+    lines
+}
+
+fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let count = response["sources"].as_u64().unwrap_or(0);
+    lines.push(format!(
+        "Legacy intake: {count} source{} surveyed",
+        if count == 1 { "" } else { "s" }
+    ));
+    if let Some(files) = response["files"].as_array() {
+        for file in files {
+            let path = file["path"].as_str().unwrap_or("?");
+            if let Some(err) = file["error"].as_str() {
+                push_wrapped(&mut lines, format!("Error ({path}): {err}"));
+                continue;
+            }
+            let survey = &file["survey"];
+            let family = survey["family"].as_str().unwrap_or("?");
+            let video = &survey["video"];
+            let vdesc = if video.is_object() {
+                format!(
+                    "{} {}x{} {}",
+                    video["codec"].as_str().unwrap_or("?"),
+                    video["width"].as_u64().unwrap_or(0),
+                    video["height"].as_u64().unwrap_or(0),
+                    video["fps"].as_str().unwrap_or(""),
+                )
+            } else {
+                "no video".to_owned()
+            };
+            let audio_n = survey["audio"].as_array().map_or(0, Vec::len);
+            let packets = file["demux"]["packets"].as_u64().unwrap_or(0);
+            let tc_suffix = if survey["timecode"].is_object() {
+                let tc = &survey["timecode"];
+                let drop = if tc["drop_frame"].as_bool().unwrap_or(false) {
+                    " drop"
+                } else {
+                    ""
+                };
+                format!(
+                    " · timecode {:02}:{:02}:{:02}:{:02}{drop}",
+                    tc["hours"].as_u64().unwrap_or(0),
+                    tc["minutes"].as_u64().unwrap_or(0),
+                    tc["seconds"].as_u64().unwrap_or(0),
+                    tc["frames"].as_u64().unwrap_or(0),
+                )
+            } else {
+                String::new()
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Source ({family}): {vdesc} · {audio_n} audio tracks · {packets} packets{tc_suffix}"
+                ),
+            );
+        }
+    }
+    lines
+}
+
+fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
+    use crate::restore_presets::{FieldPolicy, Resampler, SourceClass};
+    let mut lines = Vec::new();
+    if let Some(error) = response["error"].as_str() {
+        push_wrapped(&mut lines, format!("Error: {error}"));
+        return lines;
+    }
+    if let Some(presets) = response["presets"].as_array() {
+        let class_summary = SourceClass::ALL
+            .iter()
+            .map(|c| c.label())
+            .collect::<Vec<_>>()
+            .join(", ");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Restoration presets: {} available across {} classes ({class_summary})",
+                presets.len(),
+                SourceClass::ALL.len()
+            ),
+        );
+        for preset in presets {
+            let id = preset["id"].as_str().unwrap_or("?");
+            let label = preset["label"].as_str().unwrap_or(id);
+            let class_label = preset["class"]
+                .as_str()
+                .and_then(SourceClass::parse)
+                .map(SourceClass::label)
+                .unwrap_or("General");
+            push_wrapped(&mut lines, format!("{id} — {label} ({class_label})"));
+        }
+        return lines;
+    }
+    if let Some(preset) = response["preset"].as_object() {
+        let id = preset.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+        let label = preset.get("label").and_then(|v| v.as_str()).unwrap_or(id);
+        let class_label = preset
+            .get("class")
+            .and_then(|v| v.as_str())
+            .and_then(SourceClass::parse)
+            .map(SourceClass::label)
+            .unwrap_or("General");
+        lines.push(format!("Preset {id}: {label} ({class_label})"));
+        if let Some(desc) = preset.get("description").and_then(|v| v.as_str()) {
+            push_wrapped(&mut lines, desc.to_owned());
+        }
+        return lines;
+    }
+    if let Some(id) = response["id"].as_str() {
+        let plan = &response["plan"];
+        lines.push(format!(
+            "Plan {id}: {}x{} -> {}x{}",
+            plan["sw"].as_u64().unwrap_or(0),
+            plan["sh"].as_u64().unwrap_or(0),
+            plan["ow"].as_u64().unwrap_or(0),
+            plan["oh"].as_u64().unwrap_or(0),
+        ));
+        if let Some(recipe) = response["recipe"].as_object() {
+            let mut parts = Vec::new();
+            for key in [
+                "block",
+                "denoise_luma",
+                "denoise_chroma",
+                "denoise_temporal",
+                "deband",
+                "sharpen",
+            ] {
+                if let Some(v) = recipe.get(key) {
+                    if let Some(n) = v.as_u64() {
+                        parts.push(format!("{key}: {n}"));
+                    } else if let Some(f) = v.as_f64() {
+                        parts.push(format!("{key}: {f}"));
+                    }
+                }
+            }
+            if let Some(resampler) = recipe
+                .get("resampler")
+                .and_then(|v| v.as_str())
+                .and_then(Resampler::parse)
+            {
+                parts.push(format!("resampler: {}", resampler.label()));
+            }
+            if let Some(policy) = recipe
+                .get("field_policy")
+                .and_then(|v| v.as_str())
+                .and_then(FieldPolicy::parse)
+            {
+                parts.push(format!("fields: {}", policy.label()));
+            }
+            if !parts.is_empty() {
+                push_wrapped(&mut lines, format!("Recipe: {}", parts.join(" · ")));
+            }
+        }
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -1464,6 +1964,12 @@ fn operation_result_lines(
         }
         if kind == "library_catalog" {
             let lines = format_library_catalog_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "layout_scaling" {
+            let lines = format_layout_scaling_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -1540,6 +2046,36 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "vhs_calibration" {
+            let lines = format_vhs_calibration_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "vhs_restore" {
+            let lines = format_vhs_restore_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "legacy_intake" {
+            let lines = format_legacy_intake_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "restore_presets" {
+            let lines = format_restore_presets_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "recording_pause" {
+            let lines = format_recording_pause_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1586,6 +2122,11 @@ fn operation_result_lines(
                 | "hdr_gainmap"
                 | "hdr_dynamic_meta"
                 | "library_catalog"
+                | "layout_scaling"
+                | "vhs_calibration"
+                | "vhs_restore"
+                | "legacy_intake"
+                | "restore_presets"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -1772,7 +2313,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -1828,7 +2369,36 @@ impl OperationPanel {
                     OperationValue::String(raw.to_owned())
                 }
                 "list" => continue,
-                _ => OperationValue::String(raw.to_owned()),
+                _ => {
+                    if self.kind == "vhs_restore" && key == "head_switch" {
+                        crate::vhs_restore::HeadSwitch::parse(raw)?;
+                        if let Ok(n) = raw.trim().parse::<u64>() {
+                            OperationValue::from(n)
+                        } else {
+                            OperationValue::String(raw.trim().to_owned())
+                        }
+                    } else if self.kind == "vhs_restore" && key == "hum" {
+                        let lower = raw.trim().to_ascii_lowercase();
+                        if matches!(lower.as_str(), "auto" | "off" | "none") {
+                            OperationValue::String(lower)
+                        } else {
+                            let freq: f64 = raw.trim().parse().map_err(|_| {
+                                format!("hum needs auto, off or a frequency, got {raw}")
+                            })?;
+                            if !freq.is_finite()
+                                || !(0.0..=crate::vhs_restore::MAX_HUM_FREQUENCY).contains(&freq)
+                            {
+                                return Err(format!(
+                                    "hum needs auto, off or a frequency in 0..={}, got {raw}",
+                                    crate::vhs_restore::MAX_HUM_FREQUENCY
+                                ));
+                            }
+                            OperationValue::from(freq)
+                        }
+                    } else {
+                        OperationValue::String(raw.to_owned())
+                    }
+                }
             };
             if self.kind == "network_delivery" {
                 let keep = match self.action {
@@ -1996,11 +2566,39 @@ impl OperationPanel {
                 );
             }
         }
+        if self.kind == "legacy_intake" {
+            if let Some(raw) = values
+                .remove("sources")
+                .and_then(|v| v.as_str().map(str::to_owned))
+            {
+                values.insert(
+                    "sources".into(),
+                    OperationValue::Array(
+                        raw.split([';', '\n'])
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| OperationValue::String(s.to_owned()))
+                            .collect(),
+                    ),
+                );
+            }
+        }
         serde_json::to_string(&OperationValue::Object(values)).map_err(|e| e.to_string())
     }
 }
 impl App {
     fn operation_action(&mut self, key: &str) -> R<()> {
+        let res = self.operation_action_inner(key);
+        if let Err(ref e) = res {
+            self.operation.preview = None;
+            self.operation.last_response = None;
+            self.operation.menu_frame = None;
+            self.operation.job_page = 0;
+            self.operation.result = format!("Error: {e}");
+        }
+        res
+    }
+    fn operation_action_inner(&mut self, key: &str) -> R<()> {
         if key == "operations_page" {
             self.page = Page::Operations;
             return Ok(());
@@ -2032,6 +2630,7 @@ impl App {
             crate::planner::media_steps(&OperationValue::Array(steps.clone()))?;
             self.operation.steps = steps;
             self.operation.selected_step = self.operation.steps.len() - 1;
+            self.operation.last_response = None;
             self.operation.result =
                 "Step added. Choose Render queue or Recording stop to apply it.".into();
             return Ok(());
@@ -2065,6 +2664,7 @@ impl App {
             let raw = OperationValue::Array(self.operation.steps.clone()).to_string();
             crate::planner::pipeline_steps(Some(&raw))?;
             crate::engine_cli::settings_command(&["--settings-set".into(), format!("pipeline.steps={raw}")])?;
+            self.operation.last_response = None;
             self.operation.result = "Media steps saved for future renders and watch jobs".into();
             return Ok(());
         }
@@ -2238,7 +2838,57 @@ impl App {
                     configured["hardware"].as_bool().unwrap_or(true),
                 );
             }
+            if value == "vhs_calibration" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [("border", true), ("chroma", true), ("crop_border", false)] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+            }
+            if value == "vhs_restore" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [("chroma_alignment", true), ("clicks", true), ("dc", true)] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+            }
+            if value == "restore_presets" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                if origin != crate::settings_registry::Origin::BuiltInDefault
+                    && configured.get("ask").is_some()
+                {
+                    self.operation.configured_bools.insert("ask".into());
+                }
+                self.operation.bool_defaults.insert(
+                    "ask".into(),
+                    configured["ask"].as_bool().unwrap_or(false),
+                );
+            }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
+            if value == "layout_scaling" { self.operation.fields.insert("action".into(), "profile".into()); }
             self.operation.rows.clear();
             self.operation.job_page = 0;
             self.operation.queue_updates = None;
@@ -2301,6 +2951,7 @@ impl App {
                 return Err("Unknown toggle".into());
             }
             if self.operation.configured_bools.contains(field) {
+                self.operation.last_response = None;
                 self.operation.result = format!("{field} is set in saved operation settings; change that setting to edit it here");
                 return Ok(());
             }
@@ -2557,7 +3208,11 @@ impl App {
                         if let Some(id) = job["id"].as_u64() {
                             self.operation.id = id.to_string();
                         }
-                        serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+                        if self.operation.kind == "layout_scaling" {
+                            format_layout_scaling_lines(&v).join("\n")
+                        } else {
+                            serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+                        }
                     }
                     Err(e) => {
                         self.operation.preview = None;
@@ -2885,7 +3540,18 @@ impl App {
                 105,
                 36,
                 &format!("op:action:{a}"),
-                match *a { "watch_start" => "Start watch", "watch_status" => "Watch status", "watch_stop" => "Stop watch", "play" => "Play DVD", "menu_picture" => "DVD menu", _ => a },
+                match *a {
+                    "watch_start" => "Start watch",
+                    "watch_status" => "Watch status",
+                    "watch_stop" => "Stop watch",
+                    "play" => "Play DVD",
+                    "menu_picture" => "DVD menu",
+                    "pause" => "Pause",
+                    "resume" => "Resume",
+                    "toggle" => "Toggle",
+                    "status" => "Status",
+                    _ => a,
+                },
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }
@@ -3324,6 +3990,7 @@ impl App {
                                     | "drive_health"
                                     | "replay_save"
                                     | "crash_safe_recover"
+                                    | "recording_pause"
                                     | "studio_status"
                                     | "hw_encoder_tuning"
                                     | "workload_scheduler"
@@ -3333,6 +4000,11 @@ impl App {
                                     | "hdr_gainmap"
                                     | "hdr_dynamic_meta"
                                     | "library_catalog"
+                                    | "layout_scaling"
+                                    | "vhs_calibration"
+                                    | "vhs_restore"
+                                    | "legacy_intake"
+                                    | "restore_presets"
                             )
                         {
                             CYAN
@@ -5287,5 +5959,520 @@ mod operation_tests {
         .expect("hdr_dynamic_meta error formats readable lines");
         assert!(dm_err_lines[0].starts_with("Error:"), "{dm_err_lines:?}");
         assert!(dm_err_lines.iter().all(|l| !l.contains("MaxCLL")), "{dm_err_lines:?}");
+    }
+
+    #[test]
+    fn layout_scaling_operations_tab_formats_human_readable_lines_without_raw_json() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("layout-scaling-op-format");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:layout_scaling").unwrap();
+        assert_eq!(
+            app.operation.field("action"),
+            "profile",
+            "selecting layout_scaling must default action choice to profile"
+        );
+
+        // Operations declaration exposes screen_width and screen_height.
+        let declared_fields = widget_list("layout_scaling", "fields");
+        assert!(declared_fields.contains(&"screen_width:uint"), "{declared_fields:?}");
+        assert!(declared_fields.contains(&"screen_height:uint"), "{declared_fields:?}");
+
+        // 1. Profile action with pinned scale renders human-readable labels and zero raw JSON.
+        app.action("op:choice:action:profile").unwrap();
+        app.action("op:field:display_dpi").unwrap();
+        app.input("144");
+        app.action("op:field:scale_preference").unwrap();
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        assert!(
+            !app.operation.result.contains('{'),
+            "Operations tab result must never contain raw JSON: {}",
+            app.operation.result
+        );
+        assert!(
+            app.operation.result.contains("Display scale"),
+            "{}",
+            app.operation.result
+        );
+        let (lines, _) = operation_result_lines(
+            "layout_scaling",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("layout_scaling formats human-readable lines");
+        assert!(lines.iter().any(|l| l.starts_with("Display scale profile")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Metrics (px):")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Typography (px):")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains('{') && !l.contains('}')), "{lines:?}");
+
+        // 2. Fit-window action with screen_width/screen_height renders clean fit summary.
+        app.action("op:choice:action:fit_window_to_screen").unwrap();
+        app.action("op:field:screen_width").unwrap();
+        app.input("1920");
+        app.action("op:field:screen_height").unwrap();
+        app.input("1080");
+        execute(&mut app, &mut canvas);
+        assert!(!app.operation.result.contains('{'), "{}", app.operation.result);
+        let (fit_lines, _) = operation_result_lines(
+            "layout_scaling",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("fit_window_to_screen formats human-readable lines");
+        assert!(fit_lines.iter().any(|l| l.contains("Fit window to screen")), "{fit_lines:?}");
+        assert!(fit_lines.iter().any(|l| l.contains("Fitted:")), "{fit_lines:?}");
+        assert!(fit_lines.iter().any(|l| l.contains("1920x1080")), "{fit_lines:?}");
+        assert!(fit_lines.iter().all(|l| !l.contains('{')), "{fit_lines:?}");
+
+        // 3. Focus-order action renders clean focus navigation lines.
+        app.action("op:choice:action:focus_order").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(!app.operation.result.contains('{'), "{}", app.operation.result);
+        let (focus_lines, _) = operation_result_lines(
+            "layout_scaling",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("focus_order formats human-readable lines");
+        assert!(focus_lines.iter().any(|l| l.contains("Keyboard focus order")), "{focus_lines:?}");
+        assert!(focus_lines.iter().any(|l| l.contains("Controls:")), "{focus_lines:?}");
+        assert!(focus_lines.iter().all(|l| !l.contains('{')), "{focus_lines:?}");
+
+        // 4. Restore-default-scale action renders clean lines.
+        app.action("op:choice:action:restore_default_scale").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(!app.operation.result.contains('{'), "{}", app.operation.result);
+        let (restore_lines, _) = operation_result_lines(
+            "layout_scaling",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("restore_default_scale formats human-readable lines");
+        assert!(restore_lines.iter().any(|l| l.contains("Default scale restored")), "{restore_lines:?}");
+        assert!(restore_lines.iter().all(|l| !l.contains('{')), "{restore_lines:?}");
+
+        // 5. Out-of-range DPI fails cleanly in Operations GUI, clears stale last_response, and shows an Error line.
+        app.action("op:choice:action:profile").unwrap();
+        app.operation.fields.insert("display_dpi".into(), "600".into());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.result.starts_with("Error:"), "{}", app.operation.result);
+        assert!(!app.operation.result.contains('{'), "{}", app.operation.result);
+        let (err_lines, _) = operation_result_lines(
+            "layout_scaling",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("error renders cleanly");
+        assert!(err_lines.iter().any(|l| l.starts_with("Error:")), "{err_lines:?}");
+
+        // 6. Invalid field syntax (failing payload() before execution) also clears stale last_response and shows Error.
+        app.operation.fields.insert("display_dpi".into(), "144".into());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some());
+        app.operation.fields.insert("display_dpi".into(), "not-a-number".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_none(),
+            "stale last_response must be cleared on invalid input"
+        );
+        assert!(app.operation.result.starts_with("Error:"), "{}", app.operation.result);
+        let (syntax_err_lines, _) = operation_result_lines(
+            "layout_scaling",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("payload parse error renders cleanly");
+        assert!(
+            syntax_err_lines.iter().any(|l| l.starts_with("Error:")),
+            "{syntax_err_lines:?}"
+        );
+        assert!(
+            syntax_err_lines.iter().all(|l| !l.starts_with("Display scale profile")),
+            "stale profile must not be rendered on invalid input: {syntax_err_lines:?}"
+        );
+    }
+
+    #[test]
+    fn vhs_calibration_restore_intake_and_presets_format_human_readable_in_operations_tab() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("vhs-ops-panel");
+        let tape_path = data.path.join("sample.disctape");
+        let cal_out = data.path.join("calibrated.raw");
+        let res_out = data.path.join("restored.disctape");
+        let mut tape = crate::vhs_restore::Container::new(
+            64,
+            64,
+            crate::vhs_restore::FieldOrder::TopFieldFirst,
+        );
+        tape.frames.clear();
+        for f in 0..2 {
+            let mut clip = crate::vhs_restore::Clip::new(
+                64,
+                64,
+                crate::vhs_restore::FieldOrder::TopFieldFirst,
+            );
+            for y in 0..64 {
+                for x in 0..64 {
+                    clip.luma[y * 64 + x] = if (x / 16 + f) % 2 == 0 { 190 } else { 40 };
+                }
+            }
+            tape.frames.push(clip);
+        }
+        crate::vhs_restore::write_container(&tape_path, &tape).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+
+        // 1. vhs_calibration with delay_limit > 64
+        app.action("op:kind:vhs_calibration").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(tape_path.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(cal_out.to_str().unwrap());
+        app.action("op:field:delay_limit").unwrap();
+        app.input("80");
+        execute(&mut app, &mut canvas);
+        let report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(report["chroma"]["delay_limit"], 80);
+        let (lines, _) = operation_result_lines(
+            "vhs_calibration",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("vhs_calibration formats human-readable lines");
+        assert!(lines[0].starts_with("Calibrated 64x64"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.contains('{') && !l.contains('}')),
+            "{lines:?}"
+        );
+
+        // 2. vhs_restore (source stays populated across operation switches; replace output)
+        // Also exercise the operations.dzv3 field_order choice `top_field_first`.
+        app.action("op:kind:vhs_restore").unwrap();
+        app.action("op:choice:field_order:top_field_first").unwrap();
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(res_out.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let res_report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(res_report["field_order"], "top field first");
+        let (lines, _) = operation_result_lines(
+            "vhs_restore",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("vhs_restore formats human-readable lines");
+        assert!(lines[0].starts_with("Restored 64x64"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.contains('{') && !l.contains('}')),
+            "{lines:?}"
+        );
+
+        // Numeric head_switch and numeric hum on Operations tab vhs_restore.
+        let res_num_out = data.path.join("restored_numeric.disctape");
+        app.action("op:kind:vhs_restore").unwrap();
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(res_num_out.to_str().unwrap());
+        app.action("op:field:head_switch").unwrap();
+        app.input("6");
+        app.action("op:field:hum").unwrap();
+        app.input("60");
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some() && res_num_out.exists(),
+            "Operations tab vhs_restore must accept numeric head_switch and hum: {}",
+            app.operation.result
+        );
+        // Out-of-bounds head_switch (9999999) in Operations tab must fail and clear last_response.
+        app.operation.fields.remove("head_switch");
+        app.action("op:field:head_switch").unwrap();
+        app.input("9999999");
+        app.action("op:execute").unwrap();
+        assert!(
+            app.operation.last_response.is_none()
+                && app.operation.result.starts_with("Error:"),
+            "Out-of-bounds head_switch must fail in Operations tab: {}",
+            app.operation.result
+        );
+        app.operation.fields.remove("head_switch");
+        app.operation.fields.remove("hum");
+
+        // 3. legacy_intake (reuses populated source)
+        app.action("op:kind:legacy_intake").unwrap();
+        execute(&mut app, &mut canvas);
+        let (lines, _) = operation_result_lines(
+            "legacy_intake",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("legacy_intake formats human-readable lines");
+        assert!(lines[0].starts_with("Legacy intake:"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.contains('{') && !l.contains('}')),
+            "{lines:?}"
+        );
+
+        // 4. restore_presets
+        app.action("op:kind:restore_presets").unwrap();
+        app.action("op:choice:preset:dvd-480-to-1080").unwrap();
+        app.action("op:field:width").unwrap();
+        app.input("720");
+        app.action("op:field:height").unwrap();
+        app.input("480");
+        execute(&mut app, &mut canvas);
+        let (lines, _) = operation_result_lines(
+            "restore_presets",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("restore_presets formats human-readable lines");
+        assert!(lines[0].starts_with("Plan dvd-480-to-1080"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.contains('{') && !l.contains('}')),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn pinned_scale_on_qhd_screen_preserves_full_header_ready_badge_and_multiline_results() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("layout-scaling-pinned-qhd-ui");
+        let mut app = App::new(start(true));
+        app.studio_settings
+            .set_user(
+                "layout.scale_preference",
+                crate::settings_registry::SettingValue::Text("2".into()),
+            )
+            .unwrap();
+        app.studio_settings
+            .set_user(
+                "layout.display_dpi",
+                crate::settings_registry::SettingValue::Float(144.0),
+            )
+            .unwrap();
+
+        let target = app.layout_target();
+        let (fitted_w, fitted_h) = target.fitted_window_size(2560, 1440);
+        assert_eq!((fitted_w, fitted_h), (2150, 1344));
+        let eff_scale = target.effective_scale_for_client(fitted_w, fitted_h);
+        let logical_w = (fitted_w as f32 / eff_scale + 1e-4) as i32;
+        let logical_h = (fitted_h as f32 / eff_scale + 1e-4) as i32;
+        assert!(
+            logical_w >= 1200 && logical_h >= 750,
+            "pinned 2.0 on 2560x1440 must preserve full >=1200x750 design layout, got {logical_w}x{logical_h} at scale {eff_scale}"
+        );
+
+        let mut canvas = Canvas::new_scaled(fitted_w as i32, fitted_h as i32, eff_scale);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:layout_scaling").unwrap();
+        app.draw(&mut canvas);
+
+        // Header buttons have full non-truncating widths and zero hit-target overlaps.
+        for (action, min_logical_w) in [
+            ("disc_log", 70),
+            ("connections", 92),
+            ("destination", 96),
+            ("capmode:basic", 110),
+            ("capmode:professional", 140),
+        ] {
+            let hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == action)
+                .unwrap_or_else(|| panic!("missing header control {action}"));
+            assert!(
+                hit.w >= min_logical_w,
+                "header control {action} too narrow ({} < {min_logical_w})",
+                hit.w
+            );
+        }
+        let mode_basic = app
+            .hits
+            .iter()
+            .find(|h| h.action == "capmode:basic")
+            .unwrap();
+        assert!(
+            mode_basic.x > 646,
+            "mode switcher left edge ({}) must leave room (>646) for the READY status indicator",
+            mode_basic.x
+        );
+        for (i, a) in app.hits.iter().enumerate() {
+            for b in app.hits.iter().skip(i + 1) {
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "controls {:?} and {:?} overlap at pinned 2.0 on 2560x1440",
+                    a.action,
+                    b.action
+                );
+            }
+        }
+
+        // Running Display scale profile on Operations renders multiple lines without 1-line clipping.
+        execute(&mut app, &mut canvas);
+        let (lines, _) = operation_result_lines(
+            "layout_scaling",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("formatted lines");
+        assert!(lines.len() >= 4, "{lines:?}");
+    }
+
+    #[test]
+    fn op_execute_validation_error_clears_stale_last_response_and_displays_error() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("op-execute-clears-stale-response");
+        let tape_path = data.path.join("sample.disctape");
+        let mp4_out = data.path.join("restored.mp4");
+        let mut tape = crate::vhs_restore::Container::new(
+            64,
+            64,
+            crate::vhs_restore::FieldOrder::TopFieldFirst,
+        );
+        tape.frames.clear();
+        for f in 0..2 {
+            let mut clip = crate::vhs_restore::Clip::new(
+                64,
+                64,
+                crate::vhs_restore::FieldOrder::TopFieldFirst,
+            );
+            for y in 0..64 {
+                for x in 0..64 {
+                    clip.luma[y * 64 + x] = if (x / 16 + f) % 2 == 0 { 190 } else { 40 };
+                }
+            }
+            tape.frames.push(clip);
+        }
+        crate::vhs_restore::write_container(&tape_path, &tape).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:vhs_restore").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(tape_path.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(mp4_out.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+
+        assert!(
+            app.operation.last_response.is_some(),
+            "valid Tape restoration must populate last_response"
+        );
+        assert!(
+            app.operation.preview.is_some(),
+            "MP4 Tape restoration must populate preview"
+        );
+        let (ok_lines, _) = operation_result_lines(
+            "vhs_restore",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("prior success formats Restored lines");
+        assert!(ok_lines[0].starts_with("Restored 64x64"), "{ok_lines:?}");
+        app.draw(&mut canvas);
+        let success_pixels = canvas.data().to_vec();
+
+        // Enter invalid `luma = abc` and click Run (`op:execute`).
+        app.action("op:field:luma").unwrap();
+        app.input("abc");
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+
+        assert!(
+            app.operation.last_response.is_none(),
+            "op:execute payload error must clear stale last_response"
+        );
+        assert!(
+            app.operation.preview.is_none(),
+            "op:execute payload error must clear stale preview"
+        );
+        assert_eq!(app.operation.result, "Error: luma must be a number");
+        let (err_lines, _) = operation_result_lines(
+            "vhs_restore",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("validation error formats Error line");
+        assert_eq!(err_lines, vec!["Error: luma must be a number".to_owned()]);
+        assert_ne!(
+            canvas.data(),
+            success_pixels.as_slice(),
+            "rendered canvas must update from stale success output to the validation error"
+        );
+
+        // Default action on memory_budget (`status`) must also reject `abc` in visible
+        // numeric fields and clear `last_response = None`.
+        app.action("op:kind:memory_budget").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "memory_budget status populates last_response"
+        );
+        app.action("op:field:ceiling_bytes").unwrap();
+        app.input("abc");
+        app.action("op:execute").unwrap();
+        assert!(
+            app.operation.last_response.is_none(),
+            "default action with invalid numeric input must clear last_response"
+        );
+        assert_eq!(
+            app.operation.result,
+            "Error: ceiling_bytes must be a non-negative integer"
+        );
+
+        // Non-default sub-action on memory_budget (`configure` / `reserve`) clears `last_response`.
+        app.operation.fields.remove("ceiling_bytes");
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some());
+        app.action("op:action:reserve").unwrap();
+        app.action("op:field:reserve_bytes").unwrap();
+        app.input("abc");
+        app.action("op:execute").unwrap();
+        assert!(
+            app.operation.last_response.is_none(),
+            "non-default sub-action with invalid numeric input must clear last_response"
+        );
+        assert_eq!(
+            app.operation.result,
+            "Error: reserve_bytes must be a non-negative integer"
+        );
+
+        // Non-default action buttons `op:step` and `op:row` must also clear `last_response` on `abc`.
+        app.action("op:kind:time_remap").unwrap();
+        app.operation.last_response = Some(serde_json::json!({"ok": true}));
+        app.action("op:field:refinements").unwrap();
+        app.input("abc");
+        assert!(app.action("op:step").is_err());
+        assert!(
+            app.operation.last_response.is_none(),
+            "op:step invalid numeric input must clear last_response"
+        );
+        assert_eq!(
+            app.operation.result,
+            "Error: refinements must be a non-negative integer"
+        );
+
+        app.operation.fields.remove("refinements");
+        app.operation.last_response = Some(serde_json::json!({"ok": true}));
+        app.action("op:list:speed_points").unwrap();
+        app.action("op:cell:at_seconds").unwrap();
+        app.input("abc");
+        assert!(app.action("op:row").is_err());
+        assert!(
+            app.operation.last_response.is_none(),
+            "op:row invalid numeric input must clear last_response"
+        );
+        assert_eq!(app.operation.result, "Error: Invalid at_seconds");
     }
 }

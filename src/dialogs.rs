@@ -1293,6 +1293,7 @@ impl App {
             return;
         }
         if self.page == Page::Operations {self.operation.input(s);return}
+        if self.page == Page::Restore {self.restore_input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Settings {
             if let Some((active_key, draft)) = self.settings_editing.as_mut() {
@@ -1573,6 +1574,7 @@ impl App {
             self.settings_editing = None;
         }
         if key == "operations_page" || key.starts_with("op:") {return self.operation_action(key)}
+        if key == "restore_page" || key.starts_with("restore:") {return self.restore_action(key)}
         if let Some(res) = self.handle_advanced_action(key) {
             return res;
         }
@@ -2210,6 +2212,39 @@ impl App {
             }
             "cap_mode:studio" => {
                 self.cap_mode = crate::capture::CaptureMode::Studio;
+            }
+            "capture_pause_toggle" => {
+                if let Some(cap) = &self.capture {
+                    let controller = cap.pause_controller();
+                    let pause_enabled = crate::engine_cli::runtime_settings()
+                        .ok()
+                        .and_then(|settings| settings.get_bool("recording.pause_enabled").ok())
+                        .unwrap_or(true);
+                    match crate::recording_pause::perform_action(
+                        &controller,
+                        crate::recording_pause::PauseAction::Toggle,
+                        pause_enabled,
+                    ) {
+                        Ok(status) => {
+                            if status.state == crate::recording_pause::PauseState::Paused {
+                                self.status = format!(
+                                    "Recording paused at {} ({} frames captured).",
+                                    crate::recording_pause::format_clock(status.recorded_duration),
+                                    cap.frames()
+                                );
+                            } else {
+                                self.status = format!(
+                                    "Recording resumed after {} paused ({} recorded).",
+                                    crate::recording_pause::format_clock(status.paused_duration),
+                                    crate::recording_pause::format_clock(status.recorded_duration)
+                                );
+                            }
+                        }
+                        Err(e) => self.status = format!("Pause error: {e}"),
+                    }
+                } else {
+                    self.status = "No recording is active".into();
+                }
             }
             "capture_toggle" => {
                 if self.capture.is_some() {
