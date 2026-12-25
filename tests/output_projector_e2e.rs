@@ -1564,6 +1564,7 @@ fn open_refuses_a_field_the_mode_cannot_use() {
 
 #[cfg(target_os = "linux")]
 struct XvfbGuard {
+    num: u32,
     display: String,
     xvfb: Child,
     wm: Option<Child>,
@@ -1621,7 +1622,7 @@ impl XvfbGuard {
             } else {
                 None
             };
-            return Some(Self { display, xvfb, wm });
+            return Some(Self { num, display, xvfb, wm });
         }
         None
     }
@@ -1636,6 +1637,8 @@ impl Drop for XvfbGuard {
         }
         let _ = self.xvfb.kill();
         let _ = self.xvfb.wait();
+        let _ = fs::remove_file(format!("/tmp/.X{}-lock", self.num));
+        let _ = fs::remove_file(format!("/tmp/.X11-unix/X{}", self.num));
     }
 }
 

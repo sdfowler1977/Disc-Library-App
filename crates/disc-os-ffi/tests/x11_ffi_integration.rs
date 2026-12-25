@@ -8,6 +8,7 @@ fn safe_xgetwindowproperty_and_blank_cursor_work_against_live_xvfb() {
 
     let base = 7450u32 + (std::process::id() % 200);
     let mut xvfb = None;
+    let mut disp_num = 0u32;
     let mut disp_str = String::new();
     for off in 0..20u32 {
         let num = base + off;
@@ -35,6 +36,7 @@ fn safe_xgetwindowproperty_and_blank_cursor_work_against_live_xvfb() {
                 std::thread::sleep(std::time::Duration::from_millis(30));
             }
             if ok {
+                disp_num = num;
                 disp_str = d;
                 xvfb = Some(child);
                 break;
@@ -87,4 +89,6 @@ fn safe_xgetwindowproperty_and_blank_cursor_work_against_live_xvfb() {
     x11::safe_XCloseDisplay(display);
     let _ = child.kill();
     let _ = child.wait();
+    let _ = std::fs::remove_file(format!("/tmp/.X{disp_num}-lock"));
+    let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{disp_num}"));
 }
