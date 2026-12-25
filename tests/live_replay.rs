@@ -91,7 +91,7 @@ fn served_capture_saves_playable_replay() {
         .read_line(&mut line)
         .unwrap();
     assert!(line.contains("/mcp"));
-    let key = fs::read_to_string(root.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(root.join("harness.key")).unwrap();
     let call = |name: &str, arguments: Value| {
         let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":name,"arguments":arguments}})

@@ -1,8 +1,8 @@
-//! Tile-batching compute scheduler for Hexagon NPU, GPU and CPU execution.
+//! Tile-batching compute scheduler for NPU, GPU and CPU execution.
 //!
 //! The scheduler splits work tensors into owned tiles, carries INT8 and
-//! FP16 quantization descriptors, routes each job across the Hexagon NPU,
-//! DirectML, Vulkan and CPU engines, sizes batches against the R16 memory
+//! FP16 quantization descriptors, routes each job across the NPU,
+//! GPU, Vulkan and CPU engines, sizes batches against the R16 memory
 //! budgets, and falls back to deterministic CPU execution when an engine is
 //! absent, unsupported or failed.
 //!
@@ -848,14 +848,14 @@ fn convert_sample_owned(
 // ---------------------------------------------------------------------------
 
 /// One of the execution engines the scheduler routes across. The variant
-/// order is the default dispatch preference: the Hexagon NPU first, the CPU
+/// order is the default dispatch preference: the NPU first, the CPU
 /// baseline last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Engine {
-    /// The Hexagon neural processor: quantized graph execution.
-    HexagonNpu,
-    /// The DirectML graphics-compute path.
-    DirectMl,
+    /// The neural processor: quantized graph execution.
+    Npu,
+    /// The graphics-compute path.
+    Gpu,
     /// The Vulkan compute path.
     Vulkan,
     /// The general-purpose CPU baseline.
@@ -866,8 +866,8 @@ impl Engine {
     /// The user-facing engine label.
     pub fn label(self) -> &'static str {
         match self {
-            Engine::HexagonNpu => "Hexagon NPU",
-            Engine::DirectMl => "DirectML",
+            Engine::Npu => "NPU",
+            Engine::Gpu => "GPU",
             Engine::Vulkan => "Vulkan",
             Engine::Cpu => "CPU",
         }
@@ -969,7 +969,7 @@ pub fn os_accelerators() -> Vec<OsAccelerator> {
 /// to claim a path the system does not offer.
 pub fn engine_for(accelerator: &OsAccelerator) -> Option<Engine> {
     match accelerator.device.kind {
-        OsKind::Npu => Some(Engine::HexagonNpu),
+        OsKind::Npu => Some(Engine::Npu),
         OsKind::Gpu if accelerator.compute => Some(graphics_engine()),
         OsKind::Gpu => None,
     }
@@ -979,7 +979,7 @@ pub fn engine_for(accelerator: &OsAccelerator) -> Option<Engine> {
 fn graphics_engine() -> Engine {
     #[cfg(windows)]
     {
-        Engine::DirectMl
+        Engine::Gpu
     }
     #[cfg(not(windows))]
     {
@@ -991,7 +991,7 @@ fn graphics_engine() -> Engine {
 fn formats_for(engine: Engine) -> u8 {
     match engine {
         // The neural path executes quantized graphs.
-        Engine::HexagonNpu => FORMAT_INT8,
+        Engine::Npu => FORMAT_INT8,
         // The graphics-compute paths carry half-precision and quantized
         // tensors.
         _ => FORMAT_ALL,
@@ -1222,7 +1222,7 @@ pub fn largest_batch(per_sample_bytes: u64, budget_bytes: u64, max_batch: u32) -
 /// The dispatch router: device profiles plus the R16 budget policy.
 ///
 /// Routing is a pure function of those inputs and the request. Engines are
-/// considered in their fixed order - Hexagon NPU, DirectML, Vulkan, CPU -
+/// considered in their fixed order - NPU, GPU, Vulkan, CPU -
 /// and an engine is eligible when it is present, enabled, carries both the
 /// job's input and output formats, and its budget holds at least one
 /// sample. The same inputs always produce the same decision.
@@ -1322,8 +1322,8 @@ impl ComputeRouter {
         let mut skipped: Vec<Skipped> = Vec::new();
         let mut candidates: Vec<(Engine, u32, u64)> = Vec::new();
         for engine in [
-            Engine::HexagonNpu,
-            Engine::DirectMl,
+            Engine::Npu,
+            Engine::Gpu,
             Engine::Vulkan,
             Engine::Cpu,
         ] {
@@ -1891,7 +1891,7 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
     let mut profiles = Vec::new();
     if report.npu.is_ok() {
         profiles.push(DeviceProfile::accelerator(
-            Engine::HexagonNpu,
+            Engine::Npu,
             FORMAT_INT8,
             accelerators
                 .iter()
@@ -1918,7 +1918,7 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
         QuantizationDescriptor::float16(),
     );
     let preferred = match requested {
-        "npu" => Some(Engine::HexagonNpu),
+        "npu" => Some(Engine::Npu),
         "gpu" => Some(gpu_engine),
         "cpu" => Some(Engine::Cpu),
         _ => None,
@@ -1938,7 +1938,7 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
         .plan(&request)
         .map_err(|error| error.to_string())?;
     let mut placements = Vec::new();
-    for engine in [Engine::HexagonNpu, gpu_engine, Engine::Cpu] {
+    for engine in [Engine::Npu, gpu_engine, Engine::Cpu] {
         let placed = ComputeRequest {
             id: 0,
             input: request.input.clone(),
@@ -2087,8 +2087,8 @@ mod tests {
     /// One accelerator per non-CPU engine, all formats, generous memory.
     fn all_devices() -> Vec<DeviceProfile> {
         vec![
-            DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_ALL, 8u64 << 30, false),
-            DeviceProfile::accelerator(Engine::DirectMl, FORMAT_ALL, 8u64 << 30, false),
+            DeviceProfile::accelerator(Engine::Npu, FORMAT_ALL, 8u64 << 30, false),
+            DeviceProfile::accelerator(Engine::Gpu, FORMAT_ALL, 8u64 << 30, false),
             DeviceProfile::accelerator(Engine::Vulkan, FORMAT_ALL, 4u64 << 30, false),
         ]
     }
@@ -2134,7 +2134,7 @@ mod tests {
     #[test]
     fn the_report_maps_onto_the_product_engines() {
         let npu = os_accelerator(OsKind::Npu, OsPreference::HighPerformance, false, 8u64 << 30);
-        assert_eq!(engine_for(&npu), Some(Engine::HexagonNpu));
+        assert_eq!(engine_for(&npu), Some(Engine::Npu));
         let gpu = os_accelerator(OsKind::Gpu, OsPreference::HighPerformance, true, 8u64 << 30);
         assert_eq!(engine_for(&gpu), Some(graphics_engine()));
         // A graphics device the system does not expose for compute work
@@ -2149,7 +2149,7 @@ mod tests {
         let gpu = os_accelerator(OsKind::Gpu, OsPreference::Unspecified, true, 8u64 << 30);
         let profiles = device_profiles(&[npu, gpu]);
         assert_eq!(profiles.len(), 2);
-        assert_eq!(profiles[0].engine, Engine::HexagonNpu);
+        assert_eq!(profiles[0].engine, Engine::Npu);
         assert_eq!(profiles[0].format_mask, FORMAT_INT8);
         assert_eq!(profiles[1].engine, graphics_engine());
         assert_eq!(profiles[1].format_mask, FORMAT_ALL);
@@ -2187,7 +2187,7 @@ mod tests {
         let quantized = router
             .route(&request(int8_spec(8, 6, 0.5), int8_spec(8, 6, 0.25)))
             .unwrap();
-        assert_eq!(quantized.engine, Engine::HexagonNpu);
+        assert_eq!(quantized.engine, Engine::Npu);
     }
 
     #[test]
@@ -2198,7 +2198,7 @@ mod tests {
             .unwrap();
         assert_eq!(decision.engine, Engine::Cpu);
         assert!(decision.skipped.iter().any(|skipped| {
-            skipped.engine == Engine::HexagonNpu && skipped.reason == SkipReason::NotPresent
+            skipped.engine == Engine::Npu && skipped.reason == SkipReason::NotPresent
         }));
     }
 
@@ -2237,13 +2237,13 @@ mod tests {
 
     #[test]
     fn engines_carry_labels_and_a_fixed_preference_order() {
-        assert_eq!(Engine::HexagonNpu.label(), "Hexagon NPU");
-        assert_eq!(Engine::DirectMl.label(), "DirectML");
+        assert_eq!(Engine::Npu.label(), "NPU");
+        assert_eq!(Engine::Gpu.label(), "GPU");
         assert_eq!(Engine::Vulkan.label(), "Vulkan");
         assert_eq!(Engine::Cpu.label(), "CPU");
         // The variant order is the default dispatch preference.
-        assert!(Engine::HexagonNpu < Engine::DirectMl);
-        assert!(Engine::DirectMl < Engine::Vulkan);
+        assert!(Engine::Npu < Engine::Gpu);
+        assert!(Engine::Gpu < Engine::Vulkan);
         assert!(Engine::Vulkan < Engine::Cpu);
     }
 
@@ -2760,7 +2760,7 @@ mod tests {
         let decision = router
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::HexagonNpu);
+        assert_eq!(decision.engine, Engine::Npu);
         assert_eq!(decision.batch, 8);
         assert_eq!(decision.per_sample_bytes, 144);
         // The accelerator ceiling is half of the measured 8GB.
@@ -2778,11 +2778,11 @@ mod tests {
         let decision = router
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::DirectMl);
+        assert_eq!(decision.engine, Engine::Gpu);
         assert_eq!(
             decision.skipped,
             vec![Skipped {
-                engine: Engine::HexagonNpu,
+                engine: Engine::Npu,
                 reason: SkipReason::NotPresent
             }]
         );
@@ -2793,11 +2793,11 @@ mod tests {
         let decision = router
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::DirectMl);
+        assert_eq!(decision.engine, Engine::Gpu);
         assert_eq!(
             decision.skipped,
             vec![Skipped {
-                engine: Engine::HexagonNpu,
+                engine: Engine::Npu,
                 reason: SkipReason::Disabled
             }]
         );
@@ -2815,11 +2815,11 @@ mod tests {
             decision.skipped,
             vec![
                 Skipped {
-                    engine: Engine::HexagonNpu,
+                    engine: Engine::Npu,
                     reason: SkipReason::NotPresent
                 },
                 Skipped {
-                    engine: Engine::DirectMl,
+                    engine: Engine::Gpu,
                     reason: SkipReason::NotPresent
                 },
                 Skipped {
@@ -2839,11 +2839,11 @@ mod tests {
         let decision = router
             .route(&request(fp16_spec(8, 6), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::DirectMl);
+        assert_eq!(decision.engine, Engine::Gpu);
         assert_eq!(
             decision.skipped,
             vec![Skipped {
-                engine: Engine::HexagonNpu,
+                engine: Engine::Npu,
                 reason: SkipReason::FormatUnsupported
             }]
         );
@@ -2852,7 +2852,7 @@ mod tests {
         let decision = router
             .route(&request(fp16_spec(8, 6), int8_spec(8, 6, 0.5)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::DirectMl);
+        assert_eq!(decision.engine, Engine::Gpu);
         assert_eq!(decision.skipped.len(), 1);
         assert_eq!(decision.skipped[0].reason, SkipReason::FormatUnsupported);
     }
@@ -2866,7 +2866,7 @@ mod tests {
         let decision = router
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::HexagonNpu);
+        assert_eq!(decision.engine, Engine::Npu);
         assert_eq!(decision.budget_bytes, 1000);
         // floor(1000 / 144) = 6 samples fit.
         assert_eq!(decision.batch, 6);
@@ -2880,11 +2880,11 @@ mod tests {
         let decision = router
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::DirectMl);
+        assert_eq!(decision.engine, Engine::Gpu);
         assert_eq!(
             decision.skipped,
             vec![Skipped {
-                engine: Engine::HexagonNpu,
+                engine: Engine::Npu,
                 reason: SkipReason::OverBudget
             }]
         );
@@ -2893,8 +2893,8 @@ mod tests {
     #[test]
     fn routing_reports_when_no_engine_can_carry_the_job() {
         let devices = vec![
-            DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_ALL, 100, false),
-            DeviceProfile::accelerator(Engine::DirectMl, FORMAT_ALL, 100, false),
+            DeviceProfile::accelerator(Engine::Npu, FORMAT_ALL, 100, false),
+            DeviceProfile::accelerator(Engine::Gpu, FORMAT_ALL, 100, false),
             DeviceProfile::accelerator(Engine::Vulkan, FORMAT_ALL, 100, false),
             {
                 let mut cpu = DeviceProfile::cpu();
@@ -2921,12 +2921,12 @@ mod tests {
             ResourceMode::Standard,
             MemoryCapacity::new(32u64 << 30, 16u64 << 30, 8u64 << 30, 4u64 << 30, true),
         );
-        let npu = DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_ALL, 0, true);
+        let npu = DeviceProfile::accelerator(Engine::Npu, FORMAT_ALL, 0, true);
         let router = ComputeRouter::new(vec![npu], policy);
         let decision = router
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::HexagonNpu);
+        assert_eq!(decision.engine, Engine::Npu);
         // The coherent pool budgets as the single system ceiling, 16GB.
         assert_eq!(decision.budget_bytes, 16u64 << 30);
     }
@@ -2938,12 +2938,12 @@ mod tests {
             MemoryCapacity::new(32u64 << 30, 16u64 << 30, 8u64 << 30, 4u64 << 30, false),
         );
         let expected = policy.accelerator_ceiling();
-        let npu = DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_ALL, 0, false);
+        let npu = DeviceProfile::accelerator(Engine::Npu, FORMAT_ALL, 0, false);
         let router = ComputeRouter::new(vec![npu], policy);
         let decision = router
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
-        assert_eq!(decision.engine, Engine::HexagonNpu);
+        assert_eq!(decision.engine, Engine::Npu);
         assert_eq!(decision.budget_bytes, expected);
         // Performance keeps the reservation but never sits below Standard.
         assert!(expected > 4u64 << 30, "{expected}");
@@ -2965,9 +2965,9 @@ mod tests {
     fn a_preference_matching_the_default_is_not_counted_as_honored() {
         let router = ComputeRouter::new(all_devices(), standard_policy());
         let mut req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
-        req.preferred = Some(Engine::HexagonNpu);
+        req.preferred = Some(Engine::Npu);
         let decision = router.route(&req).unwrap();
-        assert_eq!(decision.engine, Engine::HexagonNpu);
+        assert_eq!(decision.engine, Engine::Npu);
         assert!(!decision.preferred_honored);
         assert!(decision.skipped.is_empty());
     }
@@ -2978,14 +2978,14 @@ mod tests {
         devices[0].present = false;
         let router = ComputeRouter::new(devices, standard_policy());
         let mut req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
-        req.preferred = Some(Engine::HexagonNpu);
+        req.preferred = Some(Engine::Npu);
         let decision = router.route(&req).unwrap();
-        assert_eq!(decision.engine, Engine::DirectMl);
+        assert_eq!(decision.engine, Engine::Gpu);
         assert!(!decision.preferred_honored);
         assert_eq!(
             decision.skipped,
             vec![Skipped {
-                engine: Engine::HexagonNpu,
+                engine: Engine::Npu,
                 reason: SkipReason::NotPresent
             }]
         );
@@ -3005,11 +3005,11 @@ mod tests {
             decision.skipped,
             vec![
                 Skipped {
-                    engine: Engine::HexagonNpu,
+                    engine: Engine::Npu,
                     reason: SkipReason::NotPresent
                 },
                 Skipped {
-                    engine: Engine::DirectMl,
+                    engine: Engine::Gpu,
                     reason: SkipReason::NotPresent
                 },
                 Skipped {
@@ -3047,9 +3047,9 @@ mod tests {
     #[test]
     fn the_first_profile_reported_for_an_engine_governs() {
         let devices = vec![
-            DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_INT8, 8u64 << 30, false),
-            DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_ALL, 8u64 << 30, false),
-            DeviceProfile::accelerator(Engine::DirectMl, FORMAT_ALL, 8u64 << 30, false),
+            DeviceProfile::accelerator(Engine::Npu, FORMAT_INT8, 8u64 << 30, false),
+            DeviceProfile::accelerator(Engine::Npu, FORMAT_ALL, 8u64 << 30, false),
+            DeviceProfile::accelerator(Engine::Gpu, FORMAT_ALL, 8u64 << 30, false),
         ];
         let router = ComputeRouter::new(devices, standard_policy());
         let decision = router
@@ -3058,12 +3058,12 @@ mod tests {
         // The second NPU profile carries FP16 but is ignored: the first
         // profile governs, and it carries INT8 only. Vulkan is not
         // reported at all.
-        assert_eq!(decision.engine, Engine::DirectMl);
+        assert_eq!(decision.engine, Engine::Gpu);
         assert_eq!(
             decision.skipped,
             vec![
                 Skipped {
-                    engine: Engine::HexagonNpu,
+                    engine: Engine::Npu,
                     reason: SkipReason::FormatUnsupported
                 },
                 Skipped {
@@ -3079,35 +3079,35 @@ mod tests {
         let router = ComputeRouter::new(all_devices(), standard_policy());
         let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
         let first = router.route(&req).unwrap();
-        assert_eq!(first.engine, Engine::HexagonNpu);
+        assert_eq!(first.engine, Engine::Npu);
         assert!(first.relocated.is_none());
         let fallback = router
-            .route_after_failure(&req, Engine::HexagonNpu, RelocationCause::ExecutionFailed)
+            .route_after_failure(&req, Engine::Npu, RelocationCause::ExecutionFailed)
             .unwrap();
-        assert_eq!(fallback.engine, Engine::DirectMl);
+        assert_eq!(fallback.engine, Engine::Gpu);
         assert_eq!(
             fallback.relocated,
             Some(Relocation {
-                from: Engine::HexagonNpu,
-                to: Engine::DirectMl,
+                from: Engine::Npu,
+                to: Engine::Gpu,
                 cause: RelocationCause::ExecutionFailed
             })
         );
         assert_eq!(
             fallback.skipped,
             vec![Skipped {
-                engine: Engine::HexagonNpu,
+                engine: Engine::Npu,
                 reason: SkipReason::Excluded
             }]
         );
         // The same failure always produces the same decision.
         let again = router
-            .route_after_failure(&req, Engine::HexagonNpu, RelocationCause::ExecutionFailed)
+            .route_after_failure(&req, Engine::Npu, RelocationCause::ExecutionFailed)
             .unwrap();
         assert_eq!(fallback, again);
         assert!(fallback
             .describe()
-            .contains("relocated from Hexagon NPU (execution failed)"));
+            .contains("relocated from NPU (execution failed)"));
     }
 
     #[test]
@@ -3115,13 +3115,13 @@ mod tests {
         let mut cpu = DeviceProfile::cpu();
         cpu.present = false;
         let devices = vec![
-            DeviceProfile::accelerator(Engine::HexagonNpu, FORMAT_ALL, 8u64 << 30, false),
+            DeviceProfile::accelerator(Engine::Npu, FORMAT_ALL, 8u64 << 30, false),
             cpu,
         ];
         let router = ComputeRouter::new(devices, standard_policy());
         let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
         match router
-            .route_after_failure(&req, Engine::HexagonNpu, RelocationCause::Withdrawn)
+            .route_after_failure(&req, Engine::Npu, RelocationCause::Withdrawn)
             .unwrap_err()
         {
             RouteError::NoEligibleEngine { skipped } => {
@@ -3129,11 +3129,11 @@ mod tests {
                     skipped,
                     vec![
                         Skipped {
-                            engine: Engine::HexagonNpu,
+                            engine: Engine::Npu,
                             reason: SkipReason::Excluded
                         },
                         Skipped {
-                            engine: Engine::DirectMl,
+                            engine: Engine::Gpu,
                             reason: SkipReason::NotPresent
                         },
                         Skipped {
@@ -3181,10 +3181,10 @@ mod tests {
             .route(&request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
             .unwrap();
         let text = decision.describe();
-        assert!(text.contains("DirectML batch 8"), "{text}");
+        assert!(text.contains("GPU batch 8"), "{text}");
         assert!(text.contains("144 bytes per sample"), "{text}");
         assert!(text.contains("4294967296 bytes budget"), "{text}");
-        assert!(text.contains("skipped Hexagon NPU (not present)"), "{text}");
+        assert!(text.contains("skipped NPU (not present)"), "{text}");
     }
 
     // -----------------------------------------------------------------------
@@ -3223,7 +3223,7 @@ mod tests {
         let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
         let plan = scheduler.plan(&req).unwrap();
         assert_eq!(plan.job, 7);
-        assert_eq!(plan.engine, Engine::HexagonNpu);
+        assert_eq!(plan.engine, Engine::Npu);
         assert_eq!(plan.batch, 8);
         assert_eq!(plan.per_sample_bytes, 144);
         assert_eq!(plan.budget_bytes, 4u64 << 30);
@@ -3237,7 +3237,7 @@ mod tests {
         assert_eq!(plan.total_dispatches, 64);
         assert!(plan.relocated.is_none());
         let text = plan.describe();
-        assert!(text.contains("job 7 on Hexagon NPU"), "{text}");
+        assert!(text.contains("job 7 on NPU"), "{text}");
         assert!(text.contains("64 tile dispatches"), "{text}");
     }
 
@@ -3247,21 +3247,21 @@ mod tests {
         let scheduler = Scheduler::new(router, TileShape::new(2, 3).unwrap(), 0);
         let req = request(int8_spec(8, 6, 0.5), fp16_spec(8, 6));
         let plan = scheduler
-            .plan_after_failure(&req, Engine::HexagonNpu, RelocationCause::Withdrawn)
+            .plan_after_failure(&req, Engine::Npu, RelocationCause::Withdrawn)
             .unwrap();
-        assert_eq!(plan.engine, Engine::DirectMl);
+        assert_eq!(plan.engine, Engine::Gpu);
         assert_eq!(plan.batch, 8);
         assert_eq!(
             plan.relocated,
             Some(Relocation {
-                from: Engine::HexagonNpu,
-                to: Engine::DirectMl,
+                from: Engine::Npu,
+                to: Engine::Gpu,
                 cause: RelocationCause::Withdrawn
             })
         );
         assert_eq!(plan.total_dispatches, 64);
         let text = plan.describe();
-        assert!(text.contains("relocated from Hexagon NPU"), "{text}");
+        assert!(text.contains("relocated from NPU"), "{text}");
     }
 
     #[test]

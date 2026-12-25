@@ -797,7 +797,7 @@ impl Server {
                         std::thread::sleep(Duration::from_millis(25));
                     }
                     if ready {
-                        if let Ok(key) = fs::read_to_string(data.join("harness-v2.key")) {
+                        if let Ok(key) = fs::read_to_string(data.join("harness.key")) {
                             let trimmed = key.trim().to_string();
                             if !trimmed.is_empty() && matches!(child.try_wait(), Ok(None)) {
                                 return Server {

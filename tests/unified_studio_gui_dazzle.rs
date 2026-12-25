@@ -415,7 +415,7 @@ fn cli_settings_round_trip_and_studio_status_workspace_parity() {
         line.trim().starts_with("http://127.0.0.1:"),
         "unexpected serve address: {line:?}"
     );
-    let key = fs::read_to_string(temp.path.join("harness-v2.key"))
+    let key = fs::read_to_string(temp.path.join("harness.key"))
         .expect("bearer key")
         .trim()
         .to_string();

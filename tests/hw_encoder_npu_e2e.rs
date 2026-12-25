@@ -106,7 +106,7 @@ fn start_serve(data_dir: &Path) -> (ChildGuard, u16, String) {
         line.contains("/mcp"),
         "--serve failed to advertise /mcp (got {line:?})"
     );
-    let key = std::fs::read_to_string(data_dir.join("harness-v2.key"))
+    let key = std::fs::read_to_string(data_dir.join("harness.key"))
         .unwrap_or_else(|e| panic!("the pairing key writes: {e}"));
     (child, port, key.trim().to_owned())
 }
@@ -277,7 +277,7 @@ fn workload_scheduler_schedules_and_reports_status_over_the_cli() {
     // the product's own engines.
     let selected = out["selected"].as_str().expect("the selected engine");
     assert!(
-        ["Hexagon NPU", "DirectML", "Vulkan", "CPU", "NPU", "GPU"].contains(&selected),
+        ["NPU", "GPU", "Vulkan", "CPU"].contains(&selected),
         "unknown selected engine {selected:?}"
     );
 
@@ -971,7 +971,7 @@ fn relocated_binary_runs_without_on_disk_design_tree() {
         .read_line(&mut line)
         .unwrap();
     assert!(line.contains("/mcp"), "relocated --serve output: {line:?}");
-    let key = std::fs::read_to_string(data_dir.join("harness-v2.key"))
+    let key = std::fs::read_to_string(data_dir.join("harness.key"))
         .unwrap()
         .trim()
         .to_owned();

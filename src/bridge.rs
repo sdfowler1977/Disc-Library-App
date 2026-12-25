@@ -4645,7 +4645,7 @@ impl State {
         if let Err(e) = fs::create_dir_all(home()) {
             return e.to_string();
         }
-        match net::secret(&home().join("harness-v2.key")).and_then(|key| {
+        match net::secret(&home().join("harness.key")).and_then(|key| {
             self.key = key;
             net::listen(
                 self.shared.clone(),

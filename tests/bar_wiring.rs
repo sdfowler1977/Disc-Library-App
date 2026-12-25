@@ -289,7 +289,7 @@ fn commands_and_served_operations_share_settings_and_results() {
         .unwrap();
     let addr = format!("127.0.0.1:{port}");
     assert_eq!(endpoint.trim(), format!("http://{addr}/mcp"));
-    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(dir.join("harness.key")).unwrap();
     let rpc = |method: &str, params: Value| {
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
         let mut stream = TcpStream::connect(&addr).unwrap();

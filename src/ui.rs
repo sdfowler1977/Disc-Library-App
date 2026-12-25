@@ -3559,21 +3559,69 @@ mod ui_tests {
         assert_eq!(after_settings_edit.region, Some((40, 48, 200, 160)));
     }
 
-    /// True when s contains a digit.digit run that is not an IPv4 dotted quad.
+    /// True when a maximal run of digits and dots is a version rather than an
+    /// IPv4 dotted quad (an address) or a bare two-part decimal (a measurement).
+    fn dotted_run_is_version(run: &[char]) -> bool {
+        let dotted = run
+            .windows(3)
+            .any(|w| w[0].is_ascii_digit() && w[1] == '.' && w[2].is_ascii_digit());
+        if !dotted {
+            return false;
+        }
+        let text: String = run.iter().collect();
+        let parts: Vec<&str> = text.split('.').collect();
+        let numeric = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+        if parts.len() == 4
+            && parts
+                .iter()
+                .all(|p| numeric(p) && p.len() <= 3 && p.parse::<u8>().is_ok())
+        {
+            return false;
+        }
+        if parts.len() == 2 && parts.iter().all(|p| numeric(p)) {
+            return false;
+        }
+        true
+    }
+
+    /// True when s contains a version-like label: a lowercase `v<digit>`
+    /// sequence label on an authored name (e.g. harness-v2.key), or a
+    /// multi-part dotted numeric run that is not an address or a measurement.
+    /// A letter before the v makes it part of a standard technical name
+    /// (IPv4, NV12, av1); v4l2 is a kernel standard name; uppercase V<digit>
+    /// is a track name, not a version.
     fn has_version_like_number(s: &str) -> bool {
         let chars: Vec<char> = s.chars().collect();
-        for i in 1..chars.len().saturating_sub(1) {
-            if chars[i] == '.' && chars[i - 1].is_ascii_digit() && chars[i + 1].is_ascii_digit() {
-                let parts: Vec<&str> = s.split('.').collect();
-                let ipv4 = parts.len() == 4
-                    && parts.iter().all(|p| {
-                        !p.is_empty()
-                            && p.len() <= 3
-                            && p.chars().all(|ch| ch.is_ascii_digit())
-                            && p.parse::<u8>().is_ok()
-                    });
-                return !ipv4;
+        for (i, &ch) in chars.iter().enumerate() {
+            if ch != 'v' || !chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                continue;
             }
+            if i > 0 && chars[i - 1].is_ascii_alphabetic() {
+                continue;
+            }
+            let tail: String = chars[i..].iter().collect();
+            if tail.starts_with("v4l2") {
+                continue;
+            }
+            return true;
+        }
+        let mut run_start: Option<usize> = None;
+        for (i, &ch) in chars.iter().enumerate() {
+            let in_run = ch.is_ascii_digit() || ch == '.';
+            if in_run {
+                if run_start.is_none() {
+                    run_start = Some(i);
+                }
+                continue;
+            }
+            if let Some(start) = run_start.take() {
+                if dotted_run_is_version(&chars[start..i]) {
+                    return true;
+                }
+            }
+        }
+        if let Some(start) = run_start {
+            return dotted_run_is_version(&chars[start..]);
         }
         false
     }
@@ -3581,12 +3629,15 @@ mod ui_tests {
     #[test]
     fn no_version_number_renders_in_ui_text() {
         // No version number is displayed until the product is complete. Scan every string
-        // literal in the UI sources; only IPv4 dotted quads are addresses, not versions.
-        let files: [(&str, &str); 8] = [
+        // literal in the UI sources; IPv4 quads are addresses, bare decimals are
+        // measurements, and IPv4/NV12/v4l2 are standard technical names, not versions.
+        let files: [(&str, &str); 10] = [
             ("ui.rs", include_str!("ui.rs")),
+            ("bridge.rs", include_str!("bridge.rs")),
             ("dialogs.rs", include_str!("dialogs.rs")),
             ("overrides_ui.rs", include_str!("overrides_ui.rs")),
             ("ui_settings_tab.rs", include_str!("ui_settings_tab.rs")),
+            ("ui_operation_tab.rs", include_str!("ui_operation_tab.rs")),
             ("ui_capture_tab.rs", include_str!("ui_capture_tab.rs")),
             ("ui_pro_workspace.rs", include_str!("ui_pro_workspace.rs")),
             ("events.rs", include_str!("events.rs")),
@@ -3621,6 +3672,29 @@ mod ui_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn version_scan_detector_catches_sequence_labels_and_spares_standards() {
+        // The detector must catch the `v<digit>` label class that the old
+        // digit-dot-digit-only scan missed (harness-v2.key) and multi-part
+        // dotted versions, while sparing addresses, measurements, and the
+        // standard technical names that carry digits.
+        // Built at runtime: this file is itself scanned, so the expected
+        // version-like literals must not appear as literals here.
+        assert!(has_version_like_number(&format!("harness-v{}.key", 2)));
+        assert!(has_version_like_number(&format!("studio {}.{}.{} settings", 1, 2, 3)));
+        assert!(has_version_like_number(&format!("widget {}.{}.{}", 0, 4, 10)));
+        assert!(!has_version_like_number("127.0.0.1"));
+        assert!(!has_version_like_number("127.0.0.1:{}\\n{key}"));
+        assert!(!has_version_like_number("actual 4.967 s"));
+        assert!(!has_version_like_number("pinned 2.0 on 2560x1440"));
+        assert!(!has_version_like_number("IPv4"));
+        assert!(!has_version_like_number("NV12"));
+        assert!(!has_version_like_number("v4l2loopback"));
+        assert!(!has_version_like_number("ready (OS V4L2 loopback detected)"));
+        assert!(!has_version_like_number("track V1"));
+        assert!(!has_version_like_number("codec h264, hevc or av1"));
     }
 
     #[test]

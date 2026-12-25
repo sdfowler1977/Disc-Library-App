@@ -27,7 +27,7 @@ pub fn qnn_log_level() -> u32 {
     qnn_log_level_for(value.as_deref())
 }
 
-/// Whether native C/OS stdout must be silenced during QNN/HTP calls for an
+/// Whether native C/OS stdout must be silenced during QNN calls for an
 /// optional `DISC_LIBRARY_QNN_LOG` value.
 ///
 /// Defaults to `true` so `QnnHtpPrepare` graph-preparation stage summaries
@@ -92,8 +92,8 @@ pub struct HardwareProfile {
 }
 
 impl HardwareProfile {
-    /// Effective usable VRAM capacity (dedicated VRAM on discrete RTX/Radeon/Arc
-    /// GPUs, or unified GPU memory on NVIDIA DGX Spark GB10 / Apple-style UMA).
+    /// Effective usable VRAM capacity (dedicated VRAM on discrete GPUs, or
+    /// unified GPU memory on high-bandwidth UMA devices).
     pub fn effective_gpu_memory_bytes(&self) -> u64 {
         let lower = self.primary_gpu_name.to_ascii_lowercase();
         let is_high_uma_cuda = lower.contains("gb10")
@@ -109,9 +109,8 @@ impl HardwareProfile {
         }
     }
 
-    /// True on 16+ GiB workstation GPUs (RTX 3090/4090/5090, dual 3090s,
-    /// NVIDIA DGX Spark GB10) capable of One-Step Streaming Diffusion VSR and
-    /// full-width Deformable/Mamba 4K VSR.
+    /// True on 16+ GiB workstation GPUs capable of One-Step Streaming
+    /// Diffusion VSR and full-width Deformable/Mamba 4K VSR.
     pub fn has_high_vram_gpu(&self) -> bool {
         self.gpu_count > 0 && self.effective_gpu_memory_bytes() >= (16u64 << 30)
     }
@@ -136,7 +135,7 @@ impl HardwareProfile {
             }
         } else if self.has_npu {
             if self.npu_name.is_empty() {
-                "Hexagon NPU".into()
+                "NPU".into()
             } else {
                 self.npu_name.clone()
             }
@@ -175,7 +174,7 @@ pub fn hardware_profile_from(report: &Report) -> HardwareProfile {
     prof
 }
 
-/// Non-blocking cached hardware profile (never blocks GUI threads on HTP lock).
+/// Non-blocking cached hardware profile (never blocks GUI threads on NPU lock).
 pub fn cached_hardware_profile() -> HardwareProfile {
     cached_probe()
         .map(|r| hardware_profile_from(&r))
@@ -208,7 +207,7 @@ mod npu_provider;
 mod npu_tiles;
 mod stdout_silence;
 
-pub use npu_lock::is_htp_contention_error;
+pub use npu_lock::is_npu_contention_error;
 pub use stdout_silence::StdoutSilence;
 
 #[cfg(windows)]
@@ -237,13 +236,13 @@ impl Drop for Device {
     }
 }
 
-/// Thread-bound RAII scope that batches consecutive Hexagon HTP tile dispatches
-/// on the calling thread into one minimal cross-process HTP session (lazily
+/// Thread-bound RAII scope that batches consecutive NPU tile dispatches
+/// on the calling thread into one minimal cross-process NPU session (lazily
 /// opened on the first NPU execution and deterministically torn down when the
 /// outermost scope closes or unwinds).
 ///
 /// If no NPU tile executes inside the scope (e.g., CPU or GPU routing), the
-/// cross-process HTP mutex is never acquired.
+/// cross-process NPU mutex is never acquired.
 pub struct NpuSessionScope {
     closed: bool,
     _not_send: std::marker::PhantomData<*mut ()>,
@@ -266,8 +265,8 @@ pub fn npu_session_scope() -> NpuSessionScope {
 }
 
 impl NpuSessionScope {
-    /// Tear down any active HTP session opened inside this scope and release
-    /// `Local\DiscLibraryHexagonHtpMutex` immediately, returning any teardown
+    /// Tear down any active NPU session opened inside this scope and release
+    /// `Local\DiscLibraryNpuMutex` immediately, returning any teardown
     /// trace emitted by the outermost session close.
     pub fn close(mut self) -> Result<Option<String>, String> {
         self.closed = true;
@@ -366,16 +365,16 @@ fn current_probe_fingerprint() -> ProbeFingerprint {
     }
 }
 
-fn report_has_htp_contention(report: &Report) -> bool {
+fn report_has_npu_contention(report: &Report) -> bool {
     report
         .npu
         .as_ref()
         .err()
-        .is_some_and(|err| is_htp_contention_error(err))
+        .is_some_and(|err| is_npu_contention_error(err))
 }
 
 fn probe_entry_is_reusable<F: PartialEq>(cached_fp: &F, current_fp: &F, report: &Report) -> bool {
-    cached_fp == current_fp && !report_has_htp_contention(report)
+    cached_fp == current_fp && !report_has_npu_contention(report)
 }
 
 static PROBE_CACHE: std::sync::Mutex<Option<(ProbeFingerprint, Report)>> =
@@ -383,7 +382,7 @@ static PROBE_CACHE: std::sync::Mutex<Option<(ProbeFingerprint, Report)>> =
 
 /// Return `true` when the process already holds a non-contended compute probe
 /// report whose device/driver fingerprint matches the current host state (so
-/// calling [`probe`] will return immediately without opening an HTP session).
+/// calling [`probe`] will return immediately without opening an NPU session).
 pub fn has_reusable_probe() -> bool {
     let current_fp = current_probe_fingerprint();
     let guard = PROBE_CACHE
@@ -409,7 +408,7 @@ pub fn cached_probe() -> Option<Report> {
 }
 
 /// Fast OS adapter identity check for whether an explicit `npu:<device_id>`
-/// exists on the current host before opening any QNN HTP session.
+/// exists on the current host before opening any NPU session.
 pub fn has_npu_adapter_id(device_id: &str) -> bool {
     #[cfg(windows)]
     {
@@ -431,9 +430,9 @@ fn verify_compute_adapter(npu: bool, device_id: &str) -> Result<(), String> {
         device_id
     )));
     let outcome = (|| {
-        // Batch all three real HTP verification dispatches into one scoped
+        // Batch all three real NPU verification dispatches into one scoped
         // session (1 mutex acquisition, 2 compiled graphs with scale-2 reused,
-        // 3 real HTP executions) and release the HTP mutex immediately on exit.
+        // 3 real NPU executions) and release the NPU mutex immediately on exit.
         let npu_scope = npu.then(npu_session_scope);
         let mut impulse = [0.0f32; 25];
         impulse[18] = 1.0;
@@ -481,7 +480,7 @@ fn verify_compute_adapter(npu: bool, device_id: &str) -> Result<(), String> {
     outcome
 }
 
-/// Probe and verify GPU compute availability without opening a QNN HTP session
+/// Probe and verify GPU compute availability without opening a NPU session
 /// when only GPU routing or non-NPU device validation is requested.
 pub fn probe_gpu_only() -> Report {
     let current_fp = current_probe_fingerprint();
@@ -579,7 +578,7 @@ fn probe_uncached() -> Report {
                 Err(error) => {
                     if npu {
                         let summary = format!("{}: {error}", device.name);
-                        if is_htp_contention_error(&error) {
+                        if is_npu_contention_error(&error) {
                             // Keep a discovered NPU in `devices` when only the
                             // bounded contention wait was exceeded so transient
                             // contention is reported truthfully rather than
@@ -625,13 +624,13 @@ fn probe_uncached() -> Report {
             adapters: devices.iter().map(|device| device.name.clone()).collect(),
             devices,
             npu: Err("no supported Linux NPU execution path".into()),
-            direct_ml: Err("DirectML acceleration requires Windows".into()),
+            direct_ml: Err("GPU acceleration requires Windows".into()),
             gpu,
         }
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let unavailable = || Err("DirectML acceleration requires Windows".to_string());
+        let unavailable = || Err("GPU acceleration requires Windows".to_string());
         Report {
             adapters: Vec::new(),
             devices: Vec::new(),
@@ -685,7 +684,7 @@ pub fn dispatch(
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = npu;
-        Err("DirectML acceleration requires Windows; use the deterministic CPU path".to_string())
+        Err("GPU acceleration requires Windows; use the deterministic CPU path".to_string())
     }
 }
 
@@ -766,11 +765,11 @@ pub fn convolve(
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = npu;
-        Err("DirectML convolution requires Windows; use CPU fallback".into())
+        Err("GPU convolution requires Windows; use CPU fallback".into())
     }
 }
 
-/// Return the last QNN HTP execution detail recorded on this thread, if any.
+/// Return the last NPU execution detail recorded on this thread, if any.
 pub fn last_npu_detail() -> Option<String> {
     #[cfg(windows)]
     {
@@ -938,8 +937,8 @@ pub fn convolve_model(
 
 /// Execute an entire 3×3 convolution + bias + PReLU neural SR model as one
 /// fused GPU graph:
-/// - Windows (x64 & ARM64): DirectML fused graph (RTX 3090/4090/5090, AMD, Intel, Adreno)
-/// - Linux (x86_64): Persistent VRAM-resident CUDA PTX graph (RTX 3090/4090/5090+)
+/// - Windows (x64 & ARM64): DirectML fused graph (discrete, integrated, Arm64)
+/// - Linux (x86_64): Persistent VRAM-resident CUDA PTX graph
 pub fn convolve_model_gpu(
     pixels: &[f32],
     width: usize,
@@ -993,8 +992,8 @@ pub fn convolve_model_gpu(
 }
 
 /// Execute a dense matrix multiplication `C[m x n] = A[m x k] * B[k x n]` on a
-/// verified GPU (Linux CUDA tiled shared-memory PTX kernel on RTX 3090/4090/5090
-/// and DGX Spark GB10), used by pure-Rust DiT / Mamba / Attention VSR blocks.
+/// verified GPU (Linux CUDA tiled shared-memory PTX kernel), used by pure-Rust
+/// DiT / Mamba / Attention VSR blocks.
 pub fn matmul_gpu(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>, String> {
     if m == 0 || k == 0 || n == 0 || a.len() != m * k || b.len() != k * n {
         return Err("GPU matmul dimensions do not match input buffers".into());
@@ -1077,7 +1076,7 @@ mod tests {
         );
 
         let contended = sample_report(Err(
-            "Neural Processing Unit: HTP contention after 7 attempts: graphExecute=0x178f",
+            "Neural Processing Unit: NPU contention after 7 attempts: graphExecute=0x178f",
         ));
         assert!(
             !probe_entry_is_reusable(&10u32, &10u32, &contended),
@@ -1112,7 +1111,7 @@ mod tests {
 
     #[test]
     fn hardware_profile_classifies_npu_rtx_and_dgx_spark_accurately() {
-        let npu_prof = hardware_profile_from(&sample_report(Ok("Hexagon NPU")));
+        let npu_prof = hardware_profile_from(&sample_report(Ok("NPU")));
         assert!(npu_prof.has_npu);
         assert!(!npu_prof.has_high_vram_gpu());
         assert!(!npu_prof.has_discrete_gpu());

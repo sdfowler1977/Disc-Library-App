@@ -825,7 +825,7 @@ impl Serve {
             assert!(Instant::now() < deadline, "server did not announce its address");
             std::thread::sleep(Duration::from_millis(20));
         };
-        let key_path = data.join("harness-v2.key");
+        let key_path = data.join("harness.key");
         let deadline = Instant::now() + Duration::from_secs(10);
         let key = loop {
             if let Ok(key) = fs::read_to_string(&key_path) {

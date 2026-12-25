@@ -852,7 +852,7 @@ impl LiveServer {
             .to_owned();
         assert!(endpoint.contains("127.0.0.1"), "the endpoint is local");
         assert!(endpoint.contains(&port.to_string()));
-        let key_path = data.join("harness-v2.key");
+        let key_path = data.join("harness.key");
         let mut key = String::new();
         for _ in 0..200 {
             if let Ok(text) = fs::read_to_string(&key_path) {

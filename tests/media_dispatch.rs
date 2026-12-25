@@ -124,7 +124,7 @@ impl Rpc {
             .unwrap();
         let addr = format!("127.0.0.1:{port}");
         assert_eq!(endpoint.trim(), format!("http://{addr}/mcp"));
-        let key = fs::read_to_string(s.path("harness-v2.key")).unwrap();
+        let key = fs::read_to_string(s.path("harness.key")).unwrap();
         Self {
             _server: server,
             addr,

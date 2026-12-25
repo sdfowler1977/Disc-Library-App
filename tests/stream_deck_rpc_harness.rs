@@ -113,7 +113,7 @@ impl Harness {
                 .unwrap_or_default();
             panic!("the server did not serve on loopback: {address:?} {err}");
         }
-        let key = fs::read_to_string(data.join("harness-v2.key"))
+        let key = fs::read_to_string(data.join("harness.key"))
             .expect("the bearer key exists once the server starts");
         let key = key.trim().to_string();
         assert_eq!(key.len(), 64, "the bearer key is 64 hex characters");

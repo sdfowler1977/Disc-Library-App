@@ -97,7 +97,7 @@ pub struct ModelReceipt {
     pub device_precision: Option<&'static str>,
 }
 
-/// Raw fused Hexagon NPU NHWC FP16 output paired with its CHW input for
+/// Raw fused NPU NHWC FP16 output paired with its CHW input for
 /// overlapped Stage-3 CPU PixelShuffle + bicubic resize + RGB packing.
 pub(crate) struct NpuRawOutput {
     pub nhwc_f16: Vec<u16>,
@@ -119,13 +119,13 @@ impl ModelBackend {
 
     /// Return verified fast hardware accelerators for the ordered 3-stage neural
     /// pipeline.
-    /// - Multi-GPU desktops (e.g. dual RTX 3090/4090/5090): returns every
+    /// - Multi-GPU desktops (e.g. dual discrete GPUs): returns every
     ///   verified GPU so frames scale linearly across all discrete GPUs.
-    /// - Unified-memory NPU+iGPU SoCs (e.g. Snapdragon X Elite): returns ONLY
-    ///   the Hexagon NPU (avoiding iGPU LPDDR5X/TDP contention that throttles
+    /// - Unified-memory NPU+iGPU SoC platforms: returns ONLY
+    ///   the NPU (avoiding iGPU shared-memory/TDP contention that throttles
     ///   the NPU from 9.0 fps down to 3.1 fps), overlapped with Stage 1/Stage 3
     ///   CPU work so the NPU stays ~99% busy.
-    /// - Single-GPU desktops (RTX 3090/4090/5090, Radeon, Arc): returns that
+    /// - Single-GPU desktops: returns that
     ///   GPU overlapped with Stage 1/Stage 3 CPU work.
     pub(crate) fn parallel_workers() -> Vec<(Self, Option<String>)> {
         if !crate::accelerator::hardware_selected() {
@@ -570,7 +570,7 @@ impl SrModel {
         self.upscale_with_report(rgb, w, h, ow, oh, Execution::Float, ModelBackend::selected())
     }
 
-    /// Execute ONLY the fused 34-layer Hexagon NPU graph and return the raw
+    /// Execute ONLY the fused 34-layer NPU graph and return the raw
     /// NHWC FP16 output + CHW skip input so a downstream CPU thread can run
     /// PixelShuffle, bicubic resize, and RGB packing while the NPU immediately
     /// begins the next frame (~99% NPU duty cycle).
@@ -1377,8 +1377,8 @@ impl SrModel {
             }
         }
 
-        // Fused GPU path (Windows DirectML: RTX 3090/4090/5090, AMD, Intel, Adreno;
-        // Linux CUDA: RTX 3090/4090/5090 and future NVIDIA GPUs): runs all 34 layers
+        // Fused GPU path (Windows GPU or Linux CUDA; discrete and integrated
+        // GPUs): runs all 34 layers
         // in GPU VRAM with zero per-layer CPU round-trips.
         if selected == ModelBackend::Gpu && !self.layers.is_empty() {
             let model_layers: Vec<disc_os_ffi::compute::ModelLayer<'_>> = self
@@ -4502,7 +4502,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires live Hexagon NPU hardware and general.safetensors"]
+    #[ignore = "requires live NPU hardware and general.safetensors"]
     fn live_npu_fused_srvgg_matches_cpu_and_benchmarks_dvd_frame() {
         let weights = std::env::var_os("DISC_SR_WEIGHTS")
             .map(std::path::PathBuf::from)
@@ -4745,7 +4745,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires live GPU (Windows DirectML or Linux CUDA) and general.safetensors"]
+    #[ignore = "requires live GPU hardware and general.safetensors"]
     fn live_gpu_fused_srvgg_matches_cpu_and_benchmarks_dvd_frame() {
         let model_path = std::env::var("DISC_TEST_MODEL").unwrap_or_else(|_| {
             let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
@@ -4890,7 +4890,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires live Snapdragon NPU and general.safetensors"]
+    #[ignore = "requires live NPU hardware and general.safetensors"]
     fn live_overlapped_npu_stage3_pipeline_throughput() {
         let model_path = std::env::var("DISC_TEST_MODEL").unwrap_or_else(|_| {
             let local = std::env::var("LOCALAPPDATA").unwrap_or_default();

@@ -33,7 +33,7 @@
   ],
   "Studio": {
     "Connection": {
-      "Description": "The Studio RPC endpoint the plugin drives. The desktop serves it with the --serve mode after MCP is enabled in Connections. The endpoint is loopback-only unless remote access is turned on; the bearer secret is the 64-character key the Connections pane shows, stored by the desktop as harness-v2.key in its data folder.",
+      "Description": "The Studio RPC endpoint the plugin drives. The desktop serves it with the --serve mode after MCP is enabled in Connections. The endpoint is loopback-only unless remote access is turned on; the bearer secret is the 64-character key the Connections pane shows, stored by the desktop as harness.key in its data folder.",
       "Endpoint": {
         "Host": "127.0.0.1",
         "Port": 18767,

@@ -1,7 +1,7 @@
 //! Thin safe wrappers for OS filesystem, network share, shell-open, and process-group calls.
 
 use std::path::Path;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::path::PathBuf;
 
 /// Atomically publish part to end without replacing an existing file.
@@ -132,6 +132,256 @@ pub fn shell_open_folder(hwnd: isize, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Open a folder in the desktop environment's default file manager (Linux).
+///
+/// The XDG MIME defaults chain is resolved natively — `mimeapps.list` in the
+/// config directories, then `mimeinfo.cache` in the data directories — and the
+/// winning `.desktop` file's `Exec=` line is parsed and spawned directly, so
+/// no helper program is invoked at runtime.
+#[cfg(target_os = "linux")]
+pub fn shell_open_folder(_hwnd: isize, path: &Path) -> Result<(), String> {
+    let program = xdg_folder_handler().ok_or("Cannot open folder")?;
+    let mut child = std::process::Command::new(&program)
+        .arg(path)
+        .spawn()
+        .map_err(|e| format!("Cannot open folder: {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Eject an optical drive's tray by ioctl (Linux). `CDROMEJECT` is
+/// `_IO(0x53, 9)` = `0x5309` on every Linux architecture this product targets.
+#[cfg(target_os = "linux")]
+pub fn eject_tray(dev: &Path) -> Result<(), String> {
+    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+
+    extern "C" {
+        fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        // O_NONBLOCK (0o2000): an empty or unready drive must not block the open.
+        .custom_flags(0o2000)
+        .open(dev)
+        .map_err(|e| e.to_string())?;
+    // SAFETY: file owns a valid device descriptor; CDROMEJECT (0x5309) takes no argument.
+    if unsafe { ioctl(file.as_raw_fd(), 0x5309) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
+/// `$XDG_CONFIG_HOME` (default `~/.config`) followed by each `$XDG_CONFIG_DIRS` entry.
+#[cfg(target_os = "linux")]
+fn xdg_config_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
+        dirs.push(PathBuf::from(dir));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".config"));
+    }
+    let system =
+        std::env::var_os("XDG_CONFIG_DIRS").unwrap_or_else(|| std::ffi::OsString::from("/etc/xdg"));
+    dirs.extend(std::env::split_paths(&system));
+    dirs
+}
+
+/// `$XDG_DATA_HOME` (default `~/.local/share`) followed by each `$XDG_DATA_DIRS` entry.
+#[cfg(target_os = "linux")]
+fn xdg_data_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
+        dirs.push(PathBuf::from(dir));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".local/share"));
+    }
+    let system = std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| {
+        std::ffi::OsString::from("/usr/local/share:/usr/share")
+    });
+    dirs.extend(std::env::split_paths(&system));
+    dirs
+}
+
+/// The program of the desktop environment's default handler for folders.
+#[cfg(target_os = "linux")]
+fn xdg_folder_handler() -> Option<PathBuf> {
+    let mut ids = mimeapps_default_ids();
+    if ids.is_empty() {
+        ids = mimeinfo_cache_default_ids();
+    }
+    desktop_program(&ids)
+}
+
+/// Handler ids assigned to `inode/directory` by any `mimeapps.list`.
+#[cfg(target_os = "linux")]
+fn mimeapps_default_ids() -> Vec<String> {
+    for dir in xdg_config_dirs() {
+        let Ok(text) = std::fs::read_to_string(dir.join("mimeapps.list")) else {
+            continue;
+        };
+        let mut defaults: Vec<String> = Vec::new();
+        let mut added: Vec<String> = Vec::new();
+        let mut section = String::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix('[') {
+                section = rest.trim_end_matches(']').to_string();
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if key.trim() != "inode/directory" {
+                continue;
+            }
+            let ids = mime_ids(value);
+            match section.as_str() {
+                "Default Applications" => defaults.extend(ids),
+                "Added Associations" => added.extend(ids),
+                _ => {}
+            }
+        }
+        if !defaults.is_empty() {
+            return defaults;
+        }
+        if !added.is_empty() {
+            return added;
+        }
+    }
+    Vec::new()
+}
+
+/// Handler ids assigned to `inode/directory` by any `mimeinfo.cache`.
+#[cfg(target_os = "linux")]
+fn mimeinfo_cache_default_ids() -> Vec<String> {
+    for dir in xdg_data_dirs() {
+        let Ok(text) = std::fs::read_to_string(dir.join("mimeinfo.cache")) else {
+            continue;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim() == "inode/directory" {
+                    let ids = mime_ids(value);
+                    if !ids.is_empty() {
+                        return ids;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Split a semicolon-separated desktop-id list into trimmed non-empty ids.
+#[cfg(target_os = "linux")]
+fn mime_ids(value: &str) -> Vec<String> {
+    value
+        .split(';')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Resolve the first id whose `.desktop` file names an executable program.
+#[cfg(target_os = "linux")]
+fn desktop_program(ids: &[String]) -> Option<PathBuf> {
+    let data_dirs = xdg_data_dirs();
+    for id in ids {
+        let name = if id.ends_with(".desktop") {
+            id.clone()
+        } else {
+            format!("{id}.desktop")
+        };
+        for dir in &data_dirs {
+            if let Some(program) = desktop_exec_program(&dir.join("applications").join(&name)) {
+                return Some(program);
+            }
+        }
+    }
+    None
+}
+
+/// Read one `.desktop` file and resolve its `Exec=` program to an existing executable.
+#[cfg(target_os = "linux")]
+fn desktop_exec_program(file: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let exec = text
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("Exec="))?;
+    resolve_executable(&desktop_exec_token(exec)?)
+}
+
+/// Extract the program token from an `Exec` value, undoing desktop-entry
+/// escapes and ignoring `%`-prefixed field codes.
+#[cfg(target_os = "linux")]
+fn desktop_exec_token(exec: &str) -> Option<String> {
+    let exec = exec.trim_start();
+    let token = if let Some(rest) = exec.strip_prefix('"') {
+        rest.get(..rest.find('"')?)?.to_string()
+    } else {
+        exec.split_whitespace().next()?.to_string()
+    };
+    let program = unescape_exec(&token);
+    if program.is_empty() || program.starts_with('%') {
+        return exec
+            .split_whitespace()
+            .find(|candidate| !candidate.starts_with('%'))
+            .map(|candidate| unescape_exec(candidate));
+    }
+    Some(program)
+}
+
+/// Undo desktop-entry backslash escapes (`\s`, `\\`, `\n`, ...) in one token.
+#[cfg(target_os = "linux")]
+fn unescape_exec(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut chars = token.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('f') => out.push('\u{c}'),
+            Some('v') => out.push('\u{b}'),
+            Some('b') => out.push('\u{8}'),
+            Some('\\') => out.push('\\'),
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+/// Resolve a program name to an existing executable file, searching `PATH` when bare.
+#[cfg(target_os = "linux")]
+fn resolve_executable(program: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |candidate: &Path| {
+        std::fs::metadata(candidate)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    };
+    if program.contains('/') {
+        let candidate = PathBuf::from(program);
+        return executable(&candidate).then_some(candidate);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|candidate| executable(candidate))
+}
+
 /// Send SIGKILL to a Unix process group (-pgid).
 #[cfg(unix)]
 pub fn kill_process_group(pgid: u32) {
@@ -141,6 +391,87 @@ pub fn kill_process_group(pgid: u32) {
     // SAFETY: POSIX kill(2) with a negative pid targets that process group; return value is intentionally ignored on teardown.
     unsafe {
         kill(-(pgid as i32), 9);
+    }
+}
+
+/// Terminate a spawned child and its whole process subtree (Windows).
+///
+/// Replaces the former `taskkill.exe /PID n /T /F` subprocess call with a
+/// native Toolhelp32 snapshot walk and `TerminateProcess` over every process
+/// in the tree rooted at `root_pid`.
+#[cfg(windows)]
+pub fn kill_process_group(root_pid: u32) {
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        size: u32,
+        usage: u32,
+        pid: u32,
+        default_heap: usize,
+        module: u32,
+        parent_pid: u32,
+        thread_count: u32,
+        executable: [u16; 260],
+        threads: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    let mut processes: Vec<(u32, u32)> = Vec::new();
+    // SAFETY: TH32CS_SNAPPROCESS (2) snapshots every process; the snapshot handle is owned by this scope.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(2, 0) };
+    if snapshot.is_null() || snapshot as isize == -1 {
+        return;
+    }
+    let mut entry = ProcessEntry32W {
+        size: std::mem::size_of::<ProcessEntry32W>() as u32,
+        usage: 0,
+        pid: 0,
+        default_heap: 0,
+        module: 0,
+        parent_pid: 0,
+        thread_count: 0,
+        executable: [0; 260],
+        threads: 0,
+    };
+    // SAFETY: entry is a writable PROCESSENTRY32W with dwSize set and a valid snapshot cursor.
+    let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+    while ok != 0 {
+        processes.push((entry.pid, entry.parent_pid));
+        // SAFETY: the snapshot advances the same cursor; entry stays valid.
+        ok = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    let mut queue = vec![root_pid];
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    while let Some(pid) = queue.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        // SAFETY: PROCESS_TERMINATE (0x0001) opens the process for termination; a null handle means it already exited.
+        let handle = unsafe { OpenProcess(0x0001, 0, pid) };
+        if !handle.is_null() {
+            unsafe {
+                let _ = TerminateProcess(handle, 1);
+                CloseHandle(handle);
+            }
+        }
+        for &(child, parent) in &processes {
+            if parent == pid {
+                queue.push(child);
+            }
+        }
     }
 }
 

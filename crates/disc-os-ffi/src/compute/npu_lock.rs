@@ -1,40 +1,40 @@
-//! Cross-process Hexagon HTP session serialization and bounded contention
+//! Cross-process NPU session serialization and bounded contention
 //! retry policy.
 //!
-//! A system exposes a single Hexagon HTP DSP queue domain. Concurrent
-//! processes opening HTP contexts and calling `QnnGraph_execute` simultaneously
-//! collide on FastRPC skel `dspqueue` import (`graphExecute=0x178f`,
+//! A system exposes a single NPU DSP queue domain. Concurrent
+//! processes opening NPU contexts and calling `QnnGraph_execute` simultaneously
+//! collide on DSP RPC skel `dspqueue` import (`graphExecute=0x178f`,
 //! `"Unable to import dspqueue on skel"`). On Windows this module serializes
-//! every HTP session from before library/device/context/graph preparation
+//! every NPU session from before library/device/context/graph preparation
 //! through teardown using the named kernel mutex
-//! `Local\DiscLibraryHexagonHtpMutex` with a bounded wait, and retries
+//! `Local\DiscLibraryNpuMutex` with a bounded wait, and retries
 //! transient contention errors with bounded exponential backoff before any
 //! fallback is allowed.
 //!
 //! Lock ordering invariant across the compute crate:
-//! `HtpSessionLock` MUST always be acquired before `StdoutSilence` (and
-//! `StdoutSilence` MUST never be held while waiting on `HtpSessionLock`).
+//! `NpuSessionLock` MUST always be acquired before `StdoutSilence` (and
+//! `StdoutSilence` MUST never be held while waiting on `NpuSessionLock`).
 
-/// Windows named kernel mutex serializing Hexagon HTP sessions across
+/// Windows named kernel mutex serializing NPU sessions across
 /// processes in the active logon session.
 #[cfg(any(windows, test))]
-pub(crate) const HTP_MUTEX_NAME: &str = "Local\\DiscLibraryHexagonHtpMutex";
+pub(crate) const NPU_MUTEX_NAME: &str = "Local\\DiscLibraryNpuMutex";
 
-/// Bounded wait duration for acquiring `HTP_MUTEX_NAME`, in milliseconds.
+/// Bounded wait duration for acquiring `NPU_MUTEX_NAME`, in milliseconds.
 /// Long enough for 16+ concurrent probe/benchmark processes to queue fairly in
 /// FIFO order while guaranteeing a wedged external holder cannot hang forever.
 #[cfg(any(windows, test))]
-pub(crate) const HTP_WAIT_TIMEOUT_MS: u32 = 30_000;
+pub(crate) const NPU_WAIT_TIMEOUT_MS: u32 = 30_000;
 
-/// Maximum number of retry attempts after an initial transient HTP contention
-/// failure (`HTP_MAX_RETRIES + 1` total attempts).
+/// Maximum number of retry attempts after an initial transient NPU contention
+/// failure (`NPU_MAX_RETRIES + 1` total attempts).
 #[cfg(any(windows, test))]
-pub(crate) const HTP_MAX_RETRIES: usize = 6;
+pub(crate) const NPU_MAX_RETRIES: usize = 6;
 
 /// Progressive base backoff schedule (in milliseconds) between contention
 /// retries. Total base sleep across all 6 retries is 1,575 ms.
 #[cfg(any(windows, test))]
-pub(crate) const HTP_BACKOFF_MS: [u64; HTP_MAX_RETRIES] = [25, 50, 100, 200, 400, 800];
+pub(crate) const NPU_BACKOFF_MS: [u64; NPU_MAX_RETRIES] = [25, 50, 100, 200, 400, 800];
 
 /// Win32 `WaitForSingleObject` return codes.
 #[cfg(any(windows, test))]
@@ -46,10 +46,10 @@ pub(crate) const WAIT_TIMEOUT: u32 = 0x0000_0102;
 #[cfg(any(windows, test))]
 pub(crate) const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 
-/// Classification of an HTP session or execution error.
+/// Classification of an NPU session or execution error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HtpFailureKind {
-    /// Transient contention with another HTP consumer (e.g. `0x178f` /
+pub(crate) enum NpuFailureKind {
+    /// Transient contention with another NPU consumer (e.g. `0x178f` /
     /// `Unable to import dspqueue on skel`, execution contention, or bounded
     /// mutex wait timeout). Eligible for bounded retry and reported as
     /// contention rather than hardware absence if retries/wait are exhausted.
@@ -65,19 +65,19 @@ pub(crate) enum HtpFailureKind {
 pub(crate) fn is_contention_status(code: u64) -> bool {
     matches!(
         code,
-        // QNN HTP graph execution aborted / dspqueue skel import contention
+        // NPU graph execution aborted / dspqueue skel import contention
         0x178f
             // QNN_GRAPH_ERROR_TIMED_OUT
             | 0x178e
-            // QNN_COMMON_ERROR_SYSTEM_COMMUNICATION (FastRPC skel transport)
+            // QNN_COMMON_ERROR_SYSTEM_COMMUNICATION (DSP RPC skel transport)
             | 0x03e9
             // QNN_COMMON_ERROR_RESOURCE_UNAVAILABLE
             | 0x03f3
     )
 }
 
-/// Classify an HTP error string into transient contention vs permanent error.
-pub(crate) fn classify_htp_error(message: &str) -> HtpFailureKind {
+/// Classify an NPU error string into transient contention vs permanent error.
+pub(crate) fn classify_npu_error(message: &str) -> NpuFailureKind {
     let lower = message.to_ascii_lowercase();
     let matches_contention = lower.contains("0x178f")
         || lower.contains("0x178e")
@@ -87,7 +87,7 @@ pub(crate) fn classify_htp_error(message: &str) -> HtpFailureKind {
         || lower.contains("0x03e9")
         || lower.contains("unable to import dspqueue on skel")
         || lower.contains("failed in execution")
-        || lower.contains("htp contention")
+        || lower.contains("npu contention")
         || lower.contains("timed out waiting")
         || lower.contains("resource unavailable")
         || (lower.contains("dspqueue")
@@ -96,23 +96,23 @@ pub(crate) fn classify_htp_error(message: &str) -> HtpFailureKind {
                 || lower.contains("busy")
                 || lower.contains("timeout")));
     if matches_contention {
-        HtpFailureKind::Contention
+        NpuFailureKind::Contention
     } else {
-        HtpFailureKind::Permanent
+        NpuFailureKind::Permanent
     }
 }
 
-/// Returns `true` if `message` represents an HTP contention error rather than
+/// Returns `true` if `message` represents an NPU contention error rather than
 /// hardware absence or permanent incompatibility.
-pub fn is_htp_contention_error(message: &str) -> bool {
-    classify_htp_error(message) == HtpFailureKind::Contention
+pub fn is_npu_contention_error(message: &str) -> bool {
+    classify_npu_error(message) == NpuFailureKind::Contention
 }
 
 /// Compute a deterministic, bounded backoff delay (in milliseconds) for
 /// `retry_index` with small per-process jitter to prevent lockstep retries.
 #[cfg(any(windows, test))]
 pub(crate) fn backoff_delay_ms(retry_index: usize, pid: u32) -> u64 {
-    let base = HTP_BACKOFF_MS[retry_index.min(HTP_BACKOFF_MS.len() - 1)];
+    let base = NPU_BACKOFF_MS[retry_index.min(NPU_BACKOFF_MS.len() - 1)];
     let jitter = (pid
         .wrapping_mul(31)
         .wrapping_add((retry_index as u32).wrapping_mul(7))
@@ -121,7 +121,7 @@ pub(crate) fn backoff_delay_ms(retry_index: usize, pid: u32) -> u64 {
 }
 
 /// Execute `attempt` with bounded retries and backoff whenever it fails with a
-/// transient HTP contention error. Permanent failures return immediately with
+/// transient NPU contention error. Permanent failures return immediately with
 /// zero retries.
 #[cfg(any(windows, test))]
 pub(crate) fn retry_on_contention<T, F, S>(
@@ -139,14 +139,14 @@ where
         match attempt() {
             Ok(value) => return Ok(value),
             Err(error) => {
-                if classify_htp_error(&error) != HtpFailureKind::Contention {
+                if classify_npu_error(&error) != NpuFailureKind::Contention {
                     return Err(error);
                 }
                 if idx + 1 < total_attempts {
                     sleep_ms(backoff_delay_ms(idx, pid));
                 } else {
                     return Err(format!(
-                        "HTP contention after {total_attempts} attempts: {error}"
+                        "NPU contention after {total_attempts} attempts: {error}"
                     ));
                 }
             }
@@ -155,7 +155,7 @@ where
     unreachable!("total_attempts is always >= 1")
 }
 
-/// Interpreted result of Win32 `WaitForSingleObject` on the named HTP mutex.
+/// Interpreted result of Win32 `WaitForSingleObject` on the named NPU mutex.
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WaitOutcome {
@@ -186,10 +186,10 @@ pub(crate) fn wait_outcome_to_result(outcome: WaitOutcome, timeout_ms: u32) -> R
     match outcome {
         WaitOutcome::Acquired { abandoned } => Ok(abandoned),
         WaitOutcome::TimedOut => Err(format!(
-            "HTP contention: timed out waiting {timeout_ms} ms for {HTP_MUTEX_NAME}"
+            "NPU contention: timed out waiting {timeout_ms} ms for {NPU_MUTEX_NAME}"
         )),
         WaitOutcome::Failed(code) => Err(format!(
-            "WaitForSingleObject({HTP_MUTEX_NAME}) failed: {code}"
+            "WaitForSingleObject({NPU_MUTEX_NAME}) failed: {code}"
         )),
     }
 }
@@ -200,13 +200,13 @@ pub(crate) fn encode_mutex_name_utf16(name: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-pub(crate) use win32::HtpSessionLock;
+pub(crate) use win32::NpuSessionLock;
 
 #[cfg(windows)]
 mod win32 {
     use super::{
-        encode_mutex_name_utf16, interpret_wait_result, wait_outcome_to_result, HTP_MUTEX_NAME,
-        HTP_WAIT_TIMEOUT_MS,
+        encode_mutex_name_utf16, interpret_wait_result, wait_outcome_to_result, NPU_MUTEX_NAME,
+        NPU_WAIT_TIMEOUT_MS,
     };
     use std::ffi::c_void;
     use std::marker::PhantomData;
@@ -227,27 +227,27 @@ mod win32 {
         fn GetLastError() -> u32;
     }
 
-    /// Cross-process RAII ownership guard for `Local\DiscLibraryHexagonHtpMutex`.
+    /// Cross-process RAII ownership guard for `Local\DiscLibraryNpuMutex`.
     ///
     /// `!Send` ensures `ReleaseMutex` is always invoked on the exact thread
     /// that acquired ownership via `WaitForSingleObject`, as required by Win32.
-    pub(crate) struct HtpSessionLock {
+    pub(crate) struct NpuSessionLock {
         handle: Handle,
         abandoned: bool,
         _not_send: PhantomData<*mut ()>,
     }
 
-    impl HtpSessionLock {
-        /// Acquire cross-process HTP ownership using the default bounded wait
-        /// (`HTP_WAIT_TIMEOUT_MS`).
+    impl NpuSessionLock {
+        /// Acquire cross-process NPU ownership using the default bounded wait
+        /// (`NPU_WAIT_TIMEOUT_MS`).
         pub(crate) fn acquire() -> Result<Self, String> {
-            Self::acquire_with_timeout(HTP_WAIT_TIMEOUT_MS)
+            Self::acquire_with_timeout(NPU_WAIT_TIMEOUT_MS)
         }
 
-        /// Acquire cross-process HTP ownership with an explicit bounded wait
+        /// Acquire cross-process NPU ownership with an explicit bounded wait
         /// in milliseconds.
         pub(crate) fn acquire_with_timeout(timeout_ms: u32) -> Result<Self, String> {
-            let name_wide = encode_mutex_name_utf16(HTP_MUTEX_NAME);
+            let name_wide = encode_mutex_name_utf16(NPU_MUTEX_NAME);
             // SAFETY: `name_wide` is NUL-terminated UTF-16; default security
             // attributes (null) and `initial_owner = FALSE (0)` create or open
             // the session-local named mutex without claiming ownership yet.
@@ -255,7 +255,7 @@ mod win32 {
             if handle.is_null() {
                 // SAFETY: `GetLastError` reads the calling thread's error slot.
                 let err = unsafe { GetLastError() };
-                return Err(format!("CreateMutexW({HTP_MUTEX_NAME}) failed: {err}"));
+                return Err(format!("CreateMutexW({NPU_MUTEX_NAME}) failed: {err}"));
             }
             // SAFETY: `handle` is a valid owned mutex handle returned above.
             let wait_code = unsafe { WaitForSingleObject(handle, timeout_ms) };
@@ -287,7 +287,7 @@ mod win32 {
         }
     }
 
-    impl Drop for HtpSessionLock {
+    impl Drop for NpuSessionLock {
         fn drop(&mut self) {
             if !self.handle.is_null() {
                 // SAFETY: this thread acquired ownership via WaitForSingleObject
@@ -395,13 +395,13 @@ mod tests {
 
     #[test]
     fn mutex_name_and_utf16_encoding_match_contract() {
-        assert_eq!(HTP_MUTEX_NAME, "Local\\DiscLibraryHexagonHtpMutex");
-        assert!(HTP_WAIT_TIMEOUT_MS >= 10_000 && HTP_WAIT_TIMEOUT_MS <= 60_000);
-        let wide = encode_mutex_name_utf16(HTP_MUTEX_NAME);
+        assert_eq!(NPU_MUTEX_NAME, "Local\\DiscLibraryNpuMutex");
+        assert!(NPU_WAIT_TIMEOUT_MS >= 10_000 && NPU_WAIT_TIMEOUT_MS <= 60_000);
+        let wide = encode_mutex_name_utf16(NPU_MUTEX_NAME);
         assert_eq!(*wide.last().unwrap(), 0);
         assert_eq!(
             String::from_utf16(&wide[..wide.len() - 1]).unwrap(),
-            HTP_MUTEX_NAME
+            NPU_MUTEX_NAME
         );
     }
 
@@ -431,9 +431,9 @@ mod tests {
         );
         let timeout_err =
             wait_outcome_to_result(interpret_wait_result(WAIT_TIMEOUT, 0), 500).unwrap_err();
-        assert!(is_htp_contention_error(&timeout_err), "{timeout_err}");
+        assert!(is_npu_contention_error(&timeout_err), "{timeout_err}");
         assert!(timeout_err.contains("500 ms"), "{timeout_err}");
-        assert!(timeout_err.contains(HTP_MUTEX_NAME), "{timeout_err}");
+        assert!(timeout_err.contains(NPU_MUTEX_NAME), "{timeout_err}");
 
         assert_eq!(
             interpret_wait_result(WAIT_FAILED, 6),
@@ -441,7 +441,7 @@ mod tests {
         );
         let failed_err =
             wait_outcome_to_result(interpret_wait_result(WAIT_FAILED, 6), 500).unwrap_err();
-        assert!(!is_htp_contention_error(&failed_err), "{failed_err}");
+        assert!(!is_npu_contention_error(&failed_err), "{failed_err}");
         assert!(failed_err.contains("6"), "{failed_err}");
     }
 
@@ -459,17 +459,17 @@ mod tests {
             "device bicubic probe failed: package=QnnHtp.dll; graphExecute=0x178f; graphExecute failed with 0x178f",
             "queueMapping: Unable to import dspqueue on skel for priority 0 err = -1 res 1",
             "Graph tile failed in execution with err 6031",
-            "HTP contention: timed out waiting 30000 ms for Local\\DiscLibraryHexagonHtpMutex",
+            "NPU contention: timed out waiting 30000 ms for Local\\DiscLibraryNpuMutex",
             "deviceCreate=0x3f3; deviceCreate failed with 0x3f3",
             "backendCreate=0x3e9; QNN resource unavailable",
             "dspqueue error while queueing execution",
         ] {
             assert_eq!(
-                classify_htp_error(transient),
-                HtpFailureKind::Contention,
+                classify_npu_error(transient),
+                NpuFailureKind::Contention,
                 "expected Contention for: {transient}"
             );
-            assert!(is_htp_contention_error(transient));
+            assert!(is_npu_contention_error(transient));
         }
 
         for permanent in [
@@ -479,15 +479,15 @@ mod tests {
             "device bicubic impulse phases failed",
             "invalid NHWC convolution dimensions",
             "graphExecute produced nonfinite FP16 at index 3: 0x7d01",
-            "no HTP provider with core API major 2",
+            "no NPU provider with core API major 2",
             "graphFinalize=0x1774; graphFinalize failed with 0x1774",
         ] {
             assert_eq!(
-                classify_htp_error(permanent),
-                HtpFailureKind::Permanent,
+                classify_npu_error(permanent),
+                NpuFailureKind::Permanent,
                 "expected Permanent for: {permanent}"
             );
-            assert!(!is_htp_contention_error(permanent));
+            assert!(!is_npu_contention_error(permanent));
         }
     }
 
@@ -497,7 +497,7 @@ mod tests {
         let mut attempts = 0usize;
         let mut sleeps = Vec::new();
         let value = retry_on_contention(
-            HTP_MAX_RETRIES,
+            NPU_MAX_RETRIES,
             1234,
             |ms| sleeps.push(ms),
             || {
@@ -521,7 +521,7 @@ mod tests {
         let mut perm_attempts = 0usize;
         let mut perm_sleeps = Vec::new();
         let err = retry_on_contention::<(), _, _>(
-            HTP_MAX_RETRIES,
+            NPU_MAX_RETRIES,
             1234,
             |ms| perm_sleeps.push(ms),
             || {
@@ -538,7 +538,7 @@ mod tests {
         let mut exhausted_attempts = 0usize;
         let mut exhausted_sleeps = Vec::new();
         let err = retry_on_contention::<(), _, _>(
-            HTP_MAX_RETRIES,
+            NPU_MAX_RETRIES,
             42,
             |ms| exhausted_sleeps.push(ms),
             || {
@@ -547,10 +547,10 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert_eq!(exhausted_attempts, HTP_MAX_RETRIES + 1);
-        assert_eq!(exhausted_sleeps.len(), HTP_MAX_RETRIES);
-        assert!(err.contains("HTP contention after 7 attempts"), "{err}");
-        assert!(is_htp_contention_error(&err), "{err}");
+        assert_eq!(exhausted_attempts, NPU_MAX_RETRIES + 1);
+        assert_eq!(exhausted_sleeps.len(), NPU_MAX_RETRIES);
+        assert!(err.contains("NPU contention after 7 attempts"), "{err}");
+        assert!(is_npu_contention_error(&err), "{err}");
     }
 
     #[test]
@@ -580,7 +580,7 @@ mod tests {
                 .join()
                 .unwrap()
                 .expect("contended acquire must time out");
-            assert!(is_htp_contention_error(&err), "{err}");
+            assert!(is_npu_contention_error(&err), "{err}");
         }
 
         // 3. 16 concurrent threads serialize strictly (max concurrency == 1)
@@ -596,7 +596,7 @@ mod tests {
                 let completed = Arc::clone(&completed);
                 scope.spawn(move || {
                     for _ in 0..4 {
-                        let _htp = mutex.acquire(Duration::from_secs(5)).unwrap();
+                        let _npu = mutex.acquire(Duration::from_secs(5)).unwrap();
                         let _silence = crate::compute::StdoutSilence::enter_for(Some("verbose"));
                         let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(cur, Ordering::SeqCst);

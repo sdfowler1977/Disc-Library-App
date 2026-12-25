@@ -84,7 +84,7 @@ impl Serve {
             address.starts_with("http://127.0.0.1:"),
             "the server printed {address:?}"
         );
-        let key = fs::read_to_string(data.join("harness-v2.key")).expect("the harness key exists");
+        let key = fs::read_to_string(data.join("harness.key")).expect("the harness key exists");
         Self { child, port, key }
     }
 

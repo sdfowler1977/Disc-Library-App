@@ -155,7 +155,7 @@ fn binary_and_served_delivery_preserve_both_tracks() {
     let mut line = String::new();
     BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
     assert!(line.contains("/mcp"));
-    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(dir.join("harness.key")).unwrap();
     let served = dir.join("served.mp4");
     let input = json!({"source":source,"output":served});
     let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"video_filters","arguments":{"input":input.to_string()}}}).to_string();
