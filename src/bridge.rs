@@ -4573,8 +4573,8 @@ impl State {
             .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
         let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
         let c = Config::load();
-        if !c.mcp {
-            return Err("Enable MCP in Connections first".into());
+        if !(c.mcp || c.extra.serve_acp || c.extra.serve_a2a) {
+            return Err("Enable MCP, ACP or A2A in Connections first".into());
         }
         let mut s = State::default();
         s.bind_port = port;
@@ -4601,9 +4601,22 @@ impl State {
     pub fn configure(&mut self, cfg: &Config, tx: mpsc::Sender<Job>) -> String {
         *self.shared.tx.lock().unwrap() = Some(tx);
         *self.shared.cfg.lock().unwrap() = Some(cfg.clone());
-        self.set(cfg.mcp)
+        self.set_endpoints([cfg.mcp, cfg.extra.serve_acp, cfg.extra.serve_a2a])
     }
-    pub fn set(&mut self, on: bool) -> String {
+    /// Start or stop the headless server for the three interoperability
+    /// endpoints, in MCP, ACP and A2A order. The listener runs while at least
+    /// one endpoint is on, and each route refuses its own request when its
+    /// endpoint is off, so one switched-off endpoint never takes the others
+    /// down with it.
+    pub fn set_endpoints(&mut self, on: [bool; 3]) -> String {
+        {
+            let mut slot = self.shared.cfg.lock().unwrap();
+            let cfg = slot.get_or_insert_with(Config::load);
+            cfg.mcp = on[0];
+            cfg.extra.serve_acp = on[1];
+            cfg.extra.serve_a2a = on[2];
+        }
+        let any = on.iter().any(|on| *on);
         let cfg = self
             .shared
             .cfg
@@ -4611,11 +4624,11 @@ impl State {
             .unwrap()
             .clone()
             .unwrap_or_else(Config::load);
-        if !on {
+        if !any {
             self.server = None;
             self.bind.clear();
             self.key.clear();
-            return "Off   /   Enable MCP and apply to start".into();
+            return "Off   /   Enable an endpoint and apply to start".into();
         }
         let ip = if cfg.share {
             match net::overlay() {
@@ -5073,6 +5086,45 @@ impl App for Desktop {
     }
     fn events(&self) -> V {
         self.studio.events()
+    }
+    fn endpoints(&self) -> [bool; 3] {
+        match self.cfg.lock().unwrap().as_ref() {
+            Some(cfg) => [cfg.mcp, cfg.extra.serve_acp, cfg.extra.serve_a2a],
+            None => [false; 3],
+        }
+    }
+    fn ai_answer(&self, goal: &str, context: &str, image: Option<&str>) -> R<String> {
+        let home = crate::queue::home();
+        let registry = crate::ai_providers::Registry::read(&crate::ai_providers::config_path(&home))?;
+        let plan = match registry.select(crate::ai_providers::Capability::Text) {
+            crate::ai_providers::Selection::Ready(plan) => plan,
+            crate::ai_providers::Selection::Unavailable { reason, note } => {
+                return Err(format!("{} ({})", note, reason.name()))
+            }
+        };
+        let mut task = crate::ai_providers::Task::new(goal);
+        if !context.is_empty() {
+            task = task.with_context(context);
+        }
+        if let Some(image) = image {
+            task.image = Some(image.to_owned());
+        }
+        let mut last = String::from("No configured AI answered");
+        for provider in std::iter::once(plan.primary).chain(plan.fallback) {
+            let transport: Box<dyn crate::ai_providers::Transport> = match provider.endpoint {
+                crate::ai_providers::Endpoint::Http { .. } => {
+                    Box::new(crate::ai_providers::HttpTransport)
+                }
+                crate::ai_providers::Endpoint::Stdio { .. } => {
+                    Box::new(crate::ai_providers::StdioTransport::new())
+                }
+            };
+            match provider.call(&task, transport.as_ref()) {
+                Ok(reply) => return Ok(reply.text),
+                Err(message) => last = message,
+            }
+        }
+        Err(last)
     }
     fn tools(&self) -> Vec<V> {
         self.build_tools(true)

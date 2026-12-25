@@ -29,6 +29,8 @@ const QUEUE: &str = "movie://queue";
 const EVENTS: &str = "studio://events";
 const DNS: &str = "_disc-library._tcp.local.";
 pub const VERSION: &str = "2025-11-25";
+/// The agent protocol version the ACP endpoint speaks.
+const ACP_VERSION: &str = "1";
 static IO: Mutex<()> = Mutex::new(());
 /// The product's own engine, registered by the first listener that starts.
 /// A local peer is answered in process by this engine; while no listener has
@@ -118,6 +120,20 @@ pub trait App: Send + Sync + 'static {
     }
     fn dispatch(&self, method: &str, args: &V) -> R<V>;
     fn output(&self, job: &str) -> R<PathBuf>;
+    /// Which interoperability endpoints this app serves, in MCP, ACP and A2A
+    /// order. The listener checks this per request, so an endpoint that is
+    /// switched off refuses its own route and leaves the other routes alone.
+    fn endpoints(&self) -> [bool; 3] {
+        [true, true, true]
+    }
+    /// Answer a plain-text goal with the configured AI provider, when this
+    /// app has one. The deterministic command path never needs it; an app
+    /// without a provider reports the door closed and the caller stays
+    /// truthful about it.
+    fn ai_answer(&self, goal: &str, context: &str, image: Option<&str>) -> R<String> {
+        let _ = (goal, context, image);
+        Err("No AI provider is configured".into())
+    }
     /// The structured event log of the app's live surfaces. An app without
     /// one answers Null and the event resource stays quiet.
     fn events(&self) -> V {
@@ -620,6 +636,501 @@ pub fn in_process(call: &V) -> Option<V> {
     }
 }
 
+/// One ACP session an agent host opened on this surface.
+struct AcpSession {
+    id: String,
+    created: u128,
+    cancelled: bool,
+}
+
+/// The open ACP sessions, oldest first. The table is bounded so a long-lived
+/// surface never grows it without limit.
+static SESSIONS: Mutex<Vec<AcpSession>> = Mutex::new(Vec::new());
+/// The largest number of sessions one surface keeps open.
+const SESSION_LIMIT: usize = 64;
+
+fn millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default()
+}
+
+/// Open one ACP session and return its identifier.
+fn acp_open_session() -> String {
+    let id = random();
+    let mut sessions = SESSIONS.lock().unwrap();
+    while sessions.len() >= SESSION_LIMIT {
+        sessions.remove(0);
+    }
+    sessions.push(AcpSession {
+        id: id.clone(),
+        created: millis(),
+        cancelled: false,
+    });
+    id
+}
+
+/// Report whether a session is cancelled. `None` means the surface has never
+/// opened that session.
+fn acp_session_cancelled(id: &str) -> Option<bool> {
+    SESSIONS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|session| session.id == id)
+        .map(|session| session.cancelled)
+}
+
+/// Set a session's cancelled state. `false` means the session is unknown.
+fn acp_session_set_cancelled(id: &str, cancelled: bool) -> bool {
+    if let Some(session) = SESSIONS
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|session| session.id == id)
+    {
+        session.cancelled = cancelled;
+        return true;
+    }
+    false
+}
+
+/// Read one JSON-RPC envelope and answer it on an agent endpoint. `None`
+/// means the request was a notification, which carries no answer. The
+/// envelope rules both agent endpoints share live here; the method tables
+/// live in [`acp_method`] and [`a2a_method`].
+fn agent_envelope(a: &dyn App, call: &V, acp: bool) -> Option<V> {
+    let id = call.get("id")?.clone();
+    let wrap = |outcome: Result<V, (i64, String)>| match outcome {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err((code, message)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
+    };
+    if call["jsonrpc"] != "2.0" {
+        return Some(wrap(Err((-32600, "Invalid Request: the jsonrpc field must be \"2.0\"".into()))));
+    }
+    let Some(method) = call["method"].as_str() else {
+        return Some(wrap(Err((-32600, "Invalid Request: the method field is required".into()))));
+    };
+    let params = match call.get("params") {
+        None => json!({}),
+        Some(params) if params.is_object() => params.clone(),
+        Some(_) => {
+            return Some(wrap(Err((
+                -32602,
+                "Invalid params: the params field must be a JSON object".into(),
+            ))))
+        }
+    };
+    let outcome = if acp {
+        acp_method(a, method, &params)
+    } else {
+        a2a_method(a, method, &params)
+    };
+    Some(wrap(outcome))
+}
+
+/// The ACP method table: session control for a connected agent host.
+fn acp_method(a: &dyn App, method: &str, p: &V) -> Result<V, (i64, String)> {
+    match method {
+        "initialize" => {
+            acp_initialize_params(p).map_err(|e| (-32602, e))?;
+            Ok(json!({
+                "protocolVersion": ACP_VERSION,
+                "capabilities": {
+                    "sessions": {"create": true, "prompt": true, "cancel": true},
+                    "prompt": {"image": true, "resource": true},
+                },
+                "serverInfo": {"name": a.name(), "version": VERSION},
+            }))
+        }
+        "session/new" => {
+            acp_new_session_params(p).map_err(|e| (-32602, e))?;
+            Ok(json!({"sessionId": acp_open_session()}))
+        }
+        "session/prompt" => acp_prompt(a, p),
+        "session/cancel" => {
+            let id = acp_cancel_params(p).map_err(|e| (-32602, e))?;
+            match acp_session_set_cancelled(&id, true) {
+                true => Ok(json!({"sessionId": id, "stopReason": "cancelled"})),
+                false => Err((-32602, format!("Unknown session {id}"))),
+            }
+        }
+        _ => Err((-32601, format!("Unknown ACP method {method}"))),
+    }
+}
+
+/// Check the `initialize` parameters of an ACP request.
+fn acp_initialize_params(p: &V) -> R<()> {
+    let Some(map) = p.as_object() else {
+        return Err("Expected a JSON object".into());
+    };
+    for (key, value) in map {
+        match key.as_str() {
+            "protocolVersion" => {
+                if !value.is_string() {
+                    return Err("protocolVersion must be a string".into());
+                }
+            }
+            "clientInfo" => {
+                let Some(info) = value.as_object() else {
+                    return Err("clientInfo must be a JSON object".into());
+                };
+                for (field, item) in info {
+                    match field.as_str() {
+                        "name" | "version" => {
+                            if !item.is_string() {
+                                return Err(format!("clientInfo.{field} must be a string"));
+                            }
+                        }
+                        other => return Err(format!("Unknown clientInfo field {other:?}")),
+                    }
+                }
+            }
+            other => return Err(format!("Unknown initialize field {other:?}")),
+        }
+    }
+    Ok(())
+}
+
+/// Check the `session/new` parameters of an ACP request. A session does not
+/// relocate the product's root or attach servers, so a supplied value is
+/// accepted and stays unused.
+fn acp_new_session_params(p: &V) -> R<()> {
+    let Some(map) = p.as_object() else {
+        return Err("Expected a JSON object".into());
+    };
+    for (key, value) in map {
+        match key.as_str() {
+            "cwd" => {
+                if !value.is_string() {
+                    return Err("cwd must be a string".into());
+                }
+            }
+            "mcpServers" => {
+                if !value.is_array() {
+                    return Err("mcpServers must be an array".into());
+                }
+            }
+            other => return Err(format!("Unknown session.new field {other:?}")),
+        }
+    }
+    Ok(())
+}
+
+/// Check the `session/cancel` parameters and return the session identifier.
+fn acp_cancel_params(p: &V) -> R<String> {
+    let Some(map) = p.as_object() else {
+        return Err("Expected a JSON object".into());
+    };
+    for key in map.keys() {
+        if key != "sessionId" {
+            return Err(format!("Unknown session.cancel field {key:?}"));
+        }
+    }
+    Ok(field(p, "sessionId")?.to_owned())
+}
+
+/// Run one ACP prompt. The session must be one this surface opened, and a
+/// prompt reactivates a cancelled session. The prompt text is either a
+/// structured operation command or a plain-text goal.
+fn acp_prompt(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
+    let map = p
+        .as_object()
+        .ok_or((-32602, "Expected a JSON object".to_string()))?;
+    for (key, value) in map {
+        match key.as_str() {
+            "sessionId" | "prompt" => {}
+            "_meta" => {
+                if !value.is_object() {
+                    return Err((-32602, "_meta must be a JSON object".into()));
+                }
+            }
+            other => return Err((-32602, format!("Unknown session.prompt field {other:?}"))),
+        }
+    }
+    let session = field(p, "sessionId")
+        .map_err(|e| (-32602, e))?
+        .to_owned();
+    if acp_session_cancelled(&session).is_none() {
+        return Err((
+            -32602,
+            format!("Unknown session {session}. Open one with session/new first"),
+        ));
+    }
+    acp_session_set_cancelled(&session, false);
+    let blocks = p["prompt"]
+        .as_array()
+        .filter(|blocks| !blocks.is_empty())
+        .ok_or((-32602, "prompt must be a non-empty array".to_string()))?;
+    let mut text = Vec::new();
+    let mut context = Vec::new();
+    let mut image = None;
+    for (i, block) in blocks.iter().enumerate() {
+        let obj = block
+            .as_object()
+            .ok_or((-32602, format!("Prompt block {i} must be a JSON object")))?;
+        let kind = obj
+            .get("type")
+            .and_then(V::as_str)
+            .ok_or((-32602, format!("Prompt block {i} needs a type")))?;
+        match kind {
+            "text" => {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "type" | "text") {
+                        return Err((-32602, format!("Unknown text block field {key:?}")));
+                    }
+                }
+                let value = obj
+                    .get("text")
+                    .and_then(V::as_str)
+                    .filter(|text| !text.is_empty())
+                    .ok_or((-32602, "A text block needs text".to_string()))?;
+                text.push(value);
+            }
+            "image" => {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "type" | "data" | "mimeType") {
+                        return Err((-32602, format!("Unknown image block field {key:?}")));
+                    }
+                }
+                let data = obj
+                    .get("data")
+                    .and_then(V::as_str)
+                    .filter(|data| !data.is_empty())
+                    .ok_or((-32602, "An image block needs data".to_string()))?;
+                image = Some(data.to_owned());
+            }
+            "resource" => {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "type" | "resource") {
+                        return Err((-32602, format!("Unknown resource block field {key:?}")));
+                    }
+                }
+                let resource = obj
+                    .get("resource")
+                    .and_then(V::as_object)
+                    .ok_or((-32602, "A resource block needs a resource object".to_string()))?;
+                let uri = resource.get("uri").and_then(V::as_str).unwrap_or("").trim();
+                let detail = resource
+                    .get("text")
+                    .and_then(V::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if uri.is_empty() && detail.is_empty() {
+                    return Err((-32602, "A resource block needs a uri or text".into()));
+                }
+                let note = [uri, detail]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                context.push(format!("resource {note}"));
+            }
+            other => return Err((-32602, format!("Unknown prompt block type {other:?}"))),
+        }
+    }
+    let goal = text.join("\n\n");
+    if goal.is_empty() {
+        return Err((-32602, "The prompt carries no text".into()));
+    }
+    let answer = interop_run(a, &goal, &context.join("\n"), image.as_deref())
+        .map_err(|e| (-32603, e))?;
+    Ok(json!({
+        "content": [{"type": "text", "text": answer, "stopReason": "end_turn"}],
+        "stopReason": "end_turn",
+    }))
+}
+
+/// The A2A method table: task exchange with another instance.
+fn a2a_method(a: &dyn App, method: &str, p: &V) -> Result<V, (i64, String)> {
+    match method {
+        "message/send" => a2a_message_send(a, p),
+        _ => Err((-32601, format!("Unknown A2A method {method}"))),
+    }
+}
+
+/// Run one A2A task exchange. The message is validated strictly; its text
+/// parts carry the task and the product's engine executes it. The peer file
+/// the serve controls manage pairs the two instances, and the bearer key
+/// authenticates this exchange.
+fn a2a_message_send(a: &dyn App, p: &V) -> Result<V, (i64, String)> {
+    let map = p
+        .as_object()
+        .ok_or((-32602, "Expected a JSON object".to_string()))?;
+    for (key, value) in map {
+        match key.as_str() {
+            "message" => {}
+            "metadata" | "configuration" => {
+                if !value.is_object() {
+                    return Err((-32602, format!("The {key} field must be a JSON object")));
+                }
+            }
+            other => return Err((-32602, format!("Unknown message/send field {other:?}"))),
+        }
+    }
+    let message = p["message"]
+        .as_object()
+        .ok_or((-32602, "message/send needs a message object".to_string()))?;
+    if !matches!(
+        message.get("role").and_then(V::as_str),
+        Some("user") | Some("agent")
+    ) {
+        return Err((-32602, "The message role must be user or agent".into()));
+    }
+    field(&p["message"], "messageId")
+        .map_err(|e| (-32602, e))?;
+    for (key, value) in message {
+        match key.as_str() {
+            "role" | "messageId" | "parts" => {}
+            "taskId" => {
+                if !value.is_string() {
+                    return Err((-32602, "taskId must be a string".into()));
+                }
+            }
+            "referenceTaskIds" => {
+                let Some(items) = value.as_array() else {
+                    return Err((-32602, "referenceTaskIds must be an array".into()));
+                };
+                if !items.iter().all(|item| item.is_string()) {
+                    return Err((-32602, "referenceTaskIds must hold strings".into()));
+                }
+            }
+            "metadata" | "extensions" => {
+                if !value.is_object() && !value.is_array() {
+                    return Err((-32602, format!("The {key} field must be a JSON object or array")));
+                }
+            }
+            other => return Err((-32602, format!("Unknown message field {other:?}"))),
+        }
+    }
+    let parts = message
+        .get("parts")
+        .and_then(V::as_array)
+        .filter(|parts| !parts.is_empty())
+        .ok_or((-32602, "The message needs a non-empty parts array".to_string()))?;
+    let mut text = Vec::new();
+    let mut context = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let obj = part
+            .as_object()
+            .ok_or((-32602, format!("Message part {i} must be a JSON object")))?;
+        let kind = obj
+            .get("kind")
+            .and_then(V::as_str)
+            .ok_or((-32602, format!("Message part {i} needs a kind")))?;
+        match kind {
+            "text" => {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "kind" | "text") {
+                        return Err((-32602, format!("Unknown text part field {key:?}")));
+                    }
+                }
+                let value = obj
+                    .get("text")
+                    .and_then(V::as_str)
+                    .filter(|text| !text.is_empty())
+                    .ok_or((-32602, "A text part needs text".to_string()))?;
+                text.push(value);
+            }
+            "file" => {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "kind" | "file") {
+                        return Err((-32602, format!("Unknown file part field {key:?}")));
+                    }
+                }
+                let file = obj
+                    .get("file")
+                    .and_then(V::as_object)
+                    .ok_or((-32602, "A file part needs a file object".to_string()))?;
+                for key in file.keys() {
+                    if !matches!(key.as_str(), "uri" | "bytes" | "name" | "mimeType") {
+                        return Err((-32602, format!("Unknown file field {key:?}")));
+                    }
+                }
+                let name = file.get("name").and_then(V::as_str).unwrap_or("").trim();
+                let uri = file.get("uri").and_then(V::as_str).unwrap_or("").trim();
+                if name.is_empty() && uri.is_empty() {
+                    return Err((-32602, "A file part needs a name or a uri".into()));
+                }
+                context.push(format!(
+                    "file {}",
+                    if name.is_empty() { uri } else { name }
+                ));
+            }
+            "data" => {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "kind" | "data") {
+                        return Err((-32602, format!("Unknown data part field {key:?}")));
+                    }
+                }
+                let data = obj
+                    .get("data")
+                    .and_then(V::as_object)
+                    .ok_or((-32602, "A data part needs a data object".to_string()))?;
+                context.push(format!("data {}", V::Object(data.clone())));
+            }
+            other => return Err((-32602, format!("Unknown message part kind {other:?}"))),
+        }
+    }
+    let goal = text.join("\n\n");
+    if goal.is_empty() {
+        return Err((-32602, "The message carries no text".into()));
+    }
+    let answer = interop_run(a, &goal, &context.join("\n"), None).map_err(|e| (-32603, e))?;
+    let context_id = message
+        .get("taskId")
+        .and_then(V::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    Ok(json!({
+        "kind": "task",
+        "taskId": random(),
+        "contextId": if context_id.is_empty() { random() } else { context_id },
+        "status": {
+            "state": "completed",
+            "message": {
+                "role": "agent",
+                "messageId": random(),
+                "parts": [{"kind": "text", "text": answer}],
+            },
+        },
+        "artifacts": [{"artifactId": random(), "parts": [{"kind": "text", "text": answer}]}],
+    }))
+}
+
+/// Run one interop task on the product's engine.
+///
+/// The text is either a structured operation command, which the product's
+/// own catalog validates and the deterministic engine executes, or a
+/// plain-text goal, which the configured AI provider answers. Attachments
+/// travel with the AI path only: a structured command carries JSON.
+fn interop_run(a: &dyn App, text: &str, context: &str, image: Option<&str>) -> R<String> {
+    let goal = text.trim();
+    if let Ok(value) = serde_json::from_str::<V>(goal) {
+        if let Some(map) = value.as_object() {
+            if let Some(operation) = map.get("operation").and_then(V::as_str) {
+                if image.is_some() || !context.is_empty() {
+                    return Err(
+                        "A structured operation command carries JSON only; attachments are answered by the AI path"
+                            .into(),
+                    );
+                }
+                let arguments = map.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                if !arguments.is_object() {
+                    return Err("The arguments of an operation command must be a JSON object".into());
+                }
+                return command(a, operation, &arguments).map(|result| result.to_string());
+            }
+            if goal.starts_with('{') {
+                return Err("A JSON command carries {\"operation\": name, \"arguments\": {...}}".into());
+            }
+        }
+    }
+    a.ai_answer(goal, context, image)
+}
+
 fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
     write!(s,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{h}\r\n",b.len()).s()?;
     s.write_all(b).s()
@@ -703,6 +1214,14 @@ fn serve(
     let method = req.method.unwrap_or("");
     let json = "Content-Type: application/json\r\n";
     if path == "/mcp" {
+        if !a.endpoints()[0] {
+            let id = serde_json::from_slice::<V>(&b)
+                .ok()
+                .and_then(|call| call.get("id").cloned())
+                .unwrap_or(V::Null);
+            let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"The MCP endpoint is switched off"}});
+            return reply(&mut s, "200 OK", json, body.to_string().as_bytes());
+        }
         if !matches!(
             get("MCP-Protocol-Version"),
             "" | "2025-03-26" | "2025-06-18" | "2025-11-25"
@@ -802,6 +1321,32 @@ fn serve(
         return match rpc(a, &call) {
             None => reply(&mut s, "202 Accepted", "", b""),
             Some(x) => reply(&mut s, "200 OK", &reply_headers, x.to_string().as_bytes()),
+        };
+    }
+    if path == "/acp" || path == "/a2a" {
+        let acp = path == "/acp";
+        let slot = if acp { 1 } else { 2 };
+        let name = if acp { "ACP" } else { "A2A" };
+        if method != "POST" {
+            return reply(&mut s, "405 Method Not Allowed", "Allow: POST\r\n", b"");
+        }
+        let call = match serde_json::from_slice::<V>(&b) {
+            Ok(x) => x,
+            Err(_) => return reply(
+                &mut s,
+                "400 Bad Request",
+                json,
+                br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#,
+            ),
+        };
+        if !a.endpoints()[slot] {
+            let id = call.get("id").cloned().unwrap_or(V::Null);
+            let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("The {name} endpoint is switched off")}});
+            return reply(&mut s, "200 OK", json, body.to_string().as_bytes());
+        }
+        return match agent_envelope(a, &call, acp) {
+            None => reply(&mut s, "202 Accepted", "", b""),
+            Some(x) => reply(&mut s, "200 OK", json, x.to_string().as_bytes()),
         };
     }
     let action = (|| -> R<()> {
@@ -1568,6 +2113,330 @@ mod checks {
         let peer = Client::load(&file).unwrap();
         let pong = peer.rpc("ping", json!({})).unwrap();
         assert_eq!(pong, json!({}));
+        drop(server);
+        fs::remove_dir_all(root).unwrap();
+    }
+    struct Agent {
+        root: PathBuf,
+        on: [bool; 3],
+    }
+    impl App for Agent {
+        fn name(&self) -> &str {
+            "test"
+        }
+        fn root(&self) -> PathBuf {
+            self.root.clone()
+        }
+        fn queue(&self) -> V {
+            json!([])
+        }
+        fn tools(&self) -> Vec<V> {
+            vec![]
+        }
+        fn endpoints(&self) -> [bool; 3] {
+            self.on
+        }
+        fn dispatch(&self, _: &str, _: &V) -> R<V> {
+            Err("Rejected".into())
+        }
+        fn output(&self, id: &str) -> R<PathBuf> {
+            input(&self.root, id)
+        }
+    }
+    #[test]
+    fn acp_methods_answer_and_validate_strictly() {
+        let root = std::env::temp_dir().join(random());
+        fs::create_dir(&root).unwrap();
+        let app = Agent {
+            root: root.clone(),
+            on: [true; 3],
+        };
+        let envelope = |method: &str, params: V| {
+            agent_envelope(
+                &app,
+                &json!({"jsonrpc":"2.0","id":7,"method":method,"params":params}),
+                true,
+            )
+        };
+        let hello = envelope(
+            "initialize",
+            json!({"protocolVersion":"1","clientInfo":{"name":"host","version":"1"}}),
+        )
+        .unwrap();
+        assert_eq!(hello["id"], json!(7));
+        assert_eq!(hello["result"]["protocolVersion"], ACP_VERSION);
+        assert_eq!(hello["result"]["serverInfo"]["name"], "test");
+        assert_eq!(hello["result"]["capabilities"]["sessions"]["create"], true);
+        assert_eq!(hello["result"]["capabilities"]["prompt"]["image"], true);
+        let bad = envelope("initialize", json!({"protocolVersion": 1})).unwrap();
+        assert_eq!(bad["error"]["code"], -32602);
+        let session = envelope("session/new", json!({"cwd": "/tmp"})).unwrap();
+        let id = session["result"]["sessionId"].as_str().unwrap().to_owned();
+        assert!(!id.is_empty());
+        let structured = json!({"operation":"get_capabilities"});
+        let prompt = envelope(
+            "session/prompt",
+            json!({"sessionId": id, "prompt":[{"type":"text","text":structured.to_string()}]}),
+        )
+        .unwrap();
+        assert_eq!(prompt["result"]["stopReason"], "end_turn");
+        assert_eq!(prompt["result"]["content"][0]["stopReason"], "end_turn");
+        let answer: V =
+            serde_json::from_str(prompt["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(answer["server"], "test");
+        let goal = envelope(
+            "session/prompt",
+            json!({"sessionId": id, "prompt":[{"type":"text","text":"describe the disc"}]}),
+        )
+        .unwrap();
+        assert_eq!(goal["error"]["code"], -32603);
+        let unknown = envelope(
+            "session/prompt",
+            json!({"sessionId":"absent","prompt":[{"type":"text","text":"x"}]}),
+        )
+        .unwrap();
+        assert_eq!(unknown["error"]["code"], -32602);
+        assert!(unknown["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("session/new"));
+        let cancel = envelope("session/cancel", json!({"sessionId": id})).unwrap();
+        assert_eq!(cancel["result"]["stopReason"], "cancelled");
+        let absent = envelope("session/cancel", json!({"sessionId":"absent"})).unwrap();
+        assert_eq!(absent["error"]["code"], -32602);
+        let again = envelope(
+            "session/prompt",
+            json!({"sessionId": id, "prompt":[{"type":"text","text":structured.to_string()}]}),
+        )
+        .unwrap();
+        assert!(again["result"].is_object());
+        let notification = agent_envelope(
+            &app,
+            &json!({"jsonrpc":"2.0","method":"session/new","params":{}}),
+            true,
+        );
+        assert!(notification.is_none());
+        let version = agent_envelope(&app, &json!({"jsonrpc":"1.0","id":1,"method":"initialize"}), true).unwrap();
+        assert_eq!(version["error"]["code"], -32600);
+        let params = agent_envelope(&app, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":5}), true).unwrap();
+        assert_eq!(params["error"]["code"], -32602);
+        let unknown_method = envelope("session/bogus", json!({})).unwrap();
+        assert_eq!(unknown_method["error"]["code"], -32601);
+        let block = envelope(
+            "session/prompt",
+            json!({"sessionId": id, "prompt":[{"type":"audio","data":"x"}]}),
+        )
+        .unwrap();
+        assert_eq!(block["error"]["code"], -32602);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn a2a_message_send_runs_tasks_and_validates_messages() {
+        let root = std::env::temp_dir().join(random());
+        fs::create_dir(&root).unwrap();
+        let app = Agent {
+            root: root.clone(),
+            on: [true; 3],
+        };
+        let send = |message: V| {
+            agent_envelope(
+                &app,
+                &json!({"jsonrpc":"2.0","id":3,"method":"message/send","params":{"message":message}}),
+                false,
+            )
+            .unwrap()
+        };
+        let structured = json!({"operation":"get_capabilities"});
+        let task = send(json!({"role":"user","messageId":"m-1","parts":[{"kind":"text","text":structured.to_string()}]}));
+        assert_eq!(task["result"]["kind"], "task");
+        assert_eq!(task["result"]["status"]["state"], "completed");
+        assert_eq!(task["result"]["status"]["message"]["role"], "agent");
+        assert!(!task["result"]["taskId"].as_str().unwrap().is_empty());
+        assert!(!task["result"]["contextId"].as_str().unwrap().is_empty());
+        let text = task["result"]["artifacts"][0]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
+        let answer: V = serde_json::from_str(text).unwrap();
+        assert_eq!(answer["server"], "test");
+        let follow = send(json!({"role":"user","messageId":"m-2","taskId":"ctx-9","parts":[{"kind":"text","text":structured.to_string()}]}));
+        assert_eq!(follow["result"]["contextId"], "ctx-9");
+        let attached = send(json!({"role":"user","messageId":"m-3","parts":[
+            {"kind":"text","text":structured.to_string()},
+            {"kind":"data","data":{"size":4}}]}));
+        assert_eq!(attached["error"]["code"], -32603);
+        let role = send(json!({"role":"system","messageId":"m","parts":[{"kind":"text","text":"x"}]}));
+        assert_eq!(role["error"]["code"], -32602);
+        let norole = send(json!({"messageId":"m","parts":[{"kind":"text","text":"x"}]}));
+        assert_eq!(norole["error"]["code"], -32602);
+        let empty = send(json!({"role":"user","messageId":"m","parts":[]}));
+        assert_eq!(empty["error"]["code"], -32602);
+        let kind = send(json!({"role":"user","messageId":"m","parts":[{"kind":"audio","text":"x"}]}));
+        assert_eq!(kind["error"]["code"], -32602);
+        let file = send(json!({"role":"user","messageId":"m","parts":[{"kind":"file","file":{"mimeType":"video/mp4"}}]}));
+        assert_eq!(file["error"]["code"], -32602);
+        let extra = send(json!({"role":"user","messageId":"m","parts":[{"kind":"text","text":"x"}],"extra":1}));
+        assert_eq!(extra["error"]["code"], -32602);
+        let method = agent_envelope(
+            &app,
+            &json!({"jsonrpc":"2.0","id":3,"method":"tasks/get","params":{}}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(method["error"]["code"], -32601);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn acp_and_a2a_endpoints_serve_over_http_and_refuse_when_switched_off() {
+        let root = std::env::temp_dir().join(random());
+        fs::create_dir(&root).unwrap();
+        let key = random();
+        let peer_file = |dir: &Path, port: u16| {
+            let file = dir.join(format!("peer-{port}.peer"));
+            fs::write(&file, format!("127.0.0.1:{port}\n{key}")).unwrap();
+            Client::load(&file).unwrap()
+        };
+        let server = listen(
+            Arc::new(Agent {
+                root: root.clone(),
+                on: [true, true, true],
+            }),
+            &key,
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+        let peer = peer_file(&root, server.port());
+        let call = |path: &str, method: &str, params: V| -> V {
+            let body = peer
+                .http(
+                    "POST",
+                    path,
+                    "Content-Type: application/json\r\n",
+                    json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        };
+        let hello = call("/acp", "initialize", json!({"protocolVersion":"1"}));
+        assert_eq!(hello["result"]["protocolVersion"], ACP_VERSION);
+        let session = call("/acp", "session/new", json!({}));
+        let id = session["result"]["sessionId"].as_str().unwrap().to_owned();
+        let prompt = call(
+            "/acp",
+            "session/prompt",
+            json!({"sessionId": id, "prompt":[{"type":"text","text":"{\"operation\":\"list_jobs\"}"}]}),
+        );
+        assert_eq!(
+            serde_json::from_str::<V>(prompt["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap(),
+            json!({"total":0,"jobs":[]})
+        );
+        let task = call(
+            "/a2a",
+            "message/send",
+            json!({"message":{"role":"user","messageId":"m","parts":[{"kind":"text","text":"{\"operation\":\"list_jobs\"}"}]}}),
+        );
+        assert_eq!(task["result"]["kind"], "task");
+        assert_eq!(task["result"]["status"]["state"], "completed");
+        let notified = peer
+            .http(
+                "POST",
+                "/acp",
+                "Content-Type: application/json\r\n",
+                json!({"jsonrpc":"2.0","method":"session/new","params":{}})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        assert!(notified.is_empty());
+        assert!(peer.http("GET", "/acp", "", &[]).is_err());
+        let mcp_only = listen(
+            Arc::new(Agent {
+                root: root.clone(),
+                on: [true, false, false],
+            }),
+            &key,
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+        let peer = peer_file(&root, mcp_only.port());
+        let call = |path: &str, method: &str, params: V| -> V {
+            let body = peer
+                .http(
+                    "POST",
+                    path,
+                    "Content-Type: application/json\r\n",
+                    json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        };
+        assert_eq!(peer.rpc("ping", json!({})).unwrap(), json!({}));
+        let acp_off = call("/acp", "initialize", json!({"protocolVersion":"1"}));
+        assert_eq!(acp_off["error"]["code"], -32601);
+        assert!(acp_off["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("The ACP endpoint is switched off"));
+        let a2a_off = call(
+            "/a2a",
+            "message/send",
+            json!({"message":{"role":"user","messageId":"m","parts":[{"kind":"text","text":"x"}]}}),
+        );
+        assert_eq!(a2a_off["error"]["code"], -32601);
+        assert!(a2a_off["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("The A2A endpoint is switched off"));
+        let agent_only = listen(
+            Arc::new(Agent {
+                root: root.clone(),
+                on: [false, true, true],
+            }),
+            &key,
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+        let peer = peer_file(&root, agent_only.port());
+        let mcp_off = peer
+            .http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let mcp_off: V = serde_json::from_slice(&mcp_off).unwrap();
+        assert_eq!(mcp_off["error"]["code"], -32601);
+        assert!(mcp_off["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("The MCP endpoint is switched off"));
+        let hello = peer
+            .http(
+                "POST",
+                "/acp",
+                "Content-Type: application/json\r\n",
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1"}})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let hello: V = serde_json::from_slice(&hello).unwrap();
+        assert_eq!(hello["result"]["protocolVersion"], ACP_VERSION);
+        drop(mcp_only);
+        drop(agent_only);
         drop(server);
         fs::remove_dir_all(root).unwrap();
     }

@@ -408,13 +408,12 @@ pub struct ServeControls {
 impl ServeControls {
     /// Read the controls from a saved configuration.
     ///
-    /// The configuration carries the MCP endpoint, the binding and the
-    /// announcement. The agent endpoint switches are held here for the session,
-    /// because the configuration has no field for them yet.
+    /// The configuration carries every endpoint switch, the binding and the
+    /// announcement.
     pub fn load(cfg: &Config) -> Self {
         let overlay = if cfg.share { Binding::overlay() } else { None };
         Self {
-            enabled: [cfg.mcp, false, false],
+            enabled: [cfg.mcp, cfg.extra.serve_acp, cfg.extra.serve_a2a],
             binding: overlay.map(Binding::Overlay).unwrap_or(Binding::Loopback),
             port: overrides::resolve_serve_port(&cfg.extra)
                 .value
@@ -428,10 +427,12 @@ impl ServeControls {
 
     /// Write the controls back into a configuration.
     ///
-    /// Writes the MCP endpoint, the binding, the announcement and the port. The
-    /// agent endpoint switches are not carried by the configuration.
+    /// Writes every endpoint switch, the binding, the announcement and the
+    /// port.
     pub fn store(&self, cfg: &mut Config) {
         cfg.mcp = self.enabled[Endpoint::Mcp as usize];
+        cfg.extra.serve_acp = self.enabled[Endpoint::Acp as usize];
+        cfg.extra.serve_a2a = self.enabled[Endpoint::A2a as usize];
         cfg.share = matches!(self.binding, Binding::Overlay(_));
         cfg.advertise = self.discovery.advertise;
         cfg.extra.serve_port = (self.port != SERVE_PORT).then_some(self.port);
@@ -524,10 +525,10 @@ impl ServeControls {
 
     /// Start or stop the listener to match the controls.
     ///
-    /// The binding and the announcement come from the configuration the state
-    /// holds, so store the controls into that configuration first.
+    /// The endpoint switches go into the state's configuration; the listener
+    /// runs while any endpoint is on.
     pub fn apply(&self, state: &mut bridge::State) -> String {
-        state.set(self.enabled.iter().any(|on| *on))
+        state.set_endpoints(self.enabled)
     }
 
     /// Whether a peer is paired for task exchange.
@@ -1060,6 +1061,7 @@ mod tests {
         assert!(cfg.mcp);
         assert!(cfg.share);
         assert!(cfg.advertise);
+        assert!(cfg.extra.serve_a2a);
         assert_eq!(cfg.extra.serve_port, Some(19000));
 
         let loaded = ServeControls::load(&cfg);
@@ -1074,8 +1076,8 @@ mod tests {
         }
         assert_eq!(loaded.port, 19000);
         assert_eq!(loaded.discovery.advertise, true);
-        // The agent endpoint switches are held for the session.
-        assert!(!loaded.enabled[Endpoint::A2a as usize]);
+        // Every endpoint switch round-trips through the configuration.
+        assert!(loaded.enabled[Endpoint::A2a as usize]);
 
         // Storing the default port leaves the configuration without one.
         assert!(controls.set_port(SERVE_PORT).is_ok());
