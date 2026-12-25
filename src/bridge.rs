@@ -5058,6 +5058,7 @@ impl Desktop {
                     "codec": {"type": "string", "enum": ["hevc", "av1"]},
                     "denoise": {"type": "boolean"},
                     "sharpen": {"type": "boolean"},
+                    "overwrite": {"type": "boolean"},
                     "qp": {"type": "integer", "minimum": 0, "maximum": 51},
                     "bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": 4294967295u64},
                     "backend": {"type": "string", "minLength": 0},
@@ -5228,7 +5229,6 @@ impl App for Desktop {
                     return Err("Operation input must be a JSON object or JSON text".into());
                 }
                 Some(V::Null) | None => x.to_string(),
-                None => x.to_string(),
                 _ => return Err("Operation input must be a JSON object or JSON text".into()),
             };
             if k == "capture_studio_widgets" {
@@ -7245,6 +7245,7 @@ audio_mute track=1 mute=false
         assert_eq!(props["bitrate_kbps"]["minimum"], 1);
         assert_eq!(props["denoise"]["type"], "boolean");
         assert_eq!(props["sharpen"]["type"], "boolean");
+        assert_eq!(props["overwrite"]["type"], "boolean");
 
         // 2. All 3 settings write surfaces reject path fields (source, output, weights),
         //    unknown fields, null/wrong types, odd/non-positive dimensions, and invalid ranges.
@@ -7263,6 +7264,8 @@ audio_mute track=1 mute=false
             r#"{"codec":""}"#,
             r#"{"denoise":"true"}"#,
             r#"{"sharpen":null}"#,
+            r#"{"overwrite":"true"}"#,
+            r#"{"overwrite":null}"#,
             r#"{"qp":52}"#,
             r#"{"qp":-1}"#,
             r#"{"bitrate_kbps":0}"#,

@@ -1291,8 +1291,8 @@ fn operations_widget_preserves_all_39_master_controls_plus_vhs_and_valid_digest(
     let controls = ops["controls"].as_object().unwrap();
     assert_eq!(
         controls.len(),
-        44,
-        "Expected 39 master controls + layout_scaling + 4 VHS calibration/restore/intake/presets controls"
+        46,
+        "Expected 39 master controls + layout_scaling + 4 VHS calibration/restore/intake/presets + recording_pause + hevc_av1_upscale_sr controls"
     );
     for expected in [
         "timeline_edl",

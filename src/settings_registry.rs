@@ -3307,7 +3307,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "hevc_av1_upscale_sr",
-        "HEVC or AV1 super-resolution (scale or width/height, codec, denoise, sharpen, qp, audio bitrate)",
+        "HEVC or AV1 super-resolution (scale or width/height, codec, denoise, sharpen, overwrite, qp, audio bitrate)",
         r#"{}"#,
     ),
 ];

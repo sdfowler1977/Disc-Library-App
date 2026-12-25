@@ -5271,15 +5271,6 @@ impl<'a> Av1EcDec<'a> {
         self.decode_symbol_no_update(&cdf) as u8
     }
 
-    #[inline]
-    fn decode_literal(&mut self, bits: usize) -> u32 {
-        let mut v = 0u32;
-        for _ in 0..bits {
-            v = (v << 1) | u32::from(self.decode_bool());
-        }
-        v
-    }
-
     fn exit_check(&self) -> Result<(), String> {
         if self.max_bits < -14 {
             return Err("AV1 tile symbol decoder overran tile payload".to_string());

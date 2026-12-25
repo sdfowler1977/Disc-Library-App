@@ -41,6 +41,7 @@ pub(crate) const ALLOWED_FIELDS: &[&str] = &[
     "bitrate_kbps",
     "backend",
     "weights",
+    "overwrite",
 ];
 
 /// Non-path option fields permitted as saved defaults in `studio.json`.
@@ -54,6 +55,7 @@ pub(crate) const ALLOWED_DEFAULT_FIELDS: &[&str] = &[
     "qp",
     "bitrate_kbps",
     "backend",
+    "overwrite",
 ];
 
 /// Request-specific path fields refused as saved defaults.
@@ -84,6 +86,7 @@ struct ParsedRequest {
     av1: bool,
     denoise: bool,
     sharpen: bool,
+    overwrite: bool,
     backend: String,
     weights: Option<String>,
     qp: i32,
@@ -104,6 +107,78 @@ fn output_container_for_path(path: &Path) -> Result<OutputContainer, String> {
             "output container '.{other}' is not supported; use .mp4 or .mkv"
         )),
     }
+}
+
+/// Validate an output path when the request explicitly asks to overwrite: no
+/// `..` traversal, no control characters, no `source == output` aliasing, a
+/// directory is refused, and the parent must be a real non-symlink directory.
+/// An existing regular file, hardlink, or symbolic link target is allowed to
+/// be replaced, which is the only difference from
+/// `crate::tape_media::validate_new_output_path`.
+fn validate_overwrite_target(output: &Path, source: &Path) -> Result<(), String> {
+    crate::tape_media::validate_no_parent_or_control(output, "output")?;
+    if output.file_name().is_none() {
+        return Err(format!(
+            "Output path must name a file: {}",
+            output.display()
+        ));
+    }
+    if source == output {
+        return Err(format!(
+            "Refusing to overwrite source path with output: {}",
+            output.display()
+        ));
+    }
+    if let (Ok(abs_src), Ok(abs_out)) =
+        (std::path::absolute(source), std::path::absolute(output))
+    {
+        if abs_src == abs_out {
+            return Err(format!(
+                "Refusing to overwrite source path with output: {}",
+                output.display()
+            ));
+        }
+    }
+    match std::fs::symlink_metadata(output) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                return Err(format!(
+                    "Output path must not be a directory: {}",
+                    output.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Cannot inspect output path {}: {e}",
+                output.display()
+            ));
+        }
+    }
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pmeta = std::fs::symlink_metadata(parent).map_err(|e| {
+        format!(
+            "Output parent directory {} is not accessible: {e}",
+            parent.display()
+        )
+    })?;
+    if pmeta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing symbolic link output parent directory: {}",
+            parent.display()
+        ));
+    }
+    if !pmeta.is_dir() {
+        return Err(format!(
+            "Output parent {} is not a directory",
+            parent.display()
+        ));
+    }
+    Ok(())
 }
 
 fn parse_non_empty_path(value: &Value, field: &str, missing: &str) -> Result<String, String> {
@@ -281,6 +356,9 @@ fn validate_option_field(key: &str, value: &Value) -> Result<(), String> {
         "sharpen" => {
             let _ = parse_bool_field(value, "sharpen")?;
         }
+        "overwrite" => {
+            let _ = parse_bool_field(value, "overwrite")?;
+        }
         "qp" => {
             let _ = parse_qp(value)?;
         }
@@ -345,6 +423,10 @@ fn parse_request(x: &Value) -> Result<ParsedRequest, String> {
         None => true,
         Some(value) => parse_bool_field(value, "sharpen")?,
     };
+    let overwrite = match map.get("overwrite") {
+        None => false,
+        Some(value) => parse_bool_field(value, "overwrite")?,
+    };
     let backend = match map.get("backend") {
         None => String::new(),
         Some(value) => parse_backend(value)?,
@@ -375,6 +457,7 @@ fn parse_request(x: &Value) -> Result<ParsedRequest, String> {
         av1,
         denoise,
         sharpen,
+        overwrite,
         backend,
         weights,
         qp,
@@ -444,11 +527,22 @@ struct EncodedAudioTrack {
 /// optional `scale` (default two), optional explicit even `width` and `height`
 /// targets, the `codec` profile (`hevc` or `av1`), optional `denoise` and
 /// `sharpen` flags, an optional AI `backend` command and `weights` path, the
-/// coding `qp`, and the AAC `bitrate_kbps` of the preserved soundtracks.
+/// coding `qp`, the AAC `bitrate_kbps` of the preserved soundtracks, and the
+/// `overwrite` flag that replaces an existing output file only when it is
+/// true; without it an existing output path is refused instead of overwritten.
 pub fn operation(x: &Value) -> Result<Value, String> {
     let req = parse_request(x)?;
 
-    let clip = footage::read(Path::new(&req.source))?;
+    let src_path = Path::new(&req.source);
+    let out_path = Path::new(&req.output);
+    crate::tape_media::validate_regular_source_path(src_path)?;
+    if req.overwrite {
+        validate_overwrite_target(out_path, src_path)?;
+    } else {
+        crate::tape_media::validate_new_output_path(out_path, Some(src_path))?;
+    }
+
+    let clip = footage::read(src_path)?;
     let (sw, sh) = (clip.width, clip.height);
     if sw == 0 || sh == 0 || clip.frames.is_empty() {
         return Err("The source carries no pictures".to_owned());
@@ -566,7 +660,7 @@ pub fn operation(x: &Value) -> Result<Value, String> {
     let fps = (clip.fps.0.max(1), clip.fps.1.max(1));
     let duration_ms = match req.container {
         OutputContainer::Mp4 => write_mp4(
-            Path::new(&req.output),
+            out_path,
             req.av1,
             cw as u32,
             ch as u32,
@@ -576,7 +670,7 @@ pub fn operation(x: &Value) -> Result<Value, String> {
             &encoded_audio,
         )?,
         OutputContainer::Matroska => write_matroska(
-            Path::new(&req.output),
+            out_path,
             req.av1,
             cw as u32,
             ch as u32,
@@ -1234,6 +1328,8 @@ mod tests {
         assert!(base(json!({"codec": 123})).is_err());
         assert!(base(json!({"denoise": "true"})).is_err());
         assert!(base(json!({"sharpen": null})).is_err());
+        assert!(base(json!({"overwrite": "true"})).is_err());
+        assert!(base(json!({"overwrite": null})).is_err());
         assert!(base(json!({"qp": -1})).is_err());
         assert!(base(json!({"qp": 52})).is_err());
         assert!(base(json!({"qp": 16.5})).is_err());
@@ -1308,5 +1404,203 @@ mod tests {
         .expect_err("a sound-only source carries no pictures");
         assert!(error.contains("pictures"), "{error}");
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn an_existing_output_is_refused_unless_overwrite_is_explicit() {
+        let dir = scratch_dir("overwrite");
+        let source = write_source(&dir, "overwrite");
+        let output = dir.join("out-overwrite.mp4");
+        run(&source, &output, json!({"codec": "hevc", "scale": 2}));
+        assert!(output.exists());
+
+        let error = crate::engine_cli::operation(
+            "hevc_av1_upscale_sr",
+            &json!({
+                "source": source.display().to_string(),
+                "output": output.display().to_string(),
+                "codec": "hevc",
+                "scale": 2
+            })
+            .to_string(),
+        )
+        .expect_err("the existing output must be refused without overwrite");
+        assert!(
+            error.contains("Refusing to overwrite existing output path"),
+            "{error}"
+        );
+
+        let result = run(
+            &source,
+            &output,
+            json!({"codec": "hevc", "scale": 2, "overwrite": true}),
+        );
+        assert_eq!(result["codec"], "hevc");
+        let tracks = read_tracks(&output).expect("the replaced output reads as an MP4");
+        let video = tracks.iter().find(|track| track.is_video()).expect("a picture track");
+        assert_eq!((video.width, video.height), (128, 96));
+    }
+
+    #[test]
+    fn parent_directory_traversal_is_refused_with_and_without_overwrite() {
+        let dir = scratch_dir("traversal");
+        let source = write_source(&dir, "traversal");
+        let output = dir.join("..").join("out-traversal.mp4");
+        for extra in [json!({}), json!({"overwrite": true})] {
+            let mut req = json!({
+                "source": source.display().to_string(),
+                "output": output.display().to_string(),
+                "codec": "hevc",
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                req[k] = v.clone();
+            }
+            let error = crate::engine_cli::operation("hevc_av1_upscale_sr", &req.to_string())
+                .expect_err("the '..' output must be refused");
+            assert!(
+                error.contains("parent directory traversal"),
+                "{error}"
+            );
+        }
+        assert!(!output.exists(), "the traversed output must not be created");
+
+        let trav_source = dir.join("..").join("source-traversal.mkv");
+        let error = crate::engine_cli::operation(
+            "hevc_av1_upscale_sr",
+            &json!({
+                "source": trav_source.display().to_string(),
+                "output": dir.join("out-trav2.mp4").display().to_string(),
+                "codec": "hevc",
+            })
+            .to_string(),
+        )
+        .expect_err("the '..' source must be refused");
+        assert!(
+            error.contains("parent directory traversal"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_symlink_output_is_refused_unless_overwrite_is_explicit() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch_dir("sym-out");
+        let source = write_source(&dir, "sym-out");
+        let victim = dir.join("victim.mp4");
+        std::fs::write(&victim, b"sentinel").expect("the victim file is written");
+        let output = dir.join("out-sym.mp4");
+        symlink(&victim, &output).expect("the output symlink is created");
+
+        let error = crate::engine_cli::operation(
+            "hevc_av1_upscale_sr",
+            &json!({
+                "source": source.display().to_string(),
+                "output": output.display().to_string(),
+                "codec": "hevc",
+                "scale": 2
+            })
+            .to_string(),
+        )
+        .expect_err("the symlink output must be refused without overwrite");
+        assert!(
+            error.contains("Refusing to write through symbolic link output path"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).expect("the victim still reads"),
+            b"sentinel",
+            "the symlink target must not be written through"
+        );
+
+        // With overwrite explicit the path is written through: the crash-safe
+        // MP4 recorder replaces the link entry with the finished file, so the
+        // contract is that the output path carries the upscaled picture.
+        let result = run(
+            &source,
+            &output,
+            json!({"codec": "hevc", "scale": 2, "overwrite": true}),
+        );
+        assert_eq!(result["codec"], "hevc");
+        std::fs::symlink_metadata(&output).expect("the output path exists");
+        let tracks = read_tracks(&output).expect("the output now carries the MP4");
+        let video = tracks
+            .iter()
+            .find(|track| track.is_video())
+            .expect("a picture track");
+        assert_eq!((video.width, video.height), (128, 96));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_symlink_source_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch_dir("sym-src");
+        let source = write_source(&dir, "sym-src");
+        let linked = dir.join("linked.mkv");
+        symlink(&source, &linked).expect("the source symlink is created");
+        let output = dir.join("out-sym-src.mp4");
+        let error = crate::engine_cli::operation(
+            "hevc_av1_upscale_sr",
+            &json!({
+                "source": linked.display().to_string(),
+                "output": output.display().to_string(),
+                "codec": "hevc",
+            })
+            .to_string(),
+        )
+        .expect_err("the symlink source must be refused");
+        assert!(
+            error.contains("Refusing symbolic link source path"),
+            "{error}"
+        );
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn source_and_output_aliasing_is_refused_with_and_without_overwrite() {
+        let dir = scratch_dir("alias");
+        let source = write_source(&dir, "alias");
+        for extra in [json!({}), json!({"overwrite": true})] {
+            let mut req = json!({
+                "source": source.display().to_string(),
+                "output": source.display().to_string(),
+                "codec": "hevc",
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                req[k] = v.clone();
+            }
+            let error = crate::engine_cli::operation("hevc_av1_upscale_sr", &req.to_string())
+                .expect_err("the aliased output must be refused");
+            assert!(
+                error.contains("Refusing to overwrite source path with output"),
+                "{error}"
+            );
+        }
+        assert!(source.exists(), "the aliased source must survive");
+    }
+
+    #[test]
+    fn a_directory_output_is_refused_even_with_overwrite() {
+        let dir = scratch_dir("dir-out");
+        let source = write_source(&dir, "dir-out");
+        let output = dir.join("out-dir.mp4");
+        std::fs::create_dir(&output).expect("the directory output is created");
+        for (extra, expected) in [
+            (json!({}), "Refusing to overwrite existing output path"),
+            (json!({"overwrite": true}), "must not be a directory"),
+        ] {
+            let mut req = json!({
+                "source": source.display().to_string(),
+                "output": output.display().to_string(),
+                "codec": "hevc",
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                req[k] = v.clone();
+            }
+            let error = crate::engine_cli::operation("hevc_av1_upscale_sr", &req.to_string())
+                .expect_err("the directory output must be refused");
+            assert!(error.contains(expected), "{expected} not in {error}");
+        }
     }
 }
