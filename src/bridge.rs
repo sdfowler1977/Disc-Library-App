@@ -5272,6 +5272,255 @@ impl Desktop {
                     "tile_width": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
+            } else if name == "restore_presets" {
+                let containers = crate::restore_presets::containers();
+                let recipe_schema = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "block": {"type": "integer", "minimum": 0, "maximum": 3},
+                        "denoise_luma": {"type": "number", "minimum": 0.0, "maximum": 3.0},
+                        "denoise_chroma": {"type": "number", "minimum": 0.0, "maximum": 3.0},
+                        "denoise_temporal": {"type": "number", "minimum": 0.0, "maximum": 3.0},
+                        "deband": {"type": "number", "minimum": 0.0, "maximum": 0.02},
+                        "sharpen": {"type": "number", "minimum": 0.0, "maximum": 0.5},
+                        "grain_preserved": {"type": "boolean"},
+                        "resampler": {
+                            "type": "string",
+                            "enum": ["cubic", "bicubic", "lanczos3"]
+                        },
+                        "field_policy": {
+                            "type": "string",
+                            "enum": ["progressive", "adaptive", "weave", "bob"]
+                        }
+                    }
+                });
+                let tags_schema = json!({
+                    "type": "array",
+                    "maxItems": crate::restore_presets::MAX_TAGS,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 32}
+                });
+                let bound_pair = json!({
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2
+                });
+                let bounds_schema = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "block": bound_pair,
+                        "denoise_luma": bound_pair,
+                        "denoise_chroma": bound_pair,
+                        "denoise_temporal": bound_pair,
+                        "deband": bound_pair,
+                        "sharpen": bound_pair
+                    }
+                });
+                let preset_item_schema = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id"],
+                    "properties": {
+                        "id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
+                        },
+                        "label": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": crate::restore_presets::MAX_LABEL_LEN
+                        },
+                        "description": {
+                            "type": "string",
+                            "minLength": 0,
+                            "maxLength": crate::restore_presets::MAX_DESCRIPTION_LEN
+                        },
+                        "class": {
+                            "type": "string",
+                            "enum": ["dvd", "hd", "uhd", "tape", "film", "animation"],
+                            "minLength": 1,
+                            "maxLength": 32
+                        },
+                        "source_height": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": crate::restore_presets::MAX_SOURCE_HEIGHT
+                        },
+                        "default_height": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
+                        },
+                        "max_height": {
+                            "type": "integer",
+                            "minimum": crate::restore_presets::MIN_DIM,
+                            "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
+                        },
+                        "recipe": recipe_schema,
+                        "tags": tags_schema,
+                        "based_on": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
+                        },
+                        "custom": {"type": "boolean"},
+                        "bounds": bounds_schema
+                    }
+                });
+                let preset_data_schema = json!({
+                    "type": ["object", "array"],
+                    "oneOf": [
+                        preset_item_schema,
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": crate::restore_presets::MAX_IMPORT_PRESETS,
+                            "items": preset_item_schema
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["presets"],
+                            "properties": {
+                                "kind": {
+                                    "type": "string",
+                                    "enum": ["restore_presets_collection"]
+                                },
+                                "presets": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": crate::restore_presets::MAX_IMPORT_PRESETS,
+                                    "items": preset_item_schema
+                                }
+                            }
+                        }
+                    ]
+                });
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {
+                        "type": ["object", "string"],
+                        "maxLength": crate::restore_presets::MAX_INPUT_LEN
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": crate::restore_presets::ACTIONS,
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_ACTION_LEN
+                    },
+                    "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
+                    },
+                    "preset": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
+                    },
+                    "new_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
+                    },
+                    "based_on": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
+                    },
+                    "label": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_LABEL_LEN
+                    },
+                    "description": {
+                        "type": "string",
+                        "minLength": 0,
+                        "maxLength": crate::restore_presets::MAX_DESCRIPTION_LEN
+                    },
+                    "class": {
+                        "type": "string",
+                        "enum": ["dvd", "hd", "uhd", "tape", "film", "animation"],
+                        "minLength": 1,
+                        "maxLength": 32
+                    },
+                    "source_height": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": crate::restore_presets::MAX_SOURCE_HEIGHT
+                    },
+                    "default_height": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
+                    },
+                    "max_height": {
+                        "type": "integer",
+                        "minimum": crate::restore_presets::MIN_DIM,
+                        "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
+                    },
+                    "recipe": recipe_schema,
+                    "tags": tags_schema,
+                    "overwrite": {"type": "boolean"},
+                    "preset_data": preset_data_schema,
+                    "source": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_PATH_LEN
+                    },
+                    "output": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_PATH_LEN
+                    },
+                    "target_height": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
+                    },
+                    "container": {
+                        "type": "string",
+                        "enum": containers,
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_CONTAINER_LEN
+                    },
+                    "default_preset": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
+                    },
+                    "ai_refine": {"type": "boolean"},
+                    "width": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": crate::restore_presets::MAX_DIM
+                    },
+                    "height": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": crate::restore_presets::MAX_SOURCE_HEIGHT
+                    },
+                    "target": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
+                    },
+                    "ask": {"type": "boolean"},
+                    "field_order": {
+                        "type": "string",
+                        "enum": ["auto", "progressive", "tff", "bff"],
+                        "minLength": 1,
+                        "maxLength": 16
+                    },
+                    "frame_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10000000
+                    }
+                });
             } else if name == "layout_scaling" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -5361,7 +5610,7 @@ impl Desktop {
                 });
             } else if matches!(
                 name,
-                "vhs_calibration" | "vhs_restore" | "legacy_intake" | "restore_presets"
+                "vhs_calibration" | "vhs_restore" | "legacy_intake"
             ) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5813,6 +6062,7 @@ impl App for Desktop {
                             | "memory_budget"
                             | "layout_scaling"
                             | "captions"
+                            | "restore_presets"
                             | "live_chapter_markers"
                             | "scene_collections"
                             | "whep_studio"
@@ -5907,6 +6157,11 @@ impl App for Desktop {
                         self.studio.clear_replay_mode_override();
                     }
                 }
+                self.studio.refresh_settings()?;
+            }
+            if k == "restore_presets"
+                && out.get("default_preset_reset").and_then(V::as_bool) == Some(true)
+            {
                 self.studio.refresh_settings()?;
             }
             return Ok(out);

@@ -9,18 +9,13 @@ use crate::media_pipeline::{
     mpeg2::Mpeg2Reader,
     ps::{EsKind, PsDemuxer},
     source::{self, SourceKind},
-    types::{MediaTags, MemoryPolicy},
+    types::MediaTags,
 };
 use std::path::Path;
 use crate::media_pipeline::transport;
 
 fn active_topology() -> ComputeTopology {
-    let policy = match crate::memory_budget::shared_policy().mode {
-        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
-        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
-    };
-    ComputeTopology::discover(policy, false)
+    crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled())
 }
 
 #[derive(Debug, Clone)]
@@ -1240,6 +1235,7 @@ impl MovieSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_pipeline::types::MemoryPolicy;
 
     #[test]
     fn raw_hevc_signature_requires_ordered_parameter_sets() {

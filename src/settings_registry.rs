@@ -2503,6 +2503,29 @@ impl SettingsRegistry {
         descriptor: &SettingDescriptor,
         value: &SettingValue,
     ) -> Result<(), RegistryError> {
+        self.check_value_with_mode(descriptor, value, true)
+    }
+
+    /// Check an already-persisted value read from `studio.json`.
+    ///
+    /// Keeps full type, syntax, and range validation while ensuring that a
+    /// previously saved custom `restore_presets.default_preset` slug whose
+    /// `restore-presets.json` entry was later deleted or moved never bricks
+    /// unrelated workflows on load.
+    fn check_persisted_value(
+        &self,
+        descriptor: &SettingDescriptor,
+        value: &SettingValue,
+    ) -> Result<(), RegistryError> {
+        self.check_value_with_mode(descriptor, value, false)
+    }
+
+    fn check_value_with_mode(
+        &self,
+        descriptor: &SettingDescriptor,
+        value: &SettingValue,
+        strict_write: bool,
+    ) -> Result<(), RegistryError> {
         if value.kind() != descriptor.kind {
             return Err(RegistryError::TypeMismatch {
                 key: descriptor.key.to_owned(),
@@ -2523,13 +2546,15 @@ impl SettingsRegistry {
             }
             return Ok(());
         }
-        descriptor
-            .rule
-            .check(descriptor.kind, value)
-            .map_err(|reason| RegistryError::Refused {
-                key: descriptor.key.to_owned(),
-                reason,
-            })?;
+        let validated = if strict_write {
+            validate_descriptor_value(descriptor, value)
+        } else {
+            validate_persisted_descriptor_value(descriptor, value)
+        };
+        validated.map_err(|reason| RegistryError::Refused {
+            key: descriptor.key.to_owned(),
+            reason,
+        })?;
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -2830,7 +2855,7 @@ impl SettingsRegistry {
                     reason: "this setting carries a ceiling the program invented".to_owned(),
                 });
             }
-            if let Err(reason) = d.rule.check(d.kind, &d.default) {
+            if let Err(reason) = validate_descriptor_value(d, &d.default) {
                 findings.push(AuditFinding {
                     key: d.key.to_owned(),
                     reason: format!("the built-in default breaks the rule: {reason}"),
@@ -2873,7 +2898,7 @@ impl SettingsRegistry {
                                 ),
                             });
                         }
-                        if let Err(reason) = d.rule.check(d.kind, value) {
+                        if let Err(reason) = validate_persisted_descriptor_value(d, value) {
                             findings.push(AuditFinding {
                                 key: key.clone(),
                                 reason: format!("the {label} layer breaks the rule: {reason}"),
@@ -2988,7 +3013,7 @@ impl SettingsRegistry {
                     descriptor.key,
                     SettingValue::from_json(value, descriptor.kind)?,
                 );
-                registry.check_value(descriptor, &parsed)?;
+                registry.check_persisted_value(descriptor, &parsed)?;
                 registry.write_layer(key, parsed, origin);
             }
             if values.contains_key("replay.retention_seconds")
@@ -3033,7 +3058,7 @@ impl SettingsRegistry {
                     descriptor.key,
                     SettingValue::from_json(value, descriptor.kind)?,
                 );
-                registry.check_value(descriptor, &parsed)?;
+                registry.check_persisted_value(descriptor, &parsed)?;
                 registry.proposals.insert(key.to_owned(), parsed);
             }
         }
@@ -3091,6 +3116,140 @@ pub enum CliOutcome {
     Set(SettingView),
     /// The request was refused.
     Failed(String),
+}
+
+fn custom_restore_presets_path() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("DISC_LIBRARY_DATA") {
+        if !dir.is_empty() {
+            return Some(std::path::PathBuf::from(dir).join("restore-presets.json"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let default_dir = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        })?
+        .join("DiscLibrary");
+    #[cfg(windows)]
+    let default_dir = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("DiscLibrary");
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let default_dir = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| std::path::PathBuf::from(h).join(".local/share"))?
+        .join("DiscLibrary");
+    if let Ok(text) = std::fs::read_to_string(default_dir.join("settings")) {
+        for line in text.lines().skip(16) {
+            if let Some(custom_dir) = line.strip_prefix("adv.data_dir=") {
+                let trimmed = custom_dir.trim();
+                if !trimmed.is_empty() {
+                    return Some(std::path::PathBuf::from(trimmed).join("restore-presets.json"));
+                }
+            }
+        }
+    }
+    Some(default_dir.join("restore-presets.json"))
+}
+
+/// Syntactic rule for custom restoration preset slugs:
+/// `^[a-z0-9][a-z0-9_-]{0,63}$`.
+fn is_valid_restore_preset_slug(id: &str) -> bool {
+    if id.is_empty() || id.len() > 64 {
+        return false;
+    }
+    let bytes = id.as_bytes();
+    (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn custom_restore_preset_exists(id: &str) -> bool {
+    if !is_valid_restore_preset_slug(id) {
+        return false;
+    }
+    let Some(path) = custom_restore_presets_path() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    let Some(list) = doc
+        .get("presets")
+        .and_then(Value::as_array)
+        .or_else(|| doc.as_array())
+    else {
+        return false;
+    };
+    list.iter().any(|entry| {
+        entry
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|saved_id| saved_id == id)
+    })
+}
+
+/// Validate an already-persisted setting value read from `studio.json`.
+///
+/// For `restore_presets.default_preset`, accepts built-in catalog ids and any
+/// syntactically valid custom preset slug (`^[a-z0-9][a-z0-9_-]{0,63}$`) so a
+/// removed or relocated `restore-presets.json` entry stays local to
+/// `restore_presets` instead of failing global settings loads.
+pub fn validate_persisted_descriptor_value(
+    descriptor: &SettingDescriptor,
+    value: &SettingValue,
+) -> Result<(), String> {
+    if descriptor.key == "restore_presets.default_preset" {
+        if descriptor.rule.check(descriptor.kind, value).is_ok() {
+            return Ok(());
+        }
+        if value
+            .as_text()
+            .is_some_and(is_valid_restore_preset_slug)
+        {
+            return Ok(());
+        }
+        return descriptor.rule.check(descriptor.kind, value);
+    }
+    validate_descriptor_value(descriptor, value)
+}
+
+/// Validate a parsed setting value against its descriptor rule and any
+/// key-specific bounds (such as `restore_presets.target_height` and
+/// user-authored custom presets for `restore_presets.default_preset`).
+pub fn validate_descriptor_value(
+    descriptor: &SettingDescriptor,
+    value: &SettingValue,
+) -> Result<(), String> {
+    if descriptor.key == "restore_presets.default_preset" {
+        if descriptor.rule.check(descriptor.kind, value).is_ok() {
+            return Ok(());
+        }
+        if let Some(text) = value.as_text() {
+            if custom_restore_preset_exists(text) {
+                return Ok(());
+            }
+        }
+        return descriptor.rule.check(descriptor.kind, value);
+    }
+    descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "restore_presets.target_height" {
+        let height = value.as_int().unwrap_or(-1);
+        if height != 0 && !(16..=4320).contains(&height) {
+            return Err("restore_presets target_height must be 0 or between 16 and 4320".into());
+        }
+    }
+    Ok(())
 }
 
 /// Read a value from the text of a command line.
@@ -3503,7 +3662,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "restore_presets",
-        "Restoration preset catalog and plan (preset, width, height, target, ask)",
+        "Restoration and upscale presets (list, show, plan, apply, status; id, source, output, preset, target_height, container, width, height, target, ask)",
         r#"{}"#,
     ),
     (
@@ -3778,6 +3937,48 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // The restoration and upscale presets: the catalog entry the operations
+    // pick when a request names none, the picture height they drive when a
+    // request names none, and whether a registered peer may add refinement
+    // notes beside the deterministic recipe.
+    entries.push(descriptor(
+        "restore_presets.default_preset",
+        "Default restoration preset identifier",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("dvd-480-to-1080".into()),
+        Rule::Choice(&[
+            "dvd-480-to-1080",
+            "dvd-480-to-2160",
+            "hd-1080-to-2160",
+            "uhd-8k-ready",
+            "tape-interlaced",
+            "film-grain",
+            "animation",
+        ]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "restore_presets.target_height",
+        "Output picture height the restore operation drives (zero keeps the preset height)",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "restore_presets.ai_refine",
+        "Let a registered peer add refinement notes beside the deterministic recipe",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
     // The layout scaling preferences. Every one of them is a field of the
     // `layout_scaling` operation and the live GUI scaling pipeline, so the
     // CLI, the Operations panel, the live window/canvas and the RPC bridge

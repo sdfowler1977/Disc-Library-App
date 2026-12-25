@@ -614,6 +614,8 @@ fn run(
     control: Option<Arc<Mutex<LiveCaptureControl>>>,
     pause: Arc<Mutex<PauseController>>,
 ) -> R<StudioSummary> {
+    #[cfg(windows)]
+    let _mf = disc_os_ffi::capture_win::MfSession::start()?;
     let mut scenes =
         super::scene::SceneSet::load().unwrap_or_else(|_| super::scene::SceneSet::default_set());
     let pre_resolved_display = if scenes
@@ -3430,6 +3432,10 @@ impl PacketSink for Mp4Sink {
 
     fn finish(&mut self) -> R<()> {
         self.writer.finalize()
+    }
+
+    fn request_keyframe(&mut self) {
+        let _ = self.writer.request_keyframe();
     }
 
     fn set_paused_offset_ms(&mut self, offset_ms: u64) {
