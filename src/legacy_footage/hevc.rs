@@ -951,6 +951,22 @@ fn yuv420p16_to_rgb24(frame: &dec::DecodedHevcFrame) -> R<Vec<u8>> {
     yuv420p_to_rgb24(&y8, &u8_plane, &v8_plane, frame.width, frame.height)
 }
 
+fn is_legacy_pcm_sequence(sequence: &Sequence) -> bool {
+    sequence.pcm_enabled
+        && !sequence.conformance_window
+        && sequence.width % 8 == 0
+        && sequence.height % 8 == 0
+        && sequence.min_cb_log2 == 3
+        && sequence.max_cb_log2 == 3
+        && sequence.min_pcm_log2 == 3
+        && sequence.max_pcm_log2 == 3
+        && sequence.pcm_bit_depth_luma == 8
+        && sequence.pcm_bit_depth_chroma == 8
+        && sequence.pcm_loop_filter_disabled
+        && !sequence.sao_enabled
+        && !sequence.separate_colour_plane
+}
+
 /// Decode hvcC-framed samples containing one supported HEVC picture each.
 ///
 /// The returned picture bytes are packed RGB24 in display order. Supports both
@@ -968,6 +984,7 @@ pub fn decode_hvcc_samples(
         .map(|sample| parse_length_prefixed(sample, usize::from(config.nal_length_size)))
         .collect::<R<Vec<_>>>()?;
 
+    let mut legacy_error: Option<String> = None;
     if config.profile_tier_level.profile_idc == 1 && config.temporal_layers == 1 {
         let mut parameter_sets = Vec::new();
         for array in &config.arrays {
@@ -991,15 +1008,19 @@ pub fn decode_hvcc_samples(
             .find(|nal| {
                 parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
             })
-            .is_some_and(|sps| parse_sequence(sps).is_ok());
+            .is_some_and(|sps| parse_sequence(sps).is_ok_and(|seq| is_legacy_pcm_sequence(&seq)));
         if sps_is_legacy_pcm {
-            if let Ok(legacy) = decode_nals(&parameter_sets, &access_units) {
-                return Ok(legacy);
+            match decode_nals(&parameter_sets, &access_units) {
+                Ok(legacy) => return Ok(legacy),
+                Err(error) => legacy_error = Some(error),
             }
         }
     }
 
-    let (width, height, yuv_frames) = decode_hvcc_samples_yuv420p(configuration, samples)?;
+    let (width, height, yuv_frames) = match decode_hvcc_samples_yuv420p(configuration, samples) {
+        Ok(decoded) => decoded,
+        Err(full_error) => return Err(legacy_error.unwrap_or(full_error)),
+    };
     let mut rgb_frames = Vec::with_capacity(yuv_frames.len());
     for frame in &yuv_frames {
         rgb_frames.push(yuv420p16_to_rgb24(frame)?);
@@ -1042,8 +1063,9 @@ fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec
         .find(|nal| {
             parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
         })
-        .is_some_and(|sps| parse_sequence(sps).is_ok());
+        .is_some_and(|sps| parse_sequence(sps).is_ok_and(|seq| is_legacy_pcm_sequence(&seq)));
 
+    let mut legacy_error: Option<String> = None;
     if sps_is_legacy_pcm {
         let mut access_units = Vec::new();
         for nal in &nals {
@@ -1055,14 +1077,20 @@ fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec
             parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
         }) {
             if let Ok(seq) = parse_sequence(sps) {
-                if let Ok((width, height, pictures)) = decode_nals(&parameter_sets, &access_units) {
-                    return Ok((width, height, seq.frame_rate, pictures));
+                match decode_nals(&parameter_sets, &access_units) {
+                    Ok((width, height, pictures)) => {
+                        return Ok((width, height, seq.frame_rate, pictures));
+                    }
+                    Err(error) => legacy_error = Some(error),
                 }
             }
         }
     }
 
-    let (width, height, frame_rate, yuv_frames) = dec::decode_annexb_yuv420p(data)?;
+    let (width, height, frame_rate, yuv_frames) = match dec::decode_annexb_yuv420p(data) {
+        Ok(decoded) => decoded,
+        Err(full_error) => return Err(legacy_error.unwrap_or(full_error)),
+    };
     let mut rgb_frames = Vec::with_capacity(yuv_frames.len());
     for frame in &yuv_frames {
         rgb_frames.push(yuv420p16_to_rgb24(frame)?);
@@ -1440,6 +1468,20 @@ mod tests {
         sample.extend_from_slice(&nal);
         let error = decode_hvcc_samples(&configuration, &[sample]).expect_err("non-IDR");
         assert!(error.contains("IDR"));
+    }
+
+    #[test]
+    fn refuses_annexb_non_idr_pcm_picture_syntax() {
+        let (_, vps, sps, pps) = make_configuration();
+        let mut nal = make_slice(8, 8, &[(100, 128, 128)]);
+        nal[0] = 0x02;
+        let mut elementary = Vec::new();
+        for unit in [vps, sps, pps, nal] {
+            elementary.extend_from_slice(&[0, 0, 0, 1]);
+            elementary.extend_from_slice(&unit);
+        }
+        let error = decode_annexb_stream(&elementary).expect_err("non-IDR Annex-B");
+        assert!(error.contains("IDR"), "got: {error}");
     }
 
     #[test]

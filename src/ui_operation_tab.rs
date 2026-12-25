@@ -1429,9 +1429,13 @@ fn format_hdr_dynamic_meta_lines(response: &OperationValue) -> Vec<String> {
             "HDR dynamic metadata  ·  {pictures} pictures  ·  Display peak: {display_peak:.1} nits"
         ),
     );
+    let gamut_suffix = response["gamut_occupancy"]
+        .as_f64()
+        .map(|g| format!("  ·  Gamut: {:.1}%", g * 100.0))
+        .unwrap_or_default();
     push_wrapped(
         &mut lines,
-        format!("MaxCLL: {max_cll:.2} nits  ·  MaxFALL: {max_fall:.2} nits"),
+        format!("MaxCLL: {max_cll:.2} nits  ·  MaxFALL: {max_fall:.2} nits{gamut_suffix}"),
     );
     push_wrapped(
         &mut lines,
@@ -5156,7 +5160,7 @@ mod operation_tests {
             );
         }
 
-        let tm_out = data.path.join("gui-tone-map.ppm");
+        let tm_out = data.path.join("gui-tone-map.mp4");
         app.action("op:field:source").unwrap();
         app.input(clip.to_str().unwrap());
         app.action("op:field:output").unwrap();
@@ -5166,7 +5170,7 @@ mod operation_tests {
         app.action("op:field:target_peak_nits").unwrap();
         app.input("120");
         execute(&mut app, &mut canvas);
-        assert!(tm_out.is_file(), "tone mapped PPM written");
+        assert!(tm_out.is_file(), "tone mapped MP4 written");
         assert!(app.operation.last_response.is_some());
         let (tm_lines, _) = operation_result_lines(
             "hdr_tone_map",

@@ -389,16 +389,20 @@ pub fn analyse_scene(frames: &[FrameSamples<'_>]) -> R<SceneLight> {
         counts[0] = total_pixels;
     }
 
+    let distribution = NitDistribution {
+        top: scene_peak,
+        counts,
+    };
     let percentiles = LightPercentiles {
-        p1: histogram_percentile(&counts, scene_peak, 1.0),
-        p5: histogram_percentile(&counts, scene_peak, 5.0),
-        p10: histogram_percentile(&counts, scene_peak, 10.0),
-        p25: histogram_percentile(&counts, scene_peak, 25.0),
-        p50: histogram_percentile(&counts, scene_peak, 50.0),
-        p75: histogram_percentile(&counts, scene_peak, 75.0),
-        p90: histogram_percentile(&counts, scene_peak, 90.0),
-        p95: histogram_percentile(&counts, scene_peak, 95.0),
-        p99: histogram_percentile(&counts, scene_peak, 99.0),
+        p1: distribution.percentile(1.0)?,
+        p5: distribution.percentile(5.0)?,
+        p10: distribution.percentile(10.0)?,
+        p25: distribution.percentile(25.0)?,
+        p50: distribution.percentile(50.0)?,
+        p75: distribution.percentile(75.0)?,
+        p90: distribution.percentile(90.0)?,
+        p95: distribution.percentile(95.0)?,
+        p99: distribution.percentile(99.0)?,
     };
 
     Ok(SceneLight {
@@ -406,10 +410,7 @@ pub fn analyse_scene(frames: &[FrameSamples<'_>]) -> R<SceneLight> {
         max_content: scene_peak,
         max_frame_average,
         percentiles,
-        distribution: NitDistribution {
-            top: scene_peak,
-            counts,
-        },
+        distribution,
         gamut_occupancy: gamut_occupancy(frames)?,
     })
 }

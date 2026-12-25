@@ -158,6 +158,45 @@ fn scene_clip(dir: &Path) -> PathBuf {
     path
 }
 
+fn single_frame_scene_clip(dir: &Path) -> PathBuf {
+    let path = dir.join("scene-still.m2v");
+    let clip = mpeg2::generate_mpeg2_clip(&mpeg2::Mpeg2ClipSpec {
+        width: 64,
+        height: 48,
+        aspect: mpeg2::VideoAspect::Ratio4x3,
+        frame_count: 1,
+        telecined: false,
+        letterboxed: false,
+        luma_level: 128,
+    });
+    fs::write(&path, &clip).unwrap();
+    path
+}
+
+fn single_frame_colorful_clip(dir: &Path) -> PathBuf {
+    let path = dir.join("color-still.mp4");
+    let mut writer =
+        Mp4Writer::create(&path, 64, 48, 25, &MediaTags::default(), &[]).unwrap();
+    let mut encoder = RealH264Encoder::new(64, 48, 25, 1200);
+    writer.set_video_config(encoder.avcc_record());
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let y: Vec<u8> = (0..64 * 48)
+        .map(|index| if (index % 64) < 32 { 220 } else { 150 })
+        .collect();
+    let u: Vec<u8> = (0..32 * 24)
+        .map(|index| if (index % 32) < 16 { 64 } else { 200 })
+        .collect();
+    let v: Vec<u8> = (0..32 * 24)
+        .map(|index| if (index % 32) < 16 { 210 } else { 70 })
+        .collect();
+    let (video, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, 0, true);
+    writer
+        .write_video_sample(&video.avcc_sample, video.keyframe)
+        .unwrap();
+    writer.finish().unwrap();
+    path
+}
+
 fn bright_clip(dir: &Path) -> PathBuf {
     let path = dir.join("scene.mp4");
     let mut writer =
@@ -536,9 +575,11 @@ fn the_gain_map_operation_builds_the_map_and_expands_it() {
 #[test]
 fn the_tone_map_operation_brings_the_picture_down_to_the_display() {
     let dir = ScratchDir::new("tone-map");
-    let m2v = scene_clip(dir.path());
-    let color_mp4 = colorful_clip(dir.path());
+    let m2v = single_frame_scene_clip(dir.path());
+    let m2v_multi = scene_clip(dir.path());
+    let color_mp4 = single_frame_colorful_clip(dir.path());
     let source = m2v.to_str().unwrap().to_owned();
+    let multi_source = m2v_multi.to_str().unwrap().to_owned();
     let color_source = color_mp4.to_str().unwrap().to_owned();
     let output = dir.path().join("tone-map.ppm");
 
@@ -549,7 +590,7 @@ fn the_tone_map_operation_brings_the_picture_down_to_the_display() {
             &json!({"source": source, "output": output.to_str().unwrap()}).to_string(),
         ],
     );
-    assert_eq!(answer["source"], json!("scene.m2v"));
+    assert_eq!(answer["source"], json!("scene-still.m2v"));
     assert_eq!(answer["width"], json!(64));
     assert_eq!(answer["height"], json!(48));
     assert_eq!(answer["pixels"], json!(64 * 48));
@@ -566,7 +607,18 @@ fn the_tone_map_operation_brings_the_picture_down_to_the_display() {
     assert!(frame.starts_with(b"P6\n64 48\n255\n"));
     assert_eq!(frame.len(), 13 + 64 * 48 * 3);
 
-    // Colorful real MP4/H.264 clip preserves real RGB chroma through tone mapping.
+    // Multi-frame MPEG-2 video tone-maps all 6 frames into an MP4 container.
+    let multi_out = dir.path().join("scene-multi.mp4");
+    let multi_ans = cli(
+        dir.path(),
+        &[
+            "--hdr-tone-map",
+            &json!({"source": multi_source, "output": multi_out.to_str().unwrap()}).to_string(),
+        ],
+    );
+    assert_eq!(multi_ans["frames"], json!(6));
+
+    // Colorful real MP4/H.264 single-frame clip preserves real RGB chroma through tone mapping.
     let color_out = dir.path().join("color-tone-map.ppm");
     let color_ans = cli(
         dir.path(),
@@ -575,7 +627,7 @@ fn the_tone_map_operation_brings_the_picture_down_to_the_display() {
             &json!({"source": color_source, "output": color_out.to_str().unwrap(), "transfer": "pq", "gamut": "wide", "source_peak_nits": 1000.0, "target_peak_nits": 100.0}).to_string(),
         ],
     );
-    assert_eq!(color_ans["source"], json!("color.mp4"));
+    assert_eq!(color_ans["source"], json!("color-still.mp4"));
     let color_ppm = fs::read(&color_out).unwrap();
     assert!(color_ppm.starts_with(b"P6\n64 48\n255\n"));
     assert_eq!(color_ppm.len(), 13 + 64 * 48 * 3);
@@ -644,7 +696,7 @@ fn mcp_serve_schemas_call_forms_and_validation_match_cli() {
     let dir = ScratchDir::new("mcp-parity");
     let media_dir = ScratchDir::new("mcp-parity-media");
     let mp4 = bright_clip(media_dir.path());
-    let color = colorful_clip(media_dir.path());
+    let color = single_frame_colorful_clip(media_dir.path());
     let mp4_s = mp4.to_str().unwrap().to_owned();
     let color_s = color.to_str().unwrap().to_owned();
 
@@ -854,7 +906,7 @@ fn saved_settings_and_operation_defaults_parity_across_cli_mcp_and_dotted_rpc() 
     let clip = bright_clip(media_dir.path());
     let source = clip.to_str().unwrap().to_owned();
     let gm_out = media_dir.path().join("gm.map");
-    let tm_out = media_dir.path().join("tm.ppm");
+    let tm_out = media_dir.path().join("tm.mp4");
 
     let server = McpServer::start(dir.path());
 
@@ -998,4 +1050,326 @@ fn saved_settings_and_operation_defaults_parity_across_cli_mcp_and_dotted_rpc() 
     let dm_after = server.call("hdr_dynamic_meta", json!({"source": source}));
     assert_eq!(dm_after["isError"], false, "{dm_after}");
     assert_eq!(dm_after["structuredContent"]["display_peak"].as_f64().unwrap(), 450.0);
+}
+
+fn colorful_still_ppm(dir: &Path) -> PathBuf {
+    let path = dir.join("still.ppm");
+    let (w, h) = (32usize, 32usize);
+    let mut bytes = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for row in 0..h {
+        for col in 0..w {
+            let rgb: [u8; 3] = match (row < h / 2, col < w / 2) {
+                (true, true) => [250, 250, 250],   // bright white highlight
+                (true, false) => [235, 30, 30],    // saturated red
+                (false, true) => [30, 235, 30],    // saturated green
+                (false, false) => [30, 30, 235],   // saturated blue
+            };
+            bytes.extend_from_slice(&rgb);
+        }
+    }
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn tricolor_clip(dir: &Path) -> PathBuf {
+    let path = dir.join("tricolor.mp4");
+    let mut writer =
+        Mp4Writer::create(&path, 64, 48, 25, &MediaTags::default(), &[]).unwrap();
+    let mut encoder = RealH264Encoder::new(64, 48, 25, 1600);
+    writer.set_video_config(encoder.avcc_record());
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut y = vec![128u8; 64 * 48];
+    let mut u = vec![128u8; 32 * 24];
+    let mut v = vec![128u8; 32 * 24];
+    for row in 0..48 {
+        for col in 0..64 {
+            // Three distinct chromatic quadrants (red, green, blue) + bright white.
+            let (yv, uv, vv) = match (row < 24, col < 32) {
+                (true, true) => (81u8, 90u8, 240u8),   // BT.709 red
+                (true, false) => (145u8, 54u8, 34u8),  // BT.709 green
+                (false, true) => (41u8, 240u8, 110u8), // BT.709 blue
+                (false, false) => (235u8, 128u8, 128u8),
+            };
+            y[row * 64 + col] = yv;
+            u[(row / 2) * 32 + (col / 2)] = uv;
+            v[(row / 2) * 32 + (col / 2)] = vv;
+        }
+    }
+    for frame in 0..4u64 {
+        let (video, _) =
+            encoder.encode_yuv420p(&topology, &y, &u, &v, frame * 40_000, frame == 0);
+        writer
+            .write_video_sample(&video.avcc_sample, video.keyframe)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    path
+}
+
+fn dark_then_bright_clip(dir: &Path) -> PathBuf {
+    let path = dir.join("dark-then-bright.mp4");
+    let mut writer =
+        Mp4Writer::create(&path, 64, 48, 25, &MediaTags::default(), &[]).unwrap();
+    let mut encoder = RealH264Encoder::new(64, 48, 25, 1200);
+    writer.set_video_config(encoder.avcc_record());
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let y_dark = vec![64u8; 64 * 48];
+    let y_bright: Vec<u8> = (0..64 * 48)
+        .map(|idx| {
+            let (col, row) = (idx % 64, idx / 64);
+            if (16..48).contains(&col) && (12..36).contains(&row) {
+                250
+            } else {
+                64
+            }
+        })
+        .collect();
+    let (u, v) = (vec![128u8; 32 * 24], vec![128u8; 32 * 24]);
+    for (frame, y) in [(&y_dark, 0u64), (&y_bright, 1u64)] {
+        let (video, _) =
+            encoder.encode_yuv420p(&topology, frame, &u, &v, y * 40_000, y == 0);
+        writer
+            .write_video_sample(&video.avcc_sample, video.keyframe)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    path
+}
+
+#[test]
+fn dynamic_meta_decodes_hdr10_hevc_16bit_png_ppm_reports_gamut_and_refuses_unsafe_paths() {
+    let dir = ScratchDir::new("dm-hdr-inputs");
+    let media_dir = ScratchDir::new("dm-hdr-inputs-media");
+    let still = colorful_still_ppm(media_dir.path());
+    let color_mp4 = tricolor_clip(media_dir.path());
+
+    // Produce real 10-bit HEVC HDR10 MP4, 16-bit HDR PQ PNG, and 16-bit HDR PQ PPM
+    // through our own hdr_gainmap pipeline.
+    let hdr_mp4 = media_dir.path().join("hdr10.mp4");
+    let hdr_png = media_dir.path().join("hdr16.png");
+    let hdr_ppm = media_dir.path().join("hdr16.ppm");
+    for out in [&hdr_mp4, &hdr_png, &hdr_ppm] {
+        cli(
+            dir.path(),
+            &[
+                "--hdr-gainmap",
+                &json!({
+                    "source": still.to_str().unwrap(),
+                    "output": out.to_str().unwrap(),
+                    "source_peak_nits": 100.0,
+                    "target_peak_nits": 1000.0,
+                    "intensity": 1.0
+                })
+                .to_string(),
+            ],
+        );
+    }
+
+    // 1. 10-bit HEVC HDR10 MP4, 16-bit HDR PQ PNG, and 16-bit HDR PQ PPM all decode
+    //    at full precision with real HDR peak light (> 200 nits) and non-null gamut occupancy.
+    for (label, path) in [
+        ("HEVC HDR10 MP4", &hdr_mp4),
+        ("16-bit HDR PQ PNG", &hdr_png),
+        ("16-bit HDR PQ PPM", &hdr_ppm),
+    ] {
+        let meta = cli(
+            dir.path(),
+            &["--hdr-dynamic-meta", path.to_str().unwrap()],
+        );
+        assert_eq!(meta["pictures"], json!(1), "{label}: {meta}");
+        assert!(
+            meta["max_content_light_level"].as_f64().unwrap_or(0.0) > 200.0,
+            "{label} must report true HDR peak luminance (>200 nits): {meta}"
+        );
+        let gamut = meta["gamut_occupancy"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{label} must report non-null gamut_occupancy: {meta}"));
+        assert!(
+            gamut > 0.05 && gamut <= 1.0,
+            "{label} gamut_occupancy must reflect real chroma coverage: {gamut}"
+        );
+    }
+
+    // 2. Colorful H.264 MP4 also reports non-null gamut occupancy.
+    let h264_meta = cli(
+        dir.path(),
+        &["--hdr-dynamic-meta", color_mp4.to_str().unwrap()],
+    );
+    assert_eq!(h264_meta["pictures"], json!(4));
+    let h264_gamut = h264_meta["gamut_occupancy"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("H.264 colorful clip must report non-null gamut_occupancy: {h264_meta}"));
+    assert!(
+        h264_gamut > 0.0 && h264_gamut <= 1.0,
+        "H.264 gamut_occupancy out of range: {h264_gamut}"
+    );
+
+    // 3. Parent-directory traversal ('..') must be refused.
+    let sub = media_dir.path().join("nested");
+    fs::create_dir_all(&sub).unwrap();
+    let traversal = format!("{}/../tricolor.mp4", sub.display());
+    let trav_err = cli_refuses(dir.path(), &["--hdr-dynamic-meta", &traversal]);
+    assert!(
+        trav_err.contains("..") || trav_err.to_ascii_lowercase().contains("traversal"),
+        "expected traversal refusal, got: {trav_err}"
+    );
+
+    // 4. Symlink source must be refused.
+    #[cfg(unix)]
+    {
+        let sym_src = media_dir.path().join("sym-src.mp4");
+        std::os::unix::fs::symlink(&color_mp4, &sym_src).unwrap();
+        let sym_err = cli_refuses(dir.path(), &["--hdr-dynamic-meta", sym_src.to_str().unwrap()]);
+        assert!(
+            sym_err.to_ascii_lowercase().contains("symbolic link")
+                || sym_err.to_ascii_lowercase().contains("symlink"),
+            "expected symlink refusal, got: {sym_err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tone_map_and_gainmap_refuse_symlink_outputs_without_clobbering() {
+    let dir = ScratchDir::new("symlink-out");
+    let media_dir = ScratchDir::new("symlink-out-media");
+    let still = colorful_still_ppm(media_dir.path());
+    let still_s = still.to_str().unwrap().to_owned();
+
+    let victim = media_dir.path().join("victim.txt");
+    fs::write(&victim, b"DO NOT CLOBBER").unwrap();
+
+    let sym_tm_png = media_dir.path().join("sym-tm.png");
+    let sym_gm_png = media_dir.path().join("sym-gm.png");
+    let dangling_tm = media_dir.path().join("dangling-tm.ppm");
+    let dangling_gm = media_dir.path().join("dangling-gm.mp4");
+    std::os::unix::fs::symlink(&victim, &sym_tm_png).unwrap();
+    std::os::unix::fs::symlink(&victim, &sym_gm_png).unwrap();
+    std::os::unix::fs::symlink(media_dir.path().join("missing-tm.ppm"), &dangling_tm).unwrap();
+    std::os::unix::fs::symlink(media_dir.path().join("missing-gm.mp4"), &dangling_gm).unwrap();
+
+    for (flag, out) in [
+        ("--hdr-tone-map", &sym_tm_png),
+        ("--hdr-tone-map", &dangling_tm),
+        ("--hdr-gainmap", &sym_gm_png),
+        ("--hdr-gainmap", &dangling_gm),
+    ] {
+        let err = cli_refuses(
+            dir.path(),
+            &[
+                flag,
+                &json!({"source": still_s, "output": out.to_str().unwrap()}).to_string(),
+            ],
+        );
+        assert!(
+            err.to_ascii_lowercase().contains("symbolic link")
+                || err.to_ascii_lowercase().contains("symlink"),
+            "{flag} must refuse symlink {}: {err}",
+            out.display()
+        );
+        assert!(
+            fs::symlink_metadata(out)
+                .expect("symlink must remain intact")
+                .file_type()
+                .is_symlink(),
+            "{flag} clobbered symlink {}",
+            out.display()
+        );
+    }
+    assert_eq!(fs::read(&victim).unwrap(), b"DO NOT CLOBBER");
+}
+
+#[test]
+fn multi_frame_video_refuses_single_image_outputs_without_dropping_frames() {
+    let dir = ScratchDir::new("mf-single-refuse");
+    let media_dir = ScratchDir::new("mf-single-refuse-media");
+    let clip = colorful_clip(media_dir.path());
+    let clip_s = clip.to_str().unwrap().to_owned();
+
+    for (flag, name) in [
+        ("--hdr-tone-map", "drop-tm.png"),
+        ("--hdr-tone-map", "drop-tm.ppm"),
+        ("--hdr-gainmap", "drop-gm.png"),
+        ("--hdr-gainmap", "drop-gm.ppm"),
+    ] {
+        let out = media_dir.path().join(name);
+        let err = cli_refuses(
+            dir.path(),
+            &[
+                flag,
+                &json!({"source": clip_s, "output": out.to_str().unwrap()}).to_string(),
+            ],
+        );
+        assert!(
+            err.contains("single-image") || err.contains("drop frames"),
+            "{flag} -> {name} should refuse multi-frame truncation, got: {err}"
+        );
+        assert!(!out.exists(), "refused {name} must not be written");
+    }
+
+    // Container outputs preserve all 4 frames.
+    let tm_mp4 = media_dir.path().join("all-tm.mp4");
+    let tm_res = cli(
+        dir.path(),
+        &[
+            "--hdr-tone-map",
+            &json!({"source": clip_s, "output": tm_mp4.to_str().unwrap()}).to_string(),
+        ],
+    );
+    assert_eq!(tm_res["frames"], json!(4));
+
+    let gm_mp4 = media_dir.path().join("all-gm.mp4");
+    let gm_res = cli(
+        dir.path(),
+        &[
+            "--hdr-gainmap",
+            &json!({"source": clip_s, "output": gm_mp4.to_str().unwrap()}).to_string(),
+        ],
+    );
+    assert_eq!(gm_res["frames"], json!(4));
+}
+
+#[test]
+fn multi_frame_gainmap_expands_each_frame_with_its_own_gain_map() {
+    let dir = ScratchDir::new("mf-per-frame-gm");
+    let media_dir = ScratchDir::new("mf-per-frame-gm-media");
+    let clip = dark_then_bright_clip(media_dir.path());
+    let out_mp4 = media_dir.path().join("per-frame-hdr.mp4");
+
+    let gm_res = cli(
+        dir.path(),
+        &[
+            "--hdr-gainmap",
+            &json!({
+                "source": clip.to_str().unwrap(),
+                "output": out_mp4.to_str().unwrap(),
+                "source_peak_nits": 100.0,
+                "target_peak_nits": 1000.0,
+                "intensity": 1.0
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(gm_res["frames"], json!(2));
+    assert!(
+        gm_res["max_gain"].as_f64().unwrap_or(0.0) > 2.0,
+        "frame 1 highlight must produce >2x gain even when frame 0 is dark: {gm_res}"
+    );
+
+    let dm_res = cli(
+        dir.path(),
+        &["--hdr-dynamic-meta", out_mp4.to_str().unwrap()],
+    );
+    assert_eq!(dm_res["pictures"], json!(2), "{dm_res}");
+    let frames = dm_res["frames"].as_array().unwrap();
+    let f0_peak = frames[0]["peak"].as_f64().unwrap();
+    let f1_peak = frames[1]["peak"].as_f64().unwrap();
+    assert!(
+        f0_peak < 35.0,
+        "dark frame 0 must stay dark (<35 nits), got {f0_peak} nits: {dm_res}"
+    );
+    assert!(
+        f1_peak > 400.0,
+        "bright frame 1 must expand to HDR (>400 nits) with its own gain map, got {f1_peak} nits: {dm_res}"
+    );
 }

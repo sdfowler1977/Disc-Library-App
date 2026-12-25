@@ -18,13 +18,12 @@ use crate::hevc_av1::{
     VIDEO_PARAMETER_SET,
 };
 use crate::legacy_footage::hevc::{self, dec::DecodedHevcFrame};
-use crate::media_pipeline::compute::ComputeTopology;
 use crate::media_pipeline::h264::{
     BaselineH264Decoder, DecodedYuvFrame, H264EncoderConfig, RateControlMode, RealH264Encoder,
 };
 use crate::media_pipeline::metadata::verify_clean_metadata;
 use crate::media_pipeline::mp4::{self, AudioCodec, AudioTrackSpec, Mp4Writer};
-use crate::media_pipeline::types::{MediaTags, MemoryPolicy};
+use crate::media_pipeline::types::MediaTags;
 
 type R<T> = Result<T, String>;
 
@@ -61,7 +60,7 @@ impl Drop for HdrBudgetLease {
 }
 
 // ---------------------------------------------------------------------------
-// R5 Strict Path & Extension Validation + Atomic Non-Clobbering Staging
+// R5 Strict Path & Extension Validation + Atomic Staging (Refuses Symlinks)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,8 +210,28 @@ impl StagedOutput {
                 self.final_path.display()
             ));
         }
+        if let Ok(dest_meta) = fs::symlink_metadata(&self.final_path) {
+            if dest_meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing symbolic link as output path {}",
+                    self.final_path.display()
+                ));
+            }
+            if dest_meta.is_dir() {
+                return Err(format!(
+                    "Output path is a directory {}",
+                    self.final_path.display()
+                ));
+            }
+            if !dest_meta.file_type().is_file() {
+                return Err(format!(
+                    "Refusing non-regular file as output path {}",
+                    self.final_path.display()
+                ));
+            }
+        }
         // The staged file sits in the output's own directory, so a rename
-        // swaps the two in one step and replaces any existing output.
+        // atomically replaces any existing regular output file.
         fs::rename(&self.temp_path, &self.final_path).map_err(|e| {
             format!(
                 "Cannot place staged output at {}: {e}",
@@ -254,17 +273,28 @@ pub fn validate_and_stage_output(
     if source_raw.trim() == output_raw.trim() || out_path == source_path {
         return Err("Output path must differ from the source path".into());
     }
-    let format = classify_output_extension(&out_path, role)?;
-
     if let Ok(meta) = fs::symlink_metadata(&out_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing symbolic link as output path {}",
+                out_path.display()
+            ));
+        }
         if meta.is_dir() {
             return Err(format!(
                 "Output path is a directory {}",
                 out_path.display()
             ));
         }
-        // An existing regular file is replaced when the staged output commits.
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "Refusing non-regular file as output path {}",
+                out_path.display()
+            ));
+        }
+        // An existing regular file is atomically replaced when the staged output commits.
     }
+    let format = classify_output_extension(&out_path, role)?;
 
     let parent = match out_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -348,6 +378,115 @@ impl DecodedHdrSource {
             ColourSpace::WideGamut => crate::hdr_gainmap::Gamut::WideGamut,
             _ => crate::hdr_gainmap::Gamut::StandardDefinition,
         }
+    }
+
+    /// Convert every decoded frame at full precision into 16-bit SMPTE ST 2084
+    /// PQ luminance code values (`0..=65535`) and linear BT.2020 wide-gamut RGB
+    /// samples normalized to the 10,000 cd/m^2 PQ reference ceiling, suitable
+    /// for [`crate::hdr_dynamic_meta::analyse_scene`].
+    pub fn to_dynamic_meta_buffers(&self) -> R<(Vec<Vec<u16>>, Vec<Vec<f32>>)> {
+        const PQ_PEAK_NITS: f64 = 10_000.0;
+        const SDR_WHITE_NITS: f64 = 100.0;
+        const HLG_NOMINAL_PEAK_NITS: f64 = 1_000.0;
+
+        let src_space = colour_space_for_codes(self.primaries, self.matrix);
+        let src_to_wide = crate::hdr_color::gamut_transform(src_space, ColourSpace::WideGamut)?;
+        let src_luma_weights = src_space.luma_weights();
+        let wide_luma_weights = ColourSpace::WideGamut.luma_weights();
+        let hlg_gamma = crate::hdr_color::display_gamma(HLG_NOMINAL_PEAK_NITS);
+
+        let pixels = self
+            .width
+            .checked_mul(self.height)
+            .ok_or("Picture dimensions overflow")?;
+        let mut pq_frames = Vec::with_capacity(self.frames.len());
+        let mut colour_frames = Vec::with_capacity(self.frames.len());
+
+        for frame in &self.frames {
+            if frame.len() != pixels * 3 {
+                return Err("Decoded frame buffer does not match picture dimensions".into());
+            }
+            let mut pq = Vec::with_capacity(pixels);
+            let mut colour = Vec::with_capacity(pixels * 3);
+
+            for rgb in frame.chunks_exact(3) {
+                let r_sig = f64::from(rgb[0]).clamp(0.0, 1.0);
+                let g_sig = f64::from(rgb[1]).clamp(0.0, 1.0);
+                let b_sig = f64::from(rgb[2]).clamp(0.0, 1.0);
+
+                let linear_nits = match self.transfer {
+                    // SMPTE ST 2084 PQ (absolute 0..10,000 cd/m^2)
+                    16 => [
+                        crate::hdr_gainmap::pq_to_light(r_sig),
+                        crate::hdr_gainmap::pq_to_light(g_sig),
+                        crate::hdr_gainmap::pq_to_light(b_sig),
+                    ],
+                    // ARIB STD-B67 / BT.2100 HLG (scene-referred with 1000-nit reference OOTF)
+                    18 => {
+                        let tf = crate::hdr_color::TransferFunction::HybridLogarithmic;
+                        let sr = tf.to_linear(r_sig);
+                        let sg = tf.to_linear(g_sig);
+                        let sb = tf.to_linear(b_sig);
+                        let y_scene = src_luma_weights[0] * sr
+                            + src_luma_weights[1] * sg
+                            + src_luma_weights[2] * sb;
+                        let scale = if y_scene > 0.0 {
+                            HLG_NOMINAL_PEAK_NITS * y_scene.powf(hlg_gamma - 1.0)
+                        } else {
+                            0.0
+                        };
+                        [sr * scale, sg * scale, sb * scale]
+                    }
+                    // IEC 61966-2-1 sRGB (100-nit SDR reference display)
+                    13 => {
+                        let tf = crate::hdr_color::TransferFunction::Srgb;
+                        [
+                            tf.to_linear(r_sig) * SDR_WHITE_NITS,
+                            tf.to_linear(g_sig) * SDR_WHITE_NITS,
+                            tf.to_linear(b_sig) * SDR_WHITE_NITS,
+                        ]
+                    }
+                    // ITU-R BT.1886 / BT.709 / BT.601 SDR display EOTF (gamma 2.4, 100-nit white)
+                    _ => {
+                        let tf = crate::hdr_color::TransferFunction::StandardDefinition;
+                        [
+                            tf.to_linear(r_sig) * SDR_WHITE_NITS,
+                            tf.to_linear(g_sig) * SDR_WHITE_NITS,
+                            tf.to_linear(b_sig) * SDR_WHITE_NITS,
+                        ]
+                    }
+                };
+
+                let wr = (src_to_wide[0][0] * linear_nits[0]
+                    + src_to_wide[0][1] * linear_nits[1]
+                    + src_to_wide[0][2] * linear_nits[2])
+                    .max(0.0);
+                let wg = (src_to_wide[1][0] * linear_nits[0]
+                    + src_to_wide[1][1] * linear_nits[1]
+                    + src_to_wide[1][2] * linear_nits[2])
+                    .max(0.0);
+                let wb = (src_to_wide[2][0] * linear_nits[0]
+                    + src_to_wide[2][1] * linear_nits[1]
+                    + src_to_wide[2][2] * linear_nits[2])
+                    .max(0.0);
+
+                let y_nits = wide_luma_weights[0] * wr
+                    + wide_luma_weights[1] * wg
+                    + wide_luma_weights[2] * wb;
+                let pq_norm = crate::hdr_gainmap::light_to_pq(y_nits);
+                let pq_code = (pq_norm * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
+                pq.push(pq_code);
+
+                colour.push((wr / PQ_PEAK_NITS) as f32);
+                colour.push((wg / PQ_PEAK_NITS) as f32);
+                colour.push((wb / PQ_PEAK_NITS) as f32);
+            }
+
+            pq_frames.push(pq);
+            colour_frames.push(colour);
+        }
+
+        Ok((pq_frames, colour_frames))
     }
 }
 
@@ -671,8 +810,15 @@ fn read_mp4_audio_passthrough(
     file: &mut File,
     tracks: &[mp4::Mp4Track],
 ) -> R<Vec<PassthroughAudioTrack>> {
+    let mut audio_tracks: Vec<&mp4::Mp4Track> = tracks
+        .iter()
+        .filter(|t| t.is_audio() && !t.is_subtitle())
+        .collect();
+    // Preserve enabled tracks ahead of disabled alternates within the same alternate group.
+    audio_tracks.sort_by_key(|t| (t.alternate_group, !t.enabled));
+
     let mut out = Vec::new();
-    for track in tracks.iter().filter(|t| !t.is_video()) {
+    for track in audio_tracks {
         let spec = if track.is_ac3 || track.codec == "ac-3" {
             AudioTrackSpec::ac3(
                 track.name.clone(),
@@ -3125,11 +3271,31 @@ impl HevcMain10Encoder {
         let ctu_rows = self.coded_h / 16;
         let total_ctus = ctu_cols * ctu_rows;
 
-        // Every 16x16 CTU holds 384 10-bit PCM samples = 3840 bits = 480 exact bytes!
+        // ITU-T H.265 Table 9-40 `rangeTabLps[pStateIdx][3]` (qRangeIdx = 3 for range 508..=510).
+        const RANGE_TAB_LPS_Q3: [u16; 64] = [
+            240, 227, 216, 205, 195, 185, 175, 166, 158, 150, 142, 135, 128, 122, 116, 110,
+            104, 99, 94, 89, 85, 80, 76, 72, 69, 65, 62, 59, 56, 53, 50, 48,
+            45, 43, 41, 39, 37, 35, 33, 31, 30, 28, 27, 25, 24, 23, 22, 21,
+            20, 19, 18, 17, 16, 15, 14, 14, 13, 12, 12, 11, 11, 10, 9, 2,
+        ];
+
+        // Every 16x16 CTU (log2CbSize == MinCbLog2SizeY == 4) codes:
+        // - `end_of_slice_segment_flag = 0` (for idx > 0, terminate bin 0: range 510 -> 508)
+        // - `part_mode = PART_2Nx2N` (bin 1 = MPS on ctx::PART_MODE, initValue 184 @ QP 26 => state 0, mps 1)
+        // - `pcm_flag = 1` (terminate bin 1: flush 9-bit code + 7 alignment zero bits)
+        // followed by 384 10-bit PCM samples (480 exact bytes) and CABAC arithmetic re-init.
+        let mut part_mode_state = 0usize;
         for idx in 0..total_ctus {
             let cy = idx / ctu_cols;
             let cx = idx % ctu_cols;
-            let prefix = if idx == 0 { [0xFE, 0x80] } else { [0xFD, 0x80] };
+            let r_lps = RANGE_TAB_LPS_Q3[part_mode_state];
+            let code9 = if idx == 0 {
+                (508 - r_lps) | 1
+            } else {
+                (506 - r_lps) | 1
+            };
+            part_mode_state = (part_mode_state + 1).min(62);
+            let prefix = [(code9 >> 1) as u8, 0x80];
             b.bytes.extend_from_slice(&prefix);
             b.bit_pos += 16;
             for dy in 0..16 {
@@ -3518,7 +3684,7 @@ pub fn write_sdr_tone_mapped_output(
             // Truthful SDR sRGB / BT.709 VUI: primaries=1 (BT.709/sRGB), transfer=13 (IEC 61966-2-1 sRGB), matrix=1 (BT.709), studio range.
             enc.set_vui_colour_and_crop(out_w, out_h, 1, 13, 1, false);
             let avcc = enc.avcc_record();
-            let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+            let topo = crate::media_pipeline::active_topology(false);
 
             let mut packets: Vec<(Vec<u8>, bool, i64)> = Vec::with_capacity(sdr_frames.len());
             for (idx, rgb) in sdr_frames.iter().enumerate() {

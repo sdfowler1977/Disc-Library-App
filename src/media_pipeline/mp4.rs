@@ -1031,11 +1031,15 @@ impl Mp4Writer {
         let dur_secs = (f64::from(media_dur) / f64::from(sr)).max(0.1);
         let avg_bps = ((total_audio_bytes as f64 * 8.0) / dur_secs).clamp(64_000.0, 1_536_000.0) as u32;
 
-        let (fourcc, codec_cfg) = match &spec.codec {
-            AudioCodec::Aac {
-                audio_specific_config,
-            } => (b"mp4a", write_esds_aac(audio_specific_config, avg_bps)),
-            AudioCodec::Ac3 => (b"ac-3", write_dac3(&state.header)),
+        let (fourcc, codec_cfg) = if spec.is_ac3() {
+            (b"ac-3", write_dac3(&state.header))
+        } else {
+            match &spec.codec {
+                AudioCodec::Aac {
+                    audio_specific_config,
+                } => (b"mp4a", write_esds_aac(audio_specific_config, avg_bps)),
+                AudioCodec::Ac3 => (b"ac-3", write_dac3(&state.header)),
+            }
         };
 
         let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());

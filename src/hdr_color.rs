@@ -225,6 +225,27 @@ fn rgb_to_xyz(primaries: &Primaries) -> R<Matrix> {
     Ok(out)
 }
 
+/// The 3x3 linear-light matrix transforming RGB coordinates from `from`
+/// primaries into `to` primaries through CIE XYZ.
+pub fn gamut_transform(from: ColourSpace, to: ColourSpace) -> R<[[f64; 3]; 3]> {
+    if from == to {
+        return Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    }
+    let forward = rgb_to_xyz(&from.primaries())?;
+    let inverse = rgb_to_xyz(&to.primaries())?.invert()?;
+    let mut out = [[0.0; 3]; 3];
+    for row in 0..3 {
+        for col in 0..3 {
+            let mut sum = 0.0;
+            for k in 0..3 {
+                sum += inverse.rows[row][k] * forward.rows[k][col];
+            }
+            out[row][col] = sum;
+        }
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // Luma and chroma
 // ---------------------------------------------------------------------------
