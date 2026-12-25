@@ -1291,8 +1291,8 @@ fn operations_widget_preserves_all_39_master_controls_plus_vhs_and_valid_digest(
     let controls = ops["controls"].as_object().unwrap();
     assert_eq!(
         controls.len(),
-        46,
-        "Expected 39 master controls + layout_scaling + 4 VHS calibration/restore/intake/presets controls + recording_pause + streaming_outputs"
+        47,
+        "Expected 39 master controls + layout_scaling + scene_collections + 4 VHS calibration/restore/intake/presets controls + recording_pause + streaming_outputs"
     );
     for expected in [
         "timeline_edl",
@@ -1305,6 +1305,7 @@ fn operations_widget_preserves_all_39_master_controls_plus_vhs_and_valid_digest(
         "memory_budget",
         "library_catalog",
         "layout_scaling",
+        "scene_collections",
         "vhs_calibration",
         "vhs_restore",
         "legacy_intake",
