@@ -4649,6 +4649,15 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
         )?;
         let _ = operation_path(&Value::Object(values.clone()), "path")?;
     }
+    if name == "studio_compositor" {
+        // A saved default may hold the show, the source frames and the canvas
+        // size; the action, the scene and the output belong to the request.
+        reject_unknown_fields(
+            &Value::Object(values.clone()),
+            "studio_compositor",
+            &["show_file", "sources_file", "width", "height"],
+        )?;
+    }
     if name == "network_delivery" {
         for key in values.keys() {
             if !matches!(
@@ -5314,6 +5323,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "studio_compositor" => crate::screen_capture::studio::compositor::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

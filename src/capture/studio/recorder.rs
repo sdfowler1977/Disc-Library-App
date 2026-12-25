@@ -3235,11 +3235,21 @@ fn open_recording(
     out_dir: &Path,
     name: &str,
 ) -> R<Recording> {
+    use std::time::SystemTime;
+
     let config = *session.encoder_config();
     std::fs::create_dir_all(out_dir).map_err(|error| error.to_string())?;
     let container = crate::container_recording::RecordingContainer::parse(&settings.studio.container)
         .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
-    let output = out_dir.join(format!("{name}.{}", container.extension()));
+    // One path policy on every platform: a take never lands on a file an
+    // earlier take already holds. plan_output_path stamps the name and
+    // suffixes collisions, so an existing take is kept, not truncated.
+    let output = super::super::basic::plan_output_path(
+        out_dir,
+        Some(name),
+        SystemTime::now(),
+        container.key(),
+    );
     let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
         container,
         config.width as usize,
@@ -3360,6 +3370,75 @@ mod tests {
 
     fn session() -> StudioSession {
         StudioSession::load(&EngineSettings::default()).unwrap()
+    }
+
+    /// A take that already holds a file keeps its bytes: open_recording plans
+    /// the output path, so a second take under one name lands on a file of its
+    /// own instead of truncating the take that is already there.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_second_take_keeps_the_first_takes_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc_studio_recording-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let settings = EngineSettings::default();
+        let mut session = session();
+        let config = *session.encoder_config();
+        // One BGRA picture at the configured size, the size the sink expects.
+        let picture = vec![0x40u8; (config.width as usize) * (config.height as usize) * 4];
+
+        // One recorded take, closed the way a stop closes it: the movie holds
+        // bytes a later take could truncate away.
+        let mut first = open_recording(&mut session, &settings, &dir, "audit-take").unwrap();
+        first
+            .sink
+            .write_packet(&Packet {
+                kind: PacketKind::KeyFrame,
+                pts_ms: 0,
+                bytes: picture.clone(),
+            })
+            .unwrap();
+        first.sink.finish().unwrap();
+        assert!(first.output.exists(), "the closed take holds a file");
+        let kept = std::fs::read(&first.output).unwrap();
+        assert!(!kept.is_empty(), "the closed take holds bytes");
+
+        // A second take under the same name must not land on that file.
+        let mut second = open_recording(&mut session, &settings, &dir, "audit-take").unwrap();
+        assert_ne!(
+            first.output, second.output,
+            "the second take must not land on the first take's file"
+        );
+        second
+            .sink
+            .write_packet(&Packet {
+                kind: PacketKind::KeyFrame,
+                pts_ms: 0,
+                bytes: picture.clone(),
+            })
+            .unwrap();
+        second.sink.finish().unwrap();
+        assert!(second.output.exists(), "the closed second take holds a file");
+
+        // A third take must land on neither of the two files already held.
+        let third = open_recording(&mut session, &settings, &dir, "audit-take").unwrap();
+        assert_ne!(
+            second.output, third.output,
+            "the third take must not land on the second take's file"
+        );
+        assert_ne!(first.output, third.output);
+
+        assert_eq!(
+            std::fs::read(&first.output).unwrap(),
+            kept,
+            "the first take's bytes are kept, not clobbered"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

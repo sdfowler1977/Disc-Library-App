@@ -1356,7 +1356,7 @@ fn blend_channel(mode: BlendMode, below: f32, above: f32) -> f32 {
 }
 
 /// The pixel one source leaves on the canvas, laid over the pixel below it.
-fn blend_pixel(below: [u8; 4], above: [u8; 4], mode: BlendMode, opacity: f32) -> [u8; 4] {
+pub fn blend_pixel(below: [u8; 4], above: [u8; 4], mode: BlendMode, opacity: f32) -> [u8; 4] {
     let source_alpha = above[3] as f32 / 255.0 * opacity.clamp(0.0, 1.0);
     let below_alpha = below[3] as f32 / 255.0;
     let out_alpha = source_alpha + below_alpha * (1.0 - source_alpha);
@@ -3588,7 +3588,7 @@ pub struct SceneCollection {
 }
 
 /// The name the store gives the format it writes.
-const COLLECTION_FORMAT: &str = "scene-collection";
+pub const COLLECTION_FORMAT: &str = "scene-collection";
 
 /// The counter that keeps the name of a partly written file unique.
 static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -3853,7 +3853,7 @@ fn source_to_json(source: &Source) -> serde_json::Value {
 }
 
 /// The JSON of a filter.
-fn filter_to_json(filter: &Filter) -> serde_json::Value {
+pub fn filter_to_json(filter: &Filter) -> serde_json::Value {
     match filter {
         Filter::ChromaKey {
             key,
@@ -4049,7 +4049,7 @@ fn source_from_json(value: &serde_json::Value) -> R<Source> {
 }
 
 /// The filter a JSON document holds.
-fn filter_from_json(value: &serde_json::Value) -> R<Filter> {
+pub fn filter_from_json(value: &serde_json::Value) -> R<Filter> {
     let kind = json_string(value, "kind")?;
     Ok(match kind.as_str() {
         "chroma_key" => {
@@ -4242,7 +4242,7 @@ fn parse_setting_f32(value: &str, key: &str) -> R<f32> {
 
 /// Writes bytes to a file in one step: the bytes go to a file beside the
 /// target, are flushed to the disk, and the file is then moved into place.
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> R<()> {
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> R<()> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => Path::new(".").to_path_buf(),

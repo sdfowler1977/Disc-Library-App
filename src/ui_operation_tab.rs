@@ -2162,7 +2162,14 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause"
+            "transport_srt"
+                | "render_queue"
+                | "dvd_nav"
+                | "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "recording_pause"
+                | "studio_compositor"
         ) {
             values.insert("action".into(), self.action.into());
         }

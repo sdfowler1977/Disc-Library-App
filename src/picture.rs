@@ -376,7 +376,7 @@ fn token(bytes: &[u8], at: &mut usize) -> R<String> {
     }
     String::from_utf8(bytes[start..*at].to_vec()).map_err(|e| e.to_string())
 }
-fn read_ppm(path: &Path) -> R<(u32, u32, Vec<u8>)> {
+pub(crate) fn read_ppm(path: &Path) -> R<(u32, u32, Vec<u8>)> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let mut at = 0;
     if token(&bytes, &mut at)? != "P6" {

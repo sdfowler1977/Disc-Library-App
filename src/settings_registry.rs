@@ -3305,6 +3305,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Restoration preset catalog and plan (preset, width, height, target, ask)",
         r#"{}"#,
     ),
+    (
+        "studio_compositor",
+        "Render a studio show to a still picture, or report the compositor's capabilities (action status or render, show_file, scene, output, sources_file, width, height)",
+        "{}",
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
