@@ -24,7 +24,7 @@ use crate::media_pipeline::h264::{
 };
 use crate::media_pipeline::metadata::verify_clean_metadata;
 use crate::media_pipeline::mp4::{self, AudioCodec, AudioTrackSpec, Mp4Writer};
-use crate::media_pipeline::types::MediaTags;
+use crate::media_pipeline::types::{MediaTags, MemoryPolicy};
 
 type R<T> = Result<T, String>;
 
@@ -44,7 +44,7 @@ impl HdrBudgetLease {
         crate::memory_budget::load_shared("hdr_pipeline_working_set", bytes, 0).map_err(|failure| {
             format!(
                 "HDR pipeline working set ({bytes} bytes) exceeds active memory budget ({} bytes ceiling)",
-                failure.system_ceiling_bytes
+                failure.ceiling
             )
         })?;
         Ok(Self { active: true })
@@ -211,13 +211,14 @@ impl StagedOutput {
                 self.final_path.display()
             ));
         }
-        fs::hard_link(&self.temp_path, &self.final_path).map_err(|e| {
+        // The staged file sits in the output's own directory, so a rename
+        // swaps the two in one step and replaces any existing output.
+        fs::rename(&self.temp_path, &self.final_path).map_err(|e| {
             format!(
-                "Refusing to overwrite existing output {}: {e}",
+                "Cannot place staged output at {}: {e}",
                 self.final_path.display()
             )
         })?;
-        let _ = fs::remove_file(&self.temp_path);
         self.committed = true;
         Ok(())
     }
@@ -255,11 +256,14 @@ pub fn validate_and_stage_output(
     }
     let format = classify_output_extension(&out_path, role)?;
 
-    if fs::symlink_metadata(&out_path).is_ok() {
-        return Err(format!(
-            "Refusing to overwrite existing output path {}",
-            out_path.display()
-        ));
+    if let Ok(meta) = fs::symlink_metadata(&out_path) {
+        if meta.is_dir() {
+            return Err(format!(
+                "Output path is a directory {}",
+                out_path.display()
+            ));
+        }
+        // An existing regular file is replaced when the staged output commits.
     }
 
     let parent = match out_path.parent() {
@@ -335,6 +339,16 @@ pub struct DecodedHdrSource {
     pub frames: Vec<Vec<f32>>,
     pub audio_tracks: Vec<PassthroughAudioTrack>,
     pub _budget_lease: HdrBudgetLease,
+}
+
+impl DecodedHdrSource {
+    /// The gamut the source's own primaries and matrix codes describe.
+    pub fn gamut(&self) -> crate::hdr_gainmap::Gamut {
+        match colour_space_for_codes(self.primaries, self.matrix) {
+            ColourSpace::WideGamut => crate::hdr_gainmap::Gamut::WideGamut,
+            _ => crate::hdr_gainmap::Gamut::StandardDefinition,
+        }
+    }
 }
 
 fn colour_space_for_codes(primaries: u8, matrix: u8) -> ColourSpace {
@@ -498,7 +512,7 @@ pub fn decode_hdr_source(path: &Path) -> R<DecodedHdrSource> {
 
     // 6. Annex-B HEVC / H.264 / MPEG-2 elementary or program stream
     drop(initial_lease);
-    decode_annexb_or_mpeg2_source(&bytes)
+    decode_annexb_or_mpeg2_source(&bytes, path)
 }
 
 // ---------------------------------------------------------------------------
@@ -516,21 +530,19 @@ fn synthesize_hvcc_from_first_sample(existing_hvcc: &[u8], first_sample: &[u8]) 
         }
         let nls = usize::from(cfg.nal_length_size);
         let nals = split_length_or_annexb(first_sample, nls);
-        let mut arrays = cfg.arrays;
+        let mut merged = cfg;
         for (ut, nal) in nals {
             if matches!(
                 ut,
                 VIDEO_PARAMETER_SET | SEQUENCE_PARAMETER_SET | PICTURE_PARAMETER_SET
             ) {
-                arrays.push(NalArray {
+                merged.arrays.push(NalArray {
                     unit_type: ut,
                     complete: true,
                     units: vec![nal.to_vec()],
                 });
             }
         }
-        let mut merged = cfg;
-        merged.arrays = arrays;
         return Ok(build_hvcc(&merged));
     }
 
@@ -833,10 +845,10 @@ fn hevc_frames_to_hdr_source(
     let bit_depth = first.bit_depth_luma;
     let bs_colour = first.colour.map(|c| {
         (
-            c.colour_primaries,
+            c.primaries,
             c.transfer_characteristics,
-            c.matrix_coeffs,
-            c.video_full_range_flag,
+            c.matrix_coefficients,
+            c.full_range,
         )
     });
     let (primaries, transfer, matrix, full_range) =
@@ -845,8 +857,8 @@ fn hevc_frames_to_hdr_source(
     for f in hevc_frames {
         frames.push(yuv420p16_to_encoded_rgb(
             &f.y,
-            &f.cb,
-            &f.cr,
+            &f.u,
+            &f.v,
             f.width,
             f.height,
             f.bit_depth_luma,
@@ -1479,7 +1491,7 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 // Annex-B HEVC / H.264 & MPEG-2 Elementary/Program Stream Decoder
 // ---------------------------------------------------------------------------
 
-fn decode_annexb_or_mpeg2_source(bytes: &[u8]) -> R<DecodedHdrSource> {
+fn decode_annexb_or_mpeg2_source(bytes: &[u8], source: &Path) -> R<DecodedHdrSource> {
     let nals = split_annexb_units(bytes);
     let looks_hevc = nals.iter().any(|nal| {
         nal.len() >= 2
@@ -1557,14 +1569,23 @@ fn decode_annexb_or_mpeg2_source(bytes: &[u8]) -> R<DecodedHdrSource> {
 
     // MPEG-2 PS or ES fallback via owned MPEG-2 decoder
     let es = if bytes.windows(4).any(|w| w == [0x00, 0x00, 0x01, 0xBA]) {
-        crate::media_pipeline::ps::demux(bytes)?.video_es
+        crate::media_pipeline::ps::extract_video_stream(source, 0)?
     } else {
         bytes.to_vec()
     };
     if es.windows(4).any(|w| w == [0x00, 0x00, 0x01, 0xB3]) {
         let lease = HdrBudgetLease::acquire((es.len() as u64).saturating_mul(12).max(65_536))?;
-        let mut dec = crate::media_pipeline::mpeg2::Mpeg2Decoder::new();
-        let m2_frames = dec.decode_stream(&es)?;
+        let mut reader = crate::media_pipeline::mpeg2::Mpeg2Reader::new();
+        reader.push(&es);
+        reader.finish();
+        let mut m2_frames = Vec::new();
+        loop {
+            let batch = reader.next_pictures()?;
+            if batch.is_empty() {
+                break;
+            }
+            m2_frames.extend(batch);
+        }
         if m2_frames.is_empty() {
             return Err("MPEG-2 stream decoded zero frames".into());
         }
@@ -1573,8 +1594,8 @@ fn decode_annexb_or_mpeg2_source(bytes: &[u8]) -> R<DecodedHdrSource> {
         let mut frames = Vec::with_capacity(m2_frames.len());
         for f in m2_frames {
             let y16: Vec<u16> = f.y.into_iter().map(u16::from).collect();
-            let u16p: Vec<u16> = f.u.into_iter().map(u16::from).collect();
-            let v16p: Vec<u16> = f.v.into_iter().map(u16::from).collect();
+            let u16p: Vec<u16> = f.cb.into_iter().map(u16::from).collect();
+            let v16p: Vec<u16> = f.cr.into_iter().map(u16::from).collect();
             frames.push(yuv420p16_to_encoded_rgb(
                 &y16, &u16p, &v16p, f.width, f.height, 8, 8, 6, 6, false,
             )?);
@@ -1730,7 +1751,7 @@ fn decode_y4m_source(bytes: &[u8]) -> R<DecodedHdrSource> {
 
 fn decode_ppm_source(bytes: &[u8]) -> R<DecodedHdrSource> {
     let mut pos = 2usize;
-    let mut next_token = |pos: &mut usize| -> R<usize> {
+    let next_token = |pos: &mut usize| -> R<usize> {
         while *pos < bytes.len() {
             if bytes[*pos].is_ascii_whitespace() {
                 *pos += 1;
@@ -2883,15 +2904,14 @@ impl HevcMain10Encoder {
         );
         let pps = Self::build_pps();
         let sei_nal = hdr_meta.supplemental_unit();
-        let mut compat = [false; 32];
-        compat[2] = true; // Main 10 profile compatibility
+        // The record carries the same parameter set the in-band VPS and SPS
+        // write: Main 10 compatibility, progressive, non-packed and
+        // frame-only constraints.
         let hvcc = build_hvcc(&HevcConfiguration {
             profile_tier_level: ProfileTierLevel {
                 profile_idc: 2, // Main 10
-                profile_compatibility: compat,
-                progressive_source: true,
-                non_packed_constraint: true,
-                frame_only_constraint: true,
+                compatibility_flags: 0x2000_0000,
+                constraint_flags: 0xB000_0000_0000,
                 level_idc: if coded_w * coded_h > 2_088_960 { 150 } else { 120 },
                 ..ProfileTierLevel::default()
             },
@@ -3489,7 +3509,7 @@ pub fn write_sdr_tone_mapped_output(
             .clamp(1, 240) as u32;
 
             let mut cfg = H264EncoderConfig::new(enc_w, enc_h, fps_int, 25_000);
-            cfg.rate_control = RateControlMode::Cqp;
+            cfg.rate_control = RateControlMode::Cqp { qp: 2 };
             cfg.qp_min = 2;
             cfg.qp_max = 6;
             cfg.use_cabac = true;
@@ -3498,7 +3518,7 @@ pub fn write_sdr_tone_mapped_output(
             // Truthful SDR sRGB / BT.709 VUI: primaries=1 (BT.709/sRGB), transfer=13 (IEC 61966-2-1 sRGB), matrix=1 (BT.709), studio range.
             enc.set_vui_colour_and_crop(out_w, out_h, 1, 13, 1, false);
             let avcc = enc.avcc_record();
-            let topo = ComputeTopology::detect();
+            let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
 
             let mut packets: Vec<(Vec<u8>, bool, i64)> = Vec::with_capacity(sdr_frames.len());
             for (idx, rgb) in sdr_frames.iter().enumerate() {

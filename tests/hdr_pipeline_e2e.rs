@@ -19,10 +19,46 @@ mod h264_deblock;
 mod h264;
 #[path = "../src/media_pipeline/mp4.rs"]
 mod mp4;
+#[path = "../src/media_pipeline/mp2.rs"]
+mod mp2;
 #[path = "../src/media_pipeline/mpeg2.rs"]
 pub mod mpeg2;
+#[path = "../src/media_pipeline/ac3.rs"]
+mod ac3;
+#[path = "../src/media_pipeline/legacy.rs"]
+mod legacy;
+#[path = "../src/media_pipeline/transport.rs"]
+mod transport;
+#[path = "../src/media_pipeline/source.rs"]
+mod source;
+#[path = "../src/media_pipeline/profile.rs"]
+mod profile;
+#[path = "../src/media_pipeline/containers.rs"]
+mod containers;
+#[path = "../src/media_pipeline/ps.rs"]
+mod ps;
+#[path = "../src/media_pipeline/analysis.rs"]
+mod analysis;
+
+// The shipped code reaches its sibling modules through `super::`, which the
+// root inclusion above satisfies. The product's own tests reach them through
+// `crate::media_pipeline::*`. This shim re-exports the included modules under
+// that name and carries the scratch directory the product's tests call,
+// copied from `src/media_pipeline.rs`, which this test does not include.
 mod media_pipeline {
-    pub(crate) use crate::{compute, h264, types};
+    pub(crate) use crate::{ac3, analysis, compute, h264, mp4, mpeg2, types};
+
+    #[cfg(test)]
+    pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{stamp}-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
 }
 
 use compute::ComputeTopology;

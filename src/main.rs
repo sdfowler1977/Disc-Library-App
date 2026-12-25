@@ -76,6 +76,7 @@ mod hevc_av1;
 #[allow(dead_code)]
 mod hdr_color;
 mod hdr_dynamic_meta;
+mod hdr_media;
 mod hw_encoder_tuning;
 mod hw_matrix;
 mod reliability;

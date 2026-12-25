@@ -2870,18 +2870,6 @@ pub fn hdr_gainmap(a: &[String]) -> R<String> {
     .map(|v| v.to_string())
 }
 
-/// A luma plane as the interleaved colour values the gain map path carries.
-fn repeat_colour(luma: &[f32], width: usize, height: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity(width * height * 3);
-    for y in 0..height {
-        for x in 0..width {
-            let value = luma[y * width + x];
-            out.extend_from_slice(&[value, value, value]);
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // high dynamic range operations
 // ---------------------------------------------------------------------------
@@ -3133,54 +3121,6 @@ fn changed_pixels(before: &[f32], after: &[f32]) -> usize {
         .count()
 }
 
-/// Decode a decoded YUV 4:2:0 picture into full-range RGB samples in the
-/// stated colour space. Neutral chroma (128, 128) maps identically to grey
-/// luma, while real chroma planes preserve full colour fidelity.
-fn picture_rgb_samples(
-    picture: &crate::scene_qc::Picture,
-    space: crate::hdr_color::ColourSpace,
-) -> R<Vec<f32>> {
-    let width = picture.width as usize;
-    let height = picture.height as usize;
-    let chroma_w = width.div_ceil(2);
-    let chroma_h = height.div_ceil(2);
-    if picture.cb.len() != chroma_w * chroma_h || picture.cr.len() != chroma_w * chroma_h {
-        let luma: Vec<f32> = picture
-            .luma
-            .iter()
-            .map(|&sample| sample as f32 / 255.0)
-            .collect();
-        return Ok(repeat_colour(&luma, width, height));
-    }
-    let matrix =
-        crate::hdr_color::ColorMatrix::for_space(space, crate::hdr_color::SignalRange::Full)?;
-    let mut out = Vec::with_capacity(width * height * 3);
-    for y in 0..height {
-        let cy = (y / 2).min(chroma_h.saturating_sub(1));
-        for x in 0..width {
-            let cx = (x / 2).min(chroma_w.saturating_sub(1));
-            let luma = picture.luma[y * width + x] as f64 / 255.0;
-            let cb = 0.5 + (picture.cb[cy * chroma_w + cx] as f64 - 128.0) / 255.0;
-            let cr = 0.5 + (picture.cr[cy * chroma_w + cx] as f64 - 128.0) / 255.0;
-            let rgb = matrix.luma_chroma_to_rgb([luma, cb, cr]);
-            out.push(rgb[0].clamp(0.0, 1.0) as f32);
-            out.push(rgb[1].clamp(0.0, 1.0) as f32);
-            out.push(rgb[2].clamp(0.0, 1.0) as f32);
-        }
-    }
-    Ok(out)
-}
-
-/// A tone mapped picture written as the PPM frame the product carries.
-fn write_tone_mapped_picture(path: &Path, width: usize, height: usize, samples: &[f32]) -> R<()> {
-    let mut out = Vec::with_capacity(width * height * 3 + 32);
-    out.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
-    for sample in samples {
-        out.push((sample.clamp(0.0, 1.0) * 255.0).round() as u8);
-    }
-    std::fs::write(path, &out).map_err(|fault| format!("{}: {fault}", path.display()))
-}
-
 /// Verify an existing regular source file before decoding.
 fn ensure_readable_source_file(source: &Path) -> R<()> {
     match std::fs::metadata(source) {
@@ -3201,27 +3141,13 @@ fn ensure_writable_output_path(output: &Path) -> R<()> {
     Ok(())
 }
 
-/// The first picture of a source and its luma as encoded values.
-fn first_picture_luma(source: &Path) -> R<(u32, u32, Vec<f32>)> {
-    let pictures = picture_engine_frames(source, 1)?;
-    let picture = pictures
-        .first()
-        .ok_or_else(|| format!("{}: the source carries no pictures", file_name(source)))?;
-    let luma = picture
-        .luma
-        .iter()
-        .map(|&sample| sample as f32 / 255.0)
-        .collect::<Vec<f32>>();
-    Ok((picture.width, picture.height, luma))
-}
-
 /// The HDR tone map operation: bring an HDR picture down to the range of a
 /// display through the BT.2390 tone mapper.
 fn hdr_tone_map_operation(x: &Value) -> R<Value> {
     let map = x.as_object().ok_or("Expected a JSON object")?;
     validate_hdr_tone_map_fields(map, false)?;
-    let source = PathBuf::from(hdr_required_text(map, "source")?);
-    let output = PathBuf::from(hdr_required_text(map, "output")?);
+    let source_raw = hdr_required_text(map, "source")?;
+    let output_raw = hdr_required_text(map, "output")?;
     let source_peak = hdr_optional_number(map, "source_peak_nits")?.unwrap_or(1000.0);
     let target_peak = hdr_optional_number(map, "target_peak_nits")?.unwrap_or(100.0);
     let gamut = hdr_optional_choice(map, "gamut", &["standard", "wide"])?
@@ -3229,28 +3155,37 @@ fn hdr_tone_map_operation(x: &Value) -> R<Value> {
     let transfer = hdr_optional_choice(map, "transfer", &["auto", "pq", "hlg", "sdr"])?
         .unwrap_or_else(|| "auto".to_owned());
 
-    ensure_readable_source_file(&source)?;
+    let source = crate::hdr_media::validate_source_path(&source_raw)?;
+    let output = PathBuf::from(&output_raw);
     ensure_writable_output_path(&output)?;
+    let src = crate::hdr_media::decode_hdr_source(&source)?;
+    if src.frames.is_empty() {
+        return Err(format!("{}: the source carries no pictures", file_name(&source)));
+    }
+    let (format, staged) = crate::hdr_media::validate_and_stage_output(
+        &source_raw,
+        &source,
+        &output_raw,
+        crate::hdr_media::HdrOutputRole::ToneMap,
+    )?;
 
-    let pictures = picture_engine_frames(&source, 1)?;
-    let picture = pictures
-        .first()
-        .ok_or_else(|| format!("{}: the source carries no pictures", file_name(&source)))?;
-    let width = picture.width as usize;
-    let height = picture.height as usize;
-
+    // A named transfer overrides the source; "auto" reads the source's own
+    // transfer code: PQ (16), HLG (18), and anything else as standard.
     let source_transfer = match transfer.as_str() {
         "pq" => crate::hdr_color::TransferFunction::PerceptualQuantiser,
         "hlg" => crate::hdr_color::TransferFunction::HybridLogarithmic,
         "sdr" => crate::hdr_color::TransferFunction::StandardDefinition,
-        _ => crate::hdr_color::TransferFunction::PerceptualQuantiser,
+        _ => match src.transfer {
+            16 => crate::hdr_color::TransferFunction::PerceptualQuantiser,
+            18 => crate::hdr_color::TransferFunction::HybridLogarithmic,
+            _ => crate::hdr_color::TransferFunction::StandardDefinition,
+        },
     };
     let source_space = if gamut == "standard" {
         crate::hdr_color::ColourSpace::StandardDefinition
     } else {
         crate::hdr_color::ColourSpace::WideGamut
     };
-    let samples = picture_rgb_samples(picture, source_space)?;
     let source_settings = crate::hdr_color::PictureSettings {
         space: source_space,
         transfer: source_transfer,
@@ -3272,16 +3207,28 @@ fn hdr_tone_map_operation(x: &Value) -> R<Value> {
         white: target_peak,
     };
 
-    let before_max = max_signal(&samples);
-    let converted = crate::hdr_color::convert_picture(
-        &samples,
-        source_settings,
-        target_settings,
-        crate::hdr_color::ToneMapper::Bt2390,
-    )?;
-    let after_max = max_signal(&converted);
-    let moved = changed_pixels(&samples, &converted);
-    write_tone_mapped_picture(&output, width, height, &converted)?;
+    // A single-image format carries the first frame; a container carries
+    // every frame the tone mapper brings down.
+    let frame_count = if format.is_single_image() { 1 } else { src.frames.len() };
+    let converted: Vec<Vec<f32>> = src
+        .frames
+        .iter()
+        .take(frame_count)
+        .map(|frame| {
+            crate::hdr_color::convert_picture(
+                frame,
+                source_settings,
+                target_settings,
+                crate::hdr_color::ToneMapper::Bt2390,
+            )
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let before_max = max_signal(&src.frames[0]);
+    let after_max = max_signal(&converted[0]);
+    let moved = changed_pixels(&src.frames[0], &converted[0]);
+    let (width, height) =
+        crate::hdr_media::write_sdr_tone_mapped_output(format, staged, &src, &converted)?;
 
     Ok(json!({
         "source": file_name(&source),
@@ -3298,6 +3245,10 @@ fn hdr_tone_map_operation(x: &Value) -> R<Value> {
         "max_source_signal": before_max,
         "max_target_signal": after_max,
         "changed_pixels": moved,
+        "source_bit_depth": src.bit_depth,
+        "source_full_range": src.full_range,
+        "frames": frame_count,
+        "output_format": format.label().to_owned(),
     }))
 }
 
@@ -3306,8 +3257,8 @@ fn hdr_tone_map_operation(x: &Value) -> R<Value> {
 fn hdr_gainmap_operation(x: &Value) -> R<Value> {
     let map = x.as_object().ok_or("Expected a JSON object")?;
     validate_hdr_gainmap_fields(map, false)?;
-    let source = PathBuf::from(hdr_required_text(map, "source")?);
-    let output = PathBuf::from(hdr_required_text(map, "output")?);
+    let source_raw = hdr_required_text(map, "source")?;
+    let output_raw = hdr_required_text(map, "output")?;
     let source_peak = hdr_optional_number(map, "source_peak_nits")?.unwrap_or(SDR_PEAK_NIT);
     let target_peak = hdr_optional_number(map, "target_peak_nits")?.unwrap_or(HDR_PEAK_NIT);
     let intensity = hdr_optional_number(map, "intensity")?.unwrap_or(1.0);
@@ -3315,12 +3266,35 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
         return Err("the target peak must stand above the source peak".to_owned());
     }
 
-    ensure_readable_source_file(&source)?;
+    let source = crate::hdr_media::validate_source_path(&source_raw)?;
+    let output = PathBuf::from(&output_raw);
     ensure_writable_output_path(&output)?;
+    let src = crate::hdr_media::decode_hdr_source(&source)?;
+    if src.frames.is_empty() {
+        return Err(format!("{}: the source carries no pictures", file_name(&source)));
+    }
+    let (format, staged) = crate::hdr_media::validate_and_stage_output(
+        &source_raw,
+        &source,
+        &output_raw,
+        crate::hdr_media::HdrOutputRole::GainMap,
+    )?;
 
-    let (width, height, luma) = first_picture_luma(&source)?;
-    let width = width as usize;
-    let height = height as usize;
+    // The map is built from the picture's own luminance in the source's own
+    // gamut, decoded from the encoded RGB the source carries.
+    let width = src.width;
+    let height = src.height;
+    let frame0 = &src.frames[0];
+    let gamut = src.gamut();
+    let luma: Vec<f32> = frame0
+        .chunks_exact(3)
+        .map(|rgb| {
+            crate::hdr_gainmap::luma_of(
+                [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64],
+                gamut,
+            ) as f32
+        })
+        .collect();
 
     let gain_map =
         crate::hdr_gainmap::GainMap::from_luma(&luma, width, height, source_peak, target_peak)?;
@@ -3331,36 +3305,91 @@ fn hdr_gainmap_operation(x: &Value) -> R<Value> {
     };
     let encoded = crate::hdr_gainmap::encode_gain_map(gain_map.gains(), encoding_ceiling)?;
 
-    let samples = repeat_colour(&luma, width, height);
-    let expanded = crate::hdr_gainmap::expand_picture_with_gain_map(
-        &samples,
-        width,
-        height,
-        &gain_map,
-        intensity,
-        source_peak,
-        target_peak,
-    )?;
-    let collapsed = crate::hdr_gainmap::collapse_hdr10_to_sdr(&expanded, source_peak, target_peak)?;
+    // A single-image format and the raw map carry the first frame; a
+    // container carries every frame the map expands.
+    let frame_count = if format.is_single_image()
+        || format == crate::hdr_media::HdrOutputFormat::RawGainMap
+    {
+        1
+    } else {
+        src.frames.len()
+    };
+    let expanded: Vec<Vec<f32>> = src
+        .frames
+        .iter()
+        .take(frame_count)
+        .map(|frame| {
+            crate::hdr_gainmap::expand_picture_with_gain_map(
+                frame,
+                width,
+                height,
+                &gain_map,
+                intensity,
+                source_peak,
+                target_peak,
+            )
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    // The round trip the operation verifies: the collapse of the expanded
+    // picture against the picture the map was built from, channel by channel.
+    let collapsed =
+        crate::hdr_gainmap::collapse_hdr10_to_sdr(&expanded[0], source_peak, target_peak)?;
     let mut worst = 0.0f64;
-    for (left, right) in luma.iter().zip(collapsed.chunks_exact(3)) {
-        worst = worst.max((*left as f64 - right[0] as f64).abs());
+    for (left, right) in frame0.iter().zip(collapsed.iter()) {
+        worst = worst.max((*left as f64 - *right as f64).abs());
     }
 
-    std::fs::write(&output, &encoded).map_err(|fault| format!("{}: {fault}", output.display()))?;
+    // The content light level the expanded picture carries, measured from
+    // its own light: the brightest point of the content and the brightest
+    // frame average the expansion produces.
+    let mut max_cll = 0.0f64;
+    let mut max_fall = 0.0f64;
+    for frame in &expanded {
+        let mut frame_sum = 0.0f64;
+        let mut frame_peak = 0.0f64;
+        for pixel in frame.chunks_exact(3) {
+            let colour = [
+                crate::hdr_gainmap::pq_to_light(pixel[0] as f64),
+                crate::hdr_gainmap::pq_to_light(pixel[1] as f64),
+                crate::hdr_gainmap::pq_to_light(pixel[2] as f64),
+            ];
+            let light = crate::hdr_gainmap::luma_of(colour, crate::hdr_gainmap::Gamut::WideGamut);
+            frame_sum += light;
+            frame_peak = frame_peak.max(light);
+        }
+        max_cll = max_cll.max(frame_peak);
+        max_fall = max_fall.max(frame_sum / (width * height) as f64);
+    }
+
+    let (out_width, out_height, _) = crate::hdr_media::write_hdr_gainmap_output(
+        format,
+        staged,
+        &src,
+        &expanded,
+        &encoded,
+        16,
+        target_peak,
+        max_cll,
+        max_fall,
+    )?;
 
     Ok(json!({
         "source": file_name(&source),
         "output": file_name(&output),
-        "width": width,
-        "height": height,
-        "pixels": width * height,
+        "width": out_width,
+        "height": out_height,
+        "pixels": out_width * out_height,
         "max_gain": gain_map.max_gain(),
         "encoded_bytes": encoded.len(),
         "intensity": intensity,
         "source_peak_nits": source_peak,
         "target_peak_nits": target_peak,
         "round_trip_worst_sample_error": worst,
+        "source_bit_depth": src.bit_depth,
+        "source_full_range": src.full_range,
+        "frames": frame_count,
+        "output_format": format.label().to_owned(),
     }))
 }
 
