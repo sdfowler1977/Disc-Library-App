@@ -671,6 +671,37 @@ impl App {
     fn drive(&self) -> Option<&Drive> {
         self.drives.get(self.di)
     }
+    /// Install a freshly loaded `studio.json` snapshot while preserving live
+    /// compute-device selections, updating the on-disk stamp so the next poll
+    /// does not repeat the read, and invalidating cached Pro dock collection
+    /// listings.
+    fn apply_loaded_studio_settings(
+        &mut self,
+        refreshed: crate::settings_registry::SettingsRegistry,
+        stamp: crate::engine_cli::StudioSettingsStamp,
+    ) {
+        // The compute devices are a live selection the shared document does
+        // not carry, so they survive the reload.
+        let devices = self.studio_settings.compute_devices();
+        self.studio_settings = refreshed;
+        if !devices.is_empty() {
+            self.studio_settings.set_compute_devices(devices);
+        }
+        self.studio_settings_stamp = Some(stamp);
+        // The dock's collection list is scanned from the folder the snapshot
+        // names, so a changed document invalidates the cached list.
+        self.pro_collections_synced = None;
+    }
+
+    /// Force an immediate reload of `studio.json` from disk through the shared
+    /// stamp-tracking path (used after in-process actions that write the file).
+    fn reload_studio_settings_from_disk(&mut self) -> Result<(), String> {
+        let stamp = crate::engine_cli::StudioSettingsStamp::current();
+        let refreshed = crate::engine_cli::runtime_settings()?;
+        self.apply_loaded_studio_settings(refreshed, stamp);
+        Ok(())
+    }
+
     /// Reload the shared `studio.json` snapshot when the document changed
     /// outside this process, so the Professional Mode dock, the Settings tab
     /// and the scene-collection switch never act on a stale value.
@@ -687,17 +718,7 @@ impl App {
             Ok(settings) => settings,
             Err(_) => return false,
         };
-        // The compute devices are a live selection the shared document does
-        // not carry, so they survive the reload.
-        let devices = self.studio_settings.compute_devices();
-        self.studio_settings = refreshed;
-        if !devices.is_empty() {
-            self.studio_settings.set_compute_devices(devices);
-        }
-        self.studio_settings_stamp = Some(stamp);
-        // The dock's collection list is scanned from the folder the snapshot
-        // names, so a changed document invalidates the cached list.
-        self.pro_collections_synced = None;
+        self.apply_loaded_studio_settings(refreshed, stamp);
         true
     }
     fn poll(&mut self) -> bool {
@@ -727,8 +748,7 @@ impl App {
         if let Some(c) = self.mcp.changed() {
             self.cfg = c.clone();
             self.edit = c;
-            if let Ok(reg) = crate::engine_cli::runtime_settings() {
-                self.studio_settings = reg;
+            if self.reload_studio_settings_from_disk().is_ok() {
                 self.sync_window_scale();
             }
             self.status = "Encoding preferences updated by paired harness.".into();

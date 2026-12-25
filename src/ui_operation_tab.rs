@@ -3144,9 +3144,7 @@ impl App {
                 self.operation.receiver = None;
                 if self.operation.kind == "scene_collections" {
                     let _ = self.mcp.studio_reload_scenes();
-                    if let Ok(refreshed) = crate::engine_cli::runtime_settings() {
-                        self.studio_settings = refreshed;
-                    }
+                    let _ = self.reload_studio_settings_from_disk();
                     self.pro_collections_synced = None;
                 }
                 if let Some(frames) = self.operation.menu_result.take() {
@@ -3663,8 +3661,8 @@ impl App {
                         && matches!(key, "format" | "export_format")
                     {
                         match *choice {
-                            "native" => "Studio JSON",
-                            "obs_json" => "Interchange JSON",
+                            "studio_json" => "Studio JSON",
+                            "interchange_json" => "Interchange JSON",
                             other => other,
                         }
                     } else {
@@ -4218,12 +4216,16 @@ fn format_runtime_limits_line(runtime: &OperationValue) -> Option<String> {
 
 fn neutral_collection_format_label(raw: &str) -> &str {
     match raw {
-        "disc-library.scene-collection" | "native" => "studio scene collection",
+        "disc-library.scene-collection" | "studio_json" => "studio scene collection",
         "disc-library.profile" => "studio profile",
-        "obs-studio.scene-collection" | "obs_json" => "interchange scene collection",
-        "obs-studio.profile" => "interchange profile",
+        "interchange.scene-collection" | "interchange_json" => "interchange scene collection",
+        "interchange.profile" => "interchange profile",
         "" => "—",
-        other => other,
+        other => match crate::scene_collections::normalize_export_format(other) {
+            Some("studio_json") => "studio scene collection",
+            Some("interchange_json") => "interchange scene collection",
+            _ => other,
+        },
     }
 }
 
@@ -6706,7 +6708,7 @@ mod operation_tests {
             serde_json::json!({
                 "action": "export",
                 "name": "Studio Main",
-                "format": crate::scene_collections::OBS_FORMAT,
+                "format": crate::scene_collections::INTERCHANGE_FORMAT,
                 "scenes": 2,
                 "sources": 3,
                 "bytes": 1024,
@@ -6716,7 +6718,7 @@ mod operation_tests {
             serde_json::json!({
                 "action": "import",
                 "name": "Imported Show",
-                "format": crate::scene_collections::OBS_FORMAT,
+                "format": crate::scene_collections::INTERCHANGE_FORMAT,
                 "scenes": 2,
                 "sources": 4,
                 "saved": "/tmp/Imported Show.json",
@@ -6753,7 +6755,7 @@ mod operation_tests {
             serde_json::json!({
                 "action": "profiles_export",
                 "name": "Stream 1440p",
-                "format": crate::scene_collections::OBS_PROFILE_FORMAT,
+                "format": crate::scene_collections::INTERCHANGE_PROFILE_FORMAT,
                 "bytes": 512,
                 "path": "/tmp/prof.json"
             }),
@@ -6779,9 +6781,10 @@ mod operation_tests {
                     "raw JSON brace leaked into formatted line {line:?} for {sample}"
                 );
                 assert!(
-                    !line.contains(crate::scene_collections::OBS_FORMAT)
-                        && !line.contains(crate::scene_collections::OBS_PROFILE_FORMAT),
-                    "vendor format identifier leaked into GUI line {line:?}"
+                    !line.contains(crate::scene_collections::INTERCHANGE_FORMAT)
+                        && !line.contains(crate::scene_collections::INTERCHANGE_PROFILE_FORMAT)
+                        && !line.to_ascii_lowercase().contains("obs"),
+                    "format identifier leaked into GUI line {line:?}"
                 );
             }
         }

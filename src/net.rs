@@ -447,11 +447,15 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             })),
             _ => false,
         };
-        if !ok
-            || d["enum"]
-                .as_array()
-                .is_some_and(|choices| !choices.contains(v))
-        {
+        let enum_ok = d["enum"].as_array().is_none_or(|choices| {
+            choices.contains(v)
+                || (k == "scene_collections"
+                    && matches!(key.as_str(), "format" | "export_format")
+                    && v.as_str()
+                        .and_then(disc_library::scene_collections::normalize_export_format)
+                        .is_some())
+        });
+        if !ok || !enum_ok {
             if d["enum"].is_array() {
                 return Err(format!("Invalid {key}: {v}"));
             }

@@ -5111,7 +5111,7 @@ impl Desktop {
                     "new_name": {"type": "string", "minLength": 1},
                     "profile": {"type": "string", "minLength": 1},
                     "path": {"type": "string", "minLength": 1},
-                    "format": {"type": "string", "enum": ["native", "obs_json"]},
+                    "format": {"type": "string", "enum": ["studio_json", "interchange_json"]},
                     "search_folder": {"type": "string", "minLength": 1},
                     "overwrite": {
                         "type": "boolean",
@@ -5121,7 +5121,7 @@ impl Desktop {
                     "dry_run": {"type": "boolean"},
                     "active_collection": {"type": "string", "minLength": 1},
                     "active_profile": {"type": "string", "minLength": 1},
-                    "export_format": {"type": "string", "enum": ["native", "obs_json"]},
+                    "export_format": {"type": "string", "enum": ["studio_json", "interchange_json"]},
                     "relink_search_folder": {"type": "string", "minLength": 1},
                     "replacements": {"type": "object"}
                 });

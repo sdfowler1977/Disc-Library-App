@@ -185,7 +185,7 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
             "directory": collection_dir
         }),
     );
-    assert_eq!(imported["format"], "obs-studio.scene-collection");
+    assert_eq!(imported["format"], "interchange.scene-collection");
     assert_eq!(imported["name"], "Broadcast");
     assert_eq!(imported["scenes"], 2);
     assert_eq!(imported["sources"], 3);
@@ -251,35 +251,35 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
     assert!(hotkeys.iter().any(|entry| entry["target"] == "OBSBasic.StartStreaming" && entry["key"] == "Ctrl+F1"));
 
     // Export native and OBS JSON, and check both files.
-    let native_path = dir.join("broadcast.native.json");
-    let native = scene_op(
+    let studio_path = dir.join("broadcast.studio.json");
+    let studio = scene_op(
         &dir,
         json!({
             "action": "export",
             "collection": "Broadcast",
-            "path": path_text(&native_path),
-            "format": "native",
+            "path": path_text(&studio_path),
+            "format": "studio_json",
             "directory": collection_dir
         }),
     );
-    assert_eq!(native["format"], "disc-library.scene-collection");
-    assert!(native_path.is_file());
-    let native_doc: Value = serde_json::from_slice(&fs::read(&native_path).unwrap()).unwrap();
-    assert_eq!(native_doc["format"], "disc-library.scene-collection");
-    assert_eq!(native_doc["version"], 1);
+    assert_eq!(studio["format"], "disc-library.scene-collection");
+    assert!(studio_path.is_file());
+    let studio_doc: Value = serde_json::from_slice(&fs::read(&studio_path).unwrap()).unwrap();
+    assert_eq!(studio_doc["format"], "disc-library.scene-collection");
+    assert_eq!(studio_doc["version"], 1);
 
-    let obs_out = dir.join("broadcast.obs.json");
+    let obs_out = dir.join("broadcast.interchange.json");
     let exported = scene_op(
         &dir,
         json!({
             "action": "export",
             "collection": "Broadcast",
             "path": path_text(&obs_out),
-            "format": "obs_json",
+            "format": "interchange_json",
             "directory": collection_dir
         }),
     );
-    assert_eq!(exported["format"], "obs-studio.scene-collection");
+    assert_eq!(exported["format"], "interchange.scene-collection");
     assert_eq!(exported["sha256"].as_str().unwrap().len(), 64);
     let obs_doc: Value = serde_json::from_slice(&fs::read(&obs_out).unwrap()).unwrap();
     assert_eq!(obs_doc["current_scene"], "Live");
@@ -399,7 +399,10 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
             "directory": collection_dir
         }),
     );
-    assert!(bad_format.contains("not one of native or obs_json"), "{bad_format}");
+    assert!(
+        bad_format.contains("not one of studio_json or interchange_json"),
+        "{bad_format}"
+    );
 
     // Profile import, list, apply, detach-on-collection, and export.
     let profile_in = dir.join("stream-profile.json");
@@ -472,18 +475,18 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
     assert_eq!(embedded_profiles[0]["name"], "Streaming 1440p");
     assert_eq!(embedded_profiles[0]["encoder"]["video_bitrate_kbps"], 6000);
 
-    let profile_obs = dir.join("streaming.obs.json");
+    let profile_obs = dir.join("streaming.interchange.json");
     let exported_profile = scene_op(
         &dir,
         json!({
             "action": "profiles_export",
             "profile": "Streaming 1440p",
             "path": path_text(&profile_obs),
-            "format": "obs_json",
+            "format": "interchange_json",
             "directory": collection_dir
         }),
     );
-    assert_eq!(exported_profile["format"], "obs-studio.profile");
+    assert_eq!(exported_profile["format"], "interchange.profile");
     let profile_doc: Value = serde_json::from_slice(&fs::read(&profile_obs).unwrap()).unwrap();
     assert_eq!(profile_doc["Video"]["BaseResolutionX"], 2560);
     assert_eq!(profile_doc["Audio"]["SampleRate"], 48000);
@@ -491,28 +494,28 @@ fn cli_collection_crud_obs_roundtrip_and_profiles() {
     assert_eq!(profile_doc["Output"]["RecFormat"], "mkv");
     assert_eq!(profile_doc["Output"]["KeepFile"], true);
 
-    let profile_native = dir.join("streaming.native.json");
-    let native_profile = scene_op(
+    let profile_studio = dir.join("streaming.studio.json");
+    let studio_profile = scene_op(
         &dir,
         json!({
             "action": "profiles_export",
             "profile": "Streaming 1440p",
-            "path": path_text(&profile_native),
-            "format": "native",
+            "path": path_text(&profile_studio),
+            "format": "studio_json",
             "directory": collection_dir
         }),
     );
-    assert_eq!(native_profile["format"], "disc-library.profile");
-    let profile_native_doc: Value =
-        serde_json::from_slice(&fs::read(&profile_native).unwrap()).unwrap();
-    assert_eq!(profile_native_doc["name"], "Streaming 1440p");
+    assert_eq!(studio_profile["format"], "disc-library.profile");
+    let profile_studio_doc: Value =
+        serde_json::from_slice(&fs::read(&profile_studio).unwrap()).unwrap();
+    assert_eq!(profile_studio_doc["name"], "Streaming 1440p");
 
     // A profile document cannot be imported as a scene collection.
     let wrong_kind = scene_error(
         &dir,
         json!({
             "action": "import",
-            "path": path_text(&profile_native),
+            "path": path_text(&profile_studio),
             "directory": collection_dir
         }),
     );
@@ -791,7 +794,10 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
     };
     assert_eq!(describe("scene_collections.directory")["unit"], "path");
     assert_eq!(describe("scene_collections.relink_search_folder")["unit"], "path");
-    assert_eq!(describe("scene_collections.export_format")["value"], "native");
+    assert_eq!(
+        describe("scene_collections.export_format")["value"],
+        "studio_json"
+    );
     assert_eq!(
         describe("scene_collections.export_format")["unit"],
         "choice"
@@ -802,7 +808,10 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
     // Persist each setting through CLI and reject invalid choices.
     let settings: [(&str, String); 4] = [
         ("scene_collections.directory", path_text(&custom)),
-        ("scene_collections.export_format", "obs_json".to_owned()),
+        (
+            "scene_collections.export_format",
+            "interchange_json".to_owned(),
+        ),
         ("scene_collections.relink_search_folder", path_text(&search)),
         ("scene_collections.active_profile", "Streaming 1440p".to_owned()),
     ];
@@ -814,10 +823,13 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
         assert_eq!(got["origin"], "user override", "{key}");
     }
     let invalid = cli_error(&dir, &["--settings-set", "scene_collections.export_format=pdf"]);
-    assert!(invalid.contains("native") && invalid.contains("obs_json"), "{invalid}");
+    assert!(
+        invalid.contains("studio_json") && invalid.contains("interchange_json"),
+        "{invalid}"
+    );
     assert_eq!(
         cli(&dir, &["--settings-get", "scene_collections.export_format"])["value"],
-        "obs_json"
+        "interchange_json"
     );
 
     // CLI import without a directory lands in the configured folder, and
@@ -867,7 +879,7 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
             &json!({"action": "export", "path": path_text(&auto_export)}).to_string(),
         ],
     );
-    assert_eq!(exported["format"], "obs-studio.scene-collection");
+    assert_eq!(exported["format"], "interchange.scene-collection");
     let export_doc: Value = serde_json::from_slice(&fs::read(&auto_export).unwrap()).unwrap();
     assert!(export_doc["sources"].is_array());
 
@@ -931,13 +943,13 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
         "new_name:text",
         "profile:text",
         "path:path",
-        "format:choice:native|obs_json",
+        "format:choice:studio_json|interchange_json",
         "search_folder:path",
         "overwrite:bool",
         "dry_run:bool",
         "active_collection:text",
         "active_profile:text",
-        "export_format:choice:native|obs_json",
+        "export_format:choice:studio_json|interchange_json",
         "relink_search_folder:path",
         "replacements:list:from.path|to.path",
     ] {
@@ -1022,7 +1034,10 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
             json!({"action": "export", "collection": "Auto", "path": path_text(&dir.join("rpc-export.json"))}),
         );
         assert_eq!(exported_rpc["isError"], false, "{exported_rpc}");
-        assert_eq!(exported_rpc["structuredContent"]["format"], "obs-studio.scene-collection");
+        assert_eq!(
+            exported_rpc["structuredContent"]["format"],
+            "interchange.scene-collection"
+        );
         let bad_rpc = rpc.call(
             "scene_collections",
             json!({"action": "list", "bogus": true}),
@@ -1201,7 +1216,7 @@ Preset=veryfast\n",
             "action": "profiles_export",
             "profile": "Streaming Real",
             "path": path_text(&reexport),
-            "format": "obs_json",
+            "format": "interchange_json",
             "directory": path_text(&collection_dir)
         }),
     );
@@ -1399,7 +1414,7 @@ fn obs_xshm_group_switch_hotkeys_roundtrip_and_lut_image_path_relink() {
             "action": "export",
             "collection": "Linux Studio",
             "path": path_text(&exported_path),
-            "format": "obs_json",
+            "format": "interchange_json",
             "directory": path_text(&collection_dir)
         }),
     );
@@ -2073,6 +2088,133 @@ fn switch_preserves_network_stream_source_and_layer_filters_in_studio_scenes() {
         "{:?}",
         layers[0]["color"]
     );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn neutral_format_identifiers_and_legacy_alias_compatibility_across_cli_settings_and_rpc() {
+    let dir = scratch("neutral-formats-e2e");
+    let col_dir = dir.join("scene-collections");
+    fs::create_dir_all(&col_dir).unwrap();
+    scene_op(
+        &dir,
+        json!({
+            "action": "create",
+            "directory": path_text(&col_dir),
+            "name": "Main Show"
+        }),
+    );
+
+    // 1. Existing studio.json written with legacy `obs_json` loads cleanly and
+    // canonicalizes to `interchange_json` without writing the legacy token back.
+    write_json(
+        &dir.join("studio.json"),
+        &json!({
+            "mode": "professional",
+            "overrides": {
+                "scene_collections.directory": path_text(&col_dir),
+                "scene_collections.export_format": "obs_json"
+            }
+        }),
+    );
+    assert_eq!(
+        cli(&dir, &["--settings-get", "scene_collections.export_format"])["value"],
+        "interchange_json"
+    );
+    // Saving a setting through CLI migrates legacy `native` -> `studio_json`
+    // and legacy `obs_json` -> `interchange_json` on disk.
+    let set_legacy_studio = cli(
+        &dir,
+        &["--settings-set", "scene_collections.export_format=native"],
+    );
+    assert_eq!(set_legacy_studio["value"], "studio_json");
+    let studio_text = fs::read_to_string(dir.join("studio.json")).unwrap();
+    assert!(
+        studio_text.contains("\"studio_json\"") && !studio_text.contains("\"native\""),
+        "legacy token survived roundtrip in studio.json: {studio_text}"
+    );
+    let set_legacy_interchange = cli(
+        &dir,
+        &["--settings-set", "scene_collections.export_format=obs_json"],
+    );
+    assert_eq!(set_legacy_interchange["value"], "interchange_json");
+
+    // 2. CLI export accepts bounded legacy aliases and emits neutral receipt formats.
+    let legacy_cli_out = dir.join("legacy-cli-export.json");
+    let legacy_cli_receipt = scene_op(
+        &dir,
+        json!({
+            "action": "export",
+            "directory": path_text(&col_dir),
+            "collection": "Main Show",
+            "path": path_text(&legacy_cli_out),
+            "format": "obs_json"
+        }),
+    );
+    assert_eq!(legacy_cli_receipt["format"], "interchange.scene-collection");
+
+    // 3. MCP tools/list advertises only neutral format choices, while RPC calls
+    // still honor bounded legacy aliases and reject unknown format strings.
+    {
+        let (_server, rpc) = Rpc::start(&dir);
+        let tools = rpc.rpc("tools/list", json!({}));
+        let tool = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "scene_collections")
+            .expect("scene_collections MCP tool");
+        assert_eq!(
+            tool["inputSchema"]["properties"]["format"]["enum"],
+            json!(["studio_json", "interchange_json"])
+        );
+        assert_eq!(
+            tool["inputSchema"]["properties"]["export_format"]["enum"],
+            json!(["studio_json", "interchange_json"])
+        );
+
+        let rpc_legacy = rpc.call(
+            "scene_collections",
+            json!({
+                "action": "export",
+                "collection": "Main Show",
+                "path": path_text(&dir.join("rpc-legacy-export.json")),
+                "format": "obs_json"
+            }),
+        );
+        assert_eq!(rpc_legacy["isError"], false, "{rpc_legacy}");
+        assert_eq!(
+            rpc_legacy["structuredContent"]["format"],
+            "interchange.scene-collection"
+        );
+
+        let rpc_legacy_studio = rpc.call(
+            "scene_collections",
+            json!({
+                "action": "export",
+                "collection": "Main Show",
+                "path": path_text(&dir.join("rpc-legacy-studio.json")),
+                "format": "native"
+            }),
+        );
+        assert_eq!(rpc_legacy_studio["isError"], false, "{rpc_legacy_studio}");
+        assert_eq!(
+            rpc_legacy_studio["structuredContent"]["format"],
+            "disc-library.scene-collection"
+        );
+
+        let rpc_bad = rpc.call(
+            "scene_collections",
+            json!({
+                "action": "export",
+                "collection": "Main Show",
+                "path": path_text(&dir.join("rpc-bad.json")),
+                "format": "xml"
+            }),
+        );
+        assert_eq!(rpc_bad["isError"], true, "{rpc_bad}");
+    }
 
     fs::remove_dir_all(&dir).unwrap();
 }

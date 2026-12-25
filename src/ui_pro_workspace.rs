@@ -1638,9 +1638,7 @@ impl App {
                 match result {
                     Ok(_) => {
                         let _ = self.mcp.studio_reload_scenes();
-                        if let Ok(refreshed) = crate::engine_cli::runtime_settings() {
-                            self.studio_settings = refreshed;
-                        }
+                        let _ = self.reload_studio_settings_from_disk();
                         let (scenes, active_scene, _) = self.mcp.studio_scenes_snapshot();
                         self.pro_preview_scene = active_scene.min(scenes.len().saturating_sub(1));
                         self.pro_scene_page = 0;
@@ -1885,5 +1883,98 @@ mod pro_workspace_tests {
             "a deleted document must leave the dock without collections"
         );
         assert_eq!(app.pro_active_collection(), None);
+    }
+
+    /// In-process `studio.json` reloads after `pro:collection_next` and
+    /// Operations-tab `scene_collections` actions must update
+    /// `studio_settings_stamp` and preserve live `compute_devices()`, so the
+    /// next poll does not perform a redundant disk reload or drop live device
+    /// inventory.
+    #[test]
+    fn in_process_studio_settings_reloads_sync_stamp_and_preserve_compute_devices() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("in-process-stamp-sync");
+        let dir = data.path.join("collections");
+        fs::create_dir_all(&dir).unwrap();
+        crate::scene_collections::create(&dir, "Alpha").unwrap();
+        crate::scene_collections::create(&dir, "Beta").unwrap();
+        external_settings_set(&[
+            ("capture.mode", "professional"),
+            ("scene_collections.directory", &dir.display().to_string()),
+            ("scene_collections.active_collection", "Alpha"),
+        ]);
+
+        let mut app = App::new(start(true));
+        let devices = vec![crate::settings_registry::ComputeDevice {
+            id: "cpu".to_owned(),
+            name: "Multicore CPU".to_owned(),
+            backend: "cpu".to_owned(),
+            available: true,
+        }];
+        app.studio_settings.set_compute_devices(devices.clone());
+        let before_stamp = app.studio_settings_stamp.clone();
+
+        // 1. Switching via the Pro dock updates studio.json and reloads in-process.
+        app.action("pro:collection_next").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_text("scene_collections.active_collection")
+                .unwrap(),
+            "Beta"
+        );
+        let after_pro_stamp = crate::engine_cli::StudioSettingsStamp::current();
+        assert!(before_stamp.as_ref() != Some(&after_pro_stamp));
+        assert!(
+            app.studio_settings_stamp.as_ref() == Some(&after_pro_stamp),
+            "pro:collection_next must advance studio_settings_stamp to match disk"
+        );
+        assert!(
+            !app.refresh_studio_settings_from_disk(),
+            "next poll after pro:collection_next must not perform a redundant reload"
+        );
+        assert_eq!(
+            app.studio_settings.compute_devices(),
+            devices,
+            "pro:collection_next reload must preserve live compute_devices"
+        );
+
+        // 2. Switching via the Operations tab `scene_collections` action also
+        // updates studio_settings_stamp and preserves compute_devices.
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:scene_collections").unwrap();
+        app.action("op:action:switch").unwrap();
+        app.action("op:field:collection").unwrap();
+        app.input("Alpha");
+        app.action("op:execute").unwrap();
+        for _ in 0..400 {
+            app.draw(&mut canvas);
+            if !app.operation.running {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.operation.running, "scene_collections switch timed out");
+        assert_eq!(
+            app.studio_settings
+                .get_text("scene_collections.active_collection")
+                .unwrap(),
+            "Alpha"
+        );
+        let after_op_stamp = crate::engine_cli::StudioSettingsStamp::current();
+        assert!(after_pro_stamp != after_op_stamp);
+        assert!(
+            app.studio_settings_stamp.as_ref() == Some(&after_op_stamp),
+            "Operations tab scene_collections reload must update studio_settings_stamp"
+        );
+        assert!(
+            !app.refresh_studio_settings_from_disk(),
+            "next poll after Operations tab scene_collections must not redundantly reload"
+        );
+        assert_eq!(
+            app.studio_settings.compute_devices(),
+            devices,
+            "Operations tab scene_collections reload must preserve live compute_devices"
+        );
     }
 }

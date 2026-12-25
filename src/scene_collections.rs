@@ -11,10 +11,10 @@
 //! between programs without a manual rewrite.
 //!
 //! The format of a document is decided by its content, never by its file
-//! extension: a document carrying this product's `format` marker is a native
+//! extension: a document carrying this product's `format` marker is a studio
 //! document, a document whose `sources` object carries scene and source-type
-//! identifiers is a foreign scene collection, and a document carrying
-//! `Video`, `Audio` or `Output` blocks is a foreign profile. Anything else is
+//! identifiers is an interchange scene collection, and a document carrying
+//! `Video`, `Audio` or `Output` blocks is an interchange profile. Anything else is
 //! refused with the reason rather than half-imported.
 //!
 //! Fields a document carries that this model does not name are kept and
@@ -34,22 +34,26 @@ use sha2::{Digest, Sha256};
 
 type R<T> = Result<T, String>;
 
-/// The marker a native document carries.
-pub const NATIVE_FORMAT: &str = "disc-library.scene-collection";
-/// The marker a native profile document carries.
+/// The marker a studio scene collection document carries.
+pub const STUDIO_FORMAT: &str = "disc-library.scene-collection";
+/// The marker a studio profile document carries.
 pub const PROFILE_FORMAT: &str = "disc-library.profile";
-/// The compatibility format a foreign studio application writes its scene
-/// collections in.
-pub const OBS_FORMAT: &str = "obs-studio.scene-collection";
-/// The compatibility format a foreign studio application writes its profiles
-/// in.
-pub const OBS_PROFILE_FORMAT: &str = "obs-studio.profile";
+/// The compatibility format marker reported for interchange scene collections.
+pub const INTERCHANGE_FORMAT: &str = "interchange.scene-collection";
+/// The compatibility format marker reported for interchange profiles.
+pub const INTERCHANGE_PROFILE_FORMAT: &str = "interchange.profile";
 /// The document version every document written from this module carries.
 pub const DOCUMENT_VERSION: u32 = 1;
 /// The folder, relative to a data directory, that holds collection documents.
 pub const COLLECTIONS_FOLDER: &str = "scene-collections";
 /// The two export formats an export can be written in.
-pub const EXPORT_FORMATS: [&str; 2] = ["native", "obs_json"];
+pub const EXPORT_FORMATS: [&str; 2] = crate::settings_registry::SCENE_COLLECTION_EXPORT_FORMATS;
+
+/// Normalize a canonical export format or bounded legacy alias onto its
+/// canonical neutral identifier (`"studio_json"` or `"interchange_json"`).
+pub fn normalize_export_format(raw: &str) -> Option<&'static str> {
+    crate::settings_registry::normalize_scene_collection_export_format(raw)
+}
 
 /// The source kinds this product's studio layers carry.
 pub const STUDIO_SOURCE_KINDS: [&str; 9] = [
@@ -143,7 +147,7 @@ const SOURCE_TYPE_KINDS: [(&str, &str); 36] = [
 
 /// The source type written back for a source kind that has no recorded
 /// original. A kind with no entry here keeps its own name, which round-trips.
-const OBS_IDS_FOR_KIND: [(&str, &str); 9] = [
+const INTERCHANGE_IDS_FOR_KIND: [(&str, &str); 9] = [
     ("screen", "monitor_capture"),
     ("window", "window_capture"),
     ("camera", "video_capture_device"),
@@ -1135,7 +1139,7 @@ pub fn detect_format(document: &Value) -> R<&'static str> {
         .ok_or_else(|| "The document is not a JSON object".to_owned())?;
     if let Some(format) = object.get("format").and_then(Value::as_str) {
         return match format {
-            NATIVE_FORMAT => Ok(NATIVE_FORMAT),
+            STUDIO_FORMAT => Ok(STUDIO_FORMAT),
             PROFILE_FORMAT => Ok(PROFILE_FORMAT),
             _ => Err(format!(
                 "The document names the format '{format}', which is not a scene collection or a profile"
@@ -1147,20 +1151,20 @@ pub fn detect_format(document: &Value) -> R<&'static str> {
         .map(|sources| sources.is_object() || sources.is_array())
         .unwrap_or(false)
     {
-        return Ok(OBS_FORMAT);
+        return Ok(INTERCHANGE_FORMAT);
     }
     if object
         .get("scene_order")
         .map(Value::is_array)
         .unwrap_or(false)
     {
-        return Ok(OBS_FORMAT);
+        return Ok(INTERCHANGE_FORMAT);
     }
     if ["Video", "Audio", "Output", "SimpleOutput", "AdvOut"]
         .iter()
         .any(|key| object.get(*key).map(Value::is_object).unwrap_or(false))
     {
-        return Ok(OBS_PROFILE_FORMAT);
+        return Ok(INTERCHANGE_PROFILE_FORMAT);
     }
     Err(
         "The document carries neither a scene collection nor a profile: it names no format, no \
@@ -1259,20 +1263,20 @@ pub fn parse_collection(bytes: &[u8]) -> R<Parsed> {
         .map_err(|e| format!("The document is not valid JSON: {e}"))?;
     let format = detect_format(&document)?;
     match format {
-        NATIVE_FORMAT => {
+        STUDIO_FORMAT => {
             let collection: Collection = serde_json::from_value(document)
-                .map_err(|e| format!("The native scene collection cannot be read: {e}"))?;
+                .map_err(|e| format!("The studio scene collection cannot be read: {e}"))?;
             Ok(Parsed {
-                format: NATIVE_FORMAT.to_owned(),
+                format: STUDIO_FORMAT.to_owned(),
                 collection,
             })
         }
         PROFILE_FORMAT => Err(
             "The document is a profile, not a scene collection; read it as a profile".to_owned(),
         ),
-        OBS_FORMAT => Ok(Parsed {
-            format: OBS_FORMAT.to_owned(),
-            collection: from_obs_scene(&document)?,
+        INTERCHANGE_FORMAT => Ok(Parsed {
+            format: INTERCHANGE_FORMAT.to_owned(),
+            collection: from_interchange_scene(&document)?,
         }),
         _ => unreachable!("the profile format is refused above"),
     }
@@ -1285,7 +1289,7 @@ pub fn parse_collection(bytes: &[u8]) -> R<Parsed> {
 pub fn parse_profile(bytes: &[u8]) -> R<Profile> {
     if !looks_like_json_object(bytes) {
         let ini_doc = parse_ini_profile(bytes)?;
-        return Ok(from_obs_profile(&ini_doc));
+        return Ok(from_interchange_profile(&ini_doc));
     }
     let document: Value = serde_json::from_slice(bytes)
         .map_err(|e| format!("The document is not valid JSON: {e}"))?;
@@ -1293,13 +1297,13 @@ pub fn parse_profile(bytes: &[u8]) -> R<Profile> {
     match format {
         PROFILE_FORMAT => {
             let profile: Profile = serde_json::from_value(document)
-                .map_err(|e| format!("The native profile cannot be read: {e}"))?;
+                .map_err(|e| format!("The studio profile cannot be read: {e}"))?;
             if profile.name.trim().is_empty() {
-                return Err("The native profile names no profile".to_owned());
+                return Err("The studio profile names no profile".to_owned());
             }
             Ok(profile)
         }
-        OBS_PROFILE_FORMAT => Ok(from_obs_profile(&document)),
+        INTERCHANGE_PROFILE_FORMAT => Ok(from_interchange_profile(&document)),
         _ => Err(format!(
             "The document is a scene collection in the '{format}' format, not a profile"
         )),
@@ -1310,26 +1314,26 @@ pub fn parse_profile(bytes: &[u8]) -> R<Profile> {
 pub fn read_document(bytes: &[u8]) -> R<Document> {
     if !looks_like_json_object(bytes) {
         let ini_doc = parse_ini_profile(bytes)?;
-        return Ok(Document::Profile(from_obs_profile(&ini_doc)));
+        return Ok(Document::Profile(from_interchange_profile(&ini_doc)));
     }
     let document: Value = serde_json::from_slice(bytes)
         .map_err(|e| format!("The document is not valid JSON: {e}"))?;
     let format = detect_format(&document)?;
     match format {
-        NATIVE_FORMAT => {
+        STUDIO_FORMAT => {
             let collection: Collection = serde_json::from_value(document)
-                .map_err(|e| format!("The native scene collection cannot be read: {e}"))?;
+                .map_err(|e| format!("The studio scene collection cannot be read: {e}"))?;
             Ok(Document::Collection(Parsed {
-                format: NATIVE_FORMAT.to_owned(),
+                format: STUDIO_FORMAT.to_owned(),
                 collection,
             }))
         }
         PROFILE_FORMAT => Ok(Document::Profile(parse_profile(bytes)?)),
-        OBS_FORMAT => Ok(Document::Collection(Parsed {
-            format: OBS_FORMAT.to_owned(),
-            collection: from_obs_scene(&document)?,
+        INTERCHANGE_FORMAT => Ok(Document::Collection(Parsed {
+            format: INTERCHANGE_FORMAT.to_owned(),
+            collection: from_interchange_scene(&document)?,
         })),
-        _ => Ok(Document::Profile(from_obs_profile(&document))),
+        _ => Ok(Document::Profile(from_interchange_profile(&document))),
     }
 }
 
@@ -1343,11 +1347,11 @@ pub enum Document {
 }
 
 // ---------------------------------------------------------------------------
-// The foreign scene collection format
+// The interchange scene collection format
 // ---------------------------------------------------------------------------
 
-/// Convert a foreign scene collection document into a collection.
-fn from_obs_scene(document: &Value) -> R<Collection> {
+/// Convert an interchange scene collection document into a collection.
+fn from_interchange_scene(document: &Value) -> R<Collection> {
     let object = document
         .as_object()
         .ok_or_else(|| "The scene collection is not a JSON object".to_owned())?;
@@ -1488,7 +1492,7 @@ fn from_obs_scene(document: &Value) -> R<Collection> {
                     .or_default()
                     .push(scene_name.clone());
                 let mut converted = match entry_for(item_name) {
-                    Some(source) => from_obs_item(item_name, source)?,
+                    Some(source) => from_interchange_item(item_name, source)?,
                     None => Item {
                         name: item_name.to_owned(),
                         kind: UNRECORDED_KIND.to_owned(),
@@ -1507,7 +1511,7 @@ fn from_obs_scene(document: &Value) -> R<Collection> {
                         item_preserved: Map::new(),
                     },
                 };
-                overlay_obs_item(&mut converted, raw_item);
+                overlay_interchange_item(&mut converted, raw_item);
                 scene.items.push(converted);
             }
         }
@@ -1557,7 +1561,7 @@ fn from_obs_scene(document: &Value) -> R<Collection> {
             continue;
         }
         if group_referenced.contains(key) {
-            let converted = from_obs_item(key, entry)?;
+            let converted = from_interchange_item(key, entry)?;
             let mut raw = entry.clone();
             if let Some(object) = raw.as_object_mut() {
                 object.insert("name".to_owned(), json!(converted.name));
@@ -1577,7 +1581,7 @@ fn from_obs_scene(document: &Value) -> R<Collection> {
         }
         // Sources the document holds outside every scene and group are kept
         // and reported, never dropped.
-        let converted = from_obs_item(key, entry)?;
+        let converted = from_interchange_item(key, entry)?;
         let mut raw = entry.clone();
         if let Some(object) = raw.as_object_mut() {
             object.insert("name".to_owned(), json!(converted.name));
@@ -1625,7 +1629,7 @@ const SOURCE_KEYS: [&str; 17] = [
 ];
 
 /// The scene-item fields the model owns; everything else is preserved.
-const OBS_ITEM_KEYS: [&str; 15] = [
+const INTERCHANGE_ITEM_KEYS: [&str; 15] = [
     "name",
     "visible",
     "position",
@@ -1643,8 +1647,8 @@ const OBS_ITEM_KEYS: [&str; 15] = [
     "items",
 ];
 
-/// Convert one foreign source entry into a source.
-fn from_obs_item(name: &str, entry: &Value) -> R<Item> {
+/// Convert one interchange source entry into a source.
+fn from_interchange_item(name: &str, entry: &Value) -> R<Item> {
     let source_id = entry
         .get("id")
         .and_then(Value::as_str)
@@ -1738,7 +1742,7 @@ fn from_obs_item(name: &str, entry: &Value) -> R<Item> {
 
 /// Apply the per-scene transform, visibility and extra fields an item entry
 /// carries.
-fn overlay_obs_item(item: &mut Item, raw: &Value) {
+fn overlay_interchange_item(item: &mut Item, raw: &Value) {
     let Some(object) = raw.as_object() else {
         return;
     };
@@ -1804,7 +1808,7 @@ fn overlay_obs_item(item: &mut Item, raw: &Value) {
             item.opacity = opacity;
         }
     }
-    item.item_preserved = without(raw, &OBS_ITEM_KEYS);
+    item.item_preserved = without(raw, &INTERCHANGE_ITEM_KEYS);
 }
 
 /// Resolve one raw item entry from a `group` source's `settings.items` array
@@ -1825,7 +1829,7 @@ pub fn resolve_group_item(collection: &Collection, raw_item: &Value) -> R<Option
                 .iter()
                 .find(|entry| entry.get("name").and_then(Value::as_str) == Some(item_name))
             {
-                item = Some(from_obs_item(item_name, found)?);
+                item = Some(from_interchange_item(item_name, found)?);
                 break;
             }
         }
@@ -1856,7 +1860,7 @@ pub fn resolve_group_item(collection: &Collection, raw_item: &Value) -> R<Option
         preserved: Map::new(),
         item_preserved: Map::new(),
     });
-    overlay_obs_item(&mut resolved, raw_item);
+    overlay_interchange_item(&mut resolved, raw_item);
     Ok(Some(resolved))
 }
 
@@ -2023,12 +2027,12 @@ fn read_hotkeys(object: &Map<String, Value>, collection: &mut Collection) {
 // The foreign profile format
 // ---------------------------------------------------------------------------
 
-/// Convert a foreign profile document (JSON or parsed INI) into a profile,
-/// mapping real OBS keys (`BaseCX`/`BaseCY`, `OutputCX`/`OutputCY`, `FPSType`,
+/// Convert an interchange profile document (JSON or parsed INI) into a profile,
+/// mapping interchange keys (`BaseCX`/`BaseCY`, `OutputCX`/`OutputCY`, `FPSType`,
 /// `FPSCommon`, `ChannelSetup`, `SimpleOutput.FilePath`,
 /// `Output.FilenameFormatting`, etc.) while keeping exact original section/key
 /// provenance in `source_keys` and never inventing unstated fields.
-fn from_obs_profile(document: &Value) -> Profile {
+fn from_interchange_profile(document: &Value) -> Profile {
     let object = document.as_object().cloned().unwrap_or_default();
     let mut source_keys: BTreeMap<String, String> = BTreeMap::new();
     let mut consumed: std::collections::BTreeSet<(String, String)> =
@@ -2487,18 +2491,18 @@ fn track_enabled(value: &Value) -> bool {
 // Writing a document
 // ---------------------------------------------------------------------------
 
-/// The text of a native scene collection document.
-pub fn to_native(collection: &Collection) -> String {
+/// The text of a studio scene collection document.
+pub fn to_studio_json(collection: &Collection) -> String {
     let mut document = serde_json::to_value(collection).unwrap_or_else(|_| json!({}));
     if let Some(object) = document.as_object_mut() {
-        object.insert("format".to_owned(), json!(NATIVE_FORMAT));
+        object.insert("format".to_owned(), json!(STUDIO_FORMAT));
         object.insert("version".to_owned(), json!(DOCUMENT_VERSION));
     }
     format!("{}\n", document)
 }
 
-/// The text of a native profile document.
-pub fn to_native_profile(profile: &Profile) -> String {
+/// The text of a studio profile document.
+pub fn to_studio_profile_json(profile: &Profile) -> String {
     let mut document = serde_json::to_value(profile).unwrap_or_else(|_| json!({}));
     if let Some(object) = document.as_object_mut() {
         object.insert("format".to_owned(), json!(PROFILE_FORMAT));
@@ -2507,13 +2511,13 @@ pub fn to_native_profile(profile: &Profile) -> String {
     format!("{}\n", document)
 }
 
-/// A foreign scene collection document built from a collection.
+/// An interchange scene collection document built from a collection.
 ///
 /// The document uses the scene-collection layout: a top-level `sources` list
 /// carries one entry per scene (with the scene's items in its settings) and
 /// one entry per source, while each scene item carries its own transform,
 /// visibility, crop and preserved item fields.
-pub fn to_obs(collection: &Collection) -> Value {
+pub fn to_interchange_json(collection: &Collection) -> Value {
     let mut sources_out: Vec<Value> = Vec::new();
     let mut emitted_sources: Vec<String> = Vec::new();
     let scene_names: Vec<String> = collection
@@ -2526,7 +2530,7 @@ pub fn to_obs(collection: &Collection) -> Value {
         let items: Vec<Value> = scene
             .items
             .iter()
-            .map(item_to_obs_item)
+            .map(item_to_interchange_item)
             .collect();
         let mut settings = Map::new();
         for (key, value) in &scene.preserved_settings {
@@ -2564,7 +2568,7 @@ pub fn to_obs(collection: &Collection) -> Value {
             continue;
         }
         emitted_sources.push(item.name.clone());
-        sources_out.push(Value::Object(item_to_obs_source(item)));
+        sources_out.push(Value::Object(item_to_interchange_source(item)));
     }
 
     for bucket in ["group_sources", "unassigned_sources"] {
@@ -2645,7 +2649,7 @@ pub fn to_obs(collection: &Collection) -> Value {
 }
 
 /// One scene item entry built from a source.
-fn item_to_obs_item(item: &Item) -> Value {
+fn item_to_interchange_item(item: &Item) -> Value {
     let mut entry = Map::new();
     entry.insert("name".to_owned(), json!(item.name));
     entry.insert("visible".to_owned(), json!(item.visible));
@@ -2672,13 +2676,13 @@ fn item_to_obs_item(item: &Item) -> Value {
 }
 
 /// One source entry built from a source.
-fn item_to_obs_source(item: &Item) -> Map<String, Value> {
+fn item_to_interchange_source(item: &Item) -> Map<String, Value> {
     let mut entry = Map::new();
     let id = item
         .source_id
         .clone()
         .or_else(|| {
-            OBS_IDS_FOR_KIND
+            INTERCHANGE_IDS_FOR_KIND
                 .iter()
                 .find(|(kind, _)| *kind == item.kind)
                 .map(|(_, id)| (*id).to_owned())
@@ -2728,10 +2732,10 @@ fn item_to_obs_source(item: &Item) -> Map<String, Value> {
     entry
 }
 
-/// A foreign profile document built from a profile, preserving the exact
+/// An interchange profile document built from a profile, preserving the exact
 /// original section/key layout when imported from an interchange profile and
 /// never inventing unstated keys such as `RateControl`.
-pub fn to_obs_profile(profile: &Profile) -> Value {
+pub fn to_interchange_profile_json(profile: &Profile) -> Value {
     let mut sections: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     let mut document = Map::new();
 
@@ -2949,8 +2953,8 @@ pub fn to_obs_profile(profile: &Profile) -> Value {
 
 /// Format a profile as an interchange INI document (`basic.ini`), preserving
 /// exact section and key names.
-pub fn to_obs_profile_ini(profile: &Profile) -> String {
-    let value = to_obs_profile(profile);
+pub fn to_interchange_profile_ini(profile: &Profile) -> String {
+    let value = to_interchange_profile_json(profile);
     let Some(root) = value.as_object() else {
         return String::new();
     };
@@ -3051,7 +3055,7 @@ pub fn read_collection(path: &Path) -> R<Collection> {
 /// Write a collection to its own document, atomically.
 pub fn write_collection(dir: &Path, collection: &Collection) -> R<PathBuf> {
     let path = path_for(dir, &collection.name)?;
-    write_atomic(&path, &to_native(collection))?;
+    write_atomic(&path, &to_studio_json(collection))?;
     Ok(path)
 }
 
@@ -3205,15 +3209,16 @@ pub fn export_with_overwrite(
     overwrite: bool,
 ) -> R<ExportReceipt> {
     let target = resolve_export_path(path, None)?;
-    let (text, marker) = match format {
-        "native" => (to_native(collection), NATIVE_FORMAT.to_owned()),
-        "obs_json" => (
-            format!("{}\n", to_obs(collection)),
-            OBS_FORMAT.to_owned(),
+    let (text, marker) = match normalize_export_format(format) {
+        Some("studio_json") => (to_studio_json(collection), STUDIO_FORMAT.to_owned()),
+        Some("interchange_json") => (
+            format!("{}\n", to_interchange_json(collection)),
+            INTERCHANGE_FORMAT.to_owned(),
         ),
-        other => {
+        _ => {
             return Err(format!(
-                "The export format '{other}' is not one of native or obs_json"
+                "The export format '{}' is not one of studio_json or interchange_json",
+                format.trim()
             ))
         }
     };
@@ -3252,15 +3257,16 @@ pub fn export_profile_with_overwrite(
     overwrite: bool,
 ) -> R<ExportReceipt> {
     let target = resolve_export_path(path, None)?;
-    let (text, marker) = match format {
-        "native" => (to_native_profile(profile), PROFILE_FORMAT.to_owned()),
-        "obs_json" => (
-            format!("{}\n", to_obs_profile(profile)),
-            OBS_PROFILE_FORMAT.to_owned(),
+    let (text, marker) = match normalize_export_format(format) {
+        Some("studio_json") => (to_studio_profile_json(profile), PROFILE_FORMAT.to_owned()),
+        Some("interchange_json") => (
+            format!("{}\n", to_interchange_profile_json(profile)),
+            INTERCHANGE_PROFILE_FORMAT.to_owned(),
         ),
-        other => {
+        _ => {
             return Err(format!(
-                "The export format '{other}' is not one of native or obs_json"
+                "The export format '{}' is not one of studio_json or interchange_json",
+                format.trim()
             ))
         }
     };
@@ -3381,7 +3387,7 @@ pub fn profile_path(dir: &Path, name: &str) -> R<PathBuf> {
 /// Write a standalone profile document, atomically.
 pub fn write_profile(dir: &Path, profile: &Profile) -> R<PathBuf> {
     let path = profile_path(dir, &profile.name)?;
-    write_atomic(&path, &to_native_profile(profile))?;
+    write_atomic(&path, &to_studio_profile_json(profile))?;
     Ok(path)
 }
 
@@ -4264,9 +4270,9 @@ pub fn validate_request_object(map: &Map<String, Value>) -> R<&'static str> {
             let Some(text) = val.as_str() else {
                 return Err(format!("The field '{fmt_key}' must be a string"));
             };
-            if !matches!(text.trim(), "native" | "obs_json") {
+            if normalize_export_format(text).is_none() {
                 return Err(format!(
-                    "The export format '{}' is not one of native or obs_json",
+                    "The export format '{}' is not one of studio_json or interchange_json",
                     text.trim()
                 ));
             }
@@ -4329,9 +4335,9 @@ pub fn validate_saved_defaults(map: &Map<String, Value>) -> R<()> {
                 let Some(text) = val.as_str() else {
                     return Err(format!("The field '{key}' must be a string"));
                 };
-                if !matches!(text.trim(), "native" | "obs_json") {
+                if normalize_export_format(text).is_none() {
                     return Err(format!(
-                        "The export format '{}' is not one of native or obs_json",
+                        "The export format '{}' is not one of studio_json or interchange_json",
                         text.trim()
                     ));
                 }
@@ -4379,11 +4385,12 @@ fn output_format(map: &Map<String, Value>) -> R<String> {
     let raw = text_field(map, "format")?
         .filter(|text| !text.trim().is_empty())
         .or(text_field(map, "export_format")?.filter(|text| !text.trim().is_empty()))
-        .unwrap_or_else(|| "native".to_owned());
-    match raw.trim() {
-        "native" | "obs_json" => Ok(raw.trim().to_owned()),
-        other => Err(format!(
-            "The export format '{other}' is not one of native or obs_json"
+        .unwrap_or_else(|| "studio_json".to_owned());
+    match normalize_export_format(&raw) {
+        Some(canonical) => Ok(canonical.to_owned()),
+        None => Err(format!(
+            "The export format '{}' is not one of studio_json or interchange_json",
+            raw.trim()
         )),
     }
 }
@@ -4495,7 +4502,7 @@ pub fn operation(input: &Value) -> R<Value> {
             let mut document = serde_json::to_value(&collection)
                 .map_err(|e| format!("The collection cannot be shown: {e}"))?;
             if let Some(object) = document.as_object_mut() {
-                object.insert("format".to_owned(), json!(NATIVE_FORMAT));
+                object.insert("format".to_owned(), json!(STUDIO_FORMAT));
                 object.insert("version".to_owned(), json!(DOCUMENT_VERSION));
             }
             Ok(json!({
@@ -4910,7 +4917,7 @@ Preset=veryfast\n";
         assert_eq!(profile.output.file_name, "%CCYY-%MM-%DD %hh-%mm-%ss");
         assert_eq!(profile.output.container, "mkv");
 
-        let exported = to_obs_profile(&profile);
+        let exported = to_interchange_profile_json(&profile);
         assert_eq!(exported["General"]["Name"], "Broadcast Studio");
         assert_eq!(exported["Video"]["BaseCX"], 2560);
         assert_eq!(exported["Video"]["BaseCY"], 1440);
@@ -4937,7 +4944,7 @@ Preset=veryfast\n";
         );
         assert!(exported["SimpleOutput"].get("FilenameFormatting").is_none());
 
-        let ini_out = to_obs_profile_ini(&profile);
+        let ini_out = to_interchange_profile_ini(&profile);
         assert!(ini_out.contains("BaseCX=2560"), "{ini_out}");
         assert!(ini_out.contains("FilePath=/recordings/studio"), "{ini_out}");
         assert!(!ini_out.contains("RateControl="), "{ini_out}");
@@ -4952,7 +4959,7 @@ Preset=veryfast\n";
     }
 
     #[test]
-    fn obs_scene_roundtrip_preserves_hotkeys_group_items_xshm_and_clut_image_path() {
+    fn interchange_scene_roundtrip_preserves_hotkeys_group_items_xshm_and_clut_image_path() {
         let dir = temp_dir("roundtrip");
         let missing_lut = dir.join("missing-grade.cube");
         let raw = json!({
@@ -5034,7 +5041,7 @@ Preset=veryfast\n";
         assert_eq!(missing[0].field, "filters[0].settings.image_path");
         assert_eq!(missing[0].path, missing_lut.display().to_string());
 
-        let exported = to_obs(&parsed.collection);
+        let exported = to_interchange_json(&parsed.collection);
         let sources = exported["sources"].as_array().unwrap();
         let exported_main = sources
             .iter()
@@ -5055,7 +5062,7 @@ Preset=veryfast\n";
         );
         assert!(
             sources.iter().any(|s| s["name"] == "Group Backdrop" && s["id"] == "color_source"),
-            "group child source must survive OBS export"
+            "group child source must survive interchange export"
         );
 
         fs::remove_dir_all(&dir).unwrap();
@@ -5089,7 +5096,7 @@ Preset=veryfast\n";
             "/tmp/foo/../../evil_export.json",
         ] {
             assert!(
-                export(&col, Path::new(bad_path), "native").is_err(),
+                export(&col, Path::new(bad_path), "studio_json").is_err(),
                 "export to {bad_path:?} must fail"
             );
             assert!(
@@ -5098,7 +5105,7 @@ Preset=veryfast\n";
                     "directory": dir.display().to_string(),
                     "collection": "Safe",
                     "path": bad_path,
-                    "format": "native"
+                    "format": "studio_json"
                 }))
                 .is_err(),
                 "operation export to {bad_path:?} must fail"
@@ -5123,7 +5130,7 @@ Preset=veryfast\n";
             "directory": dir.display().to_string(),
             "collection": "Safe",
             "path": rel_path,
-            "format": "native"
+            "format": "studio_json"
         }))
         .expect("relative export resolves outside scene-collections");
         assert!(expected_abs.is_file(), "expected {expected_abs:?} to exist");
@@ -5150,7 +5157,7 @@ Preset=veryfast\n";
                     "directory": dir.display().to_string(),
                     "collection": "Safe",
                     "path": forbidden.display().to_string(),
-                    "format": "native"
+                    "format": "studio_json"
                 }))
                 .is_err(),
                 "export into {forbidden:?} must be refused"
@@ -5227,20 +5234,20 @@ Preset=veryfast\n";
 
         // 1. Direct library `export` and `export_profile` refuse silent overwrite.
         let lib_col_out = out_dir.join("lib_col.json");
-        export(&alpha, &lib_col_out, "native").expect("initial collection export");
-        let err = export(&beta, &lib_col_out, "native").unwrap_err();
+        export(&alpha, &lib_col_out, "studio_json").expect("initial collection export");
+        let err = export(&beta, &lib_col_out, "studio_json").unwrap_err();
         assert!(err.contains("already exists"), "{err}");
         assert_eq!(read_collection(&lib_col_out).unwrap().name, "Alpha");
-        export_with_overwrite(&beta, &lib_col_out, "native", true)
+        export_with_overwrite(&beta, &lib_col_out, "studio_json", true)
             .expect("explicit overwrite succeeds");
         assert_eq!(read_collection(&lib_col_out).unwrap().name, "Beta");
 
         let lib_prof_out = out_dir.join("lib_prof.json");
-        export_profile(&prof_a, &lib_prof_out, "native").expect("initial profile export");
-        let err = export_profile(&prof_b, &lib_prof_out, "native").unwrap_err();
+        export_profile(&prof_a, &lib_prof_out, "studio_json").expect("initial profile export");
+        let err = export_profile(&prof_b, &lib_prof_out, "studio_json").unwrap_err();
         assert!(err.contains("already exists"), "{err}");
         assert_eq!(read_profile(&lib_prof_out).unwrap().name, "Profile Alpha");
-        export_profile_with_overwrite(&prof_b, &lib_prof_out, "native", true)
+        export_profile_with_overwrite(&prof_b, &lib_prof_out, "studio_json", true)
             .expect("explicit profile overwrite succeeds");
         assert_eq!(read_profile(&lib_prof_out).unwrap().name, "Profile Beta");
 
@@ -5252,7 +5259,7 @@ Preset=veryfast\n";
             "directory": col_dir_str,
             "collection": "Alpha",
             "path": op_col_out.display().to_string(),
-            "format": "native"
+            "format": "studio_json"
         }))
         .expect("first operation export");
         let before_bytes = fs::read(&op_col_out).unwrap();
@@ -5262,14 +5269,14 @@ Preset=veryfast\n";
                 "directory": col_dir_str,
                 "collection": "Beta",
                 "path": op_col_out.display().to_string(),
-                "format": "native"
+                "format": "studio_json"
             }),
             json!({
                 "action": "export",
                 "directory": col_dir_str,
                 "collection": "Beta",
                 "path": op_col_out.display().to_string(),
-                "format": "native",
+                "format": "studio_json",
                 "overwrite": false
             }),
             json!({
@@ -5277,7 +5284,7 @@ Preset=veryfast\n";
                 "directory": col_dir_str,
                 "collection": "Beta",
                 "path": op_col_out.display().to_string(),
-                "format": "native",
+                "format": "studio_json",
                 "overwrite": "yes"
             }),
         ] {
@@ -5292,7 +5299,7 @@ Preset=veryfast\n";
             "directory": col_dir_str,
             "collection": "Beta",
             "path": op_col_out.display().to_string(),
-            "format": "native",
+            "format": "studio_json",
             "overwrite": true
         }))
         .expect("operation export with overwrite: true");
@@ -5304,7 +5311,7 @@ Preset=veryfast\n";
             "directory": col_dir_str,
             "profile": "Profile Alpha",
             "path": op_prof_out.display().to_string(),
-            "format": "native"
+            "format": "studio_json"
         }))
         .expect("first profiles_export");
         let before_prof = fs::read(&op_prof_out).unwrap();
@@ -5314,14 +5321,14 @@ Preset=veryfast\n";
                 "directory": col_dir_str,
                 "profile": "Profile Beta",
                 "path": op_prof_out.display().to_string(),
-                "format": "native"
+                "format": "studio_json"
             }),
             json!({
                 "action": "profiles_export",
                 "directory": col_dir_str,
                 "profile": "Profile Beta",
                 "path": op_prof_out.display().to_string(),
-                "format": "native",
+                "format": "studio_json",
                 "overwrite": false
             }),
             json!({
@@ -5329,7 +5336,7 @@ Preset=veryfast\n";
                 "directory": col_dir_str,
                 "profile": "Profile Beta",
                 "path": op_prof_out.display().to_string(),
-                "format": "native",
+                "format": "studio_json",
                 "overwrite": 1
             }),
         ] {
@@ -5344,7 +5351,7 @@ Preset=veryfast\n";
             "directory": col_dir_str,
             "profile": "Profile Beta",
             "path": op_prof_out.display().to_string(),
-            "format": "native",
+            "format": "studio_json",
             "overwrite": true
         }))
         .expect("profiles_export with overwrite: true");
@@ -5416,7 +5423,7 @@ Preset=veryfast\n";
                 "expected saved default rejection for {bad_def}"
             );
         }
-        assert!(validate_saved_defaults(json!({"format": "obs_json", "overwrite": true}).as_object().unwrap()).is_ok());
+        assert!(validate_saved_defaults(json!({"format": "interchange_json", "overwrite": true}).as_object().unwrap()).is_ok());
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -5452,7 +5459,7 @@ Preset=veryfast\n";
             item.settings.get("url").and_then(Value::as_str),
             Some("https://example.invalid/live/index.m3u8")
         );
-        let exported = to_obs(&parsed.collection);
+        let exported = to_interchange_json(&parsed.collection);
         let reparsed = parse_collection(exported.to_string().as_bytes()).unwrap();
         assert_eq!(reparsed.collection.scenes[0].items[0].kind, "network_stream");
     }
@@ -5470,6 +5477,63 @@ Preset=veryfast\n";
         let found = find_by_name(&root, "/old/path/clip.mp4");
         assert_eq!(found, Some(target_file.display().to_string()));
         assert_eq!(find_by_name(&root, "/old/path/missing.mp4"), None);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn neutral_format_identifiers_and_legacy_aliases_work_without_leaking_prohibited_tokens() {
+        assert_eq!(EXPORT_FORMATS, ["studio_json", "interchange_json"]);
+        let root = temp_dir("neutral-formats");
+        let col_dir = root.join("scene-collections");
+        let col = create(&col_dir, "Studio Show").unwrap();
+        let prof = create_profile(&col_dir, "Studio Profile").unwrap();
+
+        let studio_col_out = root.join("studio-col.json");
+        let studio_receipt = export(&col, &studio_col_out, "studio_json").unwrap();
+        assert_eq!(studio_receipt.format, "disc-library.scene-collection");
+
+        let interchange_col_out = root.join("interchange-col.json");
+        let interchange_receipt = export(&col, &interchange_col_out, "interchange_json").unwrap();
+        assert_eq!(interchange_receipt.format, "interchange.scene-collection");
+        let parsed = parse_collection(&fs::read(&interchange_col_out).unwrap()).unwrap();
+        assert_eq!(parsed.format, "interchange.scene-collection");
+
+        let interchange_prof_out = root.join("interchange-prof.json");
+        let prof_receipt = export_profile(&prof, &interchange_prof_out, "interchange_json").unwrap();
+        assert_eq!(prof_receipt.format, "interchange.profile");
+
+        // Bounded legacy aliases remain accepted on input without emitting
+        // obsolete tokens in receipts or error messages.
+        let legacy_studio_out = root.join("legacy-studio.json");
+        let legacy_studio = export(&col, &legacy_studio_out, "native").unwrap();
+        assert_eq!(legacy_studio.format, "disc-library.scene-collection");
+
+        let legacy_interchange_out = root.join("legacy-interchange.json");
+        let legacy_interchange = export(&col, &legacy_interchange_out, "obs_json").unwrap();
+        assert_eq!(legacy_interchange.format, "interchange.scene-collection");
+
+        assert!(validate_saved_defaults(
+            json!({"format": "interchange_json", "export_format": "studio_json"})
+                .as_object()
+                .unwrap()
+        )
+        .is_ok());
+        assert!(validate_saved_defaults(
+            json!({"format": "obs_json", "export_format": "native"})
+                .as_object()
+                .unwrap()
+        )
+        .is_ok());
+
+        let err = export(&col, &root.join("bad.json"), "xml").unwrap_err();
+        assert!(
+            err.contains("studio_json")
+                && err.contains("interchange_json")
+                && !err.contains("obs_json")
+                && !err.contains("native"),
+            "unexpected error wording: {err}"
+        );
 
         fs::remove_dir_all(&root).unwrap();
     }

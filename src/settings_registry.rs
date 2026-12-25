@@ -2061,6 +2061,52 @@ impl Default for SettingsRegistry {
     }
 }
 
+/// Canonical scene collection / profile export formats advertised across
+/// settings, CLI, UI, and RPC.
+pub const SCENE_COLLECTION_EXPORT_FORMATS: [&str; 2] = ["studio_json", "interchange_json"];
+
+/// Bounded legacy input aliases for `scene_collections.export_format` and
+/// export requests so existing `studio.json` files and scripts continue to
+/// load without ever advertising or writing the obsolete identifiers.
+const LEGACY_SCENE_COLLECTION_EXPORT_FORMAT_ALIASES: [(&str, &str); 2] = [
+    ("native", "studio_json"),
+    ("obs_json", "interchange_json"),
+];
+
+/// Map a canonical scene-collection export format or bounded legacy alias onto
+/// its canonical neutral identifier (`"studio_json"` or `"interchange_json"`).
+pub fn normalize_scene_collection_export_format(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if let Some(&canonical) = SCENE_COLLECTION_EXPORT_FORMATS
+        .iter()
+        .find(|&&item| item == trimmed)
+    {
+        return Some(canonical);
+    }
+    LEGACY_SCENE_COLLECTION_EXPORT_FORMAT_ALIASES
+        .iter()
+        .find_map(|&(legacy, canonical)| (legacy == trimmed).then_some(canonical))
+}
+
+fn canonicalize_setting_value(key: &str, value: SettingValue) -> SettingValue {
+    if key == MODE_KEY {
+        return match value.as_text().and_then(Mode::parse) {
+            Some(mode) => SettingValue::Text(mode.key().to_owned()),
+            None => value,
+        };
+    }
+    if key == "scene_collections.export_format" {
+        return match value
+            .as_text()
+            .and_then(normalize_scene_collection_export_format)
+        {
+            Some(canonical) => SettingValue::Text(canonical.to_owned()),
+            None => value,
+        };
+    }
+    value
+}
+
 impl SettingsRegistry {
     /// A registry holding the built-in inventory, the built-in presets and
     /// nothing else: every setting sits at its built-in default.
@@ -2415,17 +2461,10 @@ impl SettingsRegistry {
             }
             _ => {}
         }
+        // Canonicalize renamed choices before validation so legacy saved or
+        // scripted names stay readable while never surviving a round trip.
+        let value = canonicalize_setting_value(descriptor.key, value);
         self.check_value(descriptor, &value)?;
-        // The mode is stored in the name the registry uses now, so the name
-        // the earlier builds saved never survives a round trip.
-        let value = if descriptor.key == MODE_KEY {
-            match value.as_text().and_then(Mode::parse) {
-                Some(mode) => SettingValue::Text(mode.key().to_owned()),
-                None => value,
-            }
-        } else {
-            value
-        };
         if !descriptor.visible_modes.contains(&self.mode()) {
             let owner = descriptor
                 .visible_modes
@@ -2555,8 +2594,9 @@ impl SettingsRegistry {
                 .ok_or_else(|| RegistryError::UnknownKey {
                     key: key.clone(),
                 })?;
-            self.check_value(descriptor, value)?;
-            profile.insert(key.clone(), value.clone());
+            let value = canonicalize_setting_value(descriptor.key, value.clone());
+            self.check_value(descriptor, &value)?;
+            profile.insert(key.clone(), value);
         }
         self.profile = profile;
         Ok(())
@@ -2589,6 +2629,7 @@ impl SettingsRegistry {
                 key: descriptor.key.to_owned(),
             });
         }
+        let value = canonicalize_setting_value(descriptor.key, value);
         self.check_value(descriptor, &value)?;
         self.proposals.insert(key.to_owned(), value);
         Ok(())
@@ -2814,7 +2855,10 @@ impl SettingsRegistry {
                     .ok_or_else(|| RegistryError::UnknownKey {
                         key: key.to_owned(),
                     })?;
-                let parsed = SettingValue::from_json(value, descriptor.kind)?;
+                let parsed = canonicalize_setting_value(
+                    descriptor.key,
+                    SettingValue::from_json(value, descriptor.kind)?,
+                );
                 registry.check_value(descriptor, &parsed)?;
                 registry.write_layer(key, parsed, origin);
             }
@@ -2856,7 +2900,10 @@ impl SettingsRegistry {
                     .ok_or_else(|| RegistryError::UnknownKey {
                         key: key.to_owned(),
                     })?;
-                let parsed = SettingValue::from_json(value, descriptor.kind)?;
+                let parsed = canonicalize_setting_value(
+                    descriptor.key,
+                    SettingValue::from_json(value, descriptor.kind)?,
+                );
                 registry.check_value(descriptor, &parsed)?;
                 registry.proposals.insert(key.to_owned(), parsed);
             }
@@ -3590,8 +3637,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Scene collection and profile export format",
         ValueType::Text,
         Unit::Choice,
-        SettingValue::Text("native".into()),
-        Rule::Choice(&["native", "obs_json"]),
+        SettingValue::Text(SCENE_COLLECTION_EXPORT_FORMATS[0].into()),
+        Rule::Choice(&SCENE_COLLECTION_EXPORT_FORMATS),
         BOTH_MODES,
         1,
     ));
