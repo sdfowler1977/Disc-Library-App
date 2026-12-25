@@ -674,6 +674,69 @@ fn the_served_rpc_carries_the_operation_with_a_strict_schema() {
         "removed built-in must stay removed over MCP"
     );
 
+    // Pretty-printed JSON strings (with newlines, CR/LF, and tabs) for preset,
+    // overrides, and wrapped input are accepted over live MCP just like CLI.
+    let mut pretty_preset = custom_preset();
+    pretty_preset["id"] = json!("pretty-mcp");
+    pretty_preset["label"] = json!("Pretty MCP");
+    let pretty_preset_text = serde_json::to_string_pretty(&pretty_preset)
+        .expect("pretty preset JSON")
+        .replace("\n  ", "\r\n\t");
+    let added_pretty = server.call(
+        "delivery_presets",
+        json!({"action": "add", "preset": pretty_preset_text}),
+    );
+    assert_eq!(added_pretty["action"], json!("add"));
+    assert_eq!(added_pretty["preset"]["id"], json!("pretty-mcp"));
+    assert_eq!(added_pretty["count"], json!(10u64));
+
+    let pretty_overrides_text =
+        "[\n\t\"web-streaming.video.bitrate_bps=25000000\"\r\n]";
+    let planned_pretty_overrides = server.call(
+        "delivery_presets",
+        json!({
+            "action": "plan",
+            "preset": "web-streaming",
+            "duration_seconds": 60,
+            "overrides": pretty_overrides_text,
+        }),
+    );
+    assert_eq!(
+        planned_pretty_overrides["preset"]["video"]["bitrate_bps"],
+        json!(25_000_000u64)
+    );
+
+    let pretty_wrapped_input = "{\n\t\"action\": \"plan\",\r\n\t\"preset\": \"pretty-mcp\",\n\t\"duration_seconds\": 10\n}";
+    let planned_wrapped = server.call(
+        "delivery_presets",
+        json!({"input": pretty_wrapped_input}),
+    );
+    assert_eq!(planned_wrapped["action"], json!("plan"));
+    assert_eq!(planned_wrapped["preset"]["id"], json!("pretty-mcp"));
+    assert_eq!(planned_wrapped["estimate"]["duration_seconds"], json!(10.0));
+
+    // Non-whitespace control characters and wrong types remain refused over MCP.
+    for (field, bad_value) in [
+        ("catalog", json!("{\"format\":\"disc-delivery-presets\"\u{0007}}")),
+        ("preset", json!("{\n\"id\":\"bad\u{0000}\"}")),
+        ("overrides", json!("[\n\"web-streaming.label=bad\u{0007}\"\n]")),
+        ("input", json!("{\n\"action\":\"list\"\u{0007}}")),
+        ("overrides", json!({"bad": 1})),
+        ("preset", json!("")),
+        ("input", json!("")),
+    ] {
+        let args = if field == "input" {
+            json!({"input": bad_value})
+        } else {
+            json!({"action": "list", field: bad_value})
+        };
+        let err = server.fails("delivery_presets", args);
+        assert!(
+            err.contains(&format!("Invalid {field}")),
+            "expected Invalid {field}, got: {err}"
+        );
+    }
+
     // Mixed `input` + direct arguments and `input: null` are refused.
     let mixed = server.fails(
         "delivery_presets",
@@ -694,6 +757,13 @@ fn the_served_rpc_carries_the_operation_with_a_strict_schema() {
     assert!(refused.contains("already carries"), "{refused}");
     let refused = server.fails("delivery_presets", json!({"action": "erase"}));
     assert!(refused.contains("erase"), "{refused}");
+
+    // Scoped-failure isolation: valid calls succeed cleanly after errors.
+    let after_errors = server.call(
+        "delivery_presets",
+        json!({"action": "plan", "preset": "vod-upload-1080p", "duration_seconds": 60}),
+    );
+    assert_eq!(after_errors["estimate"]["total_bytes"], json!(62_880_000u64));
 }
 
 #[test]

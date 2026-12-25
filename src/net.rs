@@ -170,10 +170,13 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "layout_scaling"
+                | "restore_presets"
                 | "recording_pause"
                 | "delivery_presets"
+                | "streaming_outputs"
                 | "live_chapter_markers"
                 | "scene_collections"
+                | "disc_mastering"
                 | "whep_studio"
                 | "audio_loudness"
                 | "audio_mastering"
@@ -199,8 +202,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 "sources" if name == "legacy_intake" => {
                     props[key] = json!({"type":"array","items":{"type":"string","minLength":1}})
                 }
-                "shortcut" | "scene" => continue,
-                "preset" if name != "restore_presets" => continue,
+                "shortcut" | "scene" | "preset" => continue,
                 _ => props[key] = match kind {
                     "uint" => json!({"type":"integer","minimum":0}),
                     "int" => json!({"type":"integer"}),
@@ -216,11 +218,6 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
         if name == "vhs_calibration" {
             props["delay_limit"] = json!({"type":"integer","minimum":1});
             props["setup"] = json!({"type":"number","minimum":0.0,"maximum":100.0});
-        }
-        if name == "restore_presets" {
-            for dim_key in ["width", "height", "target"] {
-                props[dim_key] = json!({"type":"integer","minimum":1});
-            }
         }
         if name == "vhs_restore" {
             props["head_switch"] = json!({"type":["number","string"]});
@@ -334,6 +331,16 @@ fn chunk(p: &Path, start: u64, len: u64) -> R<(Vec<u8>, u64)> {
     Ok((data, n))
 }
 fn matches_schema_type(d: &V, v: &V) -> bool {
+    if let Some(alts) = d.get("oneOf").and_then(V::as_array) {
+        if alts.iter().filter(|alt| matches_schema_prop(alt, v)).count() != 1 {
+            return false;
+        }
+    }
+    if let Some(alts) = d.get("anyOf").and_then(V::as_array) {
+        if !alts.iter().any(|alt| matches_schema_prop(alt, v)) {
+            return false;
+        }
+    }
     let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
     let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
     match d["type"].as_str() {
@@ -374,13 +381,17 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
                 .get("minItems")
                 .and_then(V::as_u64)
                 .is_none_or(|min| arr.len() >= min as usize);
+            let max_items_ok = d
+                .get("maxItems")
+                .and_then(V::as_u64)
+                .is_none_or(|max| arr.len() <= max as usize);
             let items_ok = match d.get("items") {
                 Some(item_schema) if item_schema.is_object() => {
                     arr.iter().all(|elem| matches_schema_prop(item_schema, elem))
                 }
                 _ => true,
             };
-            min_items_ok && items_ok
+            min_items_ok && max_items_ok && items_ok
         }),
         Some("object") => v.as_object().is_some_and(|obj| {
             let req_ok = d
@@ -420,6 +431,7 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
                 _ => false,
             })
         }),
+        None if d.get("oneOf").is_some() || d.get("anyOf").is_some() => true,
         _ => false,
     }
 }
@@ -543,7 +555,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         }
         let strict_vhs_op = matches!(
             k,
-            "vhs_calibration" | "vhs_restore" | "legacy_intake" | "restore_presets"
+            "vhs_calibration" | "vhs_restore" | "legacy_intake"
         );
         if matches!(
             k,
@@ -560,11 +572,14 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 | "restore_presets"
                 | "recording_pause"
                 | "delivery_presets"
+                | "captions"
+                | "streaming_outputs"
                 | "scene_collections"
                 | "whep_studio"
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "disc_mastering"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
@@ -586,12 +601,19 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
         } else if d.is_null() {
             return Err(format!("Unknown {k} field '{key}'"));
         }
-        let ok = if k == "delivery_presets" && key == "catalog" {
-            v.is_object()
-                || v.as_str().is_some_and(|s| {
-                    !s.chars()
+        let ok = if k == "delivery_presets"
+            && matches!(key.as_str(), "catalog" | "preset" | "overrides" | "input")
+        {
+            let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
+            let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
+            let json_text_ok = v.as_str().is_some_and(|s| {
+                s.len() >= min_len
+                    && max_len.is_none_or(|limit| s.len() <= limit)
+                    && !s
+                        .chars()
                         .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-                })
+            });
+            json_text_ok || matches_schema_type(d, v)
         } else {
             matches_schema_type(d, v)
         };
@@ -754,11 +776,13 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "legacy_intake"
                             | "restore_presets"
                             | "recording_pause"
+                            | "streaming_outputs"
                             | "live_chapter_markers"
                             | "scene_collections"
                             | "audio_loudness"
                             | "audio_mastering"
                             | "audio_route"
+                            | "disc_mastering"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,
