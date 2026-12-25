@@ -406,6 +406,12 @@ fn prepare<'s>(
     if state.neural.is_some() || post_cas_active {
         effective_cleanup.sharpen = 0.0;
     }
+    if state.neural.is_some() {
+        // Mirror the DVD neural pool cap on Blu-ray, MKV/MP4 file conversion,
+        // and single-worker neural SR so pre-SR temporal cleanup never smears
+        // native detail before the neural upscaler runs.
+        effective_cleanup.denoise_temporal = effective_cleanup.denoise_temporal.min(1.2);
+    }
     let cleaned = cleanup::clean(
         &effective_cleanup,
         luma_in,
@@ -1466,6 +1472,10 @@ fn encode_program_stream(
         let cleanup_cfg = request.cleanup;
         let mut effective_cleanup = cleanup_cfg;
         effective_cleanup.sharpen = 0.0;
+        // Keep pre-SR temporal cleanup conservative so the 34-layer neural SR
+        // engine receives crisp, un-smeared native DVD frames while its own
+        // occlusion-gated VSR handles multi-frame temporal coherence.
+        effective_cleanup.denoise_temporal = effective_cleanup.denoise_temporal.min(1.2);
 
         let pipeline_result: R<()> = std::thread::scope(|scope| {
             let enc_ref = &mut encoder;
@@ -1816,6 +1826,7 @@ fn encode_program_stream(
             let mut anchor_dims: (usize, usize) = (0, 0);
             let mut prev_flow: Option<crate::temporal_vsr::FlowField> = None;
             let mut frames_since_anchor: usize = 0;
+            let mut last_vsr_anchor_seq: Option<u64> = None;
             let mut vsr_stage1 = pool.open_vsr_session(false);
 
             while let Ok(item) = source_rx.recv() {
@@ -1966,6 +1977,13 @@ fn encode_program_stream(
                                     break;
                                 }
                             } else {
+                                // Never fold recurrent state across skipped
+                                // propagated frames (e.g. a 6-frame / 0.25s gap)
+                                // where fast motion far exceeds recurrent shift range.
+                                if last_vsr_anchor_seq.is_some_and(|prev| seq != prev + 1) {
+                                    vsr_stage1.reset();
+                                }
+                                last_vsr_anchor_seq = Some(seq);
                                 let (fused_rgb, diffusion_detail) = match vsr_stage1
                                     .prepare_stage1_input(&rgb, source_width, source_height)
                                 {

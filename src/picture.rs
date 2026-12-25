@@ -1210,6 +1210,9 @@ fn prepare_aac_tracks(
                 mp4::AudioCodec::Ac3 => {
                     return Err("Compressed AC-3 passthrough requires decoded PCM path".into());
                 }
+                mp4::AudioCodec::Alac { .. } => {
+                    return Err("Compressed ALAC passthrough requires decoded PCM path".into());
+                }
             };
             out.push(PreparedAacTrack {
                 name: track.spec.name.clone(),
