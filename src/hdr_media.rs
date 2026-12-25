@@ -3616,15 +3616,19 @@ fn build_mkv_bytes(params: &MkvMuxParams<'_>) -> R<Vec<u8>> {
         ebml_push_uint(&mut a_track, 0xD7, tn);
         ebml_push_uint(&mut a_track, 0x73C5, tn);
         ebml_push_uint(&mut a_track, 0x83, 2);
-        match at.spec.codec {
+        match &at.spec.codec {
             AudioCodec::Aac {
                 audio_specific_config,
             } => {
                 ebml_push_bytes(&mut a_track, 0x86, b"A_AAC");
-                ebml_push_bytes(&mut a_track, 0x63A2, &audio_specific_config);
+                ebml_push_bytes(&mut a_track, 0x63A2, audio_specific_config);
             }
             AudioCodec::Ac3 => {
                 ebml_push_bytes(&mut a_track, 0x86, b"A_AC3");
+            }
+            AudioCodec::Alac { magic_cookie } => {
+                ebml_push_bytes(&mut a_track, 0x86, b"A_ALAC");
+                ebml_push_bytes(&mut a_track, 0x63A2, magic_cookie);
             }
         }
         let mut a_settings = Vec::new();

@@ -40,6 +40,30 @@ pub struct DecodedHevcFrame {
     pub v: Vec<u16>,
 }
 
+impl DecodedHevcFrame {
+    /// Convert 8..=12-bit planar samples to 8-bit YUV420p planes with rounding.
+    pub fn to_8bit_planes(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let shift_y = self.bit_depth_luma.saturating_sub(8);
+        let shift_c = self.bit_depth_chroma.saturating_sub(8);
+        let down = |plane: &[u16], shift: u8| -> Vec<u8> {
+            if shift == 0 {
+                plane.iter().map(|&s| s.min(255) as u8).collect()
+            } else {
+                let half = 1u32 << (shift - 1);
+                plane
+                    .iter()
+                    .map(|&s| ((u32::from(s) + half) >> shift).min(255) as u8)
+                    .collect()
+            }
+        };
+        (
+            down(&self.y, shift_y),
+            down(&self.u, shift_c),
+            down(&self.v, shift_c),
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CABAC Engine (ITU-T H.265 Clause 9.3)
 // ---------------------------------------------------------------------------
@@ -690,6 +714,10 @@ impl HevcMainDecoder {
             0..=21 => self.decode_slice_nal(nal_type, hdr.temporal_id, &nal[2..]),
             _ => Ok(()),
         }
+    }
+
+    pub(super) fn drain_ready(&mut self) -> Vec<DecodedHevcFrame> {
+        std::mem::take(&mut self.output_queue)
     }
 
     pub(super) fn flush(&mut self) -> Vec<DecodedHevcFrame> {
@@ -3197,25 +3225,50 @@ fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-/// Decode `hvcC`-framed HEVC Main Profile 8-bit 4:2:0 samples into display-ordered YUV420p frames.
+/// Incremental O(DPB) streaming decoder for `hvcC`-framed HEVC Main/Main 10 4:2:0 MP4 streams.
+pub struct HvccStreamDecoder {
+    dec: HevcMainDecoder,
+    len_size: usize,
+}
+
+impl HvccStreamDecoder {
+    pub fn from_hvcc(configuration: &[u8]) -> R<Self> {
+        let config = parse_hvcc(configuration)?;
+        let mut dec = HevcMainDecoder::new();
+        for arr in &config.arrays {
+            for nal in &arr.units {
+                dec.feed_nal(nal)?;
+            }
+        }
+        Ok(Self {
+            dec,
+            len_size: usize::from(config.nal_length_size),
+        })
+    }
+
+    pub fn push_sample(&mut self, sample: &[u8]) -> R<Vec<DecodedHevcFrame>> {
+        for nal in split_length_prefixed_nals(sample, self.len_size)? {
+            self.dec.feed_nal(nal)?;
+        }
+        Ok(self.dec.drain_ready())
+    }
+
+    pub fn flush(&mut self) -> Vec<DecodedHevcFrame> {
+        self.dec.flush()
+    }
+}
+
+/// Decode `hvcC`-framed HEVC Main/Main 10 4:2:0 samples into display-ordered YUV420p frames.
 pub fn decode_hvcc_samples_yuv420p(
     configuration: &[u8],
     samples: &[Vec<u8>],
 ) -> R<(usize, usize, Vec<DecodedHevcFrame>)> {
-    let config = parse_hvcc(configuration)?;
-    let mut dec = HevcMainDecoder::new();
-    for arr in &config.arrays {
-        for nal in &arr.units {
-            dec.feed_nal(nal)?;
-        }
-    }
-    let len_size = usize::from(config.nal_length_size);
+    let mut stream = HvccStreamDecoder::from_hvcc(configuration)?;
+    let mut frames = Vec::with_capacity(samples.len());
     for sample in samples {
-        for nal in split_length_prefixed_nals(sample, len_size)? {
-            dec.feed_nal(nal)?;
-        }
+        frames.extend(stream.push_sample(sample)?);
     }
-    let frames = dec.flush();
+    frames.extend(stream.flush());
     let first = frames
         .first()
         .ok_or_else(|| "HEVC stream decoded zero pictures".to_owned())?;
