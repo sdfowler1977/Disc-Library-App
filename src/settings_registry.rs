@@ -521,6 +521,10 @@ pub enum Rule {
     Positive,
     /// A positive count that fits in an unsigned 32-bit integer.
     PositiveU32,
+    /// A count of zero or more that fits in an unsigned 32-bit integer.
+    NonNegativeU32,
+    /// One of the 14 ISO/IEC 11172-3 MPEG-1 Layer III CBR bitrates (32..=320 kbps).
+    Mpeg1Layer3Bitrate,
     /// A number of zero or more.
     NonNegative,
     /// A whole number inside a fixed range, where the range names a fact
@@ -543,8 +547,16 @@ pub enum Rule {
     Port,
     /// A fraction of the picture, from nothing to all of it.
     Fraction,
-    /// A sound level, never above full scale.
+    /// A sound level between the EBU R128 absolute silence gate (-70 dB) and full scale (0 dB).
     SoundLevel,
+    /// A compressed audio stream bitrate across supported lossy codecs (16..=2304 kbps).
+    AudioBitrate,
+    /// A peak-limiter attack window in milliseconds ((0.0, 1000.0]).
+    LimiterAttackMs,
+    /// A peak-limiter release window in milliseconds ((0.0, 5000.0]).
+    LimiterReleaseMs,
+    /// A peak-limiter look-ahead window in milliseconds ([0.0, 250.0]).
+    LimiterLookaheadMs,
     /// One of a fixed set of names.
     Choice(&'static [&'static str]),
     /// A current picture compute route, including an exact discovered device.
@@ -561,6 +573,8 @@ pub enum Rule {
     PixelExtent { min: u32, max: u32 },
     /// A free name, an address or a path.
     Text,
+    /// An optional local output folder path (empty or free of `..` traversal and NUL bytes).
+    OutputFolder,
 }
 
 impl Rule {
@@ -592,6 +606,29 @@ impl Rule {
                     Err(format!("the value must not exceed {}", u32::MAX))
                 }
                 _ => Ok(()),
+            },
+            Rule::NonNegativeU32 => match value {
+                SettingValue::Int(v) if *v < 0 => {
+                    Err("the value must not be below zero".to_owned())
+                }
+                SettingValue::Int(v) if *v > i64::from(u32::MAX) => {
+                    Err(format!("the value must not exceed {}", u32::MAX))
+                }
+                _ => Ok(()),
+            },
+            Rule::Mpeg1Layer3Bitrate => match value {
+                SettingValue::Int(v)
+                    if matches!(
+                        *v,
+                        32 | 40 | 48 | 56 | 64 | 80 | 96 | 112 | 128 | 160 | 192 | 224 | 256 | 320
+                    ) =>
+                {
+                    Ok(())
+                }
+                SettingValue::Int(v) => Err(format!(
+                    "unsupported MP3 bitrate {v} kbps; use one of: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320"
+                )),
+                _ => Err("the value must be a whole number".to_owned()),
             },
             Rule::NonNegative => match value {
                 SettingValue::Int(v) if *v < 0 => {
@@ -655,8 +692,38 @@ impl Rule {
                 _ => Ok(()),
             },
             Rule::SoundLevel => match value {
-                SettingValue::Float(v) if !v.is_finite() || *v > 0.0 => {
+                SettingValue::Float(v) if !v.is_finite() => {
+                    Err("the level must be a finite number".to_owned())
+                }
+                SettingValue::Float(v) if *v > 0.0 => {
                     Err("the level must not be above full scale".to_owned())
+                }
+                SettingValue::Float(v) if *v < -70.0 => {
+                    Err("the level must not be below -70.0 dB".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::AudioBitrate => match value {
+                SettingValue::Int(v) if !(16..=2304).contains(v) => {
+                    Err("bitrate_kbps must be between 16 and 2304 kbps".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::LimiterAttackMs => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 || *v > 1000.0 => {
+                    Err("limiter attack_ms must be greater than 0 and at most 1000 ms".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::LimiterReleaseMs => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 || *v > 5000.0 => {
+                    Err("limiter release_ms must be greater than 0 and at most 5000 ms".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::LimiterLookaheadMs => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 250.0 => {
+                    Err("limiter lookahead_ms must be between 0 and 250 ms".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -703,6 +770,21 @@ impl Rule {
                 _ => Ok(()),
             },
             Rule::Text => Ok(()),
+            Rule::OutputFolder => match value.as_text() {
+                Some(path) if path.contains('\0') => {
+                    Err("the folder path must not contain NUL bytes".to_owned())
+                }
+                Some(path)
+                    if std::path::Path::new(path)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                        || path.split(['/', '\\']).any(|seg| seg == "..") =>
+                {
+                    Err("the folder path must not contain '..' parent-directory traversal".to_owned())
+                }
+                Some(_) => Ok(()),
+                None => Err("the value must be a path".to_owned()),
+            },
         }
     }
 }
@@ -970,6 +1052,13 @@ fn descriptor(
     }
 }
 
+/// All audio and container format choices accepted for `audio.format` and
+/// `audio.stem_format`.
+const AUDIO_FORMAT_CHOICES: &[&str] = &[
+    "auto", "wav", "wave", "flac", "alac", "m4a", "m4b", "mp3", "mp2", "aac", "ac3", "aif",
+    "aiff", "aifc", "ogg", "oga", "opus", "mp4", "m4v", "mkv", "mka", "mov",
+];
+
 /// The bound a rule implies.
 fn bound_for(rule: &Rule) -> UpperBound {
     match rule {
@@ -981,7 +1070,7 @@ fn bound_for(rule: &Rule) -> UpperBound {
             value: SettingValue::Float(1.0),
             quantity: "the whole picture",
         },
-        Rule::PositiveU32 => UpperBound::PhysicalMaximum {
+        Rule::PositiveU32 | Rule::NonNegativeU32 => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i64::from(u32::MAX)),
             quantity: "a 32-bit unsigned count",
         },
@@ -1009,6 +1098,26 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::PixelExtent { max, .. } => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i64::from(*max)),
             quantity: "the supported physical window and display coordinate extent",
+        },
+        Rule::AudioBitrate => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(2304),
+            quantity: "8-channel compressed audio stream bitrate",
+        },
+        Rule::LimiterAttackMs => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(1000.0),
+            quantity: "one-second peak limiter attack window",
+        },
+        Rule::LimiterReleaseMs => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(5000.0),
+            quantity: "five-second peak limiter release window",
+        },
+        Rule::LimiterLookaheadMs => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(250.0),
+            quantity: "quarter-second peak limiter look-ahead buffer",
+        },
+        Rule::Mpeg1Layer3Bitrate => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(320),
+            quantity: "the MPEG-1 Layer III bitrate table maximum",
         },
         _ => UpperBound::Unbounded,
     }
@@ -1542,7 +1651,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Int,
             Unit::KilobitsPerSecond,
             SettingValue::Int(192),
-            Rule::Positive,
+            Rule::AudioBitrate,
             BOTH_MODES,
             2,
         ),
@@ -1572,7 +1681,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Float,
             Unit::Milliseconds,
             SettingValue::Float(1.0),
-            Rule::Positive,
+            Rule::LimiterAttackMs,
             BOTH_MODES,
             2,
         ),
@@ -1582,7 +1691,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Float,
             Unit::Milliseconds,
             SettingValue::Float(60.0),
-            Rule::Positive,
+            Rule::LimiterReleaseMs,
             BOTH_MODES,
             2,
         ),
@@ -1592,7 +1701,27 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Float,
             Unit::Milliseconds,
             SettingValue::Float(5.0),
-            Rule::Positive,
+            Rule::LimiterLookaheadMs,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "audio.format",
+            "Output format (auto follows output extension)",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(AUDIO_FORMAT_CHOICES),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "audio.stem_format",
+            "Stem format",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(AUDIO_FORMAT_CHOICES),
             BOTH_MODES,
             2,
         ),
@@ -2417,6 +2546,29 @@ impl SettingsRegistry {
         descriptor: &SettingDescriptor,
         value: &SettingValue,
     ) -> Result<(), RegistryError> {
+        self.check_value_with_mode(descriptor, value, true)
+    }
+
+    /// Check an already-persisted value read from `studio.json`.
+    ///
+    /// Keeps full type, syntax, and range validation while ensuring that a
+    /// previously saved custom `restore_presets.default_preset` slug whose
+    /// `restore-presets.json` entry was later deleted or moved never bricks
+    /// unrelated workflows on load.
+    fn check_persisted_value(
+        &self,
+        descriptor: &SettingDescriptor,
+        value: &SettingValue,
+    ) -> Result<(), RegistryError> {
+        self.check_value_with_mode(descriptor, value, false)
+    }
+
+    fn check_value_with_mode(
+        &self,
+        descriptor: &SettingDescriptor,
+        value: &SettingValue,
+        strict_write: bool,
+    ) -> Result<(), RegistryError> {
         if value.kind() != descriptor.kind {
             return Err(RegistryError::TypeMismatch {
                 key: descriptor.key.to_owned(),
@@ -2437,13 +2589,15 @@ impl SettingsRegistry {
             }
             return Ok(());
         }
-        descriptor
-            .rule
-            .check(descriptor.kind, value)
-            .map_err(|reason| RegistryError::Refused {
-                key: descriptor.key.to_owned(),
-                reason,
-            })?;
+        let validated = if strict_write {
+            validate_descriptor_value(descriptor, value)
+        } else {
+            validate_persisted_descriptor_value(descriptor, value)
+        };
+        validated.map_err(|reason| RegistryError::Refused {
+            key: descriptor.key.to_owned(),
+            reason,
+        })?;
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -2744,7 +2898,7 @@ impl SettingsRegistry {
                     reason: "this setting carries a ceiling the program invented".to_owned(),
                 });
             }
-            if let Err(reason) = d.rule.check(d.kind, &d.default) {
+            if let Err(reason) = validate_descriptor_value(d, &d.default) {
                 findings.push(AuditFinding {
                     key: d.key.to_owned(),
                     reason: format!("the built-in default breaks the rule: {reason}"),
@@ -2787,7 +2941,7 @@ impl SettingsRegistry {
                                 ),
                             });
                         }
-                        if let Err(reason) = d.rule.check(d.kind, value) {
+                        if let Err(reason) = validate_persisted_descriptor_value(d, value) {
                             findings.push(AuditFinding {
                                 key: key.clone(),
                                 reason: format!("the {label} layer breaks the rule: {reason}"),
@@ -2902,7 +3056,7 @@ impl SettingsRegistry {
                     descriptor.key,
                     SettingValue::from_json(value, descriptor.kind)?,
                 );
-                registry.check_value(descriptor, &parsed)?;
+                registry.check_persisted_value(descriptor, &parsed)?;
                 registry.write_layer(key, parsed, origin);
             }
             if values.contains_key("replay.retention_seconds")
@@ -2947,7 +3101,7 @@ impl SettingsRegistry {
                     descriptor.key,
                     SettingValue::from_json(value, descriptor.kind)?,
                 );
-                registry.check_value(descriptor, &parsed)?;
+                registry.check_persisted_value(descriptor, &parsed)?;
                 registry.proposals.insert(key.to_owned(), parsed);
             }
         }
@@ -3005,6 +3159,140 @@ pub enum CliOutcome {
     Set(SettingView),
     /// The request was refused.
     Failed(String),
+}
+
+fn custom_restore_presets_path() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("DISC_LIBRARY_DATA") {
+        if !dir.is_empty() {
+            return Some(std::path::PathBuf::from(dir).join("restore-presets.json"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let default_dir = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        })?
+        .join("DiscLibrary");
+    #[cfg(windows)]
+    let default_dir = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("DiscLibrary");
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let default_dir = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| std::path::PathBuf::from(h).join(".local/share"))?
+        .join("DiscLibrary");
+    if let Ok(text) = std::fs::read_to_string(default_dir.join("settings")) {
+        for line in text.lines().skip(16) {
+            if let Some(custom_dir) = line.strip_prefix("adv.data_dir=") {
+                let trimmed = custom_dir.trim();
+                if !trimmed.is_empty() {
+                    return Some(std::path::PathBuf::from(trimmed).join("restore-presets.json"));
+                }
+            }
+        }
+    }
+    Some(default_dir.join("restore-presets.json"))
+}
+
+/// Syntactic rule for custom restoration preset slugs:
+/// `^[a-z0-9][a-z0-9_-]{0,63}$`.
+fn is_valid_restore_preset_slug(id: &str) -> bool {
+    if id.is_empty() || id.len() > 64 {
+        return false;
+    }
+    let bytes = id.as_bytes();
+    (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn custom_restore_preset_exists(id: &str) -> bool {
+    if !is_valid_restore_preset_slug(id) {
+        return false;
+    }
+    let Some(path) = custom_restore_presets_path() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    let Some(list) = doc
+        .get("presets")
+        .and_then(Value::as_array)
+        .or_else(|| doc.as_array())
+    else {
+        return false;
+    };
+    list.iter().any(|entry| {
+        entry
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|saved_id| saved_id == id)
+    })
+}
+
+/// Validate an already-persisted setting value read from `studio.json`.
+///
+/// For `restore_presets.default_preset`, accepts built-in catalog ids and any
+/// syntactically valid custom preset slug (`^[a-z0-9][a-z0-9_-]{0,63}$`) so a
+/// removed or relocated `restore-presets.json` entry stays local to
+/// `restore_presets` instead of failing global settings loads.
+pub fn validate_persisted_descriptor_value(
+    descriptor: &SettingDescriptor,
+    value: &SettingValue,
+) -> Result<(), String> {
+    if descriptor.key == "restore_presets.default_preset" {
+        if descriptor.rule.check(descriptor.kind, value).is_ok() {
+            return Ok(());
+        }
+        if value
+            .as_text()
+            .is_some_and(is_valid_restore_preset_slug)
+        {
+            return Ok(());
+        }
+        return descriptor.rule.check(descriptor.kind, value);
+    }
+    validate_descriptor_value(descriptor, value)
+}
+
+/// Validate a parsed setting value against its descriptor rule and any
+/// key-specific bounds (such as `restore_presets.target_height` and
+/// user-authored custom presets for `restore_presets.default_preset`).
+pub fn validate_descriptor_value(
+    descriptor: &SettingDescriptor,
+    value: &SettingValue,
+) -> Result<(), String> {
+    if descriptor.key == "restore_presets.default_preset" {
+        if descriptor.rule.check(descriptor.kind, value).is_ok() {
+            return Ok(());
+        }
+        if let Some(text) = value.as_text() {
+            if custom_restore_preset_exists(text) {
+                return Ok(());
+            }
+        }
+        return descriptor.rule.check(descriptor.kind, value);
+    }
+    descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "restore_presets.target_height" {
+        let height = value.as_int().unwrap_or(-1);
+        if height != 0 && !(16..=4320).contains(&height) {
+            return Err("restore_presets target_height must be 0 or between 16 and 4320".into());
+        }
+    }
+    Ok(())
 }
 
 /// Read a value from the text of a command line.
@@ -3331,6 +3619,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "audio_loudness",
+        "EBU R128 loudness measurement and normalization across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (target_lufs, ceiling_db, dialogue, limit, format, bitrate_kbps)",
+        r#"{"target_lufs":-23,"ceiling_db":-1,"dialogue":true,"limit":true,"format":"auto"}"#,
+    ),
+    (
+        "audio_mastering",
+        "Mastering EQ, loudness normalization, arrangement folding and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (target_lufs, ceiling_db, limit, arrangement, low_frequency, cleanup, format, bitrate_kbps)",
+        r#"{"target_lufs":-16,"ceiling_db":-1,"limit":true,"arrangement":"source","low_frequency":"drop","cleanup":true,"format":"auto"}"#,
+    ),
+    (
+        "audio_route",
+        "Multi-bus routing and stem export across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (sources, buses, format, stem_format, bitrate_kbps)",
+        r#"{"buses":[],"format":"auto","stem_format":"auto"}"#,
+    ),
+    (
         "render_queue",
         "Render queue (render, submit, run, status, cancel, list, watch_start, watch_status, watch_stop; folder and telemetry)",
         r#"{}"#,
@@ -3407,8 +3710,23 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "restore_presets",
-        "Restoration preset catalog and plan (preset, width, height, target, ask)",
+        "Restoration and upscale presets (list, show, plan, apply, status; id, source, output, preset, target_height, container, width, height, target, ask)",
         r#"{}"#,
+    ),
+    (
+        "captions",
+        "Closed captions (source, output, format, frame rates, offset, overlap policy, line limits, CEA channel)",
+        r#"{}"#,
+    ),
+    (
+        "streaming_outputs",
+        "Manage live streaming destinations, fan-out, bitrate ladders, reconnect backoff, recording templates, the virtual camera and stream hotkeys",
+        "{}",
+    ),
+    (
+        "disc_mastering",
+        "Optical disc burn and mastering (list_burners, master_iso, append_session, author_dvd, author_bdmv, author_cdda, author_mp3_cd, verify, burn_disc, burn_audio_cd)",
+        r#"{"filesystem":"iso9660_udf","write_speed":0,"verify_after_burn":true,"finalize_disc":true,"mp3_bitrate_kbps":192}"#,
     ),
     (
         "live_chapter_markers",
@@ -3419,6 +3737,66 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
+    entries.push(descriptor(
+        "burn.write_speed",
+        "Optical write speed (zero for maximum)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "burn.verify_after_burn",
+        "Verify disc after writing",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "burn.filesystem",
+        "Disc filesystem",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("iso9660_udf".into()),
+        Rule::Choice(crate::disc_filesystem::DISC_FILESYSTEM_ALIASES),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "burn.finalize_disc",
+        "Finalize disc after writing",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "burn.output_dir",
+        "Default mastering output folder",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::OutputFolder,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "burn.mp3_bitrate_kbps",
+        "MP3 CD audio rate",
+        ValueType::Int,
+        Unit::KilobitsPerSecond,
+        SettingValue::Int(192),
+        Rule::Mpeg1Layer3Bitrate,
+        BOTH_MODES,
+        2,
+    ));
     for (key, label, value, rule) in [
         ("time_remap.refinements", "Motion refinements", 4, Rule::NonNegative),
         ("render.settle_ms", "Watch folder settle time in milliseconds", 2000, Rule::NonNegative),
@@ -3490,6 +3868,32 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             rule,
             BOTH_MODES,
             1,
+        ));
+    }
+    // The caption conform runs on exact rational frame rates named by label;
+    // the captions operation validates the label against the standards it
+    // knows and refuses one it cannot conform to.
+    for (key, label, value) in [
+        (
+            "captions.source_frame_rate",
+            "Caption source frame rate",
+            "29.97",
+        ),
+        (
+            "captions.target_frame_rate",
+            "Caption target frame rate",
+            "25",
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(value.to_owned()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
         ));
     }
     entries.push(descriptor(
@@ -3581,6 +3985,48 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // The restoration and upscale presets: the catalog entry the operations
+    // pick when a request names none, the picture height they drive when a
+    // request names none, and whether a registered peer may add refinement
+    // notes beside the deterministic recipe.
+    entries.push(descriptor(
+        "restore_presets.default_preset",
+        "Default restoration preset identifier",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("dvd-480-to-1080".into()),
+        Rule::Choice(&[
+            "dvd-480-to-1080",
+            "dvd-480-to-2160",
+            "hd-1080-to-2160",
+            "uhd-8k-ready",
+            "tape-interlaced",
+            "film-grain",
+            "animation",
+        ]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "restore_presets.target_height",
+        "Output picture height the restore operation drives (zero keeps the preset height)",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "restore_presets.ai_refine",
+        "Let a registered peer add refinement notes beside the deterministic recipe",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
     // The layout scaling preferences. Every one of them is a field of the
     // `layout_scaling` operation and the live GUI scaling pipeline, so the
     // CLI, the Operations panel, the live window/canvas and the RPC bridge
@@ -4167,6 +4613,24 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "animation",
             ],
         ),
+        (
+            "captions.format",
+            "Caption output format",
+            "srt",
+            &["srt", "vtt", "ass", "ttml", "scc", "mcc"],
+        ),
+        (
+            "captions.overlap_policy",
+            "Overlapping cue policy",
+            "report",
+            &["report", "trim", "merge", "drop"],
+        ),
+        (
+            "captions.cea_channel",
+            "CEA caption channel or service to decode",
+            "cc1",
+            &["cc1", "cc2", "cc3", "cc4", "708"],
+        ),
     ];
     for &(key, label, default_val, choices) in studio_choices {
         entries.push(descriptor(
@@ -4280,6 +4744,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("compute.parallel_encodes", "Parallel encode workers (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("compute.threads", "Software encoder threads (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("compute.memory_budget_mb", "Working memory budget (zero auto)", 0, Unit::Megabytes, Rule::NonNegative),
+        ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
+        ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
+        ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
     ];
     for &(key, label, value, unit, rule) in studio_ints {
         entries.push(descriptor(
@@ -4492,6 +4959,7 @@ pub fn setting_category(key: &str) -> &'static str {
     if key.starts_with("stream.")
         || key.starts_with("output.")
         || key.starts_with("srt.")
+        || key.starts_with("captions.")
         || key.starts_with("studio.")
         || key.starts_with("pro.")
         || key.starts_with("replay.")

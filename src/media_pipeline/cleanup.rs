@@ -498,9 +498,9 @@ fn weak_edge(
 // ------------------------------------------------------------------ motion
 
 /// The size of one motion search block, in samples.
-pub(crate) const MOTION_BLOCK: usize = 8;
+pub const MOTION_BLOCK: usize = 8;
 /// How far a block is searched in the reference picture, in samples.
-pub(crate) const MOTION_RANGE: i32 = 8;
+pub const MOTION_RANGE: i32 = 8;
 /// The size of one sub-block of a motion block, in samples. A sub-block that
 /// does not match is left out of the average, which is what keeps a moving
 /// edge sharp inside a block that otherwise matched.
@@ -746,7 +746,7 @@ fn hadamard(values: &mut [i32]) {
 
 /// The motion of one block of a picture, measured against a reference.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Motion {
+pub struct Motion {
     /// The horizontal shift of the match, in samples.
     pub dx: i32,
     /// The vertical shift of the match, in samples.
@@ -758,7 +758,7 @@ pub(crate) struct Motion {
 }
 
 /// The measured motion of every block of one picture.
-pub(crate) struct MotionField {
+pub struct MotionField {
     /// The size of one block, in samples.
     pub block: usize,
     /// The number of blocks across the picture.
@@ -814,7 +814,9 @@ pub(crate) fn measure_motion(
     measure_motion_with_cap(current, reference, width, height, block, range, 0, 11.0)
 }
 
-pub(crate) fn measure_motion_with_workers(
+/// Measure how every block of a picture moved from a reference picture,
+/// spreading the search over the given number of worker threads.
+pub fn measure_motion_with_workers(
     current: &[u8],
     reference: &[u8],
     width: usize,
@@ -1109,7 +1111,7 @@ fn sub_residual(
 /// that did not match is left out entirely, and inside a block that did match
 /// a sub-block that did not match is left out on its own, so a moving edge is
 /// never averaged with the place it came from and stays sharp.
-pub(crate) fn compensate_with_workers(
+pub fn compensate_with_workers(
     current: &[u8],
     reference: &[u8],
     field: &MotionField,
@@ -1844,14 +1846,14 @@ fn denoise(
     }
 
     if cleanup.denoise_temporal > 0.0 && !luma.is_empty() && state.luma.len() == luma.len() {
-        // Bounded temporal weight: gentle on standard film (<=3.0 capped around
-        // 0.44-0.54 on stationary pixels only, smoothly gated to 0 on motion),
-        // stronger for explicit heavy-grain settings (>3.0) while still capped
-        // and strictly residual-bounded to prevent ghost tails.
-        let (weight, limit_cap) = if cleanup.denoise_temporal > 3.0 {
+        // Bounded temporal weight: standard film and Grain preset (<=3.6) stay
+        // under the strict cinema protection envelope (weight <= 0.59, residual
+        // ceiling 11.0, tight Gaussian pixel gate) so dark fast motion on CPU /
+        // Fast SOTA / Blu-ray / Grain mode can never stamp mosaic blocks.
+        let (weight, limit_cap) = if cleanup.denoise_temporal >= 4.0 {
             ((cleanup.denoise_temporal / (1.5 + cleanup.denoise_temporal)).min(0.86), 18.0)
         } else {
-            ((cleanup.denoise_temporal / (2.5 + cleanup.denoise_temporal)).min(0.50), 11.0)
+            ((cleanup.denoise_temporal / (2.5 + cleanup.denoise_temporal)).min(0.55), 11.0)
         };
         let luma_field = measure_motion_with_cap(
             &luma,
@@ -2930,6 +2932,28 @@ mod tests {
         let light = spatial_blur(&edge, w, h, 0.4);
         assert_eq!(light[10 * w + 47], 20, "sharp edge left side must not blur");
         assert_eq!(light[10 * w + 48], 140, "sharp edge right side must not blur");
+
+        // Grain preset (denoise_temporal = 3.6) must also keep strict dark-scene protection.
+        let grain_cleanup = Cleanup {
+            block: 0,
+            denoise_luma: 2.2,
+            denoise_chroma: 1.9,
+            denoise_temporal: 3.6,
+            deband: 0.008,
+            sharpen: 0.0,
+        };
+        let mut grain_state = TemporalState::default();
+        let _ = clean(&grain_cleanup, &f0, &cb0, &cr0, w, h, &mut grain_state);
+        let grain_out = clean(&grain_cleanup, &f1, &cb1, &cr1, w, h, &mut grain_state);
+        for y in 4..h - 4 {
+            for x in 30..68 {
+                let v = grain_out.luma[y * w + x];
+                assert!(
+                    v <= 30,
+                    "grain preset leaked ghost wall block into dark armor at ({x},{y}): got {v}"
+                );
+            }
+        }
     }
 }
 

@@ -207,7 +207,9 @@ pub fn bench(
     )
 }
 
-fn parsed_args(a: &[String]) -> Result<(Vec<String>, Option<crate::accelerator::Options>), String> {
+fn parsed_args(
+    a: &[String],
+) -> Result<(Vec<String>, Option<crate::accelerator::Options>, bool), String> {
     let mut clean = vec![a.first().cloned().unwrap_or_default()];
     let mut options = None;
     let mut seen = [false; 4];
@@ -250,12 +252,15 @@ fn parsed_args(a: &[String]) -> Result<(Vec<String>, Option<crate::accelerator::
             i += 1;
         }
     }
-    Ok((clean, options))
+    Ok((clean, options, seen[0]))
 }
 pub fn configure_and_strip(a: &[String]) -> Result<Vec<String>, String> {
-    let (clean, options) = parsed_args(a)?;
+    let (clean, options, explicit_accelerator) = parsed_args(a)?;
     if let Some(o) = options {
         crate::accelerator::configure(&o.accelerator, o.tile, o.halo, o.budget_ms)?;
+        if explicit_accelerator {
+            crate::overrides::set_cli_override("accelerator", "--accelerator", &o.accelerator);
+        }
     }
     Ok(clean)
 }
@@ -270,9 +275,12 @@ fn set_option(o: &mut crate::accelerator::Options, field: &str, value: &str) -> 
 }
 pub fn cli(a: &[String]) -> Result<String, String> {
     crate::accelerator::configuration_check()?;
-    let (_, request) = parsed_args(a)?;
+    let (_, request, explicit_accelerator) = parsed_args(a)?;
     if let Some(o) = &request {
         crate::accelerator::configure(&o.accelerator, o.tile, o.halo, o.budget_ms)?;
+        if explicit_accelerator {
+            crate::overrides::set_cli_override("accelerator", "--accelerator", &o.accelerator);
+        }
     }
     if a.iter().any(|v| v == "--accel-probe") {
         return Ok(crate::accelerator::probe().to_string());
