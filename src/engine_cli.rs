@@ -1145,13 +1145,40 @@ fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions
     Ok(options)
 }
 
-/// Validate that every key in an explicit `network_delivery` or
-/// `memory_budget` request belongs to the chosen action.
+/// Validate that every key in an explicit `network_delivery`, `memory_budget`
+/// or `live_chapter_markers` request belongs to the chosen action.
 fn validate_strict_operation_fields(
     name: &str,
     fields: &serde_json::Map<String, Value>,
 ) -> R<()> {
     match name {
+        "live_chapter_markers" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The live chapter marker action must be text")?,
+            };
+            // The list below is the module's own per-action field set: a field
+            // the operation reads but this list refuses would be unreachable
+            // from the command line, and one listed here but not read would
+            // pass the gate and then be refused deeper in.
+            let allowed: &[&str] = match action {
+                "add_marker" => &["action", "label", "metadata", "source"],
+                "list_markers" => &["action"],
+                "rename_marker" => &["action", "id", "label"],
+                "remove_marker" => &["action", "id"],
+                "split_now" | "pause" | "resume" | "status" => &["action"],
+                "embed_chapters" => &["action", "source", "output", "markers", "journal"],
+                "recover" => &["action", "directory", "finalize"],
+                other => return Err(format!("Unknown live_chapter_markers action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown live_chapter_markers field {key:?}"));
+                }
+            }
+        }
         "network_delivery" => {
             let action = match fields.get("action") {
                 None => "deliver",
@@ -4463,6 +4490,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "memory_budget"
             | "output_projector"
             | "recording_pause"
+            | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
     ) {
@@ -4470,14 +4498,29 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     }
     let mut values: serde_json::Map<String, Value> =
         serde_json::from_str(body).map_err(|e| e.to_string())?;
-    if values.insert("action".into(), json!(action)).is_some() {
-        return Err("Supply the action only once".into());
+    match values.remove("action") {
+        // The action may stand in the body as well as in the argument; the two
+        // must name the same action, and one of them is enough.
+        Some(existing) if existing == json!(action) => {
+            values.insert("action".into(), existing);
+        }
+        Some(existing) => {
+            return Err(format!(
+                "The action is supplied twice and the two disagree: {action} and {existing}"
+            ));
+        }
+        None => {
+            values.insert("action".into(), json!(action));
+        }
     }
     Ok(Value::Object(values).to_string())
 }
 
 pub fn operation_name(flag: &str) -> Option<&'static str> {
     let key = flag.strip_prefix("--")?.replace('-', "_");
+    if key == "live_markers" {
+        return Some(crate::live_chapter_markers::OPERATION);
+    }
     crate::settings_registry::OPERATIONS
         .iter()
         .find(|op| op.0 == key)
@@ -4970,6 +5013,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "library_catalog"
             | "output_projector"
             | "recording_pause"
+            | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
     ) {
@@ -5485,6 +5529,34 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
+        // The live actions reach the recording running in this process; the
+        // offline actions work on a finished file and need no session.
+        "live_chapter_markers" => {
+            crate::live_chapter_markers::register_fragmented_iso_salvager(|path| {
+                let summary = crate::crash_safe_mp4::inspect(path)?;
+                let total_samples: usize = summary.tracks.iter().map(|t| t.samples).sum();
+                if summary.fragments == 0 || total_samples == 0 {
+                    return Ok(None);
+                }
+                let recovered = crate::crash_safe_mp4::recover(path)?;
+                let duration_ms = recovered
+                    .tracks
+                    .iter()
+                    .map(|t| t.duration_ms)
+                    .max()
+                    .unwrap_or(0);
+                Ok(Some(duration_ms))
+            });
+            let live = crate::live_chapter_markers::current();
+            if let (Some(session), Ok(reg)) = (&live, runtime_settings()) {
+                if let Ok(mut held) = session.lock() {
+                    held.set_settings(crate::live_chapter_markers::LiveSettings::from_registry(
+                        &reg,
+                    ));
+                }
+            }
+            crate::live_chapter_markers::operation(&x, live)
+        }
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

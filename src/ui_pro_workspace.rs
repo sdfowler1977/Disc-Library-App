@@ -1090,7 +1090,15 @@ impl App {
         replay_armed: bool,
         container: &str,
     ) {
-        let pause = self.capture.as_ref().and_then(|cap| cap.pause_status().ok());
+        let pause = self
+            .capture
+            .as_ref()
+            .and_then(|cap| cap.pause_status().ok())
+            .or_else(|| {
+                crate::recording_pause::active_controller()
+                    .ok()
+                    .and_then(|controller| controller.lock().ok().map(|guard| guard.status()))
+            });
         let paused = pause
             .as_ref()
             .is_some_and(|status| status.state == crate::recording_pause::PauseState::Paused);
@@ -1117,96 +1125,29 @@ impl App {
         let ix = x + 10;
         let iw = w - 20;
 
-        // Scene Transitions segmented row + duration stepper
+        // Scene Transitions segmented row + duration stepper + Container quick
+        // switcher + Broadcast Transport & Chapter Marker Controls.
+        // Choose row geometry strictly from available interior height so every
+        // hit target stays >= 24px tall and never overflows the dock bounds.
         let tr = self.capture_studio.transition();
         let dur = self
             .studio_settings
             .get_int("video.transition_duration_ms")
             .unwrap_or(300);
-        let compact = h < 220;
-        let tr_h = if compact { 24 } else { 26 };
-        c.txt(ix, body + 3, iw - 110, "Scene transition", 11, true, SOFT);
-        c.text(ix + iw - 106, body + 3, 106, 15, &format!("{dur} ms"), 11, true, CYAN, 2);
-        self.seg_row(
-            c,
-            ix,
-            body + 18,
-            iw,
-            tr_h,
-            &[
-                ("cs_transition:cut", "Cut", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Cut),
-                ("cs_transition:fade", "Fade", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Fade),
-                ("cs_transition:swipe", "Swipe", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Swipe),
-                ("cs_transition:luma_wipe", "Luma wipe", tr == crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe),
-            ],
-        );
-
-        // Container quick switcher (Hybrid MP4 default + MP4 / MKV / MOV / TS)
-        let cy = body + if compact { 46 } else { 50 };
-        self.seg_row(
-            c,
-            ix,
-            cy,
-            iw,
-            24,
-            &[
-                ("pro:container:hybrid_mp4", "Hybrid MP4", container == "hybrid_mp4"),
-                ("pro:container:mp4", "MP4", container == "mp4"),
-                ("pro:container:mkv", "MKV", container == "mkv"),
-                ("pro:container:mov", "MOV", container == "mov"),
-                ("pro:container:ts", "MPEG-TS", container == "ts"),
-            ],
-        );
-
-        // Broadcast Transport Controls (2 columns × 3 rows)
-        let ty = cy + if compact { 28 } else { 32 };
-        let bw = (iw - 8) / 2;
-        let bh = if compact { 24 } else { 28 };
-        let step = bh + if compact { 4 } else { 6 };
-        self.btn(
-            c,
-            ix,
-            ty,
-            bw,
-            bh,
-            "cs_stream",
-            if streaming { "Stop Streaming" } else { "Start Streaming" },
-            if streaming { 4 } else { 0 },
-        );
-        let pause_w = 62;
-        let record_w = (bw - pause_w - 6).max(42);
-        self.btn(
-            c,
-            ix + bw + 8,
-            ty,
-            record_w,
-            bh,
-            "capture_toggle",
-            if recording { "Stop Recording" } else { "Start Recording" },
-            if recording { 4 } else { 1 },
-        );
-        self.btn(
-            c,
-            ix + bw + 8 + record_w + 6,
-            ty,
-            pause_w,
-            bh,
-            "capture_pause_toggle",
-            if paused { "Resume" } else { "Pause" },
-            if paused { 2 } else { 0 },
-        );
-
-        self.btn(
-            c,
-            ix,
-            ty + step,
-            bw,
-            bh,
-            "pro:replay_toggle",
-            if replay_armed { "Replay Buffer: On" } else { "Replay Buffer: Off" },
-            if replay_armed { 2 } else { 0 },
-        );
-        self.btn(c, ix + bw + 8, ty + step, bw, bh, "cs_clip", "Save Replay Clip", 0);
+        let avail = (y + h - 4) - body;
+        let transitions = [
+            ("cs_transition:cut", "Cut", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Cut),
+            ("cs_transition:fade", "Fade", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Fade),
+            ("cs_transition:swipe", "Swipe", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Swipe),
+            ("cs_transition:luma_wipe", "Luma wipe", tr == crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe),
+        ];
+        let containers = [
+            ("pro:container:hybrid_mp4", "Hybrid MP4", container == "hybrid_mp4"),
+            ("pro:container:mp4", "MP4", container == "mp4"),
+            ("pro:container:mkv", "MKV", container == "mkv"),
+            ("pro:container:mov", "MOV", container == "mov"),
+            ("pro:container:ts", "MPEG-TS", container == "ts"),
+        ];
 
         let vcam_os_dev = crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback();
         let vcam_label = if !vcam {
@@ -1216,17 +1157,105 @@ impl App {
         } else {
             "VCam: Internal"
         };
-        self.btn(
-            c,
-            ix,
-            ty + step * 2,
-            bw,
-            bh,
-            "pro:vcam_toggle",
-            vcam_label,
-            if vcam { 2 } else { 0 },
-        );
-        self.btn(c, ix + bw + 8, ty + step * 2, bw, bh, "cfg:open_broadcast", "All Studio Settings", 0);
+        let markers = self.mcp.studio_chapter_marker_count();
+        let marker_label = if !recording {
+            "Add Chapter Marker".to_owned()
+        } else if paused || self.mcp.studio_recording_paused() {
+            format!("Add Chapter Marker · paused · {markers}")
+        } else {
+            format!("Add Chapter Marker · {markers}")
+        };
+        let stream_label = if streaming { "Stop Streaming" } else { "Start Streaming" };
+        let rec_label = if recording { "Stop Recording" } else { "Start Recording" };
+        let pause_label = if paused { "Resume" } else { "Pause" };
+        let replay_label = if replay_armed { "Replay Buffer: On" } else { "Replay Buffer: Off" };
+
+        if avail >= 188 {
+            // Spacious / medium dock: 2 stacked segmented rows + 4×2 button grid
+            // (with Record + Pause/Resume sharing Row 0 right slot).
+            let spacious = avail >= 214;
+            let tr_h = if spacious { 26 } else { 24 };
+            let label_y = if spacious { body + 3 } else { body + 2 };
+            let tr_y = if spacious { body + 18 } else { body + 16 };
+            c.txt(ix, label_y, iw - 110, "Scene transition", 11, true, SOFT);
+            c.text(ix + iw - 106, label_y, 106, 15, &format!("{dur} ms"), 11, true, CYAN, 2);
+            self.seg_row(c, ix, tr_y, iw, tr_h, &transitions);
+
+            let cy = if spacious { body + 50 } else { body + 44 };
+            self.seg_row(c, ix, cy, iw, 24, &containers);
+
+            let ty = if spacious { body + 80 } else { body + 72 };
+            let bw = (iw - 8) / 2;
+            let bh = if spacious { 28 } else { 26 };
+            let step = bh + if spacious { 6 } else { 3 };
+            let pause_w = 62;
+            let record_w = (bw - pause_w - 6).max(42);
+
+            self.btn(c, ix, ty, bw, bh, "cs_stream", stream_label, if streaming { 4 } else { 0 });
+            self.btn(c, ix + bw + 8, ty, record_w, bh, "capture_toggle", rec_label, if recording { 4 } else { 1 });
+            self.btn(c, ix + bw + 8 + record_w + 6, ty, pause_w, bh, "capture_pause_toggle", pause_label, if paused { 2 } else { 0 });
+
+            self.btn(c, ix, ty + step, bw, bh, "pro:replay_toggle", replay_label, if replay_armed { 2 } else { 0 });
+            self.btn(c, ix + bw + 8, ty + step, bw, bh, "cs_clip", "Save Replay Clip", 0);
+
+            self.btn(c, ix, ty + step * 2, bw, bh, "pro:vcam_toggle", vcam_label, if vcam { 2 } else { 0 });
+            self.btn(c, ix + bw + 8, ty + step * 2, bw, bh, "cfg:open_broadcast", "All Studio Settings", 0);
+
+            self.btn(c, ix, ty + step * 3, bw, bh, "pro:chapter_marker", &marker_label, if recording { 2 } else { 0 });
+            self.btn(c, ix + bw + 8, ty + step * 3, bw, bh, "pro:split_recording", "Split Recording", if recording { 2 } else { 0 });
+        } else if avail >= 147 {
+            // Compact dock (176 <= h < 217): 2 stacked segmented rows + 3×3 button grid.
+            c.txt(ix, body + 2, iw - 110, "Scene transition", 11, true, SOFT);
+            c.text(ix + iw - 106, body + 2, 106, 14, &format!("{dur} ms"), 11, true, CYAN, 2);
+            self.seg_row(c, ix, body + 16, iw, 24, &transitions);
+            self.seg_row(c, ix, body + 43, iw, 24, &containers);
+
+            let ty = body + 70;
+            let bh = 24;
+            let step = 26;
+            let g3 = 6;
+            let bw3 = (iw - g3 * 2) / 3;
+            let bw3_last = iw - bw3 * 2 - g3 * 2;
+
+            self.btn(c, ix, ty, bw3, bh, "cs_stream", stream_label, if streaming { 4 } else { 0 });
+            self.btn(c, ix + bw3 + g3, ty, bw3, bh, "capture_toggle", rec_label, if recording { 4 } else { 1 });
+            self.btn(c, ix + (bw3 + g3) * 2, ty, bw3_last, bh, "capture_pause_toggle", pause_label, if paused { 2 } else { 0 });
+
+            self.btn(c, ix, ty + step, bw3, bh, "pro:replay_toggle", replay_label, if replay_armed { 2 } else { 0 });
+            self.btn(c, ix + bw3 + g3, ty + step, bw3, bh, "cs_clip", "Save Replay Clip", 0);
+            self.btn(c, ix + (bw3 + g3) * 2, ty + step, bw3_last, bh, "pro:vcam_toggle", vcam_label, if vcam { 2 } else { 0 });
+
+            self.btn(c, ix, ty + step * 2, bw3, bh, "cfg:open_broadcast", "Studio Settings", 0);
+            self.btn(c, ix + bw3 + g3, ty + step * 2, bw3, bh, "pro:chapter_marker", &marker_label, if recording { 2 } else { 0 });
+            self.btn(c, ix + (bw3 + g3) * 2, ty + step * 2, bw3_last, bh, "pro:split_recording", "Split Recording", if recording { 2 } else { 0 });
+        } else {
+            // Short half-height dock (h < 176): side-by-side transition + container rows
+            // and 2 button rows (5 + 4) so all 9 controls stay >= 24px and inside bounds.
+            let g = 6;
+            let tr_w = (iw * 44) / 100;
+            let ct_w = iw - tr_w - g;
+            self.seg_row(c, ix, body + 4, tr_w, 24, &transitions);
+            self.seg_row(c, ix + tr_w + g, body + 4, ct_w, 24, &containers);
+
+            let ty = body + 32;
+            let bh = 24;
+            let step = 27;
+            let bw5 = (iw - g * 4) / 5;
+            let bw5_last = iw - bw5 * 4 - g * 4;
+            let bw4 = (iw - g * 3) / 4;
+            let bw4_last = iw - bw4 * 3 - g * 3;
+
+            self.btn(c, ix, ty, bw5, bh, "cs_stream", stream_label, if streaming { 4 } else { 0 });
+            self.btn(c, ix + bw5 + g, ty, bw5, bh, "capture_toggle", rec_label, if recording { 4 } else { 1 });
+            self.btn(c, ix + (bw5 + g) * 2, ty, bw5, bh, "capture_pause_toggle", pause_label, if paused { 2 } else { 0 });
+            self.btn(c, ix + (bw5 + g) * 3, ty, bw5, bh, "pro:replay_toggle", replay_label, if replay_armed { 2 } else { 0 });
+            self.btn(c, ix + (bw5 + g) * 4, ty, bw5_last, bh, "cs_clip", "Save Clip", 0);
+
+            self.btn(c, ix, ty + step, bw4, bh, "pro:vcam_toggle", vcam_label, if vcam { 2 } else { 0 });
+            self.btn(c, ix + bw4 + g, ty + step, bw4, bh, "cfg:open_broadcast", "Settings", 0);
+            self.btn(c, ix + (bw4 + g) * 2, ty + step, bw4, bh, "pro:chapter_marker", &marker_label, if recording { 2 } else { 0 });
+            self.btn(c, ix + (bw4 + g) * 3, ty + step, bw4_last, bh, "pro:split_recording", "Split Rec", if recording { 2 } else { 0 });
+        }
     }
 
     fn draw_pro_nle_color_dock(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32) {
@@ -1455,6 +1484,26 @@ impl App {
     }
 
     fn handle_pro_studio_action(&mut self, key: &str) -> Option<R<()>> {
+        if key == "pro:chapter_marker" {
+            return Some(self.mcp.studio_add_chapter_marker(None).map(|value| {
+                let marker = value.get("marker").unwrap_or(&value);
+                let at = marker["at_ms"].as_u64().unwrap_or(0);
+                self.status = format!(
+                    "Chapter marker #{} dropped at {}.",
+                    marker["id"].as_u64().unwrap_or(0),
+                    format_duration_ms(at)
+                );
+            }));
+        }
+        if key == "pro:split_recording" {
+            return Some(self.mcp.studio_split_recording().map(|value| {
+                let at = value["at_ms"].as_u64().unwrap_or(0);
+                self.status = format!(
+                    "Recording split at {}.",
+                    format_duration_ms(at)
+                );
+            }));
+        }
         if let Some(layout) = key.strip_prefix("pro:layout:") {
             let val = crate::settings_registry::SettingValue::Text(layout.to_owned());
             if let Err(e) = self.studio_settings.set_user("pro.layout", val) {

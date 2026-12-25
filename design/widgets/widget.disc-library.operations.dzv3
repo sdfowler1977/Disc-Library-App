@@ -4,14 +4,14 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:925bdf6fa338ef020d118619d6e156bd13e7d78107aa59c54be901c182d66ad5",
+  "content_digest": "sha256:76ac18700fe7d5705777f53dabf4e6bd9848762d5a54dba14989daa7764d4de8",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
     "capture_playbooks": {"label":"Capture playbook","fields":["source:path","output:path","text_file:path"]},
     "multicam_sync": {"label":"Multicam sync","fields":["source:path","second:path","output:path","sync_method:choice:timecode|audio","audio_mode:choice:master|follow","angles:list:source.path|timecode_seconds.float|offset_seconds.float","cuts:list:at_seconds.float|angle.uint","max_lag:uint","window:uint","min_overlap:uint"]},
     "studio_audio_mixer": {"label":"Audio mixer","fields":["source:path","output:path","gain_db:float","pan:float","mute:bool","solo:bool","eq_bands:list:kind.text|frequency_hz.float|gain_db.float|q.float","tracks:list:source.path|gain_db.float|pan.float|mute.bool|solo.bool|offset_seconds.float"]},
-    "hotkey_macros": {"label":"Hotkey macros","fields":["source:path","output:path","stroke:text","bindings_file:path","shortcut:choice:record|replay|scene|mute|stream|macro","scene:text","endpoint:text","profile:path","connection_file:path","name:text","duration_seconds:uint","macros:list:name.text|delay_ms.uint|operation_kind.text|scene.text|macro_name.text"]},
+    "hotkey_macros": {"label":"Hotkey macros","fields":["source:path","output:path","stroke:text","bindings_file:path","shortcut:choice:record|replay|scene|mute|stream|macro|chapter_marker|split","scene:text","endpoint:text","profile:path","connection_file:path","name:text","duration_seconds:uint","macros:list:name.text|delay_ms.uint|operation_kind.text|scene.text|macro_name.text"]},
     "proxy_smartrender": {"label":"Proxy interval","fields":["source:path","output:path","mode:choice:proxy|render|toggle","proxy_path:path","initial_proxy:bool","switches:list:frame.uint|proxy.bool","width:uint","height:uint","spans:list:start.uint|end.uint","frame:uint","source_rate:uint","proxy_rate:uint","source_den:uint","proxy_den:uint"]},
     "time_remap": {"label":"Time remap","fields":["source:path","output:path","speed:float","speed_points:list:at_seconds.float|speed.float","refinements:uint","search_radius:uint","window_radius:uint","interpolation:choice:motion|blend"]},
     "keyframe_motion": {"label":"Keyframe motion","fields":["source:path","output:path","degrees:float","end_degrees:float","keyframes:list:frame.uint|degrees.float|position_x.float|position_y.float|scale_x.float|scale_y.float|opacity.float|crop_x.float|crop_y.float|crop_width.float|crop_height.float|easing.text","easing:choice:linear|ease_in|ease_out|ease_in_out"]},
@@ -78,6 +78,11 @@
     "legacy_intake": {"label":"Legacy intake","fields":["source:path","sources:text"]},
     "restore_presets": {"label":"Restoration presets","fields":["preset:choice:dvd-480-to-1080|dvd-480-to-2160|hd-1080-to-2160|uhd-8k-ready|tape-interlaced|film-grain|animation","width:uint","height:uint","target:uint","ask:bool"]},
     "recording_pause": {"label":"Recording pause","actions":["pause","resume","toggle","status"],"fields":["connection:path"]},
+    "live_chapter_markers": {
+      "label": "Chapter markers",
+      "actions": ["status", "add_marker", "list_markers", "rename_marker", "remove_marker", "split_now", "pause", "resume", "embed_chapters", "recover"],
+      "fields": ["label:text", "id:uint", "source:path", "output:path", "journal:path", "directory:path", "finalize:bool", "markers:list:at_ms.uint|label.text"]
+    },
     "whep_studio": {
       "label": "WHEP studio viewer",
       "actions": ["start", "stop", "status", "sessions", "connect", "disconnect"],
