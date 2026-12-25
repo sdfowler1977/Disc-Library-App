@@ -117,6 +117,9 @@ struct App {
     accel_probe_started: HashSet<String>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
+    /// The serve surface controls: the endpoint switches, the binding, the
+    /// port and the discovery, painted by the Connections Advanced panel.
+    serve_controls: crate::serve_controls::ServeControls,
     operation: OperationPanel,
     /// The tape restoration panel carries: the legacy intake source, the
     /// restoration preset plan and the VHS restoration settings.
@@ -239,6 +242,7 @@ impl App {
             .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
+        let serve_controls = crate::serve_controls::ServeControls::load(&cfg);
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -309,6 +313,7 @@ impl App {
             adv_open: false,
             accel_probe_started: HashSet::new(),
             serve: None,
+            serve_controls,
             operation: OperationPanel::default(),
             restore: RestorePanel::default(),
             capture_studio,

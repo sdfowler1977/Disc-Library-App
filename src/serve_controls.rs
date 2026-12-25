@@ -107,6 +107,29 @@ pub fn geometry() -> &'static Geometry {
     })
 }
 
+/// The height the serve panel paints at, so a page can reserve its space.
+///
+/// Every number is read from the declaration; none of them is restated here,
+/// so the height follows the declaration exactly as [`ServeControls::draw`]
+/// paints it.
+pub fn panel_height() -> i32 {
+    let geometry = geometry();
+    let declaration = design_widgets::serve();
+    let mut height = geometry.heading_height;
+    for _ in declaration.slot_children("content") {
+        height += geometry.row_height + geometry.row_gap;
+    }
+    for node in declaration.slot_children("actions") {
+        // The stepper row paints the port buttons; only the scan button
+        // adds a row of its own.
+        if node.text("command").unwrap_or_default() == "scan" {
+            height += node.minimum_height.unwrap_or(0) as i32 + geometry.row_gap;
+        }
+    }
+    height += Endpoint::ALL.len() as i32 * geometry.status_line;
+    height
+}
+
 /// The port range the serve declaration gives the port control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortRange {
