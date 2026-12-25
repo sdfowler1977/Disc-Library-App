@@ -10,35 +10,9 @@
 //! it to H.264 and writes the result into an MP4 with playback-only metadata.
 //! AC-3 audio is carried through unchanged, so the soundtrack is bit exact.
 
-pub mod aac;
-pub mod aac_lc;
-pub mod ac3;
-pub mod analysis;
-pub mod audio_sync;
-pub mod cleanup;
-pub mod color;
-pub mod compute;
-pub mod containers;
-pub mod deinterlace;
-pub mod h264;
-mod h264_cabac;
-mod h264_deblock;
-pub mod legacy;
-pub mod metadata;
-pub mod mkv;
-pub mod mp2;
-pub mod mp4;
-pub mod mpeg2;
-pub mod mux;
-pub mod opus_celt;
-pub mod picture_clock;
-pub mod profile;
-pub mod ps;
-pub mod quality;
-pub mod scale;
-pub mod source;
-pub mod transport;
-pub mod types;
+// The codec, container and scaler modules live in the library crate so the
+// library and the three binaries in this package share one implementation.
+pub use disc_library::media_pipeline::*;
 
 #[cfg(test)]
 mod tests;

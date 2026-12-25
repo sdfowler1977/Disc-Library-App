@@ -174,6 +174,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "streaming_outputs"
                 | "live_chapter_markers"
                 | "scene_collections"
+                | "disc_mastering"
                 | "whep_studio"
                 | "audio_loudness"
                 | "audio_mastering"
@@ -424,6 +425,12 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
     }
 }
 fn matches_schema_prop(d: &V, v: &V) -> bool {
+    if let Some(alts) = d.get("oneOf").and_then(V::as_array) {
+        return alts.iter().filter(|alt| matches_schema_prop(alt, v)).count() == 1;
+    }
+    if let Some(alts) = d.get("anyOf").and_then(V::as_array) {
+        return alts.iter().any(|alt| matches_schema_prop(alt, v));
+    }
     matches_schema_type(d, v)
         && d["enum"]
             .as_array()
@@ -565,6 +572,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "disc_mastering"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
@@ -752,6 +760,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "audio_loudness"
                             | "audio_mastering"
                             | "audio_route"
+                            | "disc_mastering"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,

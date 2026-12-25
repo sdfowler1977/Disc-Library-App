@@ -4649,6 +4649,7 @@ pub fn help() -> String {
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
+         --studio CONNECTION_FILE disc_mastering JSON  Optical disc mastering and burn operation\n\
          --playbook-list | --playbook-run NAME [--var KEY=VALUE]    List or execute capture playbooks\n\
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
@@ -4684,10 +4685,20 @@ pub fn help() -> String {
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
 --captions decode_cea   '{"source":"movie.mp4","output":"captions.srt","format":"srt","cea_channel":"cc1"}'
+--disc-mastering list_burners
+--disc-mastering master_iso '{"sources":["movie.mp4"],"output":"archive.iso","volume_label":"ARCHIVE","filesystem":"iso9660_udf"}'
+--disc-mastering append_session '{"image":"archive.iso","sources":["notes.txt"]}'
+--disc-mastering author_dvd '{"source":"clip.m2v","output":"dvd_out","volume_label":"MOVIE"}'
+--disc-mastering author_bdmv '{"source":"clip.m2v","output":"bdmv_out","volume_label":"MOVIE_HD"}'
+--disc-mastering author_cdda '{"tracks":[{"source":"track1.wav","title":"Opening"}],"output":"album.cue"}'
+--disc-mastering author_mp3_cd '{"tracks":[{"source":"track1.flac","title":"Opening"}],"output":"mp3_cd.iso"}'
+--disc-mastering verify '{"path":"archive.iso"}'
+--disc-mastering burn_disc '{"image":"archive.iso","device":"/dev/sr0"}'
+--disc-mastering burn_audio_cd '{"image":"album.cue","device":"/dev/sr0"}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -4721,6 +4732,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "streaming_outputs"
             | "live_chapter_markers"
             | "scene_collections"
+            | "disc_mastering"
             | "whep_studio"
     ) {
         return Err("Expected a JSON object".into());
@@ -5122,6 +5134,9 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
+    if name == "disc_mastering" {
+        crate::disc_mastering::validate_disc_mastering_defaults(&values)?;
+    }
     Ok(values)
 }
 
@@ -5260,6 +5275,14 @@ pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true)
 }
 
+pub fn gui_disc_mastering(
+    input: &str,
+    on_progress: &mut dyn FnMut(crate::disc_mastering::MasteringProgress),
+) -> R<Value> {
+    let x = operation_input("disc_mastering", input, true)?;
+    crate::disc_mastering::operation_with_progress(&x, on_progress)
+}
+
 pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     use crate::*;
     use settings_registry::{Origin, OPERATIONS};
@@ -5322,7 +5345,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && name != "dvd_nav" {
+    if gui && !matches!(name, "dvd_nav" | "disc_mastering") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -5400,6 +5423,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
+        "disc_mastering" => Some("burn."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -5832,6 +5856,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
         "render_queue" => render::operation(&x),
+        "disc_mastering" => disc_mastering::operation(&x),
         "transport_srt" => stream::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
             picture::operation(name, &x)

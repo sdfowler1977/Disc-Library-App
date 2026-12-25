@@ -5513,6 +5513,10 @@ impl Desktop {
                     }),
                 );
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "disc_mastering" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] =
+                    crate::disc_mastering::mcp_input_properties();
             } else if name == crate::live_chapter_markers::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -5787,6 +5791,7 @@ impl App for Desktop {
                     | "streaming_outputs"
                     | "live_chapter_markers"
                     | "scene_collections"
+                    | "disc_mastering"
                     | "whep_studio"
                     | "audio_loudness"
                     | "audio_mastering"
