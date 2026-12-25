@@ -34,6 +34,7 @@ Disc Library runs **one causal 0-lookahead pure-Rust VSR runtime** shared identi
 
 ```text
 --hw-verify [--quick]
+--hw-soak verify|movie|capture [--soak-iterations N] [--soak-source PATH] [--soak-destination PATH] [--soak-seconds N] [--soak-fps N] [--soak-height N] [--soak-report PATH]
 --vsr-status
 --accel-probe [--accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID]
 --accel-bench INPUT.ppm --out DIRECTORY [--scale N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]
@@ -53,4 +54,4 @@ Disc Library runs **one causal 0-lookahead pure-Rust VSR runtime** shared identi
 
 ## Local JSON-RPC / MCP
 
-With MCP enabled (`--serve 18767`, bearer-authenticated `/mcp`), clients can call `accelerator.probe`, `accelerator.select`, `accelerator.bench`, and `denoise_grain.process`.
+With MCP enabled (`--serve 18767`, bearer-authenticated `/mcp`), clients can call `accelerator.probe`, `accelerator.select`, `accelerator.bench`, `soak.run`, and `denoise_grain.process`. The soak benchmark is described in [soak-bench.md](soak-bench.md).

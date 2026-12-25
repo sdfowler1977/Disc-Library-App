@@ -5000,6 +5000,7 @@ impl Desktop {
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
  tool("accelerator.select","Select an accelerator and processing budget.","accelerator tile?:n halo?:n budget_ms?:f"),
  tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n backend?:s accelerator?:s tile?:n halo?:n budget_ms?:f"),
+ tool("soak.run","Run a soak benchmark on this host: repeat the hardware verification, the full-movie processing or the live capture and publish path, and report the timings, the accelerator or CPU path and the host memory.","scenario:verify|movie|capture iterations?:n quick?:b source? destination? seconds?:n fps?:n height?:n report?"),
  tool("denoise_grain.process","Process an RGBA frame with grain control.","width:n height:n rgba:hex mode:off|remove|preserve|synthesize")
  ];
         for entry in &mut tools {
@@ -5654,6 +5655,10 @@ impl App for Desktop {
             "accelerator.probe" | "accelerator.select" | "accelerator.bench" => {
                 crate::engine_cli::sync_memory_budget_settings()?;
                 crate::frame_bench::rpc(k, x)
+            }
+            "soak.run" => {
+                crate::engine_cli::sync_memory_budget_settings()?;
+                crate::soak_bench::rpc(x)
             }
             "settings.describe" | "settings.get" => crate::engine_cli::settings_rpc(k, x),
             "settings.set" => {

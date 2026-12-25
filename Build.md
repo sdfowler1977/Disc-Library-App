@@ -55,6 +55,7 @@ cargo test --bin disc-library "vsr_engine"
 --scan DISC_ROOT                              Inspect DVD / Blu-ray structure
 --probe VIDEO                                 Pure-Rust container/stream probe
 --hw-verify [--quick]                         Cross-platform live hardware matrix & VSR/H.264/AAC smoke verification
+--hw-soak verify|movie|capture [flags]         Repeat a hardware, full-movie or live-capture soak and report the telemetry
 --vsr-status                                  Inspect active HardwareProfile & VSR architecture routing
 --accel-probe                                 Probe DXCore/DirectML/WinML QNN/CUDA accelerators
 --vcam-status                                 Inspect Windows Virtual Camera COM & MFCreateVirtualCamera readiness
