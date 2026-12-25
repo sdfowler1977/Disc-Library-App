@@ -4421,6 +4421,148 @@ impl ActionExecutor for Studio {
     }
 }
 
+impl crate::streaming_backend::LiveStudioBridge for Studio {
+    fn latest_program_frame(&self) -> Option<crate::screen_capture::frame::Frame> {
+        let ctrl = {
+            let st = self.lock();
+            st.control.clone()
+        };
+        let frame = ctrl
+            .lock()
+            .ok()
+            .and_then(|guard| guard.latest_program_frame.clone());
+        frame
+    }
+
+    fn live_audio_feed(&self) -> Option<crate::streaming_backend::LiveStudioAudioFeed> {
+        let st = self.lock();
+        Some(crate::streaming_backend::LiveStudioAudioFeed {
+            control: st.control.clone(),
+            replay: st.replay.clone(),
+        })
+    }
+
+    fn record_vcam_publish(&self, status: String) {
+        let ctrl = {
+            let st = self.lock();
+            st.control.clone()
+        };
+        if let Ok(mut guard) = ctrl.lock() {
+            guard.virtual_camera_frames = guard.virtual_camera_frames.saturating_add(1);
+            guard.virtual_camera_status = status;
+        };
+    }
+
+    fn dispatch_hotkey_live(
+        &self,
+        action: crate::streaming_outputs::HotkeyAction,
+        phase: crate::streaming_outputs::DispatchPhase,
+    ) -> R<Option<(String, V)>> {
+        use crate::streaming_outputs::{DispatchPhase, HotkeyAction};
+        match action {
+            HotkeyAction::ToggleRecord => {
+                let active = self.lock().capture.is_some();
+                if active {
+                    let res = self.capture_stop()?;
+                    Ok(Some(("Live studio recording stopped".into(), res)))
+                } else {
+                    let res = self.capture_start(None, None)?;
+                    Ok(Some(("Live studio recording started".into(), res)))
+                }
+            }
+            HotkeyAction::ToggleStream => {
+                let (streaming, has_endpoint) = {
+                    let st = self.lock();
+                    let ep = st
+                        .limits
+                        .get_text("stream.endpoint")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            st.limits
+                                .get_text("stream.server_url")
+                                .ok()
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                    (st.stream.is_some(), ep.is_some())
+                };
+                if streaming {
+                    let res = self.stream_stop()?;
+                    Ok(Some(("Live studio stream stopped".into(), res)))
+                } else if has_endpoint {
+                    let res = self.stream_start(None)?;
+                    Ok(Some(("Live studio stream started".into(), res)))
+                } else {
+                    Ok(None)
+                }
+            }
+            HotkeyAction::ToggleScene => {
+                let next_scene = {
+                    let st = self.lock();
+                    if st.scenes.scenes.is_empty() {
+                        None
+                    } else {
+                        let next_idx = (st.scenes.active + 1) % st.scenes.scenes.len();
+                        Some(st.scenes.scenes[next_idx].name.clone())
+                    }
+                };
+                match next_scene {
+                    Some(name) => {
+                        let res = self.scene_switch(&name)?;
+                        Ok(Some((format!("Live studio switched scene to {name}"), res)))
+                    }
+                    None => Ok(None),
+                }
+            }
+            HotkeyAction::ToggleSource => {
+                let muted = self.lock().audio.get(&1).is_some_and(|t| t.muted);
+                let res = self.audio_mute(1, Some(!muted))?;
+                Ok(Some((
+                    if !muted {
+                        "Live studio audio track 1 muted".into()
+                    } else {
+                        "Live studio audio track 1 unmuted".into()
+                    },
+                    res,
+                )))
+            }
+            HotkeyAction::ToggleReplay => {
+                let has_packets = self.live_runtime_state().retained_packets > 0;
+                if has_packets {
+                    let res = self.replay_save(30, None, None, None, None, None)?;
+                    Ok(Some(("Live studio replay clip saved".into(), res)))
+                } else {
+                    Ok(None)
+                }
+            }
+            HotkeyAction::PushToTalk => {
+                let muted = phase != DispatchPhase::Pressed;
+                let res = self.audio_mute(1, Some(muted))?;
+                Ok(Some((
+                    if muted {
+                        "Live studio push-to-talk released".into()
+                    } else {
+                        "Live studio push-to-talk engaged".into()
+                    },
+                    res,
+                )))
+            }
+            HotkeyAction::PushToMute => {
+                let muted = phase == DispatchPhase::Pressed;
+                let res = self.audio_mute(1, Some(muted))?;
+                Ok(Some((
+                    if muted {
+                        "Live studio push-to-mute engaged".into()
+                    } else {
+                        "Live studio push-to-mute released".into()
+                    },
+                    res,
+                )))
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     pub key: String,
@@ -5240,6 +5382,137 @@ impl Desktop {
                 // declare.
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            } else if name == "streaming_outputs" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({"type": "string", "enum": crate::streaming_outputs::ACTIONS}),
+                );
+                for (field_name, schema) in [
+                    ("id", json!({"type": "string", "minLength": 1})),
+                    ("name", json!({"type": "string", "minLength": 1})),
+                    ("url", json!({"type": "string", "minLength": 1})),
+                    ("enabled", json!({"type": "boolean"})),
+                    (
+                        "bitrate_kbps",
+                        json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_BITRATE_KBPS}),
+                    ),
+                    (
+                        "width",
+                        json!({"type": "integer", "minimum": 2, "maximum": crate::streaming_outputs::MAX_DIMENSION}),
+                    ),
+                    (
+                        "height",
+                        json!({"type": "integer", "minimum": 2, "maximum": crate::streaming_outputs::MAX_DIMENSION}),
+                    ),
+                    (
+                        "frame_rate",
+                        json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_FRAME_RATE}),
+                    ),
+                    (
+                        "codec",
+                        json!({"type": "string", "enum": ["h264", "hevc", "av1"]}),
+                    ),
+                    (
+                        "keyframe_interval_seconds",
+                        json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_KEYFRAME_INTERVAL_SECONDS}),
+                    ),
+                    (
+                        "audio_tracks",
+                        json!({"type": "integer", "minimum": 0, "maximum": crate::streaming_outputs::MAX_AUDIO_TRACKS}),
+                    ),
+                    (
+                        "frames",
+                        json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_FANOUT_FRAMES}),
+                    ),
+                    ("rung", json!({"type": "integer", "minimum": 0})),
+                    ("rtt_ms", json!({"type": "integer", "minimum": 0})),
+                    (
+                        "packet_loss_percent",
+                        json!({"type": "number", "minimum": 0.0, "maximum": 100.0}),
+                    ),
+                    (
+                        "send_buffer_percent",
+                        json!({"type": "number", "minimum": 0.0, "maximum": 100.0}),
+                    ),
+                    ("now_ms", json!({"type": "integer", "minimum": 0})),
+                    ("pattern", json!({"type": "string", "minLength": 1})),
+                    ("remove", json!({"type": "boolean"})),
+                    ("render", json!({"type": "boolean"})),
+                    (
+                        "ext",
+                        json!({"type": "string", "enum": crate::streaming_outputs::RECORDING_EXTENSIONS}),
+                    ),
+                    (
+                        "buffer_frames",
+                        json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_BUFFER_FRAMES}),
+                    ),
+                    ("publish", json!({"type": "boolean"})),
+                    ("chord", json!({"type": "string", "minLength": 1})),
+                    (
+                        "binding",
+                        json!({"type": "string", "enum": ["toggle-scene", "toggle-source", "toggle-replay", "toggle-stream", "toggle-record", "push-to-talk", "push-to-mute"]}),
+                    ),
+                    ("trigger", json!({"type": "boolean"})),
+                    ("focused", json!({"type": "boolean"})),
+                    ("pressed", json!({"type": "boolean"})),
+                ] {
+                    props.insert(field_name.into(), schema);
+                }
+                for empty_ok in ["date", "time", "scene_name", "profile", "title"] {
+                    props.insert(empty_ok.into(), json!({"type": "string", "minLength": 0}));
+                }
+                props.insert(
+                    "stream_key".into(),
+                    json!({"type": "string", "writeOnly": true, "minLength": 0}),
+                );
+                props.insert(
+                    "protocol".into(),
+                    json!({"type": "string", "enum": ["rtmp", "rtmps", "srt", "whip"]}),
+                );
+                props.insert(
+                    "direction".into(),
+                    json!({"type": "string", "enum": ["up", "down"]}),
+                );
+                props.insert(
+                    "outcome".into(),
+                    json!({"type": "string", "enum": ["success", "failure"]}),
+                );
+                props.insert(
+                    "preferred_format".into(),
+                    json!({"type": "string", "enum": ["rgba", "nv12", "i420"]}),
+                );
+                props.insert(
+                    "focus".into(),
+                    json!({"type": "string", "enum": ["always", "focused", "unfocused"]}),
+                );
+                props.insert(
+                    "targets".into(),
+                    json!({
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": ["string", "object"],
+                            "additionalProperties": false,
+                            "properties": {"id": {"type": "string", "minLength": 1}}
+                        }
+                    }),
+                );
+                props.insert(
+                    "supported_formats".into(),
+                    json!({
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": ["string", "object"],
+                            "additionalProperties": false,
+                            "properties": {"format": {"type": "string", "enum": ["rgba", "nv12", "i420"]}}
+                        }
+                    }),
+                );
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == crate::live_chapter_markers::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -5511,6 +5784,7 @@ impl App for Desktop {
                     | "restore_presets"
                     | "recording_pause"
                     | "captions"
+                    | "streaming_outputs"
                     | "live_chapter_markers"
                     | "scene_collections"
                     | "whep_studio"
@@ -5586,6 +5860,16 @@ impl App for Desktop {
                 let refreshed_cfg = Config::load();
                 *self.cfg.lock().unwrap() = Some(refreshed_cfg.clone());
                 *self.changed.lock().unwrap() = Some(refreshed_cfg);
+                return Ok(result);
+            }
+            if k == "streaming_outputs" {
+                self.studio.refresh_settings()?;
+                let parsed = crate::engine_cli::operation_input(k, &input, false)?;
+                let result = crate::engine_cli::streaming_outputs_operation_with_studio(
+                    &parsed,
+                    Some(&self.studio),
+                )?;
+                self.studio.refresh_settings()?;
                 return Ok(result);
             }
             if k == "scene_collections" {
@@ -5778,6 +6062,13 @@ impl App for Desktop {
                         format!("studio.json: {key}: {clean}")
                     })?;
                 }
+                let rendered_value = if desc.key == "streaming_outputs" {
+                    val.as_text()
+                        .map(|text| V::String(crate::streaming_outputs::sanitize_state_text(text)))
+                        .unwrap_or_else(|| val.to_json())
+                } else {
+                    val.to_json()
+                };
                 Ok(json!({
                     "key": desc.key,
                     "label": desc.label,
@@ -5785,7 +6076,7 @@ impl App for Desktop {
                     "mode": reg.mode().key(),
                     "origin": format!("{origin:?}"),
                     "default": desc.default.to_json(),
-                    "value": val.to_json(),
+                    "value": rendered_value,
                 }))
             }
             "settings_set" => {
@@ -5927,6 +6218,11 @@ impl App for Desktop {
                     .then(|| applied.as_text())
                     .flatten();
                 crate::engine_cli::save_runtime_settings_and_encode_device(&reg, encode_device)?;
+                if key == "streaming_outputs" {
+                    if let Some(raw) = applied.as_text() {
+                        crate::engine_cli::prune_streaming_outputs_secrets_for_text(raw)?;
+                    }
+                }
                 if let Some(device) = encode_device {
                     let mut guard = self.cfg.lock().unwrap();
                     if let Some(cfg) = guard.as_mut() {
@@ -5953,9 +6249,17 @@ impl App for Desktop {
                 }
                 let refreshed = crate::engine_cli::runtime_settings()?;
                 let (applied, origin) = refreshed.get_with_origin(key).map_err(|e| e.to_string())?;
+                let rendered_value = if key == "streaming_outputs" {
+                    applied
+                        .as_text()
+                        .map(|text| V::String(crate::streaming_outputs::sanitize_state_text(text)))
+                        .unwrap_or_else(|| applied.to_json())
+                } else {
+                    applied.to_json()
+                };
                 Ok(json!({
                     "key": key,
-                    "value": applied.to_json(),
+                    "value": rendered_value,
                     "origin": format!("{origin:?}"),
                     "mode": refreshed.mode().key(),
                 }))

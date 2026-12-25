@@ -152,6 +152,11 @@ impl App {
             &self.studio_settings,
             encode_device.as_deref(),
         )?;
+        if key == "streaming_outputs" {
+            if let Ok(raw) = self.studio_settings.get_text("streaming_outputs") {
+                let _ = crate::engine_cli::prune_streaming_outputs_secrets_for_text(&raw);
+            }
+        }
         if let Some(device) = encode_device {
             self.edit.device = device.clone();
             self.cfg.device = device;

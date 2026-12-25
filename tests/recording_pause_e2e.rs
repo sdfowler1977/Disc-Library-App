@@ -1433,7 +1433,7 @@ fn operations_ui_formatter_and_widget_control() {
     let controls = widget["controls"].as_object().unwrap();
     assert!(
         controls.len() >= 48,
-        "44 existing controls plus recording_pause, captions, scene_collections, live_chapter_markers, and whep_studio, got {}",
+        "44 existing controls plus recording_pause, captions, scene_collections, streaming_outputs, live_chapter_markers, and whep_studio, got {}",
         controls.len()
     );
     assert!(controls.contains_key("library_catalog"));
@@ -1444,6 +1444,7 @@ fn operations_ui_formatter_and_widget_control() {
         "legacy_intake",
         "restore_presets",
         "captions",
+        "streaming_outputs",
         "scene_collections",
         "live_chapter_markers",
         "whep_studio",

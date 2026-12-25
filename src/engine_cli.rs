@@ -1402,6 +1402,13 @@ fn validate_strict_operation_fields(
             };
             reject_unknown_fields(&Value::Object(fields.clone()), "captions", allowed)?;
         }
+        "streaming_outputs" => {
+            let action = fields
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or("The streaming_outputs action must be text")?;
+            crate::streaming_outputs::validate_request(action, fields)?;
+        }
         "whep_studio" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "status".to_string(),
@@ -4711,6 +4718,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "memory_budget"
             | "recording_pause"
             | "captions"
+            | "streaming_outputs"
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
@@ -4986,6 +4994,10 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
     reject_duplicate_json_keys(text)?;
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+    if name == "streaming_outputs" {
+        let _ = crate::streaming_outputs::OperationState::from_text(text)?;
+        return Ok(values);
+    }
     for field in [
         "source",
         "source_path",
@@ -5274,6 +5286,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "library_catalog"
             | "recording_pause"
             | "captions"
+            | "streaming_outputs"
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
@@ -5330,8 +5343,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     }
     // Actions and paths are request-specific. Persisted preferences must
     // never redirect a GUI run to another file or turn a query into a write.
+    // The streaming_outputs setting stores the operation's own state document
+    // rather than request fields, so the state is loaded where the action runs.
     let (defaults, origin) = settings.get_with_origin(name).map_err(|e| e.to_string())?;
-    if origin != Origin::BuiltInDefault {
+    if origin != Origin::BuiltInDefault && name != "streaming_outputs" {
         let saved = defaults.to_json();
         let saved_map =
             operation_defaults(name, saved.as_str().ok_or("Invalid operation defaults")?)
@@ -5859,6 +5874,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "codec_widgets" => {
             crate::dazzle_codec_widgets::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
+        "streaming_outputs" => streaming_outputs_operation(&x),
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
         "vhs_calibration" => crate::vhs_calibration::operation(&x),
@@ -5934,6 +5950,273 @@ pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
             .get_bool("library.digest_content")
             .unwrap_or(true),
     }
+}
+/// Run one streaming_outputs action over the persisted state under `studio.lock`
+/// (with lock-free network fan-out + atomic locked merge) and store secrets in
+/// an owner-only local secret store (`secrets/streaming_outputs.keys`) so
+/// plaintext stream keys never enter `studio.json`.
+fn streaming_outputs_operation(input: &Value) -> R<Value> {
+    streaming_outputs_operation_with_studio(input, None)
+}
+
+pub(crate) fn streaming_outputs_operation_with_studio(
+    input: &Value,
+    live_studio: Option<&dyn crate::streaming_backend::LiveStudioBridge>,
+) -> R<Value> {
+    let action = input
+        .as_object()
+        .and_then(|obj| obj.get("action"))
+        .and_then(Value::as_str);
+
+    if action == Some("fanout") {
+        // 1. Snapshot selected targets + hydrated secrets under studio.lock.
+        let plan = {
+            let _lock = lock_studio_settings()?;
+            let mut state = load_streaming_outputs_state_unlocked()?;
+            let secrets = load_streaming_outputs_secrets()?;
+            state.hydrate_secrets(&secrets);
+            crate::streaming_outputs::prepare_fanout(input, &state)?
+        };
+        // 2. Execute parallel network connects + parallel multicore encode/send
+        //    without holding studio.lock so concurrent adds/removes never stall.
+        let runtime =
+            crate::streaming_backend::ProductStreamingRuntime::new(live_studio, plan.targets.len());
+        let execution = crate::streaming_outputs::execute_fanout(&plan, &runtime)?;
+        // 3. Re-acquire studio.lock, reload latest studio.json, merge deltas,
+        //    and persist without clobbering concurrent mutations.
+        let _lock = lock_studio_settings()?;
+        let mut latest = load_streaming_outputs_state_unlocked()?;
+        let secrets = load_streaming_outputs_secrets()?;
+        latest.hydrate_secrets(&secrets);
+        let response = crate::streaming_outputs::commit_fanout(&mut latest, &execution);
+        persist_streaming_outputs_state_unlocked(&latest, false)?;
+        return Ok(response);
+    }
+
+    // Fast local mutations hold studio.lock across the complete read-modify-write
+    // cycle, eliminating TOCTOU clobbering between CLI, --serve, and GUI.
+    let _lock = lock_studio_settings()?;
+    let mut state = load_streaming_outputs_state_unlocked()?;
+    let mut secrets = load_streaming_outputs_secrets()?;
+    state.hydrate_secrets(&secrets);
+    let runtime = crate::streaming_backend::ProductStreamingRuntime::new(live_studio, 1);
+    let output = crate::streaming_outputs::operation_with_runtime(input, &state, &runtime)?;
+    let vcam_published = action == Some("vcam")
+        && input
+            .get("publish")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        && output
+            .response
+            .get("published")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    if output.state != state || vcam_published {
+        let next_secrets = output.state.extract_secrets();
+        if next_secrets != secrets {
+            save_streaming_outputs_secrets(&next_secrets)?;
+            secrets = next_secrets;
+            let _ = secrets;
+        }
+        persist_streaming_outputs_state_unlocked(&output.state, vcam_published)?;
+    }
+    Ok(output.response)
+}
+
+fn lock_studio_settings() -> R<File> {
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock_path = dir.join("studio.lock");
+    let studio_path = dir.join("studio.json");
+    for guarded in [&lock_path, &studio_path] {
+        if std::fs::symlink_metadata(guarded)
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(format!(
+                "{} must not be a symbolic link",
+                guarded.display()
+            ));
+        }
+    }
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    Ok(lock)
+}
+
+/// Load the streaming_outputs state from `studio.json` (caller holds `studio.lock`).
+fn load_streaming_outputs_state_unlocked() -> R<crate::streaming_outputs::OperationState> {
+    use crate::settings_registry::Origin;
+    let studio_path = crate::queue::home().join("studio.json");
+    if std::fs::symlink_metadata(&studio_path)
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err("studio.json must not be a symbolic link".into());
+    }
+    let settings = runtime_settings()?;
+    let (value, origin) = settings
+        .get_with_origin("streaming_outputs")
+        .map_err(|e| e.to_string())?;
+    let raw = value
+        .as_text()
+        .ok_or_else(|| "studio.json: streaming_outputs: expected text".to_owned())?;
+    if origin == Origin::BuiltInDefault {
+        return Ok(crate::streaming_outputs::OperationState::default());
+    }
+    crate::streaming_outputs::OperationState::from_text(raw)
+        .map_err(|e| format!("studio.json: streaming_outputs: {e}"))
+}
+
+/// Persist the secret-free streaming_outputs state into `studio.json`
+/// (caller holds `studio.lock`).
+fn persist_streaming_outputs_state_unlocked(
+    state: &crate::streaming_outputs::OperationState,
+    enable_vcam_setting: bool,
+) -> R<()> {
+    let text = state.to_text();
+    // Verify the serialized document parses back cleanly and carries zero raw stream keys.
+    crate::streaming_outputs::OperationState::from_text(&text)?;
+    let dir = crate::queue::home();
+    let mut settings = runtime_settings()?;
+    settings
+        .set_user(
+            "streaming_outputs",
+            crate::settings_registry::SettingValue::Text(text),
+        )
+        .map_err(|e| e.to_string())?;
+    if enable_vcam_setting {
+        let _ = settings.set_user(
+            "output.virtual_camera_enabled",
+            crate::settings_registry::SettingValue::Bool(true),
+        );
+    }
+    save_studio_settings_unlocked(&settings, &dir)
+}
+
+fn streaming_outputs_secrets_dir() -> PathBuf {
+    crate::queue::home().join("secrets")
+}
+
+fn streaming_outputs_secrets_path() -> PathBuf {
+    streaming_outputs_secrets_dir().join("streaming_outputs.keys")
+}
+
+fn load_streaming_outputs_secrets() -> R<std::collections::BTreeMap<String, String>> {
+    let dir = streaming_outputs_secrets_dir();
+    let path = streaming_outputs_secrets_path();
+    for guarded in [&dir, &path] {
+        if std::fs::symlink_metadata(guarded)
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(format!(
+                "{} must not be a symbolic link",
+                guarded.display()
+            ));
+        }
+    }
+    let raw_bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        Err(e) => return Err(format!("read streaming_outputs secret store: {e}")),
+    };
+    if raw_bytes.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    #[cfg(windows)]
+    let plain_bytes = disc_os_ffi::platform_win::dpapi_unprotect(&raw_bytes)?;
+    #[cfg(not(windows))]
+    let plain_bytes = raw_bytes;
+    let map: std::collections::BTreeMap<String, String> = serde_json::from_slice(&plain_bytes)
+        .map_err(|e| format!("parse streaming_outputs secret store: {e}"))?;
+    Ok(map)
+}
+
+fn save_streaming_outputs_secrets(
+    secrets: &std::collections::BTreeMap<String, String>,
+) -> R<()> {
+    use std::io::Write;
+    let dir = streaming_outputs_secrets_dir();
+    let path = streaming_outputs_secrets_path();
+    if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("{} must not be a symbolic link", dir.display()));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create secrets directory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("{} must not be a symbolic link", path.display()));
+    }
+    let plain = serde_json::to_vec(secrets)
+        .map_err(|e| format!("serialize streaming_outputs secret store: {e}"))?;
+    #[cfg(windows)]
+    let payload = disc_os_ffi::platform_win::dpapi_protect(&plain)?;
+    #[cfg(not(windows))]
+    let payload = plain;
+
+    let tmp_path = dir.join(format!(
+        "streaming_outputs.keys.tmp.{}",
+        std::process::id()
+    ));
+    if std::fs::symlink_metadata(&tmp_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("{} must not be a symbolic link", tmp_path.display()));
+    }
+    let mut opts = File::options();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("open secret temp file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(&payload)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("write streaming_outputs secret store: {e}"))?;
+    drop(file);
+    std::fs::rename(&tmp_path, &path)
+        .map_err(|e| format!("commit streaming_outputs secret store: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn prune_streaming_outputs_secrets(state: &crate::streaming_outputs::OperationState) -> R<()> {
+    let mut secrets = load_streaming_outputs_secrets()?;
+    if secrets.is_empty() {
+        return Ok(());
+    }
+    let before = secrets.len();
+    secrets.retain(|id, _| state.targets.iter().any(|t| &t.id == id));
+    if secrets.len() != before {
+        save_streaming_outputs_secrets(&secrets)?;
+    }
+    Ok(())
+}
+
+/// Prune orphaned destination stream keys under `studio.lock` after a
+/// `streaming_outputs` settings write from MCP `settings_set` or GUI settings.
+pub(crate) fn prune_streaming_outputs_secrets_for_text(raw: &str) -> R<()> {
+    let _lock = lock_studio_settings()?;
+    let parsed = crate::streaming_outputs::OperationState::from_text(raw)?;
+    prune_streaming_outputs_secrets(&parsed)
 }
 
 /// Persist scene-collections preferences into studio.json under the settings lock.
@@ -7011,7 +7294,21 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 let raw = settings.get_text(key).map_err(|e| e.to_string())?;
                 operation_defaults(key, &raw).map_err(|e| format!("studio.json: {key}: {e}"))?;
             }
-            Value::Array(rows.iter().map(view_to_json).collect())
+            Value::Array(
+                rows.iter()
+                    .map(|row| {
+                        let mut j = view_to_json(row);
+                        if row.key == "streaming_outputs" {
+                            if let Some(text) = j.get("value").and_then(Value::as_str) {
+                                j["value"] = Value::String(
+                                    crate::streaming_outputs::sanitize_state_text(text),
+                                );
+                            }
+                        }
+                        j
+                    })
+                    .collect(),
+            )
         }
         CliOutcome::Got(row) => {
             if OPERATIONS.iter().any(|op| op.0 == row.key) {
@@ -7019,7 +7316,15 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 operation_defaults(row.key, &raw)
                     .map_err(|e| format!("studio.json: {}: {e}", row.key))?;
             }
-            view_to_json(&row)
+            let mut j = view_to_json(&row);
+            if row.key == "streaming_outputs" {
+                if let Some(text) = j.get("value").and_then(Value::as_str) {
+                    j["value"] = Value::String(
+                        crate::streaming_outputs::sanitize_state_text(text),
+                    );
+                }
+            }
+            j
         }
         CliOutcome::Failed(e) => return Err(e),
         CliOutcome::Set(row) => {
@@ -7066,6 +7371,13 @@ pub fn settings_command(args: &[String]) -> R<String> {
             let dir = crate::queue::home();
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             save_settings_store(&settings, &dir)?;
+            if final_row.key == "streaming_outputs" {
+                if let Some(raw) = final_row.value.as_text() {
+                    if let Ok(parsed) = crate::streaming_outputs::OperationState::from_text(raw) {
+                        let _ = prune_streaming_outputs_secrets(&parsed);
+                    }
+                }
+            }
             if final_row.key == "enc.device" {
                 if let Some(device) = final_row.value.as_text() {
                     crate::overrides::save_encode_device(device)?;

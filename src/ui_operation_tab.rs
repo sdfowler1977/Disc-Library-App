@@ -1990,6 +1990,483 @@ fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// One destination as a labeled line. The stream key never appears: the
+/// operation redacts it and the line says only whether a key is held.
+fn streaming_target_line(target: &OperationValue) -> String {
+    let name = target["name"].as_str().unwrap_or("?");
+    let id = target["id"].as_str().unwrap_or("?");
+    let protocol = target["protocol"].as_str().unwrap_or("?");
+    let state = target["state_label"]
+        .as_str()
+        .or_else(|| target["state"].as_str())
+        .unwrap_or("?");
+    let enabled = match target["enabled"].as_bool() {
+        Some(true) => "  ·  enabled",
+        Some(false) => "  ·  disabled",
+        None => "",
+    };
+    let key = if target["has_stream_key"].as_bool().unwrap_or(false) {
+        "  ·  stream key held"
+    } else {
+        "  ·  no stream key"
+    };
+    format!("{name} ({id})  ·  {protocol}  ·  {state}{enabled}{key}")
+}
+
+fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let targets = response["targets"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    match response["action"].as_str().unwrap_or("") {
+        "add" => {
+            if let Some(target) = response["target"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Destination held: {}",
+                        streaming_target_line(&OperationValue::Object(target.clone()))
+                    ),
+                );
+            }
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Destinations held: {}",
+                    response["count"].as_u64().unwrap_or(0)
+                ),
+            );
+        }
+        "remove" => {
+            if let Some(removed) = response["removed"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Destination removed: {}",
+                        streaming_target_line(&OperationValue::Object(removed.clone()))
+                    ),
+                );
+            }
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Destinations left: {}",
+                    response["count"].as_u64().unwrap_or(0)
+                ),
+            );
+        }
+        "list" => {
+            if targets.is_empty() {
+                push_wrapped(&mut lines, "No destinations held");
+            } else {
+                push_wrapped(&mut lines, format!("{} destinations held:", targets.len()));
+                for target in targets {
+                    push_wrapped(&mut lines, format!("  {}", streaming_target_line(target)));
+                }
+            }
+        }
+        "status" => {
+            if let Some(target) = response["target"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Destination: {}",
+                        streaming_target_line(&OperationValue::Object(target.clone()))
+                    ),
+                );
+                if let Some(error) = target["last_error"].as_str().filter(|s| !s.is_empty()) {
+                    push_wrapped(&mut lines, format!("Last error: {error}"));
+                }
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Reconnect attempts: {}  ·  Frames sent: {}",
+                        target["reconnect_attempts"].as_u64().unwrap_or(0),
+                        target["frames_sent"].as_u64().unwrap_or(0)
+                    ),
+                );
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Picture bytes: {}  ·  Wire bytes: {}",
+                        format_byte_count(target["bytes_sent"].as_u64().unwrap_or(0)),
+                        format_byte_count(target["wire_bytes"].as_u64().unwrap_or(0))
+                    ),
+                );
+                return lines;
+            }
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{} destinations held  ·  {} live",
+                    response["count"].as_u64().unwrap_or(0),
+                    response["live_count"].as_u64().unwrap_or(0)
+                ),
+            );
+            for target in targets {
+                push_wrapped(&mut lines, format!("  {}", streaming_target_line(target)));
+            }
+            let vcam = &response["vcam"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Camera: {}x{} at {} fps  ·  {}  ·  {}  ·  {}",
+                    vcam["width"].as_u64().unwrap_or(0),
+                    vcam["height"].as_u64().unwrap_or(0),
+                    vcam["frame_rate"].as_u64().unwrap_or(0),
+                    vcam["preferred_format"].as_str().unwrap_or("?"),
+                    if vcam["published"].as_bool().unwrap_or(false) {
+                        "running"
+                    } else {
+                        "stopped"
+                    },
+                    if vcam["supported_formats"]
+                        .as_array()
+                        .is_some_and(|formats| formats.is_empty())
+                    {
+                        "no layouts"
+                    } else {
+                        "layouts held"
+                    }
+                ),
+            );
+            let ladder = &response["ladder"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Bitrate ladder: rung {} of {}  ·  {} kbps",
+                    ladder["rung"].as_u64().unwrap_or(0) + 1,
+                    ladder["rungs"]
+                        .as_array()
+                        .map_or(0, |rungs| rungs.len() as u64),
+                    ladder["bitrate_kbps"].as_u64().unwrap_or(0)
+                ),
+            );
+            let reconnect = &response["reconnect"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Reconnect: {} ms initial wait  ·  growth x{}  ·  {}",
+                    reconnect["initial_delay_ms"].as_u64().unwrap_or(0),
+                    reconnect["growth"].as_f64().unwrap_or(0.0),
+                    match reconnect["max_attempts"].as_u64() {
+                        Some(max) => format!("{max} attempts"),
+                        None => "unlimited attempts".to_string(),
+                    }
+                ),
+            );
+            let fanout = &response["fanout"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Fan-out totals: {} pictures",
+                    fanout["frames_published"].as_u64().unwrap_or(0)
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Picture bytes: {}  ·  Wire bytes: {}",
+                    format_byte_count(fanout["bytes_published"].as_u64().unwrap_or(0)),
+                    format_byte_count(fanout["wire_bytes_published"].as_u64().unwrap_or(0))
+                ),
+            );
+        }
+        "fanout" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Fan-out: {} pictures  ·  {} delivered  ·  coverage {}%",
+                    response["frames"].as_u64().unwrap_or(0),
+                    response["published"].as_u64().unwrap_or(0),
+                    response["coverage_percent"].as_f64().unwrap_or(0.0)
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Picture bytes: {}  ·  Wire bytes: {}",
+                    format_byte_count(response["bytes"].as_u64().unwrap_or(0)),
+                    format_byte_count(response["wire_bytes"].as_u64().unwrap_or(0))
+                ),
+            );
+            for target in targets {
+                lines.push(format!(
+                    "  {}  ·  {}  ·  {} frames  ·  {}  ·  {} on the wire",
+                    target["name"].as_str().unwrap_or("?"),
+                    target["state_label"]
+                        .as_str()
+                        .or_else(|| target["state"].as_str())
+                        .unwrap_or("?"),
+                    target["frames_sent"].as_u64().unwrap_or(0),
+                    format_byte_count(target["bytes_sent"].as_u64().unwrap_or(0)),
+                    format_byte_count(target["wire_bytes"].as_u64().unwrap_or(0))
+                ));
+            }
+            let refused = response["refused"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for entry in refused {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Refused {}: {}",
+                        entry["id"].as_str().unwrap_or("?"),
+                        entry["reason"].as_str().unwrap_or("?")
+                    ),
+                );
+            }
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Fan-out totals: {} pictures",
+                    response["frames_published"].as_u64().unwrap_or(0)
+                ),
+            );
+        }
+        "rate_step" => {
+            let decision = &response["decision"];
+            let decision_text = match decision["decision"].as_str().unwrap_or("unchanged") {
+                "stepped_down" => format!(
+                    "stepped down {} -> {} kbps",
+                    decision["from_kbps"].as_u64().unwrap_or(0),
+                    decision["to_kbps"].as_u64().unwrap_or(0)
+                ),
+                "stepped_up" => format!(
+                    "stepped up {} -> {} kbps",
+                    decision["from_kbps"].as_u64().unwrap_or(0),
+                    decision["to_kbps"].as_u64().unwrap_or(0)
+                ),
+                _ => "no step taken".to_string(),
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Bitrate ladder: rung {} -> rung {}  ·  {} -> {} kbps  ·  {decision_text}",
+                    response["previous_rung"].as_u64().unwrap_or(0) + 1,
+                    response["rung"].as_u64().unwrap_or(0) + 1,
+                    response["previous_bitrate_kbps"].as_u64().unwrap_or(0),
+                    response["bitrate_kbps"].as_u64().unwrap_or(0)
+                ),
+            );
+        }
+        "reconnect" => {
+            let mut summary = format!(
+                "Destination {}: {}  ·  {}  ·  attempt {}",
+                response["id"].as_str().unwrap_or("?"),
+                response["outcome"].as_str().unwrap_or("?"),
+                response["state_label"]
+                    .as_str()
+                    .or_else(|| response["state"].as_str())
+                    .unwrap_or("?"),
+                response["attempts"].as_u64().unwrap_or(0)
+            );
+            if let Some(delay) = response["delay_ms"].as_u64() {
+                summary.push_str(&format!("  ·  next try in {delay} ms"));
+            }
+            if response["given_up"].as_bool().unwrap_or(false) {
+                summary.push_str("  ·  given up");
+            }
+            push_wrapped(&mut lines, summary);
+        }
+        "record_template" => {
+            if let Some(rendered) = response["rendered"].as_str() {
+                push_wrapped(&mut lines, format!("Rendered file name: {rendered}"));
+                if let Some(template) = response["template"].as_object() {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "From template {}: {}",
+                            template["name"].as_str().unwrap_or("?"),
+                            template["pattern"].as_str().unwrap_or("?")
+                        ),
+                    );
+                }
+                return lines;
+            }
+            if let Some(removed) = response["removed"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Recording template removed: {} ({})",
+                        removed["name"].as_str().unwrap_or("?"),
+                        removed["pattern"].as_str().unwrap_or("?")
+                    ),
+                );
+            } else if let Some(template) = response["template"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Recording template held: {} ({})",
+                        template["name"].as_str().unwrap_or("?"),
+                        template["pattern"].as_str().unwrap_or("?")
+                    ),
+                );
+            }
+            let templates = response["templates"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if !templates.is_empty() {
+                lines.push(format!("{} recording templates held:", templates.len()));
+                for template in templates {
+                    lines.push(format!(
+                        "  {} ({})",
+                        template["name"].as_str().unwrap_or("?"),
+                        template["pattern"].as_str().unwrap_or("?")
+                    ));
+                }
+            } else if response["removed"].is_null() && response["template"].is_null() {
+                lines.push("No recording templates held".into());
+            }
+            if let Some(count) = response["count"].as_u64() {
+                if response["template"].is_object() || !response["removed"].is_null() {
+                    push_wrapped(&mut lines, format!("Templates held: {count}"));
+                }
+            }
+        }
+        "vcam" => {
+            let vcam = &response["vcam"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Camera: {}x{} at {} fps  ·  ring of {}  ·  preferred {}  ·  {} layouts held  ·  {}",
+                    vcam["width"].as_u64().unwrap_or(0),
+                    vcam["height"].as_u64().unwrap_or(0),
+                    vcam["frame_rate"].as_u64().unwrap_or(0),
+                    vcam["buffer_frames"].as_u64().unwrap_or(0),
+                    vcam["preferred_format"].as_str().unwrap_or("?"),
+                    vcam["supported_formats"]
+                        .as_array()
+                        .map_or(0, |formats| formats.len() as u64),
+                    if response["published"].as_bool().unwrap_or(false) {
+                        "a picture published"
+                    } else {
+                        "configured"
+                    }
+                ),
+            );
+            if response["published"].as_bool().unwrap_or(false) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Publish: accepted {}  ·  overwrote {}  ·  dropped frames {}",
+                        if response["accepted"].as_bool().unwrap_or(false) {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                        if response["overwrote"].as_bool().unwrap_or(false) {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                        response["dropped_frames"].as_u64().unwrap_or(0)
+                    ),
+                );
+            }
+        }
+        "hotkey" => {
+            if let Some(bound) = response["bound"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Key bound: {}  ·  {}  ·  focus {}",
+                        bound["chord"].as_str().unwrap_or("?"),
+                        bound["binding_label"]
+                            .as_str()
+                            .or_else(|| bound["binding"].as_str())
+                            .unwrap_or("?"),
+                        bound["focus_label"]
+                            .as_str()
+                            .or_else(|| bound["focus"].as_str())
+                            .unwrap_or("?")
+                    ),
+                );
+            } else if let Some(removed) = response["removed"].as_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Key unbound: {}",
+                        removed["chord"].as_str().unwrap_or("?")
+                    ),
+                );
+            } else if response["triggered"].as_bool().unwrap_or(false) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Key {}: {}  ·  {}",
+                        if response["acted"].as_bool().unwrap_or(false) {
+                            "triggered"
+                        } else {
+                            "pressed without effect"
+                        },
+                        response["chord"].as_str().unwrap_or("?"),
+                        response["binding_label"]
+                            .as_str()
+                            .or_else(|| response["binding"].as_str())
+                            .unwrap_or("?")
+                    ),
+                );
+            } else {
+                let bindings = response["bindings"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if bindings.is_empty() {
+                    lines.push("No keys bound".into());
+                } else {
+                    lines.push(format!("{} keys bound:", bindings.len()));
+                    for binding in bindings {
+                        lines.push(format!(
+                            "  {}  ·  {}  ·  focus {}",
+                            binding["chord"].as_str().unwrap_or("?"),
+                            binding["binding_label"]
+                                .as_str()
+                                .or_else(|| binding["binding"].as_str())
+                                .unwrap_or("?"),
+                            binding["focus_label"]
+                                .as_str()
+                                .or_else(|| binding["focus"].as_str())
+                                .unwrap_or("?")
+                        ));
+                    }
+                }
+            }
+            let conflicts = response["conflicts"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for conflict in conflicts {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Conflict on {}: {} and {}",
+                        conflict["chord"].as_str().unwrap_or("?"),
+                        conflict["first"].as_str().unwrap_or("?"),
+                        conflict["second"].as_str().unwrap_or("?")
+                    ),
+                );
+            }
+            if let Some(count) = response["count"].as_u64() {
+                if response["bound"].is_object() || !response["removed"].is_null() {
+                    push_wrapped(&mut lines, format!("Keys bound: {count}"));
+                }
+            }
+        }
+        other => {
+            let label = if other.is_empty() { "completed" } else { other };
+            push_wrapped(&mut lines, format!("Streaming outputs: {label}"));
+        }
+    }
+    if lines.is_empty() {
+        push_wrapped(&mut lines, "Streaming outputs: completed");
+    }
+    lines
+}
+
 fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
     use crate::restore_presets::{FieldPolicy, Resampler, SourceClass};
     let mut lines = Vec::new();
@@ -2311,6 +2788,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "streaming_outputs" {
+            let lines = format_streaming_outputs_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "live_chapter_markers" {
             let lines = format_live_chapter_marker_lines(resp);
             if !lines.is_empty() {
@@ -2383,6 +2866,7 @@ fn operation_result_lines(
                 | "vhs_restore"
                 | "legacy_intake"
                 | "restore_presets"
+                | "streaming_outputs"
                 | "scene_collections"
                 | "audio_loudness"
                 | "audio_mastering"
@@ -2625,6 +3109,12 @@ impl OperationPanel {
                     _ => matches!(key, "source"),
                 }
             });
+        } else if self.kind == "streaming_outputs" {
+            let allowed = crate::streaming_outputs::allowed_fields(self.action);
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                allowed.contains(&key)
+            });
         } else if self.kind == "live_chapter_markers" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -2741,6 +3231,7 @@ impl OperationPanel {
                 | "library_catalog"
                 | "recording_pause"
                 | "captions"
+                | "streaming_outputs"
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "whep_studio"
@@ -2881,6 +3372,11 @@ impl OperationPanel {
                     continue;
                 }
             }
+            if self.kind == "streaming_outputs" {
+                if !crate::streaming_outputs::allowed_fields(self.action).contains(&key) {
+                    continue;
+                }
+            }
             if self.kind == "live_chapter_markers" {
                 let keep = match self.action {
                     "status" | "list_markers" | "split_now" | "pause" | "resume" => false,
@@ -2899,6 +3395,16 @@ impl OperationPanel {
         }
         for (key, rows) in &self.rows {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
+            if self.kind == "streaming_outputs" {
+                let keep_rows = match self.action {
+                    "fanout" => key == "targets",
+                    "vcam" => key == "supported_formats",
+                    _ => false,
+                };
+                if !keep_rows {
+                    continue;
+                }
+            }
             if self.kind == "live_chapter_markers" && (self.action != "embed_chapters" || key != "markers") {
                 continue;
             }
@@ -3311,7 +3817,7 @@ impl App {
                 "status"
             } else if value == "captions" {
                 "report"
-            } else if value == "scene_collections" {
+            } else if value == "streaming_outputs" || value == "scene_collections" {
                 "list"
             } else {
                 "render"
@@ -3450,6 +3956,9 @@ impl App {
             self.operation.refreshing = false;
             self.operation.height.clear();
             self.operation.bitrate.clear();
+            if value == "streaming_outputs" {
+                self.operation.id.clear();
+            }
             self.operation.editing = "";
             self.operation.last_response = None;
             self.operation.preview = None;
@@ -3574,6 +4083,14 @@ impl App {
                 "fix_overlaps" => "fix_overlaps",
                 "layout" => "layout",
                 "decode_cea" => "decode_cea",
+                "add" => "add",
+                "remove" => "remove",
+                "fanout" => "fanout",
+                "rate_step" => "rate_step",
+                "reconnect" => "reconnect",
+                "record_template" => "record_template",
+                "vcam" => "vcam",
+                "hotkey" => "hotkey",
                 "add_marker" => "add_marker",
                 "list_markers" => "list_markers",
                 "rename_marker" => "rename_marker",
@@ -3733,7 +4250,7 @@ impl App {
             &format!("op:field:{key}"),
             if value.is_empty() {
                 "Click to enter"
-            } else if key == "passphrase" {
+            } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
             } else {
                 &value
@@ -3798,6 +4315,8 @@ impl App {
                             format_layout_scaling_lines(&v).join("\n")
                         } else if self.operation.kind == "captions" {
                             format_captions_lines(&v).join("\n")
+                        } else if self.operation.kind == "streaming_outputs" {
+                            format_streaming_outputs_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -4306,7 +4825,9 @@ impl App {
             } else if kind == "choice" {
                 c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
                 let choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
-                if choices.len() > 3 {
+                let compact_segmented =
+                    self.operation.kind == "streaming_outputs" && key == "protocol";
+                if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.field(key);
                     let next = choices
                         .iter()
@@ -4674,6 +5195,7 @@ impl App {
                                     | "vhs_restore"
                                     | "legacy_intake"
                                     | "restore_presets"
+                                    | "streaming_outputs"
                                     | "live_chapter_markers"
                                     | "audio_loudness"
                                     | "audio_mastering"
@@ -7382,6 +7904,180 @@ mod operation_tests {
         );
         assert_eq!(app.operation.result, "Error: Invalid at_seconds");
     }
+    #[test]
+    fn streaming_outputs_operations_tab_formats_labeled_lines_filters_rows_and_validates_inputs() {
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let _data = crate::overrides::TestDataDir::new("streaming-outputs-ops-tab");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.draw(&mut canvas);
+
+        let index = operation_names()
+            .iter()
+            .position(|name| *name == "streaming_outputs")
+            .expect("streaming_outputs listed in Operations");
+        let target_page = index / 4;
+        for step in 1..=target_page {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:streaming_outputs").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.kind, "streaming_outputs");
+        assert_eq!(app.operation.action, "list");
+
+        for expected in [
+            "op:action:add",
+            "op:action:remove",
+            "op:action:list",
+            "op:action:status",
+            "op:action:fanout",
+            "op:action:rate_step",
+            "op:action:reconnect",
+            "op:action:record_template",
+            "op:action:vcam",
+            "op:action:hotkey",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == expected),
+                "missing streaming_outputs action button {expected}"
+            );
+        }
+        for forbidden in ["op:role:caller", "op:role:listener", "op:role:rendezvous"] {
+            assert!(
+                !app.hits.iter().any(|h| h.action == forbidden),
+                "stale transport_srt button {forbidden} still visible on streaming_outputs"
+            );
+        }
+
+        let assert_clean_lines = |app: &App, label: &str| -> Vec<String> {
+            assert!(
+                !app.operation.result.trim_start().starts_with('{'),
+                "{label}: raw JSON leaked into app.operation.result: {}",
+                app.operation.result
+            );
+            let (lines, _) = operation_result_lines(
+                "streaming_outputs",
+                app.operation.last_response.as_ref(),
+                &app.operation.result,
+            )
+            .unwrap_or_else(|| panic!("{label}: streaming_outputs must render formatted lines"));
+            assert!(!lines.is_empty(), "{label}: empty lines");
+            for line in &lines {
+                assert!(
+                    !line.trim_start().starts_with('{'),
+                    "{label}: raw JSON line {line:?}"
+                );
+                assert!(line.chars().count() <= 108, "{label}: unwrapped line {line:?}");
+            }
+            lines
+        };
+
+        // 1. Default list action formats clean empty-state line.
+        execute(&mut app, &mut canvas);
+        let list_lines = assert_clean_lines(&app, "empty list");
+        assert_eq!(list_lines[0], "No destinations held");
+
+        // 2. Spin up a real RFC 9725 loopback WHIP server (HTTP chunked SDP +
+        //    UDP ICE/STUN + DTLS 1.2 use_srtp + SRTP + DELETE teardown).
+        let secret = "sk_gui_secret_44c9";
+        let (whip_port, server_thread) =
+            crate::screen_capture::studio::whip::spawn_test_whip_loopback_server(2, true);
+
+        // 3. Add destination via segmented protocol choice + masked stream_key field.
+        app.action("op:action:add").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:protocol:whip"));
+        app.action("op:choice:protocol:whip").unwrap();
+        app.action("op:field:id").unwrap();
+        app.input("stage");
+        app.action("op:field:name").unwrap();
+        app.input("Stage feed");
+        app.action("op:field:url").unwrap();
+        app.input(&format!("whip://127.0.0.1:{whip_port}/whip"));
+        app.action("op:field:stream_key").unwrap();
+        app.input(secret);
+        app.action("op:field:width").unwrap();
+        app.input("64");
+        app.action("op:field:height").unwrap();
+        app.input("48");
+        app.draw(&mut canvas);
+        let key_btn = app
+            .hits
+            .iter()
+            .find(|h| h.action == "op:field:stream_key")
+            .expect("stream_key field rendered");
+        assert!(
+            !app.operation.field("stream_key").is_empty() && key_btn.w > 0,
+            "stream_key holds secret in state while masked on canvas"
+        );
+        execute(&mut app, &mut canvas);
+        let add_lines = assert_clean_lines(&app, "add");
+        assert!(add_lines[0].starts_with("Destination held:"));
+        assert!(add_lines.iter().all(|l| !l.contains(secret)));
+        assert!(!app.operation.result.contains(secret));
+
+        // 4. Fan-out 2 frames over the real loopback WHIP socket.
+        app.action("op:action:fanout").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:frames").unwrap();
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        let fanout_lines = assert_clean_lines(&app, "fanout");
+        assert!(
+            fanout_lines[0].starts_with("Fan-out: 2 pictures  ·  2 delivered"),
+            "fan-out lines {fanout_lines:?} from {}",
+            app.operation.result
+        );
+        let (whip_auth, whip_rtp_count, whip_deleted) = server_thread.join().unwrap();
+        assert_eq!(whip_auth, format!("Bearer {secret}"));
+        assert!(whip_rtp_count >= 2, "RFC 9725 WHIP server must decrypt >=2 SRTP packets, got {whip_rtp_count}");
+        assert!(whip_deleted, "RFC 9725 WHIP server must receive DELETE teardown");
+        // Verify studio.json on disk never holds the plaintext stream key!
+        let studio_on_disk =
+            std::fs::read_to_string(crate::queue::home().join("studio.json")).unwrap_or_default();
+        assert!(
+            !studio_on_disk.contains(secret),
+            "studio.json must never store plaintext stream_key"
+        );
+
+        // 5. Vcam list rows do not leak into status/list payloads when switching actions.
+        app.action("op:action:vcam").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:list:supported_formats").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:cell:format").unwrap();
+        app.input("rgba");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        execute(&mut app, &mut canvas);
+        let vcam_lines = assert_clean_lines(&app, "vcam");
+        assert!(vcam_lines[0].starts_with("Camera:"));
+
+        app.action("op:action:status").unwrap();
+        app.operation.id.clear();
+        execute(&mut app, &mut canvas);
+        let status_lines = assert_clean_lines(&app, "status");
+        assert!(status_lines[0].contains("destinations held"));
+
+        // 6. Invalid numeric input clears prior success and renders clean Error line.
+        app.action("op:action:rate_step").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:rtt_ms").unwrap();
+        app.input("-5");
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(
+            app.operation.result,
+            "Error: rtt_ms must be a non-negative integer"
+        );
+        let err_lines = assert_clean_lines(&app, "invalid rtt_ms");
+        assert_eq!(err_lines[0], "Error: rtt_ms must be a non-negative integer");
+    }
+
     #[test]
     fn live_chapter_markers_operations_panel_payloads_and_formatter_match_backend() {
         let _lock = crate::overrides::test_env_lock();
