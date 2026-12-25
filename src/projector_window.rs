@@ -4,19 +4,22 @@
 //! On Linux the window is an X11 window created through the product's own
 //! X11 bindings; on Windows it is a Win32 window created through the
 //! product's own Win32 bindings. The window carries the traits the
-//! projector asks for - always on top, a hidden pointer, a resizable frame
-//! and a borderless or exclusive style - and shows the picture the studio
-//! hands it.
+//! projector asks for — always on top, a hidden pointer, a resizable frame
+//! and a borderless or exclusive style — handles window-system events
+//! (expose/repaint, configure/resize, Escape and WM close), and shows the
+//! picture the studio hands it.
 //!
-//! The traits are carried by the window system itself: the always-on-top
-//! state is the window state property on X11 and the topmost extended
-//! style on Windows, the hidden pointer is a blank cursor on X11 and a
-//! window message on Windows, the resizable frame is the window manager's
-//! normal hints on X11 and the thick frame style on Windows, and the
-//! exclusive style is an override-redirect window on X11 and a popup window
-//! that covers the display on Windows.
+//! Each native window runs on its own dedicated thread so both X11 event
+//! pumping and Win32 thread-affine HWND message loops execute continuously
+//! without stalling RPC or UI callers.
 
 use crate::disc::R;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex,
+};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 /// How a projector window sits on the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,48 +113,289 @@ impl ProjectorPicture {
             rgba,
         })
     }
+
+    /// Resize the picture to `(target_width, target_height)` via nearest sampling
+    /// when a resizable projector window changes size.
+    pub fn resized(&self, target_width: u32, target_height: u32) -> R<Self> {
+        if self.width == target_width && self.height == target_height {
+            return Ok(self.clone());
+        }
+        if self.width == 0 || self.height == 0 || target_width == 0 || target_height == 0 {
+            return Err("projector picture dimensions must be positive".to_owned());
+        }
+        let area = (target_width as usize)
+            .checked_mul(target_height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or("projector picture dimensions overflow".to_owned())?;
+        let mut rgba = vec![0u8; area];
+        for y in 0..target_height {
+            let sy = ((u64::from(y) * u64::from(self.height)) / u64::from(target_height)) as usize;
+            let sy = sy.min(self.height as usize - 1);
+            let src_row = sy * self.width as usize * 4;
+            let dst_row = y as usize * target_width as usize * 4;
+            for x in 0..target_width {
+                let sx =
+                    ((u64::from(x) * u64::from(self.width)) / u64::from(target_width)) as usize;
+                let sx = sx.min(self.width as usize - 1);
+                let src = src_row + sx * 4;
+                let dst = dst_row + x as usize * 4;
+                rgba[dst..dst + 4].copy_from_slice(&self.rgba[src..src + 4]);
+            }
+        }
+        Ok(Self {
+            width: target_width,
+            height: target_height,
+            rgba,
+        })
+    }
 }
 
-/// A projector window of the operating system.
+/// Asynchronous events observed on a native projector window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowEvents {
+    /// Set when the user pressed Escape or clicked the WM close button.
+    pub close_requested: bool,
+    /// Set when the window was moved or resized by the user/WM.
+    pub geometry: Option<(i32, i32, u32, u32)>,
+}
+
+/// Pack one RGBA pixel according to an X11 `Visual`'s channel bitmasks.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn pack_x11_pixel(rgba: [u8; 4], red_mask: u64, green_mask: u64, blue_mask: u64) -> u32 {
+    let shift = |mask: u64, fallback: u32| -> u32 {
+        if mask == 0 {
+            fallback
+        } else {
+            mask.trailing_zeros()
+        }
+    };
+    let r_shift = shift(red_mask, 16);
+    let g_shift = shift(green_mask, 8);
+    let b_shift = shift(blue_mask, 0);
+    (u32::from(rgba[0]) << r_shift)
+        | (u32::from(rgba[1]) << g_shift)
+        | (u32::from(rgba[2]) << b_shift)
+}
+
+/// Compute Win32 `(style, ex_style, topmost_activate)` flags from `spec`.
+///
+/// `Borderless` uses a non-activating tool popup (adding `WS_THICKFRAME` when
+/// resizable and `WS_EX_TOPMOST` when `always_on_top`). `Exclusive` removes
+/// any resize frame and takes topmost exclusive foreground priority over the
+/// taskbar (`WS_EX_APPWINDOW | WS_EX_TOPMOST`, activating with `SetForegroundWindow`).
+#[cfg(any(windows, test))]
+pub(crate) fn win32_window_styles(spec: &ProjectorWindowSpec) -> (u32, u32, bool) {
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+    const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+    const WS_THICKFRAME: u32 = 0x0004_0000;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+
+    match spec.style {
+        WindowStyle::Exclusive => {
+            let style = WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+            let ex_style = WS_EX_APPWINDOW | WS_EX_TOPMOST;
+            (style, ex_style, true)
+        }
+        WindowStyle::Borderless => {
+            let mut style = WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+            if spec.resizable {
+                style |= WS_THICKFRAME;
+            }
+            let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            if spec.always_on_top {
+                ex_style |= WS_EX_TOPMOST;
+            }
+            (style, ex_style, false)
+        }
+    }
+}
+
+enum WindowCmd {
+    Present(ProjectorPicture, mpsc::SyncSender<R<()>>),
+    Close(mpsc::SyncSender<R<()>>),
+}
+
+/// Shared state updated by the window's dedicated OS event loop thread.
+struct SharedWindowState {
+    closed_by_user: AtomicBool,
+    geometry: Mutex<(i32, i32, u32, u32)>,
+}
+
+/// A projector window of the operating system, driven by a dedicated OS event thread.
 pub struct ProjectorWindow {
-    inner: platform::Window,
+    id: u64,
+    traits: WindowTraits,
+    tx: Option<mpsc::Sender<WindowCmd>>,
+    thread: Option<JoinHandle<()>>,
+    shared: Arc<SharedWindowState>,
 }
 
 impl ProjectorWindow {
-    /// Opens a projector window carrying the traits the spec names.
-    pub fn open(spec: &ProjectorWindowSpec) -> R<ProjectorWindow> {
-        Ok(ProjectorWindow {
-            inner: platform::Window::open(spec)?,
-        })
+    /// Opens a projector window carrying the traits the spec names, with an
+    /// optional callback fired if the user dismisses the window (Escape / WM close).
+    pub fn open(
+        spec: &ProjectorWindowSpec,
+        on_user_close: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> R<ProjectorWindow> {
+        let spec_owned = spec.clone();
+        let (init_tx, init_rx) = mpsc::sync_channel::<R<(u64, WindowTraits)>>(1);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WindowCmd>();
+        let shared = Arc::new(SharedWindowState {
+            closed_by_user: AtomicBool::new(false),
+            geometry: Mutex::new((spec.x, spec.y, spec.width, spec.height)),
+        });
+        let shared_bg = Arc::clone(&shared);
+
+        let handle = thread::Builder::new()
+            .name("projector-window".to_owned())
+            .spawn(move || {
+                let mut window = match platform::Window::open(&spec_owned) {
+                    Ok(window) => {
+                        let _ = init_tx.send(Ok((window.id(), window.traits())));
+                        window
+                    }
+                    Err(error) => {
+                        let _ = init_tx.send(Err(error));
+                        return;
+                    }
+                };
+                loop {
+                    match cmd_rx.recv_timeout(Duration::from_millis(16)) {
+                        Ok(WindowCmd::Present(picture, reply)) => {
+                            let _ = reply.send(window.present(&picture));
+                        }
+                        Ok(WindowCmd::Close(reply)) => {
+                            let _ = reply.send(window.close());
+                            return;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            let _ = window.close();
+                            return;
+                        }
+                    }
+                    let events = window.pump_events();
+                    if let Some((x, y, w, h)) = events.geometry {
+                        if let Ok(mut g) = shared_bg.geometry.lock() {
+                            *g = (x, y, w, h);
+                        }
+                    }
+                    if events.close_requested {
+                        shared_bg.closed_by_user.store(true, Ordering::SeqCst);
+                        let _ = window.close();
+                        if let Some(ref cb) = on_user_close {
+                            cb();
+                        }
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| format!("the projector could not start its window thread: {e}"))?;
+
+        match init_rx.recv() {
+            Ok(Ok((id, traits))) => Ok(ProjectorWindow {
+                id,
+                traits,
+                tx: Some(cmd_tx),
+                thread: Some(handle),
+                shared,
+            }),
+            Ok(Err(error)) => {
+                let _ = handle.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err("the projector window thread exited during open".to_owned())
+            }
+        }
     }
 
     /// Shows a picture in the window.
     pub fn present(&mut self, picture: &ProjectorPicture) -> R<()> {
-        self.inner.present(picture)
+        let Some(ref tx) = self.tx else {
+            return Err("the projector window is closed".to_owned());
+        };
+        if self.is_closed_by_user() {
+            return Err("the projector window was closed".to_owned());
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WindowCmd::Present(picture.clone(), reply_tx))
+            .map_err(|_| "the projector window is no longer running".to_owned())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "the projector window stopped before presenting".to_owned())?
     }
 
     /// The identifier the window system gives the window.
     pub fn id(&self) -> u64 {
-        self.inner.id()
+        self.id
     }
 
     /// The traits the window carries in the window system.
     pub fn traits(&self) -> WindowTraits {
-        self.inner.traits()
+        self.traits
     }
 
-    /// Closes the window.
-    pub fn close(self) -> R<()> {
-        self.inner.close()
+    /// Current `(x, y, width, height)` of the native window.
+    pub fn geometry(&self) -> (i32, i32, u32, u32) {
+        self.shared
+            .geometry
+            .lock()
+            .map(|g| *g)
+            .unwrap_or((0, 0, 0, 0))
+    }
+
+    /// Whether the user dismissed the window via Escape or the WM close button.
+    pub fn is_closed_by_user(&self) -> bool {
+        self.shared.closed_by_user.load(Ordering::SeqCst)
+    }
+
+    /// Closes the window and waits for its OS resources to be released.
+    pub fn close(mut self) -> R<()> {
+        self.shutdown_inner()
+    }
+
+    fn shutdown_inner(&mut self) -> R<()> {
+        let result = if let Some(tx) = self.tx.take() {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if tx.send(WindowCmd::Close(reply_tx)).is_ok() {
+                reply_rx.recv().unwrap_or(Ok(()))
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        if let Some(handle) = self.thread.take() {
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+        result
+    }
+}
+
+impl Drop for ProjectorWindow {
+    fn drop(&mut self) {
+        let _ = self.shutdown_inner();
     }
 }
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{ProjectorPicture, ProjectorWindowSpec, WindowStyle, WindowTraits};
+    use super::{
+        pack_x11_pixel, ProjectorPicture, ProjectorWindowSpec, WindowEvents, WindowStyle,
+        WindowTraits,
+    };
     use crate::disc::R;
     use disc_os_ffi::platform_linux as x11;
-    use std::ffi::CString;
+    use std::ffi::{c_int, c_ulong, CString};
     use std::ptr;
 
     /// The input output window class of an X11 window.
@@ -160,6 +404,10 @@ mod platform {
     const Z_PIXMAP: i32 = 2;
     /// The property mode that replaces a property.
     const PROP_MODE_REPLACE: i32 = 0;
+    /// Predefined X11 `XA_ATOM` type atom (`<X11/Xatom.h>`).
+    const XA_ATOM: x11::H = 4;
+    /// X11 event mask bits: KeyPress (1) | Exposure (32768) | StructureNotify (131072).
+    const EVENT_MASK: x11::H = 1 | 32768 | 131072;
 
     /// An X11 window a projector owns.
     pub struct Window {
@@ -170,8 +418,15 @@ mod platform {
         colormap: x11::H,
         cursor: x11::H,
         visual: x11::P,
+        red_mask: u64,
+        green_mask: u64,
+        blue_mask: u64,
         depth: i32,
+        delete_atom: x11::H,
         buffer: Vec<u32>,
+        last_picture: Option<ProjectorPicture>,
+        x: i32,
+        y: i32,
         width: u32,
         height: u32,
         traits: WindowTraits,
@@ -179,27 +434,26 @@ mod platform {
 
     impl Drop for Window {
         fn drop(&mut self) {
-            x11::safe_XDestroyWindow(self.display, self.window);
-            if self.cursor != 0 {
-                x11::safe_XFreeCursor(self.display, self.cursor);
+            if !self.display.is_null() {
+                let _ = x11::safe_with_nonfatal_xerror(self.display, || {
+                    if self.window != 0 {
+                        x11::safe_XDestroyWindow(self.display, self.window);
+                    }
+                    if self.cursor != 0 {
+                        x11::safe_XFreeCursor(self.display, self.cursor);
+                    }
+                    if self.colormap != 0 {
+                        x11::safe_XFreeColormap(self.display, self.colormap);
+                    }
+                });
+                x11::safe_XCloseDisplay(self.display);
+                self.display = ptr::null_mut();
             }
-            if self.colormap != 0 {
-                x11::safe_XFreeColormap(self.display, self.colormap);
-            }
-            x11::safe_XCloseDisplay(self.display);
         }
     }
 
-    // SAFETY: the window owns its X11 connection and is only ever touched
-    // while the process-wide lock over the projector windows is held. The
-    // connection is opened with Xlib's thread support turned on, so the
-    // server serialises the requests that reach it.
-    unsafe impl Send for Window {}
-
     impl Window {
         pub fn open(spec: &ProjectorWindowSpec) -> R<Window> {
-            // The connection is opened with Xlib's thread support on, so
-            // the window may be shown from any thread of this process.
             x11::init_threads();
             let display = x11::safe_XOpenDisplay(ptr::null_mut());
             if display.is_null() {
@@ -208,37 +462,52 @@ mod platform {
             let screen = x11::safe_XDefaultScreen(display);
             let root = x11::safe_XDefaultRootWindow(display);
             let visual = x11::safe_XDefaultVisual(display, screen);
+            let (red_mask, green_mask, blue_mask) = x11::visual_rgb_masks(visual);
             let depth = x11::safe_XDefaultDepth(display, screen);
             let gc = x11::safe_XDefaultGC(display, screen);
             let colormap = x11::safe_XCreateColormap(display, root, visual, 0);
             let mut attributes = x11::XSetWindowAttributes::default();
             attributes.border_pixel = 0;
             attributes.background_pixel = 0;
-            attributes.colormap = colormap as u64;
-            attributes.override_redirect = i64::from(spec.style == WindowStyle::Exclusive);
+            attributes.colormap = colormap as c_ulong;
+            attributes.event_mask = EVENT_MASK as std::ffi::c_long;
+            attributes.override_redirect = c_int::from(spec.style == WindowStyle::Exclusive);
             let mask = x11::cw::BORDER_PIXEL
                 | x11::cw::BACK_PIXEL
                 | x11::cw::COLORMAP
+                | x11::cw::EVENT_MASK
                 | x11::cw::OVERRIDE_REDIRECT;
-            let window = x11::safe_XCreateWindow(
-                display,
-                root,
-                spec.x,
-                spec.y,
-                spec.width,
-                spec.height,
-                0,
-                depth,
-                INPUT_OUTPUT,
-                visual,
-                mask,
-                &attributes,
-            );
-            if window == 0 {
+            let (window, had_error) = x11::safe_with_nonfatal_xerror(display, || {
+                x11::safe_XCreateWindow(
+                    display,
+                    root,
+                    spec.x,
+                    spec.y,
+                    spec.width,
+                    spec.height,
+                    0,
+                    depth,
+                    INPUT_OUTPUT,
+                    visual,
+                    mask,
+                    &attributes,
+                )
+            });
+            if window == 0 || had_error {
+                if window != 0 {
+                    x11::safe_XDestroyWindow(display, window);
+                }
                 x11::safe_XFreeColormap(display, colormap);
                 x11::safe_XCloseDisplay(display);
                 return Err("the projector could not create a window".to_owned());
             }
+            let delete_atom = x11::safe_XInternAtom(display, c"WM_DELETE_WINDOW".as_ptr(), 0);
+            if delete_atom != 0 {
+                let mut proto = delete_atom;
+                x11::safe_XSetWMProtocols(display, window, &mut proto, 1);
+            }
+            x11::safe_XSelectInput(display, window, EVENT_MASK);
+
             let traits = WindowTraits {
                 style: spec.style,
                 always_on_top: spec.always_on_top,
@@ -253,8 +522,15 @@ mod platform {
                 colormap,
                 cursor: 0,
                 visual,
+                red_mask,
+                green_mask,
+                blue_mask,
                 depth,
+                delete_atom,
                 buffer: Vec::new(),
+                last_picture: None,
+                x: spec.x,
+                y: spec.y,
                 width: spec.width,
                 height: spec.height,
                 traits,
@@ -269,63 +545,154 @@ mod platform {
             if spec.hide_cursor {
                 window.set_hidden_cursor();
             }
-            if spec.resizable {
-                window.set_resizable();
+            window.set_size_hints(spec);
+            let (_, map_err) = x11::safe_with_nonfatal_xerror(display, || {
+                x11::safe_XMapWindow(display, window.window);
+                if spec.style == WindowStyle::Borderless {
+                    x11::safe_XMoveWindow(display, window.window, spec.x, spec.y);
+                }
+                if spec.always_on_top || spec.style == WindowStyle::Exclusive {
+                    x11::safe_XRaiseWindow(display, window.window);
+                }
+            });
+            if map_err {
+                return Err("the projector could not map its window".to_owned());
             }
-            x11::safe_XMapWindow(display, window.window);
-            x11::safe_XFlush(display);
             Ok(window)
         }
 
         pub fn present(&mut self, picture: &ProjectorPicture) -> R<()> {
-            if picture.width != self.width || picture.height != self.height {
-                return Err(format!(
-                    "the projector picture is {}x{}, but the window is {}x{}",
-                    picture.width, picture.height, self.width, self.height
-                ));
-            }
-            let pixels = (picture.width as usize) * (picture.height as usize);
+            let fitted = if picture.width != self.width || picture.height != self.height {
+                picture.resized(self.width, self.height)?
+            } else {
+                picture.clone()
+            };
+            let pixels = (self.width as usize) * (self.height as usize);
             self.buffer.resize(pixels, 0);
-            for (index, chunk) in picture.rgba.chunks_exact(4).enumerate() {
-                // The X server reads a pixel as blue, green, red on a
-                // little-endian host, so the colour is packed the other way
-                // round.
-                self.buffer[index] = (u32::from(chunk[2]) << 16)
-                    | (u32::from(chunk[1]) << 8)
-                    | u32::from(chunk[0]);
+            for (index, chunk) in fitted.rgba.chunks_exact(4).enumerate() {
+                self.buffer[index] = pack_x11_pixel(
+                    [chunk[0], chunk[1], chunk[2], chunk[3]],
+                    self.red_mask,
+                    self.green_mask,
+                    self.blue_mask,
+                );
             }
-            let image = x11::safe_XCreateImage(
-                self.display,
-                self.visual,
-                self.depth as u32,
-                Z_PIXMAP,
-                0,
-                self.buffer.as_mut_ptr() as x11::P,
-                self.width,
-                self.height,
-                32,
-                (self.width * 4) as i32,
-            );
-            if image.is_null() {
-                return Err("the projector could not build an image for its window".to_owned());
+            self.last_picture = Some(fitted);
+            self.blit_buffer()
+        }
+
+        fn blit_buffer(&mut self) -> R<()> {
+            if self.buffer.len() != (self.width as usize) * (self.height as usize) {
+                return Ok(());
             }
-            x11::safe_XPutImage(
-                self.display,
-                self.window,
-                self.gc,
-                image,
-                0,
-                0,
-                0,
-                0,
-                self.width,
-                self.height,
-            );
-            // The image must not free the buffer the window owns.
-            x11::ximage_detach_data(image);
-            x11::safe_XDestroyImage(image);
-            x11::safe_XFlush(self.display);
+            let (ok, had_error) = x11::safe_with_nonfatal_xerror(self.display, || {
+                let image = x11::safe_XCreateImage(
+                    self.display,
+                    self.visual,
+                    self.depth as u32,
+                    Z_PIXMAP,
+                    0,
+                    self.buffer.as_mut_ptr() as x11::P,
+                    self.width,
+                    self.height,
+                    32,
+                    (self.width * 4) as i32,
+                );
+                if image.is_null() {
+                    return false;
+                }
+                x11::safe_XPutImage(
+                    self.display,
+                    self.window,
+                    self.gc,
+                    image,
+                    0,
+                    0,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                );
+                // The image must not free the buffer the window owns.
+                x11::ximage_detach_data(image);
+                x11::safe_XDestroyImage(image);
+                true
+            });
+            if !ok || had_error {
+                return Err("the projector could not draw its frame on the X11 window".to_owned());
+            }
             Ok(())
+        }
+
+        pub fn pump_events(&mut self) -> WindowEvents {
+            let mut out = WindowEvents::default();
+            let mut needs_repaint = false;
+            let mut resized = false;
+            while x11::safe_XPending(self.display) > 0 {
+                let mut event = [0i64; 24];
+                x11::safe_XNextEvent(self.display, event.as_mut_ptr());
+                match event[0] as i32 {
+                    // KeyPress: Escape dismisses the projector window.
+                    2 => {
+                        let mut keysym: x11::H = 0;
+                        let mut buf = [0u8; 16];
+                        x11::safe_XLookupString(
+                            event.as_mut_ptr(),
+                            buf.as_mut_ptr(),
+                            buf.len() as i32,
+                            &mut keysym,
+                            ptr::null_mut(),
+                        );
+                        if keysym == 0xff1b {
+                            out.close_requested = true;
+                        }
+                    }
+                    // Expose: repaint the stored frame onto the newly exposed area.
+                    12 => {
+                        needs_repaint = true;
+                    }
+                    // DestroyNotify
+                    17 => {
+                        out.close_requested = true;
+                    }
+                    // ConfigureNotify: track geometry updates and repaint resized surfaces.
+                    22 => {
+                        let (nx, ny, nw, nh) = x11::xconfigure_event_geometry(&event);
+                        let nw = nw.max(1) as u32;
+                        let nh = nh.max(1) as u32;
+                        if nx != self.x || ny != self.y || nw != self.width || nh != self.height {
+                            if nw != self.width || nh != self.height {
+                                resized = true;
+                            }
+                            self.x = nx;
+                            self.y = ny;
+                            self.width = nw;
+                            self.height = nh;
+                            out.geometry = Some((nx, ny, nw, nh));
+                            needs_repaint = true;
+                        }
+                    }
+                    // ClientMessage: WM_DELETE_WINDOW closes the projector cleanly.
+                    33 => {
+                        if self.delete_atom != 0
+                            && x11::xclient_message_atom0(&event) == self.delete_atom
+                        {
+                            out.close_requested = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !out.close_requested && needs_repaint {
+                if resized {
+                    if let Some(picture) = self.last_picture.clone() {
+                        let _ = self.present(&picture);
+                    }
+                } else {
+                    let _ = self.blit_buffer();
+                }
+            }
+            out
         }
 
         pub fn id(&self) -> u64 {
@@ -337,8 +704,7 @@ mod platform {
         }
 
         pub fn close(self) -> R<()> {
-            // The window is destroyed when this value is dropped.
-            x11::safe_XFlush(self.display);
+            // Destroyed cleanly in Drop.
             Ok(())
         }
 
@@ -347,11 +713,11 @@ mod platform {
             if let Ok(name) = CString::new(title) {
                 x11::safe_XStoreName(self.display, self.window, name.as_ptr());
             }
-            if let Ok(name) = CString::new("_NET_WM_NAME") {
-                let property = x11::safe_XInternAtom(self.display, name.as_ptr(), 0);
-                let kind = x11::safe_XInternAtom(self.display, c"UTF8_STRING".as_ptr(), 0);
-                let mut bytes = title.as_bytes().to_vec();
-                bytes.push(0);
+            let property = x11::safe_XInternAtom(self.display, c"_NET_WM_NAME".as_ptr(), 0);
+            let kind = x11::safe_XInternAtom(self.display, c"UTF8_STRING".as_ptr(), 0);
+            if property != 0 && kind != 0 {
+                // EWMH UTF8_STRING properties carry raw UTF-8 bytes without a trailing NUL.
+                let bytes = title.as_bytes();
                 x11::safe_XChangeProperty(
                     self.display,
                     self.window,
@@ -363,17 +729,15 @@ mod platform {
                     bytes.len() as i32,
                 );
             }
-            if let Ok(name) = CString::new("WM_CLASS") {
-                let property = x11::safe_XInternAtom(self.display, name.as_ptr(), 0);
-                let kind = x11::safe_XInternAtom(self.display, c"STRING".as_ptr(), 0);
-                let mut bytes = Vec::new();
-                bytes.extend_from_slice(b"disc-library\0");
-                bytes.extend_from_slice(b"projector\0");
+            let wm_class = x11::safe_XInternAtom(self.display, c"WM_CLASS".as_ptr(), 0);
+            let string_atom = x11::safe_XInternAtom(self.display, c"STRING".as_ptr(), 0);
+            if wm_class != 0 && string_atom != 0 {
+                let bytes = b"disc-library\0projector\0";
                 x11::safe_XChangeProperty(
                     self.display,
                     self.window,
-                    property,
-                    kind,
+                    wm_class,
+                    string_atom,
                     8,
                     PROP_MODE_REPLACE,
                     bytes.as_ptr(),
@@ -384,11 +748,10 @@ mod platform {
 
         /// Takes the decorations of the window away.
         fn set_bare_decorations(&self) {
-            if let Ok(name) = CString::new("_MOTIF_WM_HINTS") {
-                let property = x11::safe_XInternAtom(self.display, name.as_ptr(), 0);
-                // The hints carry the flags, the functions, the decorations,
-                // the input mode and the status, each one a 32-bit word.
-                let hints: [u32; 5] = [2, 0, 0, 0, 0];
+            let property = x11::safe_XInternAtom(self.display, c"_MOTIF_WM_HINTS".as_ptr(), 0);
+            if property != 0 {
+                // Xlib format=32 expects an array of c_long / c_ulong (5 elements).
+                let hints: [c_ulong; 5] = [2, 0, 0, 0, 0];
                 x11::safe_XChangeProperty(
                     self.display,
                     self.window,
@@ -402,24 +765,23 @@ mod platform {
             }
         }
 
-        /// Keeps the window above the other windows.
+        /// Keeps the window above the other windows via EWMH `_NET_WM_STATE(ATOM)`.
         fn set_always_on_top(&self) {
-            if let Ok(name) = CString::new("_NET_WM_STATE") {
-                let property = x11::safe_XInternAtom(self.display, name.as_ptr(), 0);
-                if let Ok(above) = CString::new("_NET_WM_STATE_ABOVE") {
-                    let state = x11::safe_XInternAtom(self.display, above.as_ptr(), 0);
-                    let states = [state as u32];
-                    x11::safe_XChangeProperty(
-                        self.display,
-                        self.window,
-                        property,
-                        property,
-                        32,
-                        PROP_MODE_REPLACE,
-                        states.as_ptr() as *const u8,
-                        states.len() as i32,
-                    );
-                }
+            let property = x11::safe_XInternAtom(self.display, c"_NET_WM_STATE".as_ptr(), 0);
+            let above = x11::safe_XInternAtom(self.display, c"_NET_WM_STATE_ABOVE".as_ptr(), 0);
+            if property != 0 && above != 0 {
+                // Xlib format=32 expects an array of c_ulong, and property type must be XA_ATOM.
+                let states: [c_ulong; 1] = [above as c_ulong];
+                x11::safe_XChangeProperty(
+                    self.display,
+                    self.window,
+                    property,
+                    XA_ATOM,
+                    32,
+                    PROP_MODE_REPLACE,
+                    states.as_ptr() as *const u8,
+                    states.len() as i32,
+                );
             }
             x11::safe_XRaiseWindow(self.display, self.window);
         }
@@ -433,51 +795,57 @@ mod platform {
             }
         }
 
-        /// Lets the window manager resize the window.
-        fn set_resizable(&self) {
-            // The normal hints are the XSizeHints structure: a long of
-            // flags and eighteen whole numbers, so twenty words on a
-            // 64-bit host. The sizes the window manager honours sit after
-            // the obsolete position and size words.
-            let mut hints = [0i32; 20];
-            // PMinSize and PMaxSize.
-            hints[0] = 16 | 32;
-            let minimum = 64i32;
-            let maximum = self.width.min(self.height) as i32;
-            hints[6] = minimum;
-            hints[7] = minimum;
-            hints[8] = maximum;
-            hints[9] = maximum;
-            x11::safe_XSetWMNormalHints(self.display, self.window, hints.as_ptr());
+        /// Sets ICCCM `WM_NORMAL_HINTS`: resizable windows keep a sane minimum
+        /// with no artificial maximum; non-resizable windows lock min == max == size.
+        fn set_size_hints(&self, spec: &ProjectorWindowSpec) {
+            let w = self.width as i32;
+            let h = self.height as i32;
+            let mut hints = x11::XSizeHints::default();
+            hints.x = spec.x;
+            hints.y = spec.y;
+            hints.width = w;
+            hints.height = h;
+            if spec.resizable {
+                hints.flags = x11::size_hints::US_POSITION
+                    | x11::size_hints::P_POSITION
+                    | x11::size_hints::P_SIZE
+                    | x11::size_hints::P_MIN_SIZE;
+                hints.min_width = 64.min(w).max(1);
+                hints.min_height = 64.min(h).max(1);
+            } else {
+                hints.flags = x11::size_hints::US_POSITION
+                    | x11::size_hints::P_POSITION
+                    | x11::size_hints::P_SIZE
+                    | x11::size_hints::P_MIN_SIZE
+                    | x11::size_hints::P_MAX_SIZE;
+                hints.min_width = w;
+                hints.min_height = h;
+                hints.max_width = w;
+                hints.max_height = h;
+            }
+            x11::safe_XSetWMSizeHints(self.display, self.window, &hints);
         }
     }
 }
 
 #[cfg(windows)]
 mod platform {
-    use super::{ProjectorPicture, ProjectorWindowSpec, WindowTraits};
+    use super::{
+        win32_window_styles, ProjectorPicture, ProjectorWindowSpec, WindowEvents, WindowStyle,
+        WindowTraits,
+    };
     use crate::disc::R;
     use disc_os_ffi::platform_win as win;
     use std::sync::Once;
 
-    /// The popup window style: a window without a frame of its own.
-    const WS_POPUP: u32 = 0x8000_0000;
-    /// The visible window style.
-    const WS_VISIBLE: u32 = 0x1000_0000;
-    /// The thick frame style, the frame a window is resized by.
-    const WS_THICKFRAME: u32 = 0x0004_0000;
-    /// The topmost extended style.
-    const WS_EX_TOPMOST: u32 = 0x0000_0008;
-    /// The tool window extended style: the window stays out of the task bar.
-    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
-    /// The no-activate extended style: the window takes no focus.
-    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
     /// The window that stays above the other windows.
     const HWND_TOPMOST: win::H = -1;
     /// The window that stays below the other windows.
     const HWND_NOTOPMOST: win::H = -2;
     /// The flag that keeps the window from taking focus.
     const SWP_NOACTIVATE: u32 = 0x0010;
+    /// The flag that applies changed frame styles.
+    const SWP_FRAMECHANGED: u32 = 0x0020;
     /// The flag that shows the window.
     const SWP_SHOWWINDOW: u32 = 0x0040;
 
@@ -489,7 +857,11 @@ mod platform {
         hwnd: win::H,
         dc: win::H,
         bitmap: win::H,
+        prev_bitmap: win::H,
         pixels: *mut u32,
+        last_picture: Option<ProjectorPicture>,
+        x: i32,
+        y: i32,
         width: i32,
         height: i32,
         traits: WindowTraits,
@@ -497,45 +869,37 @@ mod platform {
 
     impl Drop for Window {
         fn drop(&mut self) {
+            if self.hwnd != 0 {
+                win::unregister_projector_window(self.hwnd);
+            }
             if self.dc != 0 {
+                if self.prev_bitmap != 0 {
+                    win::select_object(self.dc, self.prev_bitmap);
+                    self.prev_bitmap = 0;
+                }
                 win::delete_dc(self.dc);
+                self.dc = 0;
             }
             if self.bitmap != 0 {
                 win::delete_object(self.bitmap);
+                self.bitmap = 0;
             }
             if self.hwnd != 0 {
                 win::destroy_window(self.hwnd);
+                self.hwnd = 0;
             }
         }
     }
-
-    // SAFETY: the window owns its device context and its surface, and is
-    // only ever touched while the process-wide lock over the projector
-    // windows is held.
-    unsafe impl Send for Window {}
 
     impl Window {
         pub fn open(spec: &ProjectorWindowSpec) -> R<Window> {
             let inst = win::module_handle();
             CLASS.call_once(|| {
                 let name = win::wide("DiscLibraryProjector");
-                win::register_class(
-                    &name,
-                    win::projector_window_proc(),
-                    inst,
-                    0,
-                    0,
-                );
+                win::register_class(&name, win::projector_window_proc(), inst, 0, 0);
             });
             let name = win::wide("DiscLibraryProjector");
-            let mut style = WS_POPUP | WS_VISIBLE;
-            if spec.resizable {
-                style |= WS_THICKFRAME;
-            }
-            let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-            if spec.always_on_top {
-                ex_style |= WS_EX_TOPMOST;
-            }
+            let (style, ex_style, topmost_activate) = win32_window_styles(spec);
             let title = win::wide(&spec.title);
             let hwnd = win::create_window_ex(
                 ex_style,
@@ -552,72 +916,138 @@ mod platform {
             if hwnd == 0 {
                 return Err("the projector could not create a window".to_owned());
             }
+            win::register_projector_window(hwnd, spec.hide_cursor);
             win::show_window(hwnd, 5);
-            if spec.always_on_top {
-                win::set_window_pos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    spec.x,
-                    spec.y,
-                    spec.width as i32,
-                    spec.height as i32,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
+            let (insert_after, swp_flags) = if spec.style == WindowStyle::Exclusive {
+                (HWND_TOPMOST, SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+            } else if spec.always_on_top {
+                (HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW)
             } else {
-                win::set_window_pos(
-                    hwnd,
-                    HWND_NOTOPMOST,
-                    spec.x,
-                    spec.y,
-                    spec.width as i32,
-                    spec.height as i32,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-            if spec.hide_cursor {
-                win::hide_cursor();
+                (HWND_NOTOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            };
+            win::set_window_pos(
+                hwnd,
+                insert_after,
+                spec.x,
+                spec.y,
+                spec.width as i32,
+                spec.height as i32,
+                swp_flags,
+            );
+            if topmost_activate {
+                win::set_foreground_window(hwnd);
+                win::set_focus(hwnd);
             }
             let dc = win::create_compatible_dc();
-            let (bitmap, pixels) = win::create_dib_section_32(dc, spec.width as i32, spec.height as i32);
-            if pixels.is_null() {
+            if dc == 0 {
+                win::unregister_projector_window(hwnd);
+                win::destroy_window(hwnd);
+                return Err("the projector could not create a device context".to_owned());
+            }
+            let (bitmap, pixels) =
+                win::create_dib_section_32(dc, spec.width as i32, spec.height as i32);
+            if bitmap == 0 || pixels.is_null() {
+                if bitmap != 0 {
+                    win::delete_object(bitmap);
+                }
                 win::delete_dc(dc);
+                win::unregister_projector_window(hwnd);
                 win::destroy_window(hwnd);
                 return Err("the projector could not build a surface for its window".to_owned());
             }
+            // Select the DIB section into the memory DC so BitBlt copies our rendered pixels
+            // instead of the default 1x1 monochrome stock bitmap.
+            let prev_bitmap = win::select_object(dc, bitmap);
             Ok(Window {
                 hwnd,
                 dc,
                 bitmap,
+                prev_bitmap,
                 pixels,
+                last_picture: None,
+                x: spec.x,
+                y: spec.y,
                 width: spec.width as i32,
                 height: spec.height as i32,
                 traits: WindowTraits {
                     style: spec.style,
                     always_on_top: spec.always_on_top,
                     hide_cursor: spec.hide_cursor,
-                    resizable: spec.resizable,
+                    resizable: spec.resizable && spec.style != WindowStyle::Exclusive,
                 },
             })
         }
 
-        pub fn present(&mut self, picture: &ProjectorPicture) -> R<()> {
-            if picture.width as i32 != self.width || picture.height as i32 != self.height {
-                return Err(format!(
-                    "the projector picture is {}x{}, but the window is {}x{}",
-                    picture.width, picture.height, self.width, self.height
-                ));
+        fn resize_surface(&mut self, width: i32, height: i32) -> R<()> {
+            if width <= 0 || height <= 0 {
+                return Ok(());
             }
+            let (new_bitmap, new_pixels) = win::create_dib_section_32(self.dc, width, height);
+            if new_bitmap == 0 || new_pixels.is_null() {
+                if new_bitmap != 0 {
+                    win::delete_object(new_bitmap);
+                }
+                return Err("the projector could not resize its Win32 surface".to_owned());
+            }
+            let old_bitmap = win::select_object(self.dc, new_bitmap);
+            if old_bitmap != 0 && old_bitmap != self.prev_bitmap {
+                win::delete_object(old_bitmap);
+            } else if self.bitmap != 0 {
+                win::delete_object(self.bitmap);
+            }
+            self.bitmap = new_bitmap;
+            self.pixels = new_pixels;
+            self.width = width;
+            self.height = height;
+            Ok(())
+        }
+
+        pub fn present(&mut self, picture: &ProjectorPicture) -> R<()> {
+            let fitted = if picture.width as i32 != self.width || picture.height as i32 != self.height
+            {
+                picture.resized(self.width as u32, self.height as u32)?
+            } else {
+                picture.clone()
+            };
             let pixels = win::dib_pixels(self.pixels, self.width, self.height);
-            for (index, chunk) in picture.rgba.chunks_exact(4).enumerate() {
-                // A 32-bit device-independent bitmap reads a pixel as blue,
-                // green, red and alpha, in that order in memory.
+            for (index, chunk) in fitted.rgba.chunks_exact(4).enumerate() {
+                // Top-down 32-bit BI_RGB DIB stores B, G, R, A in memory:
+                // little-endian u32 is (A << 24) | (R << 16) | (G << 8) | B.
                 pixels[index] = (u32::from(chunk[3]) << 24)
                     | (u32::from(chunk[0]) << 16)
                     | (u32::from(chunk[1]) << 8)
                     | u32::from(chunk[2]);
             }
+            self.last_picture = Some(fitted);
+            win::gdi_flush();
             win::blit_to_window(self.hwnd, self.dc, self.width, self.height);
             Ok(())
+        }
+
+        pub fn pump_events(&mut self) -> WindowEvents {
+            let mut msg = win::Msg::default();
+            while win::peek_window_message(self.hwnd, &mut msg) {
+                win::translate_message(&msg);
+                win::dispatch_message(&msg);
+            }
+            let ev = win::take_projector_events(self.hwnd);
+            let mut out = WindowEvents {
+                close_requested: ev.close_requested,
+                geometry: None,
+            };
+            if let Some((nw, nh)) = ev.resized {
+                if nw as i32 != self.width || nh as i32 != self.height {
+                    if self.resize_surface(nw as i32, nh as i32).is_ok() {
+                        out.geometry = Some((self.x, self.y, nw, nh));
+                        if let Some(picture) = self.last_picture.clone() {
+                            let _ = self.present(&picture);
+                        }
+                    }
+                }
+            } else if ev.needs_repaint && !ev.close_requested {
+                win::blit_to_window(self.hwnd, self.dc, self.width, self.height);
+            }
+            out
         }
 
         pub fn id(&self) -> u64 {
@@ -629,9 +1059,56 @@ mod platform {
         }
 
         pub fn close(self) -> R<()> {
-            // The window, the surface and the device context are released
-            // when this value is dropped.
+            // Cleaned up cleanly in Drop.
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod window_unit_tests {
+    use super::*;
+
+    #[test]
+    fn x11_pixel_packing_preserves_red_and_blue_channels() {
+        // Standard 24-bit TrueColor X11 masks: R=0xff0000, G=0x00ff00, B=0x0000ff.
+        let red = pack_x11_pixel([255, 0, 0, 255], 0x00ff_0000, 0x0000_ff00, 0x0000_00ff);
+        let green = pack_x11_pixel([0, 255, 0, 255], 0x00ff_0000, 0x0000_ff00, 0x0000_00ff);
+        let blue = pack_x11_pixel([0, 0, 255, 255], 0x00ff_0000, 0x0000_ff00, 0x0000_00ff);
+        assert_eq!(red, 0x00ff_0000);
+        assert_eq!(green, 0x0000_ff00);
+        assert_eq!(blue, 0x0000_00ff);
+    }
+
+    #[test]
+    fn win32_window_styles_differentiate_borderless_and_exclusive() {
+        let borderless = ProjectorWindowSpec {
+            title: "Projector".to_owned(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            style: WindowStyle::Borderless,
+            always_on_top: false,
+            hide_cursor: false,
+            resizable: true,
+        };
+        let exclusive = ProjectorWindowSpec {
+            style: WindowStyle::Exclusive,
+            ..borderless.clone()
+        };
+        let (b_style, b_ex, b_act) = win32_window_styles(&borderless);
+        let (e_style, e_ex, e_act) = win32_window_styles(&exclusive);
+        // Borderless resizable includes WS_THICKFRAME (0x00040000) and WS_EX_NOACTIVATE (0x08000000).
+        assert_ne!(b_style & 0x0004_0000, 0);
+        assert_ne!(b_ex & 0x0800_0000, 0);
+        assert_eq!(b_ex & 0x0000_0008, 0); // not topmost when always_on_top == false
+        assert!(!b_act);
+        // Exclusive strips WS_THICKFRAME and WS_EX_NOACTIVATE, sets WS_EX_TOPMOST + WS_EX_APPWINDOW, and activates.
+        assert_eq!(e_style & 0x0004_0000, 0);
+        assert_eq!(e_ex & 0x0800_0000, 0);
+        assert_ne!(e_ex & 0x0000_0008, 0);
+        assert_ne!(e_ex & 0x0004_0000, 0);
+        assert!(e_act);
     }
 }

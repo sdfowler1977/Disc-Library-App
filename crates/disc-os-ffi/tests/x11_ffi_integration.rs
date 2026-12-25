@@ -1,0 +1,90 @@
+//! Integration tests for Linux X11 FFI bindings (`XGetWindowProperty`, `XCreateBitmapFromData`).
+
+#[cfg(target_os = "linux")]
+#[test]
+fn safe_xgetwindowproperty_and_blank_cursor_work_against_live_xvfb() {
+    use disc_os_ffi::platform_linux as x11;
+    use std::ffi::c_ulong;
+
+    let base = 7450u32 + (std::process::id() % 200);
+    let mut xvfb = None;
+    let mut disp_str = String::new();
+    for off in 0..20u32 {
+        let num = base + off;
+        let sock = format!("/tmp/.X11-unix/X{num}");
+        let lock = format!("/tmp/.X{num}-lock");
+        if std::path::Path::new(&sock).exists() || std::path::Path::new(&lock).exists() {
+            continue;
+        }
+        let d = format!(":{num}");
+        if let Ok(mut child) = std::process::Command::new("Xvfb")
+            .args([&d, "-screen", "0", "320x240x24", "-nolisten", "tcp"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            let mut ok = false;
+            for _ in 0..40 {
+                if std::path::Path::new(&sock).exists() {
+                    ok = true;
+                    break;
+                }
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            if ok {
+                disp_str = d;
+                xvfb = Some(child);
+                break;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    let Some(mut child) = xvfb else {
+        return;
+    };
+    x11::init_threads();
+    let cs_disp = x11::make_cstring(&disp_str);
+    let display = x11::safe_XOpenDisplay(cs_disp.as_ptr() as x11::P);
+    assert!(!display.is_null(), "XOpenDisplay failed on {disp_str}");
+    let root = x11::safe_XDefaultRootWindow(display);
+    let win = x11::safe_XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    assert_ne!(win, 0);
+
+    // XCreateBitmapFromData (5 args) + XCreatePixmapCursor produces a real blank cursor with zero X11 error.
+    let (cursor, had_err) =
+        x11::safe_with_nonfatal_xerror(display, || x11::safe_XCreateBlankCursor(display, root));
+    assert!(!had_err, "safe_XCreateBlankCursor triggered an X11 protocol error");
+    assert_ne!(cursor, 0, "safe_XCreateBlankCursor returned 0");
+    x11::safe_XFreeCursor(display, cursor);
+
+    // XGetWindowProperty reads back a 32-bit ATOM property with correct argument order.
+    let prop = x11::safe_XInternAtom(display, c"_NET_WM_STATE".as_ptr(), 0);
+    let atom_type = x11::safe_XInternAtom(display, c"ATOM".as_ptr(), 0);
+    let above = x11::safe_XInternAtom(display, c"_NET_WM_STATE_ABOVE".as_ptr(), 0);
+    let vals: [c_ulong; 1] = [above as c_ulong];
+    x11::safe_XChangeProperty(
+        display,
+        win,
+        prop,
+        atom_type,
+        32,
+        0,
+        vals.as_ptr() as *const u8,
+        1,
+    );
+    x11::safe_XSync(display, 0);
+    let read_back = x11::safe_XGetWindowProperty(display, win, prop, 0, 16, 0, atom_type)
+        .expect("safe_XGetWindowProperty returned None");
+    assert_eq!(read_back.kind, atom_type);
+    assert_eq!(read_back.format, 32);
+    assert_eq!(read_back.atoms, vec![above]);
+
+    x11::safe_XDestroyWindow(display, win);
+    x11::safe_XCloseDisplay(display);
+    let _ = child.kill();
+    let _ = child.wait();
+}

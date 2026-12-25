@@ -1179,3 +1179,28 @@ fn memory_budget_yolo_persists_reloads_and_strictly_rejects_invalid_inputs() {
     // State remained intact ("yolo") after all rejected attempts.
     assert_eq!(rpc_reg.get_text("memory_budget.mode").unwrap(), "yolo");
 }
+
+#[test]
+fn output_projector_settings_bounds_match_projector_limits() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(projector_limits::MAX_PICTURE_EDGE, 16_384);
+    assert_eq!(projector_limits::MAX_BADGE_LEN, 64);
+    assert!(reg
+        .set_user(
+            "output_projector.default_window_width",
+            SettingValue::Int(projector_limits::MAX_PICTURE_EDGE)
+        )
+        .is_ok());
+    assert!(reg
+        .set_user(
+            "output_projector.default_window_width",
+            SettingValue::Int(projector_limits::MAX_PICTURE_EDGE + 1)
+        )
+        .is_err());
+    assert!(reg
+        .set_user(
+            "output_projector.default_window_height",
+            SettingValue::Int(0)
+        )
+        .is_err());
+}

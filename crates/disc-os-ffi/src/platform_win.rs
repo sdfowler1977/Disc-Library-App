@@ -2,6 +2,7 @@
 //! Windowing logic lives in src/win_platform.rs.
 #![allow(non_snake_case)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 pub type H = isize;
 
@@ -89,6 +90,7 @@ extern "system" {
     fn SetClipboardData(f: u32, h: H) -> H;
     fn GetClipboardData(f: u32) -> H;
     fn DestroyWindow(w: H) -> i32;
+    fn ValidateRect(w: H, r: *const Rect) -> i32;
     fn SetWindowPos(w: H, after: H, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn SetForegroundWindow(w: H) -> i32;
     fn GetForegroundWindow() -> H;
@@ -187,17 +189,138 @@ pub fn dvd_window_proc() -> WindowProc {
     dvd_proc
 }
 
-/// The window procedure of a projector window: the pointer is hidden over
-/// the window and the background is left to the caller that paints it.
+/// Per-HWND state tracked for native Win32 projector windows.
+#[derive(Clone, Copy, Default)]
+pub struct ProjectorWinEvents {
+    pub close_requested: bool,
+    pub needs_repaint: bool,
+    pub resized: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Copy)]
+struct ProjectorWinEntry {
+    hwnd: H,
+    hide_cursor: bool,
+    events: ProjectorWinEvents,
+}
+
+fn projector_windows() -> &'static Mutex<Vec<ProjectorWinEntry>> {
+    static ENTRIES: OnceLock<Mutex<Vec<ProjectorWinEntry>>> = OnceLock::new();
+    ENTRIES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Register per-HWND cursor and event tracking for a projector window.
+pub fn register_projector_window(hwnd: H, hide_cursor: bool) {
+    if let Ok(mut list) = projector_windows().lock() {
+        if let Some(entry) = list.iter_mut().find(|e| e.hwnd == hwnd) {
+            entry.hide_cursor = hide_cursor;
+        } else {
+            list.push(ProjectorWinEntry {
+                hwnd,
+                hide_cursor,
+                events: ProjectorWinEvents::default(),
+            });
+        }
+    }
+}
+
+/// Remove per-HWND tracking for a closed projector window.
+pub fn unregister_projector_window(hwnd: H) {
+    if let Ok(mut list) = projector_windows().lock() {
+        list.retain(|e| e.hwnd != hwnd);
+    }
+}
+
+/// Whether `hwnd` has `hide_cursor` enabled.
+pub fn projector_window_hides_cursor(hwnd: H) -> bool {
+    projector_windows()
+        .lock()
+        .ok()
+        .and_then(|list| list.iter().find(|e| e.hwnd == hwnd).map(|e| e.hide_cursor))
+        .unwrap_or(false)
+}
+
+/// Drain pending Win32 events recorded by `projector_proc` for `hwnd`.
+pub fn take_projector_events(hwnd: H) -> ProjectorWinEvents {
+    projector_windows()
+        .lock()
+        .ok()
+        .and_then(|mut list| {
+            list.iter_mut()
+                .find(|e| e.hwnd == hwnd)
+                .map(|e| std::mem::take(&mut e.events))
+        })
+        .unwrap_or_default()
+}
+
+/// The window procedure of a projector window: honors per-window cursor
+/// hiding over the client area, avoids background flicker, and records
+/// close, Escape, resize, and paint events for the projector event loop.
 unsafe extern "system" fn projector_proc(w: H, m: u32, a: usize, b: H) -> H {
     match m {
-        // WM_SETCURSOR: a projector window shows no pointer.
+        // WM_SETCURSOR: hide the pointer only over the client area (HTCLIENT == 1)
+        // and only when this window asked for `hide_cursor`.
         0x0020 => {
-            SetCursor(0);
-            1
+            let hit_test = (b as usize) & 0xFFFF;
+            if hit_test == 1 {
+                if projector_window_hides_cursor(w) {
+                    SetCursor(0);
+                } else {
+                    // IDC_ARROW (32512) restores the standard pointer when the class cursor is null.
+                    SetCursor(LoadCursorW(0, 32512));
+                }
+                return 1;
+            }
+            def_window_proc(w, m, a, b)
         }
         // WM_ERASEBKGND: the window paints every pixel itself.
         0x0014 => 1,
+        // WM_PAINT: validate the dirty region and signal the presenter to re-blit.
+        0x000F => {
+            ValidateRect(w, std::ptr::null());
+            if let Ok(mut list) = projector_windows().lock() {
+                if let Some(entry) = list.iter_mut().find(|e| e.hwnd == w) {
+                    entry.events.needs_repaint = true;
+                }
+            }
+            0
+        }
+        // WM_SIZE: record new client dimensions.
+        0x0005 => {
+            let cw = ((b as usize) & 0xFFFF) as u32;
+            let ch = (((b as usize) >> 16) & 0xFFFF) as u32;
+            if cw > 0 && ch > 0 {
+                if let Ok(mut list) = projector_windows().lock() {
+                    if let Some(entry) = list.iter_mut().find(|e| e.hwnd == w) {
+                        entry.events.resized = Some((cw, ch));
+                        entry.events.needs_repaint = true;
+                    }
+                }
+            }
+            0
+        }
+        // WM_CLOSE or WM_KEYDOWN(VK_ESCAPE): mark close requested for the projector loop.
+        0x0010 => {
+            if let Ok(mut list) = projector_windows().lock() {
+                if let Some(entry) = list.iter_mut().find(|e| e.hwnd == w) {
+                    entry.events.close_requested = true;
+                }
+            }
+            0
+        }
+        0x0100 if a == 0x1B => {
+            if let Ok(mut list) = projector_windows().lock() {
+                if let Some(entry) = list.iter_mut().find(|e| e.hwnd == w) {
+                    entry.events.close_requested = true;
+                }
+            }
+            0
+        }
+        // WM_NCDESTROY: release per-window tracking.
+        0x0082 => {
+            unregister_projector_window(w);
+            def_window_proc(w, m, a, b)
+        }
         _ => def_window_proc(w, m, a, b),
     }
 }
@@ -214,6 +337,11 @@ pub fn def_window_proc(w: H, m: u32, a: usize, b: H) -> H {
 pub fn peek_message(m: &mut Msg) -> bool {
     // SAFETY: m is a valid writable Msg pointer; null HWND and 0..0 filter inspect the calling thread's queue with PM_REMOVE (1).
     unsafe { PeekMessageW(m, 0, 0, 0, 1) != 0 }
+}
+/// Remove one pending message for a specific window on the calling thread.
+pub fn peek_window_message(hwnd: H, m: &mut Msg) -> bool {
+    // SAFETY: m is a valid writable Msg pointer; PM_REMOVE (1) dequeues one message for hwnd.
+    unsafe { PeekMessageW(m, hwnd, 0, 0, 1) != 0 }
 }
 pub fn get_key_state(k: i32) -> i16 {
     // SAFETY: GetKeyState accepts any virtual-key code and takes no pointers.

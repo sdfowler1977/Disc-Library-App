@@ -1319,14 +1319,31 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
 
 #[test]
 fn the_server_owns_a_native_projector_window() {
-    // The projector window is a real window on the display server the host
-    // reports, and the frame the projector draws reaches the screen.
+    // The projector window is a real window on the display server, and the
+    // frame the projector draws reaches the screen with accurate RGB colors.
+    #[cfg(target_os = "linux")]
+    let _xvfb = XvfbGuard::start(false);
+    #[cfg(target_os = "linux")]
+    let display = match _xvfb.as_ref() {
+        Some(guard) => guard.display.clone(),
+        None => match std::env::var("DISPLAY").ok().filter(|v| !v.is_empty()) {
+            Some(v) => v,
+            None => {
+                eprintln!("this host reports no display; the native window check needs one");
+                return;
+            }
+        },
+    };
+    #[cfg(not(target_os = "linux"))]
     let Some(display) = std::env::var("DISPLAY").ok().filter(|value| !value.is_empty()) else {
         eprintln!("this host reports no display; the native window check needs one");
         return;
     };
     let data = scratch_dir("native-window");
     enable_mcp_settings(&data);
+    #[cfg(target_os = "linux")]
+    let (_server, port, key) = start_serve_on_display(&data, &display);
+    #[cfg(not(target_os = "linux"))]
     let (_server, port, key) = start_serve(&data);
     let opened = tool_call(
         port,
@@ -1370,7 +1387,7 @@ fn the_server_owns_a_native_projector_window() {
         );
     }
 
-    // The frame the projector draws is on the screen.
+    // The frame the projector draws is on the screen (capture the projector window directly).
     let source = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
     let drawn = tool_call(
         port,
@@ -1390,7 +1407,7 @@ fn the_server_owns_a_native_projector_window() {
             "-display",
             &display,
             "-window",
-            "root",
+            &format!("0x{window:x}"),
             data.join("screen.png").to_string_lossy().as_ref(),
         ])
         .output();
@@ -1400,7 +1417,7 @@ fn the_server_owns_a_native_projector_window() {
                 .args([
                     data.join("screen.png").to_string_lossy().as_ref(),
                     "-crop",
-                    "64x64+180+150",
+                    "64x64+128+88",
                     "+repage",
                     "-format",
                     "%[fx:mean]",
@@ -1519,7 +1536,7 @@ fn open_refuses_a_field_the_mode_cannot_use() {
 
     // A source path that names no file is refused.
     open_windowed(&data, &targets, 64, 64);
-    let source = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
+    let _ = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
     let refusal = run_cli_failure(
         &data,
         "--output-projector",
@@ -1539,4 +1556,673 @@ fn open_refuses_a_field_the_mode_cannot_use() {
         !data.join("frame.bmp").exists(),
         "the refused write created the file it was refused"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for independent audit findings 1..12
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+struct XvfbGuard {
+    display: String,
+    xvfb: Child,
+    wm: Option<Child>,
+}
+
+#[cfg(target_os = "linux")]
+impl XvfbGuard {
+    fn start(with_openbox: bool) -> Option<Self> {
+        static NEXT_OFFSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let base = 7300u32 + (std::process::id() % 300);
+        for _ in 0..40u32 {
+            let offset = NEXT_OFFSET.fetch_add(1, Ordering::SeqCst);
+            let num = base + offset;
+            let sock = PathBuf::from(format!("/tmp/.X11-unix/X{num}"));
+            let lock = PathBuf::from(format!("/tmp/.X{num}-lock"));
+            if sock.exists() || lock.exists() {
+                continue;
+            }
+            let display = format!(":{num}");
+            let Ok(mut xvfb) = Command::new("Xvfb")
+                .args([&display, "-screen", "0", "1280x720x24", "-nolisten", "tcp"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return None;
+            };
+            let mut ready = false;
+            for _ in 0..50 {
+                if sock.exists() {
+                    ready = true;
+                    break;
+                }
+                if xvfb.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            if !ready {
+                let _ = xvfb.kill();
+                let _ = xvfb.wait();
+                continue;
+            }
+            let wm = if with_openbox {
+                let child = Command::new("openbox")
+                    .env("DISPLAY", &display)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok();
+                if child.is_some() {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                }
+                child
+            } else {
+                None
+            };
+            return Some(Self { display, xvfb, wm });
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for XvfbGuard {
+    fn drop(&mut self) {
+        if let Some(ref mut wm) = self.wm {
+            let _ = wm.kill();
+            let _ = wm.wait();
+        }
+        let _ = self.xvfb.kill();
+        let _ = self.xvfb.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn start_serve_on_display(data_dir: &Path, display: &str) -> (ChildGuard, u16, String) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a free port is found")
+        .local_addr()
+        .expect("the port reads")
+        .port();
+    let mut child = ChildGuard(
+        Command::new(BIN)
+            .args(["--serve", &port.to_string()])
+            .env("DISC_LIBRARY_DATA", data_dir)
+            .env("DISPLAY", display)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn --serve"),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().expect("stdout"))
+        .read_line(&mut line)
+        .expect("the serve output reads");
+    assert!(
+        line.contains("/mcp"),
+        "--serve failed to advertise /mcp (got {line:?})"
+    );
+    let key = fs::read_to_string(data_dir.join("harness-v2.key"))
+        .unwrap_or_else(|e| panic!("the pairing key writes: {e}"));
+    (child, port, key.trim().to_owned())
+}
+
+#[test]
+fn mcp_output_projector_declares_and_accepts_overwrite_true() {
+    let data = scratch_dir("mcp-overwrite");
+    enable_mcp_settings(&data);
+    let (_server, port, key) = start_serve(&data);
+
+    let catalog = rpc_call(port, &key, "tools/list", json!({}));
+    let tool = catalog["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|t| t["name"] == "output_projector")
+        .expect("output_projector tool");
+    assert_eq!(
+        tool["inputSchema"]["properties"]["overwrite"]["type"],
+        json!("boolean"),
+        "MCP schema must declare overwrite: boolean: {}",
+        tool["inputSchema"]["properties"]
+    );
+
+    let targets = tool_call(port, &key, "output_projector", json!({"action": "targets"}));
+    let (x, y) = window_origin(&targets);
+    tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": x,
+            "y": y,
+            "width": 64,
+            "height": 64,
+            "badge": ""
+        }),
+    );
+    let red = write_ppm(&data, "red.ppm", 64, 64, [255, 0, 0]);
+    let blue = write_ppm(&data, "blue.ppm", 64, 64, [0, 0, 255]);
+    let out = data.join("frame.bmp");
+
+    tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": red.to_string_lossy(),
+            "output": out.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    let refusal = tool_fails(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": blue.to_string_lossy(),
+            "output": out.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert!(refusal.contains("already exists"), "{refusal}");
+
+    let overwritten = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": blue.to_string_lossy(),
+            "output": out.to_string_lossy(),
+            "overwrite": true,
+            "badge": ""
+        }),
+    );
+    assert_eq!(overwritten["overwrite"], json!(true));
+    let bmp = Bmp::parse(&fs::read(&out).expect("read overwritten BMP"));
+    assert_eq!(bmp.pixel(32, 32), [0, 0, 255]);
+    assert_eq!(leftover_temporaries(&data), Vec::<String>::new());
+}
+
+#[test]
+fn large_canvas_beyond_8k_squared_is_consistent_between_settings_open_and_render() {
+    let data = scratch_dir("large-canvas-budget");
+    // Above the old hardcoded 8192*8192 (67,108,864 pixel) cap yet within 16384 edge.
+    for pair in [
+        "output_projector.default_window_width=9000",
+        "output_projector.default_window_height=8000",
+    ] {
+        let out = run_cli_args(&data, &["--settings-set", pair]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let opened = run_cli(
+        &data,
+        "--output-projector",
+        json!({"action": "open", "mode": "windowed"}),
+    );
+    assert_eq!(opened["projector"]["width"], json!(9000));
+    assert_eq!(opened["projector"]["height"], json!(8000));
+
+    let bmp_path = data.join("wide.bmp");
+    let rendered = run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "output": bmp_path.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert_eq!(rendered["width"], json!(9000));
+    assert_eq!(rendered["height"], json!(8000));
+
+    // Under a tight memory ceiling, open itself refuses dimensions that render_frame cannot carry.
+    let tight_data = scratch_dir("tight-ceiling");
+    let refusal = run_cli_args(
+        &tight_data,
+        &[
+            "--memory-ceiling",
+            "16777216",
+            "--output-projector",
+            r#"{"action":"open","mode":"windowed","width":4096,"height":4096}"#,
+        ],
+    );
+    assert!(
+        !refusal.status.success(),
+        "open must refuse 4096x4096 (64 MiB) under a 16 MiB memory ceiling"
+    );
+    let err = String::from_utf8_lossy(&refusal.stderr);
+    assert!(err.contains("budget"), "refusal should cite memory budget: {err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn x11_exclusive_override_redirect_properties_colors_and_openbox_sizing() {
+    let Some(xvfb) = XvfbGuard::start(true) else {
+        eprintln!("Xvfb/openbox unavailable; skipping X11 native projector regression test");
+        return;
+    };
+    let data = scratch_dir("x11-audit");
+    enable_mcp_settings(&data);
+    let (_server, port, key) = start_serve_on_display(&data, &xvfb.display);
+
+    // 1. Finding 1: Exclusive fullscreen sets Override Redirect State: yes.
+    let excl = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "open",
+            "mode": "fullscreen",
+            "source": "program",
+            "monitor": 0,
+            "style": "exclusive"
+        }),
+    );
+    let excl_win = excl["window"]["window_id"].as_u64().expect("exclusive window_id");
+    let info = Command::new("xwininfo")
+        .args(["-display", &xvfb.display, "-id", &format!("0x{excl_win:x}")])
+        .output()
+        .expect("xwininfo");
+    let info_text = String::from_utf8_lossy(&info.stdout);
+    assert!(
+        info_text.contains("Override Redirect State: yes"),
+        "exclusive fullscreen must set override_redirect=yes:\n{info_text}"
+    );
+    tool_call(port, &key, "output_projector", json!({"action": "close", "projector": excl["projector"]["id"]}));
+
+    // 2. Findings 3, 5, Minor 1: Windowed 640x360 resizable under Openbox is NOT crushed to 360x360,
+    //    _NET_WM_STATE has type ATOM, _MOTIF_WM_HINTS has no stack garbage, _NET_WM_NAME has no trailing NUL.
+    let win_open = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": 40,
+            "y": 40,
+            "width": 640,
+            "height": 360,
+            "always_on_top": true,
+            "resizable": true,
+            "badge": ""
+        }),
+    );
+    let wid = win_open["window"]["window_id"].as_u64().expect("windowed window_id");
+    let pid = win_open["projector"]["id"].as_str().unwrap().to_owned();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let info = Command::new("xwininfo")
+        .args(["-display", &xvfb.display, "-id", &format!("0x{wid:x}")])
+        .output()
+        .expect("xwininfo");
+    let info_text = String::from_utf8_lossy(&info.stdout);
+    assert!(
+        info_text.contains("Width: 640") && info_text.contains("Height: 360"),
+        "Openbox must not crush 640x360 resizable window:\n{info_text}"
+    );
+
+    let prop = Command::new("xprop")
+        .args([
+            "-display",
+            &xvfb.display,
+            "-id",
+            &format!("0x{wid:x}"),
+            "_NET_WM_STATE",
+            "_MOTIF_WM_HINTS",
+            "_NET_WM_NAME",
+            "WM_NORMAL_HINTS",
+        ])
+        .output()
+        .expect("xprop");
+    let prop_text = String::from_utf8_lossy(&prop.stdout);
+    assert!(
+        prop_text.contains("_NET_WM_STATE(ATOM)") && prop_text.contains("_NET_WM_STATE_ABOVE"),
+        "_NET_WM_STATE must have type ATOM and contain _NET_WM_STATE_ABOVE:\n{prop_text}"
+    );
+    assert!(
+        prop_text.contains("_MOTIF_WM_HINTS(_MOTIF_WM_HINTS) = 0x2, 0x0, 0x0, 0x0, 0x0"),
+        "_MOTIF_WM_HINTS must have exact 5 zero-padded words with no stack garbage:\n{prop_text}"
+    );
+    assert!(
+        !prop_text.contains("\\000") && prop_text.contains("_NET_WM_NAME(UTF8_STRING) = \"Disc Library - program\""),
+        "_NET_WM_NAME must not carry a trailing NUL:\n{prop_text}"
+    );
+    assert!(
+        !prop_text.contains("maximum size: 360 by 360"),
+        "resizable window must not clamp max size to min(w,h):\n{prop_text}"
+    );
+
+    // 3. Finding 2: Pure Red renders as Red (not Blue) and Pure Blue renders as Blue (not Red) on X11!
+    let red = write_ppm(&data, "pure_red.ppm", 640, 360, [255, 0, 0]);
+    tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "render_frame",
+            "projector": pid,
+            "source_path": red.to_string_lossy(),
+            "output": data.join("red.bmp").to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let shot_red = data.join("shot_red.png");
+    let st = Command::new("import")
+        .args(["-display", &xvfb.display, "-window", &format!("0x{wid:x}"), shot_red.to_string_lossy().as_ref()])
+        .status()
+        .expect("import red");
+    assert!(st.success(), "import red screenshot failed");
+    let px = Command::new("convert")
+        .args([shot_red.to_string_lossy().as_ref(), "-crop", "1x1+320+180", "+repage", "txt:-"])
+        .output()
+        .expect("convert red");
+    let px_text = String::from_utf8_lossy(&px.stdout);
+    assert!(
+        px_text.contains("#FF0000") || px_text.contains("(255,0,0)"),
+        "pure red frame must display as RED on X11, not blue:\n{px_text}"
+    );
+
+    let blue = write_ppm(&data, "pure_blue.ppm", 640, 360, [0, 0, 255]);
+    tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "render_frame",
+            "projector": pid,
+            "source_path": blue.to_string_lossy(),
+            "output": data.join("blue.bmp").to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let shot_blue = data.join("shot_blue.png");
+    let st = Command::new("import")
+        .args(["-display", &xvfb.display, "-window", &format!("0x{wid:x}"), shot_blue.to_string_lossy().as_ref()])
+        .status()
+        .expect("import blue");
+    assert!(st.success(), "import blue screenshot failed");
+    let px = Command::new("convert")
+        .args([shot_blue.to_string_lossy().as_ref(), "-crop", "1x1+320+180", "+repage", "txt:-"])
+        .output()
+        .expect("convert blue");
+    let px_text = String::from_utf8_lossy(&px.stdout);
+    assert!(
+        px_text.contains("#0000FF") || px_text.contains("(0,0,255)"),
+        "pure blue frame must display as BLUE on X11, not red:\n{px_text}"
+    );
+
+    // 4. Finding 5 (non-resizable): resizable=false sets fixed min=max=width x height.
+    let fixed = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": 80,
+            "y": 80,
+            "width": 400,
+            "height": 240,
+            "resizable": false,
+            "badge": ""
+        }),
+    );
+    let fwid = fixed["window"]["window_id"].as_u64().expect("fixed window_id");
+    let fprop = Command::new("xprop")
+        .args(["-display", &xvfb.display, "-id", &format!("0x{fwid:x}"), "WM_NORMAL_HINTS"])
+        .output()
+        .expect("xprop fixed");
+    let fprop_text = String::from_utf8_lossy(&fprop.stdout);
+    assert!(
+        fprop_text.contains("minimum size: 400 by 240") && fprop_text.contains("maximum size: 400 by 240"),
+        "non-resizable window must set fixed min=max=400x240:\n{fprop_text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_feed_connects_to_studio_scenes_and_refreshes_on_scene_switch() {
+    let Some(xvfb) = XvfbGuard::start(false) else {
+        eprintln!("Xvfb unavailable; skipping live studio scene projector test");
+        return;
+    };
+    let data = scratch_dir("live-scenes");
+    enable_mcp_settings(&data);
+    let (_server, port, key) = start_serve_on_display(&data, &xvfb.display);
+
+    // Create two studio scenes with distinct solid colors via the real Studio MCP actions.
+    tool_call(port, &key, "scene_new", json!({"name": "RedRoom", "width": 320, "height": 240}));
+    tool_call(port, &key, "source_switch", json!({"kind": "color", "id": "red", "layer": "RedWall", "scene": "RedRoom"}));
+    tool_call(port, &key, "scene_new", json!({"name": "GreenRoom", "width": 320, "height": 240}));
+    tool_call(port, &key, "source_switch", json!({"kind": "color", "id": "green", "layer": "GreenWall", "scene": "GreenRoom"}));
+    tool_call(port, &key, "scene_switch", json!({"scene": "RedRoom"}));
+
+    // Both targets and status must see the real studio scenes.
+    let targets = tool_call(port, &key, "output_projector", json!({"action": "targets"}));
+    assert_eq!(targets["scene_catalog"], json!("loaded"));
+    let sources = targets["sources"].as_array().unwrap();
+    assert!(sources.iter().any(|s| s == "scene:RedRoom"), "{sources:?}");
+    assert!(sources.iter().any(|s| s == "scene:GreenRoom"), "{sources:?}");
+
+    let status = tool_call(port, &key, "output_projector", json!({"action": "status"}));
+    let scenes = status["scenes"].as_array().unwrap();
+    assert!(scenes.iter().any(|s| s == "RedRoom"), "status scenes missing RedRoom: {scenes:?}");
+    assert!(scenes.iter().any(|s| s == "GreenRoom"), "status scenes missing GreenRoom: {scenes:?}");
+
+    // Open a live program projector and verify render_frame renders the live studio scene (not preview pattern).
+    let opened = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": 20,
+            "y": 20,
+            "width": 320,
+            "height": 240,
+            "badge": ""
+        }),
+    );
+    let wid = opened["window"]["window_id"].as_u64().expect("live window_id");
+    let bmp_path = data.join("live_red.bmp");
+    let rendered = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "output": bmp_path.to_string_lossy(),
+            "badge": ""
+        }),
+    );
+    assert!(
+        rendered["input"].as_str().unwrap_or("").starts_with("live "),
+        "render_frame must render live studio scene instead of preview pattern: {rendered}"
+    );
+    let bmp = Bmp::parse(&fs::read(&bmp_path).expect("live BMP"));
+    let px = bmp.pixel(160, 120);
+    assert!(px[0] > 180 && px[1] < 60 && px[2] < 60, "expected reddish studio scene pixel, got {px:?}");
+
+    // Switch live studio scene to GreenRoom and verify the native projector window refreshes automatically.
+    tool_call(port, &key, "scene_switch", json!({"scene": "GreenRoom"}));
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    let shot = data.join("live_green.png");
+    let st = Command::new("import")
+        .args(["-display", &xvfb.display, "-window", &format!("0x{wid:x}"), shot.to_string_lossy().as_ref()])
+        .status()
+        .expect("import live green");
+    assert!(st.success());
+    let rgb = Command::new("convert")
+        .args([shot.to_string_lossy().as_ref(), "-crop", "1x1+160+120", "+repage", "-format", "%[fx:int(255*r)],%[fx:int(255*g)],%[fx:int(255*b)]", "info:"])
+        .output()
+        .expect("convert live green");
+    let rgb_str = String::from_utf8_lossy(&rgb.stdout);
+    let parts: Vec<u32> = rgb_str.trim().split(',').filter_map(|s| s.parse().ok()).collect();
+    assert_eq!(parts.len(), 3, "unexpected rgb output: {rgb_str:?}");
+    assert!(
+        parts[1] > 150 && parts[0] < 80 && parts[2] < 80,
+        "live projector window should auto-refresh to GreenRoom after scene_switch, got RGB {parts:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn serve_sigterm_persists_save_on_exit_and_restore_sessions_are_closable() {
+    let Some(xvfb) = XvfbGuard::start(false) else {
+        eprintln!("Xvfb unavailable; skipping SIGTERM save_on_exit / restore test");
+        return;
+    };
+    let data = scratch_dir("sigterm-restore");
+    enable_mcp_settings(&data);
+
+    // 1. Start --serve, open a save_on_exit projector, and send SIGTERM.
+    let (mut server, port, key) = start_serve_on_display(&data, &xvfb.display);
+    let opened = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": 20,
+            "y": 20,
+            "width": 240,
+            "height": 180,
+            "save_on_exit": true,
+            "badge": ""
+        }),
+    );
+    let id = opened["projector"]["id"].as_str().unwrap().to_owned();
+    let pid = server.0.id();
+    let st = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("kill -TERM");
+    assert!(st.success());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut exited = false;
+    while std::time::Instant::now() < deadline {
+        if server.0.try_wait().ok().flatten().is_some() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(exited, "--serve did not exit cleanly on SIGTERM");
+    drop(server);
+
+    // Verify saved_layouts was written to output_projector.json on SIGTERM.
+    let saved_doc: Value = serde_json::from_str(
+        &fs::read_to_string(data.join("output_projector.json")).expect("state file"),
+    )
+    .expect("state JSON");
+    assert_eq!(
+        saved_doc["saved_layouts"].as_array().map(Vec::len),
+        Some(1),
+        "SIGTERM must persist save_on_exit projector into saved_layouts: {saved_doc}"
+    );
+
+    // Clear active projectors (simulating close_all / clean slate with saved_layouts present).
+    run_cli(&data, "--output-projector", json!({"action": "close_all"}));
+
+    // 2. Restart --serve: saved layout must restore BOTH into active projectors AND native windows,
+    //    and calling close on the restored id must succeed and destroy the native window.
+    let (_server2, port2, key2) = start_serve_on_display(&data, &xvfb.display);
+    let status = tool_call(port2, &key2, "output_projector", json!({"action": "status"}));
+    assert_eq!(status["active_count"], json!(1), "restored layout must be active: {status}");
+    assert_eq!(status["saved_layout_count"], json!(1));
+    let windows = status["windows"].as_array().expect("windows");
+    assert_eq!(windows.len(), 1, "restored layout must open a native window: {status}");
+    let wid = windows[0]["window_id"].as_u64().expect("restored window_id");
+
+    let closed = tool_call(
+        port2,
+        &key2,
+        "output_projector",
+        json!({"action": "close", "projector": id}),
+    );
+    assert_eq!(closed["active_projectors"], json!(0));
+    assert_eq!(closed["window_closed"], json!(true));
+
+    let tree = Command::new("xwininfo")
+        .args(["-root", "-tree", "-display", &xvfb.display])
+        .output()
+        .expect("xwininfo");
+    let tree_text = String::from_utf8_lossy(&tree.stdout);
+    assert!(
+        !tree_text.contains(&format!("0x{wid:x}")),
+        "closed restored window 0x{wid:x} must be destroyed on X server:\n{tree_text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn x11_projector_window_closes_cleanly_on_escape_key() {
+    let Some(xvfb) = XvfbGuard::start(false) else {
+        eprintln!("Xvfb unavailable; skipping Escape close test");
+        return;
+    };
+    let data = scratch_dir("x11-escape");
+    enable_mcp_settings(&data);
+    let (_server, port, key) = start_serve_on_display(&data, &xvfb.display);
+
+    let opened = tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": 20,
+            "y": 20,
+            "width": 240,
+            "height": 180,
+            "badge": ""
+        }),
+    );
+    let wid = opened["window"]["window_id"].as_u64().expect("window_id");
+    // Send Escape directly to the projector window using xdotool if installed.
+    let send = Command::new("xdotool")
+        .env("DISPLAY", &xvfb.display)
+        .args(["key", "--window", &wid.to_string(), "Escape"])
+        .status();
+    if !send.is_ok_and(|s| s.success()) {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut closed = false;
+    while std::time::Instant::now() < deadline {
+        let status = tool_call(port, &key, "output_projector", json!({"action": "status"}));
+        if status["active_count"] == json!(0)
+            && status["windows"].as_array().is_some_and(Vec::is_empty)
+        {
+            closed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(closed, "pressing Escape must dismiss the projector window and clear its active session");
 }

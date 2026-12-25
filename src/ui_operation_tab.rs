@@ -2484,7 +2484,13 @@ impl OperationPanel {
                     }
                     "render_frame" => matches!(
                         key,
-                        "projector" | "source" | "source_path" | "output" | "safe_guides" | "badge"
+                        "projector"
+                            | "source"
+                            | "source_path"
+                            | "output"
+                            | "overwrite"
+                            | "safe_guides"
+                            | "badge"
                     ),
                     "close" => key == "projector",
                     "configure" => matches!(
@@ -6492,6 +6498,27 @@ mod operation_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn output_projector_render_frame_panel_exposes_overwrite_toggle() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("output-projector-overwrite-ui");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:output_projector").unwrap();
+        app.action("op:action:render_frame").unwrap();
+        assert!(
+            app.operation.visible_fields().contains(&"overwrite:bool"),
+            "render_frame panel must expose overwrite:bool; got {:?}",
+            app.operation.visible_fields()
+        );
+        app.action("op:toggle:overwrite").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().expect("render_frame payload")).unwrap();
+        assert_eq!(payload["overwrite"], serde_json::json!(true));
+        crate::output_projector::validate_request_fields(payload.as_object().unwrap())
+            .expect("render_frame payload with overwrite must pass engine validation");
     }
 
     #[test]

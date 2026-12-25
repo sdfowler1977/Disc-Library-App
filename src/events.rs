@@ -154,6 +154,8 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         c.save_snapshot(p, screen);
         return Ok(());
     }
+    disc_os_ffi::fs::install_shutdown_handler();
+    crate::output_projector::restore_saved_layouts();
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {
@@ -351,6 +353,12 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                 }
             }
         }
+        if disc_os_ffi::fs::shutdown_requested() {
+            for j in &a.jobs {
+                j.stop.store(true, Ordering::Relaxed);
+            }
+            break;
+        }
         if QUIT.swap(false, Ordering::Relaxed) {
             if !a.jobs.iter().any(|j|j.active() && !j.external)||confirm(win,"Stop jobs started here and close Disc Library? Background workers will continue."){
  for j in &a.jobs{j.stop.store(true,Ordering::Relaxed)}
@@ -430,5 +438,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             16
         }));
     }
+    crate::output_projector::save_layouts_on_exit();
+    crate::output_projector::close_all_native_windows_on_exit();
     Ok(())
 }

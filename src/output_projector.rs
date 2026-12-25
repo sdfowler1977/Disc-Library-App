@@ -20,17 +20,13 @@ use crate::screen_capture::studio::scene::SceneSet;
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Component, Path};
-use std::sync::{Mutex, Once};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The file the projector sessions persist in, under the data folder.
 const STATE_FILE_NAME: &str = "output_projector.json";
 /// The largest edge a rendered projector frame may carry.
 const MAX_CANVAS_EDGE: u32 = disc_library::projector_limits::MAX_PICTURE_EDGE as u32;
-/// The largest frame area a rendered projector frame may carry.
-const MAX_PROJECTOR_PIXELS: u64 = 8_192 * 8_192;
-/// The default in-process byte budget one render may draw under.
-const DEFAULT_OPERATION_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 /// The largest window edge the program accepts: the edge the renderer can
 /// draw, so a window no frame can fill is refused at the door.
 const MAX_WINDOW_EDGE: i64 = disc_library::projector_limits::MAX_PICTURE_EDGE;
@@ -146,8 +142,10 @@ fn source_frame(target: &str, width: u32, height: u32) -> R<(Frame, String)> {
     ))
 }
 
-/// Validate a frame's pixel count and in-process byte budget before it is
-/// drawn.
+/// Validate a frame's dimensions and in-process byte budget before it is
+/// opened or drawn. Shared by settings validation, `open`, and `render_frame`
+/// so no dimension accepted at open can be refused at render under the same
+/// memory budget.
 fn validate_pixel_budget(width: u32, height: u32, budget_bytes: usize) -> R<()> {
     if width == 0 || height == 0 {
         return Err("projector frame dimensions must be positive".to_owned());
@@ -157,15 +155,12 @@ fn validate_pixel_budget(width: u32, height: u32, budget_bytes: usize) -> R<()> 
             "projector frame edge {width}x{height} exceeds the {MAX_CANVAS_EDGE}-pixel limit"
         ));
     }
-    let area = u64::from(width) * u64::from(height);
-    if area > MAX_PROJECTOR_PIXELS {
+    let bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    if bytes > budget_bytes as u64 {
         return Err(format!(
-            "projector frame {width}x{height} exceeds the {MAX_PROJECTOR_PIXELS}-pixel budget"
-        ));
-    }
-    if area.saturating_mul(4) > budget_bytes as u64 {
-        return Err(format!(
-            "projector frame {width}x{height} needs more than the {budget_bytes}-byte operation budget"
+            "projector frame {width}x{height} needs {bytes} bytes, exceeding the {budget_bytes}-byte memory budget"
         ));
     }
     Ok(())
@@ -173,17 +168,14 @@ fn validate_pixel_budget(width: u32, height: u32, budget_bytes: usize) -> R<()> 
 
 /// The byte budget one render may draw under.
 ///
-/// The budget comes from the product's memory budget rather than from a
-/// number of its own: the standard mode keeps a render inside what the
-/// host can spare, the performance mode gives it the ceiling and the
-/// unbounded mode takes what it needs.
+/// The budget comes directly from the product's R16 memory budget policy:
+/// Standard mode keeps resident work within 50% of measured usable host RAM,
+/// Performance mode raises it to usable host RAM, YOLO mode removes the cap,
+/// and explicit `--memory-ceiling` caps are honored verbatim.
 fn default_operation_budget_bytes() -> usize {
     let policy = crate::memory_budget::shared_policy();
-    let budget = crate::memory_budget::capture_ring_budget(
-        &policy,
-        DEFAULT_OPERATION_BUDGET_BYTES as u64,
-    );
-    usize::try_from(budget).unwrap_or(usize::MAX)
+    let ceiling = policy.system_ceiling();
+    usize::try_from(ceiling).unwrap_or(usize::MAX)
 }
 
 // ---------------------------------------------------------------------------
@@ -1109,6 +1101,16 @@ fn encode_bmp(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 // Input picture dispatch
 // ---------------------------------------------------------------------------
 
+/// Decode an image file (PNG, BMP, or PPM) into a `ProjectorPicture` for live studio media layers.
+pub(crate) fn decode_picture_for_feed(path: &Path) -> R<ProjectorPicture> {
+    let frame = decode_input_picture(path)?;
+    Ok(ProjectorPicture {
+        width: frame.width,
+        height: frame.height,
+        rgba: frame.pixels,
+    })
+}
+
 /// Decode the input picture named by its extension.
 fn decode_input_picture(path: &Path) -> R<Frame> {
     let format = parse_input_format(path)?;
@@ -1674,13 +1676,14 @@ fn validate_window_geometry(
             "height {height} is out of range (1..={MAX_WINDOW_EDGE})"
         ));
     }
-    if x < 0 {
-        return Err(format!("x {x} is out of range (0..)"));
-    }
-    if y < 0 {
-        return Err(format!("y {y} is out of range (0..)"));
-    }
+    validate_pixel_budget(width as u32, height as u32, default_operation_budget_bytes())?;
     if displays.is_empty() {
+        if x < 0 {
+            return Err(format!("x {x} is out of range (0..)"));
+        }
+        if y < 0 {
+            return Err(format!("y {y} is out of range (0..)"));
+        }
         return Ok(());
     }
     let min_x = displays.iter().map(|display| display.x).min().unwrap_or(0);
@@ -1697,12 +1700,12 @@ fn validate_window_geometry(
         .unwrap_or(0);
     if x < min_x || x >= max_x {
         return Err(format!(
-            "x {x} is outside the virtual desktop ({min_x}..{max_x})"
+            "x {x} is out of range: outside the virtual desktop ({min_x}..{max_x})"
         ));
     }
     if y < min_y || y >= max_y {
         return Err(format!(
-            "y {y} is outside the virtual desktop ({min_y}..{max_y})"
+            "y {y} is out of range: outside the virtual desktop ({min_y}..{max_y})"
         ));
     }
     Ok(())
@@ -2048,8 +2051,7 @@ fn save_state(state: &ProjectorState) -> R<()> {
         "saved_layouts": state.saved_layouts.iter().map(ProjectorSession::to_json).collect::<Vec<_>>(),
         "next_id": state.next_id,
     });
-    fs::write(&path, document.to_string())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    write_file_atomic(&path, document.to_string().as_bytes())?;
     Ok(())
 }
 
@@ -2261,6 +2263,14 @@ pub fn validate_persisted_defaults(input: &Value) -> R<()> {
             }
         }
     }
+    if fields.contains_key("default_window_width") || fields.contains_key("default_window_height") {
+        let defaults = defaults_from_fields(fields)?;
+        validate_pixel_budget(
+            defaults.default_window_width as u32,
+            defaults.default_window_height as u32,
+            default_operation_budget_bytes(),
+        )?;
+    }
     Ok(())
 }
 
@@ -2272,12 +2282,94 @@ pub fn validate_persisted_defaults(input: &Value) -> R<()> {
 struct OpenWindow {
     /// The projector the window belongs to.
     id: String,
+    /// The studio source target this projector mirrors.
+    source: String,
+    /// True after an explicit static `source_path` render so the live studio
+    /// refresh loop does not overwrite an explicitly rendered file frame.
+    pinned_frame: bool,
+    /// Last `capture-scenes` file stamp presented onto this window.
+    last_scene_stamp: Option<(SystemTime, u64)>,
     /// The window itself.
     window: ProjectorWindow,
 }
 
 /// The native windows this process holds open.
 static OPEN_WINDOWS: Mutex<Vec<OpenWindow>> = Mutex::new(Vec::new());
+/// Serialises concurrent `output_projector.json` state mutations from event callbacks.
+static STATE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Ensure the lightweight background refresh thread for live studio scenes is running.
+fn ensure_live_refresh_started() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("projector-live-feed".to_owned())
+            .spawn(|| loop {
+                std::thread::sleep(Duration::from_millis(100));
+                let targets: Vec<(String, String, Option<(SystemTime, u64)>, u32, u32)> = {
+                    let Ok(mut windows) = OPEN_WINDOWS.lock() else {
+                        continue;
+                    };
+                    windows.retain(|open| !open.window.is_closed_by_user());
+                    windows
+                        .iter()
+                        .filter(|open| !open.pinned_frame)
+                        .map(|open| {
+                            let (_, _, w, h) = open.window.geometry();
+                            (
+                                open.id.clone(),
+                                open.source.clone(),
+                                open.last_scene_stamp,
+                                w.max(1),
+                                h.max(1),
+                            )
+                        })
+                        .collect()
+                };
+                if targets.is_empty() || !crate::projector_feed::ProjectorFeed::show_exists() {
+                    continue;
+                }
+                let stamp = crate::projector_feed::ProjectorFeed::scene_file_stamp();
+                let mut feed_cache: Option<crate::projector_feed::ProjectorFeed> = None;
+                for (id, source, last_stamp, w, h) in targets {
+                    let scene_changed = stamp != last_stamp;
+                    if !scene_changed {
+                        let feed = match feed_cache.as_mut() {
+                            Some(feed) => feed,
+                            None => match crate::projector_feed::ProjectorFeed::load() {
+                                Ok(loaded) => feed_cache.insert(loaded),
+                                Err(_) => continue,
+                            },
+                        };
+                        if !feed.has_live_capture_sources() {
+                            continue;
+                        }
+                    }
+                    let feed = match feed_cache.as_mut() {
+                        Some(feed) => feed,
+                        None => match crate::projector_feed::ProjectorFeed::load() {
+                            Ok(loaded) => feed_cache.insert(loaded),
+                            Err(_) => continue,
+                        },
+                    };
+                    feed.refresh_live();
+                    let Ok(picture) = feed.picture_for(&source, w, h) else {
+                        continue;
+                    };
+                    if let Ok(mut windows) = OPEN_WINDOWS.lock() {
+                        if let Some(open) = windows
+                            .iter_mut()
+                            .find(|open| open.id == id && !open.pinned_frame && !open.window.is_closed_by_user())
+                        {
+                            if open.window.present(&picture).is_ok() {
+                                open.last_scene_stamp = stamp;
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
 
 /// The window style a session asks for.
 fn window_style(session: &ProjectorSession) -> WindowStyle {
@@ -2292,8 +2384,8 @@ fn window_style(session: &ProjectorSession) -> WindowStyle {
 ///
 /// The picture is the live one the studio renders: the program, the
 /// preview, a scene, a source or the multiview, drawn by the product's
-/// own compositor. A studio that keeps no show has nothing to show, and
-/// the preview pattern stands in for it.
+/// own studio compositor. A studio that keeps no scene collection shows
+/// the built-in preview pattern.
 fn projector_picture(session: &ProjectorSession) -> R<ProjectorPicture> {
     let width = session.width.max(1) as u32;
     let height = session.height.max(1) as u32;
@@ -2333,7 +2425,18 @@ fn open_native_window(session: &ProjectorSession) -> Value {
         hide_cursor: session.hide_cursor,
         resizable: session.resizable,
     };
-    let mut window = match ProjectorWindow::open(&spec) {
+    let close_id = session.id.clone();
+    let on_user_close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut state) = load_state() {
+            let before = state.projectors.len();
+            state.projectors.retain(|s| s.id != close_id);
+            if state.projectors.len() != before {
+                let _ = save_state(&state);
+            }
+        }
+    });
+    let mut window = match ProjectorWindow::open(&spec, Some(on_user_close)) {
         Ok(window) => window,
         Err(error) => {
             return json!({
@@ -2342,27 +2445,28 @@ fn open_native_window(session: &ProjectorSession) -> Value {
             });
         }
     };
+    let scene_stamp = crate::projector_feed::ProjectorFeed::scene_file_stamp();
     let shown = match projector_picture(session) {
         Ok(picture) => window.present(&picture).is_ok(),
         // A window whose picture cannot be drawn still shows a plain field
         // rather than whatever the window system left in it.
-        Err(_) => ProjectorPicture::solid(
-            spec.width,
-            spec.height,
-            [16, 16, 20, 255],
-        )
-        .and_then(|plain| window.present(&plain))
-        .is_ok(),
+        Err(_) => ProjectorPicture::solid(spec.width, spec.height, [16, 16, 20, 255])
+            .and_then(|plain| window.present(&plain))
+            .is_ok(),
     };
     let window_id = window.id();
     let traits = window.traits();
     if let Ok(mut windows) = OPEN_WINDOWS.lock() {
-        windows.retain(|open| open.id != session.id);
+        windows.retain(|open| open.id != session.id && !open.window.is_closed_by_user());
         windows.push(OpenWindow {
             id: session.id.clone(),
+            source: session.source.clone(),
+            pinned_frame: false,
+            last_scene_stamp: scene_stamp,
             window,
         });
     }
+    ensure_live_refresh_started();
     json!({
         "native": true,
         "window_id": window_id,
@@ -2375,9 +2479,16 @@ fn open_native_window(session: &ProjectorSession) -> Value {
 }
 
 /// Shows a picture in the native window of a projector.
-fn present_native_window(session: &ProjectorSession, picture: &ProjectorPicture) -> Option<Value> {
+fn present_native_window(
+    session: &ProjectorSession,
+    picture: &ProjectorPicture,
+    pin_frame: bool,
+) -> Option<Value> {
     let mut windows = OPEN_WINDOWS.lock().ok()?;
+    windows.retain(|open| !open.window.is_closed_by_user());
     let open = windows.iter_mut().find(|open| open.id == session.id)?;
+    open.pinned_frame = pin_frame;
+    open.last_scene_stamp = crate::projector_feed::ProjectorFeed::scene_file_stamp();
     let shown = open.window.present(picture).is_ok();
     let traits = open.window.traits();
     Some(json!({
@@ -2394,7 +2505,7 @@ fn present_native_window(session: &ProjectorSession, picture: &ProjectorPicture)
 /// Shows the live picture in the native window of a projector.
 fn refresh_native_window(session: &ProjectorSession) -> Option<Value> {
     let picture = projector_picture(session).ok()?;
-    present_native_window(session, &picture)
+    present_native_window(session, &picture, false)
 }
 
 /// Closes the native window of a projector.
@@ -2402,6 +2513,7 @@ fn close_native_window(id: &str) -> bool {
     let Ok(mut windows) = OPEN_WINDOWS.lock() else {
         return false;
     };
+    windows.retain(|open| !open.window.is_closed_by_user());
     let Some(index) = windows.iter().position(|open| open.id == id) else {
         return false;
     };
@@ -2422,6 +2534,12 @@ fn close_all_native_windows() -> usize {
     count
 }
 
+/// Closes every native window on clean process shutdown without mutating
+/// persisted session or saved-layout state.
+pub fn close_all_native_windows_on_exit() {
+    let _ = close_all_native_windows();
+}
+
 /// The layouts this process will save when it ends.
 fn pending_layout_count(state: &ProjectorState) -> usize {
     state
@@ -2438,9 +2556,26 @@ fn pending_layout_count(state: &ProjectorState) -> usize {
 /// opens: the layout that survives is the layout the projector had when
 /// it was last on the screen.
 pub fn save_layouts_on_exit() {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(mut state) = load_state() else {
         return;
     };
+    // Sync any live window geometry changes (from ConfigureNotify / WM_SIZE)
+    // before saving layouts.
+    if let Ok(mut windows) = OPEN_WINDOWS.lock() {
+        windows.retain(|open| !open.window.is_closed_by_user());
+        for open in windows.iter() {
+            if let Some(session) = state.projectors.iter_mut().find(|s| s.id == open.id) {
+                let (x, y, w, h) = open.window.geometry();
+                if w > 0 && h > 0 {
+                    session.x = i64::from(x);
+                    session.y = i64::from(y);
+                    session.width = i64::from(w);
+                    session.height = i64::from(h);
+                }
+            }
+        }
+    }
     let layouts: Vec<ProjectorSession> = state
         .projectors
         .iter()
@@ -2457,18 +2592,46 @@ pub fn save_layouts_on_exit() {
     let _ = save_state(&state);
 }
 
-/// Opens the projectors whose layout was saved when the last process
-/// ended.
+/// Opens the projectors whose layout was saved when the last process ended
+/// and restores them into active `state.projectors` so they are inspectable
+/// and closable through `status`, `close`, and `close_all`.
 ///
-/// The restore happens once per process: the saved layouts are the
-/// windows the studio had when it was last used.
+/// Called at interactive GUI startup and `--serve` startup once per process.
 pub fn restore_saved_layouts() {
     static RESTORED: Once = Once::new();
     RESTORED.call_once(|| {
-        let Ok(state) = load_state() else {
-            return;
+        let layouts_to_open: Vec<ProjectorSession> = {
+            let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut state) = load_state() else {
+                return;
+            };
+            if state.saved_layouts.is_empty() {
+                return;
+            }
+            let saved = state.saved_layouts.clone();
+            let mut changed = false;
+            for layout in &saved {
+                if !state.projectors.iter().any(|p| p.id == layout.id) {
+                    state.projectors.push(layout.clone());
+                    changed = true;
+                }
+                if let Some(suffix) = layout
+                    .id
+                    .rsplit_once('-')
+                    .and_then(|(_, n)| n.parse::<u64>().ok())
+                {
+                    if state.next_id <= suffix {
+                        state.next_id = suffix + 1;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let _ = save_state(&state);
+            }
+            saved
         };
-        for layout in state.saved_layouts.iter() {
+        for layout in &layouts_to_open {
             let _ = open_native_window(layout);
         }
     });
@@ -2821,6 +2984,7 @@ fn action_render_frame(fields: &Map<String, Value>) -> R<Value> {
     state.projectors[index].last_frame = Some(receipt.clone());
     save_state(&state)?;
     // The rendered frame is the picture the projector window shows.
+    let pin_static = fields.contains_key("source_path");
     let window = if i64::from(canvas_width) == session.width
         && i64::from(canvas_height) == session.height
     {
@@ -2831,6 +2995,7 @@ fn action_render_frame(fields: &Map<String, Value>) -> R<Value> {
                 height: canvas_height,
                 rgba: pixels.clone(),
             },
+            pin_static,
         )
     } else {
         refresh_native_window(&session)
@@ -2926,6 +3091,13 @@ fn action_configure(fields: &Map<String, Value>) -> R<Value> {
     if written.is_empty() {
         return Err("configure requires at least one output_projector setting".to_owned());
     }
+    let eff_w = settings
+        .get_int(KEY_DEFAULT_WINDOW_WIDTH)
+        .map_err(|e| e.to_string())? as u32;
+    let eff_h = settings
+        .get_int(KEY_DEFAULT_WINDOW_HEIGHT)
+        .map_err(|e| e.to_string())? as u32;
+    validate_pixel_budget(eff_w, eff_h, default_operation_budget_bytes())?;
     crate::engine_cli::save_runtime_settings(&settings).map_err(|e| e.to_string())?;
     Ok(json!({
         "action": "configure",
@@ -2982,7 +3154,8 @@ fn action_status() -> R<Value> {
     let state = load_state()?;
     let windows = OPEN_WINDOWS
         .lock()
-        .map(|windows| {
+        .map(|mut windows| {
+            windows.retain(|open| !open.window.is_closed_by_user());
             windows
                 .iter()
                 .map(|open| {
@@ -3017,9 +3190,6 @@ fn action_status() -> R<Value> {
 
 /// Run one output projector operation.
 pub fn operation(input: &Value) -> R<Value> {
-    // The projectors whose layout was saved when the last process ended
-    // come back before anything else happens.
-    restore_saved_layouts();
     let fields: Map<String, Value> = input
         .as_object()
         .cloned()
@@ -3037,5 +3207,62 @@ pub fn operation(input: &Value) -> R<Value> {
         "close" => action_close(&fields),
         "close_all" => action_close_all(),
         _ => action_status(),
+    }
+}
+
+#[cfg(test)]
+mod projector_regression_tests {
+    use super::*;
+
+    #[test]
+    fn negative_multimonitor_coordinates_inside_virtual_desktop_are_accepted() {
+        let displays = vec![
+            LiveDisplay {
+                index: 0,
+                id: "left".to_owned(),
+                name: "Left".to_owned(),
+                x: -1920,
+                y: -120,
+                width: 1920,
+                height: 1080,
+                primary: false,
+            },
+            LiveDisplay {
+                index: 1,
+                id: "primary".to_owned(),
+                name: "Primary".to_owned(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: true,
+            },
+        ];
+        assert!(
+            validate_window_geometry(-1920, -120, 640, 360, &displays).is_ok(),
+            "negative top-left coordinates on a left/above secondary display must be accepted"
+        );
+        assert!(
+            validate_window_geometry(-500, 100, 640, 360, &displays).is_ok(),
+            "negative x inside virtual desktop must be accepted"
+        );
+        let too_left = validate_window_geometry(-1921, 0, 640, 360, &displays).unwrap_err();
+        assert!(too_left.contains("-1921"), "{too_left}");
+        let too_high = validate_window_geometry(0, -121, 640, 360, &displays).unwrap_err();
+        assert!(too_high.contains("-121"), "{too_high}");
+    }
+
+    #[test]
+    fn pixel_budget_honors_memory_budget_without_hardcoded_8k_cap() {
+        let two_gib = 2usize * 1024 * 1024 * 1024;
+        assert!(
+            validate_pixel_budget(16_384, 16_384, two_gib).is_ok(),
+            "16384x16384 must be allowed when within the active memory budget"
+        );
+        let small = 64usize * 1024 * 1024;
+        assert!(
+            validate_pixel_budget(16_384, 16_384, small).is_err(),
+            "16384x16384 must be refused when exceeding the active memory budget"
+        );
     }
 }

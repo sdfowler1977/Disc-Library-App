@@ -3,7 +3,7 @@
 //! Load desktop libraries on first use so --serve and --import work without a display.
 #![allow(non_snake_case)]
 use std::{
-    ffi::{c_void, CStr, CString},
+    ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr, CString},
     ptr::null_mut,
     sync::OnceLock,
 };
@@ -23,21 +23,102 @@ pub struct Rect {
 #[repr(C)]
 #[derive(Default)]
 pub struct XSetWindowAttributes {
-    pub background_pixmap: u64,
-    pub background_pixel: u64,
-    pub border_pixmap: u64,
-    pub border_pixel: u64,
-    pub bit_gravity: i32,
-    pub win_gravity: i32,
-    pub backing_store: i32,
-    pub backing_planes: i32,
-    pub backing_pixel: i32,
-    pub save_under: i32,
-    pub event_mask: i64,
-    pub do_not_propagate_mask: i64,
-    pub override_redirect: i64,
-    pub colormap: u64,
-    pub cursor: u64,
+    pub background_pixmap: c_ulong,
+    pub background_pixel: c_ulong,
+    pub border_pixmap: c_ulong,
+    pub border_pixel: c_ulong,
+    pub bit_gravity: c_int,
+    pub win_gravity: c_int,
+    pub backing_store: c_int,
+    pub backing_planes: c_ulong,
+    pub backing_pixel: c_ulong,
+    pub save_under: c_int,
+    pub event_mask: c_long,
+    pub do_not_propagate_mask: c_long,
+    pub override_redirect: c_int,
+    pub colormap: c_ulong,
+    pub cursor: c_ulong,
+}
+
+/// ICCCM `XSizeHints` structure matching `<X11/Xutil.h>`.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct XSizeHints {
+    pub flags: c_long,
+    pub x: c_int,
+    pub y: c_int,
+    pub width: c_int,
+    pub height: c_int,
+    pub min_width: c_int,
+    pub min_height: c_int,
+    pub max_width: c_int,
+    pub max_height: c_int,
+    pub width_inc: c_int,
+    pub height_inc: c_int,
+    pub min_aspect_x: c_int,
+    pub min_aspect_y: c_int,
+    pub max_aspect_x: c_int,
+    pub max_aspect_y: c_int,
+    pub base_width: c_int,
+    pub base_height: c_int,
+    pub win_gravity: c_int,
+}
+
+/// `XSizeHints.flags` bits from `<X11/Xutil.h>`.
+pub mod size_hints {
+    use std::ffi::c_long;
+    pub const US_POSITION: c_long = 1 << 0;
+    pub const US_SIZE: c_long = 1 << 1;
+    pub const P_POSITION: c_long = 1 << 2;
+    pub const P_SIZE: c_long = 1 << 3;
+    pub const P_MIN_SIZE: c_long = 1 << 4;
+    pub const P_MAX_SIZE: c_long = 1 << 5;
+}
+
+/// Xlib `Visual` structure matching `<X11/Xlib.h>`.
+#[repr(C)]
+struct XVisual {
+    ext_data: P,
+    visualid: c_ulong,
+    class: c_int,
+    red_mask: c_ulong,
+    green_mask: c_ulong,
+    blue_mask: c_ulong,
+    bits_per_rgb: c_int,
+    map_entries: c_int,
+}
+
+/// Xlib `XConfigureEvent` matching `<X11/Xlib.h>`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XConfigureEvent {
+    event_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: P,
+    event: c_ulong,
+    window: c_ulong,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    border_width: c_int,
+    above: c_ulong,
+    override_redirect: c_int,
+}
+
+/// Xlib `XClientMessageEvent` (32-bit format view) matching `<X11/Xlib.h>`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XClientMessageEvent {
+    event_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: P,
+    window: c_ulong,
+    message_type: c_ulong,
+    format: c_int,
+    data_l: [c_long; 5],
 }
 
 /// An Xlib colour value.
@@ -49,7 +130,7 @@ pub struct XSetWindowAttributes {
 #[derive(Default, Clone, Copy)]
 pub struct XColor {
     /// The pixel the colour names.
-    pub pixel: u64,
+    pub pixel: c_ulong,
     /// The red channel.
     pub red: u16,
     /// The green channel.
@@ -57,9 +138,9 @@ pub struct XColor {
     /// The blue channel.
     pub blue: u16,
     /// The channels that carry a value.
-    pub flags: i8,
+    pub flags: c_char,
     /// Padding the C structure keeps.
-    pub pad: i8,
+    pub pad: c_char,
 }
 
 /// The attribute bits of [`XSetWindowAttributes`], in Xlib's order.
@@ -135,7 +216,7 @@ api!(xlib,
  XStoreName(d:P,w:H,name:*const i8)->i32;XSelectInput(d:P,w:H,bits:H)->i32;
  XChangeProperty(d:P,w:H,property:H,prop_type:H,format:i32,mode:i32,data:*const u8,nelements:i32)->i32;
  XInternAtom(d:P,name:*const i8,only:i32)->H;XSetWMProtocols(d:P,w:H,a:*mut H,n:i32)->i32;
- XMapWindow(d:P,w:H)->i32;XDestroyWindow(d:P,w:H)->i32;XResizeWindow(d:P,w:H,width:u32,height:u32)->i32;XFlush(d:P)->i32;
+ XMapWindow(d:P,w:H)->i32;XDestroyWindow(d:P,w:H)->i32;XMoveWindow(d:P,w:H,x:i32,y:i32)->i32;XResizeWindow(d:P,w:H,width:u32,height:u32)->i32;XFlush(d:P)->i32;
  XCreateFontCursor(d:P,shape:u32)->H;XDefineCursor(d:P,w:H,c:H)->i32;
  XPending(d:P)->i32;XNextEvent(d:P,e:*mut i64)->i32;
  XLookupString(e:*mut i64,s:*mut u8,n:i32,sym:*mut H,compose:P)->i32;
@@ -149,16 +230,16 @@ api!(xlib,
  XGetInputFocus(d:P,focus:*mut H,revert:*mut i32)->i32;
  XSetErrorHandler(handler:Option<unsafe extern "C" fn(P,P)->i32>)->P;
  XSync(d:P,discard:i32)->i32;
- XCreatePixmapCursor(d:P,source:H,mask:H,fore:*const XColor,back:*const XColor,x:i32,y:i32)->H;
- XCreateBitmapFromData(d:P,drawable:H,data:*const u8,w:u32,h:u32,src_x:u32,src_y:u32)->H;
+ XCreatePixmapCursor(d:P,source:H,mask:H,fore:*const XColor,back:*const XColor,x:u32,y:u32)->H;
+ XCreateBitmapFromData(d:P,drawable:H,data:*const u8,w:u32,h:u32)->H;
  XFreePixmap(d:P,pixmap:H)->i32;
  XFreeCursor(d:P,c:H)->i32;
- XCreateWindow(d:P,parent:H,x:i32,y:i32,w:u32,h:u32,b:u32,depth:i32,class:i32,visual:P,valuemask:u64,attributes:*const XSetWindowAttributes)->H;
+ XCreateWindow(d:P,parent:H,x:i32,y:i32,w:u32,h:u32,b:u32,depth:i32,class:i32,visual:P,valuemask:c_ulong,attributes:*const XSetWindowAttributes)->H;
  XCreateColormap(d:P,w:H,visual:P,alloc:i32)->H;
  XFreeColormap(d:P,cmap:H)->i32;
  XRaiseWindow(d:P,w:H)->i32;
  XCloseDisplay(d:P)->i32;
- XGetWindowProperty(d:P,w:H,property:H,long_offset:i64,long_length:i64,delete:i32,req_type:i32,value:*mut P,rtype:*mut H,format:*mut i32,items:*mut u64,bytes_after:*mut u64)->i32;
+ XGetWindowProperty(d:P,w:H,property:H,long_offset:c_long,long_length:c_long,delete:c_int,req_type:c_ulong,rtype:*mut c_ulong,format:*mut c_int,items:*mut c_ulong,bytes_after:*mut c_ulong,value:*mut P)->c_int;
  XFree(data:P)->i32;
 );
 api!(gtk,
@@ -234,6 +315,46 @@ pub fn safe_XCreateSimpleWindow(d:P, parent:H, x:i32, y:i32, w:u32, h:u32, b:u32
 pub fn safe_XSetWMNormalHints(d:P, w:H, hints:*const i32) -> i32 {
     // SAFETY: arguments are forwarded unchanged from the original XSetWMNormalHints call sites; callers pass handles and buffers valid for the call.
     unsafe { XSetWMNormalHints(d,w,hints) }
+}
+/// Safe typed wrapper for XSetWMNormalHints using the C ABI `XSizeHints` struct.
+pub fn safe_XSetWMSizeHints(d: P, w: H, hints: &XSizeHints) -> i32 {
+    // SAFETY: `XSizeHints` matches `<X11/Xutil.h>` with `#[repr(C)]` layout and lives for the call.
+    unsafe { XSetWMNormalHints(d, w, (hints as *const XSizeHints).cast::<i32>()) }
+}
+/// Safe wrapper for XMoveWindow (xlib).
+pub fn safe_XMoveWindow(d: P, w: H, x: i32, y: i32) -> i32 {
+    // SAFETY: d is an open X11 Display pointer and w is a live window owned by the caller.
+    unsafe { XMoveWindow(d, w, x, y) }
+}
+/// Safe wrapper for XSync (xlib).
+pub fn safe_XSync(d: P, discard: i32) -> i32 {
+    // SAFETY: d is an open X11 Display pointer.
+    unsafe { XSync(d, discard) }
+}
+/// Read `(red_mask, green_mask, blue_mask)` from an Xlib `Visual*`.
+pub fn visual_rgb_masks(visual: P) -> (u64, u64, u64) {
+    if visual.is_null() {
+        return (0x00ff_0000, 0x0000_ff00, 0x0000_00ff);
+    }
+    // SAFETY: visual is a valid `Visual*` returned by `XDefaultVisual` matching `<X11/Xlib.h>`.
+    let v = unsafe { &*(visual as *const XVisual) };
+    if v.red_mask == 0 && v.green_mask == 0 && v.blue_mask == 0 {
+        (0x00ff_0000, 0x0000_ff00, 0x0000_00ff)
+    } else {
+        (v.red_mask as u64, v.green_mask as u64, v.blue_mask as u64)
+    }
+}
+/// Extract `(x, y, width, height)` from a `ConfigureNotify` XEvent buffer.
+pub fn xconfigure_event_geometry(event: &[i64; 24]) -> (i32, i32, i32, i32) {
+    // SAFETY: `XConfigureEvent` is smaller than `[i64; 24]` (192 bytes) and has `#[repr(C)]` layout matching `<X11/Xlib.h>`.
+    let ev = unsafe { &*(event.as_ptr() as *const XConfigureEvent) };
+    (ev.x, ev.y, ev.width, ev.height)
+}
+/// Extract the first 32-bit-format long (`data.l[0]`) from a `ClientMessage` XEvent buffer.
+pub fn xclient_message_atom0(event: &[i64; 24]) -> H {
+    // SAFETY: `XClientMessageEvent` is smaller than `[i64; 24]` (192 bytes) and has `#[repr(C)]` layout matching `<X11/Xlib.h>`.
+    let ev = unsafe { &*(event.as_ptr() as *const XClientMessageEvent) };
+    ev.data_l[0] as H
 }
 /// Safe wrapper for XStoreName (xlib).
 pub fn safe_XStoreName(d:P, w:H, name:*const i8) -> i32 {
@@ -336,7 +457,7 @@ pub fn safe_XCreateBlankCursor(d:P, drawable:H) -> H {
     // SAFETY: the display connection is the one the caller owns, and the
     // bitmap data is one byte of a one-bit pixmap the server reads during
     // the call.
-    let pixmap = unsafe { XCreateBitmapFromData(d, drawable, blank.as_ptr(), 1, 1, 0, 0) };
+    let pixmap = unsafe { XCreateBitmapFromData(d, drawable, blank.as_ptr(), 1, 1) };
     if pixmap == 0 {
         return 0;
     }
@@ -357,7 +478,7 @@ pub fn safe_XFreeCursor(d:P, c:H) -> i32 {
 /// Safe wrapper for XCreateWindow (xlib).
 pub fn safe_XCreateWindow(d:P, parent:H, x:i32, y:i32, w:u32, h:u32, b:u32, depth:i32, class:i32, visual:P, valuemask:u64, attributes:*const XSetWindowAttributes) -> H {
     // SAFETY: arguments are forwarded unchanged from the original XCreateWindow call sites; callers pass a display connection, a parent window and an attribute block whose mask names the fields it fills.
-    unsafe { XCreateWindow(d,parent,x,y,w,h,b,depth,class,visual,valuemask,attributes) }
+    unsafe { XCreateWindow(d,parent,x,y,w,h,b,depth,class,visual,valuemask as c_ulong,attributes) }
 }
 /// Safe wrapper for XCreateColormap (xlib).
 pub fn safe_XCreateColormap(d:P, w:H, visual:P, alloc:i32) -> H {
@@ -390,24 +511,53 @@ pub struct XProperty {
 }
 
 /// Safe wrapper for XGetWindowProperty (xlib).
-pub fn safe_XGetWindowProperty(d:P, w:H, property:H, long_offset:i64, long_length:i64, delete:i32, req_type:i32) -> Option<XProperty> {
+pub fn safe_XGetWindowProperty(d:P, w:H, property:H, long_offset:i64, long_length:i64, delete:i32, req_type:H) -> Option<XProperty> {
     // SAFETY: the call reads a property of a window on this display into buffers this function owns; the property is freed with XFree below.
     unsafe {
         let mut value: P = null_mut();
-        let mut kind: H = 0;
-        let mut format: i32 = 0;
-        let mut items: u64 = 0;
-        let mut bytes_after: u64 = 0;
-        let status = XGetWindowProperty(d, w, property, long_offset, long_length, delete, req_type, &mut value, &mut kind, &mut format, &mut items, &mut bytes_after);
+        let mut kind: c_ulong = 0;
+        let mut format: c_int = 0;
+        let mut items: c_ulong = 0;
+        let mut bytes_after: c_ulong = 0;
+        let status = XGetWindowProperty(
+            d,
+            w,
+            property,
+            long_offset as c_long,
+            long_length as c_long,
+            delete,
+            req_type as c_ulong,
+            &mut kind,
+            &mut format,
+            &mut items,
+            &mut bytes_after,
+            &mut value,
+        );
         if status != 0 || value.is_null() {
             return None;
         }
-        let mut atoms = Vec::with_capacity(items as usize);
-        for index in 0..items as usize {
-            atoms.push(*(value as *const H).add(index));
+        let count = items as usize;
+        let mut atoms = Vec::with_capacity(count);
+        match format {
+            32 => {
+                for index in 0..count {
+                    atoms.push(*(value as *const c_ulong).add(index) as H);
+                }
+            }
+            16 => {
+                for index in 0..count {
+                    atoms.push(*(value as *const u16).add(index) as H);
+                }
+            }
+            8 => {
+                for index in 0..count {
+                    atoms.push(*(value as *const u8).add(index) as H);
+                }
+            }
+            _ => {}
         }
         XFree(value);
-        Some(XProperty { atoms, kind, format })
+        Some(XProperty { atoms, kind: kind as H, format })
     }
 }
 /// Safe wrapper for gtk_init_check (gtk).
@@ -642,6 +792,30 @@ unsafe extern "C" fn record_x11_grab_error(_d: P, _e: P) -> i32 {
     0
 }
 
+/// Run an X11 operation under a temporary non-fatal error handler and sync `d`,
+/// returning `(result, had_error)` so Xlib never aborts the process on `BadAlloc`
+/// or `BadWindow`.
+pub fn safe_with_nonfatal_xerror<T>(d: P, f: impl FnOnce() -> T) -> (T, bool) {
+    static XERR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = XERR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    X11_GRAB_ERROR.store(false, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: installs a non-fatal error handler around the caller's X11 calls and restores the previous handler.
+    unsafe {
+        let prev = XSetErrorHandler(Some(record_x11_grab_error));
+        let out = f();
+        if !d.is_null() {
+            XSync(d, 0);
+        }
+        let prev_fn = if prev.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<P, unsafe extern "C" fn(P, P) -> i32>(prev))
+        };
+        XSetErrorHandler(prev_fn);
+        (out, X11_GRAB_ERROR.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
 /// Safe wrapper for XKeysymToKeycode (xlib).
 pub fn safe_XKeysymToKeycode(d: P, ks: H) -> u8 {
     // SAFETY: d is an open X11 Display pointer and ks is a KeySym scalar.
@@ -694,5 +868,33 @@ pub fn safe_ungrab_key(d: P, keycode: i32, modifiers: u32, grab_window: H) {
             Some(std::mem::transmute::<P, unsafe extern "C" fn(P, P) -> i32>(prev))
         };
         XSetErrorHandler(prev_fn);
+    }
+}
+
+#[cfg(test)]
+mod x11_abi_tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn xsetwindowattributes_matches_lp64_xlib_abi() {
+        assert_eq!(size_of::<XSetWindowAttributes>(), 112);
+        assert_eq!(offset_of!(XSetWindowAttributes, background_pixmap), 0);
+        assert_eq!(offset_of!(XSetWindowAttributes, background_pixel), 8);
+        assert_eq!(offset_of!(XSetWindowAttributes, border_pixmap), 16);
+        assert_eq!(offset_of!(XSetWindowAttributes, border_pixel), 24);
+        assert_eq!(offset_of!(XSetWindowAttributes, bit_gravity), 32);
+        assert_eq!(offset_of!(XSetWindowAttributes, win_gravity), 36);
+        assert_eq!(offset_of!(XSetWindowAttributes, backing_store), 40);
+        assert_eq!(offset_of!(XSetWindowAttributes, backing_planes), 48);
+        assert_eq!(offset_of!(XSetWindowAttributes, backing_pixel), 56);
+        assert_eq!(offset_of!(XSetWindowAttributes, save_under), 64);
+        assert_eq!(offset_of!(XSetWindowAttributes, event_mask), 72);
+        assert_eq!(offset_of!(XSetWindowAttributes, do_not_propagate_mask), 80);
+        assert_eq!(offset_of!(XSetWindowAttributes, override_redirect), 88);
+        assert_eq!(offset_of!(XSetWindowAttributes, colormap), 96);
+        assert_eq!(offset_of!(XSetWindowAttributes, cursor), 104);
+        assert_eq!(size_of::<XSizeHints>(), 80);
     }
 }

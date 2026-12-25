@@ -4949,6 +4949,7 @@ impl Desktop {
                     "projector": {"type": "string"},
                     "source_path": {"type": "string"},
                     "output": {"type": "string"},
+                    "overwrite": {"type": "boolean"},
                     "safe_guides": {"type": "boolean"},
                     "badge": {"type": "string", "minLength": 0, "maxLength": disc_library::projector_limits::MAX_BADGE_LEN},
                     "default_mode": {"type": "string", "enum": ["fullscreen", "windowed"]},
@@ -6081,11 +6082,13 @@ pub fn cli_macro_run(name: &str, profile: Option<&Path>, context: &V) -> R<V> {
 
 pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
+    disc_os_ffi::fs::install_shutdown_handler();
+    crate::output_projector::restore_saved_layouts();
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
     let mut queue = crate::queue::history();
     println!("{}", s.address());
     let mut sync=Instant::now();
-    loop {
+    while !disc_os_ffi::fs::shutdown_requested() {
         if sync.elapsed()>=Duration::from_secs(2){
             sync=Instant::now();
             if crate::queue::sync_saved(&mut queue){s.update(&queue)}
@@ -6099,6 +6102,7 @@ pub fn headless(port: Option<u64>) -> R<()> {
             s.update(&queue)
         }
     }
+    Ok(())
 }
 
 fn civil_utc_components(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {

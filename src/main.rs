@@ -88,8 +88,6 @@ mod network_delivery;
 mod output_projector;
 mod projector_feed;
 mod projector_window;
-#[allow(dead_code)]
-mod studio_compositor;
 #[allow(dead_code)] mod npu_scheduler;
 #[allow(dead_code)] mod accel_kernels;
 mod paint;
@@ -161,6 +159,7 @@ fn main() {
         // The projectors that asked for their layout to be saved keep it
         // when the server stops.
         output_projector::save_layouts_on_exit();
+        output_projector::close_all_native_windows_on_exit();
         return;
     }
     if a.get(1).is_some_and(|s| s == "--providers") {
@@ -370,7 +369,10 @@ fn main() {
             std::process::exit(1);
         }
     } else if a.len() == 3 && a[1] == "--skip-disc" {
-        if let Err(e) = ui::run(Some(&a[2]), None, "") {
+        let result = ui::run(Some(&a[2]), None, "");
+        output_projector::save_layouts_on_exit();
+        output_projector::close_all_native_windows_on_exit();
+        if let Err(e) = result {
             eprintln!("{e}");
             std::process::exit(1);
         }
@@ -417,6 +419,7 @@ fn main() {
         // The projectors that asked for their layout to be saved keep it
         // when this process ends.
         output_projector::save_layouts_on_exit();
+        output_projector::close_all_native_windows_on_exit();
         match result {
             Ok(s) => println!("{s}"),
             Err(e) => {
@@ -424,9 +427,14 @@ fn main() {
                 std::process::exit(1)
             }
         }
-    } else if let Err(e) = ui::run(None, None, "") {
-        eprintln!("{e}");
-        std::process::exit(1);
+    } else {
+        let result = ui::run(None, None, "");
+        output_projector::save_layouts_on_exit();
+        output_projector::close_all_native_windows_on_exit();
+        if let Err(e) = result {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     }
 }
 #[cfg(test)]
