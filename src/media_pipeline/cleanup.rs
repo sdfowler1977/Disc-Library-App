@@ -498,9 +498,9 @@ fn weak_edge(
 // ------------------------------------------------------------------ motion
 
 /// The size of one motion search block, in samples.
-pub(crate) const MOTION_BLOCK: usize = 8;
+pub const MOTION_BLOCK: usize = 8;
 /// How far a block is searched in the reference picture, in samples.
-pub(crate) const MOTION_RANGE: i32 = 8;
+pub const MOTION_RANGE: i32 = 8;
 /// The size of one sub-block of a motion block, in samples. A sub-block that
 /// does not match is left out of the average, which is what keeps a moving
 /// edge sharp inside a block that otherwise matched.
@@ -746,7 +746,7 @@ fn hadamard(values: &mut [i32]) {
 
 /// The motion of one block of a picture, measured against a reference.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Motion {
+pub struct Motion {
     /// The horizontal shift of the match, in samples.
     pub dx: i32,
     /// The vertical shift of the match, in samples.
@@ -758,7 +758,7 @@ pub(crate) struct Motion {
 }
 
 /// The measured motion of every block of one picture.
-pub(crate) struct MotionField {
+pub struct MotionField {
     /// The size of one block, in samples.
     pub block: usize,
     /// The number of blocks across the picture.
@@ -814,7 +814,9 @@ pub(crate) fn measure_motion(
     measure_motion_with_cap(current, reference, width, height, block, range, 0, 11.0)
 }
 
-pub(crate) fn measure_motion_with_workers(
+/// Measure how every block of a picture moved from a reference picture,
+/// spreading the search over the given number of worker threads.
+pub fn measure_motion_with_workers(
     current: &[u8],
     reference: &[u8],
     width: usize,
@@ -1109,7 +1111,7 @@ fn sub_residual(
 /// that did not match is left out entirely, and inside a block that did match
 /// a sub-block that did not match is left out on its own, so a moving edge is
 /// never averaged with the place it came from and stays sharp.
-pub(crate) fn compensate_with_workers(
+pub fn compensate_with_workers(
     current: &[u8],
     reference: &[u8],
     field: &MotionField,

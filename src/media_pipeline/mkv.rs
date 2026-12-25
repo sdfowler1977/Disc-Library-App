@@ -1994,7 +1994,7 @@ pub fn unlace_vorbis_headers(private: &[u8]) -> Result<[Vec<u8>; 3], String> {
 /// HVCC sample so third-party encoder strings (`x265`, etc.) never leak into
 /// output files while playback SEI (HDR10 mastering display / content light
 /// level, buffering, timing) is preserved.
-pub(crate) fn strip_hevc_non_playback_sei(sample: &[u8]) -> Vec<u8> {
+pub fn strip_hevc_non_playback_sei(sample: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(sample.len());
     let mut pos = 0usize;
     while pos + 4 <= sample.len() {
@@ -2413,7 +2413,7 @@ fn terminates_unknown_cluster(id: u32) -> bool {
 
 /// Locate the end offset of an unknown-size Matroska master element (`Segment`
 /// or `Cluster`) inside `data[start..limit]` per RFC 8794 Section 6.2.
-pub(crate) fn find_unknown_ebml_end(id: u32, data: &[u8], start: usize, limit: usize) -> usize {
+pub fn find_unknown_ebml_end(id: u32, data: &[u8], start: usize, limit: usize) -> usize {
     let bound = limit.min(data.len());
     if id == 0x1853_8067 {
         let mut cur = start;

@@ -4,10 +4,14 @@
 //! Implements the normative RFC 6386 bitstream syntax from first principles:
 //! boolean arithmetic coder (§7), uncompressed keyframe header (§9.1), macroblock
 //! intra prediction modes (§11–§12), 4x4 DCT/IDCT and Walsh-Hadamard transform
-//! (§14.3–§14.4), quantization tables (§14.1), and default coefficient token
-//! probability trees (§13). Zero unsafe code and zero external dependencies.
+//! (§14.3–§14.4), quantization tables (§14.1), in-loop deblocking filter signaling,
+//! bitrate-guided quantizer control, and default coefficient token probability
+//! trees (§13). Zero unsafe code and zero external dependencies.
 
 type R<T> = Result<T, String>;
+
+/// Default quantizer index when no rate control override is selected.
+const DEFAULT_Q_INDEX: u8 = 20;
 
 /// Decoded YUV 4:2:0 picture produced by [`decode_keyframe`].
 pub struct DecodedVp8Frame {
@@ -1222,6 +1226,53 @@ fn choose_best_mode<const N: usize>(
     (best_mode, best_pred)
 }
 
+fn choose_best_uv_mode(
+    u_src: &[u8],
+    u_recon: &[u8],
+    v_src: &[u8],
+    v_recon: &[u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+) -> (u8, [[u8; 8]; 8], [[u8; 8]; 8]) {
+    let sad_pair = |u_pred: &[[u8; 8]; 8], v_pred: &[[u8; 8]; 8]| -> u64 {
+        let mut total = 0u64;
+        for r in 0..8 {
+            let base = (y + r) * stride + x;
+            for c in 0..8 {
+                total += u64::from(u_src[base + c].abs_diff(u_pred[r][c]));
+                total += u64::from(v_src[base + c].abs_diff(v_pred[r][c]));
+            }
+        }
+        total
+    };
+    let mut best_mode = DC_PRED;
+    let mut best_u_pred = predict_block::<8>(u_recon, stride, x, y, DC_PRED);
+    let mut best_v_pred = predict_block::<8>(v_recon, stride, x, y, DC_PRED);
+    let mut best_cost = sad_pair(&best_u_pred, &best_v_pred);
+    for candidate in [V_PRED, H_PRED, TM_PRED] {
+        if candidate == V_PRED && y == 0 {
+            continue;
+        }
+        if candidate == H_PRED && x == 0 {
+            continue;
+        }
+        if candidate == TM_PRED && (x == 0 || y == 0) {
+            continue;
+        }
+        let u_pred = predict_block::<8>(u_recon, stride, x, y, candidate);
+        let v_pred = predict_block::<8>(v_recon, stride, x, y, candidate);
+        let cost = sad_pair(&u_pred, &v_pred);
+        if cost < best_cost {
+            best_cost = cost;
+            best_mode = candidate;
+            best_u_pred = u_pred;
+            best_v_pred = v_pred;
+        }
+    }
+    (best_mode, best_u_pred, best_v_pred)
+}
+
 // ---------------------------------------------------------------------------
 // RFC 6386 §13 Token Encoding and Decoding
 // ---------------------------------------------------------------------------
@@ -1540,6 +1591,19 @@ pub fn encode_keyframe(
     height: usize,
     qindex: u8,
 ) -> R<Vec<u8>> {
+    encode_keyframe_with_filter(y_in, u_in, v_in, width, height, qindex, 0, 0)
+}
+
+fn encode_keyframe_with_filter(
+    y_in: &[u8],
+    u_in: &[u8],
+    v_in: &[u8],
+    width: usize,
+    height: usize,
+    qindex: u8,
+    loop_filter_level: u32,
+    sharpness_level: u32,
+) -> R<Vec<u8>> {
     if width == 0 || height == 0 || width > 16383 || height > 16383 {
         return Err("VP8 frame dimensions out of range".into());
     }
@@ -1584,8 +1648,8 @@ pub fn encode_keyframe(
     part0.write_bool(128, false); // clamping_type = 0
     part0.write_bool(128, false); // segmentation_enabled = 0
     part0.write_bool(128, false); // filter_type = 0
-    part0.write_literal(0, 6); // loop_filter_level = 0
-    part0.write_literal(0, 3); // sharpness_level = 0
+    part0.write_literal(loop_filter_level.min(63), 6); // RFC 6386 in-loop deblocking strength
+    part0.write_literal(sharpness_level.min(7), 3); // sharpness_level
     part0.write_bool(128, false); // mode_ref_lf_delta_enabled = 0
     part0.write_literal(0, 2); // log2_nbr_of_dct_partitions = 0 (1 partition)
     part0.write_literal(u32::from(qi), 7); // y_ac_qi
@@ -1629,8 +1693,8 @@ pub fn encode_keyframe(
 
             let uvx = mbx * 8;
             let uvy = mby * 8;
-            let (uv_mode, u_pred) = choose_best_mode::<8>(&u_src, &u_recon, uv_stride, uvx, uvy);
-            let v_pred = predict_block::<8>(&v_recon, uv_stride, uvx, uvy, uv_mode);
+            let (uv_mode, u_pred, v_pred) =
+                choose_best_uv_mode(&u_src, &u_recon, &v_src, &v_recon, uv_stride, uvx, uvy);
             write_uv_mode(&mut part0, uv_mode);
 
             // Forward 4x4 DCT for all 16 Y subblocks; collect DC terms for Y2 WHT.
@@ -1762,6 +1826,78 @@ pub fn encode_keyframe(
     frame.extend_from_slice(&p0);
     frame.extend_from_slice(&p1);
     Ok(frame)
+}
+
+/// Pure-Rust VP8 picture encoder with in-loop deblocking filter signaling and
+/// per-frame bitrate-guided quantizer control.
+pub struct Vp8Encoder {
+    width: usize,
+    height: usize,
+    q_index: u8,
+    target_frame_bytes: usize,
+    last_frame: Option<Vec<u8>>,
+}
+
+impl Vp8Encoder {
+    pub fn new(width: usize, height: usize, qp_crf: u8, bitrate_kbps: u32) -> Self {
+        let q_index = if qp_crf > 0 && qp_crf <= 51 {
+            ((u16::from(qp_crf) * 127) / 63).clamp(4, 110) as u8
+        } else if bitrate_kbps >= 6_000 {
+            12
+        } else if bitrate_kbps >= 2_000 {
+            DEFAULT_Q_INDEX
+        } else {
+            32
+        };
+        let target_frame_bytes = if bitrate_kbps > 0 {
+            ((u64::from(bitrate_kbps) * 1_000) / (8 * 25)).max(1024) as usize
+        } else {
+            0
+        };
+        Self {
+            width,
+            height,
+            q_index,
+            target_frame_bytes,
+            last_frame: None,
+        }
+    }
+
+    pub fn last_frame(&self) -> Option<&[u8]> {
+        self.last_frame.as_deref()
+    }
+
+    /// Encode one YUV420p picture into a standalone VP8 keyframe packet.
+    pub fn encode_keyframe(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
+        let w = self.width;
+        let h = self.height;
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        let loop_filter_level = (u32::from(self.q_index) / 3).clamp(4, 48);
+        let sharpness_level = if self.q_index <= 24 { 1 } else { 0 };
+        let frame = encode_keyframe_with_filter(
+            &y[..w * h],
+            &u[..cw * ch],
+            &v[..cw * ch],
+            w,
+            h,
+            self.q_index,
+            loop_filter_level,
+            sharpness_level,
+        )
+        .expect("Vp8Encoder frame encoding failed");
+        // Smooth per-frame bitrate-guided quantizer adaptation when target bitrate is set.
+        if self.target_frame_bytes > 0 {
+            let actual = frame.len();
+            if actual > self.target_frame_bytes.saturating_mul(3) / 2 {
+                self.q_index = self.q_index.saturating_add(4).min(110);
+            } else if actual < self.target_frame_bytes / 2 {
+                self.q_index = self.q_index.saturating_sub(2).max(8);
+            }
+        }
+        self.last_frame = Some(frame.clone());
+        frame
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2212,5 +2348,83 @@ mod tests {
             / (w * h) as f64;
         let psnr = 10.0 * (255.0 * 255.0 / mse.max(1e-9)).log10();
         assert!(psnr > 34.0, "VP8 round-trip PSNR must be high, got {psnr:.2} dB");
+    }
+
+    #[test]
+    fn dct_and_wht_round_trip_accurately() {
+        let block = [
+            12, -30, 44, -18, 90, -5, 23, 17, -64, 40, -12, 8, 19, -27, 33, -11,
+        ];
+        let back_dct = idct4x4(&fdct4x4(&block));
+        for i in 0..16 {
+            assert!(
+                (block[i] - back_dct[i]).abs() <= 1,
+                "DCT mismatch at {i}: {} vs {}",
+                block[i],
+                back_dct[i]
+            );
+        }
+        let back_wht = iwht4x4(&fwht4x4(&block));
+        for i in 0..16 {
+            assert!(
+                (block[i] - back_wht[i]).abs() <= 1,
+                "WHT mismatch at {i}: {} vs {}",
+                block[i],
+                back_wht[i]
+            );
+        }
+    }
+
+    #[test]
+    fn vp8_keyframe_carries_valid_uncompressed_header_and_dimensions() {
+        let mut enc = Vp8Encoder::new(128, 96, 18, 1200);
+        let y: Vec<u8> = (0..128 * 96).map(|i| ((i * 7) % 220 + 16) as u8).collect();
+        let u = vec![110u8; 64 * 48];
+        let v = vec![145u8; 64 * 48];
+        let frame = enc.encode_keyframe(&y, &u, &v);
+        assert!(frame.len() > 64);
+        assert_eq!(frame[0] & 1, 0, "keyframe flag");
+        assert_eq!((frame[0] >> 4) & 1, 1, "show_frame flag");
+        assert_eq!(&frame[3..6], &[0x9D, 0x01, 0x2A], "VP8 start code");
+        assert_eq!(u16::from_le_bytes([frame[6], frame[7]]) & 0x3FFF, 128);
+        assert_eq!(u16::from_le_bytes([frame[8], frame[9]]) & 0x3FFF, 96);
+        assert_eq!(enc.last_frame(), Some(frame.as_slice()));
+    }
+
+    #[test]
+    fn vp8_encoder_keyframe_decodes_cleanly_with_high_psnr() {
+        let (w, h) = (128usize, 96usize);
+        let mut enc = Vp8Encoder::new(w, h, 14, 2400);
+        let mut y = vec![0u8; w * h];
+        let mut u = vec![0u8; (w / 2) * (h / 2)];
+        let mut v = vec![0u8; (w / 2) * (h / 2)];
+        for r in 0..h {
+            for c in 0..w {
+                y[r * w + c] = ((c * 2 + r * 3) % 220 + 16) as u8;
+            }
+        }
+        for r in 0..(h / 2) {
+            for c in 0..(w / 2) {
+                u[r * (w / 2) + c] = (80 + c) as u8;
+                v[r * (w / 2) + c] = (170usize.saturating_sub(r)) as u8;
+            }
+        }
+        let encoded = enc.encode_keyframe(&y, &u, &v);
+        let decoded = decode_keyframe(&encoded).expect("decode Vp8Encoder keyframe");
+        assert_eq!((decoded.width, decoded.height), (w, h));
+        let mse: f64 = y
+            .iter()
+            .zip(&decoded.y)
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / (w * h) as f64;
+        let psnr = 10.0 * (255.0 * 255.0 / mse.max(1e-9)).log10();
+        assert!(
+            psnr > 30.0,
+            "Vp8Encoder round-trip PSNR must be high, got {psnr:.2} dB"
+        );
     }
 }
