@@ -5694,6 +5694,7 @@ impl App for Desktop {
                         .ok_or_else(|| format!("Setting '{key}' expects text"))?;
                     crate::engine_cli::validate_operation_defaults(key, raw)?;
                 }
+                crate::engine_cli::validate_dotted_operation_setting(key, &parsed)?;
                 let raw_device = raw_json.as_str().unwrap_or("");
                 if changing_encode_device
                     && !matches!(raw_device, "cpu" | "auto")

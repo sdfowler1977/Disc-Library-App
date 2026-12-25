@@ -1725,8 +1725,8 @@ fn operations_widget_preserves_master_controls_and_valid_digest() {
         .expect("operations widget carries controls object");
 
     assert!(
-        controls.len() >= 46,
-        "expected all 45 master controls plus audio_track_splitter, got {}",
+        controls.len() >= 47,
+        "expected all 46 master controls plus audio_track_splitter, got {}",
         controls.len()
     );
     for expected in [
@@ -1735,6 +1735,7 @@ fn operations_widget_preserves_master_controls_and_valid_digest() {
         "memory_budget",
         "library_catalog",
         "layout_scaling",
+        "scene_collections",
         "vhs_calibration",
         "vhs_restore",
         "legacy_intake",
@@ -1758,5 +1759,175 @@ fn operations_widget_preserves_master_controls_and_valid_digest() {
     assert_eq!(
         declared, computed,
         "operations.dzv3 content_digest must match sha256 of canonical sorted-key JSON"
+    );
+}
+
+#[test]
+fn dotted_settings_reject_invalid_values_and_preserve_studio_json_across_cli_and_mcp() {
+    let scratch = Scratch::new("dotted-settings-lockdown");
+    let root = scratch.path();
+    let data = scratch.data();
+    let live_set = live_set_wav(root);
+    let input = live_set.display().to_string();
+
+    // 1. Valid dotted keys persist via CLI --settings-set and show up in status.
+    for pair in [
+        "audio_track_splitter.silence_threshold_db=-48.5",
+        "audio_track_splitter.min_silence_seconds=0.45",
+        "audio_track_splitter.padding_ms=25",
+        "audio_track_splitter.output_format=flac",
+        "audio_track_splitter.name_template={index:03} - {title}",
+        "audio_track_splitter.detect_fades=false",
+        "audio_track_splitter.write_tags=false",
+    ] {
+        let saved = settings_set(&data, pair);
+        let expected_key = pair.split_once('=').unwrap().0;
+        assert_eq!(saved["key"], json!(expected_key));
+    }
+
+    let status_before = split_request(&data, &[r#"{"action":"status"}"#], &[]);
+    assert_eq!(status_before["defaults"]["silence_threshold_db"], json!(-48.5));
+    assert_eq!(status_before["defaults"]["min_silence_seconds"], json!(0.45));
+    assert_eq!(status_before["defaults"]["padding_ms"], json!(25));
+    assert_eq!(status_before["defaults"]["output_format"], json!("flac"));
+    assert_eq!(
+        status_before["defaults"]["name_template"],
+        json!("{index:03} - {title}")
+    );
+    assert_eq!(status_before["defaults"]["detect_fades"], json!(false));
+    assert_eq!(status_before["defaults"]["write_tags"], json!(false));
+
+    let studio_json_path = data.join("studio.json");
+    let saved_bytes = fs::read(&studio_json_path).expect("studio.json persisted");
+
+    // 2. Invalid dotted CLI --settings-set values are all refused and never touch studio.json.
+    for bad_pair in [
+        "audio_track_splitter.min_silence_seconds=50",
+        "audio_track_splitter.min_silence_seconds=0",
+        "audio_track_splitter.min_silence_seconds=-1",
+        "audio_track_splitter.padding_ms=20000",
+        "audio_track_splitter.padding_ms=-5",
+        "audio_track_splitter.silence_threshold_db=-150",
+        "audio_track_splitter.silence_threshold_db=2",
+        "audio_track_splitter.output_format=mkv",
+        "audio_track_splitter.output_format=ac3",
+        "audio_track_splitter.output_format=mov",
+        "audio_track_splitter.output_format=wave",
+        "audio_track_splitter.name_template={bad}",
+        "audio_track_splitter.name_template={index",
+        "audio_track_splitter.name_template={index:09}",
+    ] {
+        let err = cli_fails(&data, &["--settings-set", bad_pair], &[]);
+        assert!(
+            !err.trim().is_empty(),
+            "refusal for {bad_pair} must explain why"
+        );
+        assert_eq!(
+            fs::read(&studio_json_path).expect("studio.json readable"),
+            saved_bytes,
+            "refused CLI setting {bad_pair} must leave studio.json unchanged"
+        );
+    }
+
+    // Invalid environment overrides are also refused without corrupting studio.json.
+    for (var, val) in [
+        ("DISC_LIBRARY_AUDIO_TRACK_SPLITTER_MIN_SILENCE_SECONDS", "50"),
+        ("DISC_LIBRARY_AUDIO_TRACK_SPLITTER_PADDING_MS", "20000"),
+        ("DISC_LIBRARY_AUDIO_TRACK_SPLITTER_SILENCE_THRESHOLD_DB", "-150"),
+        ("DISC_LIBRARY_AUDIO_TRACK_SPLITTER_OUTPUT_FORMAT", "mkv"),
+        ("DISC_LIBRARY_AUDIO_TRACK_SPLITTER_NAME_TEMPLATE", "{bad}"),
+    ] {
+        let err = cli_fails(
+            &data,
+            &["--audio-track-splitter", r#"{"action":"status"}"#],
+            &[(var, val)],
+        );
+        assert!(
+            err.contains(var),
+            "refused env override {var}={val} must report variable: {err}"
+        );
+    }
+
+    // Status and split still work cleanly with the valid persisted defaults.
+    let status_after_cli = split_request(&data, &[r#"{"action":"status"}"#], &[]);
+    assert_eq!(status_after_cli["defaults"], status_before["defaults"]);
+    let split_dir = root.join("dotted-valid-split");
+    let split_res = split_request(
+        &data,
+        &[&format!(
+            r#"{{"action":"split","input":"{input}","output_dir":"{}"}}"#,
+            split_dir.display()
+        )],
+        &[],
+    );
+    assert_eq!(split_res["output_format"], json!("flac"));
+    assert_eq!(split_res["track_count"], json!(3));
+
+    // 3. Live MCP --serve settings_set refuses every invalid dotted key without altering studio.json.
+    let server = Server::start(&data);
+    for (key, value) in [
+        ("audio_track_splitter.min_silence_seconds", json!(50)),
+        ("audio_track_splitter.min_silence_seconds", json!(0)),
+        ("audio_track_splitter.padding_ms", json!(20_000)),
+        ("audio_track_splitter.padding_ms", json!(-5)),
+        ("audio_track_splitter.silence_threshold_db", json!(-150)),
+        ("audio_track_splitter.silence_threshold_db", json!(1.5)),
+        ("audio_track_splitter.output_format", json!("mkv")),
+        ("audio_track_splitter.output_format", json!("ac3")),
+        ("audio_track_splitter.output_format", json!("mov")),
+        ("audio_track_splitter.name_template", json!("{bad}")),
+        ("audio_track_splitter.name_template", json!("{index")),
+        ("audio_track_splitter.name_template", json!("{index:09}")),
+    ] {
+        let resp = server.call("settings_set", json!({"key": key, "value": value}));
+        assert_eq!(
+            resp["isError"],
+            json!(true),
+            "MCP settings_set must refuse {key}={value}: {resp}"
+        );
+        assert_eq!(
+            fs::read(&studio_json_path).expect("studio.json readable"),
+            saved_bytes,
+            "refused MCP settings_set {key}={value} must leave studio.json unchanged"
+        );
+    }
+
+    // Subsequent live MCP status and analyze succeed unbricked.
+    let mcp_status = server.call("audio_track_splitter", json!({"action": "status"}));
+    assert_eq!(mcp_status["isError"], json!(false), "{mcp_status}");
+    assert_eq!(
+        mcp_status["structuredContent"]["defaults"],
+        status_before["defaults"]
+    );
+    let mcp_analyze = server.call(
+        "audio_track_splitter",
+        json!({"action": "analyze", "input": input}),
+    );
+    assert_eq!(mcp_analyze["isError"], json!(false), "{mcp_analyze}");
+    assert_eq!(mcp_analyze["structuredContent"]["track_count"], json!(3));
+
+    // Valid dotted settings persist cleanly over live MCP settings_set and show up in live status.
+    for (key, value) in [
+        ("audio_track_splitter.min_silence_seconds", json!(0.6)),
+        ("audio_track_splitter.padding_ms", json!(40)),
+        ("audio_track_splitter.silence_threshold_db", json!(-46.0)),
+        ("audio_track_splitter.output_format", json!("opus")),
+        (
+            "audio_track_splitter.name_template",
+            json!("{index:02} - {artist} - {title}"),
+        ),
+    ] {
+        let ok = server.call("settings_set", json!({"key": key, "value": value}));
+        assert_eq!(ok["isError"], json!(false), "valid MCP {key}={value} failed: {ok}");
+    }
+    let mcp_updated = server.call("audio_track_splitter", json!({"action": "status"}));
+    assert_eq!(mcp_updated["isError"], json!(false), "{mcp_updated}");
+    assert_eq!(mcp_updated["structuredContent"]["defaults"]["min_silence_seconds"], json!(0.6));
+    assert_eq!(mcp_updated["structuredContent"]["defaults"]["padding_ms"], json!(40));
+    assert_eq!(mcp_updated["structuredContent"]["defaults"]["silence_threshold_db"], json!(-46.0));
+    assert_eq!(mcp_updated["structuredContent"]["defaults"]["output_format"], json!("opus"));
+    assert_eq!(
+        mcp_updated["structuredContent"]["defaults"]["name_template"],
+        json!("{index:02} - {artist} - {title}")
     );
 }

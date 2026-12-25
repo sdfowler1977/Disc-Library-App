@@ -3021,10 +3021,22 @@ impl App {
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
                 let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 for key in ["write_tags", "detect_fades"] {
-                    if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
+                    let mut effective = configured[key].as_bool().unwrap_or(true);
+                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some();
+                    let dotted_key = format!("audio_track_splitter.{key}");
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
                         self.operation.configured_bools.insert(key.into());
                     }
-                    self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(true));
+                    self.operation.bool_defaults.insert(key.into(), effective);
                 }
             }
             if value == "vhs_calibration" {
@@ -6514,6 +6526,140 @@ mod operation_tests {
         assert!(tag_keys.contains(&"title"));
         assert!(!tag_keys.contains(&"output_dir"));
         assert!(!tag_keys.contains(&"silence_threshold_db"));
+    }
+
+    #[test]
+    fn audio_track_splitter_settings_tab_validates_dotted_keys_and_preserves_studio_json() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ats-settings-tab-dotted");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // Valid dotted settings persist cleanly through the Settings tab UI.
+        app.action("cfg:set:audio_track_splitter.silence_threshold_db:-46.0")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.min_silence_seconds:0.5")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.padding_ms:40")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.output_format:flac")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.name_template:{index:03} - {title}")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.detect_fades:false")
+            .unwrap();
+
+        let studio_path = data.path.join("studio.json");
+        let saved_bytes = fs::read(&studio_path).expect("studio.json persisted by Settings tab");
+
+        // Invalid dotted settings via cfg:set: are refused without touching studio.json.
+        for bad_action in [
+            "cfg:set:audio_track_splitter.min_silence_seconds:50",
+            "cfg:set:audio_track_splitter.min_silence_seconds:0",
+            "cfg:set:audio_track_splitter.padding_ms:20000",
+            "cfg:set:audio_track_splitter.padding_ms:-5",
+            "cfg:set:audio_track_splitter.silence_threshold_db:-150",
+            "cfg:set:audio_track_splitter.silence_threshold_db:1",
+            "cfg:set:audio_track_splitter.output_format:mkv",
+            "cfg:set:audio_track_splitter.output_format:ac3",
+            "cfg:set:audio_track_splitter.name_template:{bad}",
+            "cfg:set:audio_track_splitter.name_template:{index",
+            "cfg:set:audio_track_splitter.name_template:{index:09}",
+        ] {
+            assert!(
+                app.action(bad_action).is_err(),
+                "Settings tab must refuse {bad_action}"
+            );
+            assert_eq!(
+                fs::read(&studio_path).expect("studio.json readable"),
+                saved_bytes,
+                "Settings tab refusal for {bad_action} must leave studio.json unchanged"
+            );
+        }
+
+        // Invalid dotted values typed into inline cfg:edit: are also refused without touching studio.json.
+        for (key, bad_value) in [
+            ("audio_track_splitter.min_silence_seconds", "50"),
+            ("audio_track_splitter.padding_ms", "20000"),
+            ("audio_track_splitter.silence_threshold_db", "-150"),
+            ("audio_track_splitter.output_format", "mkv"),
+            ("audio_track_splitter.name_template", "{bad}"),
+        ] {
+            app.action(&format!("cfg:edit:{key}")).unwrap();
+            app.settings_editing = Some((key.to_owned(), bad_value.to_owned()));
+            assert!(
+                app.action(&format!("cfg:edit:{key}")).is_err(),
+                "inline Settings tab edit must refuse {key}={bad_value}"
+            );
+            assert_eq!(
+                fs::read(&studio_path).expect("studio.json readable"),
+                saved_bytes,
+                "inline Settings tab refusal for {key}={bad_value} must leave studio.json unchanged"
+            );
+        }
+
+        // Cycling audio_track_splitter.output_format only visits valid OutputFormat options.
+        for _ in 0..crate::audio_track_splitter::OUTPUT_FORMAT_CHOICES.len() {
+            app.action("cfg:cycle:audio_track_splitter.output_format")
+                .unwrap();
+            let current = app
+                .studio_settings
+                .get_text("audio_track_splitter.output_format")
+                .unwrap();
+            crate::audio_track_splitter::stream::OutputFormat::from_option(&current)
+                .unwrap_or_else(|e| panic!("cycled output_format {current:?} invalid: {e}"));
+        }
+
+        // Stepper buttons clamp cleanly at the validate_defaults boundaries.
+        app.action("cfg:set:audio_track_splitter.padding_ms:10000")
+            .unwrap();
+        app.action("cfg:inc:audio_track_splitter.padding_ms")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_int("audio_track_splitter.padding_ms")
+                .unwrap(),
+            10_000
+        );
+        app.action("cfg:set:audio_track_splitter.min_silence_seconds:30")
+            .unwrap();
+        app.action("cfg:inc:audio_track_splitter.min_silence_seconds")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_float("audio_track_splitter.min_silence_seconds")
+                .unwrap(),
+            30.0
+        );
+        app.action("cfg:set:audio_track_splitter.silence_threshold_db:-120")
+            .unwrap();
+        app.action("cfg:dec:audio_track_splitter.silence_threshold_db")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_float("audio_track_splitter.silence_threshold_db")
+                .unwrap(),
+            -120.0
+        );
+
+        // Operations tab reflects dotted detect_fades=false and executes status cleanly.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_track_splitter").unwrap();
+        assert!(!app.operation.effective_bool("detect_fades"));
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("audio_track_splitter status must succeed after Settings tab updates");
+        assert_eq!(resp["action"], serde_json::json!("status"));
+        assert_eq!(resp["defaults"]["padding_ms"], serde_json::json!(10_000));
+        assert_eq!(resp["defaults"]["min_silence_seconds"], serde_json::json!(30.0));
+        assert_eq!(
+            resp["defaults"]["silence_threshold_db"],
+            serde_json::json!(-120.0)
+        );
+        assert_eq!(resp["defaults"]["detect_fades"], serde_json::json!(false));
     }
 
     #[test]

@@ -139,6 +139,7 @@ impl App {
             {
                 crate::engine_cli::validate_operation_defaults(key, raw)?;
             }
+            crate::engine_cli::validate_dotted_operation_setting(key, &parsed)?;
             let set_res = self
                 .studio_settings
                 .set_user(key, parsed)
@@ -1414,7 +1415,7 @@ impl App {
                         crate::settings_registry::Rule::NonNegative => 0,
                         _ => i64::MIN / 2,
                     };
-                    let next = if inc {
+                    let mut next = if inc {
                         let next = n.saturating_add(step);
                         if rule == crate::settings_registry::Rule::PositiveU32 {
                             next.min(i64::from(u32::MAX))
@@ -1424,6 +1425,9 @@ impl App {
                     } else {
                         (n - step).max(floor)
                     };
+                    if setting_key == "audio_track_splitter.padding_ms" {
+                        next = next.clamp(0, 10_000);
+                    }
                     next.to_string()
                 }
                 (
@@ -1431,10 +1435,14 @@ impl App {
                     rule,
                     crate::settings_registry::SettingValue::Float(f),
                 ) => {
-                    let step = match rule {
-                        crate::settings_registry::Rule::Fraction => 0.05,
-                        crate::settings_registry::Rule::DisplayDpi => 24.0,
-                        _ => 1.0,
+                    let step = if setting_key == "audio_track_splitter.min_silence_seconds" {
+                        if f < 2.0 { 0.1 } else { 0.5 }
+                    } else {
+                        match rule {
+                            crate::settings_registry::Rule::Fraction => 0.05,
+                            crate::settings_registry::Rule::DisplayDpi => 24.0,
+                            _ => 1.0,
+                        }
                     };
                     let mut next = if inc { f + step } else { f - step };
                     if rule == crate::settings_registry::Rule::SoundLevel {
@@ -1445,6 +1453,11 @@ impl App {
                         next = next.clamp(48.0, 384.0);
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
                         next = 0.5;
+                    }
+                    if setting_key == "audio_track_splitter.silence_threshold_db" {
+                        next = next.clamp(-120.0, 0.0);
+                    } else if setting_key == "audio_track_splitter.min_silence_seconds" {
+                        next = next.clamp(0.1, 30.0);
                     }
                     format!("{next:.2}")
                 }

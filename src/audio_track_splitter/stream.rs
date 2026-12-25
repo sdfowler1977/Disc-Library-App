@@ -68,6 +68,13 @@ pub enum OutputFormat {
     Aiff,
 }
 
+/// Every `output_format` option string accepted by [`OutputFormat::from_option`]
+/// and persisted through the `audio_track_splitter.output_format` setting.
+pub const OUTPUT_FORMAT_CHOICES: &[&str] = &[
+    "source", "auto", "wav", "flac", "mp3", "mp2", "ogg", "oga", "opus", "m4a", "mp4", "aac",
+    "alac", "aiff", "aifc",
+];
+
 impl OutputFormat {
     /// The value the `output_format` setting and operation field accept.
     pub fn from_option(value: &str) -> R<Self> {

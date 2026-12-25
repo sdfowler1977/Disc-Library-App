@@ -4796,6 +4796,19 @@ pub(crate) fn validate_operation_defaults(name: &str, text: &str) -> R<()> {
     operation_defaults(name, text).map(|_| ())
 }
 
+/// Validate a dotted operation setting key (such as
+/// `audio_track_splitter.<field>`) against the same saved-default rules
+/// enforced on whole-JSON operation defaults.
+pub(crate) fn validate_dotted_operation_setting(
+    key: &str,
+    value: &crate::settings_registry::SettingValue,
+) -> R<()> {
+    if let Some(field) = key.strip_prefix("audio_track_splitter.") {
+        crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    Ok(())
+}
+
 fn merge_widget_state_layer(
     target: &mut serde_json::Map<String, Value>,
     incoming: serde_json::Map<String, Value>,
@@ -5064,6 +5077,8 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     descriptor
                         .rule
                         .check(descriptor.kind, &value)
+                        .map_err(|e| format!("{variable}: {e}"))?;
+                    validate_dotted_operation_setting(key, &value)
                         .map_err(|e| format!("{variable}: {e}"))?;
                     value.to_json()
                 }
@@ -6441,6 +6456,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 let defaults = settings.get_text(row.key).map_err(|e| e.to_string())?;
                 operation_defaults(row.key, &defaults)?;
             }
+            validate_dotted_operation_setting(row.key, &row.value)?;
             if row.key == "memory_budget.mode" {
                 crate::overrides::remove_cli_override("memory_budget_mode");
             }

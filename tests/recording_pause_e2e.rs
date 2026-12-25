@@ -60,6 +60,8 @@ pub mod media_pipeline {
     pub mod mp4;
     #[path = "../../src/media_pipeline/mpeg2.rs"]
     pub mod mpeg2;
+    #[path = "../../src/media_pipeline/picture_clock.rs"]
+    pub mod picture_clock;
     #[path = "../../src/media_pipeline/profile.rs"]
     pub mod profile;
     #[path = "../../src/media_pipeline/ps.rs"]

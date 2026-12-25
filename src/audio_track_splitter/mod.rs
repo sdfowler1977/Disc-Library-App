@@ -27,6 +27,8 @@ pub mod mp4_audio;
 pub mod stream;
 pub mod tags;
 
+pub use stream::OUTPUT_FORMAT_CHOICES;
+
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -256,6 +258,15 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
         render_name(template, 1, "title", "artist", "album")?;
     }
     Ok(())
+}
+
+/// Validate one dotted `audio_track_splitter.<field>` setting value using the
+/// exact same [`validate_defaults`] rules enforced on whole-JSON saved
+/// defaults.
+pub fn validate_default_field(field: &str, value: Value) -> R<()> {
+    let mut single = Map::new();
+    single.insert(field.to_owned(), value);
+    validate_defaults(&single)
 }
 
 /// Build the detector policy from the request, validating every value.
@@ -1810,6 +1821,63 @@ mod tests {
             assert!(
                 err.contains("audio_track_splitter:"),
                 "error names operation: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_default_field_enforces_bounds_and_output_format_choices() {
+        for (field, value) in [
+            ("silence_threshold_db", json!(-120.0)),
+            ("silence_threshold_db", json!(-48.0)),
+            ("silence_threshold_db", json!(0.0)),
+            ("min_silence_seconds", json!(0.05)),
+            ("min_silence_seconds", json!(30.0)),
+            ("detect_fades", json!(true)),
+            ("detect_fades", json!(false)),
+            ("padding_ms", json!(0)),
+            ("padding_ms", json!(10_000)),
+            ("name_template", json!("{index:03} - {artist} - {title}")),
+            ("write_tags", json!(true)),
+            ("write_tags", json!(false)),
+        ] {
+            validate_default_field(field, value.clone())
+                .unwrap_or_else(|e| panic!("valid dotted field {field}={value} failed: {e}"));
+        }
+        for choice in OUTPUT_FORMAT_CHOICES {
+            validate_default_field("output_format", json!(choice))
+                .unwrap_or_else(|e| panic!("OUTPUT_FORMAT_CHOICES entry {choice:?} failed: {e}"));
+        }
+
+        for (field, value) in [
+            ("silence_threshold_db", json!(-150.0)),
+            ("silence_threshold_db", json!(0.5)),
+            ("min_silence_seconds", json!(0.0)),
+            ("min_silence_seconds", json!(-1.0)),
+            ("min_silence_seconds", json!(50.0)),
+            ("padding_ms", json!(-5)),
+            ("padding_ms", json!(20_000)),
+            ("output_format", json!("mkv")),
+            ("output_format", json!("ac3")),
+            ("output_format", json!("wave")),
+            ("output_format", json!("m4b")),
+            ("output_format", json!("aif")),
+            ("output_format", json!("m4v")),
+            ("output_format", json!("mka")),
+            ("output_format", json!("mov")),
+            ("name_template", json!("{bad}")),
+            ("name_template", json!("{index")),
+            ("name_template", json!("{index:09}")),
+            ("name_template", json!("{index:abc}")),
+            ("input", json!("/tmp/a.wav")),
+            ("track_sheet", json!(true)),
+            ("silence_threshold_db", Value::Null),
+        ] {
+            let err = validate_default_field(field, value.clone())
+                .expect_err(&format!("invalid dotted field {field}={value} must be refused"));
+            assert!(
+                err.contains("audio_track_splitter:"),
+                "error names operation for {field}={value}: {err}"
             );
         }
     }

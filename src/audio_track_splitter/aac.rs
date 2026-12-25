@@ -12,7 +12,7 @@ pub struct EncodedAudioFrame {
     pub samples_per_channel: u32,
 }
 
-/// Configuration for AacEncoder driven by 0.4.41 settings (no hardcoded bitrate/channels).
+/// Configuration for AacEncoder driven by caller-supplied audio settings (no hardcoded bitrate/channels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AacEncoderConfig {
     pub sample_rate: u32,

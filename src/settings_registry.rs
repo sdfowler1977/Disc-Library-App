@@ -2401,6 +2401,14 @@ impl SettingsRegistry {
                 key: descriptor.key.to_owned(),
                 reason,
             })?;
+        if let Some(field) = descriptor.key.strip_prefix("audio_track_splitter.") {
+            crate::audio_track_splitter::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -2707,6 +2715,16 @@ impl SettingsRegistry {
                     reason: format!("the built-in default breaks the rule: {reason}"),
                 });
             }
+            if let Some(field) = d.key.strip_prefix("audio_track_splitter.") {
+                if let Err(reason) =
+                    crate::audio_track_splitter::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -2749,6 +2767,17 @@ impl SettingsRegistry {
                                 key: key.clone(),
                                 reason: format!("the {label} layer breaks the rule: {reason}"),
                             });
+                        }
+                        if let Some(field) = d.key.strip_prefix("audio_track_splitter.") {
+                            if let Err(reason) = crate::audio_track_splitter::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
                         }
                     }
                 }
@@ -3576,7 +3605,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Text,
         Unit::Choice,
         SettingValue::Text("source".into()),
-        Rule::Choice(crate::audio_track_splitter::audio_codecs::FORMAT_CHOICES),
+        Rule::Choice(crate::audio_track_splitter::OUTPUT_FORMAT_CHOICES),
         BOTH_MODES,
         1,
     ));

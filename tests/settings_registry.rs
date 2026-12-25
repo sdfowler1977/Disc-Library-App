@@ -1210,3 +1210,185 @@ fn audio_track_splitter_saved_default_fields_match_registry_and_defaults() {
         "built-in audio_track_splitter defaults keys must match SAVED_DEFAULT_FIELDS"
     );
 }
+
+#[test]
+fn audio_track_splitter_dotted_settings_enforce_validate_defaults_and_format_choices() {
+    let mut registry = SettingsRegistry::new();
+
+    // Every OUTPUT_FORMAT_CHOICES value is accepted by OutputFormat::from_option and the registry.
+    for choice in audio_track_splitter::OUTPUT_FORMAT_CHOICES {
+        audio_track_splitter::stream::OutputFormat::from_option(choice)
+            .unwrap_or_else(|e| panic!("OUTPUT_FORMAT_CHOICES {choice:?} must parse: {e}"));
+        registry
+            .set_user(
+                "audio_track_splitter.output_format",
+                SettingValue::Text((*choice).to_owned()),
+            )
+            .unwrap_or_else(|e| panic!("registry must accept output_format={choice:?}: {e}"));
+    }
+
+    // Every unsupported container in audio_codecs::FORMAT_CHOICES is refused everywhere.
+    for bad_fmt in ["wave", "m4b", "ac3", "aif", "m4v", "mkv", "mka", "mov"] {
+        assert!(
+            audio_track_splitter::stream::OutputFormat::from_option(bad_fmt).is_err(),
+            "{bad_fmt} is unsupported by OutputFormat::from_option"
+        );
+        assert!(
+            registry
+                .set_user(
+                    "audio_track_splitter.output_format",
+                    SettingValue::Text(bad_fmt.to_owned()),
+                )
+                .is_err(),
+            "set_user must refuse unsupported output_format {bad_fmt:?}"
+        );
+        let doc = json!({"overrides": {"audio_track_splitter.output_format": bad_fmt}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&doc).is_err(),
+            "from_json must refuse unsupported output_format {bad_fmt:?}"
+        );
+    }
+
+    // Valid dotted values persist, audit cleanly, and round-trip through JSON.
+    registry
+        .set_user(
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(-48.5),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "audio_track_splitter.min_silence_seconds",
+            SettingValue::Float(0.5),
+        )
+        .unwrap();
+    registry
+        .set_user("audio_track_splitter.padding_ms", SettingValue::Int(250))
+        .unwrap();
+    registry
+        .set_user(
+            "audio_track_splitter.output_format",
+            SettingValue::Text("flac".to_owned()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{index:03} - {title}".to_owned()),
+        )
+        .unwrap();
+    assert!(registry.audit().is_empty(), "valid dotted values must audit cleanly");
+    let reloaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(reloaded.get_float("audio_track_splitter.silence_threshold_db").unwrap(), -48.5);
+    assert_eq!(reloaded.get_float("audio_track_splitter.min_silence_seconds").unwrap(), 0.5);
+    assert_eq!(reloaded.get_int("audio_track_splitter.padding_ms").unwrap(), 250);
+    assert_eq!(reloaded.get_text("audio_track_splitter.output_format").unwrap(), "flac");
+    assert_eq!(
+        reloaded.get_text("audio_track_splitter.name_template").unwrap(),
+        "{index:03} - {title}"
+    );
+
+    // Invalid dotted values are refused by set_user, from_json, cli_dispatch, and rpc_dispatch.
+    let invalid_cases: Vec<(&str, SettingValue, Value, &str)> = vec![
+        (
+            "audio_track_splitter.min_silence_seconds",
+            SettingValue::Float(50.0),
+            json!(50.0),
+            "50",
+        ),
+        (
+            "audio_track_splitter.min_silence_seconds",
+            SettingValue::Float(0.0),
+            json!(0.0),
+            "0",
+        ),
+        (
+            "audio_track_splitter.padding_ms",
+            SettingValue::Int(20_000),
+            json!(20_000),
+            "20000",
+        ),
+        (
+            "audio_track_splitter.padding_ms",
+            SettingValue::Int(-5),
+            json!(-5),
+            "-5",
+        ),
+        (
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(-150.0),
+            json!(-150.0),
+            "-150",
+        ),
+        (
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(1.0),
+            json!(1.0),
+            "1",
+        ),
+        (
+            "audio_track_splitter.output_format",
+            SettingValue::Text("mkv".to_owned()),
+            json!("mkv"),
+            "mkv",
+        ),
+        (
+            "audio_track_splitter.output_format",
+            SettingValue::Text("ac3".to_owned()),
+            json!("ac3"),
+            "ac3",
+        ),
+        (
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{bad}".to_owned()),
+            json!("{bad}"),
+            "{bad}",
+        ),
+        (
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{index".to_owned()),
+            json!("{index"),
+            "{index",
+        ),
+        (
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{index:09}".to_owned()),
+            json!("{index:09}"),
+            "{index:09}",
+        ),
+    ];
+
+    for (key, typed, raw_json, cli_text) in invalid_cases {
+        assert!(
+            registry.set_user(key, typed).is_err(),
+            "set_user must refuse {key}={cli_text}"
+        );
+        let doc = json!({"overrides": {key: raw_json}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&doc).is_err(),
+            "from_json must refuse {key}={cli_text}"
+        );
+        let cli_args = vec!["--settings-set".to_owned(), format!("{key}={cli_text}")];
+        assert!(
+            matches!(cli_dispatch(&cli_args, &mut registry), CliOutcome::Failed(_)),
+            "cli_dispatch must refuse {key}={cli_text}"
+        );
+        let rpc_req = json!({"method": "settings.set", "key": key, "value": raw_json}).to_string();
+        let rpc_resp: Value = serde_json::from_str(&rpc_dispatch(&mut registry, &rpc_req)).unwrap();
+        assert_eq!(
+            rpc_resp["ok"],
+            json!(false),
+            "rpc_dispatch must refuse {key}={cli_text}: {rpc_resp}"
+        );
+    }
+
+    // Previously saved valid values remained completely intact after all rejected writes.
+    assert_eq!(registry.get_float("audio_track_splitter.silence_threshold_db").unwrap(), -48.5);
+    assert_eq!(registry.get_float("audio_track_splitter.min_silence_seconds").unwrap(), 0.5);
+    assert_eq!(registry.get_int("audio_track_splitter.padding_ms").unwrap(), 250);
+    assert_eq!(registry.get_text("audio_track_splitter.output_format").unwrap(), "flac");
+    assert_eq!(
+        registry.get_text("audio_track_splitter.name_template").unwrap(),
+        "{index:03} - {title}"
+    );
+}
