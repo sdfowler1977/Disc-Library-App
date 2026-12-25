@@ -759,7 +759,16 @@ fn the_served_request_surface_carries_the_same_catalog_as_the_command_line() {
         json!(false),
         "library_catalog schema enforces strict fields"
     );
-    for prop in ["input", "action", "root", "source", "destination", "file_name", "directory"] {
+    for prop in [
+        "input",
+        "action",
+        "root",
+        "source",
+        "destination",
+        "file_name",
+        "directory",
+        "digest",
+    ] {
         assert!(
             lib_tool["inputSchema"]["properties"].get(prop).is_some(),
             "library_catalog MCP schema missing property {prop}: {lib_tool}"
@@ -808,6 +817,37 @@ fn the_served_request_surface_carries_the_same_catalog_as_the_command_line() {
     assert_eq!(jobs.len(), 1, "the server left exactly one job");
     assert_eq!(jobs[0]["action"], "Confirmed");
     assert_eq!(jobs[0]["job"], scratch.journal_records()[0]["job"]);
+
+    server.stop();
+    scratch.cleanup();
+}
+
+/// The scan takes the digest field on every surface and honours it: the
+/// saved default asks for a digest of every file, and a scan that switches
+/// the digest off takes none, which only holds when the request-level field
+/// reaches the module instead of being refused by the engine's allowlist.
+#[test]
+fn the_scan_digest_field_is_accepted_and_honoured_on_every_surface() {
+    let scratch = Scratch::new();
+    library_tree(&scratch.library);
+    let mut server = LiveServer::start(&scratch.data);
+
+    let scanned = server.call(OPERATION, json!({
+        "action": "scan",
+        "root": scratch.library.display().to_string(),
+        "digest": false,
+    }));
+    assert_eq!(scanned["scan"]["added"], 7);
+    assert_eq!(scanned["scan"]["digests_taken"], 0, "the served scan honoured digest:false over the saved default");
+
+    // The command line reaches the same module through the same allowlist.
+    let again = scratch.operation(json!({
+        "action": "scan",
+        "root": scratch.library.display().to_string(),
+        "digest": false,
+    }));
+    assert_eq!(again["scan"]["added"], 0);
+    assert_eq!(again["scan"]["digests_taken"], 0, "the command line scan honoured digest:false");
 
     server.stop();
     scratch.cleanup();

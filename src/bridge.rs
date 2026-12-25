@@ -4968,7 +4968,8 @@ impl Desktop {
                     "source": {"type": "string"},
                     "destination": {"type": "string"},
                     "file_name": {"type": "string"},
-                    "directory": {"type": "string"}
+                    "directory": {"type": "string"},
+                    "digest": {"type": ["boolean", "null"]}
                 });
             } else if name == "workload_scheduler" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
