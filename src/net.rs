@@ -170,6 +170,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "layout_scaling"
+                | "recording_pause"
         ) {
             continue;
         }
@@ -368,6 +369,7 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
                 | "vhs_restore"
                 | "legacy_intake"
                 | "restore_presets"
+                | "recording_pause"
         ) && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
@@ -385,10 +387,13 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             }
         }
         let min_len = d.get("minLength").and_then(V::as_u64).unwrap_or(1) as usize;
+        let max_len = d.get("maxLength").and_then(V::as_u64).map(|n| n as usize);
         let ok = match d["type"].as_str() {
-            Some("string") => v
-                .as_str()
-                .is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
+            Some("string") => v.as_str().is_some_and(|s| {
+                s.len() >= min_len
+                    && max_len.is_none_or(|limit| s.len() <= limit)
+                    && !s.chars().any(char::is_control)
+            }),
             Some("integer") => {
                 let min_ok = match d.get("minimum").and_then(V::as_i64) {
                     Some(0) => v.is_u64(),
@@ -423,7 +428,11 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             }),
             Some("object") => v.is_object(),
             None if d["type"].is_array() => d["type"].as_array().is_some_and(|types| types.iter().any(|kind| match kind.as_str() {
-                Some("string") => v.as_str().is_some_and(|s| s.len() >= min_len && !s.chars().any(char::is_control)),
+                Some("string") => v.as_str().is_some_and(|s| {
+                    s.len() >= min_len
+                        && max_len.is_none_or(|limit| s.len() <= limit)
+                        && !s.chars().any(char::is_control)
+                }),
                 Some("number") => v.as_f64().is_some_and(f64::is_finite),
                 Some("integer") => v.is_i64() || v.is_u64(),
                 Some("boolean") => v.is_boolean(),
@@ -587,6 +596,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
                             | "vhs_restore"
                             | "legacy_intake"
                             | "restore_presets"
+                            | "recording_pause"
                     ))
         }) => match command(a, method, p) {
             Ok(result) => result,
