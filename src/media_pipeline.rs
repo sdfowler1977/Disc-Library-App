@@ -405,6 +405,12 @@ fn prepare<'s>(
     if state.neural.is_some() || post_cas_active {
         effective_cleanup.sharpen = 0.0;
     }
+    if state.neural.is_some() {
+        // Mirror the DVD neural pool cap on Blu-ray, MKV/MP4 file conversion,
+        // and single-worker neural SR so pre-SR temporal cleanup never smears
+        // native detail before the neural upscaler runs.
+        effective_cleanup.denoise_temporal = effective_cleanup.denoise_temporal.min(1.2);
+    }
     let cleaned = cleanup::clean(
         &effective_cleanup,
         luma_in,
