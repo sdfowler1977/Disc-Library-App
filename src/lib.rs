@@ -2,6 +2,8 @@
 pub mod capture_playbooks;
 pub mod transport_srt;
 pub mod hotkey_macros;
+pub mod layout_scaling;
+pub mod memory_budget;
 pub mod settings_registry;
 pub mod projector_limits;
 pub mod denoise_grain;
@@ -9,6 +11,7 @@ pub mod streaming_outputs;
 pub mod dazzle_capture_studio_widgets;
 pub mod dazzle_hdr_replay_widgets;
 pub mod dazzle_monitor_picker;
+pub mod dazzle_scaling_widgets;
 pub mod dazzle_studio_mixer_widgets;
 pub mod dazzle_studio_shell;
 pub mod scene_transitions;

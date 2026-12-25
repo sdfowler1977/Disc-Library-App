@@ -673,3 +673,26 @@ pub fn draw_text(dc: H, s: &[u16], r: &mut Rect, flags: u32) {
         DrawTextW(dc, s.as_ptr(), -1, r, flags);
     }
 }
+/// Resize a top-level Win32 window so its client area matches `cw x ch` pixels.
+pub fn set_window_size(w: H, cw: i32, ch: i32, style: u32) {
+    if w == 0 || cw <= 0 || ch <= 0 {
+        return;
+    }
+    let mut r = Rect { l: 0, t: 0, r: cw, b: ch };
+    // SAFETY: r is a valid writable Rect; SetWindowPos resizes without moving or changing z-order.
+    unsafe {
+        AdjustWindowRect(&mut r, style, 0);
+        let swp_nomove = 0x0002;
+        let swp_nozorder = 0x0004;
+        let swp_noactivate = 0x0010;
+        SetWindowPos(
+            w,
+            0,
+            0,
+            0,
+            r.r - r.l,
+            r.b - r.t,
+            swp_nomove | swp_nozorder | swp_noactivate,
+        );
+    }
+}
