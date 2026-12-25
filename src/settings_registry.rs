@@ -3305,6 +3305,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Restoration preset catalog and plan (preset, width, height, target, ask)",
         r#"{}"#,
     ),
+    (
+        "delivery_presets",
+        "Delivery presets and compatibility estimation (list, catalog, plan, add, replace, remove, import, export; preset, duration_seconds, file, output, overwrite, overrides)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3535,6 +3540,26 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             2,
         ));
     }
+    entries.push(descriptor(
+        "delivery_presets.catalog",
+        "Delivery presets added or replaced at runtime",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "delivery_presets.overrides",
+        "Delivery preset override tokens saved as defaults",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,

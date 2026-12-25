@@ -171,6 +171,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "accel_kernels"
                 | "layout_scaling"
                 | "recording_pause"
+                | "delivery_presets"
         ) {
             continue;
         }

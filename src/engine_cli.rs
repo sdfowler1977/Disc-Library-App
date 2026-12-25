@@ -1285,6 +1285,51 @@ fn validate_strict_operation_fields(
                 allowed,
             )?;
         }
+        "delivery_presets" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => {
+                    return Err(
+                        "The delivery preset operation needs an action: list, catalog, plan, add, replace, remove, import or export."
+                            .into(),
+                    );
+                }
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The delivery preset action must be text")?
+                    .to_ascii_lowercase(),
+            };
+            let allowed: &[&str] = match action.as_str() {
+                "list" | "catalog" | "export" => &[
+                    "action",
+                    "catalog",
+                    "overrides",
+                    "output",
+                    "overwrite",
+                ],
+                "plan" => &["action", "preset", "duration_seconds", "catalog", "overrides"],
+                "add" | "replace" => &[
+                    "action",
+                    "preset",
+                    "catalog",
+                    "overrides",
+                    "duration_seconds",
+                ],
+                "remove" => &["action", "preset", "catalog", "overrides"],
+                "import" => &["action", "file", "catalog", "overrides"],
+                other => {
+                    return Err(format!(
+                        "The delivery preset operation has no {other} action."
+                    ))
+                }
+            };
+            reject_unknown_fields(
+                &Value::Object(fields.clone()),
+                "delivery_presets",
+                allowed,
+            )?;
+        }
         "recording_pause" => {
             for key in fields.keys() {
                 if !matches!(key.as_str(), "action" | "connection") {
@@ -4388,7 +4433,12 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "recording_pause"
+        "transport_srt"
+            | "render_queue"
+            | "network_delivery"
+            | "memory_budget"
+            | "recording_pause"
+            | "delivery_presets"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4857,7 +4907,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let mut explicit = object(input)?;
     if matches!(
         name,
-        "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause"
+        "network_delivery"
+            | "memory_budget"
+            | "library_catalog"
+            | "recording_pause"
+            | "delivery_presets"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -4899,10 +4953,12 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 })?;
         if matches!(
             name,
-            "network_delivery" | "memory_budget" | "library_catalog"
+            "network_delivery" | "memory_budget" | "library_catalog" | "delivery_presets"
         ) {
             let allowed_saved: &[&str] = if name == "network_delivery" {
                 &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
+            } else if name == "delivery_presets" {
+                &["catalog", "overrides", "duration_seconds"]
             } else if name == "memory_budget" {
                 &["mode", "ceiling_bytes", "reserve_bytes"]
             } else {
@@ -4926,6 +4982,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "time_remap" => Some("time_remap."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "delivery_presets" => Some("delivery_presets."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -5314,6 +5371,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "delivery_presets" => delivery_presets::request(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
@@ -5325,7 +5383,43 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             persist_widget_state(&mut settings, out)?;
         }
     }
+    // The delivery preset operation persists the catalog its `add`,
+    // `replace`, `remove` or `import` produced, so every later request - on
+    // this machine or on the server - loads the runtime extension instead of
+    // starting from the published presets again.
+    if name == "delivery_presets" {
+        if let Ok(out) = result.as_ref() {
+            persist_delivery_presets(out)?;
+        }
+    }
     result
+}
+
+/// Persist the catalog a delivery preset operation produced.
+///
+/// Only the writing actions return a catalog, and only a catalog is written:
+/// a `list`, a `catalog`, a `plan` or an `export` leaves the saved settings
+/// exactly as they were, so a read never rewrites what the user saved.
+fn persist_delivery_presets(result: &Value) -> R<()> {
+    let action = result
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !matches!(action, "add" | "replace" | "remove" | "import") {
+        return Ok(());
+    }
+    let catalog = result
+        .get("catalog")
+        .and_then(Value::as_str)
+        .ok_or("the delivery preset operation returned no catalog")?;
+    let mut settings = runtime_settings()?;
+    settings
+        .set_user(
+            "delivery_presets.catalog",
+            crate::settings_registry::SettingValue::Text(catalog.to_owned()),
+        )
+        .map_err(|e| e.to_string())?;
+    save_runtime_settings(&settings)
 }
 
 /// The configuration the local media library catalog runs with: the

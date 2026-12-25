@@ -26,18 +26,21 @@ mod types;
 mod metadata;
 
 use delivery_presets::{
-    compatibility, estimate, AudioSpec, CompatibilityCheck, CompatibilityReport, DeliveryPreset,
-    DeliveryTarget, FORMAT_MARKER, FrameRate, PresetCatalog, VideoSpec,
+    compatibility, estimate, request, AudioSpec, CompatibilityCheck, CompatibilityReport,
+    DeliveryPreset, DeliveryTarget, FORMAT_MARKER, FrameRate, PresetCatalog, VideoSpec,
 };
 use metadata::{looks_like_provenance, verify_clean_metadata};
 use serde_json::{json, Value};
 
-/// The seven published presets, in catalog order: one per delivery
-/// category, with the optical category carrying one preset per disc format.
-const PUBLISHED: [(&str, &str); 7] = [
+/// The nine published presets, in catalog order: one per delivery category,
+/// with the two platform streaming presets inside the streaming category and
+/// the optical category carrying one preset per disc format.
+const PUBLISHED: [(&str, &str); 9] = [
     ("archival-master", "Archival Master"),
     ("broadcast-mastering", "Broadcast Mastering"),
     ("web-streaming", "Web Streaming"),
+    ("youtube-upload", "YouTube Upload"),
+    ("twitch-broadcast", "Twitch Broadcast"),
     ("mobile-playback", "Mobile Playback"),
     ("optical-dvd", "Optical Disc DVD"),
     ("optical-bluray", "Optical Disc Blu-ray"),
@@ -524,4 +527,275 @@ fn a_preset_that_carries_no_shape_is_refused() {
     big.video.gop_seconds = 3_600.0;
     big.audio.channels = u32::MAX;
     catalog.upsert(big).expect("nothing in the catalog caps a count");
+}
+
+/// The preset the request tests add, replace and import, carried as the JSON
+/// object a caller sends.
+fn request_preset() -> Value {
+    json!({
+        "id": "mezzanine",
+        "label": "Mezzanine",
+        "target": "file",
+        "container": "mp4",
+        "video": {
+            "width": 1_920,
+            "height": 1_080,
+            "frame_rate": "30/1",
+            "codec": "h264",
+            "bitrate_bps": 90_000_000u64,
+            "gop_seconds": 1.0,
+        },
+        "audio": {
+            "codec": "aac",
+            "channels": 2,
+            "sample_rate_hz": 48_000,
+            "bitrate_bps": 192_000u64,
+        },
+    })
+}
+
+/// A scratch directory this process owns, named by the process and a counter
+/// so two runs never collide.
+fn scratch_dir(tag: &str) -> std::path::PathBuf {
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let slot = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "delivery-presets-{tag}-{}-{slot}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("the scratch directory");
+    dir
+}
+
+#[test]
+fn the_request_lists_the_catalog_and_estimates_a_plan() {
+    let listed = request(&json!({"action": "list"})).expect("the listing");
+    assert_eq!(listed["format"], Value::String(FORMAT_MARKER.to_owned()));
+    assert_eq!(listed["count"], json!(PUBLISHED.len()));
+    assert_eq!(
+        listed["ids"].as_array().expect("the identifiers").len(),
+        PUBLISHED.len()
+    );
+    let cataloged = request(&json!({"action": "catalog"})).expect("the catalog");
+    assert_eq!(cataloged["count"], listed["count"]);
+    // The default action lists the catalog.
+    let defaulted = request(&json!({})).expect("the default action lists");
+    assert_eq!(defaulted["count"], listed["count"]);
+
+    let planned = request(&json!({
+        "action": "plan",
+        "preset": "optical-dvd",
+        "duration_seconds": 3_600.0,
+    }))
+    .expect("the plan");
+    assert_eq!(planned["action"], json!("plan"));
+    assert_eq!(planned["preset"]["id"], json!("optical-dvd"));
+    assert!(planned["estimate"]["total_bytes"].as_u64().expect("the bytes") > 0);
+    let checks = planned["compatibility"]["checks"]
+        .as_array()
+        .expect("the checks");
+    assert_eq!(checks.len(), 9);
+    assert_eq!(planned["compatibility"]["compatible"], json!(true));
+
+    // An override above the published limit is carried in the catalog and
+    // reported by the estimator rather than clamped.
+    let reshaped = request(&json!({
+        "action": "plan",
+        "preset": "optical-dvd",
+        "duration_seconds": 60.0,
+        "overrides": ["optical-dvd.video.bitrate_bps=500000000"],
+    }))
+    .expect("the reshaped plan");
+    assert_eq!(
+        reshaped["preset"]["video"]["bitrate_bps"],
+        json!(500_000_000u64)
+    );
+    assert_eq!(reshaped["compatibility"]["compatible"], json!(false));
+
+    // The override tokens also arrive as one JSON text.
+    let text_tokens = request(&json!({
+        "action": "plan",
+        "preset": "optical-dvd",
+        "duration_seconds": 60.0,
+        "overrides": r#"["optical-dvd.video.bitrate_bps=500000000"]"#,
+    }))
+    .expect("the text tokens");
+    assert_eq!(
+        text_tokens["preset"]["video"]["bitrate_bps"],
+        json!(500_000_000u64)
+    );
+}
+
+#[test]
+fn the_request_adds_replaces_and_removes_by_identifier() {
+    let preset = request_preset();
+    let added = request(&json!({"action": "add", "preset": preset})).expect("the add");
+    assert_eq!(added["action"], json!("add"));
+    assert_eq!(added["preset"]["id"], json!("mezzanine"));
+    assert_eq!(added["count"], json!(PUBLISHED.len() + 1));
+
+    // The catalog an add produced is the catalog a later request loads, so
+    // an add of an identifier it carries is refused and a replace of one it
+    // does not carry is refused.
+    let carried = added["catalog"].as_str().expect("the carried catalog");
+    let err = request(&json!({"action": "add", "preset": preset, "catalog": carried})).unwrap_err();
+    assert!(err.contains("already carries"), "{err}");
+    let mut absent = request_preset();
+    absent["id"] = json!("no-such-preset");
+    let err = request(&json!({"action": "replace", "preset": absent, "catalog": carried})).unwrap_err();
+    assert!(err.contains("carries no preset"), "{err}");
+
+    // The replace updates the preset the add inserted.
+    let mut replaced = request_preset();
+    replaced["label"] = json!("Mezzanine Replacement");
+    let updated = request(&json!({
+        "action": "replace",
+        "preset": replaced,
+        "catalog": carried,
+    }))
+    .expect("the replace");
+    assert_eq!(updated["action"], json!("replace"));
+    assert_eq!(updated["preset"]["label"], json!("Mezzanine Replacement"));
+    assert_eq!(updated["count"], json!(PUBLISHED.len() + 1));
+
+    // A remove takes the preset out and hands back what it removed.
+    let removed = request(&json!({
+        "action": "remove",
+        "preset": "mezzanine",
+        "catalog": updated["catalog"].as_str().expect("the catalog"),
+    }))
+    .expect("the remove");
+    assert_eq!(removed["action"], json!("remove"));
+    assert_eq!(removed["preset"]["id"], json!("mezzanine"));
+    assert_eq!(removed["count"], json!(PUBLISHED.len()));
+    let err = request(&json!({
+        "action": "remove",
+        "preset": "mezzanine",
+        "catalog": removed["catalog"].as_str().expect("the catalog"),
+    }))
+    .unwrap_err();
+    assert!(err.contains("carries no preset"), "{err}");
+}
+
+#[test]
+fn the_request_imports_a_catalog_file() {
+    let dir = scratch_dir("import");
+    let file = dir.join("catalog.json");
+    std::fs::write(
+        &file,
+        json!({
+            "format": FORMAT_MARKER,
+            "presets": [{
+                "id": "archive-copy",
+                "label": "Archive Copy",
+                "target": "file",
+                "container": "mov",
+                "video": {
+                    "width": 3_840,
+                    "height": 2_160,
+                    "frame_rate": "24/1",
+                    "codec": "hevc",
+                    "bitrate_bps": 200_000_000u64,
+                    "gop_seconds": 5.0,
+                },
+                "audio": {
+                    "codec": "pcm",
+                    "channels": 8,
+                    "sample_rate_hz": 96_000,
+                    "bitrate_bps": 9_216_000u64,
+                },
+            }],
+        })
+        .to_string(),
+    )
+    .expect("the catalog file");
+
+    let imported = request(&json!({"action": "import", "file": file.to_str().expect("the path")}))
+        .expect("the import");
+    assert_eq!(imported["action"], json!("import"));
+    assert_eq!(imported["count_before"], json!(PUBLISHED.len()));
+    assert_eq!(imported["count"], json!(PUBLISHED.len() + 1));
+    assert!(
+        imported["catalog"]
+            .as_str()
+            .expect("the catalog")
+            .contains("archive-copy")
+    );
+
+    // A file the catalog cannot read is refused, and so is an import that
+    // names no file at all.
+    let err = request(&json!({
+        "action": "import",
+        "file": dir.join("absent.json").to_str().expect("the path"),
+    }))
+    .unwrap_err();
+    assert!(err.contains("cannot be read"), "{err}");
+    let err = request(&json!({"action": "import"})).unwrap_err();
+    assert!(err.contains("names the catalog file"), "{err}");
+}
+
+#[test]
+fn the_request_export_writes_one_file_and_never_overwrites_silently() {
+    let dir = scratch_dir("export");
+    let output = dir.join("catalog.json");
+    let written = request(&json!({"action": "export", "output": output.to_str().expect("the path")}))
+        .expect("the export");
+    assert_eq!(written["action"], json!("export"));
+    let text = std::fs::read_to_string(&output).expect("the written file");
+    assert!(text.contains(FORMAT_MARKER));
+    assert_eq!(written["bytes"], json!(text.len()));
+
+    // A second export to the same path is refused until the request says so.
+    let err = request(&json!({"action": "export", "output": output.to_str().expect("the path")})).unwrap_err();
+    assert!(err.contains("already holds"), "{err}");
+    let again = request(&json!({
+        "action": "export",
+        "output": output.to_str().expect("the path"),
+        "overwrite": true,
+    }))
+    .expect("the explicit overwrite");
+    assert_eq!(again["bytes"], json!(text.len()));
+
+    // A parent segment is refused outright: an export names one file.
+    let err = request(&json!({"action": "export", "output": "../catalog.json"})).unwrap_err();
+    assert!(err.contains("parent segment"), "{err}");
+
+    // An export that names no file carries the catalog in the reply.
+    let carried = request(&json!({"action": "export"})).expect("the carried export");
+    assert!(carried["catalog"].as_str().expect("the catalog").contains(FORMAT_MARKER));
+
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(dir.join("absent.json"), &link).expect("the link");
+        let err = request(&json!({"action": "export", "output": link.to_str().expect("the path")})).unwrap_err();
+        assert!(err.contains("already holds"), "{err}");
+    }
+}
+
+#[test]
+fn the_request_refuses_an_unknown_action_and_a_missing_field() {
+    let err = request(&json!({"action": "erase"})).unwrap_err();
+    assert!(err.contains("is not carried"), "{err}");
+    let err = request(&json!({"action": "plan"})).unwrap_err();
+    assert!(err.contains("names the preset"), "{err}");
+    let err = request(&json!({"action": "plan", "preset": "optical-dvd"})).unwrap_err();
+    assert!(err.contains("program length"), "{err}");
+    let err = request(&json!({
+        "action": "plan",
+        "preset": "no-such-preset",
+        "duration_seconds": 60.0,
+    }))
+    .unwrap_err();
+    assert!(err.contains("carries no preset"), "{err}");
+    let err = request(&json!({"action": "list", "overrides": 42})).unwrap_err();
+    assert!(err.contains("override tokens"), "{err}");
+    let err = request(&json!({"action": "remove"})).unwrap_err();
+    assert!(err.contains("takes out"), "{err}");
+    // A preset carried as a JSON text is read the same way as an object.
+    let text_preset = serde_json::to_string(&request_preset()).expect("the preset text");
+    let added = request(&json!({"action": "add", "preset": text_preset})).expect("the text preset");
+    assert_eq!(added["preset"]["id"], json!("mezzanine"));
+    let err = request(&json!({"action": "add", "preset": "[1,2]"})).unwrap_err();
+    assert!(err.contains("carries no object"), "{err}");
 }

@@ -3,9 +3,11 @@
 //! extend the catalog, and the exact prediction of the bitrate, size,
 //! picture group and soundtrack a delivery carries.
 //!
-//! Seven presets are published across the six delivery categories. Archival
+//! Nine presets are published across the six delivery categories. Archival
 //! Master keeps a full picture for the archive. Broadcast Mastering delivers
-//! a broadcast picture. Web Streaming delivers a picture for network
+//! a broadcast picture. YouTube Upload and Twitch Broadcast deliver the
+//! picture, the rate, the picture group and the soundtrack each platform
+//! publishes for its ingest. Web Streaming delivers a picture for network
 //! playback. Mobile Playback delivers a small picture for handheld devices.
 //! Optical Disc carries one preset per disc format, a DVD and a Blu-ray,
 //! because the two formats share no picture rate, codec or soundtrack
@@ -811,6 +813,18 @@ impl PresetCatalog {
         Ok(())
     }
 
+    /// Take the preset an identifier names out of the catalog and hand it
+    /// back. A catalog that carries no such preset is refused, and the
+    /// catalog is left untouched.
+    pub fn remove(&mut self, id: &str) -> R<DeliveryPreset> {
+        let index = self
+            .presets
+            .iter()
+            .position(|preset| preset.id == id)
+            .ok_or_else(|| format!("The catalog carries no preset {id:?} to take out of it."))?;
+        Ok(self.presets.remove(index))
+    }
+
     /// Apply one command line override token, carried in the form
     /// `<preset>.<field>=<value>`. The override is refused, and the catalog
     /// is left untouched, when the token names no preset, no value, a field
@@ -900,10 +914,13 @@ impl PresetCatalog {
 /// The Archival Master holds a full picture at a mezzanine rate with a
 /// 24-bit five-channel soundtrack. Broadcast Mastering delivers a broadcast
 /// picture at the broadcast rate with a one-second picture group and a
-/// 24-bit stereo soundtrack. Web Streaming delivers a network picture with
-/// a two-second picture group and a stereo soundtrack. Mobile Playback
-/// delivers a small picture with a one-second picture group for touch
-/// seeking and a stereo soundtrack. The DVD preset delivers the picture
+/// 24-bit stereo soundtrack. The YouTube Upload and the Twitch Broadcast
+/// presets carry the picture, the rate, the two second picture group and
+/// the soundtrack each platform publishes for its own ingest. Web Streaming
+/// delivers a network picture with a two-second picture group and a stereo
+/// soundtrack. Mobile Playback delivers a small picture with a one-second
+/// picture group for touch seeking and a stereo soundtrack. The DVD preset
+/// delivers the picture
 /// rate, the codec and the soundtrack rate a DVD-Video title carries, and
 /// the Blu-ray preset the picture rate, the codec and the high-bitrate
 /// soundtrack a Blu-ray title carries. The Editing Intermediate delivers an
@@ -971,6 +988,54 @@ fn builtins() -> Vec<DeliveryPreset> {
                 channels: 2,
                 sample_rate_hz: 48_000,
                 bitrate_bps: 192_000,
+            },
+        },
+        // The platform the service publishes for its own ingest: a 1080p
+        // picture at the published 8 megabit rate, a two second picture
+        // group and the 384 kilabit stereo soundtrack the service encodes
+        // uploads with.
+        DeliveryPreset {
+            id: "youtube-upload".to_owned(),
+            label: "YouTube Upload".to_owned(),
+            target: DeliveryTarget::File,
+            container: "mp4".to_owned(),
+            video: VideoSpec {
+                width: 1_920,
+                height: 1_080,
+                frame_rate: FrameRate::new(30, 1),
+                codec: "h264".to_owned(),
+                bitrate_bps: 8_000_000,
+                gop_seconds: 2.0,
+            },
+            audio: AudioSpec {
+                codec: "aac".to_owned(),
+                channels: 2,
+                sample_rate_hz: 48_000,
+                bitrate_bps: 384_000,
+            },
+        },
+        // The platform the service publishes for its own ingest: a 1080p60
+        // picture at the top of the published range, the two second picture
+        // group the service requires for its buffer, and the 160 kilabit
+        // stereo soundtrack it encodes with.
+        DeliveryPreset {
+            id: "twitch-broadcast".to_owned(),
+            label: "Twitch Broadcast".to_owned(),
+            target: DeliveryTarget::File,
+            container: "mp4".to_owned(),
+            video: VideoSpec {
+                width: 1_920,
+                height: 1_080,
+                frame_rate: FrameRate::new(60, 1),
+                codec: "h264".to_owned(),
+                bitrate_bps: 6_000_000,
+                gop_seconds: 2.0,
+            },
+            audio: AudioSpec {
+                codec: "aac".to_owned(),
+                channels: 2,
+                sample_rate_hz: 48_000,
+                bitrate_bps: 160_000,
             },
         },
         DeliveryPreset {
@@ -1059,4 +1124,300 @@ fn builtins() -> Vec<DeliveryPreset> {
             },
         },
     ]
+}
+
+/// The JSON surface of the delivery presets operation.
+///
+/// Every entry point - the command line, the served RPC and the operations
+/// panel - carries this one request shape:
+///
+/// * `action`, optional and defaulting to `list`: `list` and `catalog` list
+///   the catalog, `plan` estimates one preset over a program length, `add`
+///   and `replace` extend or update the catalog by identifier, `remove`
+///   takes a preset out of the catalog, `import` reads a catalog file into
+///   the catalog and `export` carries the catalog in the shape `import`
+///   reads.
+/// * `overrides`, optional: the override tokens `<preset>.<field>=<value>`
+///   applied to the working catalog, carried as a list of strings or as a
+///   JSON text holding one.
+/// * `preset`, required by `plan`, by `add` and by `replace`, and by
+///   `remove`: the identifier a plan estimates, the preset an add or a
+///   replace inserts, or the preset a remove takes out, carried as an object
+///   or as a JSON text.
+/// * `duration_seconds`, required by `plan`: the program length the estimate
+///   covers.
+/// * `file`, required by `import`: the path of the catalog file to read.
+/// * `output` and `overwrite`, optional and read by `export`: the file the
+///   catalog is written to, and the explicit consent that replaces a file
+///   that already sits there.
+/// * `catalog`, optional: a saved catalog carried by the settings, imported
+///   over the built-in presets before the request runs. This is how the
+///   runtime extension survives the request: an `add`, a `replace`, a
+///   `remove` or an `import` returns the catalog it produced under
+///   `catalog`, and the caller persists it so every later request loads it.
+///
+/// An `add` refuses an identifier the catalog already carries, a `replace`
+/// refuses one it does not, and a `remove` refuses one the catalog does not
+/// carry. Nothing here caps a bitrate, a frame rate or a picture size: an
+/// override above a disc's published limits is carried in the catalog and
+/// reported by the compatibility estimator rather than refused.
+pub fn request(value: &Value) -> R<Value> {
+    let action = value
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("list");
+    if !matches!(
+        action,
+        "list" | "catalog" | "plan" | "add" | "replace" | "remove" | "import" | "export"
+    ) {
+        return Err(format!(
+            "The delivery preset action {action:?} is not carried; the operation carries list, catalog, plan, add, replace, remove, import and export."
+        ));
+    }
+    // The working catalog is the published catalog plus every preset the
+    // runtime has added, and the request overrides reshape it before the
+    // action runs.
+    let mut catalog = PresetCatalog::with_builtins();
+    if let Some(saved) = value.get("catalog") {
+        let text = match saved {
+            Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
+            Value::String(_) => None,
+            Value::Object(_) => Some(
+                serde_json::to_string(saved)
+                    .map_err(|e| format!("The saved catalog cannot be encoded: {e}"))?,
+            ),
+            _ => return Err("The saved catalog carries neither text nor an object".into()),
+        };
+        if let Some(text) = text {
+            catalog.import_json(&text)?;
+        }
+    }
+    if let Some(tokens) = value.get("overrides") {
+        for token in override_tokens(tokens)? {
+            catalog.apply_override(&token)?;
+        }
+    }
+    match action {
+        "list" | "catalog" => Ok(json!({
+            "format": FORMAT_MARKER,
+            "count": catalog.ids().len(),
+            "ids": catalog.ids(),
+            "presets": catalog.presets().iter().map(DeliveryPreset::to_json).collect::<Vec<_>>(),
+        })),
+        "export" => {
+            let text = catalog.export_json()?;
+            let output = value
+                .get("output")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty());
+            match output {
+                None => Ok(json!({
+                    "format": FORMAT_MARKER,
+                    "count": catalog.ids().len(),
+                    "catalog": text,
+                })),
+                Some(output) => {
+                    let overwrite = value.get("overwrite") == Some(&Value::Bool(true));
+                    let written = write_export(output, overwrite, &text)?;
+                    Ok(json!({
+                        "format": FORMAT_MARKER,
+                        "action": "export",
+                        "count": catalog.ids().len(),
+                        "output": written,
+                        "bytes": text.len(),
+                    }))
+                }
+            }
+        }
+        "plan" => {
+            let id = value
+                .get("preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or("A plan names the preset it estimates")?;
+            let preset = catalog
+                .get(id)
+                .cloned()
+                .ok_or_else(|| format!("The catalog carries no preset {id:?}"))?;
+            let duration = value
+                .get("duration_seconds")
+                .and_then(Value::as_f64)
+                .ok_or("A plan names the program length it estimates in duration seconds")?;
+            let estimate = estimate(&preset, duration)?;
+            let report = compatibility(&preset, &estimate);
+            Ok(json!({
+                "format": FORMAT_MARKER,
+                "action": "plan",
+                "preset": preset.to_json(),
+                "estimate": {
+                    "video_bytes": estimate.video_bytes,
+                    "audio_bytes": estimate.audio_bytes,
+                    "total_bytes": estimate.total_bytes,
+                    "gop_frames": estimate.gop_frames,
+                    "duration_seconds": estimate.duration_seconds,
+                },
+                "compatibility": {
+                    "preset": report.preset,
+                    "compatible": report.compatible,
+                    "checks": report
+                        .checks
+                        .iter()
+                        .map(|check| json!({
+                            "field": check.field,
+                            "compatible": check.compatible,
+                            "detail": check.detail,
+                        }))
+                        .collect::<Vec<_>>(),
+                },
+            }))
+        }
+        "add" | "replace" => {
+            let document = preset_document(
+                value.get("preset").ok_or(if action == "add" {
+                    "An add carries the preset it inserts"
+                } else {
+                    "A replace carries the preset it updates"
+                })?,
+            )?;
+            let preset = DeliveryPreset::from_json(&document)?;
+            let carried = catalog.get(&preset.id).is_some();
+            if action == "add" && carried {
+                return Err(format!(
+                    "The catalog already carries the preset {:?}; replace it to update it.",
+                    preset.id
+                ));
+            }
+            if action == "replace" && !carried {
+                return Err(format!(
+                    "The catalog carries no preset {:?}; add it to insert it.",
+                    preset.id
+                ));
+            }
+            catalog.upsert(preset.clone())?;
+            Ok(json!({
+                "format": FORMAT_MARKER,
+                "action": action,
+                "preset": preset.to_json(),
+                "count": catalog.ids().len(),
+                "catalog": catalog.export_json()?,
+            }))
+        }
+        "remove" => {
+            let id = value
+                .get("preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or("A remove names the preset it takes out of the catalog")?;
+            let removed = catalog.remove(id)?;
+            Ok(json!({
+                "format": FORMAT_MARKER,
+                "action": "remove",
+                "preset": removed.to_json(),
+                "count": catalog.ids().len(),
+                "catalog": catalog.export_json()?,
+            }))
+        }
+        "import" => {
+            let path = value
+                .get("file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .ok_or("An import names the catalog file it reads")?;
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("The catalog file {path:?} cannot be read: {e}"))?;
+            let before = catalog.ids().len();
+            catalog.import_json(&text)?;
+            Ok(json!({
+                "format": FORMAT_MARKER,
+                "action": "import",
+                "file": path,
+                "count_before": before,
+                "count": catalog.ids().len(),
+                "catalog": catalog.export_json()?,
+            }))
+        }
+        _ => Err(format!("The delivery preset action {action:?} is not carried.")),
+    }
+}
+
+/// The override tokens a request carries, as a list of strings or as a JSON
+/// text holding one.
+fn override_tokens(value: &Value) -> R<Vec<String>> {
+    let items = match value {
+        Value::Array(items) => items.clone(),
+        Value::String(text) => match serde_json::from_str::<Value>(text)
+            .map_err(|e| format!("The override list is not JSON: {e}"))?
+        {
+            Value::Array(items) => items,
+            _ => return Err("The override list carries no array of tokens".into()),
+        },
+        _ => return Err("The overrides carry a list of preset override tokens".into()),
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "An override token carries no text".to_owned())
+        })
+        .collect()
+}
+
+/// The preset a request carries, as an object or as a JSON text holding one.
+fn preset_document(value: &Value) -> R<Value> {
+    match value {
+        Value::Object(_) => Ok(value.clone()),
+        Value::String(text) => {
+            let parsed: Value = serde_json::from_str(text)
+                .map_err(|e| format!("The preset is not JSON: {e}"))?;
+            if parsed.is_object() {
+                Ok(parsed)
+            } else {
+                Err("The preset text carries no object".into())
+            }
+        }
+        _ => Err("The preset carries a JSON object or a JSON text".into()),
+    }
+}
+
+/// Write the catalog text to `output`.
+///
+/// The write is never silent: a path that already holds a file, a symbolic
+/// link or a directory is refused unless the request carries an explicit
+/// overwrite, and a path carrying a `..` segment is refused outright,
+/// because an export names one file and nothing about where it sits.
+fn write_export(output: &str, overwrite: bool, text: &str) -> R<String> {
+    let path = std::path::Path::new(output);
+    if path.as_os_str().is_empty() {
+        return Err("An export names the file it writes.".to_owned());
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "The export path {output:?} carries a parent segment; an export names one file."
+        ));
+    }
+    if std::fs::symlink_metadata(path).is_ok() && !overwrite {
+        return Err(format!(
+            "The export path {output:?} already holds a file, a link or a directory; supply an explicit overwrite to replace it."
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("The export directory {} cannot be created: {e}", parent.display())
+            })?;
+        }
+    }
+    std::fs::write(path, text)
+        .map_err(|e| format!("The export file {output:?} cannot be written: {e}"))?;
+    Ok(output.to_owned())
 }

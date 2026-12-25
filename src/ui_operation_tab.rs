@@ -254,6 +254,177 @@ fn format_recording_pause_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_delivery_presets_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("list");
+    let count = response["count"].as_u64().unwrap_or_default();
+    match action {
+        "list" | "catalog" => {
+            push_wrapped(
+                &mut lines,
+                format!("Delivery presets: {count} in the catalog."),
+            );
+            for preset in response["presets"].as_array().into_iter().flatten() {
+                push_wrapped(&mut lines, format_delivery_preset_line(preset));
+            }
+        }
+        "plan" => {
+            let preset = response.get("preset").filter(|value| value.is_object());
+            let length = response["estimate"]["duration_seconds"]
+                .as_f64()
+                .map(|seconds| format!("{seconds} seconds"))
+                .unwrap_or_else(|| "an unknown length".to_owned());
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Plan for {} over {length}.",
+                    preset
+                        .and_then(|value| value["label"].as_str())
+                        .unwrap_or("a preset")
+                ),
+            );
+            if let Some(preset) = preset {
+                push_wrapped(&mut lines, format_delivery_preset_line(preset));
+            }
+            if let Some(estimate) = response.get("estimate").filter(|value| value.is_object()) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Size: {} picture, {} soundtrack, {} total; {} frames in a picture group.",
+                        format_byte_count(estimate["video_bytes"].as_u64().unwrap_or_default()),
+                        format_byte_count(estimate["audio_bytes"].as_u64().unwrap_or_default()),
+                        format_byte_count(estimate["total_bytes"].as_u64().unwrap_or_default()),
+                        estimate["gop_frames"].as_u64().unwrap_or_default(),
+                    ),
+                );
+            }
+            if let Some(report) = response.get("compatibility").filter(|value| value.is_object()) {
+                let verdict = if report["compatible"].as_bool().unwrap_or(false) {
+                    "carries every published limit"
+                } else {
+                    "reaches past a published limit"
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}: {verdict}.",
+                        report["preset"].as_str().unwrap_or("the delivery")
+                    ),
+                );
+                for check in report["checks"].as_array().into_iter().flatten() {
+                    let state = if check["compatible"].as_bool().unwrap_or(false) {
+                        "carried"
+                    } else {
+                        "past"
+                    };
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "  {} ({state}): {}",
+                            check["field"].as_str().unwrap_or("a field"),
+                            check["detail"].as_str().unwrap_or("")
+                        ),
+                    );
+                }
+            }
+        }
+        "add" | "replace" | "remove" => {
+            let preset = response.get("preset").filter(|value| value.is_object());
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Delivery preset {action}: {} — {count} left in the catalog.",
+                    preset
+                        .and_then(|value| value["label"].as_str())
+                        .unwrap_or("a preset")
+                ),
+            );
+            if let Some(preset) = preset {
+                push_wrapped(&mut lines, format_delivery_preset_line(preset));
+            }
+        }
+        "import" => {
+            let before = response["count_before"].as_u64().unwrap_or(count);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Delivery presets imported from {}: {} presets carried in, {count} in the catalog.",
+                    response["file"].as_str().unwrap_or("the catalog file"),
+                    count.saturating_sub(before),
+                ),
+            );
+        }
+        "export" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Delivery presets exported to {}: {} bytes, {count} presets.",
+                    response["output"].as_str().unwrap_or("the catalog"),
+                    response["bytes"].as_u64().unwrap_or_default(),
+                ),
+            );
+        }
+        _ => {
+            push_wrapped(
+                &mut lines,
+                format!("Delivery presets: {count} in the catalog."),
+            );
+        }
+    }
+    lines
+}
+
+fn format_delivery_preset_line(preset: &OperationValue) -> String {
+    let video = preset.get("video").filter(|value| value.is_object());
+    let audio = preset.get("audio").filter(|value| value.is_object());
+    format!(
+        "  {} — {} · {} · {} · {}×{} @ {} · {} at {} · {} {} channels at {} · GOP {} seconds",
+        preset["id"].as_str().unwrap_or("a preset"),
+        preset["label"].as_str().unwrap_or("unnamed"),
+        preset["target"].as_str().unwrap_or("a target"),
+        preset["container"].as_str().unwrap_or("a container"),
+        video
+            .and_then(|value| value["width"].as_u64())
+            .unwrap_or_default(),
+        video
+            .and_then(|value| value["height"].as_u64())
+            .unwrap_or_default(),
+        video
+            .and_then(|value| value["frame_rate"].as_str())
+            .unwrap_or("a frame rate"),
+        video
+            .and_then(|value| value["codec"].as_str())
+            .unwrap_or("a codec"),
+        format_delivery_bitrate(
+            video
+                .and_then(|value| value["bitrate_bps"].as_u64())
+                .unwrap_or_default()
+        ),
+        audio
+            .and_then(|value| value["codec"].as_str())
+            .unwrap_or("a codec"),
+        audio
+            .and_then(|value| value["channels"].as_u64())
+            .unwrap_or_default(),
+        format_delivery_bitrate(
+            audio
+                .and_then(|value| value["bitrate_bps"].as_u64())
+                .unwrap_or_default()
+        ),
+        video
+            .and_then(|value| value["gop_seconds"].as_f64())
+            .unwrap_or_default(),
+    )
+}
+
+fn format_delivery_bitrate(bitrate_bps: u64) -> String {
+    if bitrate_bps >= 1_000_000 {
+        format!("{:.1} Mbit/s", bitrate_bps as f64 / 1_000_000.0)
+    } else {
+        format!("{:.0} kbit/s", bitrate_bps as f64 / 1_000.0)
+    }
+}
+
 fn format_studio_status_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = response
@@ -1928,6 +2099,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "delivery_presets" {
+            let lines = format_delivery_presets_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -1976,6 +2153,7 @@ fn operation_result_lines(
                 | "vhs_restore"
                 | "legacy_intake"
                 | "restore_presets"
+                | "delivery_presets"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -2162,7 +2340,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause" | "delivery_presets"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -2292,6 +2470,52 @@ impl OperationPanel {
                     continue;
                 }
             }
+            if self.kind == "delivery_presets" {
+                let keep = match self.action {
+                    "plan" => matches!(
+                        key,
+                        "preset"
+                            | "duration_seconds"
+                            | "label"
+                            | "target"
+                            | "container"
+                            | "video.width"
+                            | "video.height"
+                            | "video.frame_rate"
+                            | "video.codec"
+                            | "video.bitrate_bps"
+                            | "video.gop_seconds"
+                            | "audio.codec"
+                            | "audio.channels"
+                            | "audio.sample_rate_hz"
+                            | "audio.bitrate_bps"
+                    ),
+                    "add" | "replace" => matches!(
+                        key,
+                        "id"
+                            | "label"
+                            | "target"
+                            | "container"
+                            | "video.width"
+                            | "video.height"
+                            | "video.frame_rate"
+                            | "video.codec"
+                            | "video.bitrate_bps"
+                            | "video.gop_seconds"
+                            | "audio.codec"
+                            | "audio.channels"
+                            | "audio.sample_rate_hz"
+                            | "audio.bitrate_bps"
+                    ),
+                    "remove" => key == "preset",
+                    "import" => key == "file",
+                    "export" => matches!(key, "output" | "overwrite"),
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
             values.insert(key.to_owned(), value);
         }
         for (key, rows) in &self.rows {
@@ -2315,6 +2539,90 @@ impl OperationPanel {
                     if let Some(value) = values.remove(&format!("timecode_{name}")) { timecode.insert(name.into(), value); }
                 }
                 values.insert("timecode".into(), OperationValue::Object(timecode));
+            }
+        }
+        if self.kind == "delivery_presets" {
+            // The panel carries one flat field per preset property. A plan
+            // turns every property the operator filled in into an override
+            // token on the preset it names; an add or a replace assembles the
+            // properties back into the nested preset object the catalog reads.
+            const PRESET_FIELDS: [&str; 13] = [
+                "label",
+                "target",
+                "container",
+                "video.width",
+                "video.height",
+                "video.frame_rate",
+                "video.codec",
+                "video.bitrate_bps",
+                "video.gop_seconds",
+                "audio.codec",
+                "audio.channels",
+                "audio.sample_rate_hz",
+                "audio.bitrate_bps",
+            ];
+            match self.action {
+                "plan" => {
+                    let preset = values
+                        .remove("preset")
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or("Enter the preset the plan estimates")?;
+                    let duration = values
+                        .remove("duration_seconds")
+                        .ok_or("Enter the program length the plan estimates")?;
+                    let mut overrides = Vec::new();
+                    for field in PRESET_FIELDS {
+                        if let Some(value) = values.remove(field) {
+                            let rendered = match value.as_str() {
+                                Some(text) => text.to_owned(),
+                                None => value.to_string(),
+                            };
+                            overrides.push(OperationValue::from(format!(
+                                "{preset}.{field}={rendered}"
+                            )));
+                        }
+                    }
+                    values.clear();
+                    values.insert("action".into(), OperationValue::from("plan"));
+                    values.insert("preset".into(), OperationValue::from(preset));
+                    values.insert("duration_seconds".into(), duration);
+                    if !overrides.is_empty() {
+                        values.insert("overrides".into(), OperationValue::Array(overrides));
+                    }
+                }
+                "add" | "replace" => {
+                    let mut preset = serde_json::Map::new();
+                    for field in ["id", "label", "target", "container"] {
+                        if let Some(value) = values.remove(field) {
+                            preset.insert(field.to_owned(), value);
+                        }
+                    }
+                    let blocks: [(&str, &[&str]); 2] = [
+                        ("video", &PRESET_FIELDS[3..9]),
+                        ("audio", &PRESET_FIELDS[9..]),
+                    ];
+                    for (block, fields) in blocks {
+                        let mut nested = serde_json::Map::new();
+                        for field in fields {
+                            if let Some(value) = values.remove(*field) {
+                                let leaf =
+                                    field.rsplit_once('.').map_or(*field, |(_, tail)| tail);
+                                nested.insert(leaf.to_owned(), value);
+                            }
+                        }
+                        if !nested.is_empty() {
+                            preset.insert(block.to_owned(), OperationValue::Object(nested));
+                        }
+                    }
+                    values.clear();
+                    values.insert("action".into(), OperationValue::from(self.action));
+                    values.insert("preset".into(), OperationValue::Object(preset));
+                }
+                // A list and a catalog carry no fields; a remove carries the
+                // preset it names, an import the file it reads and an export
+                // the file it writes.
+                _ => {}
             }
         }
         if self.kind == "hotkey_macros" {
@@ -2654,6 +2962,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
+            } else if value == "delivery_presets" {
+                "list"
             } else {
                 "render"
             };
@@ -2858,6 +3168,13 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                "catalog" => "catalog",
+                "plan" => "plan",
+                "add" => "add",
+                "replace" => "replace",
+                "remove" => "remove",
+                "import" => "import",
+                "export" => "export",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -5142,6 +5459,134 @@ mod operation_tests {
             "{widget_lines:?}"
         );
         assert!(widget_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{widget_lines:?}");
+    }
+
+    #[test]
+    fn the_delivery_preset_commands_reach_the_engine_through_the_panel() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("delivery-preset-commands");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+
+        // The panel opens on the listing action and the catalog it answers
+        // with is the published one.
+        app.action("op:kind:delivery_presets").unwrap();
+        assert_eq!(app.operation.action, "list");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "list");
+        execute(&mut app, &mut canvas);
+        let report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(report["format"], "disc-delivery-presets");
+        assert_eq!(report["count"], 9);
+        let (lines, _) = operation_result_lines(
+            "delivery_presets",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("delivery_presets formats human-readable lines");
+        assert!(
+            lines[0].starts_with("Delivery presets: 9 in the catalog."),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("twitch-broadcast")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')), "{lines:?}");
+
+        // A plan carries the preset and the length the panel holds, and the
+        // flat preset fields travel as override tokens.
+        app.action("op:action:plan").unwrap();
+        app.action("op:field:preset").unwrap();
+        app.input("optical-bluray");
+        app.action("op:field:duration_seconds").unwrap();
+        app.input("60");
+        app.action("op:field:video.bitrate_bps").unwrap();
+        app.input("500000000");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "plan");
+        assert_eq!(payload["preset"], "optical-bluray");
+        assert_eq!(payload["duration_seconds"], 60.0);
+        let overrides = payload["overrides"].as_array().expect("the override tokens");
+        assert!(
+            overrides
+                .iter()
+                .any(|token| token == "optical-bluray.video.bitrate_bps=500000000"),
+            "{overrides:?}"
+        );
+        execute(&mut app, &mut canvas);
+        let report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(report["action"], "plan");
+        assert_eq!(report["preset"]["video"]["bitrate_bps"], 500_000_000u64);
+        assert_eq!(report["compatibility"]["compatible"], false);
+        let (plan_lines, _) = operation_result_lines(
+            "delivery_presets",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the plan formats human-readable lines");
+        assert!(
+            plan_lines.iter().any(|l| l.contains("reaches past a published limit")),
+            "{plan_lines:?}"
+        );
+        assert!(
+            plan_lines
+                .iter()
+                .all(|l| !l.trim_start().starts_with('{')),
+            "{plan_lines:?}"
+        );
+
+        // An add carries the nested preset object the catalog reads, and the
+        // extension reaches the next listing.
+        app.action("op:action:add").unwrap();
+        for (name, value) in [
+            ("id", "mezzanine"),
+            ("label", "Mezzanine"),
+            ("container", "mp4"),
+            ("video.width", "1920"),
+            ("video.height", "1080"),
+            ("video.frame_rate", "30/1"),
+            ("video.codec", "h264"),
+            ("video.bitrate_bps", "90000000"),
+            ("video.gop_seconds", "1"),
+            ("audio.codec", "aac"),
+            ("audio.channels", "2"),
+            ("audio.sample_rate_hz", "48000"),
+            ("audio.bitrate_bps", "192000"),
+        ] {
+            app.action(&format!("op:field:{name}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:target:file").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "add");
+        assert_eq!(payload["preset"]["id"], "mezzanine");
+        assert_eq!(payload["preset"]["video"]["width"], 1_920u64);
+        assert_eq!(payload["preset"]["audio"]["bitrate_bps"], 192_000u64);
+        execute(&mut app, &mut canvas);
+        let report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(report["action"], "add");
+        assert_eq!(report["count"], 10);
+
+        app.action("op:action:list").unwrap();
+        execute(&mut app, &mut canvas);
+        let report: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(report["count"], 10);
+        let (lines, _) = operation_result_lines(
+            "delivery_presets",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the listing formats human-readable lines");
+        assert!(lines.iter().any(|l| l.contains("mezzanine")), "{lines:?}");
     }
 
     #[test]

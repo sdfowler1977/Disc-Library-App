@@ -5046,6 +5046,33 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "delivery_presets" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list",
+                            "catalog",
+                            "plan",
+                            "add",
+                            "replace",
+                            "remove",
+                            "import",
+                            "export"
+                        ]
+                    },
+                    "preset": {"type": ["string", "object"]},
+                    "duration_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "file": {"type": "string"},
+                    "output": {"type": "string"},
+                    "overwrite": {"type": "boolean"},
+                    "overrides": {
+                        "type": ["array", "string"],
+                        "items": {"type": "string"}
+                    }
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
