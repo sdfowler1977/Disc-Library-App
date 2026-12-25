@@ -2576,3 +2576,226 @@ fn served_rpc_serves_metadata_tag_editor() {
     let _ = child.wait();
     let _ = stderr_drainer.join();
 }
+
+#[test]
+fn cli_and_rpc_saved_null_language_default_allows_wav_and_mp4_writes() {
+    let dir = scratch("null-language-default");
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    fs::write(dir.join("settings"), settings).unwrap();
+
+    let wav_src = dir.join("song.wav");
+    let mp4_src = dir.join("clip.mp4");
+    let mp3_src = dir.join("track.mp3");
+    write_file(&wav_src, &wav_fixture());
+    write_file(&mp4_src, &mp4_fixture(b"isom"));
+    write_file(&mp3_src, &mp3_fixture());
+
+    // First give the MP3 a language tag so we can confirm saved and explicit removal.
+    let (ok, _, stderr) = cli(
+        &dir,
+        &[
+            "--metadata-tag-editor",
+            &json!({
+                "action": "write",
+                "source": mp3_src.display().to_string(),
+                "language": "spa"
+            })
+            .to_string(),
+        ],
+    );
+    assert!(ok, "{stderr}");
+
+    // Persist metadata_tag_editor={"language":null}.
+    let (ok, _, stderr) = cli(
+        &dir,
+        &["--settings-set", "metadata_tag_editor={\"language\":null}"],
+    );
+    assert!(ok, "{stderr}");
+
+    // Later CLI writes omitting language succeed on WAV and MP4.
+    let wav_out = dir.join("song-out.wav");
+    let (ok, stdout, stderr) = cli(
+        &dir,
+        &[
+            "--metadata-tag-editor",
+            &json!({
+                "action": "write",
+                "source": wav_src.display().to_string(),
+                "output": wav_out.display().to_string(),
+                "title": "WAV Title"
+            })
+            .to_string(),
+        ],
+    );
+    assert!(ok, "WAV write must succeed with saved null language: {stderr}");
+    let wav_res: V = serde_json::from_str(stdout.trim()).expect("WAV JSON");
+    assert_eq!(wav_res["applied"]["title"], "WAV Title");
+    assert_eq!(wav_res["removed"], json!([]));
+
+    let mp4_out = dir.join("clip-out.mp4");
+    let (ok, stdout, stderr) = cli(
+        &dir,
+        &[
+            "--metadata-tag-editor",
+            &json!({
+                "action": "write",
+                "source": mp4_src.display().to_string(),
+                "output": mp4_out.display().to_string(),
+                "title": "MP4 Title"
+            })
+            .to_string(),
+        ],
+    );
+    assert!(ok, "MP4 write must succeed with saved null language: {stderr}");
+    let mp4_res: V = serde_json::from_str(stdout.trim()).expect("MP4 JSON");
+    assert_eq!(mp4_res["applied"]["title"], "MP4 Title");
+    assert_eq!(mp4_res["removed"], json!([]));
+
+    // Explicit "language": null on WAV and MP4 is still refused truthfully.
+    for (src, name) in [(&wav_src, "wav"), (&mp4_src, "mp4")] {
+        let (ok, _, stderr) = cli(
+            &dir,
+            &[
+                "--metadata-tag-editor",
+                &json!({
+                    "action": "write",
+                    "source": src.display().to_string(),
+                    "title": "Nope",
+                    "language": V::Null
+                })
+                .to_string(),
+            ],
+        );
+        assert!(!ok, "explicit null language on {name} must still fail");
+        assert!(
+            stderr.contains(&format!("The {name} container does not carry the language tag")),
+            "{stderr}"
+        );
+    }
+
+    // Supported containers still apply the saved null language default on write.
+    let mp3_out_saved = dir.join("track-saved-removed.mp3");
+    let (ok, stdout, stderr) = cli(
+        &dir,
+        &[
+            "--metadata-tag-editor",
+            &json!({
+                "action": "write",
+                "source": mp3_src.display().to_string(),
+                "output": mp3_out_saved.display().to_string(),
+                "title": "MP3 Saved Null"
+            })
+            .to_string(),
+        ],
+    );
+    assert!(ok, "{stderr}");
+    let mp3_res: V = serde_json::from_str(stdout.trim()).expect("MP3 JSON");
+    assert_eq!(mp3_res["removed"], json!(["language"]));
+    let mp3_check = op_ok(json!({"action": "inspect", "source": mp3_out_saved.display().to_string()}));
+    assert_eq!(mp3_check["tags"]["language"], V::Null);
+
+    // Explicit language removal on MP3 keeps working.
+    let mp3_out_explicit = dir.join("track-explicit-removed.mp3");
+    let (ok, stdout, stderr) = cli(
+        &dir,
+        &[
+            "--metadata-tag-editor",
+            &json!({
+                "action": "write",
+                "source": mp3_src.display().to_string(),
+                "output": mp3_out_explicit.display().to_string(),
+                "language": V::Null
+            })
+            .to_string(),
+        ],
+    );
+    assert!(ok, "{stderr}");
+    let mp3_exp: V = serde_json::from_str(stdout.trim()).expect("MP3 explicit JSON");
+    assert_eq!(mp3_exp["removed"], json!(["language"]));
+
+    // MCP write on WAV also succeeds with saved {"language":null}.
+    let port = free_port();
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .arg("--serve")
+        .arg(port.to_string())
+        .env("DISC_LIBRARY_DATA", &dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the served product starts");
+    let mut stdout = BufReader::new(child.stdout.take().expect("the server stdout"));
+    let mut line = String::new();
+    stdout
+        .read_line(&mut line)
+        .expect("the server prints its address");
+    assert!(line.trim().starts_with("http://127.0.0.1:"), "{line}");
+    let stderr_drainer = {
+        let stderr = child.stderr.take().expect("the server stderr");
+        std::thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut sink = Vec::new();
+            let _ = stderr.read_to_end(&mut sink);
+        })
+    };
+    let key = {
+        let mut key = String::new();
+        for _ in 0..100 {
+            if let Ok(text) = fs::read_to_string(dir.join("harness-v2.key")) {
+                if !text.trim().is_empty() {
+                    key = text.trim().to_owned();
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!key.is_empty(), "the bearer key appears");
+        key
+    };
+    let mcp_wav_out = dir.join("song-mcp.wav");
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "metadata_tag_editor",
+            "arguments": {
+                "action": "write",
+                "source": wav_src.display().to_string(),
+                "output": mcp_wav_out.display().to_string(),
+                "title": "MCP WAV Title"
+            }
+        }
+    })
+    .to_string();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .expect("timeout");
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(head.as_bytes()).expect("head");
+    stream.write_all(payload.as_bytes()).expect("body");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("response");
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("head ends");
+    let call: V = serde_json::from_slice(&raw[split + 4..]).expect("JSON");
+    let result = &call["result"];
+    assert_ne!(
+        result["isError"],
+        json!(true),
+        "MCP WAV write must succeed with saved null language: {}",
+        result["content"][0]["text"]
+    );
+    assert_eq!(result["structuredContent"]["applied"]["title"], "MCP WAV Title");
+    assert_eq!(result["structuredContent"]["removed"], json!([]));
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = stderr_drainer.join();
+}

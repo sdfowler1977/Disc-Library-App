@@ -18,7 +18,7 @@
 //! survives untouched.
 
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, FileTimes, OpenOptions};
 use std::io::Write;
@@ -520,6 +520,24 @@ fn require_path(input: &Value, key: &str) -> R<PathBuf> {
     }
 }
 
+/// Refuse a symbolic link whose target does not exist so it is never followed.
+fn refuse_dangling_symlink(path: &Path, key: &str) -> R<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if fs::metadata(path).is_err() {
+                return Err(format!(
+                    "The {key} path {} is a symbolic link with no target",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
 /// Build a path the caller named and refuse one that walks out of the folder
 /// it names or whose last link points at nothing: a dangling symbolic link is
 /// never followed.
@@ -533,19 +551,7 @@ fn checked_path(text: &str, key: &str) -> R<PathBuf> {
             ));
         }
     }
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            if fs::metadata(&path).is_err() {
-                return Err(format!(
-                    "The {key} path {} is a symbolic link with no target",
-                    path.display()
-                ));
-            }
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("{}: {error}", path.display())),
-    }
+    refuse_dangling_symlink(&path, key)?;
     Ok(path)
 }
 
@@ -563,6 +569,13 @@ fn refuse_existing(path: &Path, key: &str, overwrite: bool) -> R<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("{}: {error}", path.display())),
     }
+}
+
+/// Apply the sidecar safety checks: refuse a dangling symbolic link, and refuse
+/// any existing file or live symbolic link unless overwrite is requested.
+fn check_sidecar_target(path: &Path, overwrite: bool) -> R<()> {
+    refuse_dangling_symlink(path, "sidecar")?;
+    refuse_existing(path, "sidecar", overwrite)
 }
 
 fn parse_sources(input: &Value, action: &str) -> R<Vec<PathBuf>> {
@@ -647,6 +660,32 @@ fn resolve_output(
 // ---------------------------------------------------------------------------
 
 pub fn operation(input: &Value) -> R<Value> {
+    run_operation(input, &BTreeSet::new())
+}
+
+/// Run the operation when saved settings defaults were merged into `input`,
+/// keeping track of null tag defaults that did not appear in the explicit
+/// request so they are not injected as unsupported removals on containers that
+/// cannot carry those tags.
+pub fn operation_with_defaults(
+    input: &Value,
+    explicit: &Map<String, Value>,
+    saved_defaults: &Map<String, Value>,
+) -> R<Value> {
+    let explicit_tags = explicit.get("tags").and_then(Value::as_object);
+    let mut default_nulls = BTreeSet::new();
+    for tag in TAGS {
+        let is_saved_null = matches!(saved_defaults.get(tag), Some(Value::Null));
+        let is_explicit = explicit.contains_key(tag)
+            || explicit_tags.is_some_and(|tags| tags.contains_key(tag));
+        if is_saved_null && !is_explicit {
+            default_nulls.insert(tag.to_owned());
+        }
+    }
+    run_operation(input, &default_nulls)
+}
+
+fn run_operation(input: &Value, default_nulls: &BTreeSet<String>) -> R<Value> {
     reject_unknown_fields(input)?;
     let action = match input.get("action") {
         None => "inspect",
@@ -695,11 +734,18 @@ pub fn operation(input: &Value) -> R<Value> {
             for (index, source) in sources.iter().enumerate() {
                 let outcome = (|| -> R<Value> {
                     let (container, bytes) = detect(source)?;
-                    reject_unsupported(container, &changes)?;
+                    let mut effective = changes.clone();
+                    effective.retain(|tag, change| {
+                        !(matches!(change, TagChange::Remove)
+                            && default_nulls.contains(tag)
+                            && !container.supports(tag))
+                    });
+                    reject_unsupported(container, &effective)?;
                     let target = resolve_output(source, container, output, batch)?;
                     refuse_existing_output(source, &target, &options)?;
-                    let written = apply_tags(container, &bytes, &changes, &options)?;
-                    verify_written(container, &written, &changes)?;
+                    let nfo_target = prepare_auto_nfo(&target, &options)?;
+                    let written = apply_tags(container, &bytes, &effective, &options)?;
+                    verify_written(container, &written, &effective)?;
                     write_output(source, &target, &written, &options)?;
                     let final_tags = read_tags(container, &written)?;
                     let mut result = json!({
@@ -708,12 +754,12 @@ pub fn operation(input: &Value) -> R<Value> {
                         "container": container.name(),
                         "source": source.display().to_string(),
                         "output": target.display().to_string(),
-                        "applied": tags_json(&applied_map(&changes)),
-                        "removed": removed_list(&changes),
+                        "applied": tags_json(&applied_map(&effective)),
+                        "removed": removed_list(&effective),
                         "output_bytes": written.len(),
                     });
-                    if options.auto_export_nfo {
-                        let nfo = auto_nfo(&target, &final_tags)?;
+                    if let Some(nfo) = nfo_target {
+                        write_sidecar(&nfo, "nfo", &final_tags)?;
                         result["nfo"] = json!(nfo.display().to_string());
                     }
                     Ok(result)
@@ -734,6 +780,7 @@ pub fn operation(input: &Value) -> R<Value> {
                     let present = read_tags(container, &bytes)?;
                     let target = resolve_output(source, container, output, batch)?;
                     refuse_existing_output(source, &target, &options)?;
+                    let nfo_target = prepare_auto_nfo(&target, &options)?;
                     let stripped = strip_tags(container, &bytes)?;
                     verify_stripped(container, &stripped, &present)?;
                     write_output(source, &target, &stripped, &options)?;
@@ -746,8 +793,8 @@ pub fn operation(input: &Value) -> R<Value> {
                         "removed": present.keys().cloned().collect::<Vec<String>>(),
                         "output_bytes": stripped.len(),
                     });
-                    if options.auto_export_nfo {
-                        let nfo = auto_nfo(&target, &TagMap::new())?;
+                    if let Some(nfo) = nfo_target {
+                        write_sidecar(&nfo, "nfo", &TagMap::new())?;
                         result["nfo"] = json!(nfo.display().to_string());
                     }
                     Ok(result)
@@ -767,7 +814,7 @@ pub fn operation(input: &Value) -> R<Value> {
             let sidecar = require_path(input, "sidecar")?;
             let tags = read_tags(container, &bytes)?;
             let (target, format) = resolve_sidecar_target(&sidecar, &options)?;
-            refuse_existing(&target, "sidecar", options.overwrite)?;
+            check_sidecar_target(&target, options.overwrite)?;
             write_sidecar(&target, &format, &tags)?;
             results.push(json!({
                 "operation": "metadata_tag_editor",
@@ -792,6 +839,7 @@ pub fn operation(input: &Value) -> R<Value> {
             reject_unsupported(container, &imported)?;
             let target = resolve_output(source, container, output, 1)?;
             refuse_existing_output(source, &target, &options)?;
+            let nfo_target = prepare_auto_nfo(&target, &options)?;
             let written = apply_tags(container, &bytes, &imported, &options)?;
             verify_written(container, &written, &imported)?;
             write_output(source, &target, &written, &options)?;
@@ -807,8 +855,8 @@ pub fn operation(input: &Value) -> R<Value> {
                 "removed": removed_list(&imported),
                 "output_bytes": written.len(),
             });
-            if options.auto_export_nfo {
-                let nfo = auto_nfo(&target, &final_tags)?;
+            if let Some(nfo) = nfo_target {
+                write_sidecar(&nfo, "nfo", &final_tags)?;
                 result["nfo"] = json!(nfo.display().to_string());
             }
             results.push(result);
@@ -1042,13 +1090,16 @@ fn apply_times(path: &Path, times: &(SystemTime, SystemTime)) -> R<()> {
     Ok(())
 }
 
-fn auto_nfo(target: &Path, tags: &TagMap) -> R<PathBuf> {
+fn prepare_auto_nfo(target: &Path, options: &Options) -> R<Option<PathBuf>> {
+    if !options.auto_export_nfo {
+        return Ok(None);
+    }
     let stem = target
         .file_stem()
         .ok_or_else(|| "The output has no file name".to_owned())?;
     let path = target.with_file_name(format!("{}.nfo", stem.to_string_lossy()));
-    write_sidecar(&path, "nfo", tags)?;
-    Ok(path)
+    check_sidecar_target(&path, options.overwrite)?;
+    Ok(Some(path))
 }
 
 // ---------------------------------------------------------------------------
@@ -1670,6 +1721,7 @@ fn v22_to_v24(id: &str) -> Option<String> {
         "TLA" => "TLAN",
         "TCR" => "TCOP",
         "COM" => "COMM",
+        "TXX" => "TXXX",
         _ => return None,
     })
     .map(str::to_owned)
@@ -1860,12 +1912,10 @@ fn parse_mp3(bytes: &[u8]) -> R<Mp3Image> {
         let footer = version >= 4 && flags & 0x10 != 0;
         let plain = u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
         let sync = synchsafe_size(&bytes[6..10]);
-        let size = if version >= 4 {
+        let size = if version >= 4 || bytes[6..10].iter().all(|byte| byte & 0x80 == 0) {
             sync
-        } else if 10 + plain <= bytes.len() {
-            plain
         } else {
-            sync
+            plain
         };
         let region_end = 10 + size + if footer { 10 } else { 0 };
         if region_end > bytes.len() {
@@ -2059,13 +2109,66 @@ fn decode_comm(payload: &[u8], version: u8) -> String {
             desc_end = Some(index + term_len);
             break;
         }
-        index += 1;
+        index += term_len;
     }
     let text = match desc_end {
         Some(end) => &rest[end..],
         None => rest,
     };
     decode_id3_text(enc, text, version)
+}
+
+fn decode_txxx(payload: &[u8], version: u8) -> Option<(String, String)> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let enc = payload[0];
+    let rest = &payload[1..];
+    let term_len = if enc == 1 || enc == 2 { 2 } else { 1 };
+    let mut index = 0;
+    while index + term_len <= rest.len() {
+        if rest[index..index + term_len].iter().all(|byte| *byte == 0) {
+            let desc = decode_id3_text(enc, &rest[..index], version);
+            let value = decode_id3_text(enc, &rest[index + term_len..], version);
+            return Some((desc, value));
+        }
+        index += term_len;
+    }
+    None
+}
+
+fn is_txxx_frame(id: &str, version: u8) -> bool {
+    id == "TXXX" || (version == 2 && id == "TXX")
+}
+
+fn is_txxx_comment(frame: &Id3Frame, version: u8) -> bool {
+    if !is_txxx_frame(&frame.id, version) {
+        return false;
+    }
+    decode_txxx(&frame.payload, version)
+        .is_some_and(|(desc, _)| desc.trim().eq_ignore_ascii_case("comment"))
+}
+
+fn id3_frame_tag(frame: &Id3Frame, version: u8) -> Option<&'static str> {
+    if let Some(tag) = id3_tag(&frame.id, version) {
+        return Some(tag);
+    }
+    if is_txxx_comment(frame, version) {
+        return Some("comment");
+    }
+    None
+}
+
+fn decode_id3_frame_text(frame: &Id3Frame, tag: &str, version: u8) -> Option<String> {
+    if is_txxx_frame(&frame.id, version) {
+        let (_, text) = decode_txxx(&frame.payload, version)?;
+        return if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        };
+    }
+    decode_frame_text(tag, &frame.payload, version)
 }
 
 fn decode_frame_text(tag: &str, payload: &[u8], version: u8) -> Option<String> {
@@ -2096,13 +2199,13 @@ fn read_mp3_tags(bytes: &[u8]) -> R<TagMap> {
     let image = parse_mp3(bytes)?;
     let mut tags = TagMap::new();
     for frame in &image.frames {
-        let Some(tag) = id3_tag(&frame.id, image.version) else {
+        let Some(tag) = id3_frame_tag(frame, image.version) else {
             continue;
         };
         if tags.contains_key(tag) {
             continue;
         }
-        if let Some(value) = decode_frame_text(tag, &frame.payload, image.version) {
+        if let Some(value) = decode_id3_frame_text(frame, tag, image.version) {
             tags.insert(tag.to_owned(), value);
         }
     }
@@ -2182,15 +2285,24 @@ fn write_mp3(bytes: &[u8], changes: &TagChanges, language_default: &str) -> R<Ve
     let mut out_frames: Vec<Vec<u8>> = Vec::new();
     let mut emitted: Vec<&str> = Vec::new();
     for frame in &image.frames {
-        match id3_tag(&frame.id, image.version) {
+        match id3_frame_tag(frame, image.version) {
             Some(tag) => match changes.get(tag) {
                 Some(TagChange::Set(value)) => {
-                    let frame_value = id3_frame_value(tag, value, &language);
-                    out_frames.push(build_frame(tag, &frame_value, &language));
-                    emitted.push(tag);
+                    if !emitted.contains(&tag) {
+                        let frame_value = id3_frame_value(tag, value, &language);
+                        out_frames.push(build_frame(tag, &frame_value, &language));
+                        emitted.push(tag);
+                    }
                 }
                 Some(TagChange::Remove) => {}
-                None => out_frames.push(rebuild_frame(&frame.id, &frame.flags, &frame.payload)),
+                None => {
+                    let id = if image.version == 2 {
+                        v22_to_v24(&frame.id).unwrap_or_else(|| frame.id.clone())
+                    } else {
+                        frame.id.clone()
+                    };
+                    out_frames.push(rebuild_frame(&id, &frame.flags, &frame.payload));
+                }
             },
             None => {
                 let id = if image.version == 2 {
@@ -4124,7 +4236,7 @@ fn write_sidecar(path: &Path, format: &str, tags: &TagMap) -> R<()> {
         "nfo" => export_nfo(tags),
         _ => return Err(format!("Unknown sidecar format {format:?}")),
     };
-    fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    write_bytes_atomically(path, text.as_bytes())
 }
 
 fn resolve_sidecar_target(sidecar: &Path, options: &Options) -> R<(PathBuf, String)> {

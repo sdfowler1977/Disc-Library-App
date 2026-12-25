@@ -777,3 +777,107 @@ fn ffmpeg_files_that_claim_to_be_audio_are_refused() {
         "a WAV file with an MP3 name is refused: {error}"
     );
 }
+
+#[test]
+fn ffmpeg_mp3_txxx_comment_round_trip_v24_and_v23() {
+    let dir = scratch("mp3-txxx-comment");
+    for (label, id3_ver, orig_comment) in [
+        ("v24", "4", "Orig Comment"),
+        ("v23-ascii", "3", "Orig Comment"),
+        ("v23-utf16", "3", "Orig C\u{00f6}mment \u{2713}"),
+    ] {
+        let source = dir.join(format!("sample-{label}.mp3"));
+        ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=0.5",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            "-id3v2_version",
+            id3_ver,
+            "-metadata",
+            "title=Orig Title",
+            "-metadata",
+            &format!("comment={orig_comment}"),
+            source.to_str().expect("the fixture path is text"),
+        ]);
+
+        // Inspect matches ffprobe on real ffmpeg TXXX comments.
+        assert_eq!(probe_tag(&source, "comment").as_deref(), Some(orig_comment));
+        let inspected =
+            op_ok(json!({"action": "inspect", "source": source.display().to_string()}));
+        assert_eq!(
+            inspected["tags"]["comment"], orig_comment,
+            "{label}: inspect reads ffmpeg TXXX comment"
+        );
+        assert_eq!(inspected["tags"]["title"], "Orig Title");
+
+        // Writing comment replaces the TXXX comment so inspect and ffprobe agree.
+        let updated = dir.join(format!("updated-{label}.mp3"));
+        let new_comment = "C\u{00f6}mment \u{2713}";
+        op_ok(json!({
+            "action": "write",
+            "source": source.display().to_string(),
+            "output": updated.display().to_string(),
+            "comment": new_comment
+        }));
+        let reread = op_ok(json!({"action": "inspect", "source": updated.display().to_string()}));
+        assert_eq!(reread["tags"]["comment"], new_comment);
+        assert_eq!(
+            probe_tag(&updated, "comment").as_deref(),
+            Some(new_comment),
+            "{label}: ffprobe sees the updated comment with no stale TXXX comment"
+        );
+        let decode = Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&updated)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("ffmpeg decodes the rewritten mp3");
+        assert!(
+            decode.status.success(),
+            "{label}: decode failed: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+
+        // Removing comment clears the TXXX comment for both inspect and ffprobe.
+        let cleared = dir.join(format!("cleared-{label}.mp3"));
+        op_ok(json!({
+            "action": "write",
+            "source": source.display().to_string(),
+            "output": cleared.display().to_string(),
+            "comment": V::Null
+        }));
+        let reread_cleared =
+            op_ok(json!({"action": "inspect", "source": cleared.display().to_string()}));
+        assert_eq!(reread_cleared["tags"]["comment"], V::Null);
+        assert_eq!(
+            probe_tag(&cleared, "comment"),
+            None,
+            "{label}: ffprobe sees no comment after null removal"
+        );
+
+        // Stripping removes the TXXX comment and reports it in removed.
+        let stripped = dir.join(format!("stripped-{label}.mp3"));
+        let strip_res = op_ok(json!({
+            "action": "strip",
+            "source": source.display().to_string(),
+            "output": stripped.display().to_string()
+        }));
+        assert!(
+            strip_res["removed"]
+                .as_array()
+                .expect("removed array")
+                .iter()
+                .any(|tag| tag == "comment"),
+            "{label}: strip reports comment removed"
+        );
+        let reread_stripped =
+            op_ok(json!({"action": "inspect", "source": stripped.display().to_string()}));
+        assert_eq!(reread_stripped["tag_count"], 0);
+        assert_eq!(probe_tag(&stripped, "comment"), None);
+    }
+}

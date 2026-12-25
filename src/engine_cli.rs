@@ -4805,6 +4805,14 @@ pub fn gui_operation(name: &str, input: &str) -> R<Value> {
 }
 
 pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
+    operation_input_with_saved(name, input, gui).map(|(merged, _)| merged)
+}
+
+fn operation_input_with_saved(
+    name: &str,
+    input: &str,
+    gui: bool,
+) -> R<(Value, serde_json::Map<String, Value>)> {
     use crate::*;
     use settings_registry::{Origin, OPERATIONS};
     let settings = runtime_settings()?;
@@ -4817,6 +4825,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
+    let mut saved_defaults = serde_json::Map::new();
     if matches!(
         name,
         "network_delivery" | "memory_budget" | "library_catalog"
@@ -4867,6 +4876,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 }
             }
         }
+        saved_defaults = saved_map.clone();
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
         } else {
@@ -4921,7 +4931,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             fields.insert("passphrase".into(), Value::String(secret));
         }
     }
-    Ok(Value::Object(fields))
+    Ok((Value::Object(fields), saved_defaults))
 }
 
 /// The saved delivery settings the encoder tuning and codec widget
@@ -4949,7 +4959,7 @@ fn saved_delivery() -> R<crate::hw_encoder_tuning::SavedDelivery> {
 
 fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     use crate::*;
-    let x = operation_input(name, input, gui)?;
+    let (x, saved_defaults) = operation_input_with_saved(name, input, gui)?;
     sync_memory_budget_settings()?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
@@ -4966,7 +4976,11 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             edit::operation(name, &x)
         }
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
-        "metadata_tag_editor" => metadata_tag_editor::operation(&x),
+        "metadata_tag_editor" => {
+            let explicit = serde_json::from_str::<serde_json::Map<String, Value>>(input)
+                .map_err(|e| e.to_string())?;
+            metadata_tag_editor::operation_with_defaults(&x, &explicit, &saved_defaults)
+        }
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" => sound::operation(name, &x),
         // One-shot CLI runs operate on persisted widget configuration only;

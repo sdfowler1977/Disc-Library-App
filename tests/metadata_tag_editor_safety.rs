@@ -450,3 +450,335 @@ fn a_flac_description_is_read_as_the_comment() {
     );
     assert_eq!(inspect["tags"]["title"], "Old Song");
 }
+
+#[test]
+fn auto_export_nfo_refuses_existing_and_symlink_nfos_and_writes_atomically() {
+    let dir = scratch("auto-nfo");
+    let source = dir.join("song.wav");
+    fs::write(&source, wave_fixture(&[(b"INAM", "Old Song")])).expect("the source is written");
+
+    // 1. Existing NFO is refused and its content stays untouched.
+    let existing_out = dir.join("autonfo-out.wav");
+    let existing_nfo = dir.join("autonfo-out.nfo");
+    fs::write(&existing_nfo, b"OLD-NFO").expect("the existing NFO is written");
+    let error = op_err(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": existing_out.display().to_string(),
+        "title": "New Song",
+        "auto_export_nfo": true
+    }));
+    assert!(
+        error.contains("already exists") && error.contains("overwrite"),
+        "an existing auto-exported NFO is refused: {error}"
+    );
+    assert_eq!(
+        fs::read(&existing_nfo).expect("the existing NFO survives"),
+        b"OLD-NFO"
+    );
+    assert!(
+        !existing_out.exists(),
+        "refusing an existing NFO leaves no media output behind"
+    );
+
+    // 2. Dangling symlink NFO is refused without creating its target (even with overwrite).
+    let dangling_out = dir.join("dangnfo.wav");
+    let dangling_missing = dir.join("nfo_missing.nfo");
+    let dangling_nfo = dir.join("dangnfo.nfo");
+    std::os::unix::fs::symlink(&dangling_missing, &dangling_nfo).expect("the dangling link is made");
+    for overwrite in [false, true] {
+        let error = op_err(json!({
+            "action": "write",
+            "source": source.display().to_string(),
+            "output": dangling_out.display().to_string(),
+            "title": "New Song",
+            "auto_export_nfo": true,
+            "overwrite": overwrite
+        }));
+        assert!(
+            error.contains("symbolic link") && error.contains("no target"),
+            "a dangling auto-exported NFO symlink is refused (overwrite={overwrite}): {error}"
+        );
+        assert!(
+            !dangling_missing.exists(),
+            "the dangling NFO target is never created"
+        );
+        assert!(
+            dangling_nfo
+                .symlink_metadata()
+                .expect("the dangling link survives")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            !dangling_out.exists(),
+            "refusing a dangling NFO leaves no media output behind"
+        );
+    }
+
+    // 3. Live symlink NFO is refused without changing its target.
+    let live_out = dir.join("livenfo.wav");
+    let live_real = dir.join("nfo_real.nfo");
+    let live_nfo = dir.join("livenfo.nfo");
+    fs::write(&live_real, b"REAL-NFO").expect("the real NFO is written");
+    std::os::unix::fs::symlink(&live_real, &live_nfo).expect("the live link is made");
+    let error = op_err(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": live_out.display().to_string(),
+        "title": "New Song",
+        "auto_export_nfo": true
+    }));
+    assert!(
+        error.contains("already exists") && error.contains("overwrite"),
+        "a live auto-exported NFO symlink is refused: {error}"
+    );
+    assert_eq!(
+        fs::read(&live_real).expect("the real NFO target is untouched"),
+        b"REAL-NFO"
+    );
+    assert!(
+        live_nfo
+            .symlink_metadata()
+            .expect("the live link survives")
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        !live_out.exists(),
+        "refusing a live symlink NFO leaves no media output behind"
+    );
+
+    // Even when overwrite is explicitly requested on a live symlink, the atomic
+    // rename replaces the link entry and never follows the symlink to rewrite its target.
+    op_ok(json!({
+        "action": "write",
+        "source": source.display().to_string(),
+        "output": live_out.display().to_string(),
+        "title": "Replaced Link",
+        "auto_export_nfo": true,
+        "overwrite": true
+    }));
+    assert_eq!(
+        fs::read(&live_real).expect("the symlink target is still untouched"),
+        b"REAL-NFO"
+    );
+    assert!(
+        !live_nfo
+            .symlink_metadata()
+            .expect("the NFO path is readable")
+            .file_type()
+            .is_symlink(),
+        "atomic rename replaced the symlink entry with a regular NFO file"
+    );
+    assert!(
+        fs::read_to_string(&live_nfo)
+            .expect("the new NFO is readable")
+            .contains("<title>Replaced Link</title>")
+    );
+
+    // 4. Writing a fresh NFO writes atomically and leaves no temp file behind.
+    let fresh_dir = scratch("auto-nfo-fresh");
+    let fresh_src = fresh_dir.join("song.wav");
+    fs::write(&fresh_src, wave_fixture(&[(b"INAM", "Old Song")])).expect("the source is written");
+    let fresh_out = fresh_dir.join("fresh.wav");
+    let fresh_nfo = fresh_dir.join("fresh.nfo");
+    let written = op_ok(json!({
+        "action": "write",
+        "source": fresh_src.display().to_string(),
+        "output": fresh_out.display().to_string(),
+        "title": "Fresh Title",
+        "auto_export_nfo": true
+    }));
+    assert_eq!(written["nfo"], fresh_nfo.display().to_string());
+    assert!(
+        fs::read_to_string(&fresh_nfo)
+            .expect("the fresh NFO is readable")
+            .contains("<title>Fresh Title</title>")
+    );
+    assert_eq!(
+        names_in(&fresh_dir),
+        vec![
+            "fresh.nfo".to_owned(),
+            "fresh.wav".to_owned(),
+            "song.wav".to_owned(),
+        ],
+        "atomic NFO export leaves no temporary file behind"
+    );
+}
+
+fn mp3_with_frames(version: u8, frames: &[(&[u8; 4], &[u8])], audio: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (id, payload) in frames {
+        body.extend_from_slice(*id);
+        let len = payload.len() as u32;
+        if version == 4 {
+            body.extend_from_slice(&[
+                ((len >> 21) & 0x7F) as u8,
+                ((len >> 14) & 0x7F) as u8,
+                ((len >> 7) & 0x7F) as u8,
+                (len & 0x7F) as u8,
+            ]);
+        } else {
+            body.extend_from_slice(&len.to_be_bytes());
+        }
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(payload);
+    }
+    let total = body.len() as u32;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"ID3");
+    out.push(version);
+    out.push(0);
+    out.push(0);
+    out.extend_from_slice(&[
+        ((total >> 21) & 0x7F) as u8,
+        ((total >> 14) & 0x7F) as u8,
+        ((total >> 7) & 0x7F) as u8,
+        (total & 0x7F) as u8,
+    ]);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(audio);
+    out
+}
+
+fn utf16_le_with_bom(text: &str) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn mp3_txxx_comment_reads_replaces_and_removes_across_v23_and_v24() {
+    let dir = scratch("mp3-txxx");
+    let audio = mpeg_audio(3);
+
+    // ID3v2.4 UTF-8 TXXX comment alongside an unrelated custom TXXX frame.
+    let v24_path = dir.join("sample24.mp3");
+    fs::write(
+        &v24_path,
+        mp3_with_frames(
+            4,
+            &[
+                (b"TIT2", b"\x03Orig Title\x00"),
+                (b"TXXX", b"\x03comment\x00Orig Comment\x00"),
+                (b"TXXX", b"\x03custom_key\x00Keep Me\x00"),
+            ],
+            &audio,
+        ),
+    )
+    .expect("the v2.4 sample is written");
+    let inspect24 = op_ok(json!({"action": "inspect", "source": v24_path.display().to_string()}));
+    assert_eq!(inspect24["tags"]["title"], "Orig Title");
+    assert_eq!(inspect24["tags"]["comment"], "Orig Comment");
+
+    // Writing a new comment replaces the TXXX comment with UTF-8 COMM and keeps custom TXXX.
+    let v24_written = dir.join("sample24-out.mp3");
+    op_ok(json!({
+        "action": "write",
+        "source": v24_path.display().to_string(),
+        "output": v24_written.display().to_string(),
+        "comment": "C\u{00f6}mment \u{2713}"
+    }));
+    let reread24 =
+        op_ok(json!({"action": "inspect", "source": v24_written.display().to_string()}));
+    assert_eq!(reread24["tags"]["comment"], "C\u{00f6}mment \u{2713}");
+    let out_bytes = fs::read(&v24_written).expect("the written mp3 is readable");
+    assert!(
+        !out_bytes.windows(b"Orig Comment".len()).any(|w| w == b"Orig Comment"),
+        "the stale TXXX comment payload is gone"
+    );
+    assert!(
+        out_bytes.windows(b"Keep Me".len()).any(|w| w == b"Keep Me"),
+        "unrelated TXXX frames survive"
+    );
+
+    // Setting comment to null removes the TXXX comment cleanly.
+    let v24_cleared = dir.join("sample24-cleared.mp3");
+    op_ok(json!({
+        "action": "write",
+        "source": v24_path.display().to_string(),
+        "output": v24_cleared.display().to_string(),
+        "comment": V::Null
+    }));
+    let reread_cleared =
+        op_ok(json!({"action": "inspect", "source": v24_cleared.display().to_string()}));
+    assert_eq!(reread_cleared["tags"]["comment"], V::Null);
+    assert_eq!(reread_cleared["tags"]["title"], "Orig Title");
+
+    // Stripping removes the TXXX comment and reports it in removed.
+    let v24_stripped = dir.join("sample24-stripped.mp3");
+    let stripped = op_ok(json!({
+        "action": "strip",
+        "source": v24_path.display().to_string(),
+        "output": v24_stripped.display().to_string()
+    }));
+    assert!(
+        stripped["removed"]
+            .as_array()
+            .expect("removed list")
+            .iter()
+            .any(|tag| tag == "comment"),
+        "strip reports the TXXX comment as removed"
+    );
+    let after_strip =
+        op_ok(json!({"action": "inspect", "source": v24_stripped.display().to_string()}));
+    assert_eq!(after_strip["tag_count"], 0);
+
+    // ID3v2.3 Latin-1 TXXX comment.
+    let v23_latin1 = dir.join("sample23-latin1.mp3");
+    fs::write(
+        &v23_latin1,
+        mp3_with_frames(
+            3,
+            &[
+                (b"TIT2", b"\x00Orig Title\x00"),
+                (b"TXXX", b"\x00comment\x00Orig Comment\x00"),
+            ],
+            &audio,
+        ),
+    )
+    .expect("the v2.3 latin-1 sample is written");
+    let inspect23_l1 =
+        op_ok(json!({"action": "inspect", "source": v23_latin1.display().to_string()}));
+    assert_eq!(inspect23_l1["tags"]["title"], "Orig Title");
+    assert_eq!(inspect23_l1["tags"]["comment"], "Orig Comment");
+
+    // ID3v2.3 UTF-16LE with BOM TXXX comment (with > 128 total tag bytes so synchsafe header size is exercised too).
+    let mut utf16_txxx = vec![1u8];
+    utf16_txxx.extend_from_slice(&utf16_le_with_bom("comment"));
+    utf16_txxx.extend_from_slice(&[0x00, 0x00]);
+    utf16_txxx.extend_from_slice(&utf16_le_with_bom("C\u{00f6}mment \u{2713}"));
+    utf16_txxx.extend_from_slice(&[0x00, 0x00]);
+    let v23_utf16 = dir.join("sample23-utf16.mp3");
+    fs::write(
+        &v23_utf16,
+        mp3_with_frames(
+            3,
+            &[
+                (
+                    b"TIT2",
+                    b"\x00A Long ID3v2.3 Title Pushing Total Header Size Past 128 Bytes\x00",
+                ),
+                (b"TPE1", b"\x00An Artist Name Also Adding Header Bytes\x00"),
+                (b"TXXX", &utf16_txxx),
+            ],
+            &audio,
+        ),
+    )
+    .expect("the v2.3 utf-16 sample is written");
+    let inspect23_u16 =
+        op_ok(json!({"action": "inspect", "source": v23_utf16.display().to_string()}));
+    assert_eq!(inspect23_u16["tags"]["comment"], "C\u{00f6}mment \u{2713}");
+    let v23_out = dir.join("sample23-out.mp3");
+    op_ok(json!({
+        "action": "write",
+        "source": v23_utf16.display().to_string(),
+        "output": v23_out.display().to_string(),
+        "comment": "Replaced v23"
+    }));
+    let reread23 = op_ok(json!({"action": "inspect", "source": v23_out.display().to_string()}));
+    assert_eq!(reread23["tags"]["comment"], "Replaced v23");
+}
