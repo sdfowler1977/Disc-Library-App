@@ -5046,6 +5046,45 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "batch_queue" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list",
+                            "status",
+                            "enqueue",
+                            "run",
+                            "drain",
+                            "pause",
+                            "resume",
+                            "cancel",
+                            "retry",
+                            "reorder",
+                            "clear_completed"
+                        ]
+                    },
+                    "source": {"type": "string"},
+                    "output": {"type": "string"},
+                    "preset": {"type": "string", "enum": ["video", "audio"]},
+                    "title": {"type": "string"},
+                    "priority": {"type": "integer"},
+                    "retry_limit": {"type": "integer", "minimum": 0},
+                    "retry_backoff_ms": {"type": "integer", "minimum": 0},
+                    "max_concurrent_jobs": {"type": "integer", "minimum": 1},
+                    "auto_start": {"type": "boolean"},
+                    "stop_on_error": {"type": "boolean"},
+                    "id": {"type": "string"},
+                    "job_id": {"type": "string"},
+                    "ids": {"type": "array", "items": {"type": "string"}},
+                    "order": {"type": "array", "items": {"type": "string"}},
+                    "index": {"type": "integer", "minimum": 0},
+                    "position": {"type": "integer", "minimum": 0},
+                    "jobs": {"type": "array", "items": {"type": "object"}}
+                });
+                entry["inputSchema"]["required"] = json!(["action"]);
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});

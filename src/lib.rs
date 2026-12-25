@@ -1,4 +1,5 @@
 //! Caller-facing interfaces used by the desktop, command, and integration surfaces.
+extern crate self as disc_library;
 pub mod capture_playbooks;
 pub mod recording_pause;
 pub mod transport_srt;
@@ -31,6 +32,26 @@ pub mod render_queue;
 pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
+pub mod overrides;
+pub mod bdmv_reader;
+pub mod disc_optical;
+pub mod disc;
+pub mod aacs;
+pub mod detail;
+pub mod grain_dither;
+pub mod restoration;
+pub mod pgs_subtitles;
+pub mod net;
+pub mod accel_kernels;
+pub mod accelerator;
+pub mod npu_scheduler;
+pub mod sr_engine;
+pub mod vsr_engine;
+pub mod temporal_vsr;
+pub mod upscale_rust;
+pub mod media_pipeline;
+pub mod audio_mastering;
+pub mod batch_queue;
 
 /// Resolve shortcut profiles identically for live controls and media edits.
 /// Run actions in engine order so a macro delay separates the actual actions.

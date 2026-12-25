@@ -20,6 +20,11 @@ use std::time::{Duration, Instant};
 use crate::disc::R;
 use crate::drive_health::{condition_name, BinSeverity, CareArea, GapSeverity};
 
+/// The memory budget settings sync and the runtime registry stay addressable
+/// through this module so every existing caller keeps one path.
+pub use crate::memory_budget::sync_memory_budget_settings;
+pub use crate::settings_registry::runtime_settings;
+
 /// Inspect current compute selection with actual device discovery.
 pub fn accelerator_probe(args: &[String]) -> R<String> {
     sync_memory_budget_settings()?;
@@ -1315,193 +1320,6 @@ fn validate_strict_operation_fields(
     Ok(())
 }
 
-static LAST_MEMORY_BUDGET_SYNC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-struct ParsedMemoryBudgetSettings {
-    entries_sig: String,
-    signature: String,
-    mode: Option<crate::memory_budget::ResourceMode>,
-    ceiling: Option<crate::memory_budget::Ceiling>,
-    reserve: Option<u64>,
-}
-
-impl ParsedMemoryBudgetSettings {
-    fn to_config(&self) -> crate::memory_budget::BudgetConfig {
-        let mut config = crate::memory_budget::BudgetConfig::default();
-        if let Some(mode) = self.mode {
-            config.mode = mode;
-        }
-        if let Some(ceiling) = self.ceiling {
-            config.ceiling = ceiling;
-        }
-        if let Some(reserve) = self.reserve {
-            config.reserve = Some(reserve);
-        }
-        config
-    }
-}
-
-fn read_memory_budget_settings() -> R<ParsedMemoryBudgetSettings> {
-    use crate::settings_registry::{parse_text_value, Origin};
-    let settings = runtime_settings()?;
-    let mut entries_sig = String::new();
-    let mut mode = None;
-    let mut ceiling = None;
-    let mut reserve = None;
-    for key in [
-        "memory_budget.mode",
-        "memory_budget.ceiling_bytes",
-        "memory_budget.reserve_bytes",
-    ] {
-        let descriptor = settings
-            .descriptor(key)
-            .ok_or_else(|| format!("Unknown setting {key}"))?;
-        let value = if key == "memory_budget.mode" {
-            if let Some((flag, raw)) = crate::overrides::get_cli_override("memory_budget_mode") {
-                let value = parse_text_value(descriptor.kind, &raw)
-                    .map_err(|e| format!("{flag}: {e}"))?;
-                descriptor
-                    .rule
-                    .check(descriptor.kind, &value)
-                    .map_err(|e| format!("{flag}: {e}"))?;
-                entries_sig.push_str(&format!("{key}={flag}={raw};"));
-                Some(value)
-            } else if let Some((variable, raw)) = crate::overrides::studio_environment(key)? {
-                let value = parse_text_value(descriptor.kind, &raw)
-                    .map_err(|e| format!("{variable}: {e}"))?;
-                descriptor
-                    .rule
-                    .check(descriptor.kind, &value)
-                    .map_err(|e| format!("{variable}: {e}"))?;
-                entries_sig.push_str(&format!("{key}={variable}={raw};"));
-                Some(value)
-            } else {
-                let (saved, origin) = settings
-                    .get_with_origin(key)
-                    .map_err(|e| e.to_string())?;
-                if origin == Origin::BuiltInDefault {
-                    None
-                } else {
-                    entries_sig.push_str(&format!("{key}={};", saved.to_json()));
-                    Some(saved)
-                }
-            }
-        } else {
-            match crate::overrides::studio_environment(key)? {
-                Some((variable, raw)) => {
-                    let value = parse_text_value(descriptor.kind, &raw)
-                        .map_err(|e| format!("{variable}: {e}"))?;
-                    descriptor
-                        .rule
-                        .check(descriptor.kind, &value)
-                        .map_err(|e| format!("{variable}: {e}"))?;
-                    entries_sig.push_str(&format!("{key}={variable}={raw};"));
-                    Some(value)
-                }
-                None => {
-                    let (saved, origin) = settings
-                        .get_with_origin(key)
-                        .map_err(|e| e.to_string())?;
-                    if origin == Origin::BuiltInDefault {
-                        None
-                    } else {
-                        entries_sig.push_str(&format!("{key}={};", saved.to_json()));
-                        Some(saved)
-                    }
-                }
-            }
-        };
-        let Some(value) = value else {
-            continue;
-        };
-        match key {
-            "memory_budget.mode" => {
-                let name = value
-                    .as_text()
-                    .ok_or("memory_budget.mode must name a resource mode")?;
-                mode = Some(
-                    crate::memory_budget::ResourceMode::parse(name)
-                        .ok_or_else(|| format!("Unknown memory budget mode {name}"))?,
-                );
-            }
-            "memory_budget.ceiling_bytes" => {
-                let bytes = value
-                    .as_int()
-                    .ok_or("memory_budget.ceiling_bytes must be a whole number of bytes")?;
-                ceiling = Some(if bytes == 0 {
-                    crate::memory_budget::Ceiling::Auto
-                } else if bytes > 0 {
-                    crate::memory_budget::Ceiling::Bytes(bytes as u64)
-                } else {
-                    return Err("memory_budget.ceiling_bytes cannot be negative".into());
-                });
-            }
-            _ => {
-                let bytes = value
-                    .as_int()
-                    .ok_or("memory_budget.reserve_bytes must be a whole number of bytes")?;
-                reserve = Some(
-                    u64::try_from(bytes)
-                        .map_err(|_| "memory_budget.reserve_bytes cannot be negative".to_owned())?,
-                );
-            }
-        }
-    }
-    let signature = format!("{};{entries_sig}", crate::queue::home().display());
-    Ok(ParsedMemoryBudgetSettings {
-        entries_sig,
-        signature,
-        mode,
-        ceiling,
-        reserve,
-    })
-}
-
-/// Applies the saved and environment memory budget preferences to the
-/// running budget when they changed since the last apply. Unchanged
-/// preferences are not re-applied, so a mode configured through the served
-/// operation stays in force until the saved settings themselves change.
-pub(crate) fn sync_memory_budget_settings() -> R<()> {
-    let parsed = read_memory_budget_settings()?;
-    let mut last = LAST_MEMORY_BUDGET_SYNC
-        .lock()
-        .map_err(|_| "The memory budget settings lock is poisoned".to_owned())?;
-    if last.as_deref() == Some(parsed.signature.as_str()) {
-        return Ok(());
-    }
-    let first_call = last.is_none();
-    *last = Some(parsed.signature.clone());
-    if first_call && parsed.entries_sig.is_empty() {
-        return Ok(());
-    }
-    crate::memory_budget::apply_shared_config(parsed.to_config());
-    Ok(())
-}
-
-/// Resolves the effective memory budget policy for a single consumer (such as
-/// a `BatchQueue` instance) without mutating the process-wide shared budget.
-///
-/// Honors `DISC_LIBRARY_MEMORY_BUDGET_*` environment variables and saved
-/// `studio.json` overrides, while keeping any live in-process overrides
-/// configured through `memory_budget` RPC/operations when the saved settings
-/// have not changed since the last sync.
-pub(crate) fn effective_memory_budget_policy() -> R<crate::memory_budget::BudgetPolicy> {
-    let parsed = read_memory_budget_settings()?;
-    let use_shared = {
-        let last = LAST_MEMORY_BUDGET_SYNC
-            .lock()
-            .map_err(|_| "The memory budget settings lock is poisoned".to_owned())?;
-        match last.as_deref() {
-            Some(previous) => previous == parsed.signature.as_str(),
-            None => parsed.entries_sig.is_empty(),
-        }
-    };
-    if use_shared {
-        Ok(crate::memory_budget::shared_policy())
-    } else {
-        Ok(parsed.to_config().to_policy(crate::memory_budget::measure()))
-    }
-}
 
 /// Persist memory budget changes to `studio.json` and update the sync marker
 /// so `studio.json`, `settings_get`/`settings.get`, `--memory-budget-status`,
@@ -1515,7 +1333,7 @@ fn persist_memory_budget_changes(
     if mode.is_some() {
         crate::overrides::remove_cli_override("memory_budget_mode");
     }
-    let mut settings = runtime_settings()?;
+    let mut settings = crate::settings_registry::runtime_settings()?;
     if let Some(m) = mode {
         settings
             .set_user("memory_budget.mode", SettingValue::Text(m.key().to_owned()))
@@ -1546,8 +1364,8 @@ fn persist_memory_budget_changes(
         }
     }
     save_runtime_settings(&settings)?;
-    if let Ok(parsed) = read_memory_budget_settings() {
-        if let Ok(mut last) = LAST_MEMORY_BUDGET_SYNC.lock() {
+    if let Ok(parsed) = crate::memory_budget::read_memory_budget_settings() {
+        if let Ok(mut last) = crate::memory_budget::LAST_MEMORY_BUDGET_SYNC.lock() {
             *last = Some(parsed.signature);
         }
     }
@@ -2162,8 +1980,9 @@ pub fn batch_queue_status(a: &[String]) -> R<String> {
             "waiting": counts.waiting,
             "done": counts.done,
             "failed": counts.failed,
+            "cancelled": counts.cancelled,
             "total": counts.queued + counts.held + counts.running + counts.waiting + counts.done
-                + counts.failed,
+                + counts.failed + counts.cancelled,
         },
         "telemetry": {
             "completed": telemetry.completed,
@@ -2208,6 +2027,10 @@ fn item_json(item: &crate::batch_queue::Item) -> Value {
         "progress": item.progress,
         "resident_bytes": item.resident_bytes,
         "resource_mode": item.resource_mode.map(|m| m.label().to_ascii_lowercase()),
+        "output": item.output.as_ref().map(|path| path.display().to_string()),
+        "preset": item.preset,
+        "retry_limit": item.retry_limit,
+        "retry_backoff_ms": item.retry_backoff_ms,
         "work_bytes": item.work_bytes,
         "enqueued_ms": item.enqueued_ms,
         "active_since_ms": item.active_since_ms,
@@ -4389,6 +4212,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "recording_pause"
+            | "batch_queue"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4406,16 +4230,6 @@ pub fn operation_name(flag: &str) -> Option<&'static str> {
         .iter()
         .find(|op| op.0 == key)
         .map(|op| op.0)
-}
-
-const UNIFIED_KEYS: [&str; 5] = [
-    "accelerator", "accelerator_tile", "accelerator_halo", "accelerator_budget_ms", "denoise_grain.mode",
-];
-
-fn remove_unified_overrides(document: &mut Value) {
-    if let Some(saved) = document.get_mut("overrides").and_then(Value::as_object_mut) {
-        for key in UNIFIED_KEYS { saved.remove(key); }
-    }
 }
 
 fn append_paired_peer_devices(devices: &mut Vec<crate::settings_registry::ComputeDevice>) {
@@ -4471,30 +4285,6 @@ pub(crate) fn compute_device_inventory_for(
     devices
 }
 
-fn persisted_encode_devices(document: &Value) -> Option<Vec<crate::settings_registry::ComputeDevice>> {
-    let mut persisted = Vec::new();
-    for section in ["profile", "overrides", "proposals"] {
-        if let Some(val) = document
-            .get(section)
-            .and_then(|s| s.get("enc.device"))
-            .and_then(Value::as_str)
-        {
-            if !matches!(val, "cpu" | "auto")
-                && crate::settings_registry::is_valid_compute_device_id(val)
-                && !persisted.iter().any(|d: &crate::settings_registry::ComputeDevice| d.id == val)
-            {
-                persisted.push(crate::settings_registry::ComputeDevice {
-                    id: val.to_owned(),
-                    name: val.to_owned(),
-                    backend: val.split(':').next().unwrap_or(val).to_owned(),
-                    available: true,
-                });
-            }
-        }
-    }
-    (!persisted.is_empty()).then_some(persisted)
-}
-
 pub(crate) fn sync_encode_device_from_settings(
     settings: &mut crate::settings_registry::SettingsRegistry,
 ) {
@@ -4531,30 +4321,6 @@ pub(crate) fn sync_encode_device_from_settings(
     );
 }
 
-pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
-    use crate::settings_registry::{SettingValue, SettingsRegistry};
-    let path = crate::queue::home().join("studio.json");
-    let mut reg = match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let mut document: Value = serde_json::from_str(&text)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            remove_unified_overrides(&mut document);
-            let persisted = persisted_encode_devices(&document);
-            let mut registry = SettingsRegistry::from_json_value_with_devices(&document, persisted)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            registry.clear_compute_devices();
-            registry
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettingsRegistry::new(),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    if let Some((_, raw)) = crate::overrides::get_cli_override("memory_budget_mode") {
-        reg.set_session("memory_budget.mode", SettingValue::Text(raw))
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(reg)
-}
-
 /// Persist the shared `studio.json` registry document under `studio.lock`,
 /// retaining any legacy unified picture overrides verbatim.
 pub fn save_studio_settings(registry: &crate::settings_registry::SettingsRegistry) -> R<()> {
@@ -4583,7 +4349,7 @@ fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, r
     use crate::settings_registry::SettingValue;
     let policy = crate::overrides::load_extra_settings();
     let saved = std::fs::read_to_string(crate::queue::home().join("settings")).unwrap_or_default();
-    for key in UNIFIED_KEYS {
+    for key in crate::settings_registry::UNIFIED_KEYS {
         if requested.is_some_and(|name| name != key) { continue; }
         let field = format!("adv.{}", key.replace('.', "_"));
         let cli = key == "denoise_grain.mode" && crate::overrides::get_cli_override("denoise_grain_mode").is_some();
@@ -4922,6 +4688,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     }
     if let Some(prefix) = match name {
         "render_queue" => Some("render."),
+        "batch_queue" => Some("batch_queue."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "layout_scaling" => Some("layout."),
@@ -5269,6 +5036,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
         "render_queue" => render::operation(&x),
+        "batch_queue" => batch_queue::operation(&x),
         "transport_srt" => stream::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
             picture::operation(name, &x)
@@ -5492,10 +5260,10 @@ fn save_settings_store(
     dir: &std::path::Path,
 ) -> R<()> {
     let mut document = settings.to_json();
-    remove_unified_overrides(&mut document);
+    crate::settings_registry::remove_unified_overrides(&mut document);
     if let Ok(text) = std::fs::read_to_string(dir.join("studio.json")) {
         if let Ok(previous) = serde_json::from_str::<Value>(&text) {
-            for key in UNIFIED_KEYS {
+            for key in crate::settings_registry::UNIFIED_KEYS {
                 if let Some(value) = previous.get("overrides").and_then(|v| v.get(key)).cloned() {
                     if let Some(saved) = document.get_mut("overrides").and_then(Value::as_object_mut) {
                         saved.insert(key.to_owned(), value);
@@ -5531,7 +5299,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
     // Validate a replacement against its descriptor without first parsing a
     // potentially corrupt old value. Only the requested row is persisted.
     let replacement = args.get(1).and_then(|pair| pair.split_once('='))
-        .filter(|(key, _)| _writer.is_some() && UNIFIED_KEYS.contains(key));
+        .filter(|(key, _)| _writer.is_some() && crate::settings_registry::UNIFIED_KEYS.contains(key));
     let mut settings = if replacement.is_some() {
         crate::settings_registry::SettingsRegistry::new()
     } else {
@@ -5544,7 +5312,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
         }
         Some("--settings-get") => {
             if let Some(key) = args.get(1) {
-                if UNIFIED_KEYS.contains(&key.as_str()) {
+                if crate::settings_registry::UNIFIED_KEYS.contains(&key.as_str()) {
                     picture_settings(&mut settings, Some(key))?;
                 } else if key == "enc.device" {
                     sync_encode_device_from_settings(&mut settings);

@@ -4066,7 +4066,7 @@ fn predict_luma_block_qpel(
             }
             #[cfg(not(target_arch = "aarch64"))]
             for c in 0..cols {
-                vraw[dy][c] = hpel_v_raw(plane, w, ux + c, uy + dy);
+                vraw[dy][c] = hpel_v_raw(plane, w, ux + c, row_y);
             }
         }
     }
@@ -5135,7 +5135,7 @@ fn diamond_motion_search(
     };
     let sad_qpel = |qx: i32, qy: i32| -> u32 {
         if interior {
-            let phase = (((qy & 3) * 4 + (qx & 3)) as usize);
+            let phase = ((qy & 3) * 4 + (qx & 3)) as usize;
             let ix = bx + (qx >> 2);
             let iy = by + (qy >> 2);
             if ix >= 0 && iy >= 0 && ix + 16 <= w as i32 && iy + 16 <= h as i32 {

@@ -1207,6 +1207,207 @@ impl ResidencyLedger {
     }
 }
 
+type R<T> = Result<T, String>;
+
+/// The signature of the memory budget preferences the last
+/// [`sync_memory_budget_settings`] applied. A consumer compares a freshly
+/// parsed signature against this marker to decide whether the live shared
+/// budget already carries the saved preferences.
+pub static LAST_MEMORY_BUDGET_SYNC: Mutex<Option<String>> = Mutex::new(None);
+
+/// The memory budget preferences parsed from saved settings, the served
+/// session and the environment, with the precedence each source carries.
+pub struct ParsedMemoryBudgetSettings {
+    entries_sig: String,
+    /// The fingerprint of every parsed source; equal signatures mean the
+    /// saved preferences are unchanged.
+    pub signature: String,
+    mode: Option<ResourceMode>,
+    ceiling: Option<Ceiling>,
+    reserve: Option<u64>,
+}
+
+impl ParsedMemoryBudgetSettings {
+    fn to_config(&self) -> BudgetConfig {
+        let mut config = BudgetConfig::default();
+        if let Some(mode) = self.mode {
+            config.mode = mode;
+        }
+        if let Some(ceiling) = self.ceiling {
+            config.ceiling = ceiling;
+        }
+        if let Some(reserve) = self.reserve {
+            config.reserve = Some(reserve);
+        }
+        config
+    }
+}
+
+/// Parse the saved and environment memory budget preferences. The CLI
+/// override wins over the environment, the environment wins over the saved
+/// `studio.json` values, and a built-in default is not a preference.
+pub fn read_memory_budget_settings() -> R<ParsedMemoryBudgetSettings> {
+    use disc_library::settings_registry::{parse_text_value, Origin};
+    let settings = disc_library::settings_registry::runtime_settings()?;
+    let mut entries_sig = String::new();
+    let mut mode = None;
+    let mut ceiling = None;
+    let mut reserve = None;
+    for key in [
+        "memory_budget.mode",
+        "memory_budget.ceiling_bytes",
+        "memory_budget.reserve_bytes",
+    ] {
+        let descriptor = settings
+            .descriptor(key)
+            .ok_or_else(|| format!("Unknown setting {key}"))?;
+        let value = if key == "memory_budget.mode" {
+            if let Some((flag, raw)) = crate::overrides::get_cli_override("memory_budget_mode") {
+                let value = parse_text_value(descriptor.kind, &raw)
+                    .map_err(|e| format!("{flag}: {e}"))?;
+                descriptor
+                    .rule
+                    .check(descriptor.kind, &value)
+                    .map_err(|e| format!("{flag}: {e}"))?;
+                entries_sig.push_str(&format!("{key}={flag}={raw};"));
+                Some(value)
+            } else if let Some((variable, raw)) = crate::overrides::studio_environment(key)? {
+                let value = parse_text_value(descriptor.kind, &raw)
+                    .map_err(|e| format!("{variable}: {e}"))?;
+                descriptor
+                    .rule
+                    .check(descriptor.kind, &value)
+                    .map_err(|e| format!("{variable}: {e}"))?;
+                entries_sig.push_str(&format!("{key}={variable}={raw};"));
+                Some(value)
+            } else {
+                let (saved, origin) = settings
+                    .get_with_origin(key)
+                    .map_err(|e| e.to_string())?;
+                if origin == Origin::BuiltInDefault {
+                    None
+                } else {
+                    entries_sig.push_str(&format!("{key}={};", saved.to_json()));
+                    Some(saved)
+                }
+            }
+        } else {
+            match crate::overrides::studio_environment(key)? {
+                Some((variable, raw)) => {
+                    let value = parse_text_value(descriptor.kind, &raw)
+                        .map_err(|e| format!("{variable}: {e}"))?;
+                    descriptor
+                        .rule
+                        .check(descriptor.kind, &value)
+                        .map_err(|e| format!("{variable}: {e}"))?;
+                    entries_sig.push_str(&format!("{key}={variable}={raw};"));
+                    Some(value)
+                }
+                None => {
+                    let (saved, origin) = settings
+                        .get_with_origin(key)
+                        .map_err(|e| e.to_string())?;
+                    if origin == Origin::BuiltInDefault {
+                        None
+                    } else {
+                        entries_sig.push_str(&format!("{key}={};", saved.to_json()));
+                        Some(saved)
+                    }
+                }
+            }
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        match key {
+            "memory_budget.mode" => {
+                let name = value
+                    .as_text()
+                    .ok_or("memory_budget.mode must name a resource mode")?;
+                mode = Some(
+                    ResourceMode::parse(name)
+                        .ok_or_else(|| format!("Unknown memory budget mode {name}"))?,
+                );
+            }
+            "memory_budget.ceiling_bytes" => {
+                let bytes = value
+                    .as_int()
+                    .ok_or("memory_budget.ceiling_bytes must be a whole number of bytes")?;
+                ceiling = Some(if bytes == 0 {
+                    Ceiling::Auto
+                } else if bytes > 0 {
+                    Ceiling::Bytes(bytes as u64)
+                } else {
+                    return Err("memory_budget.ceiling_bytes cannot be negative".into());
+                });
+            }
+            _ => {
+                let bytes = value
+                    .as_int()
+                    .ok_or("memory_budget.reserve_bytes must be a whole number of bytes")?;
+                reserve = Some(
+                    u64::try_from(bytes)
+                        .map_err(|_| "memory_budget.reserve_bytes cannot be negative".to_owned())?,
+                );
+            }
+        }
+    }
+    let signature = format!("{};{entries_sig}", crate::overrides::home().display());
+    Ok(ParsedMemoryBudgetSettings {
+        entries_sig,
+        signature,
+        mode,
+        ceiling,
+        reserve,
+    })
+}
+
+/// Applies the saved and environment memory budget preferences to the
+/// running budget when they changed since the last apply. Unchanged
+/// preferences are not re-applied, so a mode configured through the served
+/// operation stays in force until the saved settings themselves change.
+pub fn sync_memory_budget_settings() -> R<()> {
+    let parsed = read_memory_budget_settings()?;
+    let mut last = LAST_MEMORY_BUDGET_SYNC
+        .lock()
+        .map_err(|_| "The memory budget settings lock is poisoned".to_owned())?;
+    if last.as_deref() == Some(parsed.signature.as_str()) {
+        return Ok(());
+    }
+    let first_call = last.is_none();
+    *last = Some(parsed.signature.clone());
+    if first_call && parsed.entries_sig.is_empty() {
+        return Ok(());
+    }
+    apply_shared_config(parsed.to_config());
+    Ok(())
+}
+
+/// Resolves the effective memory budget policy for a single consumer (such as
+/// a `BatchQueue` instance) without mutating the process-wide shared budget.
+///
+/// Honors `DISC_LIBRARY_MEMORY_BUDGET_*` environment variables and saved
+/// `studio.json` overrides, while keeping any live in-process overrides
+/// configured through `memory_budget` RPC/operations when the saved settings
+/// have not changed since the last sync.
+pub fn effective_memory_budget_policy() -> R<BudgetPolicy> {
+    let parsed = read_memory_budget_settings()?;
+    let use_shared = {
+        let last = LAST_MEMORY_BUDGET_SYNC
+            .lock()
+            .map_err(|_| "The memory budget settings lock is poisoned".to_owned())?;
+        match last.as_deref() {
+            Some(previous) => previous == parsed.signature.as_str(),
+            None => parsed.entries_sig.is_empty(),
+        }
+    };
+    if use_shared {
+        Ok(shared_policy())
+    } else {
+        Ok(parsed.to_config().to_policy(measure()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

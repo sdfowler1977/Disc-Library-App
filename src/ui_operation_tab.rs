@@ -1832,6 +1832,41 @@ fn operation_result_lines(
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
         }
+        if kind == "batch_queue" && resp["jobs"].is_array() {
+            let mut lines = Vec::new();
+            let counts = &resp["counts"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Queue: {}  ·  queued {}  ·  running {}  ·  done {}  ·  failed {}  ·  cancelled {}  ·  total {}",
+                    resp["state"].as_str().unwrap_or("idle"),
+                    counts["queued"].as_u64().unwrap_or(0),
+                    counts["running"].as_u64().unwrap_or(0),
+                    counts["done"].as_u64().unwrap_or(0),
+                    counts["failed"].as_u64().unwrap_or(0),
+                    counts["cancelled"].as_u64().unwrap_or(0),
+                    counts["total"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(checkpoint) = resp["checkpoint"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Checkpoint: {checkpoint}"));
+            }
+            for job in resp["jobs"].as_array().into_iter().flatten() {
+                let id = job["id"].as_str().unwrap_or("(unnamed)");
+                let state = job["state"].as_str().unwrap_or("unknown");
+                let priority = job["priority"].as_i64().unwrap_or(0);
+                let title = job["title"].as_str().filter(|s| !s.is_empty());
+                let mut line = format!("Job {id}  ·  {state}  ·  priority {priority}");
+                if let Some(title) = title {
+                    line.push_str(&format!("  ·  {title}"));
+                }
+                if let Some(error) = job["error"].as_str().filter(|s| !s.is_empty()) {
+                    line.push_str(&format!("  ·  {error}"));
+                }
+                push_wrapped(&mut lines, line);
+            }
+            return Some((lines, "Jobs"));
+        }
         if kind == "library_catalog" {
             let lines = format_library_catalog_lines(resp);
             if !lines.is_empty() {
@@ -2162,7 +2197,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause"
+            "transport_srt" | "render_queue" | "batch_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -2650,6 +2685,8 @@ impl App {
                 "send"
             } else if value == "dvd_nav" {
                 "play"
+            } else if value == "batch_queue" {
+                "list"
             } else if value == "network_delivery" {
                 "deliver"
             } else if value == "memory_budget" || value == "library_catalog" {

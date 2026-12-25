@@ -1038,7 +1038,7 @@ fn demuxer_finds_the_picture_sound_and_subtitle_streams() {
 
 #[test]
 fn demuxer_joins_a_unit_that_is_split_over_several_packets() {
-    let picture: Vec<u8> = (0..200u16).map(|value| (b'a' + (value % 26) as u8)).collect();
+    let picture: Vec<u8> = (0..200u16).map(|value| b'a' + (value % 26) as u8).collect();
     let unit = pes_packet(0xe0, Some(90_000), &picture);
     let mut stream = Vec::new();
     stream.extend_from_slice(&transport_unit(&transport_packet(

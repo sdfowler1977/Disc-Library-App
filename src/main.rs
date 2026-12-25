@@ -9,7 +9,6 @@ mod unified_pipeline;
 #[allow(dead_code)]
 mod audio_mastering;
 mod autopilot;
-#[allow(dead_code)] mod batch_queue;
 mod bridge;
 mod capture;
 mod capture_select;
@@ -119,7 +118,7 @@ mod queue;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, settings_registry, transport_srt};
 use disc_library::{dazzle_scaling_widgets, memory_budget};
 use disc_library::{streaming_outputs, dazzle_hdr_replay_widgets, dazzle_monitor_picker, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, render_queue};
+use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, render_queue, batch_queue};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]

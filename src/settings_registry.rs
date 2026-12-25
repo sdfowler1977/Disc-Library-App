@@ -3236,6 +3236,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "batch_queue",
+        "Persistent multi-job queue (enqueue, list, status, pause, resume, cancel, retry, reorder, run, drain, clear_completed)",
+        r#"{}"#,
+    ),
+    (
         "drive_health",
         "Optical drive health (path, attempts, report)",
         r#"{}"#,
@@ -3348,6 +3353,24 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "Transfer timeout in milliseconds",
             30000,
             Rule::Positive,
+        ),
+        (
+            "batch_queue.max_concurrent_jobs",
+            "Jobs the batch queue runs at the same time",
+            1,
+            Rule::Positive,
+        ),
+        (
+            "batch_queue.retry_limit",
+            "Attempts allowed for each batch queue job",
+            3,
+            Rule::Positive,
+        ),
+        (
+            "batch_queue.retry_backoff_ms",
+            "Base delay between batch queue retries in milliseconds",
+            1000,
+            Rule::NonNegative,
         ),
     ] {
         entries.push(descriptor(
@@ -3615,6 +3638,27 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         2,
     ));
+    for (key, label) in [
+        (
+            "batch_queue.auto_start",
+            "Run the batch queue as soon as jobs are enqueued",
+        ),
+        (
+            "batch_queue.stop_on_error",
+            "Stop dispatching batch queue jobs after a failure",
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ));
+    }
     entries.push(descriptor(
         "hotkeys.profile_path",
         "Hotkey and macro profile file (empty for default)",
@@ -4262,4 +4306,70 @@ pub fn normalize_recording_container(raw: &str) -> Option<&'static str> {
         "flv" => Some("flv"),
         _ => None,
     }
+}
+
+/// The legacy unified picture override keys that `studio.json` may still
+/// carry. They are read back verbatim and re-persisted, never applied twice.
+pub const UNIFIED_KEYS: [&str; 5] = [
+    "accelerator", "accelerator_tile", "accelerator_halo", "accelerator_budget_ms", "denoise_grain.mode",
+];
+
+/// Drop the legacy unified override rows from a registry document so the
+/// registry stays the one place a setting is named.
+pub fn remove_unified_overrides(document: &mut Value) {
+    if let Some(saved) = document.get_mut("overrides").and_then(Value::as_object_mut) {
+        for key in UNIFIED_KEYS { saved.remove(key); }
+    }
+}
+
+/// The compute devices a persisted `enc.device` row names, when it names one
+/// the device inventory can carry.
+fn persisted_encode_devices(document: &Value) -> Option<Vec<ComputeDevice>> {
+    let mut persisted = Vec::new();
+    for section in ["profile", "overrides", "proposals"] {
+        if let Some(val) = document
+            .get(section)
+            .and_then(|s| s.get("enc.device"))
+            .and_then(Value::as_str)
+        {
+            if !matches!(val, "cpu" | "auto")
+                && is_valid_compute_device_id(val)
+                && !persisted.iter().any(|d: &ComputeDevice| d.id == val)
+            {
+                persisted.push(ComputeDevice {
+                    id: val.to_owned(),
+                    name: val.to_owned(),
+                    backend: val.split(':').next().unwrap_or(val).to_owned(),
+                    available: true,
+                });
+            }
+        }
+    }
+    (!persisted.is_empty()).then_some(persisted)
+}
+
+/// Load the live `studio.json` registry: the saved document with the legacy
+/// unified rows dropped, the compute devices cleared, and any CLI
+/// `memory_budget_mode` override staged on the session layer.
+pub fn runtime_settings() -> Result<SettingsRegistry, String> {
+    let path = disc_library::overrides::home().join("studio.json");
+    let mut reg = match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let mut document: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            remove_unified_overrides(&mut document);
+            let persisted = persisted_encode_devices(&document);
+            let mut registry = SettingsRegistry::from_json_value_with_devices(&document, persisted)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            registry.clear_compute_devices();
+            registry
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettingsRegistry::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if let Some((_, raw)) = disc_library::overrides::get_cli_override("memory_budget_mode") {
+        reg.set_session("memory_budget.mode", SettingValue::Text(raw))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(reg)
 }

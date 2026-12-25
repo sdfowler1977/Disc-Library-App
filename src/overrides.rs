@@ -733,6 +733,19 @@ pub fn default_data_dir() -> PathBuf {
     }
 }
 
+/// The data directory that persistent state resolves to. `DISC_LIBRARY_DATA`
+/// selects an isolated directory; otherwise the platform data folder is used,
+/// with any persisted extra settings honored.
+pub fn home() -> PathBuf {
+    let mut ex = ExtraSettings::default();
+    if env::var_os("DISC_LIBRARY_DATA").is_none() {
+        if let Ok(s) = fs::read_to_string(default_data_dir().join("settings")) {
+            ex.load_from_lines(s.lines().skip(16));
+        }
+    }
+    resolve_data_dir(&ex).value
+}
+
 /// Neutral primary names and their legacy aliases (DL-103). When both are set, the neutral one wins.
 pub const ENV_ALIASES: &[(&str, &str)] = &[
     ("DISC_PLANNER", "DISC_RLLM"),
